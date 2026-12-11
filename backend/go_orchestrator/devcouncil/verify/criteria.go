@@ -45,6 +45,12 @@ const executorCommands criterionExecutor = "verification_commands"
 // reader who judged.
 const executorReview criterionExecutor = "review_record"
 
+// executorArchitectureBoundary discharges a criterion from verified DevMap
+// dependency-cone and subsystem hierarchy evidence; see judgeArchitectureBoundary.
+// Passing commands never discharge it, and incomplete or degraded DevMap graphs
+// fail closed rather than passing silently.
+const executorArchitectureBoundary criterionExecutor = "architecture_boundary"
+
 // criterionExecutors maps each method verify can discharge to its executor.
 //
 // manual is absent on purpose: verify cannot observe a person checking
@@ -53,10 +59,11 @@ const executorReview criterionExecutor = "review_record"
 // dc.VerificationMethods must be added here or it lands in the unsupported
 // branch; criteria_test.go walks the whole list.
 var criterionExecutors = map[dc.VerificationMethod]criterionExecutor{
-	dc.VerifyUnitTest:        executorCommands,
-	dc.VerifyIntegrationTest: executorCommands,
-	dc.VerifyStaticCheck:     executorCommands,
-	dc.VerifyLLMReview:       executorReview,
+	dc.VerifyUnitTest:             executorCommands,
+	dc.VerifyIntegrationTest:      executorCommands,
+	dc.VerifyStaticCheck:          executorCommands,
+	dc.VerifyLLMReview:            executorReview,
+	dc.VerifyArchitectureBoundary: executorArchitectureBoundary,
 }
 
 // ReviewEvidence is what verify read to judge llm_review criteria.
@@ -302,19 +309,118 @@ func CriterionExecutor(method dc.VerificationMethod) (string, bool) {
 	return string(exec), ok
 }
 
+// judgeArchitectureBoundary decides whether verified DevMap cone and hierarchy
+// evidence discharges an architecture_boundary acceptance criterion.
+//
+// It fails closed on missing evidence, incomplete/truncated/partial-parse
+// DevMap graphs, out-of-cone touches, undeclared subsystem touches, and
+// protected layer violations.
+func judgeArchitectureBoundary(req dc.Requirement, criterion dc.AcceptanceCriterion, cone *DevMapConeEvidence, verdict *DevMapConeVerdict) (reasons []string, protectedViolation bool) {
+	if cone == nil {
+		return []string{"no DevMap cone or architectural hierarchy evidence was collected"}, false
+	}
+	if cone.WalkIncomplete {
+		reasons = append(reasons, "DevMap symbol-cone traversal is incomplete (walk_incomplete=true); boundary cannot be proved")
+	}
+	if cone.Truncated {
+		reasons = append(reasons, "DevMap symbol-cone traversal was truncated (truncated=true); boundary cannot be proved")
+	}
+	if len(cone.PartialParseFiles) > 0 {
+		reasons = append(reasons, "DevMap reported partial_parse on: "+strings.Join(cone.PartialParseFiles, ", "))
+	}
+	if verdict != nil && len(verdict.DegradedReasons) > 0 && len(reasons) == 0 {
+		reasons = append(reasons, verdict.DegradedReasons...)
+	} else if len(cone.DegradedReasons) > 0 && len(reasons) == 0 {
+		reasons = append(reasons, cone.DegradedReasons...)
+	}
+	for _, sym := range cone.OutOfConeTouches {
+		reasons = append(reasons, "out-of-cone symbol touch: "+sym)
+	}
+	for _, v := range cone.ProtectedLayerViolations {
+		protectedViolation = true
+		reasons = append(reasons, fmt.Sprintf("protected layer %q violated in subsystem %q (%s)", v.Layer, v.Subsystem, v.Path))
+	}
+	for _, sub := range cone.OutOfScopeSubsystems {
+		reasons = append(reasons, "touched subsystem outside declared boundary: "+sub)
+	}
+
+	// Also enforce criterion- or requirement-level ArchitecturalScope directly
+	// against the observed touched subsystems so callers supplying DevMapCone
+	// evidence in tests or production cannot bypass per-criterion bounds.
+	scope := criterion.ArchitecturalScope
+	if scope == nil {
+		scope = req.ArchitecturalScope
+	}
+	if scope != nil {
+		if len(scope.AllowedSubsystems) > 0 {
+			allowed := make(map[string]bool, len(scope.AllowedSubsystems))
+			for _, s := range scope.AllowedSubsystems {
+				if trimmed := strings.Trim(strings.TrimSpace(s), "/"); trimmed != "" {
+					allowed[trimmed] = true
+				}
+			}
+			for _, touched := range cone.TouchedSubsystems {
+				norm := strings.Trim(strings.TrimSpace(touched), "/")
+				if norm == "" {
+					continue
+				}
+				if !matchesAnySubsystem(norm, allowed) {
+					reasons = append(reasons, fmt.Sprintf("touched subsystem %q is not in allowed_subsystems (%s)",
+						norm, strings.Join(scope.AllowedSubsystems, ", ")))
+				}
+			}
+		}
+		if len(scope.ProtectedLayers) > 0 {
+			explicitAllowed := make(map[string]bool, len(scope.AllowedSubsystems))
+			for _, s := range scope.AllowedSubsystems {
+				if trimmed := strings.Trim(strings.TrimSpace(s), "/"); trimmed != "" {
+					explicitAllowed[trimmed] = true
+				}
+			}
+			for _, touched := range cone.TouchedSubsystems {
+				norm := strings.Trim(strings.TrimSpace(touched), "/")
+				if norm == "" || matchesAnySubsystem(norm, explicitAllowed) {
+					continue
+				}
+				for _, layer := range scope.ProtectedLayers {
+					normLayer := strings.Trim(strings.TrimSpace(layer), "/")
+					if normLayer != "" && (norm == normLayer || strings.HasPrefix(norm, normLayer+"/")) {
+						protectedViolation = true
+						reasons = append(reasons, fmt.Sprintf("touched subsystem %q crosses protected layer %q", norm, normLayer))
+						break
+					}
+				}
+			}
+		}
+	}
+	return reasons, protectedViolation
+}
+
+func matchesAnySubsystem(sub string, allowed map[string]bool) bool {
+	if allowed[sub] {
+		return true
+	}
+	for a := range allowed {
+		if sub == a || strings.HasPrefix(sub, a+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // dispatchCriteria turns the criteria a task claims into gaps.
 //
 // commandsPassed is true only when at least one verification command ran and
 // every one of them passed. readErr is set when the task's requirements could
 // not be read; then every claimed criterion blocks, because a criterion nobody
 // could read is not one with nothing to prove.
-func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence) []Gap {
+func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence, cone *DevMapConeEvidence, coneVerdict *DevMapConeVerdict) []Gap {
 	if len(claimed) == 0 {
 		return nil
 	}
 	type located struct {
-		requirementID string
-		criterion     dc.AcceptanceCriterion
+		requirement dc.Requirement
+		criterion   dc.AcceptanceCriterion
 	}
 	// One id defined twice the same way is one criterion. Defined twice
 	// differently — another method, text or required flag under the same id —
@@ -327,12 +433,12 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 		for _, ac := range req.AcceptanceCriteria {
 			prev, seen := byID[ac.ID]
 			if !seen {
-				byID[ac.ID] = located{requirementID: req.ID, criterion: ac}
+				byID[ac.ID] = located{requirement: req, criterion: ac}
 				continue
 			}
-			if prev.criterion != ac {
+			if !prev.criterion.Equal(ac) {
 				if len(conflicting[ac.ID]) == 0 {
-					conflicting[ac.ID] = []string{prev.requirementID + " (" + string(prev.criterion.Method) + ")"}
+					conflicting[ac.ID] = []string{prev.requirement.ID + " (" + string(prev.criterion.Method) + ")"}
 				}
 				conflicting[ac.ID] = append(conflicting[ac.ID], req.ID+" ("+string(ac.Method)+")")
 			}
@@ -368,7 +474,7 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 				evidence))
 			continue
 		}
-		reqID := found.requirementID
+		reqID := found.requirement.ID
 		method := string(found.criterion.Method)
 		executor, has := criterionExecutors[found.criterion.Method]
 		switch {
@@ -382,7 +488,7 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 					", which verify has no executor for; it has not been checked.",
 				Evidence: []string{"verification_method: " + method},
 				RecommendedFix: "Have a person confirm " + acID + " and re-plan it with a method verify " +
-					"can discharge (unit_test, integration_test, static_check), or mark it required: false.",
+					"can discharge (unit_test, integration_test, static_check, architecture_boundary), or mark it required: false.",
 				Blocking:                   found.criterion.Required,
 				RequirementID:              &reqID,
 				AcceptanceCriterionID:      &acID,
@@ -408,6 +514,31 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 				})
 			} else if g := reviewFindingsGap(taskID, acID, &reqID, record); g != nil {
 				gaps = append(gaps, *g)
+			}
+		case executor == executorArchitectureBoundary:
+			reasons, protectedViolation := judgeArchitectureBoundary(found.requirement, found.criterion, cone, coneVerdict)
+			if len(reasons) > 0 {
+				gapType := "architecture_boundary_unproven"
+				severity := "high"
+				if protectedViolation {
+					gapType = "protected_architecture_boundary_violation"
+					severity = "critical"
+				}
+				gaps = append(gaps, Gap{
+					ID:       StableGapID(taskID, "ARCH", "ac:"+acID),
+					Severity: severity,
+					GapType:  gapType,
+					TaskID:   taskID,
+					Description: "Acceptance criterion " + acID + " (architecture_boundary) is not proved by " +
+						"verified DevMap dependency cone and subsystem hierarchy evidence.",
+					Evidence: reasons,
+					RecommendedFix: "Keep changes within the declared allowed subsystems and dependency cone, " +
+						"avoid protected layers, and ensure the DevMap index is complete before re-verifying.",
+					Blocking:                   found.criterion.Required,
+					RequirementID:              &reqID,
+					AcceptanceCriterionID:      &acID,
+					ExpectedVerificationMethod: &method,
+				})
 			}
 		case executor == executorCommands && commandsPassed:
 			discharged = append(discharged, acID)

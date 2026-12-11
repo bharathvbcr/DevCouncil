@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/arch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
@@ -59,6 +60,7 @@ const (
 	DegradedSensitivePathChanged    = "sensitive_path_changed"
 	DegradedStubASTFallback         = "stub_ast_degraded"
 	DegradedBinarySecretScanSkipped = "binary_secret_scan_skipped"
+	DegradedArchitectureBoundary    = "architecture_boundary_degraded"
 )
 
 // RangeDegraded is one structured degradation observed during range verification.
@@ -89,14 +91,19 @@ var ErrDirtyTrackedWorktree = errors.New("tracked working tree has uncommitted c
 // from the untrusted PR tree's `.devcouncil/config.yaml`. AllowNoRigor does not
 // exist here: PR gate fails closed when dcverify is missing or fails.
 type RangeInput struct {
-	Root         string
-	BaseSHA      string
-	HeadSHA      string
-	GateMode     string
-	State        RangeState
-	GitErr       error
-	Rigor        *dcverify.Client
-	CoveragePath string
+	Root                  string
+	BaseSHA               string
+	HeadSHA               string
+	GateMode              string
+	State                 RangeState
+	GitErr                error
+	Rigor                 *dcverify.Client
+	CoveragePath          string
+	DevMapCone            *DevMapConeEvidence
+	Hierarchy             *arch.HierarchyAdapter
+	AllowedSubsystems     []string
+	ProtectedLayers       []string
+	AllowedDependencyCone bool
 }
 
 // RangeResult is the deterministic outcome of verifying a commit range.
@@ -572,6 +579,17 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			}
 			binaryPlanned = binaryPlanned[:maxToolStateBinaryPaths]
 		}
+		coneEvidence := in.DevMapCone
+		if coneEvidence == nil && (in.Hierarchy != nil || len(in.AllowedSubsystems) > 0 || len(in.ProtectedLayers) > 0) {
+			coneEvidence = BuildDevMapConeEvidence(
+				ctx,
+				in.Hierarchy,
+				in.State.Changed,
+				in.AllowedSubsystems,
+				in.ProtectedLayers,
+				in.AllowedDependencyCone,
+			)
+		}
 		inner := Input{
 			Root:         in.Root,
 			GateMode:     mode,
@@ -581,6 +599,18 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			DiffEmpty:    in.State.Empty,
 			Rigor:        in.Rigor,
 			CoveragePath: in.CoveragePath,
+			DevMapCone:   coneEvidence,
+		}
+		if inner.DevMapCone != nil {
+			cone := VerifyDevMapCone(taskID, *inner.DevMapCone)
+			gaps = append(gaps, cone.Gaps...)
+			meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
+			for _, reason := range cone.DegradedReasons {
+				res.Degraded = append(res.Degraded, RangeDegraded{
+					Code:   DegradedArchitectureBoundary,
+					Detail: reason,
+				})
+			}
 		}
 		rigor := runDiffRigorGates(ctx, inner, taskID, binaryPlanned)
 		gaps = append(gaps, rigor.gaps...)

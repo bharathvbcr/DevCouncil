@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/arch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
@@ -39,6 +40,13 @@ const (
 //   - file_not_indexed, basis_mismatch, content_unavailable,
 //     beyond_end_of_file, or any unknown unavailable/unattributed kind -> Degraded.
 func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQualification {
+	return QualifyBlastWithHierarchy(blast, blastErr, headSHA, nil)
+}
+
+// QualifyBlastWithHierarchy validates a DevMap blast result against headSHA
+// and, when hierarchy is provided, attributes changed files, seeds, impacted
+// symbols, and affected tests to their owning DevMap subsystems.
+func QualifyBlastWithHierarchy(blast *devmap.Blast, blastErr error, headSHA string, hierarchy *arch.HierarchyAdapter) BlastQualification {
 	q := BlastQualification{
 		AffectedTests: []string{},
 		Degraded:      []DegradedItem{},
@@ -191,5 +199,13 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 
 	q.Degraded = sortDegradedItems(q.Degraded)
 	q.Notices = sortNoticeItems(q.Notices)
+	if hierarchy != nil {
+		q.Subsystems = hierarchy.AttributeBlast(blast)
+		changedPaths := make([]string, 0, len(blast.ChangedFiles))
+		for _, f := range blast.ChangedFiles {
+			changedPaths = append(changedPaths, f.Path)
+		}
+		q.TouchedSubsystems = hierarchy.SubsystemsForPaths(changedPaths)
+	}
 	return q
 }

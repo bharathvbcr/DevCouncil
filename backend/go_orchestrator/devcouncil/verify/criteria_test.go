@@ -74,6 +74,18 @@ func TestEveryVerificationMethodIsDischargedOrBlocks(t *testing.T) {
 				}
 				return
 			}
+			if ok && executor == "architecture_boundary" {
+				// Discharged only by verified DevMap cone/hierarchy evidence:
+				// a passing command with no DevMapCone evidence blocks.
+				archGaps := gapsOfType(gaps, "architecture_boundary_unproven")
+				if len(archGaps) != 1 || !archGaps[0].Blocking || len(coarse) != 0 {
+					t.Fatalf("a passing command discharged %s with no DevMapCone: %+v", method, gaps)
+				}
+				if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" {
+					t.Errorf("status = %s with no DevMapCone", status)
+				}
+				return
+			}
 			if ok {
 				// Discharged by the passing command, and labelled as the
 				// task-level proof it is.

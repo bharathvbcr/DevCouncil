@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/arch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
@@ -433,20 +434,20 @@ func openGate(root string) (*gate.Gate, error) {
 		return nil, err
 	}
 	graphPath := repomap.CodeGraphPath(root)
-	m, err := repomap.LoadIfPresent(graphPath)
+	h, err := arch.LoadHierarchy(root, nil)
 	if err != nil {
 		console.Errorf("devcouncil: repo map %s is unreadable (%v); the write gate's "+
 			"subsystem-neighbour rung is unavailable and unplanned writes fall back to "+
 			"same-directory scope. Rebuild it with `dev map`.\n", graphPath, err)
-		m = nil
+		h = nil
 	}
 	// Assigned through the nil check, as Manvi's buildGate does: a nil
-	// *repomap.Map stored in the policy.SubsystemMap interface is a non-nil
-	// interface, and the policy layer would consult a map that answers nothing
-	// instead of recording that it has none.
+	// *arch.HierarchyAdapter stored in the policy.SubsystemMap interface is a
+	// non-nil interface, and the policy layer would consult a map that answers
+	// nothing instead of recording that it has none.
 	var subsystems policy.SubsystemMap
-	if m != nil {
-		subsystems = m
+	if h != nil {
+		subsystems = h
 	}
 	// The gate's Matcher stays nil: fnmatch decides every pattern question
 	// (docs/gusset-candidates.md).

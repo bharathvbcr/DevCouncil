@@ -2,12 +2,50 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitecturalScope {
+    #[serde(default)]
+    pub allowed_subsystems: Vec<String>,
+    #[serde(default)]
+    pub allowed_dependency_cone: bool,
+    #[serde(default)]
+    pub protected_layers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConeVerdict {
+    Clean,
+    Violation,
+    Degraded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchitecturalProvenance {
+    pub devmap_generation_digest: String,
+    #[serde(default)]
+    pub touched_subsystems: Vec<String>,
+    pub cone_verdict: ConeVerdict,
+    #[serde(default)]
+    pub out_of_cone_touches: Vec<String>,
+    #[serde(default)]
+    pub walk_incomplete: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub partial_parse_files: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Contract {
     pub schema_version: u32,
     pub id: String,
     pub criteria: Vec<Criterion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architectural_scope: Option<ArchitecturalScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +55,8 @@ pub struct Criterion {
     pub fact: String,
     pub required: bool,
     pub predicate: Predicate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architectural_scope: Option<ArchitecturalScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +87,9 @@ pub struct Bundle {
     /// Terminal business or success outcome concluded by the capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,
+    /// Architectural provenance bound to a DevMap index generation (schema v2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architectural_scope: Option<ArchitecturalProvenance>,
     pub journal_complete: bool,
     pub degraded: Vec<String>,
     pub actions: Vec<Action>,
