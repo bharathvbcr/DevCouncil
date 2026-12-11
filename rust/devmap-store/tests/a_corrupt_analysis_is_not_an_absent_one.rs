@@ -183,3 +183,252 @@ fn latest_resolution_rate_treats_absence_as_unmeasured_not_zero() {
     drop(corrupt);
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn unwired_scan_distinguishes_absence_from_corruption() {
+    let (absent, path) = store_with_analysis(
+        "unwired-absent",
+        r#"{"total_files":1,"total_symbols":1,"total_edges":0,"status":"Ok",
+            "dead_symbols":[],"communities":[]}"#,
+    );
+    let page = absent
+        .dead_page(16)
+        .expect("older generation without unwired must load")
+        .expect("generation exists");
+    assert!(
+        page.unwired.is_none(),
+        "absent unwired must arrive as None, not empty"
+    );
+    drop(absent);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+
+    let (corrupt, path) = store_with_analysis(
+        "unwired-corrupt",
+        r#"{"total_files":1,"total_symbols":1,"total_edges":0,"status":"Ok",
+            "dead_symbols":[],"communities":[],"unwired":"not-an-object"}"#,
+    );
+    assert!(
+        corrupt.dead_page(16).is_err(),
+        "corrupt unwired blob must error rather than read as absent"
+    );
+    drop(corrupt);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[cfg(feature = "parse")]
+#[test]
+fn dead_page_filtered_narrows_rows_counts_unreachable_files_and_unwired_in_sql() {
+    let extractions: Vec<devmap_extract::model::Extraction> =
+        serde_json::from_value(serde_json::json!([
+            {
+                "file_path": "src/billing/unused.py",
+                "language": "python",
+                "content_hash": 1,
+                "symbols": [
+                    {
+                        "name": "orphan_fn",
+                        "qualified_name": "src/billing/unused.py::orphan_fn",
+                        "kind": "Function",
+                        "visibility": "Public",
+                        "span": {"start_byte": 0, "end_byte": 10},
+                        "is_exported": true,
+                        "parent_name": null,
+                        "signature": null,
+                        "doc_comment": null
+                    },
+                    {
+                        "name": "OrphanClass",
+                        "qualified_name": "src/billing/unused.py::OrphanClass",
+                        "kind": "Class",
+                        "visibility": "Public",
+                        "span": {"start_byte": 11, "end_byte": 20},
+                        "is_exported": true,
+                        "parent_name": null,
+                        "signature": null,
+                        "doc_comment": null
+                    }
+                ],
+                "imports": [],
+                "calls": [],
+                "exports": [],
+                "references": [],
+                "routes": [],
+                "wiring": [],
+                "diagnostics": [],
+                "parse_outcome": "Clean",
+                "engine": {"TreeSitter": {"grammar": "python", "grammar_version": 1}}
+            },
+            {
+                "file_path": "pkg/legacy/old.go",
+                "language": "go",
+                "content_hash": 2,
+                "symbols": [
+                    {
+                        "name": "oldFunc",
+                        "qualified_name": "pkg/legacy/old.go::oldFunc",
+                        "kind": "Function",
+                        "visibility": "Public",
+                        "span": {"start_byte": 0, "end_byte": 10},
+                        "is_exported": true,
+                        "parent_name": null,
+                        "signature": null,
+                        "doc_comment": null
+                    }
+                ],
+                "imports": [],
+                "calls": [],
+                "exports": [],
+                "references": [],
+                "routes": [],
+                "wiring": [],
+                "diagnostics": [],
+                "parse_outcome": "Clean",
+                "engine": {"TreeSitter": {"grammar": "go", "grammar_version": 1}}
+            },
+            {
+                "file_path": "src/billing/helper.ts",
+                "language": "typescript",
+                "content_hash": 3,
+                "symbols": [
+                    {
+                        "name": "helperFn",
+                        "qualified_name": "src/billing/helper.ts::helperFn",
+                        "kind": "Function",
+                        "visibility": "Public",
+                        "span": {"start_byte": 0, "end_byte": 10},
+                        "is_exported": true,
+                        "parent_name": null,
+                        "signature": null,
+                        "doc_comment": null
+                    }
+                ],
+                "imports": [],
+                "calls": [],
+                "exports": [],
+                "references": [],
+                "routes": [],
+                "wiring": [],
+                "diagnostics": [],
+                "parse_outcome": "Clean",
+                "engine": {"TreeSitter": {"grammar": "typescript", "grammar_version": 1}}
+            }
+        ]))
+        .expect("synthetic extractions");
+
+    let resolution = devmap_resolve::Resolver::new()
+        .resolve_all(&extractions)
+        .expect("resolution");
+    let analysis: devmap_analyze::AnalysisSummary = serde_json::from_value(serde_json::json!({
+        "total_files": 3,
+        "total_symbols": 4,
+        "total_edges": resolution.edges.len(),
+        "status": "Ok",
+        "dead_symbols": [
+            {
+                "symbol_name": "orphan_fn",
+                "file_path": "src/billing/unused.py",
+                "confidence": 0.9,
+                "is_exempt": false,
+                "exemption_reason": null
+            },
+            {
+                "symbol_name": "OrphanClass",
+                "file_path": "src/billing/unused.py",
+                "confidence": 0.65,
+                "is_exempt": false,
+                "exemption_reason": null
+            },
+            {
+                "symbol_name": "oldFunc",
+                "file_path": "pkg/legacy/old.go",
+                "confidence": 0.95,
+                "is_exempt": false,
+                "exemption_reason": null
+            },
+            {
+                "symbol_name": "helperFn",
+                "file_path": "src/billing/helper.ts",
+                "confidence": 0.9,
+                "is_exempt": false,
+                "exemption_reason": null
+            }
+        ],
+        "communities": [],
+        "dead_clusters": {
+            "clusters": [],
+            "unreachable_files": ["src/billing/unused.py", "pkg/legacy/old.go", "src/billing/helper.ts"],
+            "entry_roots": 0,
+            "truncated_clusters": 0,
+            "refused_oversized_graph": false
+        },
+        "unwired": {
+            "paths": ["src/billing/unused.py", "pkg/legacy/old.go", "src/billing/helper.ts"],
+            "excluded_import_blind": 0,
+            "excluded_non_code": 0,
+            "excluded_not_code_reasons": {},
+            "excluded_entry_roots": 0,
+            "excluded_test_files": 0,
+            "excluded_vendored": 0,
+            "excluded_generated": 0
+        }
+    }))
+    .expect("synthetic analysis");
+
+    let store = Store::open_in_memory().expect("store opens");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("save generation");
+
+    // Filter by path prefix
+    let filter = devmap_store::DeadFilter {
+        paths: vec!["src/billing".to_string()],
+        ..Default::default()
+    };
+    let page = store
+        .dead_page_filtered(16, Some(&filter))
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.total_non_exempt, 3);
+    assert_eq!(
+        page.dead_clusters.as_ref().unwrap().unreachable_files,
+        vec!["src/billing/unused.py", "src/billing/helper.ts"]
+    );
+    assert_eq!(
+        page.unwired.as_ref().unwrap().paths,
+        vec!["src/billing/unused.py", "src/billing/helper.ts"]
+    );
+
+    // Filter by language + min_confidence
+    let filter = devmap_store::DeadFilter {
+        languages: vec!["go".to_string()],
+        min_confidence: 0.9,
+        ..Default::default()
+    };
+    let page = store
+        .dead_page_filtered(16, Some(&filter))
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.total_non_exempt, 1);
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].symbol_name, "oldFunc");
+    assert_eq!(
+        page.dead_clusters.as_ref().unwrap().unreachable_files,
+        vec!["pkg/legacy/old.go"]
+    );
+    assert_eq!(
+        page.unwired.as_ref().unwrap().paths,
+        vec!["pkg/legacy/old.go"]
+    );
+
+    // Filter by kind
+    let filter = devmap_store::DeadFilter {
+        kinds: vec!["Class".to_string()],
+        ..Default::default()
+    };
+    let page = store
+        .dead_page_filtered(16, Some(&filter))
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.total_non_exempt, 1);
+    assert_eq!(page.rows[0].symbol_name, "OrphanClass");
+}

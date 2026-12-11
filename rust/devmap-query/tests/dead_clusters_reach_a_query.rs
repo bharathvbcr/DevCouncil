@@ -412,3 +412,203 @@ fn a_capped_cluster_list_carries_what_the_cap_cut() {
         "a consumer reading only the wire form must still see the cut: {wire:?}"
     );
 }
+
+/// Clean generations forward `unreachable_files`, `unwired_candidates`, and
+/// `unwired_excluded`, and live `unwired_candidates` match static artifacts
+/// (`code_graph.json` and `repo_map.json`).
+#[test]
+fn clean_generation_dead_query_matches_static_artifacts_for_unwired_and_unreachable() {
+    let extractions = extractions();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = analyze(&extractions, &resolution);
+
+    let store = Store::open_in_memory().expect("store");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("save");
+    let engine = StoreQueryEngine::new(&store);
+    let response = engine.dead_symbols(2_000).expect("dead");
+
+    assert_eq!(response.dead_clusters_incomplete, None);
+    assert_eq!(response.unwired_incomplete, None);
+    assert_eq!(
+        response.unreachable_files.as_deref(),
+        Some(analysis.dead_clusters.unreachable_files.as_slice())
+    );
+    let live_unwired = response
+        .unwired_candidates
+        .as_ref()
+        .expect("clean generation must include unwired_candidates");
+    assert!(
+        response.unwired_excluded.is_some(),
+        "clean generation must include unwired_excluded"
+    );
+
+    // Compare against static code_graph.json and repo_map.json
+    let freshness = devmap_query::FreshnessInfo {
+        head_sha: "abc123".to_string(),
+        generation_id: 1,
+        pending_count: 0,
+        stamped: Default::default(),
+    };
+    let graph = devmap_query::code_graph::build_code_graph_value(
+        &extractions,
+        &analysis,
+        &resolution.edges,
+        &freshness,
+        None,
+    )
+    .expect("code graph value");
+    let graph_unwired: Vec<String> = graph["unwired_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        live_unwired, &graph_unwired,
+        "live dead_symbols unwired_candidates must match code_graph.json"
+    );
+
+    let (_manifest, manifest_json) = devmap_query::manifest::generate_manifest_with_edges(
+        &extractions,
+        &analysis,
+        freshness,
+        &resolution.edges,
+        None,
+    );
+    let manifest_val: serde_json::Value =
+        serde_json::from_str(&manifest_json).expect("manifest json");
+    let manifest_unwired: Vec<String> = manifest_val["unwired_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        live_unwired, &manifest_unwired,
+        "live dead_symbols unwired_candidates must match repo_map.json"
+    );
+}
+
+/// Filtering `dead_symbols_filtered` by path, language, kind, and
+/// min_confidence narrows results in SQL and updates `shown`, `hidden`,
+/// `total`, `unreachable_files`, and `unwired_candidates`.
+#[test]
+fn dead_symbols_filtered_narrows_dead_symbols_and_file_liveness() {
+    let extractions = vec![
+        extract_file(
+            "src/billing/unused.py",
+            "def lonely_fn():\n    return 1\n\nclass Box:\n    pass\n",
+        ),
+        extract_file(
+            "pkg/legacy/old.go",
+            "package legacy\n\nfunc oldHelper() int { return 1 }\n",
+        ),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = analyze(&extractions, &resolution);
+
+    let store = Store::open_in_memory().expect("store");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("save");
+    let engine = StoreQueryEngine::new(&store);
+
+    let filter = devmap_query::NameQueryFilter::new(
+        &["src/billing/".to_string()],
+        &["python".to_string()],
+        &["class".to_string()],
+    )
+    .expect("valid filter");
+    let response = engine
+        .dead_symbols_filtered(2_000, filter.as_ref(), 0.3)
+        .expect("filtered dead");
+
+    assert_eq!(response.shown, 1);
+    assert_eq!(response.hidden, 0);
+    assert_eq!(response.total, 1);
+    assert_eq!(response.items.len(), 1);
+    assert_eq!(response.items[0].symbol_name, "Box");
+    let unwired = response.unwired_candidates.as_ref().unwrap();
+    assert_eq!(unwired, &vec!["src/billing/unused.py".to_string()]);
+    let unreach = response.unreachable_files.as_ref().unwrap();
+    assert!(
+        unreach.iter().all(|p| p.starts_with("src/billing/")),
+        "unreachable_files must be narrowed by path/language: {unreach:?}"
+    );
+
+    // Filter by language + high min_confidence catches unexported Go function
+    let go_filter =
+        devmap_query::NameQueryFilter::new(&[], &["go".to_string()], &["function".to_string()])
+            .expect("valid go filter");
+    let go_resp = engine
+        .dead_symbols_filtered(2_000, go_filter.as_ref(), 0.8)
+        .expect("filtered go dead");
+    assert_eq!(go_resp.shown, 1);
+    assert_eq!(go_resp.total, 1);
+    assert_eq!(go_resp.items[0].symbol_name, "oldHelper");
+    assert_eq!(
+        go_resp.unwired_candidates.as_ref().unwrap(),
+        &vec!["pkg/legacy/old.go".to_string()]
+    );
+}
+
+/// End-to-end verification with real extraction + resolution + analysis:
+/// 1. A root Go package imported via `package:./<pkg>` is not reported unwired.
+/// 2. A dynamic import inside a vendored or generated file does not clear a
+///    stranded production file from `unwired_candidates`.
+#[test]
+fn root_go_package_and_non_authoring_dynamic_imports_end_to_end() {
+    let extractions = vec![
+        // Root Go package imported by cmd/app/main.go
+        extract_file(
+            "util.go",
+            "package rootpkg\n\nfunc Helper() int { return 42 }\n",
+        ),
+        extract_file(
+            "cmd/app/main.go",
+            "package main\n\nimport \"example.com/mod\"\n\nfunc main() { _ = rootpkg.Helper() }\n",
+        ),
+        // Stranded Python module dynamically imported only by a vendored file
+        extract_file("src/stranded_mod.py", "def dormant():\n    return 1\n"),
+        extract_file(
+            "vendor/loader.py",
+            "import importlib\nimportlib.import_module('src.stranded_mod')\n",
+        ),
+    ];
+    let modules = vec![devmap_extract::gomod::GoModule {
+        prefix: "example.com/mod".to_string(),
+        dir: String::new(),
+        replaces: Vec::new(),
+    }];
+    let mut resolver = Resolver::new();
+    resolver.index_go_modules(&modules);
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = analyze(&extractions, &resolution);
+
+    let store = Store::open_in_memory().expect("store");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("save");
+    let engine = StoreQueryEngine::new(&store);
+    let response = engine.dead_symbols(2_000).expect("dead");
+    let unwired = response
+        .unwired_candidates
+        .as_ref()
+        .expect("unwired_candidates present");
+
+    assert!(
+        !unwired.iter().any(|p| p == "util.go"),
+        "root Go file imported via root module must not be unwired: {unwired:?}"
+    );
+    assert!(
+        unwired.iter().any(|p| p == "src/stranded_mod.py"),
+        "vendored dynamic import must not clear stranded production file: {unwired:?}"
+    );
+}

@@ -1969,7 +1969,18 @@ impl StackedStore {
     pub fn dead_clusters_dropped_reason(&self) -> Option<String> {
         let delta = self.delta_files_summary()?;
         Some(format!(
-            "abandoned-cycle clusters are not reported over this lane: the base's cluster scan cannot see the stacked delta, which {delta}; run `devmap build` for the cluster list"
+            "abandoned-cycle clusters and unreachable files are not reported over this lane: the base's component scan cannot see the stacked delta, which {delta}; run `devmap build` for the cluster and unreachable-file lists"
+        ))
+    }
+
+    /// Why the base's unwired-file scan is not reported over this lane, or
+    /// `None` when the delta changes nothing. The scan is a whole-graph pass
+    /// over the base; a delta that adds or removes imports or files makes the
+    /// base's unwired list stale, so it is dropped rather than passed through.
+    pub fn unwired_dropped_reason(&self) -> Option<String> {
+        let delta = self.delta_files_summary()?;
+        Some(format!(
+            "unwired candidates are not reported over this lane: the base's unwired scan cannot see the stacked delta, which {delta}; run `devmap build` for the unwired-file list"
         ))
     }
 
@@ -2959,11 +2970,20 @@ impl StackedStore {
         limit: usize,
         cancel: &crate::cancel::Cancel,
     ) -> Result<Option<DeadPage>> {
+        self.dead_page_filtered(limit, None, cancel)
+    }
+
+    pub fn dead_page_filtered(
+        &self,
+        limit: usize,
+        filter: Option<&devmap_store::DeadFilter>,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<DeadPage>> {
         if !self.has_delta_changes() {
-            return Ok(self.base.dead_page(limit)?);
+            return Ok(self.base.dead_page_filtered(limit, filter)?);
         }
         let fetch = limit.saturating_add(self.overlay.modified_files.len() * 8 + 64);
-        let Some(mut page) = self.base.dead_page(fetch)? else {
+        let Some(mut page) = self.base.dead_page_filtered(fetch, filter)? else {
             return Ok(None);
         };
         let edges_opt = self.generation_edges_with_id(cancel)?.map(|(_, idx)| idx);

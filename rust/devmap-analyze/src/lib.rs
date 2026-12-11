@@ -16,6 +16,7 @@ pub mod record_identity;
 pub mod resolution_rate;
 pub mod scoping;
 pub mod traversal;
+pub mod unwired;
 
 pub use scoping::*;
 
@@ -48,6 +49,7 @@ pub use model::*;
 pub use pdg::*;
 pub use resolution_rate::{resolution_rate, LanguageResolution, Permille, ResolutionRate};
 pub use traversal::*;
+pub use unwired::{unwired_candidates, UnwiredExcluded, UnwiredScan};
 
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
@@ -187,6 +189,10 @@ pub fn analyze_with_discovery(
             }
             scan
         },
+        unwired: Some(crate::unwired::unwired_candidates(
+            extractions,
+            &resolution.edges,
+        )),
     }
 }
 

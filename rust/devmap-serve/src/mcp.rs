@@ -1738,10 +1738,28 @@ cannot see a subsystem whose functions only call each other; `dead_clusters` is 
 pass that can — groups of symbols reached by nothing outside the group. An empty \
 `dead_clusters` is a finding (the pass ran and found none); an absent one means it was not \
 measured, and `dead_clusters_incomplete` says why when the pass refused. \
-`dead_clusters_truncated` counts clusters the producer's cap left out. Always pass `repo_path`.",
+`dead_clusters_truncated` counts clusters the producer's cap left out. `unreachable_files` lists \
+files wholly inside abandoned cycles (present alongside `dead_clusters`, absent when refused or \
+not measured). `unwired_candidates` lists production code files with no inbound production wiring, \
+with `unwired_excluded` reporting how many files each gate excluded and `unwired_incomplete` \
+explaining when the unwired scan is absent or dropped on a dirty stacked worktree. Pass `path`, \
+`language`, `kind` (or `paths`, `languages`, `kinds`) and `min_confidence` to filter results. \
+Always pass `repo_path`.",
             json!({
                 "type": "object",
-                "properties": {"budget": budget_prop(2000)},
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
+                    "paths": scope_paths_prop("the dead-code query"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("the dead-code query"),
+                    "kind": singular_filter_prop(
+                        "One symbol kind, ignoring case. Same as a single entry of kinds."),
+                    "kinds": scope_kinds_prop(),
+                    "min_confidence": confidence_prop()
+                },
                 "additionalProperties": false
             }),
         ),
@@ -2301,6 +2319,37 @@ Candidate list to verify, not a delete list.",
                         "description": "Why `dead_clusters` is absent when the pass ran and \
         refused — a graph too large to walk. Never read an absent `dead_clusters` as 'no abandoned \
         subsystems'."}),
+                );
+                properties.insert(
+                    "unreachable_files".into(),
+                    json!({"type": "array",
+                        "items": {"type": "string"},
+                        "description": "Files whose every declared symbol sits in a dead cluster. \
+        Empty means the component pass ran and found none; absent means the pass did not run, \
+        refused, or was dropped on a dirty stacked worktree."}),
+                );
+                properties.insert(
+                    "unwired_candidates".into(),
+                    json!({"type": "array",
+                        "items": {"type": "string"},
+                        "description": "Production code files with no inbound production wiring. \
+        Empty means the unwired scan ran and found none; absent means it was not recorded or was \
+        dropped on a dirty stacked worktree (see `unwired_incomplete`)."}),
+                );
+                properties.insert(
+                    "unwired_excluded".into(),
+                    json!({"type": "object",
+                        "description": "Exclusion coverage counts for `unwired_candidates`: \
+        `excluded_coverage_loss`, `excluded_import_blind`, `excluded_import_blind_paths`, \
+        `excluded_not_code`, `excluded_not_code_reasons`, `excluded_exempt`, and \
+        `excluded_directory_unit`."}),
+                );
+                properties.insert(
+                    "unwired_incomplete".into(),
+                    json!({"type": "string",
+                        "description": "Why `unwired_candidates` is absent (generation predates \
+        persisted unwired scans, or dropped on a dirty stacked worktree). Never read an absent \
+        `unwired_candidates` as 'nothing is unwired'."}),
                 );
             }
             schema
@@ -3056,7 +3105,7 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
 
     // Singular aliases fold after the schema check, which has to see them as
     // declared properties, and before serde, which only knows the plural lists.
-    if matches!(cmd, "search" | "explore") {
+    if matches!(cmd, "search" | "explore" | "dead") {
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
