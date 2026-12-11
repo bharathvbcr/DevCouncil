@@ -18,7 +18,7 @@
 //! either sets `capped = true` and records a diagnostic rather than truncating
 //! silently.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use tree_sitter::Node;
@@ -72,6 +72,10 @@ struct PyFactsCollector<'a> {
     /// Per-scope binding site counts (including imports, parameters,
     /// assignments, loops, etc.) used to emit `multi_bound_locals`.
     binding_counts: BTreeMap<(String, String), usize>,
+    /// `(scope, name)` pairs an import has bound so far in source order, so a
+    /// later `global`/`nonlocal` of the name counts as rebinding that import
+    /// while an earlier one only redirects where the import binds.
+    imported: BTreeSet<(String, String)>,
 }
 
 impl<'a> PyFactsCollector<'a> {
@@ -85,6 +89,7 @@ impl<'a> PyFactsCollector<'a> {
             facts: PythonFacts::default(),
             diagnostics: Vec::new(),
             binding_counts: BTreeMap::new(),
+            imported: BTreeSet::new(),
         }
     }
 
@@ -142,6 +147,21 @@ impl<'a> PyFactsCollector<'a> {
             .map(|sym| sym.qualified_name.clone())
     }
 
+    /// Count a binding site of `name` in `scope` without recording it as a
+    /// non-import rebinding.
+    fn note_binding_site(&mut self, scope: Option<&str>, name: &str) {
+        let Some(scope) = scope else {
+            return;
+        };
+        if name.is_empty() || !is_plain_ident(name) {
+            return;
+        }
+        *self
+            .binding_counts
+            .entry((scope.to_string(), name.to_string()))
+            .or_insert(0) += 1;
+    }
+
     fn note_binding(&mut self, scope: Option<&str>, name: &str, is_import: bool) {
         let Some(scope) = scope else {
             return;
@@ -150,8 +170,10 @@ impl<'a> PyFactsCollector<'a> {
             return;
         }
         let key = (scope.to_string(), name.to_string());
-        *self.binding_counts.entry(key).or_insert(0) += 1;
-        if !is_import {
+        *self.binding_counts.entry(key.clone()).or_insert(0) += 1;
+        if is_import {
+            self.imported.insert(key);
+        } else {
             self.facts.local_rebindings.push(PyLocalRebind {
                 scope: scope.to_string(),
                 name: name.to_string(),
@@ -246,7 +268,19 @@ impl<'a> PyFactsCollector<'a> {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     if child.kind() == "identifier" {
-                        self.note_binding(scope, self.text(child), false);
+                        let name = self.text(child);
+                        // `import x` then `global x` rebinds the import, but
+                        // `global x` then `import x` makes the import bind the
+                        // outer name: the scope still reads what it imported.
+                        // Either way it is a binding site of the name.
+                        let before_import = scope.is_some_and(|s| {
+                            !self.imported.contains(&(s.to_string(), name.to_string()))
+                        });
+                        if before_import {
+                            self.note_binding_site(scope, name);
+                        } else {
+                            self.note_binding(scope, name, false);
+                        }
                     }
                 }
             }
