@@ -1652,6 +1652,84 @@ impl Store {
         Self::dead_symbols_in(&snapshot, gen)
     }
 
+    /// Bounded, non-exempt dead-symbol lookup for a single repository-relative
+    /// file path in the latest generation.
+    ///
+    /// Used by latency-sensitive hooks (`PostToolUse`) to surface local dead
+    /// symbols for an edited file without scanning the full repository.
+    pub fn dead_symbols_for_file(&self, path: &str, limit: usize) -> Result<Vec<DeadSymbolReport>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
+                    evidence_sites, evidence_path, evidence_byte
+             FROM generation_dead_symbols
+             WHERE generation_id = ?1
+               AND file_path = ?2
+               AND is_exempt = 0
+             ORDER BY confidence DESC, symbol_name, ordinal
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![gen, path, limit as i64], |row| {
+            Ok(DeadSymbolReport {
+                symbol_name: row.get(0)?,
+                file_path: row.get(1)?,
+                confidence: row.get(2)?,
+                is_exempt: row.get::<_, i64>(3)? != 0,
+                exemption_reason: row.get(4)?,
+                evidence: dead_evidence_from(row, 5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Lightweight single-file check for whether any other file in the latest
+    /// generation has an inbound edge at or above `min_confidence` targeting
+    /// `path` (or, for Go files, targeting the file's synthetic `package:<dir>/`
+    /// node). Returns `Ok(None)` if `path` is not indexed in the latest
+    /// generation.
+    pub fn file_has_local_importer(&self, path: &str, min_confidence: f32) -> Result<Option<bool>> {
+        let min_confidence = checked_min_confidence(min_confidence)?;
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let Some(file) = Self::file_in(&snapshot, gen, path)? else {
+            return Ok(None);
+        };
+        if Self::inbound_edge_count_in(&snapshot, gen, path, min_confidence)? > 0 {
+            return Ok(Some(true));
+        }
+        if file.language == "go" {
+            let dir = match path.rsplit_once('/') {
+                Some((d, _)) => d,
+                None => "",
+            };
+            let prefix = format!("package:{dir}/%");
+            let pkg_count: i64 = snapshot.query_row(
+                "SELECT COUNT(*)
+                 FROM generation_edges e
+                 JOIN paths sp ON sp.id = e.source_file_id
+                 JOIN paths tp ON tp.id = e.target_file_id
+                 WHERE e.generation_id = ?1
+                   AND tp.path LIKE ?2
+                   AND sp.path <> ?3
+                   AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?4 * 1000) AS INTEGER)",
+                params![gen, prefix, path, min_confidence],
+                |row| row.get(0),
+            )?;
+            if pkg_count > 0 {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
+
     /// Every dead-symbol row of a generation, exempt ones included.
     ///
     /// Deliberately unbounded and unfiltered: its callers compare whole
