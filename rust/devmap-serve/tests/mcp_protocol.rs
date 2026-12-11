@@ -77,7 +77,7 @@ fn every_declared_tool_maps_to_a_command() {
     let specs = tool_specs();
     assert_eq!(
         specs.len(),
-        24,
+        25,
         "the tool surface changed; update this count"
     );
     for spec in &specs {
@@ -87,6 +87,7 @@ fn every_declared_tool_maps_to_a_command() {
         // claim this test makes.
         let arguments = match name {
             "devmap_status" | "devmap_dead_symbols" | "devmap_clones" => json!({}),
+            "devmap_diagnostics" => json!({"check": "dead_symbols"}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_ask" | "devmap_ask_evidence" => json!({"query": "cache freshness"}),
             "devmap_skeleton" => json!({"file": "core.py"}),

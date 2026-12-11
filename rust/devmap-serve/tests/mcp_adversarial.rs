@@ -360,6 +360,7 @@ async fn every_published_default_is_the_default_that_is_applied() {
         // attributable to the defaulted field and not to a missing required one.
         let base = match tool.as_str() {
             "devmap_status" | "devmap_dead_symbols" | "devmap_clones" => json!({}),
+            "devmap_diagnostics" => json!({"check": "dead_symbols"}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_dependencies" | "devmap_impact" => json!({"target": "core.py"}),
             "devmap_trace" => json!({"from": "helper"}),
