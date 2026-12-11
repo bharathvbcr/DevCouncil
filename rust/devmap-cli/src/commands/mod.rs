@@ -17,6 +17,7 @@ pub(crate) mod clones;
 pub(crate) mod cypher;
 pub(crate) mod dead;
 pub(crate) mod deps;
+pub(crate) mod diff_check;
 pub(crate) mod doc_drift;
 pub(crate) mod doctor;
 pub(crate) mod explore;
@@ -110,6 +111,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Skeleton(args) => skeleton::run(cli, args),
         Commands::Suspects(args) => suspects::run(cli, args),
         Commands::Blast(args) => blast::run(cli, args),
+        Commands::DiffCheck(args) => diff_check::run(cli, args),
         Commands::Explore(args) => explore::run(cli, args),
         Commands::Literals(args) => literals::run(cli, args),
         Commands::DocDrift(args) => doc_drift::run(cli, args),

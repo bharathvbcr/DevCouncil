@@ -516,6 +516,8 @@ pub(crate) enum Commands {
     /// break. This command needs a committed post-image so the basis is a real
     /// blob rather than a worktree read that nothing can be compared against.
     Blast(commands::blast::Args),
+    /// Range-level breaking-change check over `<since>..HEAD` in one store session.
+    DiffCheck(commands::diff_check::Args),
     /// Definitions matching a query, with source, callers, callees and a
     /// layered blast radius — the whole neighbourhood in one invocation.
     ///
@@ -888,6 +890,25 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             check_depth(*depth as usize)
         }
+        Commands::DiffCheck(commands::diff_check::Args {
+            since,
+            head: _,
+            min_confidence,
+            max_files: _,
+            max_file_bytes: _,
+        }) => {
+            if since.trim().is_empty() {
+                return Err(
+                    "--since must name a revision: an empty one asks about the whole \
+                     history rather than a change"
+                        .to_string(),
+                );
+            }
+            if !min_confidence.is_finite() || *min_confidence < 0.0 || *min_confidence > 1.0 {
+                return Err("--min-confidence must be a finite number in [0.0, 1.0]".to_string());
+            }
+            Ok(())
+        }
         Commands::Blast(commands::blast::Args {
             since,
             at,
@@ -1120,6 +1141,7 @@ impl Commands {
             Commands::Skeleton(_) => "skeleton",
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
+            Commands::DiffCheck(_) => "diff_check",
             Commands::Explore(_) => "explore",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc_drift",

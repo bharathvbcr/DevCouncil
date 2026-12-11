@@ -263,25 +263,31 @@ Exit codes:
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast on mergeBase..headSHA.
+	// Run DevMap build (if requested) + blast + diff-check on mergeBase..headSHA.
 	var blast *devmap.Blast
 	var blastErr error
+	var diffCheck *devmap.DiffCheck
+	var diffCheckErr error
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
+		diffCheckErr = rangeGitErr
 	} else {
 		dmBin, dmErr := resolvePRGateDevmap(root, devmapFlag)
 		if dmErr != nil {
 			blastErr = dmErr
+			diffCheckErr = dmErr
 		} else {
 			dm := devmap.New(dmBin, root)
 			dm.Timeout = timeout
 			if buildIndex {
 				if _, buildErr := dm.Build(ctx, timeout); buildErr != nil {
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
+					diffCheckErr = blastErr
 				}
 			}
 			if blastErr == nil {
 				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
+				diffCheck, diffCheckErr = dm.DiffCheck(ctx, mergeBaseSHA)
 			}
 		}
 	}
@@ -294,6 +300,8 @@ Exit codes:
 		Range:        rangeRes,
 		Blast:        blast,
 		BlastErr:     blastErr,
+		DiffCheck:    diffCheck,
+		DiffCheckErr: diffCheckErr,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

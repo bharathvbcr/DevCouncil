@@ -14,6 +14,7 @@ pub mod cancel;
 pub mod cas;
 pub mod code_graph;
 pub mod cypher;
+pub mod diff_check;
 pub mod digest;
 pub mod doc_drift;
 pub mod engine;
@@ -67,6 +68,10 @@ pub use code_graph::{
     generate_code_graph_encodings, generate_code_graph_json, write_code_graph_atomically,
     write_verbose_code_graph_atomically, CODE_GRAPH_COMPACT_ENCODING, CODE_GRAPH_EXPORT_MAX_BYTES,
     CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS, EDGE_KIND_LABELS,
+};
+pub use diff_check::{
+    diff_check_store, is_diff_check_eligible, DiffCheckDegraded, DiffCheckFinding,
+    DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,
 };
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{
