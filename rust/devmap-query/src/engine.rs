@@ -1,4 +1,3 @@
-use devmap_analyze::clones::group_clones;
 use devmap_analyze::traversal::{traverse_graph_indexed, TraversalLimits, TraversalStop};
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
@@ -2681,7 +2680,37 @@ impl<'a> StoreQueryEngine<'a> {
         min_nodes: u32,
         under: Option<&str>,
     ) -> anyhow::Result<CloneReport> {
+        self.clones_with_options(
+            token_budget,
+            &CloneQueryOptions {
+                kind,
+                min_nodes,
+                under,
+                ..CloneQueryOptions::default()
+            },
+        )
+    }
+
+    /// Query duplicate and near-duplicate code groups with test-file filtering,
+    /// cross-file filtering, Type-3 similarity floor, and symbol/block
+    /// granularity controls.
+    pub fn clones_with_options(
+        &self,
+        token_budget: u32,
+        options: &CloneQueryOptions<'_>,
+    ) -> anyhow::Result<CloneReport> {
         self.exit(|| {
+            if !options.min_similarity.is_finite()
+                || options.min_similarity <= 0.0
+                || options.min_similarity > 1.0
+            {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: format!(
+                        "clone min_similarity must be a finite number in (0.0, 1.0], got {}",
+                        options.min_similarity
+                    ),
+                }));
+            }
             if self.store.latest_generation_id()?.is_none() {
                 return Ok(CloneReport {
                     groups: unavailable_response(ResolutionAvailability::Unavailable {
@@ -2694,13 +2723,30 @@ impl<'a> StoreQueryEngine<'a> {
             // Both the candidate read and the grouping cover every signed symbol of
             // the generation before the budget cuts anything.
             self.cancel.check()?;
-            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
+            let (mut candidates, unsigned) = if let Some(stacked) = self.stacked {
                 stacked.latest_clone_candidates()?
             } else {
                 self.store.latest_clone_candidates()?
             };
+            if matches!(
+                options.granularity,
+                devmap_analyze::CloneGranularity::Blocks | devmap_analyze::CloneGranularity::All
+            ) {
+                self.cancel.check()?;
+                let blocks = if let Some(stacked) = self.stacked {
+                    stacked.latest_clone_block_candidates()?
+                } else {
+                    self.store.latest_clone_block_candidates()?
+                };
+                candidates.extend(blocks);
+            }
+            if !options.include_tests {
+                candidates.retain(|candidate| {
+                    !devmap_extract::languages::is_test_path(&candidate.file_path)
+                });
+            }
             self.cancel.check()?;
-            let under = match under {
+            let under = match options.under {
                 None => None,
                 Some(raw) => {
                     let root = self.latest_repo_root()?;
@@ -2729,24 +2775,27 @@ impl<'a> StoreQueryEngine<'a> {
                     Some(scope)
                 }
             };
-            let summary = group_clones(&candidates, unsigned);
-            let touched = under
-                .as_deref()
-                .map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
+            let include_near =
+                options.kind.is_none() || options.kind == Some(devmap_analyze::CloneKind::Near);
+            let summary = devmap_analyze::group_clones_with_options(
+                &candidates,
+                unsigned,
+                devmap_analyze::CloneGroupOptions {
+                    min_similarity: options.min_similarity,
+                    include_near,
+                    cross_file_only: options.cross_file_only,
+                    under: under.as_deref(),
+                },
+            );
             let matching: Vec<_> = summary
                 .groups
                 .into_iter()
-                .filter(|group| kind.is_none_or(|wanted| group.kind == wanted))
-                .filter(|group| group.min_nodes >= min_nodes)
-                .filter(|group| {
-                    touched
-                        .as_ref()
-                        .is_none_or(|(exact, structural)| match group.kind {
-                            devmap_analyze::CloneKind::Exact => exact.contains(&group.signature),
-                            devmap_analyze::CloneKind::Structural => {
-                                structural.contains(&group.signature)
-                            }
-                        })
+                .filter(|group| options.kind.is_none_or(|wanted| group.kind == wanted))
+                .filter(|group| group.min_nodes >= options.min_nodes)
+                .filter(|group| match options.granularity {
+                    devmap_analyze::CloneGranularity::Symbols => !group.is_block,
+                    devmap_analyze::CloneGranularity::Blocks => group.is_block,
+                    devmap_analyze::CloneGranularity::All => true,
                 })
                 .collect();
             Ok(CloneReport {
@@ -4210,6 +4259,32 @@ fn parse_status_name(outcome: &ParseOutcome) -> &'static str {
     }
 }
 
+/// Options for [`StoreQueryEngine::clones_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct CloneQueryOptions<'a> {
+    pub kind: Option<devmap_analyze::CloneKind>,
+    pub min_nodes: u32,
+    pub under: Option<&'a str>,
+    pub include_tests: bool,
+    pub cross_file_only: bool,
+    pub min_similarity: f32,
+    pub granularity: devmap_analyze::CloneGranularity,
+}
+
+impl Default for CloneQueryOptions<'_> {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            min_nodes: 0,
+            under: None,
+            include_tests: false,
+            cross_file_only: false,
+            min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+            granularity: devmap_analyze::CloneGranularity::Symbols,
+        }
+    }
+}
+
 /// Parse a clone kind from a caller-supplied string.
 ///
 /// `None` for an unrecognised name rather than a default, so a caller can
@@ -4218,6 +4293,17 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
     match name {
         "exact" => Some(devmap_analyze::CloneKind::Exact),
         "structural" => Some(devmap_analyze::CloneKind::Structural),
+        "near" => Some(devmap_analyze::CloneKind::Near),
+        _ => None,
+    }
+}
+
+/// Parse a clone granularity from a caller-supplied string.
+pub fn parse_clone_granularity(name: &str) -> Option<devmap_analyze::CloneGranularity> {
+    match name {
+        "symbols" => Some(devmap_analyze::CloneGranularity::Symbols),
+        "blocks" => Some(devmap_analyze::CloneGranularity::Blocks),
+        "all" => Some(devmap_analyze::CloneGranularity::All),
         _ => None,
     }
 }

@@ -3124,6 +3124,9 @@ impl StackedStore {
                             exact: sig.exact,
                             structural: sig.structural,
                             nodes: sig.nodes,
+                            sketch: sig.sketch,
+                            is_block: false,
+                            block_kind: None,
                         });
                     } else {
                         unsigned += 1;
@@ -3132,6 +3135,42 @@ impl StackedStore {
             }
         }
         Ok((candidates, unsigned))
+    }
+
+    pub fn latest_clone_block_candidates(&self) -> Result<Vec<devmap_analyze::CloneCandidate>> {
+        let mut candidates = self.base.latest_clone_block_candidates()?;
+        if !self.has_delta_changes() {
+            return Ok(candidates);
+        }
+        candidates.retain(|cand| {
+            let p = Path::new(&cand.file_path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self.overlay.is_symbol_tombstoned(&cand.qualified_name)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            if let Some(ext) = self.overlay.added_extractions.get(path) {
+                for block in &ext.clone_blocks {
+                    candidates.push(devmap_analyze::CloneCandidate {
+                        file_path: path.clone(),
+                        symbol_name: block.owner_name.clone(),
+                        qualified_name: block.owner_qualified_name.clone(),
+                        span_start: block.span.start_byte,
+                        span_end: block.span.end_byte,
+                        kind: devmap_extract::model::SymbolKind::Function,
+                        exact: block.exact,
+                        structural: block.structural,
+                        nodes: block.nodes,
+                        sketch: block.sketch,
+                        is_block: true,
+                        block_kind: Some(block.block_kind.clone()),
+                    });
+                }
+            }
+        }
+        Ok(candidates)
     }
 
     pub fn search_literals(

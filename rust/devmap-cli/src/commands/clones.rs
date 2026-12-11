@@ -8,8 +8,8 @@ use crate::output::{emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDG
 pub(crate) struct Args {
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
-    /// Report only one kind. Both are reported by default.
-    #[arg(long, value_parser = ["exact", "structural"])]
+    /// Report only one kind. All kinds are reported by default.
+    #[arg(long, value_parser = ["exact", "structural", "near"])]
     pub(crate) kind: Option<String>,
     /// Drop groups whose smallest body is under this many parse nodes.
     /// Raises the floor for this query only; it cannot lower it below the
@@ -21,6 +21,18 @@ pub(crate) struct Args {
     /// elsewhere is shown.
     #[arg(long)]
     pub(crate) path: Option<String>,
+    /// Include test files and test fixtures (excluded by default).
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_tests: bool,
+    /// Keep only clone groups whose members span at least two distinct files.
+    #[arg(long, default_value_t = false)]
+    pub(crate) cross_file_only: bool,
+    /// Minimum AST shingle Jaccard similarity in (0.0, 1.0] for `near` clones.
+    #[arg(long, default_value_t = devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)]
+    pub(crate) min_similarity: f32,
+    /// Clone granularity: whole symbols, sub-function AST blocks, or both.
+    #[arg(long, value_parser = ["symbols", "blocks", "all"], default_value = "symbols")]
+    pub(crate) granularity: String,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -29,16 +41,28 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         kind,
         min_nodes,
         path,
+        include_tests,
+        cross_file_only,
+        min_similarity,
+        granularity,
     } = args;
     // `--path` is checked by the engine (`devmap_query::clone_path_scope`),
     // which also knows the indexed root an absolute path must lie under.
     let store = open_for_read(cli)?;
-    // `value_parser` has already rejected anything but the two names,
-    // so a `None` here can only be "no filter requested".
+    // `value_parser` has already rejected anything outside the allowed names.
     let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-    let report = store
-        .engine()
-        .clones(*budget, wanted, *min_nodes, path.as_deref())?;
+    let gran = devmap_query::parse_clone_granularity(granularity)
+        .unwrap_or(devmap_analyze::CloneGranularity::Symbols);
+    let options = devmap_query::CloneQueryOptions {
+        kind: wanted,
+        min_nodes: *min_nodes,
+        under: path.as_deref(),
+        include_tests: *include_tests,
+        cross_file_only: *cross_file_only,
+        min_similarity: *min_similarity,
+        granularity: gran,
+    };
+    let report = store.engine().clones_with_options(*budget, &options)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -57,20 +81,42 @@ fn emit_clones(report: &devmap_query::CloneReport) {
         let kind = match group.kind {
             devmap_analyze::CloneKind::Exact => "exact",
             devmap_analyze::CloneKind::Structural => "structural",
+            devmap_analyze::CloneKind::Near => "near",
         };
-        outln!(
-            "{kind}  {} members  {} nodes  #{:016x}",
-            group.members.len(),
-            group.min_nodes,
-            group.signature
-        );
-        for member in &group.members {
+        let scope = if group.is_block { " [block]" } else { "" };
+        if let Some(sim) = group.similarity {
             outln!(
-                "    {}:{}  {}",
-                member.file_path,
-                member.span_start,
-                member.symbol_name
+                "{kind}{scope}  {} members  {} nodes  {:.0}% sim  #{:016x}",
+                group.members.len(),
+                group.min_nodes,
+                sim * 100.0,
+                group.signature
             );
+        } else {
+            outln!(
+                "{kind}{scope}  {} members  {} nodes  #{:016x}",
+                group.members.len(),
+                group.min_nodes,
+                group.signature
+            );
+        }
+        for member in &group.members {
+            if let Some(block_kind) = member.block_kind.as_deref() {
+                outln!(
+                    "    {}:{}..{}  {} ({block_kind})",
+                    member.file_path,
+                    member.span_start,
+                    member.span_end,
+                    member.symbol_name
+                );
+            } else {
+                outln!(
+                    "    {}:{}  {}",
+                    member.file_path,
+                    member.span_start,
+                    member.symbol_name
+                );
+            }
         }
         if group.members_omitted > 0 {
             outln!("    ... {} more members not listed", group.members_omitted);

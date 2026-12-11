@@ -1696,7 +1696,7 @@ impl Store {
         };
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
-                    n.body_exact, n.body_structural, n.body_nodes
+                    n.body_exact, n.body_structural, n.body_nodes, n.body_sketch
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
@@ -1716,13 +1716,14 @@ impl Store {
                 row.get::<_, Option<i64>>(6)?,
                 row.get::<_, Option<i64>>(7)?,
                 row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<Vec<u8>>>(9)?,
             ))
         })?;
 
         let mut candidates = Vec::new();
         let mut unsigned = 0usize;
         for row in rows {
-            let (path, name, qn, kind, start, end, exact, structural, nodes) = row?;
+            let (path, name, qn, kind, start, end, exact, structural, nodes, sketch_blob) = row?;
             // All three or none. A row missing any part carries no usable
             // signature, and half a signature must not be grouped on.
             let (Some(exact), Some(structural), Some(nodes)) = (exact, structural, nodes) else {
@@ -1748,9 +1749,80 @@ impl Store {
                 exact: exact as u64,
                 structural: structural as u64,
                 nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
+                sketch: decode_sketch(sketch_blob),
+                is_block: false,
+                block_kind: None,
             });
         }
         Ok((candidates, unsigned))
+    }
+
+    /// Reads every compound sub-function AST block signature of the latest
+    /// generation from `payload_clone_blocks`. Available in read-only builds
+    /// without the `parse` feature.
+    pub fn latest_clone_block_candidates(&self) -> Result<Vec<CloneCandidate>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
+                    b.span_start, b.span_end, b.body_exact, b.body_structural,
+                    b.body_nodes, b.body_sketch
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_clone_blocks b ON b.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY r.row_id, b.ord_in_file",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<Vec<u8>>>(9)?,
+            ))
+        })?;
+
+        let mut candidates = Vec::new();
+        for row in rows {
+            let (
+                path,
+                owner_name,
+                owner_qn,
+                block_kind,
+                start,
+                end,
+                exact,
+                structural,
+                nodes,
+                sketch_blob,
+            ) = row?;
+            let (span_start, span_end) = checked_span(&path, &owner_name, start, end)?;
+            candidates.push(CloneCandidate {
+                file_path: path,
+                symbol_name: owner_name,
+                qualified_name: owner_qn,
+                span_start,
+                span_end,
+                kind: SymbolKind::Function,
+                exact: exact as u64,
+                structural: structural as u64,
+                nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
+                sketch: decode_sketch(sketch_blob),
+                is_block: true,
+                block_kind: Some(block_kind),
+            });
+        }
+        Ok(candidates)
     }
 
     /// Count dead-symbol rows whose persisted confidence is at least `min`
@@ -1979,4 +2051,19 @@ fn dead_evidence_from(
             .and_then(|byte| u32::try_from(byte).ok()),
         first_line: None,
     }))
+}
+
+fn decode_sketch(
+    blob: Option<Vec<u8>>,
+) -> Option<[u32; devmap_extract::model::SHINGLE_SKETCH_LEN]> {
+    let bytes = blob?;
+    let expected = devmap_extract::model::SHINGLE_SKETCH_LEN * 4;
+    if bytes.len() != expected {
+        return None;
+    }
+    let mut out = [0u32; devmap_extract::model::SHINGLE_SKETCH_LEN];
+    for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *slot = u32::from_le_bytes(*chunk);
+    }
+    Some(out)
 }

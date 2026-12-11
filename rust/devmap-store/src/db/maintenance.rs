@@ -587,6 +587,8 @@ impl Store {
             .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
+        tx.prepare_cached("DELETE FROM payload_clone_blocks WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         Ok(fts)

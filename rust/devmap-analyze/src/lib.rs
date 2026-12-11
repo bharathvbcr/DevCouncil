@@ -20,8 +20,10 @@ pub mod traversal;
 pub use scoping::*;
 
 pub use clones::{
-    candidates_from_extractions, clone_coverage, clone_signatures_under, group_clones,
-    path_is_under, CloneCandidate, CloneCoverage, CloneGroup, CloneKind, CloneMember, CloneSummary,
+    block_candidates_from_extractions, candidates_from_extractions, clone_coverage,
+    clone_signatures_under, group_clones, group_clones_with_options, path_is_under, CloneCandidate,
+    CloneCoverage, CloneGranularity, CloneGroup, CloneGroupOptions, CloneKind, CloneMember,
+    CloneSummary, DEFAULT_NEAR_MIN_SIMILARITY,
 };
 pub use clustering::{detect_communities, CommunityDetection};
 pub use dead_clusters::{

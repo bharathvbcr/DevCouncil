@@ -957,7 +957,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+/// v110 isolates declaration bodies when computing `body_signature`, switches
+/// to delimited structure-preserving AST hashing with compact shingle MinHash
+/// sketches, and extracts compound sub-function `clone_blocks`. A v109 payload
+/// hashed full declaration nodes (leaking symbol names into `exact`) and
+/// carries neither shingle sketches nor sub-function clone blocks.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

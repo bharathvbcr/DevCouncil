@@ -1762,13 +1762,13 @@ and a path the index does not contain are different envelopes (`presence`: `inde
             }),
         ),
         "clones" => (
-            "Duplicate and structurally similar code groups.",
+            "Duplicate, structurally similar, and near-duplicate code groups across symbols and sub-function AST blocks.",
             json!({
                 "type": "object",
                 "properties": {
                     "budget": budget_prop(2000),
-                    "kind": {"type": "string", "enum": ["exact", "structural"],
-                        "description": "Restrict to one clone kind. Omit for both."},
+                    "kind": {"type": "string", "enum": ["exact", "structural", "near"],
+                        "description": "Restrict to one clone kind. Omit for all."},
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Ignore groups whose members are smaller than this AST node count."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
@@ -1776,7 +1776,16 @@ and a path the index does not contain are different envelopes (`presence`: `inde
 indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each \
 with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
 whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
-under."}
+under."},
+                    "include_tests": {"type": "boolean", "default": false,
+                        "description": "Include test files and test fixtures (excluded by default)."},
+                    "cross_file_only": {"type": "boolean", "default": false,
+                        "description": "Return only clone groups whose members span at least two distinct files."},
+                    "min_similarity": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0,
+                        "default": devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+                        "description": "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for Type-3 `near` clone groups."},
+                    "granularity": {"type": "string", "enum": ["symbols", "blocks", "all"], "default": "symbols",
+                        "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`)."}
                 },
                 "additionalProperties": false
             }),

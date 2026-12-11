@@ -2952,6 +2952,23 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_exact",
             "body_structural",
             "body_nodes",
+            "body_sketch",
+        ],
+    ),
+    (
+        "payload_clone_blocks",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "owner_name",
+            "owner_qualified_name",
+            "block_kind",
+            "span_start",
+            "span_end",
+            "body_exact",
+            "body_structural",
+            "body_nodes",
+            "body_sketch",
         ],
     ),
     (

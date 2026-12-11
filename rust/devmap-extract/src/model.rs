@@ -1000,6 +1000,13 @@ impl ExtractedSymbol {
     }
 }
 
+/// Number of MinHash values stored in a compact AST shingle sketch.
+///
+/// 32 `u32` values (128 bytes) partition into 8 LSH bands of 4 rows each,
+/// giving >98% recall at Jaccard >= 0.80 with <0.1% false candidate rate for
+/// unrelated bodies.
+pub const SHINGLE_SKETCH_LEN: usize = 32;
+
 /// Two hashes of one symbol body, from [`crate::clonesig`].
 ///
 /// Kept in the model rather than beside the walk that computes it so the query
@@ -1014,6 +1021,33 @@ pub struct BodySignature {
     /// Non-comment nodes hashed. The weight behind a match — a 500-node
     /// collision is evidence, a 24-node one is a coincidence waiting to happen.
     pub nodes: u32,
+    /// Compact AST shingle MinHash sketch for Type-3 near-clone LSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
+}
+
+/// An eligible compound sub-function AST block (loop, conditional, match arm,
+/// try/catch, or statement block) extracted from a `Function` or `Method` body
+/// for sub-function clone detection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedCloneBlock {
+    /// Bare name of the owning function or method.
+    pub owner_name: String,
+    /// Qualified name of the owning function or method.
+    pub owner_qualified_name: String,
+    /// Grammar node kind of the compound block (e.g. `for_statement`, `if_statement`).
+    pub block_kind: String,
+    /// Byte span of the block in the source file.
+    pub span: Span,
+    /// Delimited exact hash (Type-1).
+    pub exact: u64,
+    /// Delimited structural hash (Type-2).
+    pub structural: u64,
+    /// Non-comment AST node count.
+    pub nodes: u32,
+    /// Compact AST shingle MinHash sketch for Type-3 near-clone LSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2418,6 +2452,10 @@ pub struct Extraction {
     /// assume the file has zero `using` directives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csharp_using_extracted: bool,
+    /// Eligible compound sub-function AST blocks extracted from `Function` and
+    /// `Method` bodies for sub-function clone detection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clone_blocks: Vec<ExtractedCloneBlock>,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
