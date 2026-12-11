@@ -1402,6 +1402,10 @@ pub struct DeadPage {
     /// `json_extract` rather than folded into `AnalysisDisclosure`, which is
     /// parsed on many query paths that have no use for it.
     pub dead_clusters: Option<DeadClusterScan>,
+    /// Unwired source files and exclusion coverage counts for the same
+    /// generation, or `None` when the generation predates the pass or its
+    /// analysis could not be read.
+    pub unwired: Option<devmap_analyze::UnwiredScan>,
     /// Non-exempt rows, ranked, at most the requested limit.
     pub rows: Vec<DeadSymbolReport>,
     /// Every non-exempt row in this generation, independent of the limit.
@@ -1419,6 +1423,25 @@ pub struct DeadPage {
     /// disclosure from one generation beside findings from another describes
     /// neither.
     pub excluded: devmap_analyze::model::ExcludedPopulation,
+}
+
+/// Optional filters applied inside SQL when querying dead symbols, and to
+/// `unreachable_files` / `unwired_candidates` (via `paths` and `languages`).
+#[derive(Debug, Clone, Default)]
+pub struct DeadFilter {
+    pub paths: Vec<String>,
+    pub languages: Vec<String>,
+    pub kinds: Vec<String>,
+    pub min_confidence: f32,
+}
+
+impl DeadFilter {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+            && self.languages.is_empty()
+            && self.kinds.is_empty()
+            && self.min_confidence <= 0.0
+    }
 }
 
 /// One consistent snapshot of a search: the matching rows, the count they were

@@ -564,14 +564,15 @@ the manifest or the language proves module-private) and its `evidence` names the
 per language, the uncalled symbols never examined (`not_examined` for visibility, `exempt` \
 by reason), so a short list over a mostly-exported corpus is not \"no dead code\". `NoNamesake` sites are explained gaps \
 in the unresolved ledger, not dead findings. Every answer also carries `walk_incomplete` when \
-unattributed calls mean the list is a lower bound. Prefer `unwired_candidates` / \
-`dead_symbol_candidates` in the map over `unreachable_files` (static BFS is noisy for routers, \
-dynamic imports and JSX). If `entry_roots` is empty or `liveness_unreachable_unreliable` is set, \
-ignore `unreachable_files` entirely. Check `unwired_candidates` before creating a new module — \
-wire what you create into a real caller. Neither list can ever name prose, data, a lockfile, an \
-environment file, a Terraform file, a package marker, a fixture tree, a shebang script or a \
-tool config; how many were left out, and why, is in `liveness_meta.unwired.excluded_*`, so an \
-empty list means nothing is unwired rather than that the filter swallowed the repository."
+unattributed calls mean the list is a lower bound. Query `devmap dead` (with optional `--path`, \
+`--language`, `--kind`, and `--min-confidence` filters) or MCP `devmap_dead_symbols` for live \
+`dead_clusters`, `unreachable_files`, and `unwired_candidates` instead of static map artifacts. \
+Check `unwired_candidates` before creating a new module — wire what you create into a real caller. \
+Read `dead_clusters_incomplete` and `unwired_incomplete` before treating an absent list as empty. \
+Neither list can ever name prose, data, a lockfile, an environment file, a Terraform file, a \
+package marker, a fixture tree, a shebang script or a tool config; how many were left out, and \
+why, is in `unwired_excluded`, so an empty list means nothing is unwired rather than that the \
+filter swallowed the repository."
             .to_string(),
         format!(
             "8. Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, \

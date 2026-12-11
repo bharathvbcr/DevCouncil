@@ -528,6 +528,14 @@ pub enum IpcCommand {
     Dead {
         #[serde(default = "default_budget")]
         budget: u32,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        languages: Vec<String>,
+        #[serde(default)]
+        kinds: Vec<String>,
+        #[serde(default)]
+        min_confidence: f32,
     },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
@@ -1087,7 +1095,11 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", *budget, *depth, Some(*min_confidence))
         }
-        IpcCommand::Dead { budget } => ("", *budget, 1, None),
+        IpcCommand::Dead {
+            budget,
+            min_confidence,
+            ..
+        } => ("", *budget, 1, Some(*min_confidence)),
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
         IpcCommand::Explore {
             query,
@@ -1874,7 +1886,21 @@ pub(crate) fn dispatch_with_stacked(
                 parsed_min_rung(&min_rung),
             )?,
         })),
-        IpcCommand::Dead { budget } => Ok(serde_json::to_value(engine.dead_symbols(budget)?)?),
+        IpcCommand::Dead {
+            budget,
+            paths,
+            languages,
+            kinds,
+            min_confidence,
+        } => {
+            let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
+                .map_err(anyhow::Error::msg)?;
+            Ok(serde_json::to_value(engine.dead_symbols_filtered(
+                budget,
+                filter.as_ref(),
+                min_confidence,
+            )?)?)
+        }
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
         }

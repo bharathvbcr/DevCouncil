@@ -873,7 +873,14 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
-        Commands::Dead(commands::dead::Args { budget }) => check_budget(*budget),
+        Commands::Dead(commands::dead::Args {
+            budget,
+            min_confidence,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            check_confidence(*min_confidence)
+        }
         Commands::Skeleton(commands::skeleton::Args { budget, .. }) => check_budget(*budget),
         Commands::Suspects(commands::suspects::Args { since, depth, .. }) => {
             // A blank revision would make the window `..HEAD`, which git reads

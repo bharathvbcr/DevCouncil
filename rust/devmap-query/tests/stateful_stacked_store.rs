@@ -1892,13 +1892,29 @@ impl World {
                     ),
                 ));
             }
-            if s_dead.dead_clusters_incomplete.is_some() {
+            if s_dead.dead_clusters_incomplete.is_some() || s_dead.unwired_incomplete.is_some() {
                 return StepOutcome::CheckFailed(CheckFailure::new(
                     "dead_clean_clusters_incomplete",
                     ACT_QUERY_PARITY,
                     format!(
-                        "clean stacked dead_symbols set dead_clusters_incomplete: {:?}",
-                        s_dead.dead_clusters_incomplete
+                        "clean stacked dead_symbols set incomplete reasons: clusters={:?}, unwired={:?}",
+                        s_dead.dead_clusters_incomplete,
+                        s_dead.unwired_incomplete
+                    ),
+                ));
+            }
+            if s_dead.unreachable_files != c_dead.unreachable_files
+                || s_dead.unwired_candidates != c_dead.unwired_candidates
+            {
+                return StepOutcome::CheckFailed(CheckFailure::new(
+                    "dead_clean_file_liveness_parity",
+                    ACT_QUERY_PARITY,
+                    format!(
+                        "clean stacked file liveness mismatch:\nstacked=({:?}, {:?})\ncold=({:?}, {:?})",
+                        s_dead.unreachable_files,
+                        s_dead.unwired_candidates,
+                        c_dead.unreachable_files,
+                        c_dead.unwired_candidates
                     ),
                 ));
             }
@@ -1920,14 +1936,33 @@ impl World {
                     ),
                 ));
             }
-            if s_dead.dead_clusters.is_some() || s_dead.dead_clusters_incomplete.is_none() {
+            if s_dead.dead_clusters.is_some()
+                || s_dead.unreachable_files.is_some()
+                || s_dead.dead_clusters_incomplete.is_none()
+            {
                 return StepOutcome::CheckFailed(CheckFailure::new(
                     "dead_dirty_clusters_not_dropped",
                     ACT_QUERY_PARITY,
                     format!(
-                        "dirty stacked dead_symbols must drop dead_clusters and explain why: clusters={:?}, incomplete={:?}",
+                        "dirty stacked dead_symbols must drop dead_clusters/unreachable_files and explain why: clusters={:?}, unreachable={:?}, incomplete={:?}",
                         s_dead.dead_clusters.is_some(),
+                        s_dead.unreachable_files.is_some(),
                         s_dead.dead_clusters_incomplete
+                    ),
+                ));
+            }
+            if s_dead.unwired_candidates.is_some()
+                || s_dead.unwired_excluded.is_some()
+                || s_dead.unwired_incomplete.is_none()
+            {
+                return StepOutcome::CheckFailed(CheckFailure::new(
+                    "dead_dirty_unwired_not_dropped",
+                    ACT_QUERY_PARITY,
+                    format!(
+                        "dirty stacked dead_symbols must drop unwired_candidates/unwired_excluded and explain why: unwired={:?}, excluded={:?}, incomplete={:?}",
+                        s_dead.unwired_candidates.is_some(),
+                        s_dead.unwired_excluded.is_some(),
+                        s_dead.unwired_incomplete
                     ),
                 ));
             }
