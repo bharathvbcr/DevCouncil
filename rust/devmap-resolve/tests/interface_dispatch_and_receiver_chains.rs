@@ -187,7 +187,7 @@ fn java_dispatch_enforces_fanout_cap() {
         unresolved.iter().any(|u| {
             u.source_file == "src/Runner.java"
                 && u.callee_name == "work"
-                && matches!(u.resolution, Resolution::Dispatch { ref candidates, .. } if candidates.len() == 17)
+                && matches!(*u.resolution, Resolution::Dispatch { ref candidates, .. } if candidates.len() == 17)
         }),
         "expected unresolved Dispatch row recording all 17 candidates"
     );
@@ -679,6 +679,8 @@ end
             declared_type: Some("Greeter".to_string()),
             initializer: None,
             held_by: None,
+            element_of: None,
+            lambda_param_of: None,
             start_byte: greet_byte,
         });
         app_ext

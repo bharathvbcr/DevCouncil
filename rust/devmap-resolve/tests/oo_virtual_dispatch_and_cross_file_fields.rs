@@ -252,7 +252,7 @@ fn dispatch_fanout_cap_prevents_edge_explosion() {
         result.unresolved.iter().any(|row| {
             row.source_symbol.ends_with("Runner.run")
                 && row.callee_name == "handle"
-                && matches!(&row.resolution, Resolution::Dispatch { candidates, .. } if candidates.len() == 17)
+                && matches!(&*row.resolution, Resolution::Dispatch { candidates, .. } if candidates.len() == 17)
         }),
         "fanout past cap must be recorded in unresolved ledger: {:?}",
         result.unresolved

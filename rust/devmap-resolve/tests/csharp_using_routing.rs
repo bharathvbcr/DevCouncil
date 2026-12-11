@@ -785,7 +785,7 @@ fn csproj_malformed_xml_and_dynamic_msbuild_fail_closed_only_in_owning_project()
             "expected fail-closed Unresolved class for {bad_file}, got: {:?}",
             unres[0]
         );
-        match &unres[0].resolution {
+        match &*unres[0].resolution {
             Resolution::Unresolved { reason } => {
                 assert!(
                     reason.contains("unmodelled"),
