@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
@@ -37,6 +38,12 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case "evidence_check_failed":
+		return "Acceptance evidence verification failed."
+	case "evidence_head_mismatch":
+		return "Acceptance evidence bundle is not bound to the PR head commit."
+	case "evidence_affected_tests_missing":
+		return "One or more DevMap affected test files lack passing evidence."
 	default:
 		return "Verification finding detected."
 	}
@@ -58,6 +65,12 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case "evidence_missing":
+		return "Required acceptance evidence bundle was not supplied for affected tests."
+	case "evidence_unavailable":
+		return "Acceptance evidence verification could not run or returned a malformed response."
+	case "evidence_incomplete":
+		return "Acceptance evidence verification returned an incomplete verdict."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -84,6 +97,7 @@ func Evaluate(in EvalInput) Report {
 			MergeBaseSHA:    in.MergeBaseSHA,
 			GatesRun:        []string{},
 			Coverage:        CoverageSummary{Measured: false, Status: "not measured"},
+			Evidence:        EvidenceSummary{Status: "not_required", IssueCodes: []string{}},
 			Blast:           BlastQualification{AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
 			Findings:        []FindingItem{},
 			StubAllowed:     []StubAllowedItem{},
@@ -154,6 +168,19 @@ func Evaluate(in EvalInput) Report {
 		return stubAllowed[i].Line < stubAllowed[j].Line
 	})
 
+	evSummary, evFindings, evDegraded, evGateRun := evaluateEvidence(mode, in.HeadSHA, blastQ.AffectedTests, in.Evidence)
+	for _, f := range evFindings {
+		findings = append(findings, f)
+		if f.Blocking {
+			blockingCount++
+			if f.HardSafety {
+				hardSafetyCount++
+			}
+		} else {
+			advisoryCount++
+		}
+	}
+
 	var degraded []DegradedItem
 	for _, d := range in.Range.Degraded {
 		degraded = append(degraded, DegradedItem{
@@ -169,6 +196,7 @@ func Evaluate(in EvalInput) Report {
 			Message: d.Message,
 		})
 	}
+	degraded = append(degraded, evDegraded...)
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem
@@ -195,6 +223,9 @@ func Evaluate(in EvalInput) Report {
 	notices = sortNoticeItems(notices)
 
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
+	if evGateRun {
+		gatesRun = append(gatesRun, "evidence_check")
+	}
 	if gatesRun == nil {
 		gatesRun = []string{}
 	}
@@ -218,6 +249,7 @@ func Evaluate(in EvalInput) Report {
 		MergeBaseSHA:    in.MergeBaseSHA,
 		GatesRun:        gatesRun,
 		Coverage:        cov,
+		Evidence:        evSummary,
 		Blast:           blastQ,
 		Findings:        findings,
 		StubAllowed:     stubAllowed,
@@ -226,16 +258,18 @@ func Evaluate(in EvalInput) Report {
 		SensitivePaths:  sensitive,
 		DependencyPaths: deps,
 		Summary: SummaryCounts{
-			ChangedFiles:     len(in.Range.ChangedFiles),
-			BlockingFindings: blockingCount,
-			AdvisoryFindings: advisoryCount,
-			HardSafety:       hardSafetyCount,
-			StubAllowed:      len(stubAllowed),
-			Degraded:         len(degraded),
-			Notices:          len(notices),
-			SensitivePaths:   len(sensitive),
-			DependencyPaths:  len(deps),
-			AffectedTests:    len(blastQ.AffectedTests),
+			ChangedFiles:          len(in.Range.ChangedFiles),
+			BlockingFindings:      blockingCount,
+			AdvisoryFindings:      advisoryCount,
+			HardSafety:            hardSafetyCount,
+			StubAllowed:           len(stubAllowed),
+			Degraded:              len(degraded),
+			Notices:               len(notices),
+			SensitivePaths:        len(sensitive),
+			DependencyPaths:       len(deps),
+			AffectedTests:         len(blastQ.AffectedTests),
+			VerifiedAffectedTests: evSummary.AffectedTestsPassed,
+			MissingAffectedTests:  evSummary.AffectedTestsMissing,
 		},
 	}
 
@@ -295,6 +329,140 @@ func Evaluate(in EvalInput) Report {
 	return rep
 }
 
+// evaluateEvidence verifies that blast-selected AffectedTests are covered by a
+// passed dcverify evidence-check bundle bound to headSHA.
+//
+// In enforce mode when affectedTests is non-empty:
+//   - missing, unreadable, or incomplete evidence -> DegradedItem (OutcomeError, exit 2).
+//   - failed verdict, headSHA mismatch, or missing affected test -> blocking FindingItem (OutcomeFailure, exit 1).
+//
+// Outputs contain ONLY fixed-vocabulary codes and counts (never raw facts or stderr).
+func evaluateEvidence(mode, headSHA string, affectedTests []string, ev *EvidenceEvalInput) (EvidenceSummary, []FindingItem, []DegradedItem, bool) {
+	required := mode == "enforce" && len(affectedTests) > 0
+	provided := ev != nil && ev.Provided
+	summary := EvidenceSummary{
+		Required:           required,
+		Status:             "not_required",
+		AffectedTestsTotal: len(affectedTests),
+		IssueCodes:         []string{},
+	}
+	if !required && !provided {
+		return summary, nil, nil, false
+	}
+	if !provided {
+		summary.Status = "missing"
+		summary.ErrorCode = "evidence_missing"
+		summary.AffectedTestsMissing = len(affectedTests)
+		return summary, nil, []DegradedItem{{
+			Code:    "evidence_missing",
+			Message: FixedDegradedMessage("evidence_missing"),
+		}}, false
+	}
+	if ev.Err != nil || ev.Report == nil {
+		summary.Status = "error"
+		summary.ErrorCode = "evidence_unavailable"
+		summary.AffectedTestsMissing = len(affectedTests)
+		return summary, nil, []DegradedItem{{
+			Code:    "evidence_unavailable",
+			Message: FixedDegradedMessage("evidence_unavailable"),
+		}}, false
+	}
+
+	summary.Verdict = safeWord(ev.Report.Verdict)
+	summary.CriteriaTotal = len(ev.Report.Criteria)
+	for _, cr := range ev.Report.Criteria {
+		if cr.Verdict == dcverify.EvidenceVerdictPassed {
+			summary.CriteriaPassed++
+		}
+	}
+	seenIssues := make(map[string]struct{}, len(ev.Report.Issues))
+	for _, iss := range ev.Report.Issues {
+		code := safeWord(iss.Code)
+		if _, dup := seenIssues[code]; !dup {
+			seenIssues[code] = struct{}{}
+			summary.IssueCodes = append(summary.IssueCodes, code)
+		}
+	}
+	sort.Strings(summary.IssueCodes)
+
+	switch ev.Report.Verdict {
+	case dcverify.EvidenceVerdictIncomplete:
+		summary.Status = "incomplete"
+		summary.ErrorCode = "evidence_incomplete"
+		summary.AffectedTestsMissing = len(affectedTests)
+		return summary, nil, []DegradedItem{{
+			Code:    "evidence_incomplete",
+			Message: FixedDegradedMessage("evidence_incomplete"),
+		}}, true
+	case dcverify.EvidenceVerdictFailed:
+		summary.Status = "failed"
+		summary.ErrorCode = "evidence_failed"
+		summary.AffectedTestsMissing = len(affectedTests)
+		return summary, []FindingItem{{
+			ID:         "PRGATE-EVIDENCE-FAILED",
+			GapType:    "evidence_check_failed",
+			Severity:   "high",
+			Blocking:   true,
+			HardSafety: true,
+			Message:    FixedGapMessage("evidence_check_failed"),
+		}}, nil, true
+	case dcverify.EvidenceVerdictPassed:
+		if headSHA != "" && ev.HeadSHA != headSHA {
+			summary.Status = "failed"
+			summary.ErrorCode = "evidence_head_mismatch"
+			summary.AffectedTestsMissing = len(affectedTests)
+			return summary, []FindingItem{{
+				ID:         "PRGATE-EVIDENCE-HEAD",
+				GapType:    "evidence_head_mismatch",
+				Severity:   "high",
+				Blocking:   true,
+				HardSafety: true,
+				Message:    FixedGapMessage("evidence_head_mismatch"),
+			}}, nil, true
+		}
+		passedSet := make(map[string]struct{}, len(ev.PassedTests))
+		for _, p := range ev.PassedTests {
+			if p != "" {
+				passedSet[p] = struct{}{}
+			}
+		}
+		passedCount := 0
+		missingCount := 0
+		for _, t := range affectedTests {
+			if _, ok := passedSet[t]; ok {
+				passedCount++
+			} else {
+				missingCount++
+			}
+		}
+		summary.AffectedTestsPassed = passedCount
+		summary.AffectedTestsMissing = missingCount
+		if missingCount > 0 {
+			summary.Status = "failed"
+			summary.ErrorCode = "evidence_tests_missing"
+			return summary, []FindingItem{{
+				ID:         "PRGATE-EVIDENCE-TESTS",
+				GapType:    "evidence_affected_tests_missing",
+				Severity:   "high",
+				Blocking:   true,
+				HardSafety: true,
+				Message:    FixedGapMessage("evidence_affected_tests_missing"),
+			}}, nil, true
+		}
+		summary.Verified = true
+		summary.Status = "passed"
+		return summary, nil, nil, true
+	default:
+		summary.Status = "error"
+		summary.ErrorCode = "evidence_unavailable"
+		summary.AffectedTestsMissing = len(affectedTests)
+		return summary, nil, []DegradedItem{{
+			Code:    "evidence_unavailable",
+			Message: FixedDegradedMessage("evidence_unavailable"),
+		}}, false
+	}
+}
+
 func changedFilesAgree(rangeChanged []string, blastChanged []devmap.BlastChangedFile) bool {
 	want := make(map[string]struct{}, len(rangeChanged))
 	for _, p := range rangeChanged {
@@ -338,6 +506,7 @@ func errorReport(in EvalInput, code, desc string) Report {
 		ErrorCode:         code,
 		GatesRun:          []string{},
 		Coverage:          CoverageSummary{Measured: false, Status: "not measured"},
+		Evidence:          EvidenceSummary{Status: "not_required", IssueCodes: []string{}},
 		Blast:             BlastQualification{AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
 		Findings:          []FindingItem{},
 		StubAllowed:       []StubAllowedItem{},

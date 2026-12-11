@@ -114,6 +114,7 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "- **Error code:** `%s`\n", safeWord(r.ErrorCode))
 	}
 	fmt.Fprintf(&b, "- **Coverage:** %s\n", safeCoverageLabel(r.Coverage))
+	fmt.Fprintf(&b, "- **Evidence:** `%s`\n", safeEvidenceStatus(r.Evidence.Status))
 	if len(r.GatesRun) > 0 {
 		safeGates := make([]string, 0, len(r.GatesRun))
 		for _, g := range r.GatesRun {
@@ -130,6 +131,7 @@ func RenderMarkdown(r Report) string {
 	fmt.Fprintf(&b, "| Degraded checks | %d |\n", r.Summary.Degraded)
 	fmt.Fprintf(&b, "| Sensitive config/workflow paths | %d |\n", r.Summary.SensitivePaths)
 	fmt.Fprintf(&b, "| Affected test files (DevMap) | %d |\n", r.Summary.AffectedTests)
+	fmt.Fprintf(&b, "| Verified affected test files | %d |\n", r.Summary.VerifiedAffectedTests)
 
 	if len(r.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")
@@ -229,6 +231,15 @@ func safeCoverageLabel(c CoverageSummary) string {
 		return "measured"
 	}
 	return "not measured"
+}
+
+func safeEvidenceStatus(status string) string {
+	switch status {
+	case "passed", "failed", "incomplete", "missing", "error", "not_required":
+		return status
+	default:
+		return "unknown"
+	}
 }
 
 func shortSHA(sha string) string {

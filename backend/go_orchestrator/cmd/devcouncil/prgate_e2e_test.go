@@ -9,9 +9,53 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
+
+func makePRGateEvidenceFixture(t *testing.T, headSHA string, passedTests []string, journalComplete bool) (flags []string, contractSHA, bundleSHA string) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	contractPath := filepath.Join(dir, "contract.json")
+	bundlePath := filepath.Join(dir, "bundle.json")
+
+	contractBytes := []byte(`{"schema_version":1,"id":"pr-gate-tests","criteria":[{"id":"affected-tests-passed","fact":"tests.passed","required":true,"predicate":{"op":"exists"}}]}`)
+	if err := os.WriteFile(contractPath, contractBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	contractSHA = dcverify.SHA256Hex(contractBytes)
+	capSHA := strings.Repeat("1", 64)
+
+	testsJSON, err := json.Marshal(passedTests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jc := "true"
+	if !journalComplete {
+		jc = "false"
+	}
+	bundleJSON := `{"schema_version":1,"run_id":"run-pr-1","session_id":"ci-1","epoch":1,"contract_sha256":"` + contractSHA + `","capability_sha256":"` + capSHA + `","outcome":{"id":"ok","kind":"success"},"journal_complete":` + jc + `,"degraded":[],"actions":[{"id":"act-1","sequence":1,"disposition":"succeeded"}],"observations":[{"sequence":2,"run_id":"run-pr-1","session_id":"ci-1","epoch":1,"after_action_id":"act-1","facts":{"head_sha":"` + headSHA + `","tests.passed":` + string(testsJSON) + `},"artifact_ids":[]}],"artifacts":[],"interventions":[],"human_actions":[],"recoveries":[],"locator_hits":[]}`
+	if err := os.WriteFile(bundlePath, []byte(bundleJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundleSHA = dcverify.SHA256Hex([]byte(bundleJSON))
+
+	flags = []string{
+		"--evidence-contract", contractPath,
+		"--evidence-bundle", bundlePath,
+		"--evidence-artifacts-root", dir,
+		"--expected-contract-sha256", contractSHA,
+		"--expected-capability-sha256", capSHA,
+		"--expected-run-id", "run-pr-1",
+		"--expected-session-id", "ci-1",
+		"--expected-epoch", "1",
+	}
+	return flags, contractSHA, bundleSHA
+}
 
 func setupPRGateRepo(t *testing.T) (string, func(args ...string) string) {
 	t.Helper()
@@ -88,18 +132,22 @@ esac
 	return bin
 }
 
-func makeFakeDCVerifyForPRGate(t *testing.T, jsonReply string) string {
+func makeFakeDCVerifyForPRGateWithEvidence(t *testing.T, checkReply, evidenceReply string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fakes require unix")
 	}
 	binDir := t.TempDir()
 	bin := filepath.Join(binDir, "dcverify")
-	script := "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '" + jsonReply + "'\n"
+	script := "#!/bin/sh\nif [ \"$1\" = \"evidence-check\" ]; then\n  printf '%s\\n' '" + evidenceReply + "'\n  exit 0\nfi\ncat >/dev/null\nprintf '%s\\n' '" + checkReply + "'\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return bin
+}
+
+func makeFakeDCVerifyForPRGate(t *testing.T, jsonReply string) string {
+	return makeFakeDCVerifyForPRGateWithEvidence(t, jsonReply, `{"ok":false,"error":"unexpected evidence-check"}`)
 }
 
 const (
@@ -120,7 +168,9 @@ func TestPRGateE2EPassAndOutputs(t *testing.T) {
 	head := git("rev-parse", "HEAD")
 
 	devmapBin := makeFakeDevmapForPRGate(t, base, head)
-	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+	evFlags, contractSHA, bundleSHA := makePRGateEvidenceFixture(t, head, []string{"app_test.go"}, true)
+	evReply := `{"ok":true,"evidence_schema_version":1,"verdict":"passed","contract_sha256":"` + contractSHA + `","bundle_sha256":"` + bundleSHA + `","run_id":"run-pr-1","criteria":[{"id":"affected-tests-passed","required":true,"verdict":"passed","reason":"matched"}],"issues":[]}`
+	dcverifyBin := makeFakeDCVerifyForPRGateWithEvidence(t, e2eCleanDCVerify, evReply)
 	outDir := t.TempDir()
 	jsonPath := filepath.Join(outDir, "pr-gate.json")
 	mdPath := filepath.Join(outDir, "pr-gate.md")
@@ -128,7 +178,7 @@ func TestPRGateE2EPassAndOutputs(t *testing.T) {
 
 	stdout, restoreOut := swapStdout(t)
 	stderr, restoreErr := swapStderr(t)
-	code := dispatch([]string{
+	args := append([]string{
 		"pr-gate",
 		"--repo", repo,
 		"--base", base,
@@ -140,7 +190,8 @@ func TestPRGateE2EPassAndOutputs(t *testing.T) {
 		"--json-out", jsonPath,
 		"--markdown-out", mdPath,
 		"--sarif-out", sarifPath,
-	})
+	}, evFlags...)
+	code := dispatch(args)
 	restoreErr()
 	restoreOut()
 
@@ -675,11 +726,12 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 
 	devmapBin := makeFakeDevmapForPRGate(t, base, head)
 	covDir := t.TempDir()
+	evFlags, _, _ := makePRGateEvidenceFixture(t, head, []string{"app_test.go"}, true)
 
 	// 1. Omitted --coverage -> coverage.measured=false, status="not measured".
 	stdoutNoCov, restoreOut0 := swapStdout(t)
 	_, restoreErr0 := swapStderr(t)
-	code0 := dispatch([]string{
+	code0 := dispatch(append([]string{
 		"pr-gate",
 		"--repo", repo,
 		"--base", base,
@@ -687,7 +739,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
 		"--format", "json",
-	})
+	}, evFlags...))
 	restoreErr0()
 	restoreOut0()
 	if code0 != prgate.ExitPass {
@@ -713,7 +765,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	mdCovPath := filepath.Join(covDir, "covered.md")
 	stdoutCov, restoreOut1 := swapStdout(t)
 	stderrCov, restoreErr1 := swapStderr(t)
-	code1 := dispatch([]string{
+	code1 := dispatch(append([]string{
 		"pr-gate",
 		"--repo", repo,
 		"--base", base,
@@ -723,7 +775,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--coverage", coveredProf,
 		"--format", "json",
 		"--markdown-out", mdCovPath,
-	})
+	}, evFlags...))
 	restoreErr1()
 	restoreOut1()
 	if code1 != prgate.ExitPass {
@@ -754,7 +806,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	}
 	stdoutUncov, restoreOut2 := swapStdout(t)
 	stderrUncov, restoreErr2 := swapStderr(t)
-	code2 := dispatch([]string{
+	code2 := dispatch(append([]string{
 		"pr-gate",
 		"--repo", repo,
 		"--base", base,
@@ -763,7 +815,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--dcverify", dcverifyBin,
 		"--coverage", uncoveredProf,
 		"--format", "json",
-	})
+	}, evFlags...))
 	restoreErr2()
 	restoreOut2()
 	if code2 != prgate.ExitPass {
@@ -793,7 +845,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	}
 	stdoutBad, restoreOut3 := swapStdout(t)
 	_, restoreErr3 := swapStderr(t)
-	code3 := dispatch([]string{
+	code3 := dispatch(append([]string{
 		"pr-gate",
 		"--repo", repo,
 		"--base", base,
@@ -802,11 +854,119 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--dcverify", dcverifyBin,
 		"--coverage", badProf,
 		"--format", "json",
-	})
+	}, evFlags...))
 	restoreErr3()
 	restoreOut3()
 	if code3 != prgate.ExitError {
 		t.Fatalf("malformed coverage profile exit=%d want 2\nstdout=%s", code3, stdoutBad.String())
+	}
+}
+
+func TestPRGateE2EEvidenceEnforcement(t *testing.T) {
+	realDCVerify := findRealBinForE2E(t, "dcverify")
+	if realDCVerify == "" {
+		t.Skip("real dcverify binary not built; skipping live evidence enforcement E2E")
+	}
+
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	devmapBin := makeFakeDevmapForPRGate(t, base, head)
+
+	// 1. Missing evidence in enforce mode when affected tests exist -> exit 2.
+	stdoutMissing, restoreOut0 := swapStdout(t)
+	_, restoreErr0 := swapStderr(t)
+	codeMissing := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", devmapBin,
+		"--dcverify", realDCVerify,
+		"--format", "json",
+	})
+	restoreErr0()
+	restoreOut0()
+	if codeMissing != prgate.ExitError {
+		t.Fatalf("missing evidence exit=%d want 2\nstdout=%s", codeMissing, stdoutMissing.String())
+	}
+
+	// 2. Passed evidence covering app_test.go bound to head -> exit 0 + markdown provenance count.
+	evPassed, _, _ := makePRGateEvidenceFixture(t, head, []string{"app_test.go"}, true)
+	mdPath := filepath.Join(t.TempDir(), "gate.md")
+	stdoutPass, restoreOut1 := swapStdout(t)
+	stderrPass, restoreErr1 := swapStderr(t)
+	codePass := dispatch(append([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", devmapBin,
+		"--dcverify", realDCVerify,
+		"--format", "json",
+		"--markdown-out", mdPath,
+	}, evPassed...))
+	restoreErr1()
+	restoreOut1()
+	if codePass != prgate.ExitPass {
+		t.Fatalf("passed evidence exit=%d want 0\nstderr=%s\nstdout=%s", codePass, stderrPass.String(), stdoutPass.String())
+	}
+	var repPass prgate.Report
+	if err := json.Unmarshal(stdoutPass.Bytes(), &repPass); err != nil {
+		t.Fatal(err)
+	}
+	if repPass.Summary.VerifiedAffectedTests != 1 || repPass.Summary.MissingAffectedTests != 0 {
+		t.Fatalf("unexpected evidence summary counts: %+v", repPass.Summary)
+	}
+	md := mustReadFile(t, mdPath)
+	if !strings.Contains(md, "- **Evidence:** `passed`\n") || !strings.Contains(md, "| Verified affected test files | 1 |\n") {
+		t.Fatalf("markdown missing expected evidence provenance:\n%s", md)
+	}
+
+	// 3. Passed evidence that omits affected test app_test.go -> exit 1 (blocking gap).
+	evOmitted, _, _ := makePRGateEvidenceFixture(t, head, []string{"other_test.go"}, true)
+	stdoutOmit, restoreOut2 := swapStdout(t)
+	_, restoreErr2 := swapStderr(t)
+	codeOmit := dispatch(append([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", devmapBin,
+		"--dcverify", realDCVerify,
+		"--format", "json",
+	}, evOmitted...))
+	restoreErr2()
+	restoreOut2()
+	if codeOmit != prgate.ExitFail {
+		t.Fatalf("omitted affected test exit=%d want 1\nstdout=%s", codeOmit, stdoutOmit.String())
+	}
+
+	// 4. Incomplete evidence bundle (journal_complete=false) -> exit 2 (degraded).
+	evIncomplete, _, _ := makePRGateEvidenceFixture(t, head, []string{"app_test.go"}, false)
+	stdoutInc, restoreOut3 := swapStdout(t)
+	_, restoreErr3 := swapStderr(t)
+	codeInc := dispatch(append([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", devmapBin,
+		"--dcverify", realDCVerify,
+		"--format", "json",
+	}, evIncomplete...))
+	restoreErr3()
+	restoreOut3()
+	if codeInc != prgate.ExitError {
+		t.Fatalf("incomplete evidence exit=%d want 2\nstdout=%s", codeInc, stdoutInc.String())
 	}
 }
 

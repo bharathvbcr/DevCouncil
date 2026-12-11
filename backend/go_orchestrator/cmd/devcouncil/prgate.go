@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -36,6 +38,12 @@ func runPRGate(args []string) int {
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
                      [--coverage PATH] [--timeout 5m]
+                     [--evidence-contract PATH --evidence-bundle PATH
+                      --evidence-artifacts-root DIR
+                      --expected-contract-sha256 HEX
+                      --expected-capability-sha256 HEX
+                      --expected-run-id ID --expected-session-id ID
+                      --expected-epoch N]
 
 Exit codes:
   0   passed (or mode=off skipped)
@@ -46,22 +54,30 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
-		emitAnnotations bool
-		buildIndex      bool
-		coveragePath    string
-		timeout         time.Duration
+		baseFlag             string
+		headFlag             string
+		repoFlag             string
+		projectRootFlag      string
+		modeFlag             string
+		devmapFlag           string
+		dcverifyFlag         string
+		dcredactFlag         string
+		formatFlag           string
+		jsonOut              string
+		markdownOut          string
+		sarifOut             string
+		emitAnnotations      bool
+		buildIndex           bool
+		coveragePath         string
+		timeout              time.Duration
+		evidenceContract     string
+		evidenceBundle       string
+		evidenceArtifactsDir string
+		expectedContractSHA  string
+		expectedCapSHA       string
+		expectedRunID        string
+		expectedSessionID    string
+		expectedEpoch        uint64
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -79,6 +95,14 @@ Exit codes:
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
+	fs.StringVar(&evidenceContract, "evidence-contract", "", "path to independently admitted dc-evidence contract JSON")
+	fs.StringVar(&evidenceBundle, "evidence-bundle", "", "path to dc-evidence bundle JSON")
+	fs.StringVar(&evidenceArtifactsDir, "evidence-artifacts-root", "", "root directory for dc-evidence bundle artifacts")
+	fs.StringVar(&expectedContractSHA, "expected-contract-sha256", "", "independently pinned SHA-256 of raw contract bytes")
+	fs.StringVar(&expectedCapSHA, "expected-capability-sha256", "", "independently pinned SHA-256 of capability snapshot")
+	fs.StringVar(&expectedRunID, "expected-run-id", "", "independently pinned evidence run ID")
+	fs.StringVar(&expectedSessionID, "expected-session-id", "", "independently pinned evidence session ID")
+	fs.Uint64Var(&expectedEpoch, "expected-epoch", 0, "independently pinned positive worker epoch")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -286,6 +310,23 @@ Exit codes:
 		}
 	}
 
+	var evidenceEval *prgate.EvidenceEvalInput
+	hasEvidenceFlags := evidenceContract != "" || evidenceBundle != "" || evidenceArtifactsDir != "" ||
+		expectedContractSHA != "" || expectedCapSHA != "" || expectedRunID != "" ||
+		expectedSessionID != "" || expectedEpoch > 0
+	if hasEvidenceFlags {
+		evidenceEval = runPRGateEvidenceCheck(ctx, rigorClient, dcverify.EvidenceCheckRequest{
+			ContractPath:             evidenceContract,
+			BundlePath:               evidenceBundle,
+			ArtifactsRoot:            evidenceArtifactsDir,
+			ExpectedContractSHA256:   expectedContractSHA,
+			ExpectedCapabilitySHA256: expectedCapSHA,
+			ExpectedRunID:            expectedRunID,
+			ExpectedSessionID:        expectedSessionID,
+			ExpectedEpoch:            expectedEpoch,
+		})
+	}
+
 	rep := prgate.Evaluate(prgate.EvalInput{
 		Mode:         mode,
 		BaseSHA:      baseFlag,
@@ -294,6 +335,7 @@ Exit codes:
 		Range:        rangeRes,
 		Blast:        blast,
 		BlastErr:     blastErr,
+		Evidence:     evidenceEval,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
@@ -462,4 +504,106 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+const maxPRGateBundleBytes = 4 << 20
+
+// runPRGateEvidenceCheck executes `dcverify evidence-check` and, when the
+// verdict is `passed`, reads the verified bundle (re-checking its raw SHA-256
+// against report.BundleSHA256) to extract HeadSHA and passing affected test paths.
+func runPRGateEvidenceCheck(ctx context.Context, client *dcverify.Client, req dcverify.EvidenceCheckRequest) *prgate.EvidenceEvalInput {
+	out := &prgate.EvidenceEvalInput{Provided: true}
+	if client == nil {
+		out.Err = dcverify.ErrNoBinary
+		return out
+	}
+	rep, err := client.EvidenceCheck(ctx, req)
+	if err != nil {
+		out.Err = err
+		return out
+	}
+	out.Report = rep
+	if rep.Verdict != dcverify.EvidenceVerdictPassed {
+		return out
+	}
+	headSHA, passedTests, err := extractVerifiedBundleTestFacts(req.BundlePath, rep)
+	if err != nil {
+		out.Err = err
+		return out
+	}
+	out.HeadSHA = headSHA
+	out.PassedTests = passedTests
+	return out
+}
+
+func extractVerifiedBundleTestFacts(bundlePath string, rep *dcverify.EvidenceReport) (string, []string, error) {
+	f, err := os.Open(bundlePath)
+	if err != nil {
+		return "", nil, fmt.Errorf("open verified bundle: %w", err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxPRGateBundleBytes+1))
+	if err != nil {
+		return "", nil, fmt.Errorf("read verified bundle: %w", err)
+	}
+	if len(raw) > maxPRGateBundleBytes {
+		return "", nil, fmt.Errorf("verified bundle exceeds %d byte cap", maxPRGateBundleBytes)
+	}
+	if got := dcverify.SHA256Hex(raw); got != rep.BundleSHA256 {
+		return "", nil, fmt.Errorf("bundle sha256 changed after verification (%s != %s)", got, rep.BundleSHA256)
+	}
+	var bundle struct {
+		Observations []struct {
+			Facts map[string]any `json:"facts"`
+		} `json:"observations"`
+	}
+	if err := json.Unmarshal(raw, &bundle); err != nil {
+		return "", nil, fmt.Errorf("decode verified bundle: %w", err)
+	}
+
+	var headSHA string
+	seen := make(map[string]struct{})
+	addTest := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if err := gitrev.CheckRepoPath(p); err != nil {
+			return
+		}
+		seen[p] = struct{}{}
+	}
+
+	if n := len(bundle.Observations); n > 0 {
+		facts := bundle.Observations[n-1].Facts
+		for _, key := range []string{"head_sha", "git.head_sha", "commit.head_sha"} {
+			if v, ok := facts[key].(string); ok && v != "" {
+				headSHA = v
+				break
+			}
+		}
+		for _, key := range []string{"tests.passed", "affected_tests.passed"} {
+			if list, ok := facts[key].([]any); ok {
+				for _, item := range list {
+					if s, ok := item.(string); ok {
+						addTest(s)
+					}
+				}
+			}
+		}
+	}
+	for _, cr := range rep.Criteria {
+		if cr.Verdict != dcverify.EvidenceVerdictPassed {
+			continue
+		}
+		id := strings.TrimPrefix(cr.ID, "test:")
+		addTest(id)
+	}
+
+	passed := make([]string, 0, len(seen))
+	for p := range seen {
+		passed = append(passed, p)
+	}
+	sort.Strings(passed)
+	return headSHA, passed, nil
 }

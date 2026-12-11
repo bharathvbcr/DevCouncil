@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -267,14 +268,33 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	}
 
 	// Each claimed acceptance criterion, dispatched on its verification
-	// method. Commands count as passing only if at least one ran and none
-	// produced a gap: no commands is no evidence, not clean evidence.
+	// method. Automated criteria discharge through dcverify evidence-check;
+	// task-level commandsPassed is only used when AllowCoarseFallback is set.
 	var claimed []string
 	if in.Task != nil {
 		claimed = in.Task.AcceptanceCriterionIDs
 	}
 	commandsPassed := len(commands) > 0 && len(commandGaps) == 0
-	gaps = append(gaps, dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews)...)
+	evidenceReport := in.EvidenceReport
+	evidenceErr := in.EvidenceErr
+	if in.Evidence != nil && evidenceReport == nil && evidenceErr == nil {
+		if in.Rigor == nil {
+			evidenceErr = dcverify.ErrNoBinary
+		} else {
+			evidenceReport, evidenceErr = in.Rigor.EvidenceCheck(ctx, dcverify.EvidenceCheckRequest{
+				ContractPath:             in.Evidence.ContractPath,
+				BundlePath:               in.Evidence.BundlePath,
+				ArtifactsRoot:            in.Evidence.ArtifactsRoot,
+				ExpectedContractSHA256:   in.Evidence.ExpectedContractSHA256,
+				ExpectedCapabilitySHA256: in.Evidence.ExpectedCapabilitySHA256,
+				ExpectedRunID:            in.Evidence.ExpectedRunID,
+				ExpectedSessionID:        in.Evidence.ExpectedSessionID,
+				ExpectedEpoch:            in.Evidence.ExpectedEpoch,
+			})
+		}
+	}
+	criteriaGaps, verificationMode := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews, evidenceReport, evidenceErr, in.AllowCoarseFallback)
+	gaps = append(gaps, criteriaGaps...)
 
 	// Stub detection, secret scanning and diff∩coverage, all of which live in
 	// dcverify. The outcome carries its own account of what ran: never
@@ -304,7 +324,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	gaps = appendLappiAdvisory(gaps, runLappi(ctx, in, taskID, gaps))
 
 	meta.CompilerActive = false
-	meta.VerificationMode = "coarse"
+	meta.VerificationMode = verificationMode
 	gaps = NormalizeGaps(gaps)
 	return gaps, meta
 }
@@ -1118,6 +1138,12 @@ func shortHash(s string) string {
 // sandbox is refused unless ParseSandbox accepts it, before anything runs or
 // is persisted.
 func VerifyTask(ctx context.Context, root string, client *store.Client, taskID string, gate GateState, sandbox, coveragePath string) (MCPResult, []Gap, error) {
+	return VerifyTaskWithOptions(ctx, root, client, taskID, gate, sandbox, coveragePath, VerifyOptions{})
+}
+
+// VerifyTaskWithOptions runs VerifyTask with optional evidence bundle admission
+// and explicit coarse fallback controls.
+func VerifyTaskWithOptions(ctx context.Context, root string, client *store.Client, taskID string, gate GateState, sandbox, coveragePath string, opts VerifyOptions) (MCPResult, []Gap, error) {
 	resolvedSandbox, err := ParseSandbox(sandbox)
 	if err != nil {
 		return MCPResult{}, nil, err
@@ -1176,10 +1202,12 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		}
 	}
 	in := Input{
-		Requirements:    linked,
-		RequirementsErr: linkedErr,
-		Reviews:         reviews,
-		Root:            root,
+		Requirements:        linked,
+		RequirementsErr:     linkedErr,
+		Reviews:             reviews,
+		Evidence:            opts.Evidence,
+		AllowCoarseFallback: opts.AllowCoarseFallback,
+		Root:                root,
 		Task:            task,
 		Sandbox:         resolvedSandbox,
 		OraclePaths:     readOnlyOracles,

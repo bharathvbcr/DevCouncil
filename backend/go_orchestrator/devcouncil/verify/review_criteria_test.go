@@ -377,6 +377,7 @@ func TestACriterionDefinedTwoWaysBlocks(t *testing.T) {
 		}
 	}
 	same := criterionInput(dc.VerifyUnitTest, true, 0, "go test ./...")
+	same.EvidenceReport = passedEvidenceFor("AC-1")
 	same.Requirements.Requirements = append(same.Requirements.Requirements, dc.Requirement{
 		ID: "REQ-2", Priority: dc.PriorityHigh, Source: dc.SourceUser,
 		AcceptanceCriteria: same.Requirements.Requirements[0].AcceptanceCriteria,

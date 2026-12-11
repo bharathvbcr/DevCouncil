@@ -203,6 +203,25 @@ const GateConfigInvalid = dc.GateConfigInvalid
 // VerifyEnvConfigInvalid is the gap type for an unreadable verify.env_allow.
 const VerifyEnvConfigInvalid = dc.VerifyEnvConfigInvalid
 
+// EvidenceBundle configures independent dcverify evidence-check admission for a task run.
+type EvidenceBundle struct {
+	ContractPath             string
+	BundlePath               string
+	ArtifactsRoot            string
+	ExpectedContractSHA256   string
+	ExpectedCapabilitySHA256 string
+	ExpectedRunID            string
+	ExpectedSessionID        string
+	ExpectedEpoch            uint64
+}
+
+// VerifyOptions carries optional evidence verification and coarse fallback controls
+// for VerifyTaskWithOptions and RunCLIWithOptions.
+type VerifyOptions struct {
+	Evidence            *EvidenceBundle
+	AllowCoarseFallback bool
+}
+
 // Input is everything orchestration needs from the outside world.
 type Input struct {
 	Root       string
@@ -255,6 +274,20 @@ type Input struct {
 	// Left zero by a caller whose task claims none; a claimed llm_review
 	// criterion with zero evidence blocks, it is never discharged.
 	Reviews ReviewEvidence
+
+	// Evidence configures independent dcverify evidence-check admission for
+	// automated acceptance criteria (unit_test, integration_test, static_check).
+	// When non-nil and EvidenceReport/EvidenceErr are unset, Run invokes
+	// Rigor.EvidenceCheck.
+	Evidence *EvidenceBundle
+	// EvidenceReport carries a pre-evaluated dcverify evidence-check report.
+	EvidenceReport *dcverify.EvidenceReport
+	// EvidenceErr carries an error from invoking dcverify evidence-check.
+	EvidenceErr error
+	// AllowCoarseFallback explicitly opts into discharging automated criteria
+	// via task-level commandsPassed with VerificationMode="coarse" and a
+	// non-blocking coarse_acceptance_proof gap when no evidence bundle is supplied.
+	AllowCoarseFallback bool
 
 	// Rigor runs the stub, secret and diff∩coverage gates by spawning
 	// dcverify. Nil means they do not run, which is reported as

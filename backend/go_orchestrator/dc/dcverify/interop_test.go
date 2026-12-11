@@ -16,8 +16,12 @@ package dcverify
 // binary to do, checked against the same real binary.
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
@@ -159,4 +163,192 @@ func TestABadInvocationIsDiagnosedRatherThanSilent(t *testing.T) {
 			testsupport.AssertOneDiagnosedObject(t, "dcverify", tc.args, stdout, exit)
 		})
 	}
+}
+
+// evidenceFixturesV1Dir resolves rust/dc-evidence/fixtures/v1 as a canonical
+// path (dcverify evidence-check refuses symlinked input components).
+func evidenceFixturesV1Dir(t *testing.T) string {
+	t.Helper()
+	rel := filepath.Join("..", "..", "..", "..", "rust", "dc-evidence", "fixtures", "v1")
+	abs, err := filepath.Abs(rel)
+	if err != nil {
+		t.Fatalf("resolve fixtures dir: %v", err)
+	}
+	canon, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		t.Fatalf("canonicalize fixtures dir %s: %v", abs, err)
+	}
+	return canon
+}
+
+type fixtureExpected struct {
+	RunID            string `json:"run_id"`
+	SessionID        string `json:"session_id"`
+	Epoch            uint64 `json:"epoch"`
+	ContractSHA256   string `json:"contract_sha256"`
+	CapabilitySHA256 string `json:"capability_sha256"`
+}
+
+func loadFixtureExpected(t *testing.T, fixturesDir string) fixtureExpected {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(fixturesDir, "expected.json"))
+	if err != nil {
+		t.Fatalf("read expected.json: %v", err)
+	}
+	var exp fixtureExpected
+	if err := json.Unmarshal(raw, &exp); err != nil {
+		t.Fatalf("decode expected.json: %v", err)
+	}
+	return exp
+}
+
+// TestEvidenceCheckInterop exercises Client.EvidenceCheck against the real
+// dcverify binary using rust/dc-evidence/fixtures/v1/ for passed, failed,
+// incomplete, and malformed exit-2 responses.
+func TestEvidenceCheckInterop(t *testing.T) {
+	fixturesDir := evidenceFixturesV1Dir(t)
+	exp := loadFixtureExpected(t, fixturesDir)
+	c := New(testsupport.DCVerify(t), fixturesDir)
+
+	t.Run("passed", func(t *testing.T) {
+		contractPath := filepath.Join(fixturesDir, "contract.json")
+		rawHash, err := FileSHA256Hex(contractPath)
+		if err != nil {
+			t.Fatalf("FileSHA256Hex(contract.json): %v", err)
+		}
+		if rawHash != exp.ContractSHA256 {
+			t.Fatalf("raw contract sha256 = %s, want %s", rawHash, exp.ContractSHA256)
+		}
+
+		rep, err := c.EvidenceCheck(context.Background(), EvidenceCheckRequest{
+			ContractPath:             contractPath,
+			BundlePath:               filepath.Join(fixturesDir, "bundle.json"),
+			ArtifactsRoot:            fixturesDir,
+			ExpectedContractSHA256:   rawHash,
+			ExpectedCapabilitySHA256: exp.CapabilitySHA256,
+			ExpectedRunID:            exp.RunID,
+			ExpectedSessionID:        exp.SessionID,
+			ExpectedEpoch:            exp.Epoch,
+		})
+		if err != nil {
+			t.Fatalf("EvidenceCheck(passed): %v", err)
+		}
+		if rep.Verdict != EvidenceVerdictPassed {
+			t.Fatalf("verdict = %q, want %q (issues=%+v criteria=%+v)", rep.Verdict, EvidenceVerdictPassed, rep.Issues, rep.Criteria)
+		}
+		if rep.EvidenceSchemaVersion != EvidenceSchemaVersion {
+			t.Errorf("evidence_schema_version = %d, want %d", rep.EvidenceSchemaVersion, EvidenceSchemaVersion)
+		}
+		if rep.ContractSHA256 != rawHash {
+			t.Errorf("contract_sha256 = %q, want %q", rep.ContractSHA256, rawHash)
+		}
+		if rep.RunID != exp.RunID {
+			t.Errorf("run_id = %q, want %q", rep.RunID, exp.RunID)
+		}
+		if len(rep.Criteria) != 1 || rep.Criteria[0].ID != "note-content" || rep.Criteria[0].Verdict != EvidenceVerdictPassed {
+			t.Errorf("criteria = %+v, want single passed note-content", rep.Criteria)
+		}
+		if len(rep.Issues) != 0 {
+			t.Errorf("issues = %+v, want empty", rep.Issues)
+		}
+	})
+
+	t.Run("failed", func(t *testing.T) {
+		contractPath := filepath.Join(fixturesDir, "differential-contract.json")
+		contractHash, err := FileSHA256Hex(contractPath)
+		if err != nil {
+			t.Fatalf("FileSHA256Hex(differential-contract.json): %v", err)
+		}
+		rep, err := c.EvidenceCheck(context.Background(), EvidenceCheckRequest{
+			ContractPath:             contractPath,
+			BundlePath:               filepath.Join(fixturesDir, "differential-bundle-mismatch.json"),
+			ArtifactsRoot:            fixturesDir,
+			ExpectedContractSHA256:   contractHash,
+			ExpectedCapabilitySHA256: exp.CapabilitySHA256,
+			ExpectedRunID:            "run-diff-1",
+			ExpectedSessionID:        "ci-1",
+			ExpectedEpoch:            1,
+		})
+		if err != nil {
+			t.Fatalf("EvidenceCheck(failed) returned error instead of evaluated failed verdict: %v", err)
+		}
+		if rep.Verdict != EvidenceVerdictFailed {
+			t.Fatalf("verdict = %q, want %q (criteria=%+v issues=%+v)", rep.Verdict, EvidenceVerdictFailed, rep.Criteria, rep.Issues)
+		}
+		hasFailedCriterion := false
+		for _, cr := range rep.Criteria {
+			if cr.Verdict == EvidenceVerdictFailed {
+				hasFailedCriterion = true
+			}
+		}
+		if !hasFailedCriterion {
+			t.Errorf("expected at least one failed criterion, got %+v", rep.Criteria)
+		}
+	})
+
+	t.Run("incomplete", func(t *testing.T) {
+		tmpDir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalSymlinks(TempDir): %v", err)
+		}
+		bundleBytes, err := os.ReadFile(filepath.Join(fixturesDir, "bundle.json"))
+		if err != nil {
+			t.Fatalf("read bundle.json: %v", err)
+		}
+		incompleteBytes := strings.Replace(string(bundleBytes), `"journal_complete": true`, `"journal_complete": false`, 1)
+		if incompleteBytes == string(bundleBytes) {
+			t.Fatal("failed to toggle journal_complete in bundle fixture")
+		}
+		incompletePath := filepath.Join(tmpDir, "bundle-incomplete.json")
+		if err := os.WriteFile(incompletePath, []byte(incompleteBytes), 0o600); err != nil {
+			t.Fatalf("write incomplete bundle: %v", err)
+		}
+
+		rep, err := c.EvidenceCheck(context.Background(), EvidenceCheckRequest{
+			ContractPath:             filepath.Join(fixturesDir, "contract.json"),
+			BundlePath:               incompletePath,
+			ArtifactsRoot:            fixturesDir,
+			ExpectedContractSHA256:   exp.ContractSHA256,
+			ExpectedCapabilitySHA256: exp.CapabilitySHA256,
+			ExpectedRunID:            exp.RunID,
+			ExpectedSessionID:        exp.SessionID,
+			ExpectedEpoch:            exp.Epoch,
+		})
+		if err != nil {
+			t.Fatalf("EvidenceCheck(incomplete) returned error instead of evaluated incomplete verdict: %v", err)
+		}
+		if rep.Verdict != EvidenceVerdictIncomplete {
+			t.Fatalf("verdict = %q, want %q (issues=%+v)", rep.Verdict, EvidenceVerdictIncomplete, rep.Issues)
+		}
+		if len(rep.Issues) == 0 {
+			t.Errorf("expected non-empty issues for incomplete bundle")
+		}
+	})
+
+	t.Run("malformed_exit_2", func(t *testing.T) {
+		tmpDir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalSymlinks(TempDir): %v", err)
+		}
+		badContract := filepath.Join(tmpDir, "bad-contract.json")
+		if err := os.WriteFile(badContract, []byte(`{"not":"a valid contract"`), 0o600); err != nil {
+			t.Fatalf("write bad contract: %v", err)
+		}
+		rep, err := c.EvidenceCheck(context.Background(), EvidenceCheckRequest{
+			ContractPath:             badContract,
+			BundlePath:               filepath.Join(fixturesDir, "bundle.json"),
+			ArtifactsRoot:            fixturesDir,
+			ExpectedContractSHA256:   exp.ContractSHA256,
+			ExpectedCapabilitySHA256: exp.CapabilitySHA256,
+			ExpectedRunID:            exp.RunID,
+			ExpectedSessionID:        exp.SessionID,
+			ExpectedEpoch:            exp.Epoch,
+		})
+		if err == nil {
+			t.Fatalf("expected error for malformed exit-2 contract, got report: %+v", rep)
+		}
+		if rep != nil {
+			t.Errorf("expected nil report on error, got %+v", rep)
+		}
+	})
 }
