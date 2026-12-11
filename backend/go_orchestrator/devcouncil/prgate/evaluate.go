@@ -245,8 +245,20 @@ func Evaluate(in EvalInput) Report {
 	blastChangedMismatch := blastQ.Available && !in.Range.RigorError && !blastQ.Error &&
 		!changedFilesAgree(in.Range.ChangedFiles, in.Blast.ChangedFiles)
 
+	hasUnscanned := len(in.Range.UnscannedPaths) > 0
+	if !hasUnscanned {
+		for _, d := range in.Range.Degraded {
+			if d.Code == verify.DegradedDiffTooLarge {
+				hasUnscanned = true
+				break
+			}
+		}
+	}
+
 	// Strict fail-closed outcome & exit-code mapping.
 	// Degraded NEVER maps to neutral or success.
+	// Any unscanned path always exits with ExitError (code 2) even when other
+	// batches reported findings, so partial scans never mask incomplete coverage.
 	// Success also requires in.Range.Status == "verified" && in.Range.Passed
 	// (defence in depth so the two verdicts can never disagree).
 	switch {
@@ -268,6 +280,12 @@ func Evaluate(in EvalInput) Report {
 		rep.StatusState = "error"
 		rep.ErrorCode = "blast_changed_files_mismatch"
 		rep.StatusDescription = clampDescription("devcouncil pr-gate: blast changed files disagree with git range")
+	case hasUnscanned:
+		rep.Outcome = OutcomeError
+		rep.ExitCode = ExitError
+		rep.StatusState = "error"
+		rep.ErrorCode = "unscanned_paths"
+		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: unscanned paths (%d degraded, %d blocking finding(s))", len(degraded), blockingCount))
 	case blockingCount > 0:
 		rep.Outcome = OutcomeFailure
 		rep.ExitCode = ExitFail
