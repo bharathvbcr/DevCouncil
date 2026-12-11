@@ -12,6 +12,7 @@ Guards all mutating tool calls:
 import asyncio
 import logging
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -131,12 +132,33 @@ def scan_for_secrets(content: str) -> Optional[str]:
     return None
 
 
+def _secret_path_spellings(path: str) -> list[str]:
+    """
+    Returns the spellings of a path the protected patterns are matched against:
+    the path as written and its lexically resolved form.
+
+    The patterns are statements about path segments, so `.git//credentials`,
+    `.git/./credentials` and `.git/hooks/../credentials` matched none of them
+    while naming the file `.git/credentials` protects. Either spelling matching
+    is a match: this check is the only one a read ever meets, so it errs towards
+    refusing.
+    """
+    slashed = path.replace("\\", "/")
+    if not slashed:
+        return []
+    spellings = [slashed]
+    resolved = posixpath.normpath(slashed)
+    if resolved != slashed:
+        spellings.append(resolved)
+    return spellings
+
+
 def is_protected_secret_file(path: str) -> bool:
     """Checks if a file path is a protected secret file (e.g. .env)."""
-    norm = path.replace("\\", "/")
-    for pattern in PROTECTED_FILE_PATTERNS:
-        if pattern.search(norm):
-            return True
+    for spelling in _secret_path_spellings(path):
+        for pattern in PROTECTED_FILE_PATTERNS:
+            if pattern.search(spelling):
+                return True
     return False
 
 
@@ -177,12 +199,44 @@ def _program_basename(token: str) -> str:
 
 
 def _normalize_shell_path(token: str) -> str:
-    """Normalizes a shell path token by stripping quotes and converting backslashes."""
-    cleaned = _strip_wrapping_quotes(token).strip()
-    norm = cleaned.replace("\\", "/")
-    while norm.startswith("./") and len(norm) > 2:
-        norm = norm[2:]
-    return norm
+    """
+    Normalizes a shell path token: strips quotes, converts backslashes, and
+    drops "." segments and repeated slashes.
+
+    Those two are removed because the kernel ignores them whatever the other
+    segments are, so the result names the same file. A relative path stays
+    relative: stripping a leading "./" by prefix turned `.//src/a` into the
+    absolute `/src/a`, and the write policy was then asked about a file outside
+    the repository.
+
+    ".." is deliberately kept. Resolving it lexically is only right when the
+    segment before it is a plain directory, which this function cannot know of a
+    symlink, a `$VAR`, a `~` or a glob. The DevCouncil write gate resolves it
+    against the repository root, and it also refuses on the spelling it is
+    handed (a whitespace-padded or dot-terminated segment), which a collapse
+    here would hide from it. `is_protected_secret_file` resolves ".." itself.
+    """
+    norm = _strip_wrapping_quotes(token).strip().replace("\\", "/")
+    if not norm:
+        return ""
+    # POSIX gives exactly two leading slashes their own meaning (and Windows
+    # spells a UNC path that way); any other count is one.
+    lead = len(norm) - len(norm.lstrip("/"))
+    prefix = "//" if lead == 2 else "/" if lead else ""
+    segments = [seg for seg in norm.split("/") if seg not in ("", ".")]
+    if not segments:
+        return prefix or "."
+    trailing = "/" if norm.endswith("/") else ""
+    result = prefix + "/".join(segments) + trailing
+    # A dropped "." must not move a whitespace-padded segment to either end of
+    # the path, where the next strip would trim it into another file's name:
+    # `./ a` names " a", not "a". The "." goes back so the gate is still shown
+    # the padding and can refuse it.
+    if result[0].isspace():
+        result = "./" + result
+    if result[-1].isspace():
+        result += "/."
+    return result
 
 
 def _to_repo_rel_path(target_path: str) -> str:
@@ -312,7 +366,7 @@ def _find_protected_secret_path(tokens: list[str]) -> Optional[str]:
                 candidates.append(rhs.strip("()[]{}`,;"))
 
         for cand in candidates:
-            norm = _strip_wrapping_quotes(cand).replace("\\", "/")
+            norm = _normalize_shell_path(cand)
             if norm and is_protected_secret_file(norm):
                 return norm
     return None

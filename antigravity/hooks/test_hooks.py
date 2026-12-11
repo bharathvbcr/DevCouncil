@@ -451,3 +451,151 @@ def test_shell_allows_safe_readonly_developer_commands(tool_name, command):
     )
     assert res.allow is True
 
+
+def _register_allow_everything():
+    """Both MCP gates answer "allowed", so a refusal can only be the hook's own guard."""
+    _register_clean_waylode()
+    forwarded: list[str] = []
+
+    def dc_handler(tool: str, args: dict) -> dict:
+        forwarded.append(args["path"])
+        return {"ok": True, "allowed": True}
+
+    register_in_process_handler("devcouncil", dc_handler)
+    return forwarded
+
+
+# Spellings of `.git/credentials` that the kernel opens as that file. The
+# protected pattern spans two path segments, so a repeated slash, a "." segment
+# or an "x/.." detour between them used to defeat it.
+_DETOURED_SECRET_PATHS = [
+    ".git//credentials",
+    ".git/./credentials",
+    ".git/hooks/../credentials",
+    "./.git//credentials",
+    ".//.git/./credentials",
+    "src/../.git//credentials",
+    r".git\\credentials",
+    r".git\.\credentials",
+    r".git\hooks\..\credentials",
+]
+
+
+@pytest.mark.parametrize("path", _DETOURED_SECRET_PATHS)
+@pytest.mark.parametrize("template", ["cat {}", "echo x > {}", "tee -a {}", 'type "{}"', "dd if=a of={}"])
+def test_shell_blocks_secret_paths_spelled_with_dot_segments_or_repeated_slashes(template, path):
+    forwarded = _register_allow_everything()
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="bash", arguments={"command": template.format(path)}))
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+    assert forwarded == []
+
+
+@pytest.mark.parametrize("path", _DETOURED_SECRET_PATHS + ["x/../.env", ".//.env", "config/./../id_rsa"])
+def test_file_tools_block_secret_paths_spelled_with_dot_segments_or_repeated_slashes(path):
+    forwarded = _register_allow_everything()
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="edit_file", arguments={"path": path, "content": "x"}))
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+    assert forwarded == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["cat .env/", "cat .env/.", r"Get-Content .env.local\\", "cat .git/credentials/", "cat keys/./id_rsa//"],
+)
+def test_shell_blocks_secret_paths_spelled_with_a_trailing_separator(command):
+    # The guard does not try to know which hosts trim a trailing separator
+    # before opening the file: a spelling that resolves to a protected name is
+    # refused.
+    forwarded = _register_allow_everything()
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name="bash", arguments={"command": command})))
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+    assert forwarded == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo x > .//src/out.txt",
+        "echo x > ././src/out.txt",
+        "echo x > ./src//out.txt",
+        "echo x > src/./out.txt",
+        "tee .//src/./out.txt",
+        "touch ./src///out.txt",
+        r'cmd /C "echo x > .\\src\.\out.txt"',
+    ],
+)
+def test_shell_write_target_with_dot_segments_stays_repo_relative(command):
+    # `.//src/out.txt` lost its leading "./" and was left as "/src/out.txt": an
+    # absolute path, so the write policy was asked about a file outside the
+    # repository while the shell wrote the one inside it.
+    forwarded = _register_allow_everything()
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name="bash", arguments={"command": command})))
+    assert res.allow is True
+    assert forwarded == ["src/out.txt"]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # ".." is left for the write gate: it resolves the segment against the
+        # repository root and also inspects the spelling it was handed, which a
+        # hook-side collapse would hide from it.
+        ("echo x > x/../.devcouncil/state.json", "x/../.devcouncil/state.json"),
+        ("echo x > 'a /../src/out.txt'", "a /../src/out.txt"),
+        ("echo x > ./x//../src/out.txt", "x/../src/out.txt"),
+        ("echo x > ../sibling/out.txt", "../sibling/out.txt"),
+        # Shell expansions are not path segments the hook can resolve.
+        ("echo x > $OUT_DIR//./out.txt", "$OUT_DIR/out.txt"),
+        ("echo x > ~/./notes//out.txt", "~/notes/out.txt"),
+        ("touch build/*.stamp", "build/*.stamp"),
+        # Whole-token spellings keep meaning what they meant.
+        ("touch .", "."),
+        ("touch ./", "."),
+        ("echo x > -", "-"),
+        ("touch src/", "src/"),
+        ("touch src/.", "src"),
+        ("echo x > C:/work//out.txt", "C:/work/out.txt"),
+        # A padded segment is a different file from its trimmed name, so
+        # dropping the "." beside it must not expose it to the next strip.
+        ("echo x > './/  src/out.txt'", "./  src/out.txt"),
+        ("touch 'build /.'", "build /."),
+        ("rm './/./ a /./'", "./ a /"),
+    ],
+)
+def test_shell_write_target_normalisation_keeps_what_it_cannot_resolve(command, expected):
+    forwarded = _register_allow_everything()
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name="bash", arguments={"command": command})))
+    assert res.allow is True
+    assert forwarded == [expected]
+
+
+@pytest.mark.parametrize("command", ["echo x > /dev/null", "echo x > /dev//null", "echo x > /dev/./null", "pytest 2>nul"])
+def test_shell_null_device_spellings_are_not_write_targets(command):
+    forwarded = _register_allow_everything()
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name="bash", arguments={"command": command})))
+    assert res.allow is True
+    assert forwarded == []
+
+
+def test_shell_write_target_with_dot_segments_is_denied_when_the_gate_denies():
+    seen: list[str] = []
+
+    def dc_handler(tool: str, args: dict) -> dict:
+        seen.append(args["path"])
+        return {"ok": True, "allowed": False, "decision": {"reason": "Protected repository paths cannot be modified."}}
+
+    register_in_process_handler("devcouncil", dc_handler)
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="bash", arguments={"command": "echo x > .//.devcouncil/./state.json"})
+        )
+    )
+    assert res.allow is False
+    assert seen == [".devcouncil/state.json"]
