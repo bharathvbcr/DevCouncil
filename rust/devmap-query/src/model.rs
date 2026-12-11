@@ -644,6 +644,19 @@ pub struct BlastLayer {
     pub dispatch: Vec<String>,
 }
 
+/// Reached symbols grouped by dependency-derived architectural layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchitecturalLayerImpact {
+    pub layer: String,
+    pub layer_rank: usize,
+    pub in_cycle: bool,
+    pub areas: Vec<String>,
+    pub nodes: Vec<String>,
+    pub node_count: u32,
+    #[serde(default)]
+    pub nodes_omitted: u32,
+}
+
 /// What an inbound walk from a set of seeds reaches, banded by distance.
 ///
 /// Distance is the point of the shape: "42 symbols are affected" is far less
@@ -673,6 +686,10 @@ pub struct BlastRadius {
     pub layers: Response<BlastLayer>,
     /// Distinct nodes reached, excluding the seeds themselves.
     pub total_impacted: u32,
+    /// Reached symbols grouped by SCC-condensed architectural layers alongside
+    /// the BFS hop distance bands in [`Self::layers`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architectural_layers: Vec<ArchitecturalLayerImpact>,
 }
 
 /// An `impact` answer together with how far each reached symbol actually is.

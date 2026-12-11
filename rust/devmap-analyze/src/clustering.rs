@@ -111,10 +111,13 @@ pub fn detect_communities(
     }
     let base = Graph { adj };
 
-    let (partition, converged) = louvain(&base, MAX_PASSES, MAX_LOCAL_ROUNDS);
-    let partition = split_disconnected(&base, &partition);
+    let (raw_levels, converged) = louvain(&base, MAX_PASSES, MAX_LOCAL_ROUNDS);
+    let levels: Vec<Vec<usize>> = raw_levels
+        .iter()
+        .map(|partition| split_disconnected(&base, partition))
+        .collect();
     CommunityDetection {
-        communities: emit(&names, &base, &partition),
+        communities: emit(&names, &base, &levels),
         degraded: (!converged).then(|| {
             format!(
                 "community detection stopped at its iteration ceiling \
@@ -125,34 +128,37 @@ pub fn detect_communities(
     }
 }
 
-/// Multi-level Louvain. Returns a community label per node of `graph`, and
-/// whether the search converged rather than being stopped by a ceiling.
+/// Multi-level Louvain. Returns one community partition per aggregation pass
+/// (index `0` is the finest partition; higher indices are progressively
+/// coarser), and whether the search converged rather than being stopped by a
+/// ceiling.
 ///
 /// Both `MAX_PASSES` and `MAX_LOCAL_ROUNDS` guard pathological graphs, and the
 /// comment on them has always said so. That is a claim about how often the
 /// ceiling is reached, not a reason to make reaching it invisible: an exhausted
-/// search returns a `Vec<usize>` identical in type and shape to a converged
-/// one, so every consumer reads a best-effort partition as the answer. This is
-/// the Class A shape from `PLAN.md` §3.1 — ran-and-settled and stopped-early
-/// must not be indistinguishable in the return value.
+/// search returns a `Vec<Vec<usize>>` identical in type and shape to a
+/// converged one, so every consumer reads a best-effort partition as the answer.
+/// This is the Class A shape from `PLAN.md` §3.1 — ran-and-settled and
+/// stopped-early must not be indistinguishable in the return value.
 ///
 /// The ceilings are parameters rather than reads of the constants so the
 /// exhaustion path is reachable from a test. A property that cannot be
 /// exercised is a property nobody has checked — which is how this one came to
 /// be unreported in the first place.
-fn louvain(graph: &Graph, max_passes: usize, max_local_rounds: usize) -> (Vec<usize>, bool) {
+fn louvain(graph: &Graph, max_passes: usize, max_local_rounds: usize) -> (Vec<Vec<usize>>, bool) {
     let n = graph.adj.len();
     // Every node in its own community is already optimal when there are no
     // edges to trade off, and the modularity denominator would be zero. That
     // is a converged answer, not a degraded one.
     let total = graph.total_degree();
     if total <= 0.0 {
-        return ((0..n).collect(), true);
+        return (vec![(0..n).collect()], true);
     }
 
     // Maps original nodes to communities of the current (possibly aggregated)
-    // level; rewritten after each aggregation.
+    // level; each pass is recorded in `levels` before aggregating to the next.
     let mut labels: Vec<usize> = (0..n).collect();
+    let mut levels: Vec<Vec<usize>> = Vec::new();
     let mut level = Graph {
         adj: graph.adj.clone(),
     };
@@ -174,11 +180,16 @@ fn louvain(graph: &Graph, max_passes: usize, max_local_rounds: usize) -> (Vec<us
         for label in labels.iter_mut() {
             *label = compact[*label];
         }
+        let (level_labels, _) = compact_labels(&labels);
+        levels.push(level_labels);
         level = aggregate(&level, &compact, count);
     }
 
-    let (labels, _) = compact_labels(&labels);
-    (labels, converged && local_converged)
+    if levels.is_empty() {
+        let (level_labels, _) = compact_labels(&labels);
+        levels.push(level_labels);
+    }
+    (levels, converged && local_converged)
 }
 
 /// Phase 1: move nodes to the neighbouring community with the best modularity
@@ -316,29 +327,47 @@ fn split_disconnected(graph: &Graph, community: &[usize]) -> Vec<usize> {
     out
 }
 
-/// Build reports, ordered by first member path so ids are stable (R4).
-fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityReport> {
-    let mut grouped: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
-    for (node, &c) in community.iter().enumerate() {
-        grouped.entry(c).or_default().insert(names[node].clone());
-    }
-
+/// Build multi-level community reports, ordered by level (finest first) and
+/// then by sorted member list so ids are stable (R4).
+///
+/// Every community at `level < max_level` receives a `parent_id` pointing to
+/// its unique enclosing community at `level + 1`, and that parent lists the
+/// child in sorted `child_ids`.
+fn emit(names: &[String], graph: &Graph, levels: &[Vec<usize>]) -> Vec<CommunityReport> {
     let index: BTreeMap<&str, usize> = names
         .iter()
         .enumerate()
         .map(|(i, n)| (n.as_str(), i))
         .collect();
 
-    let mut ordered: Vec<Vec<String>> = grouped
-        .into_values()
-        .map(|m| m.into_iter().collect())
-        .collect();
-    ordered.sort();
+    // Canonicalize each level as a sorted list of sorted member vectors and
+    // drop consecutive identical levels (which can happen if `split_disconnected`
+    // splits a coarse level back to the previous level's partition).
+    let mut canonical_levels: Vec<Vec<Vec<String>>> = Vec::new();
+    for partition in levels {
+        let mut grouped: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        for (node, &c) in partition.iter().enumerate() {
+            grouped.entry(c).or_default().insert(names[node].clone());
+        }
+        let mut ordered: Vec<Vec<String>> = grouped
+            .into_values()
+            .map(|m| m.into_iter().collect())
+            .collect();
+        ordered.sort();
+        if canonical_levels.last() != Some(&ordered) {
+            canonical_levels.push(ordered);
+        }
+    }
 
-    ordered
-        .into_iter()
-        .enumerate()
-        .map(|(i, members)| {
+    let mut reports: Vec<CommunityReport> = Vec::new();
+    // For each level, map each base node index to the emitted community_id at that level.
+    let mut node_community_at_level: Vec<Vec<u32>> = Vec::with_capacity(canonical_levels.len());
+    // Track index in `reports` for each community_id (community_id is 1-based).
+    let mut next_id: u32 = 1;
+
+    for (level_idx, ordered) in canonical_levels.into_iter().enumerate() {
+        let mut node_to_cid = vec![0u32; names.len()];
+        for members in ordered {
             let ids: BTreeSet<usize> = members
                 .iter()
                 .filter_map(|m| index.get(m.as_str()).copied())
@@ -370,15 +399,56 @@ fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityRe
                 0.0
             };
 
-            let id = (i + 1) as u32;
-            CommunityReport {
+            let id = next_id;
+            next_id += 1;
+            for &node in &ids {
+                node_to_cid[node] = id;
+            }
+            reports.push(CommunityReport {
                 community_id: id,
                 name: format!("community-{}", id),
                 members,
                 cohesion_score: cohesion_score.clamp(0.0, 1.0),
+                level: level_idx as u32,
+                parent_id: None,
+                child_ids: Vec::new(),
+            });
+        }
+        node_community_at_level.push(node_to_cid);
+    }
+
+    // Wire parent_id -> child_ids across consecutive levels.
+    // Because every level-L community is a connected subset of a single
+    // level-(L+1) community, its first member uniquely identifies its parent.
+    let num_levels = node_community_at_level.len();
+    if num_levels > 1 {
+        let mut children_by_parent: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for report in &mut reports {
+            let level = report.level as usize;
+            if level + 1 >= num_levels {
+                continue;
             }
-        })
-        .collect()
+            if let Some(first_member) = report.members.first() {
+                if let Some(&node_idx) = index.get(first_member.as_str()) {
+                    let parent_id = node_community_at_level[level + 1][node_idx];
+                    if parent_id != 0 {
+                        report.parent_id = Some(parent_id);
+                        children_by_parent
+                            .entry(parent_id)
+                            .or_default()
+                            .insert(report.community_id);
+                    }
+                }
+            }
+        }
+        for (parent_id, children) in children_by_parent {
+            if let Some(parent) = reports.get_mut((parent_id - 1) as usize) {
+                parent.child_ids = children.into_iter().collect();
+            }
+        }
+    }
+
+    reports
 }
 
 #[cfg(test)]
@@ -408,8 +478,9 @@ mod ceiling_tests {
     fn a_ceiling_stopped_search_does_not_claim_convergence() {
         let graph = ring(64);
         // One pass and one local round cannot settle a 64-node ring.
-        let (labels, converged) = louvain(&graph, 1, 1);
-        assert_eq!(labels.len(), 64, "a partition is still returned");
+        let (levels, converged) = louvain(&graph, 1, 1);
+        assert!(!levels.is_empty());
+        assert_eq!(levels[0].len(), 64, "a partition is still returned");
         assert!(
             !converged,
             "the search was stopped by the ceiling and must not report convergence"
@@ -438,8 +509,101 @@ mod ceiling_tests {
         let graph = Graph {
             adj: vec![BTreeMap::new(); 3],
         };
-        let (labels, converged) = louvain(&graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
-        assert_eq!(labels.len(), 3);
+        let (levels, converged) = louvain(&graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0].len(), 3);
         assert!(converged, "nothing to optimise is a complete answer");
+    }
+
+    /// Multi-level Louvain emits a connected dendrogram where every child
+    /// references a valid parent at the next coarser level and every parent
+    /// lists its children in sorted order.
+    #[test]
+    fn multi_level_louvain_emits_connected_dendrogram() {
+        // A 64-node ring aggregates across multiple passes.
+        let graph = ring(64);
+        let (raw_levels, converged) = louvain(&graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
+        assert!(converged);
+        assert!(
+            raw_levels.len() >= 2,
+            "expected multi-level aggregation on 64-node ring, got {} level(s)",
+            raw_levels.len()
+        );
+
+        let names: Vec<String> = (0..64).map(|i| format!("mod_{i:02}.rs")).collect();
+        let levels: Vec<Vec<usize>> = raw_levels
+            .iter()
+            .map(|p| split_disconnected(&graph, p))
+            .collect();
+        let reports = emit(&names, &graph, &levels);
+
+        let max_level = reports.iter().map(|r| r.level).max().unwrap_or(0);
+        assert!(max_level >= 1, "expected at least 2 dendrogram levels");
+
+        let by_id: BTreeMap<u32, &CommunityReport> =
+            reports.iter().map(|r| (r.community_id, r)).collect();
+        for report in &reports {
+            if report.level < max_level {
+                let pid = report
+                    .parent_id
+                    .expect("non-root community must reference a parent");
+                let parent = by_id
+                    .get(&pid)
+                    .expect("parent_id must reference an emitted community");
+                assert_eq!(
+                    parent.level,
+                    report.level + 1,
+                    "parent must be at the next coarser level"
+                );
+                assert!(
+                    parent.child_ids.contains(&report.community_id),
+                    "parent child_ids must include child community"
+                );
+                for member in &report.members {
+                    assert!(
+                        parent.members.contains(member),
+                        "parent must contain all child members"
+                    );
+                }
+            } else {
+                assert_eq!(report.parent_id, None, "top-level community has no parent");
+            }
+        }
+
+        // Byte-identical determinism across repeated runs.
+        let reports_again = emit(&names, &graph, &levels);
+        assert_eq!(
+            serde_json::to_string(&reports).unwrap(),
+            serde_json::to_string(&reports_again).unwrap(),
+            "repeated runs must produce byte-identical dendrogram JSON"
+        );
+    }
+
+    /// Legacy CommunityReport and AnalysisSummary JSON without dendrogram
+    /// fields deserialize cleanly with sensible defaults.
+    #[test]
+    fn legacy_analysis_summary_deserializes_cleanly() {
+        let legacy_json = r#"{
+            "total_files": 2,
+            "total_symbols": 4,
+            "total_edges": 1,
+            "dead_symbols": [],
+            "communities": [
+                {
+                    "community_id": 1,
+                    "name": "community-1",
+                    "members": ["a.rs", "b.rs"],
+                    "cohesion_score": 0.75
+                }
+            ],
+            "status": "Ok"
+        }"#;
+        let summary: AnalysisSummary =
+            serde_json::from_str(legacy_json).expect("legacy summary must deserialize");
+        assert_eq!(summary.communities.len(), 1);
+        let c = &summary.communities[0];
+        assert_eq!(c.level, 0);
+        assert_eq!(c.parent_id, None);
+        assert!(c.child_ids.is_empty());
     }
 }

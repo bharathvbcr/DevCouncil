@@ -65,6 +65,8 @@ mod attack2_exit_close;
 mod attack3_verdict_pin;
 mod common;
 #[cfg(feature = "parse")]
+mod containment_louvain_dag_layers;
+#[cfg(feature = "parse")]
 mod coupling_spans_inheritance;
 #[cfg(feature = "parse")]
 mod coverage_loss_artifacts;

@@ -820,6 +820,7 @@ impl<'a> StoreQueryEngine<'a> {
                         seeds_total: 0,
                         seeds_omitted: 0,
                         total_impacted: 0,
+                        architectural_layers: Vec::new(),
                     },
                 });
             };
@@ -855,6 +856,9 @@ impl<'a> StoreQueryEngine<'a> {
             let failed = self.note_failed_parses(&mut edges)?;
             blast_radius.layers.walk_incomplete =
                 devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), failed);
+            let arch_budget = layer_budget.saturating_sub(blast_radius.layers.tokens_used);
+            blast_radius.architectural_layers =
+                traversal::architectural_layers_for_blast(&index, &blast_radius, arch_budget);
             Ok(LayeredImpact {
                 edges,
                 blast_radius,
@@ -1821,6 +1825,7 @@ impl<'a> StoreQueryEngine<'a> {
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                architectural_layers: Vec::new(),
             });
             return Ok((response, bands));
         }
@@ -2063,6 +2068,7 @@ impl<'a> StoreQueryEngine<'a> {
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                architectural_layers: Vec::new(),
             },
             budget,
             scope: None,
@@ -2273,6 +2279,7 @@ impl<'a> StoreQueryEngine<'a> {
                     seeds_total: 0,
                     seeds_omitted: 0,
                     total_impacted: 0,
+                    architectural_layers: Vec::new(),
                 },
             };
             if self.store.latest_generation_id()?.is_none() {
