@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use devmap_store::Store;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "Routes")]
@@ -28,18 +28,27 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_files,
         max_file_bytes,
     } = args;
-    let store = open_for_read(cli)?.require_plain()?;
-    let graph = devmap_query::graph_core_for_store(&store)?;
+    let read_store = open_for_read(cli)?;
+    let (root, graph) = match &read_store {
+        ReadStore::Plain(store) => (
+            repo_root_for(store, path)?,
+            devmap_query::graph_core_for_store(store)?,
+        ),
+        ReadStore::Stacked(stacked) => (
+            stacked.worktree_root().to_path_buf(),
+            devmap_query::graph_core_for_stacked(stacked)?,
+        ),
+    };
     let budget = scan_budget(*max_files, *max_file_bytes);
-    let root = repo_root_for(&store, path)?;
     let mut mapped = devmap_query::api_routes::route_map(&root, &graph, &budget);
     if let Some(filter) = filter {
         devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
     }
     if cli.json {
-        emit_store_answer(cli, &store, mapped)?;
+        read_store.emit_answer(cli, mapped)?;
     } else {
         report_routes(&mapped);
+        read_store.warn_incomplete()?;
     }
     Ok(())
 }

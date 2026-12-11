@@ -1226,7 +1226,7 @@ fn a_lane_refuses_the_commands_that_read_the_whole_store_instead_of_answering_fr
     assert!(seed_out.status.success(), "{}", stderr(&seed_out));
 
     for args in [
-        &["--json", "routes"][..],
+        &["--json", "export"][..],
         &["--json", "history"][..],
         &["--json", "snapshots"][..],
     ] {
@@ -2107,4 +2107,170 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     let out = fx.devmap(&cold, &["build", "--manifest"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(graph(&lane), graph(&cold));
+}
+
+#[test]
+fn stacked_lane_supports_blast_suspects_routes_api_impact_and_shape_check() {
+    let fx = Fixture::new();
+    // Seed a base route and a client consumer on main before building.
+    fs::write(
+        fx.main().join("api.py"),
+        "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/items')\ndef list_items():\n    return {'id': 1}\n",
+    )
+    .unwrap();
+    fs::write(
+        fx.main().join("client.ts"),
+        "export async function load() {\n  const res = await fetch('/items');\n  const data = await res.json();\n  return data.id;\n}\n",
+    )
+    .unwrap();
+    git(&fx.main(), &["add", "api.py", "client.ts"]);
+    git(&fx.main(), &["commit", "-qm", "add base route"]);
+    let base_head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(fx.main())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    fx.build_main();
+    let lane = fx.at("lane");
+    git(&lane, &["merge", "--ff-only", &base_head]);
+    let seed_out = fx.devmap(&lane, &["--json", "seed", "--stacked"]);
+    assert!(seed_out.status.success(), "{}", stderr(&seed_out));
+
+    // Add a new route, a consumer, and a commit on the stacked branch.
+    fs::write(
+        lane.join("delta_api.py"),
+        "from flask import Flask\napp = Flask(__name__)\n\n@app.post('/orders')\ndef create_order():\n    return {'order_id': 1}\n",
+    )
+    .unwrap();
+    fs::write(
+        lane.join("delta_client.ts"),
+        "export async function submit() {\n  const res = await fetch('/orders', { method: 'POST' });\n  const body = await res.json();\n  return body.order_id;\n}\n",
+    )
+    .unwrap();
+    fs::write(lane.join("src/a.py"), "def leaf():\n    return 42\n").unwrap();
+    git(&lane, &["add", "."]);
+    git(&lane, &["commit", "-qm", "stacked branch commit"]);
+    let lane_head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&lane)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let sync_out = fx.devmap(&lane, &["--json", "seed", "--sync-delta"]);
+    assert!(sync_out.status.success(), "{}", stderr(&sync_out));
+
+    // 1. `devmap blast --since <base_head> --json` succeeds and attributes the stacked commit.
+    let blast_out = fx.devmap(&lane, &["--json", "blast", "--since", &base_head]);
+    assert!(blast_out.status.success(), "{}", stderr(&blast_out));
+    let blast_json: Value = serde_json::from_slice(&blast_out.stdout).unwrap();
+    assert!(
+        blast_json["seeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["qualified_name"] == "src/a.py::leaf"),
+        "blast should attribute stacked branch commit to src/a.py::leaf: {blast_json}"
+    );
+    assert!(
+        blast_json.get("source_freshness").is_some(),
+        "stacked blast JSON must carry source_freshness: {blast_json}"
+    );
+
+    // 2. `devmap suspects` succeeds and blames the stacked branch commit.
+    let suspects_out = fx.devmap(
+        &lane,
+        &["--json", "suspects", "leaf", "--since", &base_head],
+    );
+    assert!(suspects_out.status.success(), "{}", stderr(&suspects_out));
+    let suspects_json: Value = serde_json::from_slice(&suspects_out.stdout).unwrap();
+    assert!(
+        suspects_json["suspects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["commit"] == lane_head),
+        "suspects should blame stacked branch commit {lane_head}: {suspects_json}"
+    );
+
+    // 3. `devmap routes` includes the newly added stacked route.
+    let routes_out = fx.devmap(&lane, &["--json", "routes"]);
+    assert!(routes_out.status.success(), "{}", stderr(&routes_out));
+    let routes_json: Value = serde_json::from_slice(&routes_out.stdout).unwrap();
+    assert!(
+        routes_json["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"] == "/orders"),
+        "routes should include /orders from stacked delta: {routes_json}"
+    );
+
+    // 4. `devmap api-impact` finds the stacked route and its worktree consumer.
+    let impact_out = fx.devmap(&lane, &["--json", "api-impact", "/orders"]);
+    assert!(impact_out.status.success(), "{}", stderr(&impact_out));
+    let impact_json: Value = serde_json::from_slice(&impact_out.stdout).unwrap();
+    assert_eq!(impact_json["found"], Value::Bool(true), "{impact_json}");
+    assert_eq!(
+        impact_json["consumers"].as_array().map(Vec::len),
+        Some(1),
+        "{impact_json}"
+    );
+
+    // 5. `devmap shape-check` succeeds on the stacked lane.
+    let shape_out = fx.devmap(&lane, &["--json", "shape-check"]);
+    assert!(shape_out.status.success(), "{}", stderr(&shape_out));
+    let shape_json: Value = serde_json::from_slice(&shape_out.stdout).unwrap();
+    assert!(
+        shape_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["route"] == "/orders"),
+        "shape-check should include /orders from stacked delta: {shape_json}"
+    );
+
+    // Unsynced edit must emit `walk_incomplete` in JSON and `warning:` in text mode.
+    fs::write(
+        lane.join("unsynced_extra.py"),
+        "def pending():\n    return 1\n",
+    )
+    .unwrap();
+    let unsynced_json_out = fx.devmap(&lane, &["--json", "routes"]);
+    assert!(
+        unsynced_json_out.status.success(),
+        "{}",
+        stderr(&unsynced_json_out)
+    );
+    let unsynced_json: Value = serde_json::from_slice(&unsynced_json_out.stdout).unwrap();
+    assert!(
+        unsynced_json["walk_incomplete"]
+            .as_str()
+            .is_some_and(|w| w.contains("unsynced_extra.py")),
+        "unsynced edit must emit walk_incomplete in JSON: {unsynced_json}"
+    );
+
+    let unsynced_text_out = fx.devmap(&lane, &["routes"]);
+    assert!(
+        unsynced_text_out.status.success(),
+        "{}",
+        stderr(&unsynced_text_out)
+    );
+    let unsynced_text = String::from_utf8_lossy(&unsynced_text_out.stdout);
+    assert!(
+        unsynced_text.contains("warning:") && unsynced_text.contains("unsynced_extra.py"),
+        "unsynced edit must emit warning banner in text mode: {unsynced_text}"
+    );
 }

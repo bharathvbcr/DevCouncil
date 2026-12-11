@@ -10861,4 +10861,94 @@ mod tests {
 
         let _ = remove_readonly_tree(&root);
     }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn graph_core_for_stacked_merges_route_additions_edits_tombstones_and_honors_cancel() {
+        let (root, _anchor, lane) = lane_over(
+            "graph-core-stacked",
+            &[
+                (
+                    "base_api.py",
+                    "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/base')\ndef get_base():\n    return {'ok': True}\n",
+                ),
+                (
+                    "removed_api.py",
+                    "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/gone')\ndef get_gone():\n    return {'gone': True}\n",
+                ),
+            ],
+        );
+
+        // Edit base_api.py, add delta_api.py, and delete removed_api.py in the lane.
+        fs::write(
+            lane.join("base_api.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/base-v2')\ndef get_base_v2():\n    return {'v': 2}\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("delta_api.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\n@app.post('/delta')\ndef post_delta():\n    return {'delta': True}\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("removed_api.py")).unwrap();
+        fs::write(
+            lane.join("client.ts"),
+            "export async function run() {\n  await fetch('/delta', { method: 'POST' });\n}\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let graph = crate::graph_core_for_stacked(&stacked).unwrap();
+        let mapped = crate::api_routes::route_map(
+            stacked.worktree_root(),
+            &graph,
+            &crate::api_routes::ScanBudget::default(),
+        );
+        let paths: Vec<&str> = mapped["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"/base-v2"),
+            "edited route missing: {mapped}"
+        );
+        assert!(paths.contains(&"/delta"), "added route missing: {mapped}");
+        assert!(
+            !paths.contains(&"/base"),
+            "replaced base route should not remain: {mapped}"
+        );
+        assert!(
+            !paths.contains(&"/gone"),
+            "tombstoned route should not remain: {mapped}"
+        );
+
+        let delta_route = mapped["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == "/delta")
+            .unwrap();
+        assert_eq!(
+            delta_route["consumers"].as_array().map(Vec::len),
+            Some(1),
+            "worktree client scan should find fetch('/delta'): {delta_route}"
+        );
+
+        // Pre-tripped Cancel must fail with QueryCancelled.
+        let cancel = crate::Cancel::new();
+        cancel.cancel();
+        let err = crate::graph_core_for_stacked_cancellable(&stacked, &cancel)
+            .expect_err("cancelled stacked graph core must fail");
+        assert!(
+            err.downcast_ref::<crate::QueryCancelled>().is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+
+        drop(stacked);
+        let _ = remove_readonly_tree(&root);
+    }
 }
