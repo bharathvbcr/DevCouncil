@@ -477,3 +477,140 @@ func TestRenderScrubbedCatchesPlantedTokensAndFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateBreakingChangeFindingsAndDegraded(t *testing.T) {
+	// 1. Removed symbol + signature change with callers + API shape mismatch -> ExitFail (1), blocking findings, no symbol leakage.
+	rep := Evaluate(EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      testBase,
+		HeadSHA:      testHead,
+		MergeBaseSHA: testBase,
+		Range:        cleanRange(),
+		Blast:        cleanBlast(),
+		Previews: []PreviewCheckResult{
+			{
+				Path: "pkg/a.go",
+				Report: &devmap.PreviewReport{
+					FilePath:        "pkg/a.go",
+					ParseStatus:     "Clean",
+					DeltaAvailable:  true,
+					FileIsIndexed:   true,
+					ComparedAgainst: "disk",
+					Symbols: []devmap.PreviewSymbol{
+						{SymbolName: "DeletedSecretSym", QualifiedName: "pkg/a.go::DeletedSecretSym", Kind: "function", Change: devmap.PreviewChangeRemoved},
+						{SymbolName: "ChangedSigWithCaller", QualifiedName: "pkg/a.go::ChangedSigWithCaller", Kind: "function", Change: devmap.PreviewChangeSignatureChanged},
+						{SymbolName: "ChangedSigNoCaller", QualifiedName: "pkg/a.go::ChangedSigNoCaller", Kind: "function", Change: devmap.PreviewChangeSignatureChanged},
+					},
+					BrokenCallers: devmap.PreviewCallersPage{
+						Items: []devmap.PreviewCaller{
+							{TargetSymbol: "pkg/a.go::ChangedSigWithCaller", CallerFile: "pkg/b.go", CallerSymbol: "pkg/b.go::Caller", Confidence: 0.95},
+						},
+						Shown: 1,
+						Total: 1,
+					},
+				},
+			},
+		},
+		ShapeCheck: &devmap.ShapeCheckReport{
+			MismatchCount: 1,
+			Mismatches: []devmap.ShapeCheckItem{
+				{
+					Route:            "/api/secret-route",
+					Verb:             "GET",
+					RouteID:          "GET /api/secret-route",
+					MissingInHandler: []string{"secret_field"},
+					Mismatch:         true,
+					Verdict:          "mismatch",
+					ConsumerCount:    2,
+				},
+			},
+			Scan: devmap.RouteScanStatus{Complete: true},
+		},
+	})
+
+	if rep.ExitCode != ExitFail || rep.Outcome != OutcomeFailure {
+		t.Fatalf("expected ExitFail (1), got exit=%d outcome=%s", rep.ExitCode, rep.Outcome)
+	}
+	if rep.Summary.BlockingFindings != 3 {
+		t.Fatalf("expected 3 blocking findings (removed, sig-with-caller, shape-mismatch), got %d: %+v", rep.Summary.BlockingFindings, rep.Findings)
+	}
+	gotTypes := map[string]bool{}
+	for _, f := range rep.Findings {
+		gotTypes[f.GapType] = true
+	}
+	for _, want := range []string{"breaking_symbol_removed", "breaking_signature_changed", "api_shape_mismatch"} {
+		if !gotTypes[want] {
+			t.Errorf("missing expected gap_type %q in %+v", want, rep.Findings)
+		}
+	}
+
+	// Verify privacy: Markdown, SARIF, and annotations must never leak symbol names or route fields.
+	md := RenderMarkdown(rep)
+	sarifBytes, err := RenderSARIF(rep)
+	if err != nil {
+		t.Fatalf("RenderSARIF: %v", err)
+	}
+	anns := strings.Join(RenderAnnotations(rep), "\n")
+	for _, forbidden := range []string{"DeletedSecretSym", "ChangedSigWithCaller", "secret_field", "/api/secret-route"} {
+		if strings.Contains(md, forbidden) || strings.Contains(string(sarifBytes), forbidden) || strings.Contains(anns, forbidden) {
+			t.Errorf("leaked forbidden token %q in rendered output", forbidden)
+		}
+	}
+
+	// 2. Preview parse failure -> Degraded (ExitError = 2).
+	parseFail := Evaluate(EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      testBase,
+		HeadSHA:      testHead,
+		MergeBaseSHA: testBase,
+		Range:        cleanRange(),
+		Blast:        cleanBlast(),
+		Previews: []PreviewCheckResult{
+			{
+				Path: "pkg/a.go",
+				Report: &devmap.PreviewReport{
+					FilePath:        "pkg/a.go",
+					ParseStatus:     "Failed",
+					DeltaAvailable:  false,
+					FileIsIndexed:   true,
+					ComparedAgainst: "disk",
+				},
+			},
+		},
+	})
+	if parseFail.ExitCode != ExitError || parseFail.Outcome != OutcomeError {
+		t.Fatalf("parse failure should degrade with exit 2, got exit=%d outcome=%s", parseFail.ExitCode, parseFail.Outcome)
+	}
+
+	// 3. Skipped source file (e.g. wall-clock timeout) -> Degraded (ExitError = 2).
+	skipped := Evaluate(EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      testBase,
+		HeadSHA:      testHead,
+		MergeBaseSHA: testBase,
+		Range:        cleanRange(),
+		Blast:        cleanBlast(),
+		Previews: []PreviewCheckResult{
+			{Path: "pkg/a.go", Skipped: true},
+		},
+	})
+	if skipped.ExitCode != ExitError || skipped.Outcome != OutcomeError {
+		t.Fatalf("skipped preview file should degrade with exit 2, got exit=%d outcome=%s", skipped.ExitCode, skipped.Outcome)
+	}
+
+	// 4. Incomplete shape-check scan -> Degraded (ExitError = 2).
+	incompleteShape := Evaluate(EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      testBase,
+		HeadSHA:      testHead,
+		MergeBaseSHA: testBase,
+		Range:        cleanRange(),
+		Blast:        cleanBlast(),
+		ShapeCheck: &devmap.ShapeCheckReport{
+			Scan: devmap.RouteScanStatus{Complete: false, Truncated: true},
+		},
+	})
+	if incompleteShape.ExitCode != ExitError || incompleteShape.Outcome != OutcomeError {
+		t.Fatalf("incomplete shape-check should degrade with exit 2, got exit=%d outcome=%s", incompleteShape.ExitCode, incompleteShape.Outcome)
+	}
+}
