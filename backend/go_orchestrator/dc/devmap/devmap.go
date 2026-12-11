@@ -365,6 +365,47 @@ type DeadSymbol struct {
 	ExemptionReason *string `json:"exemption_reason"`
 }
 
+// DeadCluster is a strongly-connected component of symbols reachable from
+// nothing outside the cluster, matching rust/devmap-analyze/src/dead_clusters.rs.
+type DeadCluster struct {
+	ClusterID  uint32   `json:"cluster_id"`
+	Members    []string `json:"members"`
+	Size       int      `json:"size"`
+	Confidence float64  `json:"confidence"`
+	Reason     string   `json:"reason"`
+}
+
+// ExcludedLanguage is one language's share of ExcludedPopulation, matching
+// rust/devmap-analyze/src/model.rs.
+type ExcludedLanguage struct {
+	Language    string            `json:"language"`
+	NotExamined uint64            `json:"not_examined"`
+	Exempt      uint64            `json:"exempt"`
+	ByReason    map[string]uint64 `json:"by_reason"`
+}
+
+// ExcludedPopulation counts uncalled symbols spared from dead-code findings,
+// matching rust/devmap-analyze/src/model.rs.
+type ExcludedPopulation struct {
+	NotExamined uint64             `json:"not_examined"`
+	Exempt      uint64             `json:"exempt"`
+	Languages   []ExcludedLanguage `json:"languages"`
+}
+
+// DeadResult extends Result[DeadSymbol] with the dead-cluster scan and
+// excluded-population disclosure emitted by `devmap --json dead`.
+type DeadResult struct {
+	Result[DeadSymbol]
+	// DeadClusters is nil when the cluster pass did not run or refused;
+	// a non-nil empty slice means the pass ran and found zero clusters.
+	DeadClusters           []DeadCluster
+	DeadClustersTruncated  int
+	DeadClustersIncomplete string
+	Excluded               *ExcludedPopulation
+	// Index is the post-query Status observed when qualifying this answer.
+	Index *Status
+}
+
 // Edge is one relation between two symbols, as `deps` reports it.
 //
 // This type exists because of a defect worth recording. The dependency queries
@@ -411,8 +452,17 @@ func (p page[T]) annotations() (string, string) { return p.Note, p.WalkIncomplet
 type (
 	edgeResult   = page[Edge]
 	searchResult = page[Symbol]
-	deadResult   = page[DeadSymbol]
 )
+
+// deadResult is the wire shape of `devmap --json dead`, preserving cluster and
+// excluded-population fields emitted by rust/devmap-query/src/model.rs.
+type deadResult struct {
+	page[DeadSymbol]
+	DeadClusters           []DeadCluster       `json:"dead_clusters"`
+	DeadClustersTruncated  int                 `json:"dead_clusters_truncated"`
+	DeadClustersIncomplete *string             `json:"dead_clusters_incomplete"`
+	Excluded               *ExcludedPopulation `json:"excluded"`
+}
 
 // identified reports whether the symbol carries anything usable.
 func (s Symbol) identified() bool { return s.FilePath != "" || s.Name != "" }
@@ -891,9 +941,63 @@ func (c *Client) Search(ctx context.Context, query string) (Result[Symbol], erro
 	return queryPage[Symbol](ctx, c, "search", "--", query)
 }
 
-// Dead lists symbols with no discovered callers.
-func (c *Client) Dead(ctx context.Context) (Result[DeadSymbol], error) {
-	return queryPage[DeadSymbol](ctx, c, "dead")
+// Dead lists symbols with no discovered callers, preserving dead_clusters,
+// dead_clusters_truncated, dead_clusters_incomplete, and excluded fields.
+func (c *Client) Dead(ctx context.Context) (DeadResult, error) {
+	args := []string{"dead", "--budget", strconv.Itoa(c.Budget)}
+	var wire deadResult
+	if _, err := c.decode(ctx, &wire, c.Timeout, args...); err != nil {
+		return DeadResult{}, err
+	}
+	if err := assertShape(args[0], wire.Items); err != nil {
+		return DeadResult{}, err
+	}
+	res := DeadResult{
+		Result: Result[DeadSymbol]{
+			Items:  wire.Items,
+			Hidden: wire.Hidden,
+			Note:   wire.Note,
+		},
+		DeadClusters:          wire.DeadClusters,
+		DeadClustersTruncated: wire.DeadClustersTruncated,
+		Excluded:              wire.Excluded,
+	}
+	if wire.WalkIncomplete != "" {
+		res.Degraded = append(res.Degraded, "devmap says the answer is partial: "+wire.WalkIncomplete)
+	}
+	if wire.DeadClustersIncomplete != nil && *wire.DeadClustersIncomplete != "" {
+		res.DeadClustersIncomplete = *wire.DeadClustersIncomplete
+		res.Degraded = append(res.Degraded, "dead cluster scan incomplete: "+res.DeadClustersIncomplete)
+	}
+	if wire.DeadClustersTruncated > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d dead cluster(s) were omitted by the cluster cap", wire.DeadClustersTruncated))
+	}
+
+	status, err := c.Status(ctx)
+	if err != nil {
+		res.Degraded = append(res.Degraded, fmt.Sprintf("index freshness unknown: %v", err))
+		return res, nil
+	}
+	res.Index = status
+	if !status.IsFresh {
+		res.Stale = true
+		res.Degraded = append(res.Degraded,
+			"the index is older than the working tree; these answers describe code as it was at the last build")
+	}
+	if status.PendingCount > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are pending indexing", status.PendingCount))
+	}
+	if status.Quarantined > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are quarantined and are not represented", status.Quarantined))
+	}
+	if wire.Hidden > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d result(s) were suppressed by the budget; this is a sample, not the whole answer", wire.Hidden))
+	}
+	return res, nil
 }
 
 // Deps returns the outbound edges of a file — what it depends on — or of a

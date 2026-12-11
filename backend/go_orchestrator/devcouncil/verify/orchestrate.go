@@ -266,6 +266,23 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
 	}
 
+	if in.DevMap != nil {
+		scopedFiles := in.ChangedFiles
+		if len(scopedFiles) == 0 {
+			scopedFiles = plannedExpectingChange(planned)
+		}
+		if len(scopedFiles) > 0 {
+			structGaps, structReport := EvaluateStructural(ctx, in.DevMap, taskID, scopedFiles, StructuralOptions{
+				Advisory: in.StructuralAdvisory,
+			})
+			gaps = append(gaps, structGaps...)
+			meta.Structural = &structReport
+			if structReport.Degraded && len(structReport.DegradedReasons) > 0 {
+				meta.DegradedReasons = append(meta.DegradedReasons, structReport.DegradedReasons...)
+			}
+		}
+	}
+
 	// Each claimed acceptance criterion, dispatched on its verification
 	// method. Commands count as passing only if at least one ran and none
 	// produced a gap: no commands is no evidence, not clean evidence.
@@ -330,6 +347,8 @@ type runMeta struct {
 	// DegradedReasons are checks that could not run and did not become a
 	// blocking gap. A run with any is "degraded": never passed.
 	DegradedReasons []string
+	// Structural holds optional DevMap structural diagnostics summary metadata.
+	Structural *StructuralReport
 	// Commands is what each verification command did, for the stored run.
 	Commands   []CommandRecord
 	StartedAt  time.Time
@@ -492,6 +511,7 @@ func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
+		Structural:            meta.Structural,
 		BlockingGaps:          blockingGaps,
 		NextActions:           blocking,
 		AdvisoryActions:       advisory,
@@ -534,6 +554,7 @@ func ToCLITask(taskID string, gaps []Gap, meta runMeta) TaskCLIResult {
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
+		Structural:            meta.Structural,
 		GapCount:              len(gaps),
 		BlockingGapCount:      blockingCount,
 		Gaps:                  gaps,
@@ -1032,6 +1053,7 @@ func Persist(ctx context.Context, client *store.Client, taskID string, gaps []Ga
 		// what ToMCP reports. Storing only meta.DegradedReasons left the
 		// record without the reason the caller was shown.
 		"degraded_reasons":   verdictReasons(gaps, meta),
+		"structural":         meta.Structural,
 		"gap_count":          len(stored),
 		"blocking_gap_count": blocking,
 	})

@@ -1873,11 +1873,142 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
     }
     if locations.len() > MAX_LOCATIONS {
         parts.push(format!(
-            "list short: walked {MAX_LOCATIONS} of {} edited location(s); the rest were capped for context."
-            , locations.len()
+            "list short: walked {MAX_LOCATIONS} of {} edited location(s); the rest were capped for context.",
+            locations.len()
         ));
     }
-    Some(truncate(&parts.join("\n"), POST_TOOL_BLAST_CONTEXT_CAP))
+    let structural =
+        compose_local_structural_warnings(store, &locations, started, budget, MAX_LOCATIONS);
+    let blast_text = parts.join("\n");
+    if let Some(warnings) = structural {
+        // Reserve room for the bounded local structural warnings so a verbose
+        // blast block does not silently clip them out of additionalContext.
+        const STRUCTURAL_CAP: usize = 320;
+        let bounded_warnings = truncate(&warnings, STRUCTURAL_CAP);
+        let blast_cap = POST_TOOL_BLAST_CONTEXT_CAP
+            .saturating_sub(bounded_warnings.len())
+            .saturating_sub(1);
+        let combined = format!("{}\n{}", truncate(&blast_text, blast_cap), bounded_warnings);
+        return Some(truncate(&combined, POST_TOOL_BLAST_CONTEXT_CAP));
+    }
+    Some(truncate(&blast_text, POST_TOOL_BLAST_CONTEXT_CAP))
+}
+
+/// Lightweight, read-only local structural warnings for edited paths using the
+/// already-open on-disk `Store`. Checks ONLY local dead-symbol entries and
+/// whether the file has any local inbound importer — skipping expensive clone
+/// and full-graph `graph_intel` scans to stay within `POST_TOOL_BLAST_BUDGET`.
+fn compose_local_structural_warnings(
+    store: &devmap_store::Store,
+    locations: &[(String, u32, u32)],
+    started: Instant,
+    budget: Duration,
+    max_files: usize,
+) -> Option<String> {
+    const MAX_DEAD_PER_FILE: usize = 5;
+    const LOCAL_IMPORTER_MIN_CONFIDENCE: f32 = 0.4;
+
+    if started.elapsed() >= budget {
+        return None;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for (path, _, _) in locations {
+        if !seen.contains(&path.as_str()) {
+            seen.push(path.as_str());
+            if seen.len() >= max_files {
+                break;
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for path in seen {
+        if started.elapsed() >= budget {
+            break;
+        }
+        if let Ok(dead) = store.dead_symbols_for_file(path, MAX_DEAD_PER_FILE + 1) {
+            if !dead.is_empty() {
+                let names: Vec<&str> = dead
+                    .iter()
+                    .take(MAX_DEAD_PER_FILE)
+                    .map(|d| d.symbol_name.as_str())
+                    .collect();
+                let suffix = if dead.len() > MAX_DEAD_PER_FILE {
+                    " (+more)"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "  {path}: uncalled symbol(s): {}{suffix}",
+                    names.join(", ")
+                ));
+            }
+        }
+        if started.elapsed() >= budget {
+            break;
+        }
+        if !is_likely_hook_unwired_exempt(path) {
+            if let Ok(Some(false)) =
+                store.file_has_local_importer(path, LOCAL_IMPORTER_MIN_CONFIDENCE)
+            {
+                lines.push(format!(
+                    "  {path}: no inbound production importers in index (potentially unwired)"
+                ));
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    out.push("DevMap local structural warnings (pre-edit index):".to_string());
+    out.extend(lines);
+    Some(out.join("\n"))
+}
+
+/// Fast path-only filter for test files, entry points, and non-code files so
+/// passive PostToolUse unwired warnings avoid noisy false positives without
+/// needing a full-graph extraction scan.
+fn is_likely_hook_unwired_exempt(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.contains("/__tests__/")
+        || lower.contains("/testdata/")
+        || lower.starts_with("testdata/")
+        || lower.contains("/fixtures/")
+        || lower.contains("/vendor/")
+        || lower.starts_with("vendor/")
+        || file_name.starts_with("test_")
+        || file_name.ends_with("_test.go")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.py")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+    {
+        return true;
+    }
+    matches!(
+        file_name,
+        "main.go"
+            | "main.rs"
+            | "lib.rs"
+            | "mod.rs"
+            | "main.py"
+            | "__init__.py"
+            | "__main__.py"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+            | "main.ts"
+            | "main.js"
+            | "app.tsx"
+            | "app.ts"
+    )
 }
 
 /// The stacked-lane line of a hook blast report. It reads only what is already
@@ -12363,5 +12494,75 @@ mod attack_hook_trust {
             !notice.contains('\u{202e}'),
             "raw bidi override in hook context: {notice:?}"
         );
+    }
+
+    #[test]
+    fn post_tool_use_local_structural_warnings_report_dead_and_unwired_within_budget() {
+        let base = scratch("local-structural");
+        let db_path = base.join("devmap.sqlite");
+        let store = devmap_store::Store::open(&db_path).expect("open store");
+
+        let exts = vec![devmap_extract::extract_file(
+            "pkg/orphan.py",
+            "def _unused_helper():\n    return 1\n",
+        )];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).expect("resolve");
+        let mut analysis = devmap_analyze::analyze(&exts, &res);
+        if !analysis
+            .dead_symbols
+            .iter()
+            .any(|d| d.symbol_name == "_unused_helper" && !d.is_exempt)
+        {
+            analysis
+                .dead_symbols
+                .push(devmap_analyze::DeadSymbolReport {
+                    symbol_name: "_unused_helper".into(),
+                    file_path: "pkg/orphan.py".into(),
+                    confidence: 0.9,
+                    is_exempt: false,
+                    exemption_reason: None,
+                    evidence: None,
+                });
+        }
+        store
+            .save_generation(&exts, &res, &analysis)
+            .expect("save generation");
+
+        let locations = vec![("pkg/orphan.py".to_string(), 1, 3)];
+        let note = compose_local_structural_warnings(
+            &store,
+            &locations,
+            Instant::now(),
+            POST_TOOL_BLAST_BUDGET,
+            4,
+        )
+        .expect("expected local structural warning");
+        assert!(
+            note.contains("_unused_helper"),
+            "missing dead symbol warning: {note}"
+        );
+        assert!(
+            note.contains("potentially unwired"),
+            "missing unwired file warning: {note}"
+        );
+
+        // Expired budget must return None immediately without blocking.
+        let expired = compose_local_structural_warnings(
+            &store,
+            &locations,
+            Instant::now(),
+            Duration::ZERO,
+            4,
+        );
+        assert!(expired.is_none(), "zero budget must skip local warnings");
+
+        // Test files and entry points are not flagged as unwired.
+        assert!(is_likely_hook_unwired_exempt("pkg/foo_test.go"));
+        assert!(is_likely_hook_unwired_exempt("src/main.rs"));
+        assert!(!is_likely_hook_unwired_exempt("pkg/orphan.py"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

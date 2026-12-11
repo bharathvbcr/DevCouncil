@@ -37,6 +37,16 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case "unwired_file":
+		return "Changed file has no production importers or wiring."
+	case "dead_symbol":
+		return "Unreferenced symbol detected in changed file."
+	case "stranded_code":
+		return "Unreachable symbol cluster or stranded module detected in changed file."
+	case "duplicate_code":
+		return "Duplicated symbol body detected in changed file."
+	case "structural_bloat":
+		return "Structural complexity or import cycle detected in changed file."
 	default:
 		return "Verification finding detected."
 	}
@@ -147,6 +157,31 @@ func Evaluate(in EvalInput) Report {
 		}
 	}
 
+	for _, g := range in.StructuralGaps {
+		path := ""
+		if g.File != nil {
+			path = *g.File
+		}
+		line := 0
+		if g.Line != nil {
+			line = *g.Line
+		}
+		// Structural findings default to advisory mode in PR gate and always
+		// use privacy-safe FixedGapMessage text and redacted paths.
+		item := FindingItem{
+			ID:         g.ID,
+			GapType:    g.GapType,
+			Severity:   g.Severity,
+			Blocking:   false,
+			HardSafety: false,
+			Path:       redactSecretPath(path),
+			Line:       line,
+			Message:    FixedGapMessage(g.GapType),
+		}
+		findings = append(findings, item)
+		advisoryCount++
+	}
+
 	sort.Slice(stubAllowed, func(i, j int) bool {
 		if stubAllowed[i].Path != stubAllowed[j].Path {
 			return stubAllowed[i].Path < stubAllowed[j].Path
@@ -192,6 +227,34 @@ func Evaluate(in EvalInput) Report {
 			Message: "AST stub/test rigor checks are not applicable to the changed file types.",
 		})
 	}
+	var structuralSummary *StructuralSummary
+	if in.Structural != nil {
+		var degradedCodes []string
+		if in.Structural.GenerationDrift {
+			degradedCodes = append(degradedCodes, "structural_generation_drift")
+			notices = append(notices, NoticeItem{
+				Code:    "structural_generation_drift",
+				Message: "DevMap index generation changed during structural queries; inconsistent snapshot discarded.",
+			})
+		} else if in.Structural.Degraded {
+			degradedCodes = append(degradedCodes, "structural_diagnostics_degraded")
+			notices = append(notices, NoticeItem{
+				Code:    "structural_diagnostics_degraded",
+				Message: "DevMap structural diagnostics degraded or incomplete.",
+			})
+		}
+		structuralSummary = &StructuralSummary{
+			Available:        in.Structural.Available,
+			Degraded:         in.Structural.Degraded,
+			GenerationID:     in.Structural.GenerationID,
+			UnwiredFiles:     in.Structural.UnwiredFiles,
+			DeadSymbols:      in.Structural.DeadSymbols,
+			StrandedClusters: in.Structural.StrandedClusters,
+			DuplicateGroups:  in.Structural.DuplicateGroups,
+			StructuralBloat:  in.Structural.StructuralBloat,
+			DegradedCodes:    degradedCodes,
+		}
+	}
 	notices = sortNoticeItems(notices)
 
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
@@ -219,6 +282,7 @@ func Evaluate(in EvalInput) Report {
 		GatesRun:        gatesRun,
 		Coverage:        cov,
 		Blast:           blastQ,
+		Structural:      structuralSummary,
 		Findings:        findings,
 		StubAllowed:     stubAllowed,
 		Degraded:        degraded,
