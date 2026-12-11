@@ -165,6 +165,8 @@ mod stored_edges_keep_the_confidence_their_evidence_earned;
 mod subsystem_handoff_paths_are_computed;
 #[cfg(feature = "parse")]
 mod subsystem_neighbours_are_computed;
+#[cfg(feature = "parse")]
+mod subsystem_partition_by_manifests;
 mod subsystem_roles_and_file_kinds_are_computed;
 #[cfg(feature = "parse")]
 mod the_core_graph_is_the_artifacts_nodes_and_edges;
