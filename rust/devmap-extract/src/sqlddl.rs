@@ -107,6 +107,20 @@ impl ErrorRanges {
             .get(at)
             .is_some_and(|&(range_start, _)| range_start < end)
     }
+
+    /// `[start, end)` overlaps an error range, or sits strictly between two
+    /// error ranges (e.g. when unpaired quotes in an earlier and later
+    /// statement swallow intervening statements into a single string literal
+    /// whose errors only land at the two boundaries).
+    fn covers_or_brackets(&self, start: usize, end: usize) -> bool {
+        if self.overlaps(start, end) {
+            return true;
+        }
+        let at = self
+            .merged
+            .partition_point(|&(_, range_end)| range_end <= start);
+        at > 0 && at < self.merged.len()
+    }
 }
 
 /// Put back relations whose statement overlaps a parse error and whose symbol
@@ -193,7 +207,7 @@ fn plan(
     let mut installs = Vec::new();
     let mut reparses = 0usize;
     for statement in &scan.relations {
-        if !errors.overlaps(statement.start, statement.end) {
+        if !errors.covers_or_brackets(statement.start, statement.end) {
             continue;
         }
         if past(deadline) {
@@ -1750,6 +1764,18 @@ CREATE TABLE work_events (id INT CHECK(json_valid(id)));
         assert!(!ranges.overlaps(0, 10) && !ranges.overlaps(25, 30));
         assert!(ranges.overlaps(30, 41) && !ranges.overlaps(30, 40));
         assert!(!ErrorRanges::default().overlaps(0, usize::MAX));
+
+        // Bracketed between two disjoint error ranges, but not before the first
+        // or after the last, and never on an empty (Clean) set.
+        assert!(ranges.covers_or_brackets(25, 30));
+        assert!(ranges.covers_or_brackets(30, 40));
+        assert!(!ranges.covers_or_brackets(0, 10));
+        assert!(!ranges.covers_or_brackets(40, 50));
+        assert!(!ErrorRanges::default().covers_or_brackets(0, usize::MAX));
+        let single = ErrorRanges::new([(10, 20)].into_iter());
+        assert!(!single.covers_or_brackets(0, 10));
+        assert!(single.covers_or_brackets(15, 25));
+        assert!(!single.covers_or_brackets(20, 30));
     }
 
     fn with_ctx<R>(delimiter: &str, run: impl FnOnce(Ctx) -> R) -> R {
