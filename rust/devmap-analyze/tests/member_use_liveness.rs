@@ -55,7 +55,7 @@ fn reading_a_property_through_a_typed_receiver_is_a_use() {
         ),
         (
             "pkg/main.py",
-            "from pkg.config import GatesConfig\n\n\ndef go():\n    cfg = GatesConfig()\n    return cfg.enabled\n",
+            "from pkg.config import GatesConfig\n\n\ndef go():\n    cfg = GatesConfig()\n    return cfg.enabled\n\n\nif __name__ == \"__main__\":\n    go()\n",
         ),
     ]);
     assert!(
@@ -171,16 +171,27 @@ fn a_module_qualified_call_does_not_bind_to_a_same_named_local() {
             "from pkg import inner as inner_handlers\n\n\ndef reset_caches():\n    return inner_handlers.reset_caches()\n",
         ),
     ]);
-    assert!(
-        !is_reported_in(&reports, "pkg/inner.py", "reset_caches"),
-        "the imported module's `reset_caches` is called on the line above: {reports:?}"
+    // `pkg/outer.py::reset_caches` is itself uncalled, so iterative peeling
+    // marks `pkg/inner.py::reset_caches` transitively dead (`only_dead_callers`),
+    // proving the call resolved to `inner` rather than fabricating a self-call.
+    let inner_report = reports
+        .iter()
+        .find(|r| r.file_path == "pkg/inner.py" && r.symbol_name == "reset_caches" && !r.is_exempt)
+        .expect("outer is dead so inner is transitively peeled");
+    assert_eq!(
+        inner_report.exemption_reason.as_deref(),
+        Some(ONLY_DEAD_CALLERS_REASON),
+        "inner must only be dead via its dead caller, not directly callerless: {inner_report:?}"
     );
-    // And the caller's own same-named function really is uncalled here, so the
-    // assertion above cannot be passing merely because nothing is reported.
-    assert!(
-        is_reported_in(&reports, "pkg/outer.py", "reset_caches"),
-        "nothing calls the outer function; the fix must not have made every \
-         same-named symbol look live: {reports:?}"
+    // And the caller's own same-named function really is directly uncalled here.
+    let outer_report = reports
+        .iter()
+        .find(|r| r.file_path == "pkg/outer.py" && r.symbol_name == "reset_caches" && !r.is_exempt)
+        .expect("nothing calls the outer function");
+    assert_ne!(
+        outer_report.exemption_reason.as_deref(),
+        Some(ONLY_DEAD_CALLERS_REASON),
+        "outer is directly callerless, not transitively peeled: {outer_report:?}"
     );
 }
 
@@ -193,7 +204,7 @@ fn a_module_qualified_call_does_not_bind_to_a_same_named_local() {
 fn a_self_qualified_call_still_resolves_in_its_own_file() {
     let reports = reports(&[(
         "pkg/one.py",
-        "class Thing:\n    def helper(self):\n        return 1\n\n    def run(self):\n        return self.helper()\n",
+        "class Thing:\n    def helper(self):\n        return 1\n\n    def run(self):\n        return self.helper()\n\n\nif __name__ == \"__main__\":\n    Thing().run()\n",
     )]);
     assert!(
         !is_reported(&reports, "Thing.helper"),
@@ -221,7 +232,7 @@ fn a_method_call_receiver_is_a_use_of_the_receiver() {
         ),
         (
             "pkg/aider.py",
-            "from pkg import common as _common\n\nconsole = _common.console\nunused_alias = _common.console\n\n\ndef show():\n    console.print('hi')\n",
+            "from pkg import common as _common\n\nconsole = _common.console\nunused_alias = _common.console\n\n\ndef show():\n    console.print('hi')\n\n\nif __name__ == \"__main__\":\n    show()\n",
         ),
     ]);
     assert!(
@@ -273,19 +284,19 @@ fn rust_uses_that_are_not_ordinary_calls_keep_the_symbol_live() {
             "fn unknown_ctime() -> i128 { -1 }\n",
             "fn genuinely_dead() -> i128 { 0 }\n",
             "#[derive(serde::Deserialize)]\n",
-            "struct Stamp {\n",
+            "pub struct Stamp {\n",
             "    #[serde(default = \"unknown_ctime\")]\n",
             "    ctime_ns: i128,\n",
             "}\n",
             "\n",
             "fn test_commands() -> u8 { 1 }\n",
-            "fn go() {\n",
+            "pub fn go() {\n",
             "    let test_commands = test_commands();\n",
             "    let _ = test_commands;\n",
             "}\n",
             "\n",
             "fn marker(_path: &str, _prefix: &str) -> bool { false }\n",
-            "fn local_provider() {\n",
+            "pub fn local_provider() {\n",
             "    let has = |marker: &str| marker.starts_with(\"x\");\n",
             "    let _ = has(\"n\") && marker(\"Cargo.toml\", \".\");\n",
             "}\n",
@@ -300,7 +311,7 @@ fn rust_uses_that_are_not_ordinary_calls_keep_the_symbol_live() {
             "impl Cache {\n",
             "    fn stamp_rule() {}\n",
             "    fn unused_method() {}\n",
-            "    fn rule_stamps() {\n",
+            "    pub fn rule_stamps() {\n",
             "        let _ = [()].into_iter().map(Self::stamp_rule);\n",
             "    }\n",
             "}\n",
@@ -308,7 +319,7 @@ fn rust_uses_that_are_not_ordinary_calls_keep_the_symbol_live() {
             "struct Daemon;\n",
             "impl Daemon {\n",
             "    fn vanished_reason(&self) -> Option<u8> { None }\n",
-            "    fn run_loop(&self) {\n",
+            "    pub fn run_loop(&self) {\n",
             "        tokio::select! {\n",
             "            _ = ticker.tick() => {\n",
             "                self.vanished_reason();\n",
@@ -319,7 +330,7 @@ fn rust_uses_that_are_not_ordinary_calls_keep_the_symbol_live() {
             "\n",
             "struct Store;\n",
             "impl Store {\n",
-            "    fn checkpoint_wal(&self) {\n",
+            "    pub fn checkpoint_wal(&self) {\n",
             "        fn run() {}\n",
             "        run();\n",
             "    }\n",
@@ -335,7 +346,7 @@ fn rust_uses_that_are_not_ordinary_calls_keep_the_symbol_live() {
             "    by_target_symbol: Adjacency,\n",
             "}\n",
             "impl Edges {\n",
-            "    fn symbols(&self, reverse: bool) {\n",
+            "    pub fn symbols(&self, reverse: bool) {\n",
             "        let adjacency = if reverse {\n",
             "            &self.by_target_symbol\n",
             "        } else {\n",
