@@ -2412,7 +2412,8 @@ Candidate list to verify, not a delete list.",
         rather than silently absent from the answer."},
                 "tests": {"type": "object",
                     "description": "A budgeted envelope of test files, nearest-first. Read its \
-        `truncated` before treating the list as the complete set to run."},
+        `resolution`, `walk_incomplete`, and `truncated` before treating the list as the complete \
+        set to run."},
                 "blast_radius": {"type": "object",
                     "description": "The inbound walk the test list was derived from."}
             },

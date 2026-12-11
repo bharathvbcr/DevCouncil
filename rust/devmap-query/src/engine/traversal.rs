@@ -468,11 +468,24 @@ pub(super) struct BlastWalk {
     pub(super) coverage_gap: Option<String>,
 }
 
+/// Reason attached to `ResolutionAvailability::Unavailable` when no target
+/// resolved to an indexed traversal start.
+pub(super) const NO_TARGET_MATCHED_REASON: &str = "no target matched an indexed traversal start";
+
 impl BlastWalk {
     /// Why the walk is a lower bound, or `None` when it ran to completion.
     pub(super) fn incomplete_reason(&self) -> Option<String> {
+        let unmatched = (!self.unresolved_seeds && !self.unmatched.is_empty()).then(|| {
+            format!(
+                "{} target(s) matched no indexed traversal start and were skipped",
+                self.unmatched.len()
+            )
+        });
         devmap_analyze::combine_reasons(
-            self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES),
+            devmap_analyze::combine_reasons(
+                self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES),
+                unmatched,
+            ),
             self.coverage_gap.clone(),
         )
     }
@@ -516,7 +529,7 @@ impl BlastWalk {
         );
         if self.unresolved_seeds {
             radius.layers.resolution = ResolutionAvailability::Unavailable {
-                reason: "no target matched an indexed traversal start".to_string(),
+                reason: NO_TARGET_MATCHED_REASON.to_string(),
             };
         }
         radius.layers.walk_incomplete = incomplete;
