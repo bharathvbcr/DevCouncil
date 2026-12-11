@@ -3124,6 +3124,7 @@ impl StackedStore {
                             exact: sig.exact,
                             structural: sig.structural,
                             nodes: sig.nodes,
+                            sketch: sig.sketch,
                         });
                     } else {
                         unsigned += 1;

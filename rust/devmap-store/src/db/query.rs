@@ -1696,7 +1696,7 @@ impl Store {
         };
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
-                    n.body_exact, n.body_structural, n.body_nodes
+                    n.body_exact, n.body_structural, n.body_nodes, n.body_sketch
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
@@ -1716,13 +1716,14 @@ impl Store {
                 row.get::<_, Option<i64>>(6)?,
                 row.get::<_, Option<i64>>(7)?,
                 row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<Vec<u8>>>(9)?,
             ))
         })?;
 
         let mut candidates = Vec::new();
         let mut unsigned = 0usize;
         for row in rows {
-            let (path, name, qn, kind, start, end, exact, structural, nodes) = row?;
+            let (path, name, qn, kind, start, end, exact, structural, nodes, sketch_blob) = row?;
             // All three or none. A row missing any part carries no usable
             // signature, and half a signature must not be grouped on.
             let (Some(exact), Some(structural), Some(nodes)) = (exact, structural, nodes) else {
@@ -1736,6 +1737,21 @@ impl Store {
                 unsigned += 1;
                 continue;
             };
+            let sketch = sketch_blob.and_then(|bytes| {
+                let expected = devmap_extract::model::BODY_SKETCH_LEN * 4;
+                if bytes.len() != expected {
+                    return None;
+                }
+                let mut arr = [0u32; devmap_extract::model::BODY_SKETCH_LEN];
+                let (chunks, remainder) = bytes.as_chunks::<4>();
+                if !remainder.is_empty() || chunks.len() != arr.len() {
+                    return None;
+                }
+                for (slot, chunk) in arr.iter_mut().zip(chunks) {
+                    *slot = u32::from_le_bytes(*chunk);
+                }
+                Some(arr)
+            });
             let (span_start, span_end) = checked_span(&path, &name, start, end)?;
             candidates.push(CloneCandidate {
                 file_path: path,
@@ -1748,6 +1764,7 @@ impl Store {
                 exact: exact as u64,
                 structural: structural as u64,
                 nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
+                sketch,
             });
         }
         Ok((candidates, unsigned))

@@ -1000,7 +1000,17 @@ impl ExtractedSymbol {
     }
 }
 
-/// Two hashes of one symbol body, from [`crate::clonesig`].
+/// Number of 32-bit MinHash components in a symbol's body sketch.
+///
+/// 32 × 4 = 128 bytes per signed symbol: compact enough to keep SQLite store
+/// size bounded while supporting 8-band × 4-row LSH for Type-3 near-clones.
+pub const BODY_SKETCH_LEN: usize = 32;
+
+/// Fixed-size MinHash sketch over body AST k-shingles.
+pub type BodySketch = [u32; BODY_SKETCH_LEN];
+
+/// Two hashes and an optional MinHash sketch of one symbol body, from
+/// [`crate::clonesig`].
 ///
 /// Kept in the model rather than beside the walk that computes it so the query
 /// half of the workspace can read signatures back without the `parse` feature
@@ -1014,6 +1024,10 @@ pub struct BodySignature {
     /// Non-comment nodes hashed. The weight behind a match — a 500-node
     /// collision is evidence, a 24-node one is a coincidence waiting to happen.
     pub nodes: u32,
+    /// Compact MinHash sketch over body AST k-shingles for Type-3 near-clone
+    /// detection. `None` for pre-migration rows or unsigned symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<BodySketch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

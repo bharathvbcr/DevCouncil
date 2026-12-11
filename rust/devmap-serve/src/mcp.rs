@@ -1762,13 +1762,13 @@ and a path the index does not contain are different envelopes (`presence`: `inde
             }),
         ),
         "clones" => (
-            "Duplicate and structurally similar code groups.",
+            "Duplicate, structurally similar, and near-duplicate code groups.",
             json!({
                 "type": "object",
                 "properties": {
                     "budget": budget_prop(2000),
-                    "kind": {"type": "string", "enum": ["exact", "structural"],
-                        "description": "Restrict to one clone kind. Omit for both."},
+                    "kind": {"type": "string", "enum": ["exact", "structural", "near"],
+                        "description": "Restrict to one clone kind. Omit for all."},
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Ignore groups whose members are smaller than this AST node count."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
@@ -1776,7 +1776,13 @@ and a path the index does not contain are different envelopes (`presence`: `inde
 indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each \
 with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
 whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
-under."}
+under."},
+                    "include_tests": {"type": "boolean", "default": false,
+                        "description": "Include symbols from test files (excluded by default via is_test_path)."},
+                    "cross_file_only": {"type": "boolean", "default": false,
+                        "description": "Restrict results to clone groups whose members span multiple files."},
+                    "min_similarity": {"type": "number", "minimum": 0.7, "maximum": 1.0,
+                        "description": "Minimum MinHash Jaccard similarity for near-clone groups (default 0.75, minimum 0.70)."}
                 },
                 "additionalProperties": false
             }),
