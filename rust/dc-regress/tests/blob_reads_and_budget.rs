@@ -282,6 +282,7 @@ fn change_of(files: usize) -> ChangeSet {
             })
             .collect(),
         capped: false,
+        coverage: Default::default(),
     }
 }
 

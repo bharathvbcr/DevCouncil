@@ -39,10 +39,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -57,7 +59,10 @@ const BinaryEnv = "MANVI_VERIFY_BINARY"
 
 // SchemaVersion must match dcverify's `health.schema_version`. A mismatch is
 // refused rather than decoded through the wrong shape.
-const SchemaVersion = 1
+//
+// Schema version 2 introduces the streaming `check-stream` subcommand and
+// per-file cap reporting (`scan_complete`, `files_scanned`, `files_skipped`).
+const SchemaVersion = 2
 
 // identity is how the binary names itself to a health probe. A binary that
 // answers with anything else is some other program that happens to sit at the
@@ -178,6 +183,12 @@ type Client struct {
 	// outside this package sets them.
 	maxOutput int
 	maxStderr int
+
+	// verifiedMu guards verifiedBinary, which records the Binary path that
+	// passed strict SchemaVersion negotiation via Available so CheckStream
+	// never invokes a v1 binary with v2 streaming flags.
+	verifiedMu     sync.Mutex
+	verifiedBinary string
 }
 
 // New builds a client with defaults.
@@ -228,6 +239,21 @@ type Request struct {
 	// coverage gate does not run — see Coverage.Measured for why that is not
 	// the same as a diff with no coverage gaps.
 	CoveragePath string
+}
+
+// StreamRequest is one streaming v2 rigor check (`dcverify check-stream`).
+type StreamRequest struct {
+	// DiffReader streams a unified diff directly to `dcverify check-stream`
+	// stdin without buffering the full diff in Go memory.
+	DiffReader io.Reader
+	// Planned is the task's planned file paths (or binary paths in range mode).
+	Planned []string
+	// CoveragePath is an optional LCOV profile for the same change.
+	CoveragePath string
+	// MaxFileBytes overrides the per-file section byte ceiling when > 0.
+	MaxFileBytes int
+	// DeadlineMS overrides the overall stream wall-clock deadline when > 0.
+	DeadlineMS int64
 }
 
 // Finding is one rigor finding: a gate, where it fired, and what it saw.
@@ -336,6 +362,17 @@ type Result struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error"`
 
+	// SchemaVersion is the protocol version reported by the verifier (2 for
+	// streaming-capable builds).
+	SchemaVersion int `json:"schema_version"`
+	// ScanComplete is true only when every file section in the stream was
+	// scanned within the per-file byte limit (FilesSkipped is empty).
+	ScanComplete bool `json:"scan_complete"`
+	// FilesScanned is how many file sections were parsed and scanned.
+	FilesScanned int `json:"files_scanned"`
+	// FilesSkipped lists paths whose diff section exceeded the per-file cap.
+	FilesSkipped []string `json:"files_skipped"`
+
 	// Files is how many paths the diff touched: a rename counts its source
 	// and its destination, both of which scope classification judges.
 	Files int `json:"files"`
@@ -396,6 +433,10 @@ type Result struct {
 type wireResult struct {
 	OK                    bool          `json:"ok"`
 	Error                 string        `json:"error"`
+	SchemaVersion         *int          `json:"schema_version"`
+	ScanComplete          *bool         `json:"scan_complete"`
+	FilesScanned          int           `json:"files_scanned"`
+	FilesSkipped          []string      `json:"files_skipped"`
 	Files                 int           `json:"files"`
 	InScope               []string      `json:"in_scope"`
 	Orphans               []string      `json:"orphans"`
@@ -550,6 +591,131 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 	out := &Result{
 		OK:                    wire.OK,
 		Error:                 wire.Error,
+		SchemaVersion:         SchemaVersion,
+		ScanComplete:          true,
+		FilesScanned:          wire.FilesScanned,
+		FilesSkipped:          wire.FilesSkipped,
+		Files:                 wire.Files,
+		InScope:               wire.InScope,
+		Orphans:               wire.Orphans,
+		UntouchedPlanned:      wire.UntouchedPlanned,
+		Findings:              wire.Findings,
+		StubASTParsedFiles:    wire.StubASTParsedFiles,
+		RunnerHijackChecked:   wire.RunnerHijackChecked,
+		LeanTCBChecked:        wire.LeanTCBChecked,
+		StubASTDegraded:       wire.StubASTDegraded,
+		coverageGaps:          wire.CoverageGaps,
+		coverageUnmeasured:    wire.CoverageUnmeasured,
+		coverageSkippedByType: wire.CoverageSkippedByType,
+		coverageMeasured:      req.CoveragePath != "",
+	}
+	if wire.SchemaVersion != nil {
+		out.SchemaVersion = *wire.SchemaVersion
+	}
+	if wire.ScanComplete != nil {
+		out.ScanComplete = *wire.ScanComplete
+	}
+	if wire.Substance == nil {
+		return nil, fmt.Errorf(
+			"the verifier at %s returned no substance measurement; it predates the "+
+				"substance gate. Rebuild it from this tree (`cargo build -p dc-verify "+
+				"--bin dcverify`) or point %s at one that has it — an absent "+
+				"measurement must not be read as a diff too small to measure",
+			c.Binary, BinaryEnv)
+	}
+	out.Substance = *wire.Substance
+	if err := validate(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ensureStreamCapable enforces strict schema version negotiation so an older
+// v1 dcverify binary is never invoked with v2 streaming flags.
+func (c *Client) ensureStreamCapable(ctx context.Context) error {
+	c.verifiedMu.Lock()
+	already := c.verifiedBinary == c.Binary && c.Binary != ""
+	c.verifiedMu.Unlock()
+	if already {
+		return nil
+	}
+	if err := c.Available(ctx); err != nil {
+		return fmt.Errorf("verifier at %s does not support streaming schema %d: %w", c.Binary, SchemaVersion, err)
+	}
+	c.verifiedMu.Lock()
+	c.verifiedBinary = c.Binary
+	c.verifiedMu.Unlock()
+	return nil
+}
+
+// CheckStream runs the rigor gates by streaming a unified diff directly into
+// `dcverify check-stream` without buffering the whole diff in Go memory.
+//
+// Strict schema version negotiation via Available runs before `check-stream`
+// is ever invoked, so a v1 binary is refused rather than invoked with v2 flags
+// or silently downgraded to a partial v1 read.
+func (c *Client) CheckStream(ctx context.Context, req StreamRequest) (*Result, error) {
+	if c == nil || c.Binary == "" {
+		return nil, ErrNoBinary
+	}
+	if req.DiffReader == nil {
+		return nil, errors.New("CheckStream requires a non-nil DiffReader")
+	}
+	if err := c.ensureStreamCapable(ctx); err != nil {
+		return nil, err
+	}
+
+	args := []string{"check-stream"}
+	if len(req.Planned) > 0 {
+		encoded, err := encodePlanned(req.Planned)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--planned", encoded)
+	}
+	if req.CoveragePath != "" {
+		args = append(args, "--coverage", req.CoveragePath)
+	}
+	if c.Root != "" {
+		args = append(args, "--root", c.Root)
+	}
+	if req.MaxFileBytes > 0 {
+		args = append(args, "--max-file-bytes", strconv.Itoa(req.MaxFileBytes))
+	}
+	if req.DeadlineMS > 0 {
+		args = append(args, "--deadline-ms", strconv.FormatInt(req.DeadlineMS, 10))
+	}
+
+	var wire wireResult
+	if err := c.runReader(ctx, args, req.DiffReader, &wire); err != nil {
+		return nil, err
+	}
+	if wire.SchemaVersion == nil || *wire.SchemaVersion != SchemaVersion {
+		got := 0
+		if wire.SchemaVersion != nil {
+			got = *wire.SchemaVersion
+		}
+		return nil, fmt.Errorf("verifier at %s replied with schema_version %d, expected %d", c.Binary, got, SchemaVersion)
+	}
+	if wire.ScanComplete == nil {
+		return nil, fmt.Errorf("verifier at %s omitted scan_complete in check-stream response", c.Binary)
+	}
+	if len(wire.FilesSkipped) > 0 && *wire.ScanComplete {
+		return nil, fmt.Errorf("verifier at %s reported scan_complete=true with %d skipped file(s)", c.Binary, len(wire.FilesSkipped))
+	}
+	for _, skipped := range wire.FilesSkipped {
+		if err := validPath(skipped); err != nil {
+			return nil, fmt.Errorf("skipped path: %w", err)
+		}
+	}
+
+	out := &Result{
+		OK:                    wire.OK,
+		Error:                 wire.Error,
+		SchemaVersion:         *wire.SchemaVersion,
+		ScanComplete:          *wire.ScanComplete,
+		FilesScanned:          wire.FilesScanned,
+		FilesSkipped:          wire.FilesSkipped,
 		Files:                 wire.Files,
 		InScope:               wire.InScope,
 		Orphans:               wire.Orphans,
@@ -566,11 +732,8 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 	}
 	if wire.Substance == nil {
 		return nil, fmt.Errorf(
-			"the verifier at %s returned no substance measurement; it predates the "+
-				"substance gate. Rebuild it from this tree (`cargo build -p dc-verify "+
-				"--bin dcverify`) or point %s at one that has it — an absent "+
-				"measurement must not be read as a diff too small to measure",
-			c.Binary, BinaryEnv)
+			"the verifier at %s returned no substance measurement; rebuild it from this tree (`cargo build -p dc-verify --bin dcverify`)",
+			c.Binary)
 	}
 	out.Substance = *wire.Substance
 	if err := validate(out); err != nil {
@@ -605,6 +768,10 @@ func encodePlanned(planned []string) (string, error) {
 // and — most of all — the refusal to read a reply as an answer unless it says
 // ok cannot be present at one call site and missing at the other.
 func (c *Client) run(ctx context.Context, args []string, stdin string, out any) error {
+	return c.runReader(ctx, args, strings.NewReader(stdin), out)
+}
+
+func (c *Client) runReader(ctx context.Context, args []string, stdin io.Reader, out any) error {
 	timeout := c.effectiveTimeout()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -618,7 +785,7 @@ func (c *Client) run(ctx context.Context, args []string, stdin string, out any) 
 	// exactly the argument that was made at the boundaries where a grandchild
 	// later appeared and held the pipe open past the deadline.
 	proc.ConfigureGroup(cmd)
-	cmd.Stdin = strings.NewReader(stdin)
+	cmd.Stdin = stdin
 	stdout := &proc.CappedBuffer{Limit: c.outputBound()}
 	stderr := &proc.CappedBuffer{Limit: c.stderrBound()}
 	cmd.Stdout = stdout

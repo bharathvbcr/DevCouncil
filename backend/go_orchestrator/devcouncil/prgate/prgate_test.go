@@ -162,6 +162,19 @@ func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 		t.Fatalf("degraded report = %+v", repDeg)
 	}
 
+	// DegradedDiffTooLarge (e.g. streaming verifier skipped oversized file) -> 2, status error.
+	rngTooLarge := cleanRange()
+	rngTooLarge.Status = "degraded"
+	rngTooLarge.Passed = false
+	rngTooLarge.Degraded = []verify.RangeDegraded{{Code: verify.DegradedDiffTooLarge, Path: "huge.txt", Detail: "file diff exceeded per-file streaming byte ceiling"}}
+	repTooLarge := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rngTooLarge, Blast: cleanBlast(),
+	})
+	if repTooLarge.Outcome != OutcomeError || repTooLarge.ExitCode != ExitError || repTooLarge.StatusState != "error" {
+		t.Fatalf("diff too large report = %+v", repTooLarge)
+	}
+
 	// Mode off -> skipped, ShouldPost=false, StatusState="", exit 0.
 	repOff := Evaluate(EvalInput{Mode: "off", BaseSHA: testBase, HeadSHA: testHead})
 	if repOff.Outcome != OutcomeSkipped || repOff.ExitCode != ExitPass || repOff.ShouldPost || repOff.StatusState != "" {

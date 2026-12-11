@@ -205,6 +205,10 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		}
 	}
 
+	return rigorOutcomeFromResult(taskID, result, coverageReason)
+}
+
+func rigorOutcomeFromResult(taskID string, result *dcverify.Result, coverageReason string) rigorOutcome {
 	out := rigorOutcome{
 		gaps:             gapsFromFindings(taskID, result.Findings),
 		applied:          result.GatesRun(),
