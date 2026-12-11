@@ -99,6 +99,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Cache(_) => ("Cache", "Syncing store cache"),
         Commands::Savings(_) => ("Savings", "Counting the shortcuts"),
         Commands::Clones(_) => ("Similar code", "Finding familiar shapes"),
+        Commands::Architecture(_) => ("Architecture", "Mapping layers and subsystems"),
         Commands::Manifest(_) => ("Manifest", "Packing the essentials"),
         Commands::MapHtml(_) | Commands::Html(_) => {
             ("Map visualization", "Giving the graph a view")

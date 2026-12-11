@@ -7,6 +7,7 @@ use crate::reporter::ProgressReporter;
 pub(crate) mod affected;
 pub(crate) mod agents;
 pub(crate) mod api_impact;
+pub(crate) mod architecture;
 pub(crate) mod ask;
 pub(crate) mod ast;
 pub(crate) mod blast;
@@ -119,6 +120,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Federate(args) => federate::run(cli, args),
         Commands::Savings(args) => savings::run(cli, args),
         Commands::Clones(args) => clones::run(cli, args),
+        Commands::Architecture(args) => architecture::run(cli, args),
         Commands::Manifest(args) => manifest::run(cli, args),
         Commands::MapHtml(args) => map_html::run(cli, args),
         Commands::Freshness(args) => freshness::run(cli, args),

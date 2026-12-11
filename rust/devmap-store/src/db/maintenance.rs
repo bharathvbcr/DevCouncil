@@ -700,6 +700,22 @@ impl Store {
                 "DELETE FROM generation_dead_symbols WHERE generation_id = ?1",
                 params![old_gen],
             )?;
+            tx.execute(
+                "DELETE FROM generation_layers WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_subsystems WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_file_subsystems WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_subsystem_edges WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
             tx.execute("DELETE FROM generations WHERE id = ?1", params![old_gen])?;
             pruned_count += 1;
         }

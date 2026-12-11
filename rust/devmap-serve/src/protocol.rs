@@ -705,6 +705,19 @@ pub enum IpcCommand {
         #[serde(default)]
         path: Option<String>,
     },
+    /// Architectural layers, subsystem boundaries, entry points, and
+    /// cross-subsystem edges from normalized store tables (merged with live
+    /// worktree delta overlays).
+    Architecture {
+        #[serde(default)]
+        subsystem: Option<String>,
+        #[serde(default)]
+        layer: Option<String>,
+        #[serde(default)]
+        depth: Option<u32>,
+        #[serde(default = "default_budget")]
+        budget: u32,
+    },
 }
 
 fn default_preview_confidence() -> f32 {
@@ -1191,6 +1204,34 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 }
             }
             (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            depth,
+            budget,
+        } => {
+            if let Some(sub) = subsystem.as_deref() {
+                if sub.len() > MAX_QUERY_BYTES {
+                    return Err(format!("subsystem filter exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+            }
+            if let Some(l) = layer.as_deref() {
+                if l.len() > MAX_QUERY_BYTES {
+                    return Err(format!("layer filter exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+            }
+            if let Some(d) = depth {
+                if *d as usize > MAX_TRAVERSAL_DEPTH {
+                    return Err(format!("depth exceeds {MAX_TRAVERSAL_DEPTH}"));
+                }
+            }
+            (
+                subsystem.as_deref().or(layer.as_deref()).unwrap_or(""),
+                *budget,
+                1,
+                None,
+            )
         }
     };
     if text.len() > MAX_QUERY_BYTES {
@@ -2073,6 +2114,20 @@ pub(crate) fn dispatch_with_stacked(
                 min_nodes,
                 path.as_deref(),
             )?)?)
+        }
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            depth,
+            budget,
+        } => {
+            let query = devmap_query::ArchitectureQuery {
+                subsystem,
+                layer,
+                depth,
+                budget,
+            };
+            Ok(serde_json::to_value(engine.architecture(&query)?)?)
         }
     }
 }

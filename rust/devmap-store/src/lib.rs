@@ -1,3 +1,4 @@
+pub mod architecture;
 pub mod coverage;
 pub mod csr;
 pub mod db;
@@ -13,8 +14,12 @@ pub mod seed;
 
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
+pub use architecture::{
+    StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem, StoredSubsystemEdge,
+};
 pub use delta::{
-    DeltaBusy, DeltaDamaged, DeltaEdgeRecord, DeltaFileRecord, DeltaSnapshot, DeltaStore,
+    DeltaArchitectureOverrides, DeltaBusy, DeltaDamaged, DeltaEdgeRecord, DeltaFileRecord,
+    DeltaFileSubsystemRecord, DeltaSnapshot, DeltaStore, DeltaSubsystemEdgeRecord,
     DeltaSymbolRecord, DEFAULT_READ_WAIT,
 };
 

@@ -3134,6 +3134,52 @@ impl StackedStore {
         Ok((candidates, unsigned))
     }
 
+    /// Read base generation architecture merged with per-worktree `delta.sqlite`
+    /// overrides (dirty files, tombstones, and cross-subsystem delta edges).
+    pub fn latest_architecture(&self) -> Result<Option<devmap_store::StoredArchitecture>> {
+        let Some(base_arch) = self.base.latest_architecture()? else {
+            return Ok(None);
+        };
+        let Some(delta) = self.delta.as_ref() else {
+            return Ok(Some(base_arch));
+        };
+        let overrides = delta.load_architecture_overrides()?;
+        if overrides.dirty_paths.is_empty()
+            && overrides.file_subsystems.is_empty()
+            && overrides.subsystem_edges.is_empty()
+        {
+            return Ok(Some(base_arch));
+        }
+        let snapshot = delta.load_snapshot()?;
+        Ok(Some(crate::architecture::merge_architecture_with_delta(
+            base_arch,
+            &overrides,
+            &snapshot.symbols,
+            &snapshot.edges,
+        )))
+    }
+
+    /// Execute a live, filtered, token-budgeted architecture query over this
+    /// stacked worktree lane.
+    pub fn architecture(
+        &self,
+        query: &crate::architecture::ArchitectureQuery,
+    ) -> Result<crate::architecture::ArchitectureReport> {
+        let Some(merged) = self.latest_architecture()? else {
+            return Ok(crate::architecture::ArchitectureReport::unavailable(
+                "no persisted generation is available",
+            ));
+        };
+        let mut report = crate::architecture::build_architecture_report(merged, query);
+        if self.has_delta_changes() {
+            report.source_freshness = self.delta_source_freshness();
+        } else {
+            report.source_freshness =
+                crate::model::SourceFreshness::from_store(self.base.query_source_freshness());
+        }
+        Ok(report)
+    }
+
     pub fn search_literals(
         &self,
         query: &str,
@@ -10857,6 +10903,83 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "ENOTDIR-removed base file must be tombstoned"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[test]
+    fn stacked_architecture_merges_live_worktree_edits_and_deletions() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-arch-live-delta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("api")).unwrap();
+        fs::create_dir_all(anchor.join("store")).unwrap();
+        fs::write(
+            anchor.join("store/db.ts"),
+            "export function fetchRow() { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("api/handler.ts"),
+            "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["store/db.ts", "api/handler.ts"]);
+
+        let lane = add_lane(&anchor, &root, "lane-arch");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // Add a new file in a new `service` subsystem importing `../store/db`.
+        fs::create_dir_all(lane.join("service")).unwrap();
+        fs::write(
+            lane.join("service/worker.ts"),
+            "import { fetchRow } from '../store/db';\nexport function runJob() { return fetchRow(); }\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let report = stacked
+            .architecture(&crate::ArchitectureQuery::default())
+            .expect("stacked architecture after add");
+        assert!(
+            report
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "service"),
+            "expected new `service` subsystem from delta: {report:?}"
+        );
+        assert!(
+            report
+                .edges
+                .iter()
+                .any(|e| e.source_subsystem == "service" && e.target_subsystem == "store"),
+            "expected live `service -> store` edge from delta: {report:?}"
+        );
+
+        // Delete `api/handler.ts` in the worktree and sync -> `api` subsystem disappears.
+        fs::remove_file(lane.join("api/handler.ts")).unwrap();
+        stacked.sync_file_from_disk("api/handler.ts").unwrap();
+        let after_delete = stacked
+            .architecture(&crate::ArchitectureQuery::default())
+            .expect("stacked architecture after delete");
+        assert!(
+            !after_delete
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "api"),
+            "tombstoned `api` subsystem should be absent: {after_delete:?}"
         );
 
         let _ = remove_readonly_tree(&root);
