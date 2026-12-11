@@ -23,6 +23,31 @@ const ENTRY_ROOT_CAP: usize = 20;
 const SUBSYSTEM_CAP: usize = 20;
 /// Important files the lean manifest carries.
 const IMPORTANT_FILE_CAP: usize = 15;
+/// Maximum directory segments kept when rolling up files outside any declared
+/// build manifest or Go package directory.
+const ROLLUP_DIR_DEPTH: usize = 2;
+/// Maximum entry points listed per partitioned consumer subsystem.
+const SUBSYSTEM_ENTRY_POINT_CAP: usize = 8;
+/// Maximum critical files listed per partitioned consumer subsystem.
+const SUBSYSTEM_CRITICAL_FILE_CAP: usize = 3;
+/// Directory segments that identify standalone test, fixture, or probe trees.
+/// Manifests or Go packages under these segments do not override production
+/// package roots; their files fold into their owning package subsystem's
+/// `role_file_counts`.
+const TEST_OR_FIXTURE_SEGMENTS: &[&str] = &[
+    "test",
+    "tests",
+    "testdata",
+    "fixture",
+    "fixtures",
+    "__tests__",
+    "probe",
+    "probes",
+    "mock",
+    "mocks",
+    "__mocks__",
+    "e2e",
+];
 
 pub fn generate_manifest(
     extractions: &[Extraction],
@@ -352,42 +377,29 @@ fn consumer_manifest_json(
     let dead_by_confidence_shown =
         confidence_histogram(ranked.iter().copied().take(DEAD_CANDIDATE_CAP));
 
-    // A subsystem `area` must be a real directory prefix, not a cluster label.
-    //
-    // `files[].area` is the file's parent directory (`file_area`) while this
-    // used `entry.name`, which clustering generates as `community-1`. The two
-    // never joined: `subsystem_map.area_for_path` matches an area against a
-    // path, so every lookup silently found nothing, and the artifact contract
-    // ("some file lives under this area") was violated for every entry.
-    //
-    // Derived from the subsystem's own representative file so both fields come
-    // from one rule. An area with no file under it is dropped rather than
-    // emitted empty — a subsystem nothing belongs to is not a subsystem, and
-    // emitting it would keep the join broken while looking populated.
+    // Partition indexed files across real package roots (discovered build
+    // manifests and Go package directories) plus deterministic directory
+    // rollups for remaining files. Decoupled from `lean.subsystems` so
+    // `repo_map.json` emits a full repository partition rather than a 20-entry
+    // token-budgeted slice, while `lean_manifest` keeps `Budget::MANIFEST`.
     let file_paths: BTreeSet<&str> = extractions
         .iter()
         .map(|ext| ext.file_path.as_str())
         .collect();
-    let mut seen_areas: BTreeSet<String> = BTreeSet::new();
-    let kept: Vec<(&SubsystemEntry, String)> = lean
-        .subsystems
+    let entry_root_set: BTreeSet<&str> = extractions
         .iter()
-        .filter_map(|entry| {
-            let area = file_area(&entry.path);
-            if area == "." || !seen_areas.insert(area.clone()) {
-                return None;
-            }
-            let prefix = format!("{area}/");
-            if !file_paths.iter().any(|path| path.starts_with(&prefix)) {
-                return None;
-            }
-            Some((entry, area))
-        })
+        .filter(|ext| is_entry_root(ext))
+        .map(|ext| ext.file_path.as_str())
         .collect();
+    let partition = partition_subsystems(extractions, &file_paths, inventory);
     // The areas a consumer can resolve a path to, longest first — the order
     // `subsystem_map.area_for_path` matches in, so adjacency is computed in the
     // vocabulary the lookup will use rather than in a second one beside it.
-    let mut lookup_areas: Vec<String> = kept.iter().map(|(_, area)| area.clone()).collect();
+    let mut lookup_areas: Vec<String> = partition
+        .subsystems
+        .iter()
+        .map(|sub| sub.area.clone())
+        .collect();
     lookup_areas.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     let AreaCoupling {
         adjacency,
@@ -413,9 +425,12 @@ fn consumer_manifest_json(
             )
         })
         .collect();
-    let subsystems: Vec<Value> = kept
+    let subsystems: Vec<Value> = partition
+        .subsystems
         .iter()
-        .map(|(entry, area)| {
+        .map(|sub| {
+            let area = &sub.area;
+            let area_files = &sub.files;
             let coupled = adjacency.get(area);
             let total = coupled.map_or(0, BTreeMap::len);
             // Ranked by how many coupling edges run between the two areas, then
@@ -453,23 +468,35 @@ fn consumer_manifest_json(
                 .collect();
             handoff_paths_shown += handoff_paths.len();
             handoff_paths_total += handoff_total;
-            // The subsystem's own files, in the map's sorted order so the
-            // buckets are deterministic (R4). `kept` guarantees at least one,
-            // so every subsystem gets a non-empty answer.
-            let prefix = format!("{area}/");
-            let area_files: Vec<&str> = file_paths
-                .iter()
-                .copied()
-                .filter(|path| path.starts_with(&prefix))
-                .collect();
-            let (buckets, bucket_counts) = role_buckets(&area_files, &lowered_paths);
+            // The subsystem's own partitioned files, in sorted order so the
+            // buckets are deterministic (R4) and nested subsystems never
+            // double-count files belonging to a more specific child package.
+            let (buckets, bucket_counts) = role_buckets(area_files, &lowered_paths);
             role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
             role_files_total += bucket_counts.values().sum::<usize>();
+            let mut entry_points: Vec<String> = area_files
+                .iter()
+                .copied()
+                .filter(|path| entry_root_set.contains(path))
+                .take(SUBSYSTEM_ENTRY_POINT_CAP)
+                .map(str::to_string)
+                .collect();
+            if entry_points.is_empty() {
+                if let Some(role_entries) = buckets.get("entry") {
+                    entry_points = role_entries
+                        .iter()
+                        .take(SUBSYSTEM_ENTRY_POINT_CAP)
+                        .cloned()
+                        .collect();
+                }
+            }
+            let critical_files =
+                select_critical_files(area_files, sub.production_files, &dependents);
             json!({
                 "area": area,
-                "summary": subsystem_summary(area, &area_files, &bucket_counts, extractions),
-                "entry_points": entry.entry_points,
-                "critical_files": [entry.path],
+                "summary": subsystem_summary(area, area_files, &bucket_counts, extractions),
+                "entry_points": entry_points,
+                "critical_files": critical_files,
                 "neighbors": names,
                 "handoff_paths": handoff_paths,
                 "role_files": buckets,
@@ -481,13 +508,11 @@ fn consumer_manifest_json(
             })
         })
         .collect();
-    // Two independent narrowings, reported as two numbers. `SUBSYSTEM_CAP` cuts
-    // the ranked communities; the filter above then drops the ones with no
-    // directory area to join against. `total - shown` alone would blame the cap
-    // for both, and a reader deciding whether to ask for a bigger map needs to
-    // know which one it was.
-    let subsystems_total = analysis.communities.len();
-    let subsystems_dropped_no_area = lean.subsystems.len().saturating_sub(subsystems.len());
+    // True partition totals. Consumer subsystems are no longer capped by
+    // `SUBSYSTEM_CAP`; `dropped_no_area` still counts root-level files (`.`)
+    // that have no directory prefix to join against.
+    let subsystems_total = subsystems.len();
+    let subsystems_dropped_no_area = partition.dropped_no_area;
     let important_files_total = important_file_paths(extractions).len();
 
     let (graph_degraded, graph_degraded_reason) = match &analysis.status {
@@ -978,6 +1003,165 @@ mod wire_format_tests {
             );
         }
     }
+}
+
+/// One partitioned subsystem and the indexed files assigned exclusively to it.
+struct PartitionedSubsystem<'a> {
+    area: String,
+    files: Vec<&'a str>,
+    production_files: usize,
+}
+
+/// Full deterministic partition of indexed repository files into subsystem areas.
+struct SubsystemPartition<'a> {
+    subsystems: Vec<PartitionedSubsystem<'a>>,
+    /// `1` when root-level files (`.`) existed and were excluded from directory
+    /// subsystems; `0` otherwise.
+    dropped_no_area: usize,
+}
+
+fn is_test_or_fixture_dir(dir: &str) -> bool {
+    dir.replace('\\', "/").split('/').any(|segment| {
+        let lower = segment.to_ascii_lowercase();
+        TEST_OR_FIXTURE_SEGMENTS.contains(&lower.as_str())
+    })
+}
+
+fn dir_rollup_prefix(path: &str, max_depth: usize) -> Option<String> {
+    let area = file_area(path);
+    if area == "." {
+        return None;
+    }
+    let mut parts = area.split('/').filter(|part| !part.is_empty());
+    let mut out = String::new();
+    for _ in 0..max_depth {
+        let Some(part) = parts.next() else {
+            break;
+        };
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn longest_matching_root<'a>(path: &str, roots_longest_first: &'a [String]) -> Option<&'a str> {
+    let normalized = path.replace('\\', "/");
+    for root in roots_longest_first {
+        if normalized == *root
+            || (normalized.len() > root.len()
+                && normalized.as_bytes()[root.len()] == b'/'
+                && normalized.starts_with(root.as_str()))
+        {
+            return Some(root.as_str());
+        }
+    }
+    None
+}
+
+/// Partition every non-root indexed file into its longest matching package root,
+/// Go package directory, or deterministic directory rollup prefix.
+fn partition_subsystems<'a>(
+    extractions: &[Extraction],
+    file_paths: &BTreeSet<&'a str>,
+    inventory: &crate::inventory::RepoInventory,
+) -> SubsystemPartition<'a> {
+    let mut root_set: BTreeSet<String> = BTreeSet::new();
+    for dir in &inventory.manifest_dirs {
+        let normalized = dir.trim_matches('/').replace('\\', "/");
+        if !normalized.is_empty() && normalized != "." && !is_test_or_fixture_dir(&normalized) {
+            root_set.insert(normalized);
+        }
+    }
+    // Go modules place many packages under one `go.mod`; promote every
+    // non-test/fixture directory that directly holds a production `.go` file so
+    // each Go package surfaces as its own subsystem.
+    for ext in extractions {
+        if ext.language == "go" && !devmap_extract::languages::is_test_path(&ext.file_path) {
+            let dir = file_area(&ext.file_path);
+            if dir != "." && !is_test_or_fixture_dir(&dir) {
+                root_set.insert(dir);
+            }
+        }
+    }
+
+    let mut package_roots: Vec<String> = root_set.into_iter().collect();
+    package_roots.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+
+    let mut by_area: BTreeMap<String, Vec<&'a str>> = BTreeMap::new();
+    let mut has_root_files = false;
+    for path in file_paths {
+        if file_area(path) == "." {
+            has_root_files = true;
+            continue;
+        }
+        let area = if let Some(root) = longest_matching_root(path, &package_roots) {
+            root.to_string()
+        } else if let Some(rollup) = dir_rollup_prefix(path, ROLLUP_DIR_DEPTH) {
+            rollup
+        } else {
+            has_root_files = true;
+            continue;
+        };
+        by_area.entry(area).or_default().push(*path);
+    }
+
+    let mut subsystems: Vec<PartitionedSubsystem<'a>> = by_area
+        .into_iter()
+        .map(|(area, files)| {
+            let production_files = files
+                .iter()
+                .filter(|path| !devmap_extract::languages::is_test_path(path))
+                .count();
+            PartitionedSubsystem {
+                area,
+                files,
+                production_files,
+            }
+        })
+        .collect();
+    subsystems.sort_by(|left, right| {
+        right
+            .production_files
+            .cmp(&left.production_files)
+            .then_with(|| right.files.len().cmp(&left.files.len()))
+            .then_with(|| left.area.cmp(&right.area))
+    });
+    SubsystemPartition {
+        subsystems,
+        dropped_no_area: usize::from(has_root_files),
+    }
+}
+
+fn select_critical_files(
+    area_files: &[&str],
+    production_files: usize,
+    dependents: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut candidates: Vec<&str> = if production_files > 0 {
+        area_files
+            .iter()
+            .copied()
+            .filter(|path| !devmap_extract::languages::is_test_path(path))
+            .collect()
+    } else {
+        area_files.to_vec()
+    };
+    candidates.sort_by(|left, right| {
+        let left_in = dependents.get(*left).map_or(0, Vec::len);
+        let right_in = dependents.get(*right).map_or(0, Vec::len);
+        right_in.cmp(&left_in).then_with(|| left.cmp(right))
+    });
+    candidates
+        .into_iter()
+        .take(SUBSYSTEM_CRITICAL_FILE_CAP)
+        .map(str::to_string)
+        .collect()
 }
 
 /// How many neighbours one subsystem may name.

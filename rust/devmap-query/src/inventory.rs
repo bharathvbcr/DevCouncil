@@ -161,6 +161,32 @@ const TOP_LEVEL_MARKERS: &[&str] = &[
     "mypy.ini",
 ];
 
+/// Build manifest basenames whose containing directories identify package roots
+/// for subsystem partitioning.
+///
+/// Kept separate from [`TOP_LEVEL_MARKERS`] and [`NESTED_MARKERS`] so nested
+/// `package.json` or `pyproject.toml` files contribute package boundaries
+/// without altering repository-level `package_managers` or `test_commands`
+/// inference.
+const BUILD_MANIFEST_MARKERS: &[&str] = &[
+    "Cargo.toml",
+    "go.mod",
+    "package.json",
+    "pyproject.toml",
+    "Package.swift",
+    "build.gradle",
+    "build.gradle.kts",
+];
+
+/// A build manifest discovered during the bounded repository inventory walk.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DiscoveredManifest {
+    /// Repo-relative directory containing the manifest (`""` for repo root).
+    pub dir: String,
+    /// Manifest filename (e.g. `Cargo.toml`, `go.mod`, `package.json`).
+    pub file_name: String,
+}
+
 /// What the repository declares about how it is built and checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoInventory {
@@ -168,6 +194,14 @@ pub struct RepoInventory {
     pub package_managers: Vec<String>,
     /// Test, lint and typecheck commands the manifests name, in rule order.
     pub test_commands: Vec<String>,
+    /// Repo-relative directories of discovered build manifests (`Cargo.toml`,
+    /// `go.mod`, `package.json`, `pyproject.toml`, `Package.swift`,
+    /// `build.gradle`, `build.gradle.kts`), sorted and deduplicated.
+    /// `""` represents a manifest at the repository root.
+    pub manifest_dirs: Vec<String>,
+    /// Detailed build manifest discoveries `(dir, file_name)`, sorted and
+    /// deduplicated.
+    pub manifests: Vec<DiscoveredManifest>,
     /// Whether this scan ran at all. `false` means the two lists above are
     /// constants and nothing looked — the distinction the `*_computed` markers
     /// exist to publish.
@@ -225,6 +259,7 @@ impl RepoInventory {
 struct Markers {
     top_level: BTreeSet<String>,
     nested: BTreeSet<String>,
+    manifests: BTreeSet<DiscoveredManifest>,
     has_python_test: bool,
     truncated: bool,
     directories_visited: usize,
@@ -258,6 +293,18 @@ impl Markers {
         }
         if NESTED_MARKERS.contains(&name) {
             self.nested.insert(name.to_string());
+        }
+        if BUILD_MANIFEST_MARKERS.contains(&name) {
+            let dir = relative
+                .parent()
+                .and_then(|parent| parent.to_str())
+                .filter(|parent| !parent.is_empty() && *parent != ".")
+                .unwrap_or("")
+                .replace('\\', "/");
+            self.manifests.insert(DiscoveredManifest {
+                dir,
+                file_name: name.to_string(),
+            });
         }
         if !self.has_python_test && name.ends_with(".py") {
             self.has_python_test = devmap_extract::languages::is_test_path_with_fixtures(
@@ -739,9 +786,19 @@ pub fn scan(root: &Path) -> RepoInventory {
     unreadable.sort();
     unreadable.dedup();
     unreadable.truncate(ERROR_SAMPLE_CAP);
+    let manifests: Vec<DiscoveredManifest> = markers.manifests.iter().cloned().collect();
+    let manifest_dirs: Vec<String> = markers
+        .manifests
+        .iter()
+        .map(|entry| entry.dir.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     RepoInventory {
         package_managers,
         test_commands,
+        manifest_dirs,
+        manifests,
         computed: true,
         unavailable_reason: String::new(),
         refused_oversize: refused,
@@ -1059,6 +1116,69 @@ mod tests {
         }
         assert_eq!(markers.unreadable_count, 1000);
         assert_eq!(markers.unreadable.len(), ERROR_SAMPLE_CAP);
+    }
+
+    #[test]
+    fn scan_records_nested_build_manifest_directories_without_polluting_root_managers() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-inventory-manifests-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("crates/core")).unwrap();
+        std::fs::create_dir_all(root.join("services/api")).unwrap();
+        std::fs::create_dir_all(root.join("web/app")).unwrap();
+        std::fs::create_dir_all(root.join("ml/trainer")).unwrap();
+        std::fs::create_dir_all(root.join("ios/kit")).unwrap();
+        std::fs::create_dir_all(root.join("android/app")).unwrap();
+
+        std::fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = 'c'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("services/api/go.mod"), "module example.com/api\n").unwrap();
+        std::fs::write(root.join("web/app/package.json"), r#"{"name":"web"}"#).unwrap();
+        std::fs::write(
+            root.join("ml/trainer/pyproject.toml"),
+            "[project]\nname='t'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ios/kit/Package.swift"),
+            "// swift-tools-version:5.9\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("android/app/build.gradle"), "plugins {}\n").unwrap();
+
+        let scanned = scan(&root);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(scanned.computed);
+        assert_eq!(
+            scanned.manifest_dirs,
+            vec![
+                "android/app".to_string(),
+                "crates/core".to_string(),
+                "ios/kit".to_string(),
+                "ml/trainer".to_string(),
+                "services/api".to_string(),
+                "web/app".to_string(),
+            ]
+        );
+        // Nested `package.json` must NOT promote root-level npm package manager.
+        assert!(
+            !scanned.package_managers.iter().any(|m| m == "npm"),
+            "nested package.json should not pollute root package_managers: {:?}",
+            scanned.package_managers
+        );
+        assert!(scanned.package_managers.iter().any(|m| m == "cargo"));
+        assert!(scanned.package_managers.iter().any(|m| m == "go mod"));
+        assert!(scanned.package_managers.iter().any(|m| m == "swiftpm"));
+        assert!(scanned.package_managers.iter().any(|m| m == "gradle"));
     }
 }
 

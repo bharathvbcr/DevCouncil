@@ -86,31 +86,31 @@ fn len_of(map: &Value, key: &str) -> usize {
     map[key].as_array().expect("a list").len()
 }
 
-/// The ON direction: 40 communities become 20 entries and 30 important files
-/// become 15, and both truncations are now countable by the consumer.
+/// Consumer `repo_map.json` emits the full subsystem partition (not capped at
+/// `SUBSYSTEM_CAP`), while `important_files` remains capped at 15 and reports
+/// its pre-truncation total. `lean_manifest` still honors `SUBSYSTEM_CAP`.
 #[test]
 fn a_truncated_subsystem_and_important_file_list_carry_their_totals() {
     let (mut extractions, communities) = packages(40);
     extractions.extend(plans(30));
     let map = render(&extractions, communities);
 
+    // 40 `subXXX` directories + 1 `docs` directory from `plans(30)`.
     let subsystems = &map["liveness_meta"]["subsystems"];
     assert_eq!(
-        subsystems["shown"], 20,
-        "the cap still holds; the point is that it is stated"
+        subsystems["shown"], 41,
+        "consumer repo_map.json emits the full partition rather than inheriting SUBSYSTEM_CAP"
     );
     assert_eq!(
         subsystems["shown"].as_u64().unwrap() as usize,
         len_of(&map, "subsystems"),
-        "`shown` must count the entries actually emitted, not the entries the \
-         cap admitted before later filtering"
+        "`shown` must count the entries actually emitted"
     );
     assert_eq!(
-        subsystems["total"], 40,
-        "`total` is what a complete answer would have held — the count of \
-         communities the analysis found"
+        subsystems["total"], 41,
+        "`total` reports the true partition total"
     );
-    assert_eq!(subsystems["truncated"], true);
+    assert_eq!(subsystems["truncated"], false);
 
     let important = &map["liveness_meta"]["important_files"];
     assert_eq!(important["shown"], 15);
@@ -129,9 +129,10 @@ fn lists_that_fit_are_not_reported_as_truncated() {
     extractions.extend(plans(2));
     let map = render(&extractions, communities);
 
+    // 3 `subXXX` directories + 1 `docs` directory from `plans(2)`.
     let subsystems = &map["liveness_meta"]["subsystems"];
-    assert_eq!(subsystems["shown"], 3);
-    assert_eq!(subsystems["total"], 3);
+    assert_eq!(subsystems["shown"], 4);
+    assert_eq!(subsystems["total"], 4);
     assert_eq!(
         subsystems["truncated"], false,
         "an artifact that holds everything must say so, or the marker means \
@@ -148,15 +149,12 @@ fn lists_that_fit_are_not_reported_as_truncated() {
     assert_eq!(important["truncated"], false);
 }
 
-/// The area filter is a second, independent narrowing, and `total - shown` on
-/// its own would blame the cap for it. A community whose representative file
-/// sits at the repository root has no directory area to join against, so it is
-/// dropped — correctly — and the drop is counted separately from the cut.
+/// Root-level files (`file_area == "."`) have no directory area to join
+/// against, so they are excluded from directory subsystems and counted in
+/// `dropped_no_area` without truncating the partitioned subsystems.
 #[test]
 fn subsystems_dropped_by_the_area_filter_are_counted_apart_from_the_cap() {
     let (mut extractions, mut communities) = packages(40);
-    // Three members, so this sorts ahead of every two-member community and is
-    // certainly inside the cap; all at the root, so `file_area` yields ".".
     let rootless = vec![
         "top_a.py".to_string(),
         "top_b.py".to_string(),
@@ -169,21 +167,23 @@ fn subsystems_dropped_by_the_area_filter_are_counted_apart_from_the_cap() {
     extractions.extend(plans(30));
     let map = render(&extractions, communities);
 
+    // 40 `subXXX` + 1 `docs` partitioned subsystems; the root `.` files are
+    // counted in `dropped_no_area`.
     let subsystems = &map["liveness_meta"]["subsystems"];
     assert_eq!(subsystems["total"], 41);
     assert_eq!(
         subsystems["dropped_no_area"], 1,
-        "the root-level community was filtered out after the cap admitted it"
+        "root-level files have no directory area and are counted in dropped_no_area"
     );
     assert_eq!(
-        subsystems["shown"], 19,
-        "20 admitted by the cap, one dropped by the filter"
+        subsystems["shown"], 41,
+        "all 41 directory subsystems are emitted without truncation"
     );
     assert_eq!(
         subsystems["shown"].as_u64().unwrap() as usize,
         len_of(&map, "subsystems")
     );
-    assert_eq!(subsystems["truncated"], true);
+    assert_eq!(subsystems["truncated"], false);
 }
 
 /// R7's other half. Counting a cut honestly does not make the cut right: with
