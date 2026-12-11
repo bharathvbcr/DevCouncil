@@ -515,13 +515,29 @@ fn run_hook_inner(
                 .first()
                 .filter(|_| !shell_post)
                 .and_then(|root| compose_write_blast(root, &payload, leftover));
+            // Passive structural diagnostics from the same on-disk generation,
+            // strictly bounded by whatever remains of POST_TOOL_BLAST_BUDGET.
+            // Never waits for the detached rebuild and skips cleanly when the
+            // remaining budget is zero.
+            let diag_leftover = POST_TOOL_BLAST_BUDGET.saturating_sub(started.elapsed());
+            let diagnostics = selection
+                .roots
+                .first()
+                .filter(|_| !shell_post && !diag_leftover.is_zero())
+                .and_then(|root| compose_write_diagnostics(root, &payload, diag_leftover));
+            let combined_context = match (blast, diagnostics) {
+                (Some(b), Some(d)) => Some(format!("{b}\n\n{d}")),
+                (Some(b), None) => Some(b),
+                (None, Some(d)) => Some(d),
+                (None, None) => None,
+            };
             // The exit code stays what a refused detach always gave: 1.
             let exit_code = if detach_error.is_some() { 1 } else { 0 };
             let detach_note =
                 detach_error.map(|error| format!("devmap hook post-tool-use: {error}"));
             Ok(HookOutcome {
                 exit_code,
-                stdout: blast.map(|context| {
+                stdout: combined_context.map(|context| {
                     json!({
                         "hookSpecificOutput": {
                             "hookEventName": "PostToolUse",
@@ -1878,6 +1894,181 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
         ));
     }
     Some(truncate(&parts.join("\n"), POST_TOOL_BLAST_CONTEXT_CAP))
+}
+
+/// Passive structural diagnostics for edited files, bounded by whatever
+/// remains of `POST_TOOL_BLAST_BUDGET` after `compose_write_blast`.
+///
+/// Read-only and advisory: never modifies files, never waits for the detached
+/// rebuild, skips cleanly when `budget` is zero or expires, and caps output
+/// size so agent context is never flooded.
+fn compose_write_diagnostics(root: &Path, payload: &Value, budget: Duration) -> Option<String> {
+    const POST_TOOL_DIAGNOSTICS_TOKEN_BUDGET: u32 = 1000;
+    const POST_TOOL_DIAGNOSTICS_CONTEXT_CAP: usize = 1200;
+    const MAX_DIAG_PATHS: usize = 4;
+    const MAX_DIAG_ITEMS: usize = 6;
+
+    let started = Instant::now();
+    if budget.is_zero() {
+        return None;
+    }
+    let locations = edited_locations(root, payload);
+    let mut paths: Vec<String> = Vec::new();
+    for (path, _, _) in locations.into_iter().take(MAX_DIAG_PATHS) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    let has_store = [
+        root.join(".devcouncil/codeintel/devmap.sqlite"),
+        root.join(".devmap/codeintel/devmap.sqlite"),
+        root.join(".devcouncil/codeintel/stack_lease.json"),
+        root.join(".devmap/codeintel/stack_lease.json"),
+    ]
+    .iter()
+    .any(|path| path.is_file());
+    if !has_store {
+        return None;
+    }
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return None;
+    }
+    let hook_store = match HookStore::open(root, remaining) {
+        Ok(Some(hook_store)) => hook_store,
+        _ => return None,
+    };
+    if started.elapsed() >= budget {
+        return None;
+    }
+
+    let engine = match &hook_store {
+        HookStore::Plain(store) => devmap_query::StoreQueryEngine::new(store.as_ref()),
+        HookStore::Stacked(stacked) => devmap_query::StoreQueryEngine::new(stacked.base_store())
+            .with_stacked(Some(stacked.as_ref())),
+    };
+    // Skip git-log churn inside PostToolUse so the in-process query stays well
+    // within POST_TOOL_BLAST_BUDGET.
+    let report = engine
+        .diagnostics(POST_TOOL_DIAGNOSTICS_TOKEN_BUDGET, &paths, false)
+        .ok()?;
+    if matches!(
+        report.resolution,
+        devmap_query::ResolutionAvailability::Unavailable { .. }
+    ) {
+        return None;
+    }
+
+    let freshness = hook_store.store().query_source_freshness();
+    let label = match freshness.fresh {
+        Some(false) => "pre-edit / stale index (rebuild detached)",
+        _ => "pre-edit index (rebuild detached)",
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    for path in &report.unwired.paths {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  unwired file: {path} (no production imports; wire or verify entry point)"
+        ));
+    }
+    for sym in report.dead.items.iter().filter(|s| !s.is_exempt) {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  dead symbol: {}::{} (confidence {:.2}; call/register or review)",
+            sym.file_path, sym.symbol_name, sym.confidence
+        ));
+    }
+    if let Some(clusters) = &report.dead.dead_clusters {
+        for cluster in clusters {
+            if warnings.len() >= MAX_DIAG_ITEMS {
+                break;
+            }
+            let sample: Vec<&str> = cluster.members.iter().take(2).map(String::as_str).collect();
+            warnings.push(format!(
+                "  stranded cycle: {} symbol(s) [{}]",
+                cluster.size,
+                sample.join(", ")
+            ));
+        }
+    }
+    for group in &report.clones.groups.items {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        let sample: Vec<String> = group
+            .members
+            .iter()
+            .take(2)
+            .map(|m| format!("{}::{}", m.file_path, m.symbol_name))
+            .collect();
+        warnings.push(format!(
+            "  duplicate body ({} members, {} nodes): {}",
+            group.members.len(),
+            group.min_nodes,
+            sample.join(" == ")
+        ));
+    }
+    for cycle in &report.graph_intel.circular_imports {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  circular import ({} files): {}",
+            cycle.length,
+            cycle.nodes.join(" -> ")
+        ));
+    }
+    for node in &report.graph_intel.god_nodes {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  god node: {}::{} (degree {}, fan-in {}, fan-out {})",
+            node.path, node.name, node.degree, node.fan_in, node.fan_out
+        ));
+    }
+
+    let mut incomplete_notes: Vec<&str> = Vec::new();
+    if report.dead.walk_incomplete.is_some() {
+        incomplete_notes.push("dead-walk partial");
+    }
+    if report.dead.dead_clusters_incomplete.is_some() {
+        incomplete_notes.push("clusters incomplete");
+    }
+    if report.unwired.incomplete_reason.is_some() {
+        incomplete_notes.push("unwired incomplete");
+    }
+    if report.graph_intel.incomplete_reason.is_some() {
+        incomplete_notes.push("graph-intel incomplete");
+    }
+
+    if warnings.is_empty() && incomplete_notes.is_empty() {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "DevMap passive structural diagnostics from {label} (read-only warnings):"
+    ));
+    lines.extend(warnings);
+    if !incomplete_notes.is_empty() {
+        lines.push(format!(
+            "  note: diagnostic pass incomplete ({})",
+            incomplete_notes.join(", ")
+        ));
+    }
+    Some(truncate(
+        &lines.join("\n"),
+        POST_TOOL_DIAGNOSTICS_CONTEXT_CAP,
+    ))
 }
 
 /// The stacked-lane line of a hook blast report. It reads only what is already
@@ -12362,6 +12553,67 @@ mod attack_hook_trust {
         assert!(
             !notice.contains('\u{202e}'),
             "raw bidi override in hook context: {notice:?}"
+        );
+    }
+
+    #[test]
+    fn post_tool_diagnostics_skips_when_budget_is_zero() {
+        let base = scratch("diag-zero");
+        let file = base.join("orphan.py");
+        fs::write(&file, "def never_called():\n    return 1\n").unwrap();
+        let payload = json!({"file_path": file.to_str().unwrap()});
+        let out = compose_write_diagnostics(&base, &payload, Duration::ZERO);
+        let _ = fs::remove_dir_all(&base);
+        assert!(out.is_none(), "zero budget must skip diagnostics cleanly");
+    }
+
+    #[test]
+    fn post_tool_diagnostics_emits_bounded_passive_warning_for_indexed_repo() {
+        let base = scratch("diag-passive");
+        let file = base.join("orphan.py");
+        let original = "def never_called_helper():\n    return 42\n";
+        fs::write(&file, original).unwrap();
+
+        let db = devmap_extract::paths::store_path(&base);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db).unwrap();
+        store.bind_repo_root(&base.canonicalize().unwrap()).unwrap();
+        let exts = vec![devmap_extract::extract_file("orphan.py", original)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                "1111111111111111111111111111111111111111",
+            )
+            .unwrap();
+        drop(store);
+
+        let payload = json!({"file_path": file.to_str().unwrap()});
+        let out = compose_write_diagnostics(&base, &payload, Duration::from_secs(2));
+        // File must never be modified or deleted by passive diagnostics.
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        let _ = fs::remove_dir_all(&base);
+
+        let text = out.expect("expected passive diagnostics warning for unwired/dead orphan.py");
+        assert!(
+            text.len() <= 1232,
+            "diagnostics note exceeded cap: {} bytes",
+            text.len()
+        );
+        assert!(
+            text.contains("DevMap passive structural diagnostics"),
+            "expected diagnostics label in {text:?}"
+        );
+        assert!(
+            text.contains("unwired file: orphan.py")
+                && text.contains("dead symbol: orphan.py::never_called_helper"),
+            "expected unwired file and dead symbol warnings in {text:?}"
         );
     }
 }

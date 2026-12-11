@@ -263,37 +263,48 @@ Exit codes:
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast on mergeBase..headSHA.
+	// Run DevMap build (if requested) + blast + diff-scoped structural
+	// diagnostics on mergeBase..headSHA.
 	var blast *devmap.Blast
 	var blastErr error
+	var diag *devmap.Diagnostics
+	var diagErr error
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
+		diagErr = rangeGitErr
 	} else {
 		dmBin, dmErr := resolvePRGateDevmap(root, devmapFlag)
 		if dmErr != nil {
 			blastErr = dmErr
+			diagErr = dmErr
 		} else {
 			dm := devmap.New(dmBin, root)
 			dm.Timeout = timeout
 			if buildIndex {
 				if _, buildErr := dm.Build(ctx, timeout); buildErr != nil {
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
+					diagErr = blastErr
 				}
 			}
 			if blastErr == nil {
 				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
+				diag, diagErr = dm.Diagnostics(ctx, devmap.DiagnosticsOptions{
+					Paths: state.Changed,
+				})
 			}
 		}
 	}
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:         mode,
-		BaseSHA:      baseFlag,
-		HeadSHA:      headSHA,
-		MergeBaseSHA: mergeBaseSHA,
-		Range:        rangeRes,
-		Blast:        blast,
-		BlastErr:     blastErr,
+		Mode:           mode,
+		BaseSHA:        baseFlag,
+		HeadSHA:        headSHA,
+		MergeBaseSHA:   mergeBaseSHA,
+		Range:          rangeRes,
+		Blast:          blast,
+		BlastErr:       blastErr,
+		Diagnostics:    diag,
+		DiagnosticsErr: diagErr,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

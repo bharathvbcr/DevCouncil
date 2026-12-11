@@ -4,9 +4,15 @@
 //! Digests establish byte identity, not authenticity of an observation producer.
 //! Callers own that trust boundary; replay proves recorded consistency only.
 
+pub mod diagnostics;
 pub mod lean_tcb;
 mod strict_json;
 mod types;
+
+pub use diagnostics::{
+    StructuralDiagnosticsSummary, extract_structural_diagnostics,
+    parse_structural_diagnostics_from_json, structural_diagnostics_facts,
+};
 
 pub use types::{
     Action, Artifact, Bundle, Contract, Criterion, CriterionResult, Disposition, EpochTransition,
@@ -339,6 +345,12 @@ pub fn verify(
     // `human_control_returned` are resolved from the evidence record itself so
     // contracts can accept declared business outcomes (e.g. not_found → passed).
     let latest = bundle.observations.last();
+    if let Some(obs) = latest
+        && let Some(summary) = diagnostics::extract_structural_diagnostics(obs)
+        && (summary.incomplete || !summary.degraded_reasons.is_empty())
+    {
+        report.issue("structural_diagnostics_incomplete", Verdict::Incomplete);
+    }
     let journal_valid = report.issues.is_empty();
     for criterion in &contract.criteria {
         let (verdict, reason) = if !journal_valid {

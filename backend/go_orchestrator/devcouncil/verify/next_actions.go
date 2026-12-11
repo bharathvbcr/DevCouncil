@@ -115,6 +115,12 @@ func actionText(g Gap, file *string) string {
 	case "stranded_code":
 		return "Restore the import/call that kept `" + target + "` live, or delete the " +
 			"stranded module if it is intentionally unused."
+	case "duplicate_code":
+		return "Extract shared logic or consolidate duplicated symbol bodies touching `" + target +
+			"`, or document why the parallel implementation is intentional, then re-verify."
+	case "structural_bloat":
+		return "Review structural complexity, import cycles, or churn-coupling hotspots involving `" + target +
+			"` and decompose or decouple where appropriate, then re-verify."
 	case "unsupported_verification_method":
 		criterion, method := "this acceptance criterion", "its verification method"
 		if g.AcceptanceCriterionID != nil {

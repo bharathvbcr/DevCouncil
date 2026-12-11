@@ -577,6 +577,11 @@ pub(crate) enum Commands {
     /// `structural` groups are the same shape under renaming, and are limited
     /// to callables.
     Clones(commands::clones::Args),
+    /// Unified, diff-scoped structural diagnostics over a single index
+    /// generation: dead symbols (with clusters and exclusions), unwired
+    /// candidates, clones, and graph intelligence (`god_nodes`, `hotspots`,
+    /// `circular_imports`).
+    Diagnostics(commands::diagnostics::Args),
     /// Write the consumer artifacts: `repo_map.json` and its symbol-level
     /// companion `code_graph.json`.
     ///
@@ -1026,6 +1031,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_confidence(*min_confidence)
         }
         Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
+        Commands::Diagnostics(commands::diagnostics::Args { budget, .. }) => check_budget(*budget),
         Commands::History(commands::history::Args { last }) => {
             if *last == 0 {
                 return Err("--last must be at least 1".to_string());
@@ -1126,6 +1132,7 @@ impl Commands {
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
             Commands::Clones(_) => "clones",
+            Commands::Diagnostics(_) => "diagnostics",
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
