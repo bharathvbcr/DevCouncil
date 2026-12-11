@@ -39,7 +39,7 @@ import (
 // and the document is the side with no compiler. Raising it in Rust without
 // moving the document and the hosts that read it is precisely the drift that is
 // invisible from either side alone.
-const advertisedSchemaVersion = 1
+const advertisedSchemaVersion = 2
 
 // advertisedEvidenceSchema is the evidence-bundle schema version the same
 // protocol document describes. dcverify reports the set it accepts rather than

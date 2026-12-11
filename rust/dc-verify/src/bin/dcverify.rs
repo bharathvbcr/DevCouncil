@@ -9,11 +9,16 @@
 //! result: an empty finding list means "these gates ran and found nothing", and
 //! a caller cannot be allowed to read "could not run" as that.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use dc_proc::cli::{collect_args, quote, version_object, wants_version};
-use dc_verify::bounded::{MAX_CHECK_BYTES, decode_lossy, read_bounded};
+use dc_verify::bounded::{
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_STREAM_DEADLINE, DiffSectionReader, MAX_CHECK_BYTES,
+    StreamSection, decode_lossy, read_bounded,
+};
 use dc_verify::rigor::{
     Finding, Severity, Strength, detect_lean_tcb_report_with_root, detect_runner_hijack_with,
     detect_stubs_report, intersect_coverage, scan_secrets,
@@ -76,10 +81,16 @@ fn main() -> ExitCode {
     }
 }
 
-const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root"];
+const KNOWN_FLAGS: &[&str] = &[
+    "planned",
+    "coverage",
+    "root",
+    "max-file-bytes",
+    "deadline-ms",
+];
 const IDENTITY: &str = "dc-verify";
 const COMPONENT_ID: &str = "dcverify";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 fn run(args: &[String]) -> Result<String, String> {
     if wants_version(args) {
@@ -96,6 +107,8 @@ fn run(args: &[String]) -> Result<String, String> {
     let mut planned: Vec<String> = Vec::new();
     let mut coverage_path: Option<String> = None;
     let mut root: Option<String> = None;
+    let mut max_file_bytes: usize = DEFAULT_MAX_FILE_BYTES;
+    let mut deadline: Duration = DEFAULT_STREAM_DEADLINE;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -120,6 +133,22 @@ fn run(args: &[String]) -> Result<String, String> {
                 // working directory is used, which a host driving the binary
                 // from elsewhere cannot rely on.
                 root = Some(value.clone());
+            } else if name == "max-file-bytes" {
+                let parsed: usize = value
+                    .parse()
+                    .map_err(|_| format!("invalid --max-file-bytes value {value:?}"))?;
+                if parsed == 0 {
+                    return Err("--max-file-bytes must be greater than zero".to_string());
+                }
+                max_file_bytes = parsed;
+            } else if name == "deadline-ms" {
+                let parsed: u64 = value
+                    .parse()
+                    .map_err(|_| format!("invalid --deadline-ms value {value:?}"))?;
+                if parsed == 0 {
+                    return Err("--deadline-ms must be greater than zero".to_string());
+                }
+                deadline = Duration::from_millis(parsed);
             } else {
                 planned = value
                     .lines()
@@ -149,8 +178,15 @@ fn run(args: &[String]) -> Result<String, String> {
             coverage_path.as_deref(),
             root.as_deref().map(std::path::Path::new),
         ),
+        Some("check-stream") => check_stream(
+            &planned,
+            coverage_path.as_deref(),
+            root.as_deref().map(std::path::Path::new),
+            max_file_bytes,
+            deadline,
+        ),
         Some(other) => Err(format!(
-            "unknown command {other:?} (check, health, evidence-check, --version, -V, -v, version)"
+            "unknown command {other:?} (check, check-stream, health, evidence-check, --version, -V, -v, version)"
         )),
     }
 }
@@ -275,9 +311,11 @@ fn check(
     let substance = dc_verify::substance::measure(&files);
 
     Ok(format!(
-        "{{\"ok\":true,\"files\":{},\"stub_ast_parsed_files\":{},\"runner_hijack_checked\":true,\"lean_tcb_checked\":{},\"in_scope\":{},\"orphans\":{},\
+        "{{\"ok\":true,\"schema_version\":{},\"scan_complete\":true,\"files_scanned\":{},\"files_skipped\":[],\"files\":{},\"stub_ast_parsed_files\":{},\"runner_hijack_checked\":true,\"lean_tcb_checked\":{},\"in_scope\":{},\"orphans\":{},\
          \"untouched_planned\":{},\"findings\":{},\"coverage_unmeasured\":{},\"coverage_gaps\":{},\
          \"coverage_skipped_by_type\":{},\"substance\":{},\"stub_ast_degraded\":{}}}",
+        SCHEMA_VERSION,
+        files.len(),
         // Changed paths, not diff entries: a rename is two, and scope
         // classification judged both.
         dc_verify::changed_paths(&files).count(),
@@ -308,6 +346,207 @@ fn check(
             degraded.extend(binary_degraded);
             degraded
         }),
+    ))
+}
+
+/// Streaming v2 verification pass: reads one `diff --git` file section at a
+/// time bounded by `max_file_bytes` and an overall wall-clock `deadline`,
+/// running all rigor gates per file with constant peak memory.
+fn check_stream(
+    planned: &[String],
+    coverage_path: Option<&str>,
+    root: Option<&std::path::Path>,
+    max_file_bytes: usize,
+    deadline: Duration,
+) -> Result<String, String> {
+    let measurements = match coverage_path {
+        None => Vec::new(),
+        Some(path) => {
+            let raw = read_capped_file(path)?;
+            let text = decode_lossy(&raw);
+            dc_verify::coverage::parse_with_root(&text, root)
+                .map_err(|e| format!("parsing the coverage file {path}: {e}"))?
+        }
+    };
+
+    let patterns: Vec<String> = planned.iter().map(|p| normalize_candidate(p)).collect();
+    let mut matched_planned = vec![false; planned.len()];
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    let mut in_scope: Vec<String> = Vec::new();
+    let mut orphans: Vec<String> = Vec::new();
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut stub_ast_parsed_files: usize = 0;
+    let mut lean_checked_files: usize = 0;
+    let mut degraded: Vec<String> = Vec::new();
+    let mut coverage_unmeasured: Vec<String> = Vec::new();
+    let mut coverage_skipped_by_type: Vec<String> = Vec::new();
+    let mut coverage_gaps_list: Vec<dc_verify::rigor::CoverageGap> = Vec::new();
+    let mut substance_acc = dc_verify::substance::SubstanceAccumulator::new();
+
+    let mut files_scanned: usize = 0;
+    let mut files_skipped: Vec<String> = Vec::new();
+    let mut total_changed_paths: usize = 0;
+
+    let stdin = std::io::stdin();
+    let mut reader = DiffSectionReader::new(stdin.lock(), max_file_bytes, deadline);
+
+    while let Some(section) = reader.next_section()? {
+        match section {
+            StreamSection::Skipped { path, .. } => {
+                let normalized = normalize_candidate(&path);
+                let label = if normalized.is_empty() {
+                    "<unknown>".to_string()
+                } else {
+                    normalized
+                };
+                files_skipped.push(label);
+            }
+            StreamSection::Section(raw) => {
+                let section_text = decode_lossy(&raw);
+                let section_files = parse_unified(&section_text).map_err(|e| {
+                    format!(
+                        "the diff could not be parsed at line {}: {}",
+                        e.line_number, e.reason
+                    )
+                })?;
+
+                // Enforce cross-section duplicate path rejection just like parse_unified.
+                for p in dc_verify::changed_paths(&section_files) {
+                    if !seen_paths.insert(p.to_string()) {
+                        return Err(
+                            "the diff could not be parsed at line 0: one path appears more than once in the diff"
+                                .to_string(),
+                        );
+                    }
+                    total_changed_paths += 1;
+                    let candidate = normalize_candidate(p);
+                    let mut hit = false;
+                    for (idx, pattern) in patterns.iter().enumerate() {
+                        if candidate == *pattern || dc_glob::matches(pattern, &candidate) {
+                            matched_planned[idx] = true;
+                            hit = true;
+                        }
+                    }
+                    if hit {
+                        in_scope.push(candidate);
+                    } else {
+                        orphans.push(candidate);
+                    }
+                }
+
+                // Per-file rigor gates.
+                findings.extend(scan_secrets(&section_files));
+
+                let misses =
+                    std::cell::RefCell::new(Vec::<(String, dc_verify::stub_ast::Unparsed)>::new());
+                let mut stubs = detect_stubs_report(&section_files, &|file| match read_post_image(
+                    root, &file.path,
+                ) {
+                    Ok(text) => Some(text),
+                    Err(why) => {
+                        if file.status != dc_verify::ChangeStatus::Deleted
+                            && !file.added_lines.is_empty()
+                            && dc_verify::stub_ast::Lang::for_path(&file.path).is_some()
+                        {
+                            misses.borrow_mut().push((file.path.clone(), why));
+                        }
+                        None
+                    }
+                });
+                for (path, why) in misses.into_inner() {
+                    if !stubs.unparsed.iter().any(|u| u.path == path) {
+                        stubs.unparsed.push(dc_verify::rigor::UnparsedFile {
+                            path,
+                            reason: why.as_str(),
+                        });
+                    }
+                }
+                stub_ast_parsed_files += stubs.parsed_files;
+                findings.extend(stubs.findings);
+                for u in stubs.unparsed {
+                    degraded.push(format!("{}: {}", u.path, u.reason));
+                }
+
+                findings.extend(detect_runner_hijack_with(&section_files, &|file| {
+                    read_post_image(root, &file.path).ok()
+                }));
+
+                let lean_tcb = detect_lean_tcb_report_with_root(
+                    &section_files,
+                    &|file| read_post_image(root, &file.path).ok(),
+                    root,
+                );
+                findings.extend(lean_tcb.findings);
+                lean_checked_files += lean_tcb.checked_files;
+
+                let mut binary_degraded = Vec::new();
+                scan_binary_paths(
+                    &section_text,
+                    &section_files,
+                    &in_scope,
+                    root,
+                    &mut findings,
+                    &mut binary_degraded,
+                    &mut lean_checked_files,
+                );
+                degraded.extend(binary_degraded);
+
+                let cov = intersect_coverage(&section_files, &measurements);
+                coverage_unmeasured.extend(cov.unmeasured);
+                coverage_skipped_by_type.extend(cov.skipped_by_type);
+                coverage_gaps_list.extend(cov.gaps);
+
+                for file in &section_files {
+                    substance_acc.push_file(file);
+                }
+                files_scanned += section_files.len();
+            }
+        }
+    }
+
+    let mut untouched_planned: Vec<String> = Vec::new();
+    for (idx, pattern) in planned.iter().enumerate() {
+        if !matched_planned[idx] {
+            untouched_planned.push(pattern.clone());
+        }
+    }
+    in_scope.sort();
+    orphans.sort();
+    untouched_planned.sort();
+    coverage_unmeasured.sort();
+    coverage_skipped_by_type.sort();
+    files_skipped.sort();
+    files_skipped.dedup();
+
+    let scan_complete = files_skipped.is_empty();
+    let coverage = dc_verify::rigor::CoverageReport {
+        gaps: coverage_gaps_list,
+        unmeasured: coverage_unmeasured,
+        skipped_by_type: coverage_skipped_by_type,
+    };
+    let substance = substance_acc.finish();
+
+    Ok(format!(
+        "{{\"ok\":true,\"schema_version\":{},\"scan_complete\":{},\"files_scanned\":{},\"files_skipped\":{},\"files\":{},\"stub_ast_parsed_files\":{},\"runner_hijack_checked\":true,\"lean_tcb_checked\":{},\"in_scope\":{},\"orphans\":{},\
+         \"untouched_planned\":{},\"findings\":{},\"coverage_unmeasured\":{},\"coverage_gaps\":{},\
+         \"coverage_skipped_by_type\":{},\"substance\":{},\"stub_ast_degraded\":{}}}",
+        SCHEMA_VERSION,
+        scan_complete,
+        files_scanned,
+        string_array(&files_skipped),
+        total_changed_paths,
+        stub_ast_parsed_files,
+        lean_checked_files > 0,
+        string_array(&in_scope),
+        string_array(&orphans),
+        string_array(&untouched_planned),
+        findings_array(&findings),
+        string_array(&coverage.unmeasured),
+        coverage_gaps(&coverage),
+        string_array(&coverage.skipped_by_type),
+        substance_object(&substance),
+        string_array(&degraded),
     ))
 }
 

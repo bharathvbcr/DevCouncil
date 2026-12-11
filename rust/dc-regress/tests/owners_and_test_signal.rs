@@ -290,6 +290,7 @@ fn a_renamed_test_file_is_unavailable_on_the_module_not_none() {
             },
         ],
         capped: false,
+        coverage: Default::default(),
     };
     let report = blast_change_with_program(
         std::ffi::OsStr::new("git"),
@@ -355,6 +356,7 @@ fn an_incomplete_test_walk_is_unavailable_on_the_report() {
             }],
         }],
         capped: false,
+        coverage: Default::default(),
     };
     let report = blast_change_with_program(
         std::ffi::OsStr::new("git"),

@@ -588,8 +588,8 @@ func TestTheHealthProbeRefusesTheWrongProcess(t *testing.T) {
 		},
 		{
 			name: "a schema this harness does not speak",
-			json: `{"ok":true,"verifier":"dc-verify","schema_version":2}`,
-			want: "speaks schema 2",
+			json: `{"ok":true,"verifier":"dc-verify","schema_version":1}`,
+			want: "speaks schema 1",
 		},
 		{
 			// Absent rather than wrong. Without the pointer this decodes to 0,
@@ -611,6 +611,23 @@ func TestTheHealthProbeRefusesTheWrongProcess(t *testing.T) {
 				t.Errorf("refused for the wrong reason: got %q, wanted %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestCheckStreamRefusesV1BinaryBeforeInvokingStreaming verifies strict schema
+// version negotiation: an older v1 dcverify binary is refused during the health
+// handshake and is never invoked with v2 streaming flags.
+func TestCheckStreamRefusesV1BinaryBeforeInvokingStreaming(t *testing.T) {
+	client := New(reply(t, `{"ok":true,"verifier":"dc-verify","schema_version":1}`), t.TempDir())
+	client.Timeout = 5 * time.Second
+	_, err := client.CheckStream(context.Background(), StreamRequest{
+		DiffReader: strings.NewReader("diff --git a/a.txt b/a.txt\n"),
+	})
+	if err == nil {
+		t.Fatal("expected CheckStream to refuse v1 binary")
+	}
+	if !strings.Contains(err.Error(), "speaks schema 1") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

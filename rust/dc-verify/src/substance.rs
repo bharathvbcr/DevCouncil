@@ -217,6 +217,98 @@ pub fn measure(files: &[FileDiff]) -> SubstanceReport {
     report
 }
 
+/// Bounded streaming accumulator for [`SubstanceReport`].
+///
+/// Keeps memory strictly bounded across arbitrarily large multi-file diffs by
+/// hashing trimmed lines into capped `u64` sets instead of retaining every
+/// added/removed line string in RAM. Every added line still falls into exactly
+/// one bucket so the partition invariant holds identically to [`measure`].
+#[derive(Debug, Default)]
+pub struct SubstanceAccumulator {
+    seen_added_hashes: HashSet<u64>,
+    report: SubstanceReport,
+}
+
+/// Maximum unique trimmed-line hashes kept in [`SubstanceAccumulator`].
+/// ~262k `u64` entries uses ~3 MiB and prevents unbounded growth on huge diffs.
+const MAX_TRACKED_LINE_HASHES: usize = 262_144;
+
+fn hash_trimmed_line(trimmed: &str) -> u64 {
+    // Deterministic FNV-1a 64-bit hash so results do not vary across runs.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in trimmed.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+impl SubstanceAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds one streamed [`FileDiff`] into the running substance report.
+    pub fn push_file(&mut self, file: &FileDiff) {
+        if file.added_lines.is_empty() {
+            return;
+        }
+        let mut removed_hashes: HashSet<u64> = HashSet::with_capacity(file.removed_lines.len());
+        for line in &file.removed_lines {
+            removed_hashes.insert(hash_trimmed_line(line.trim()));
+        }
+        let generated = is_generated_path(&file.path);
+        let mut file_substantive = 0usize;
+
+        for (_, content) in &file.added_lines {
+            let trimmed = content.trim();
+            let h = hash_trimmed_line(trimmed);
+            let first_occurrence = if self.seen_added_hashes.contains(&h) {
+                false
+            } else {
+                if self.seen_added_hashes.len() < MAX_TRACKED_LINE_HASHES {
+                    self.seen_added_hashes.insert(h);
+                }
+                true
+            };
+            let class = if generated {
+                LineClass::Generated
+            } else if is_trivial(trimmed) {
+                LineClass::Trivial
+            } else if removed_hashes.contains(&h) {
+                LineClass::Moved
+            } else if !first_occurrence {
+                LineClass::Repeated
+            } else {
+                LineClass::Substantive
+            };
+            match class {
+                LineClass::Substantive => {
+                    self.report.substantive_lines += 1;
+                    file_substantive += 1;
+                }
+                LineClass::Trivial => self.report.trivial += 1,
+                LineClass::Moved => self.report.moved += 1,
+                LineClass::Repeated => self.report.repeated += 1,
+                LineClass::Generated => self.report.generated += 1,
+            }
+            self.report.added_lines += 1;
+        }
+
+        self.report.files.push(FileSubstance {
+            path: file.path.clone(),
+            added_lines: file.added_lines.len(),
+            substantive_lines: file_substantive,
+        });
+    }
+
+    /// Finalizes and returns the sorted [`SubstanceReport`].
+    pub fn finish(mut self) -> SubstanceReport {
+        self.report.files.sort_by(|a, b| a.path.cmp(&b.path));
+        self.report
+    }
+}
+
 /// Puts one added line in exactly one bucket.
 ///
 /// The order is the specification:

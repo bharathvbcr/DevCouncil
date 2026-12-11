@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
@@ -39,6 +41,7 @@ type RangeState struct {
 	Deleted map[string]struct{}
 
 	Diff         string
+	StreamDiff   bool
 	Empty        bool
 	DiffTooLarge bool
 
@@ -295,61 +298,178 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 	sort.Strings(state.BinarySuppressed)
 	sort.Strings(state.BinaryPaths)
 
-	// Collect unified diff. Exclude text paths suppressed by attributes from
-	// the primary pass and re-diff them with `--text` so each path appears at
-	// most once in the combined diff (dcverify rejects duplicate path sections)
-	// while still scanning lines hidden behind `.gitattributes -diff`.
+	// Defer unified diff generation to RunRange, which pipes guarded
+	// proc.GitSession `git diff` stdout directly into `dcverify check-stream`
+	// without buffering the full diff in Go memory up to gitDiffLimit.
+	state.StreamDiff = true
+	state.Empty = len(state.Changed) == 0
+	return state, nil
+}
+
+// streamRangeDiffToVerifier pipes guarded `git diff` stdout directly into
+// `dcverify check-stream`, preserving all proc.GitSession flags (`--no-renames`,
+// `core.quotePath=false`, neutralized hooks, filter drivers, and ext-diff).
+func streamRangeDiffToVerifier(
+	ctx context.Context,
+	in RangeInput,
+	taskID string,
+	binaryPlanned []string,
+) (rigorOutcome, *dcverify.Result) {
+	coverageReason := "coverage profile not supplied"
+	if in.State.Empty {
+		return rigorSkipped("no diff to check", "no diff to measure"), nil
+	}
+
+	baseSHA := in.State.BaseSHA
+	if baseSHA == "" {
+		baseSHA = in.BaseSHA
+	}
+	headSHA := in.State.HeadSHA
+	if headSHA == "" {
+		headSHA = in.HeadSHA
+	}
+
+	git, err := proc.NewGitSession(in.Root)
+	if err != nil {
+		return rigorUnavailable(taskID, coverageReason, err), nil
+	}
+
 	primaryArgs := []string{"-c", "core.quotePath=false", "diff", "--no-renames", baseSHA, headSHA}
-	if len(state.BinarySuppressed) > 0 {
+	if len(in.State.BinarySuppressed) > 0 {
 		primaryArgs = append(primaryArgs, "--", ".")
-		for _, p := range state.BinarySuppressed {
+		for _, p := range in.State.BinarySuppressed {
 			primaryArgs = append(primaryArgs, ":(top,exclude,literal)"+p)
 		}
 	}
-	diffBytes, err := runGit(ctx, git, gitDiffLimit, primaryArgs...)
-	if errors.Is(err, ErrGitOutputTruncated) {
-		state.DiffTooLarge = true
-		state.Diff = ""
-		return state, nil
-	}
-	if err != nil {
-		return RangeState{}, err
+
+	var textArgs []string
+	if len(in.State.BinarySuppressed) > 0 {
+		textArgs = append([]string{"-c", "core.quotePath=false", "diff", "--text", "--no-renames", baseSHA, headSHA}, literalSpec(in.State.BinarySuppressed, false)...)
 	}
 
-	var combined strings.Builder
-	combined.Write(diffBytes)
+	pipeCtx, cancelPipe := context.WithCancel(ctx)
+	defer cancelPipe()
 
-	if len(state.BinarySuppressed) > 0 {
-		remaining := gitDiffLimit - combined.Len()
-		if remaining <= 0 {
-			state.DiffTooLarge = true
-			state.Diff = ""
-			return state, nil
+	pr, pw := io.Pipe()
+	gitErrCh := make(chan error, 1)
+
+	go func() {
+		defer pw.Close()
+		runOne := func(args []string, needLeadingNewline bool) (bool, error) {
+			cmd, cmdErr := git.Command(pipeCtx, args...)
+			if cmdErr != nil {
+				return false, cmdErr
+			}
+			var stderr proc.CappedBuffer
+			stderr.Limit = 64 << 10
+			tw := &trailingNewlineWriter{w: pw}
+			if needLeadingNewline {
+				if _, wErr := tw.Write([]byte{'\n'}); wErr != nil {
+					return false, wErr
+				}
+			}
+			cmd.Stdout = tw
+			cmd.Stderr = &stderr
+			cmd.WaitDelay = 2 * time.Second
+			runErr, timedOut := proc.RunBounded(pipeCtx, cmd.Run)
+			if timedOut {
+				return tw.wrote && !tw.endedWithNewline, fmt.Errorf("git %s timed out", strings.Join(args, " "))
+			}
+			if runErr != nil {
+				detail := strings.TrimSpace(string(stderr.Bytes()))
+				if detail != "" {
+					return tw.wrote && !tw.endedWithNewline, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), runErr, detail)
+				}
+				return tw.wrote && !tw.endedWithNewline, fmt.Errorf("git %s: %w", strings.Join(args, " "), runErr)
+			}
+			return tw.wrote && !tw.endedWithNewline, nil
 		}
-		textArgs := append([]string{"-c", "core.quotePath=false", "diff", "--text", "--no-renames", baseSHA, headSHA}, literalSpec(state.BinarySuppressed, false)...)
-		textBytes, err := runGit(ctx, git, remaining, textArgs...)
-		if errors.Is(err, ErrGitOutputTruncated) {
-			state.DiffTooLarge = true
-			state.Diff = ""
-			return state, nil
+
+		needsNL, pErr := runOne(primaryArgs, false)
+		if pErr != nil {
+			_ = pw.CloseWithError(pErr)
+			gitErrCh <- pErr
+			return
 		}
-		if err != nil {
-			return RangeState{}, err
+		if len(textArgs) > 0 {
+			if _, tErr := runOne(textArgs, needsNL); tErr != nil {
+				_ = pw.CloseWithError(tErr)
+				gitErrCh <- tErr
+				return
+			}
 		}
-		if combined.Len() > 0 && len(textBytes) > 0 && !strings.HasSuffix(combined.String(), "\n") {
-			combined.WriteByte('\n')
-		}
-		combined.Write(textBytes)
-		if combined.Len() > gitDiffLimit {
-			state.DiffTooLarge = true
-			state.Diff = ""
-			return state, nil
-		}
+		gitErrCh <- nil
+	}()
+
+	result, verifyErr := in.Rigor.CheckStream(pipeCtx, dcverify.StreamRequest{
+		DiffReader:   pr,
+		Planned:      binaryPlanned,
+		CoveragePath: in.CoveragePath,
+	})
+	_ = pr.Close()
+	cancelPipe()
+	gitErr := <-gitErrCh
+
+	if gitErr != nil {
+		return rigorUnavailable(taskID, coverageReason, gitErr), nil
 	}
+	if verifyErr != nil {
+		return rigorUnavailable(taskID, coverageReason, verifyErr), nil
+	}
+	if result.FilesScanned == 0 && len(result.FilesSkipped) == 0 && len(in.State.Changed) > 0 {
+		return rigorOutcome{
+			gaps: []Gap{{
+				ID:       StableGapID(taskID, "RIGOR"),
+				Severity: "high",
+				GapType:  "rigor_check_unavailable",
+				TaskID:   taskID,
+				Description: "The rigor gates (stub detection, secret scanning, diff coverage) " +
+					"did not run: git named changed paths but the diff stream was empty, so those bytes were not scanned.",
+				Evidence:       []string{fmt.Sprintf("changed paths with an empty diff: %d", len(in.State.Changed))},
+				RecommendedFix: "Re-verify after the diff includes the changed contents.",
+				Blocking:       true,
+			}},
+			applied:               []string{},
+			coverageMeasured:      false,
+			coverageSkippedReason: coverageReason,
+		}, result
+	}
+	return rigorOutcomeFromResult(taskID, result, coverageReason), result
+}
 
-	state.Diff = combined.String()
-	state.Empty = len(state.Changed) == 0 && strings.TrimSpace(state.Diff) == ""
-	return state, nil
+func rigorUnavailable(taskID, coverageReason string, err error) rigorOutcome {
+	return rigorOutcome{
+		gaps: []Gap{{
+			ID:       StableGapID(taskID, "RIGOR"),
+			Severity: "high",
+			GapType:  "rigor_check_unavailable",
+			TaskID:   taskID,
+			Description: "The rigor gates (stub detection, secret scanning, diff coverage) " +
+				"were configured but could not run: " + err.Error(),
+			Evidence: []string{"dcverify: " + err.Error()},
+			RecommendedFix: "Repair or reinstall dcverify, then re-verify. Until it answers, " +
+				"this diff has not been scanned for credentials or placeholders.",
+			Blocking: true,
+		}},
+		applied:               []string{},
+		coverageMeasured:      false,
+		coverageSkippedReason: coverageReason,
+	}
+}
+
+type trailingNewlineWriter struct {
+	w                io.Writer
+	wrote            bool
+	endedWithNewline bool
+}
+
+func (t *trailingNewlineWriter) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if n > 0 {
+		t.wrote = true
+		t.endedWithNewline = p[n-1] == '\n'
+	}
+	return n, err
 }
 
 // probeBlobBinary inspects the first binaryProbeBytes of headSHA:path for a NUL byte.
@@ -572,17 +692,37 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			}
 			binaryPlanned = binaryPlanned[:maxToolStateBinaryPaths]
 		}
-		inner := Input{
-			Root:         in.Root,
-			GateMode:     mode,
-			ChangedFiles: in.State.Changed,
-			AddedFiles:   in.State.Added,
-			DiffContent:  in.State.Diff,
-			DiffEmpty:    in.State.Empty,
-			Rigor:        in.Rigor,
-			CoveragePath: in.CoveragePath,
+		var rigor rigorOutcome
+		var streamRes *dcverify.Result
+		if in.State.StreamDiff {
+			rigor, streamRes = streamRangeDiffToVerifier(ctx, in, taskID, binaryPlanned)
+		} else {
+			inner := Input{
+				Root:         in.Root,
+				GateMode:     mode,
+				ChangedFiles: in.State.Changed,
+				AddedFiles:   in.State.Added,
+				DiffContent:  in.State.Diff,
+				DiffEmpty:    in.State.Empty,
+				Rigor:        in.Rigor,
+				CoveragePath: in.CoveragePath,
+			}
+			rigor = runDiffRigorGates(ctx, inner, taskID, binaryPlanned)
 		}
-		rigor := runDiffRigorGates(ctx, inner, taskID, binaryPlanned)
+		if streamRes != nil && (!streamRes.ScanComplete || len(streamRes.FilesSkipped) > 0) {
+			if len(streamRes.FilesSkipped) == 0 {
+				res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedDiffTooLarge})
+				meta.DegradedReasons = append(meta.DegradedReasons, "diff stream did not complete: one or more files exceeded per-file size cap")
+			} else {
+				for _, skipped := range streamRes.FilesSkipped {
+					res.Degraded = append(res.Degraded, RangeDegraded{
+						Code: DegradedDiffTooLarge,
+						Path: skipped,
+					})
+					meta.DegradedReasons = append(meta.DegradedReasons, "diff section exceeded per-file size cap and was skipped: "+toolStatePath(skipped))
+				}
+			}
+		}
 		gaps = append(gaps, rigor.gaps...)
 		res.RigorApplied = append([]string(nil), rigor.applied...)
 		res.CoverageMeasured = rigor.coverageMeasured
@@ -606,7 +746,8 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		for _, g := range rigor.gaps {
 			if g.GapType == "rigor_check_unavailable" {
 				res.RigorError = true
-				if strings.TrimSpace(in.State.Diff) == "" && len(in.State.Changed) > 0 {
+				if (!in.State.StreamDiff && strings.TrimSpace(in.State.Diff) == "" && len(in.State.Changed) > 0) ||
+					(streamRes != nil && streamRes.FilesScanned == 0 && len(streamRes.FilesSkipped) == 0 && len(in.State.Changed) > 0) {
 					res.RigorErrorCode = RangeErrEmptyDiffWithPaths
 				} else {
 					res.RigorErrorCode = RangeErrDCVerifyFailed

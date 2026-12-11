@@ -13,6 +13,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func initTestRepo(t *testing.T) (string, func(args ...string) string) {
@@ -87,8 +88,48 @@ func TestCollectRangeStateDetectsGitattributesDiffSuppression(t *testing.T) {
 	if len(state.BinarySuppressed) != 1 || state.BinarySuppressed[0] != "app.go" {
 		t.Fatalf("BinarySuppressed = %v, want [app.go]", state.BinarySuppressed)
 	}
-	if !strings.Contains(state.Diff, `+func A() int { panic("todo") }`) {
-		t.Fatalf("expected --text diff to expose hidden added line, got:\n%s", state.Diff)
+	if !state.StreamDiff {
+		t.Fatalf("expected StreamDiff=true for collected range state")
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake requires unix")
+	}
+	// Capture the streamed diff piped by RunRange into dcverify check-stream to
+	// verify the --text fallback exposes the hidden added line.
+	capturePath := filepath.Join(t.TempDir(), "captured.diff")
+	bin := filepath.Join(t.TempDir(), "fake-dcverify-capture")
+	script := `#!/bin/sh
+if [ "$1" = "health" ]; then
+  printf '%s\n' '{"ok":true,"verifier":"dc-verify","schema_version":2}'
+  exit 0
+fi
+cat >"` + capturePath + `"
+printf '%s\n' '{"schema_version":2,"ok":true,"files":1,"files_scanned":1,"files_skipped":[],"scan_complete":true,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":1,"substantive_lines":1}]}}'
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := dcverify.New(bin, dir)
+	client.Timeout = 5 * time.Second
+
+	res := RunRange(context.Background(), RangeInput{
+		Root:     dir,
+		GateMode: "enforce",
+		BaseSHA:  base,
+		HeadSHA:  head,
+		State:    state,
+		Rigor:    client,
+	})
+	if res.RigorError || res.Status != "degraded" {
+		t.Fatalf("RunRange status=%q passed=%t err=%t code=%q", res.Status, res.Passed, res.RigorError, res.RigorErrorCode)
+	}
+	captured, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatalf("read captured streamed diff: %v", err)
+	}
+	if !strings.Contains(string(captured), `+func A() int { panic("todo") }`) {
+		t.Fatalf("expected streamed --text diff to expose hidden added line, got:\n%s", string(captured))
 	}
 }
 
@@ -191,6 +232,10 @@ func TestRunRangePassesBinaryPathsAsPlannedForNulPrefixedSecret(t *testing.T) {
 	// (matching rust/dc-verify/src/bin/dcverify.rs binary post-image scope rule).
 	bin := filepath.Join(t.TempDir(), "fake-dcverify-binscan")
 	script := `#!/bin/sh
+if [ "$1" = "health" ]; then
+  printf '%s\n' '{"ok":true,"verifier":"dc-verify","schema_version":2}'
+  exit 0
+fi
 cat >/dev/null
 saw_planned=0
 for arg in "$@"; do
@@ -199,9 +244,9 @@ for arg in "$@"; do
   esac
 done
 if [ "$saw_planned" -eq 1 ]; then
-  printf '%s\n' '{"ok":true,"files":1,"in_scope":["config.env"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"config.env","line":1,"evidence":"AWS_ACCESS_KEY_ID=[REDACTED]","message":"credential detected"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["config.env"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
+  printf '%s\n' '{"schema_version":2,"ok":true,"files":1,"files_scanned":1,"files_skipped":[],"scan_complete":true,"in_scope":["config.env"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"config.env","line":1,"evidence":"AWS_ACCESS_KEY_ID=[REDACTED]","message":"credential detected"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["config.env"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
 else
-  printf '%s\n' '{"ok":true,"files":1,"in_scope":[],"orphans":["config.env"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["config.env"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
+  printf '%s\n' '{"schema_version":2,"ok":true,"files":1,"files_scanned":1,"files_skipped":[],"scan_complete":true,"in_scope":[],"orphans":["config.env"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["config.env"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
 fi
 `
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
@@ -375,5 +420,58 @@ func TestRunRangeDegradedCases(t *testing.T) {
 	})
 	if res.Status != "verified" || !res.Passed || !res.StubASTNotApplicable {
 		t.Fatalf("non-AST language: status=%q passed=%t na=%t", res.Status, res.Passed, res.StubASTNotApplicable)
+	}
+}
+
+func TestRunRangeStreamsRealDCVerifyAndDegradesOnOversizedFile(t *testing.T) {
+	dir, git := initTestRepo(t)
+	writeFile(t, dir, "app.go", "package app\nfunc A() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	// Commit one normal file and one oversized (>4 MiB) generated file.
+	writeFile(t, dir, "app.go", "package app\nfunc A() int { return 2 }\nfunc B() int { return 3 }\n")
+	bigLine := strings.Repeat("x", 1024) + "\n"
+	writeFile(t, dir, "huge.txt", strings.Repeat(bigLine, 4500)) // ~4.5 MiB > 4 MiB per-file limit
+	git("add", ".")
+	git("commit", "-m", "head with oversized file")
+	head := git("rev-parse", "HEAD")
+
+	state, err := CollectRangeState(context.Background(), dir, base, head)
+	if err != nil {
+		t.Fatalf("CollectRangeState: %v", err)
+	}
+	if !state.StreamDiff {
+		t.Fatalf("expected StreamDiff=true")
+	}
+	if state.Diff != "" {
+		t.Fatalf("expected state.Diff to stay unbuffered (empty), got %d bytes", len(state.Diff))
+	}
+
+	client := dcverify.New(testsupport.DCVerify(t), dir)
+	client.Timeout = 30 * time.Second
+
+	res := RunRange(context.Background(), RangeInput{
+		Root:     dir,
+		GateMode: "enforce",
+		BaseSHA:  base,
+		HeadSHA:  head,
+		State:    state,
+		Rigor:    client,
+	})
+	if res.Status != "degraded" || res.Passed {
+		t.Fatalf("expected degraded status on oversized streamed file, got status=%q passed=%t degraded=%+v err=%t(%q)",
+			res.Status, res.Passed, res.Degraded, res.RigorError, res.RigorErrorCode)
+	}
+	foundHuge := false
+	for _, d := range res.Degraded {
+		if d.Code == DegradedDiffTooLarge && d.Path == "huge.txt" {
+			foundHuge = true
+			break
+		}
+	}
+	if !foundHuge {
+		t.Fatalf("expected DegradedDiffTooLarge for huge.txt, got degraded=%+v", res.Degraded)
 	}
 }
