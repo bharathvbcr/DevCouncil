@@ -309,13 +309,22 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
         .collect();
     core.sort();
     assert_eq!(listed, core, "the core server lists exactly the core tools");
+    assert_eq!(listed.len(), 9, "ToolSet::Core is bounded to 9 tools");
+    assert!(
+        listed.iter().any(|name| name == "devmap_dead_symbols"),
+        "core server must list devmap_dead_symbols: {listed:?}"
+    );
+    assert!(
+        listed.iter().any(|name| name == "devmap_clones"),
+        "core server must list devmap_clones: {listed:?}"
+    );
 
     // A tool the full server has and this one did not list.
     let reply = server.request(
         json!(3),
         "tools/call",
-        json!({"name": "devmap_dead_symbols", "arguments": {}}),
-        "tools/call devmap_dead_symbols",
+        json!({"name": "devmap_cypher", "arguments": {"query": "MATCH (n) RETURN n"}}),
+        "tools/call devmap_cypher",
     );
     let message = reply["error"]["message"].as_str().unwrap_or_else(|| {
         panic!("an unlisted tool is a request fault, not a tool answer: {reply}")
@@ -323,17 +332,23 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
     assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
     assert!(message.contains("unknown tool"), "{message}");
 
-    // A listed tool still answers.
-    let reply = server.request(
-        json!(4),
-        "tools/call",
-        json!({"name": "devmap_status", "arguments": {}}),
-        "tools/call devmap_status",
-    );
-    assert!(
-        reply.get("error").is_none(),
-        "a core tool is served: {reply}"
-    );
+    // Listed core tools — including the diagnostic tools — answer without INVALID_PARAMS.
+    for (id, tool_name) in [
+        (4, "devmap_status"),
+        (5, "devmap_dead_symbols"),
+        (6, "devmap_clones"),
+    ] {
+        let reply = server.request(
+            json!(id),
+            "tools/call",
+            json!({"name": tool_name, "arguments": {}}),
+            &format!("tools/call {tool_name}"),
+        );
+        assert!(
+            reply.get("error").is_none(),
+            "core tool {tool_name} must be served without RPC error: {reply}"
+        );
+    }
 
     server.shutdown();
 }
