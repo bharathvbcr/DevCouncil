@@ -36,7 +36,11 @@ fn tmp_dir(label: &str) -> PathBuf {
 }
 
 fn synthetic_extraction(file_idx: usize, rev: usize, literals_per_file: usize) -> Extraction {
-    let file_path = format!("crates/pkg_{:02}/src/file_{:04}.rs", file_idx % 16, file_idx);
+    let file_path = format!(
+        "crates/pkg_{:02}/src/file_{:04}.rs",
+        file_idx % 16,
+        file_idx
+    );
     let body = format!("pub fn f_{file_idx}_{rev}() -> usize {{ {rev} }}\n");
     let mut ext = extract_file(&file_path, &body);
     let mut literals = Vec::with_capacity(literals_per_file);
@@ -95,9 +99,7 @@ fn v30_store_migrates_cleanly_to_v31_and_preserves_literal_query_parity() {
 
     // Build a populated store, then downgrade it to v30 shape (with unpartitioned
     // `idx_payload_literals_value`).
-    let extractions: Vec<Extraction> = (0..140)
-        .map(|i| synthetic_extraction(i, 0, 8))
-        .collect();
+    let extractions: Vec<Extraction> = (0..140).map(|i| synthetic_extraction(i, 0, 8)).collect();
     {
         let store = Store::open(&db).expect("open fresh store");
         save_all(&store, &extractions);
@@ -171,9 +173,7 @@ fn v30_store_migrates_cleanly_to_v31_and_preserves_literal_query_parity() {
 fn exact_literal_search_uses_idx_payload_literals_bucket_value_plan() {
     let dir = tmp_dir("plan");
     let db = dir.join("devmap.sqlite");
-    let extractions: Vec<Extraction> = (0..130)
-        .map(|i| synthetic_extraction(i, 0, 10))
-        .collect();
+    let extractions: Vec<Extraction> = (0..130).map(|i| synthetic_extraction(i, 0, 10)).collect();
     {
         let store = Store::open(&db).expect("open store");
         save_all(&store, &extractions);
@@ -202,9 +202,10 @@ fn exact_literal_search_uses_idx_payload_literals_bucket_value_plan() {
     );
     let mut stmt = conn.prepare(&sql).expect("prepare explain");
     let details: Vec<String> = stmt
-        .query_map(rusqlite::params![1_i64, "a::lit_000_f0000_r0", 1_i64, 10_i64], |r| {
-            r.get::<_, String>(3)
-        })
+        .query_map(
+            rusqlite::params![1_i64, "a::lit_000_f0000_r0", 1_i64, 10_i64],
+            |r| r.get::<_, String>(3),
+        )
         .expect("explain query")
         .collect::<Result<_, _>>()
         .expect("collect plan");
@@ -288,7 +289,9 @@ fn copy_seeded_20_file_incremental_build_eliminates_global_literal_index_page_ch
         let conn = Connection::open(&lane_v30).expect("open v30 lane");
         conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
         let max_pid: i64 = conn
-            .query_row("SELECT MAX(payload_id) FROM file_payloads", [], |r| r.get(0))
+            .query_row("SELECT MAX(payload_id) FROM file_payloads", [], |r| {
+                r.get(0)
+            })
             .expect("max payload_id");
         let mut insert_fp = conn
             .prepare(
@@ -308,7 +311,9 @@ fn copy_seeded_20_file_incremental_build_eliminates_global_literal_index_page_ch
         for (offset, ext) in edited_extractions.iter().take(20).enumerate() {
             let new_pid = max_pid + 1 + offset as i64;
             let src_pid = (offset + 1) as i64;
-            insert_fp.execute(rusqlite::params![new_pid, src_pid]).expect("fp");
+            insert_fp
+                .execute(rusqlite::params![new_pid, src_pid])
+                .expect("fp");
             for lit in &ext.literals {
                 insert_lit
                     .execute(rusqlite::params![
