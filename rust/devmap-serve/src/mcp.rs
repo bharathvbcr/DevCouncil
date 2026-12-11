@@ -4047,21 +4047,29 @@ async fn run_dispatch(
 }
 
 fn dispatch_with_stacked_overlay(
-    engine: &Store,
+    engine: &Arc<Store>,
     attr_root: &Path,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
 ) -> anyhow::Result<Value> {
-    // The lane opens its own base and delta, never the cached `engine`, and the
-    // open reads both files: damage met there (a corrupt delta fails the open)
-    // is attributed like damage met later, so the open is inside the naming.
     // Answered from the call's own repository, before any lane: a lane's base
     // store belongs to another worktree, and the registry is this one's.
     if crate::workspace_tools::is_workspace_command(&request.command) {
         return crate::workspace_tools::answer(attr_root, &request.command, cancel);
     }
-    let stacked = match crate::repo_scope::open_lane_for_call(attr_root) {
+    // Reuse the `StoreLru`-cached `base.sqlite` handle when `engine` is a
+    // lane's base snapshot so repeated stacked queries hit the warm
+    // `edge_index` instead of reopening SQLite and reloading all base edges.
+    // Damage met during open (e.g. a corrupt delta) is attributed like damage
+    // met later, so the open stays inside `name_lane_damage`.
+    let cached_base = engine
+        .path()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|&name| name == "base.sqlite")
+        .map(|_| Arc::clone(engine));
+    let stacked = match crate::repo_scope::open_lane_for_call_with_base(attr_root, cached_base) {
         Ok(Some(stacked)) => stacked,
         Ok(None) => return dispatch(engine, request, cancel, unapplied),
         Err(error) => return Err(name_lane_damage(attr_root, error)),

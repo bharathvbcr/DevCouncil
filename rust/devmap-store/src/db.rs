@@ -737,6 +737,75 @@ impl ReaderMemory {
     }
 }
 
+/// File-stat identity captured when a [`Store`] is opened as an immutable
+/// snapshot via [`Store::open_immutable_snapshot_file`].
+///
+/// Allows a stacked lane to verify that a cached `Arc<Store>` handle was
+/// opened on the exact same underlying file recorded in `stack_lease.json`
+/// before reusing it without reopening SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotFileIdentity {
+    pub len: u64,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
+    pub ino: u64,
+    pub dev: u64,
+    pub ino_hi: u64,
+}
+
+impl SnapshotFileIdentity {
+    pub(crate) fn from_file(
+        file: &std::fs::File,
+        meta: &std::fs::Metadata,
+        path: &Path,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let _ = (file, path);
+            let nanos = |secs: i64, nsec: i64| -> u64 {
+                u64::try_from(secs)
+                    .unwrap_or(0)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(u64::try_from(nsec).unwrap_or(0))
+            };
+            Ok(Self {
+                len: meta.len(),
+                mtime_ns: nanos(meta.mtime(), meta.mtime_nsec()),
+                ctime_ns: nanos(meta.ctime(), meta.ctime_nsec()),
+                ino: meta.ino(),
+                dev: meta.dev(),
+                ino_hi: 0,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let (dev, ino, ino_hi) = devmap_extract::safe_fs::FileIdentity::of_file(file)
+                .map_err(|error| {
+                    refusal(format!(
+                        "cannot read file identity for immutable snapshot {}: {error}",
+                        path.display()
+                    ))
+                })?
+                .parts();
+            Ok(Self {
+                len: meta.len(),
+                mtime_ns,
+                ctime_ns: mtime_ns,
+                ino,
+                dev,
+                ino_hi,
+            })
+        }
+    }
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// The file this store was opened from, when it has one.
@@ -765,6 +834,9 @@ pub struct Store {
     /// snapshot (`?immutable=1`, `chmod 0444`) opened on behalf of a linked
     /// worktree by `StackedStore`. `None` for every ordinary or seeded store.
     repo_root_override: Option<String>,
+    /// File-stat identity recorded when opened via
+    /// [`Store::open_immutable_snapshot_file`]; `None` for all other opens.
+    snapshot_identity: Option<SnapshotFileIdentity>,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///
