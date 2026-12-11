@@ -22,8 +22,11 @@ use crate::model::{
 
 /// Whether `file_name` is a C# project file (`*.csproj`, ASCII case-insensitive).
 pub fn is_csproj_name(file_name: &str) -> bool {
-    file_name.len() > ".csproj".len()
-        && file_name[file_name.len() - ".csproj".len()..].eq_ignore_ascii_case(".csproj")
+    // Compared as bytes: a name ending in multi-byte UTF-8 (`a\u{202e}b`,
+    // `本`) must answer `false`, not panic slicing inside a character.
+    let name = file_name.as_bytes();
+    name.len() > ".csproj".len()
+        && name[name.len() - ".csproj".len()..].eq_ignore_ascii_case(b".csproj")
 }
 
 /// One parsed `.csproj` project manifest.
