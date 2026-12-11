@@ -1810,7 +1810,8 @@ impl<'a> StoreQueryEngine<'a> {
     /// the query itself; a path query names no callee. Sites in another
     /// language family than the start that named them are counted and dropped.
     /// With no start there is no family to compare, and every site is kept.
-    #[cfg(test)]
+    /// Only the `parse`-gated `pruned_generation_namesake` tests call it.
+    #[cfg(all(test, feature = "parse"))]
     fn unresolved_namesakes(
         &self,
         generation: u32,
