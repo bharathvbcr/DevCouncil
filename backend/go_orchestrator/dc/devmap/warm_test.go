@@ -354,6 +354,24 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 					},
 					"repository": repoAttr,
 				}
+			case "devmap_ask_evidence":
+				structured = map[string]any{
+					"files":       []any{},
+					"resolution":  "Available",
+					"shown":       0,
+					"total":       0,
+					"hidden":      0,
+					"truncated":   false,
+					"tokens_used": 0,
+					"repository":  repoAttr,
+				}
+			case "devmap_blast", "devmap_suspects", "devmap_skeleton", "devmap_literals",
+				"devmap_doc_drift", "devmap_routes", "devmap_api_impact", "devmap_cypher", "devmap_preview":
+				structured = map[string]any{
+					"tool":       toolName,
+					"args":       toolArgs,
+					"repository": repoAttr,
+				}
 			}
 
 			writeJSON(map[string]any{
@@ -735,5 +753,62 @@ func TestWarmMCPAdvancedQueriesUseWarmSession(t *testing.T) {
 	// Neighbors + Deps under WithCall use warm MCP status, so cli spawns must equal 8 (never query fallbacks).
 	if counts["cli"] != 8 {
 		t.Fatalf("expected 8 CLI status spawns and 0 query CLI fallbacks, got %v", counts)
+	}
+}
+
+func TestWarmMCPAll9ExtendedKindsAndAskEvidenceReuseWarmSession(t *testing.T) {
+	root := t.TempDir()
+	countFile := filepath.Join(t.TempDir(), "spawns.log")
+	bin := writeWarmHelperWrapper(t, "ok", root, countFile)
+
+	c := NewWarm(bin, root)
+	defer c.Close()
+
+	ctx := context.Background()
+	cases := []struct {
+		query    AdvancedQuery
+		wantTool string
+	}{
+		{AdvancedQuery{Kind: QueryBlast, Since: "HEAD~1", Depth: 2}, "devmap_blast"},
+		{AdvancedQuery{Kind: QueryBlast, At: "pkga/a.go:1-5"}, "devmap_blast"},
+		{AdvancedQuery{Kind: QuerySuspects, Query: "Alpha", Since: "HEAD~2", Depth: 2}, "devmap_suspects"},
+		{AdvancedQuery{Kind: QuerySkeleton, File: "pkga/a.go", Budget: 1500}, "devmap_skeleton"},
+		{AdvancedQuery{Kind: QueryLiterals, Query: "--sky-time", Exact: true, Budget: 1500}, "devmap_literals"},
+		{AdvancedQuery{Kind: QueryDocDrift, Targets: []string{"README.md"}, Budget: 1500}, "devmap_doc_drift"},
+		{AdvancedQuery{Kind: QueryRoutes, Filter: "/api", Budget: 1500}, "devmap_routes"},
+		{AdvancedQuery{Kind: QueryAPIImpact, Route: "GET /health"}, "devmap_api_impact"},
+		{AdvancedQuery{Kind: QueryCypher, Query: "MATCH (a)-[:calls]->(b) RETURN a, b", Limit: 10}, "devmap_cypher"},
+		{AdvancedQuery{Kind: QueryPreview, File: "pkga/a.go", Content: "package pkga\n", MinConfidence: 0.7, Budget: 1500}, "devmap_preview"},
+	}
+
+	for _, tc := range cases {
+		t.Run(string(tc.query.Kind), func(t *testing.T) {
+			res, err := c.Advanced(ctx, tc.query)
+			if err != nil {
+				t.Fatalf("warm Advanced(%s) failed: %v", tc.query.Kind, err)
+			}
+			var got struct {
+				Tool string         `json:"tool"`
+				Args map[string]any `json:"args"`
+			}
+			if err := json.Unmarshal(res.Data, &got); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.query.Kind, err)
+			}
+			if got.Tool != tc.wantTool {
+				t.Fatalf("got tool %q, want %q", got.Tool, tc.wantTool)
+			}
+			if tc.query.Kind == QueryPreview && got.Args["content"] != tc.query.Content {
+				t.Fatalf("preview content = %v, want %q", got.Args["content"], tc.query.Content)
+			}
+		})
+	}
+
+	counts := countSpawns(t, countFile)
+	if counts["mcp"] != 1 {
+		t.Fatalf("expected 1 warm mcp process across all extended queries, got %v", counts)
+	}
+	// Each of the 10 Advanced calls runs 2 CLI-only status checks (20 total) and 0 query CLI fallbacks.
+	if counts["cli"] != len(cases)*2 {
+		t.Fatalf("expected %d CLI status spawns and 0 query CLI fallbacks, got %v", len(cases)*2, counts)
 	}
 }
