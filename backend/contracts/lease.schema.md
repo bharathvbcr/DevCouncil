@@ -262,7 +262,7 @@ upgrade runs only on a write, after the `VACUUM INTO` backup
 ## Workbench profile schemas 14–17: scopes, CI signals, backlog merge, and cross-repo queue
 
 - **Schema 14 (task scope authority):** No table changes. Stored task items (`work_items`) gain a validated `scope` (`planned files`, `forbidden changes`, `allowed commands`, `expected tests`, `requirement links`), acting as the single authority passed to the gate. Older hosts would strip `scope` when rewriting items and therefore refuse schema 14 profiles with `schema_unsupported`.
-- **Schema 15 (CI signal attention rows):** No table changes. `signals.record` writes attention rows of kind `run_ci_passed`, `run_ci_failed`, and `run_ci_cancelled` carrying `body.signal`, judged by branch key rather than revision.
+- **Schema 15 (CI signal attention rows):** No table changes. `signals.record` writes attention rows of kind `run_ci_passed`, `run_ci_failed`, and `run_ci_cancelled` carrying `body.signal`, judged by branch key rather than revision. Sources are `github`, `gitlab`, `bitbucket` and `ci_local`; the CI auto-fix kinds `ci_autofix_dispatched`, `ci_autofix_skipped` and `ci_autofix_exhausted` are stored as `run_ci_autofix_dispatched`, `run_ci_autofix_skipped` and `run_ci_autofix_exhausted`. Auto-fix retry state lives in the core table `ci_playbook_retries` (below), which every writable open creates without a schema version bump.
 - **Schema 16 (Inbox merged into Backlog):** No table changes (`status_merge.sql`). The legacy `inbox` task status is retired and existing `inbox` items migrate to `backlog`. Schema 16 builds refuse `inbox` as an active status.
 - **Schema 17 (cross-repo queue, GitHub sync, and durable outbox):** Adds four tables (`queue_outbox.sql`):
   - `work_queue`: multi-repo execution queues (`concurrency_limit` 2..4, `state` in `queued | leased | verifying | passed | failed | cancelled | timed_out`).
@@ -373,6 +373,23 @@ CREATE TABLE IF NOT EXISTS reviews (
     recorded_at VARCHAR NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_reviews_task_criterion ON reviews (task_id, acceptance_criterion_id);
+
+-- Persistent retry budgets, cooldown timestamps and head-SHA deduplication for
+-- the CI supervisor's auto-fix playbooks, so the guards survive restarts.
+-- Created by SCHEMA on every writable open; no schema version bump.
+CREATE TABLE IF NOT EXISTS ci_playbook_retries (
+    history_key TEXT NOT NULL PRIMARY KEY,
+    repo_key TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    playbook_id TEXT NOT NULL,
+    check_name TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_triggered_at_secs INTEGER,
+    last_head_sha TEXT,
+    last_run_id INTEGER,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_ci_playbook_retries_repo ON ci_playbook_retries (repo_key);
 ```
 
 ---
