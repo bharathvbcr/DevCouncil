@@ -1882,6 +1882,40 @@ impl World {
             .map(|d| (d.file_path.clone(), d.symbol_name.clone()))
             .collect();
 
+        // Pagination invariants for dead_symbols (both clean and dirty).
+        if s_dead.shown + s_dead.hidden != s_dead.total || s_dead.truncated != (s_dead.hidden > 0) {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_pagination_invariant",
+                ACT_QUERY_PARITY,
+                format!(
+                    "dead_symbols pagination invariant violated: shown={}, hidden={}, total={}, truncated={}",
+                    s_dead.shown, s_dead.hidden, s_dead.total, s_dead.truncated
+                ),
+            ));
+        }
+        // Tight-budget check: never underfill a page while reporting truncated: true.
+        let tight_budget = 60u32; // 2 rows at DEAD_SYMBOL_TOKENS (30)
+        let s_dead_tight = match stacked_eng.dead_symbols(tight_budget) {
+            Ok(r) => r,
+            Err(e) => {
+                return StepOutcome::CheckFailed(CheckFailure::new(
+                    "dead_tight_stacked_err",
+                    ACT_QUERY_PARITY,
+                    format!("{e:#}"),
+                ));
+            }
+        };
+        if s_dead_tight.truncated && s_dead_tight.shown < 2 {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_underfilled_truncated_page",
+                ACT_QUERY_PARITY,
+                format!(
+                    "dirty stacked dead_symbols underfilled truncated page: shown={}, hidden={}, total={}",
+                    s_dead_tight.shown, s_dead_tight.hidden, s_dead_tight.total
+                ),
+            ));
+        }
+
         if !stacked.has_delta_changes() {
             if s_dead_set != c_dead_set {
                 return StepOutcome::CheckFailed(CheckFailure::new(
@@ -1903,33 +1937,56 @@ impl World {
                 ));
             }
         } else {
-            // Dirty stacked lane: dead_page is a documented lower bound over unmodified base
-            // symbols; must disclose lower bound, drop clusters honestly, never leak
-            // tombstoned/modified files, and never falsely claim a resurrected symbol is dead.
-            let has_lower_bound = s_dead
-                .walk_incomplete
-                .as_deref()
-                .is_some_and(|w| w.contains("lower bound"));
-            if !has_lower_bound {
+            // Dirty stacked lane: base dead_clusters are filtered incrementally
+            // (retaining valid untouched clusters while disclosing that newly
+            // formed cycles require a rebuild); dead_symbols merges local
+            // liveness deltas, never leaks tombstoned files, never falsely
+            // claims a live symbol is dead, and discloses partial coverage when
+            // any cold dead symbol could not be evaluated locally.
+            if s_dead.dead_clusters_incomplete.is_none() {
                 return StepOutcome::CheckFailed(CheckFailure::new(
-                    "dead_dirty_missing_lower_bound",
+                    "dead_dirty_clusters_missing_incomplete",
                     ACT_QUERY_PARITY,
-                    format!(
-                        "dirty stacked dead_symbols omitted lower-bound disclosure: {:?}",
-                        s_dead.walk_incomplete
-                    ),
+                    "dirty stacked dead_symbols must disclose partial cluster coverage".to_string(),
                 ));
             }
-            if s_dead.dead_clusters.is_some() || s_dead.dead_clusters_incomplete.is_none() {
-                return StepOutcome::CheckFailed(CheckFailure::new(
-                    "dead_dirty_clusters_not_dropped",
-                    ACT_QUERY_PARITY,
-                    format!(
-                        "dirty stacked dead_symbols must drop dead_clusters and explain why: clusters={:?}, incomplete={:?}",
-                        s_dead.dead_clusters.is_some(),
-                        s_dead.dead_clusters_incomplete
-                    ),
-                ));
+            if let Some(ref clusters) = s_dead.dead_clusters {
+                let cold_cluster_members: BTreeSet<Vec<String>> = c_dead
+                    .dead_clusters
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|c| c.members.clone())
+                    .collect();
+                for cluster in clusters {
+                    for member in &cluster.members {
+                        let file = member.split_once("::").map_or(member.as_str(), |(f, _)| f);
+                        if !lane.working_files.contains_key(file) {
+                            return StepOutcome::CheckFailed(CheckFailure::new(
+                                "dead_cluster_tombstone_leak",
+                                ACT_QUERY_PARITY,
+                                format!("dead_clusters leaked deleted file member {member}"),
+                            ));
+                        }
+                        if lane.synced_delta.contains_key(file) {
+                            return StepOutcome::CheckFailed(CheckFailure::new(
+                                "dead_cluster_modified_file_leak",
+                                ACT_QUERY_PARITY,
+                                format!("dead_clusters leaked modified file member {member}"),
+                            ));
+                        }
+                    }
+                    if !cold_cluster_members.contains(&cluster.members) {
+                        return StepOutcome::CheckFailed(CheckFailure::new(
+                            "dead_cluster_false_positive",
+                            ACT_QUERY_PARITY,
+                            format!(
+                                "stacked dead_clusters reported {:?}, which is not a cold dead cluster (cold={cold_cluster_members:?})",
+                                cluster.members
+                            ),
+                        ));
+                    }
+                }
             }
             for (file, sym) in &s_dead_set {
                 if !lane.working_files.contains_key(file) {
@@ -1937,13 +1994,6 @@ impl World {
                         "dead_tombstone_leak",
                         ACT_QUERY_PARITY,
                         format!("dead_symbols leaked deleted file symbol {file}::{sym}"),
-                    ));
-                }
-                if lane.synced_delta.contains_key(file) {
-                    return StepOutcome::CheckFailed(CheckFailure::new(
-                        "dead_modified_file_leak",
-                        ACT_QUERY_PARITY,
-                        format!("dead_symbols leaked modified delta file symbol {file}::{sym}"),
                     ));
                 }
                 if !c_dead_set.contains(&(file.clone(), sym.clone())) {
@@ -1956,6 +2006,52 @@ impl World {
                     ));
                 }
             }
+            if s_dead_set != c_dead_set && s_dead.walk_incomplete.is_none() {
+                return StepOutcome::CheckFailed(CheckFailure::new(
+                    "dead_dirty_undisclosed_gap",
+                    ACT_QUERY_PARITY,
+                    format!(
+                        "dirty stacked dead_symbols omitted cold dead symbols without walk_incomplete disclosure!\nstacked={s_dead_set:?}\ncold={c_dead_set:?}"
+                    ),
+                ));
+            }
+        }
+
+        // 6. Clones parity: exact signed_symbols and unsigned_symbols matching cold flat store.
+        let s_clones = match stacked_eng.clones(4000, None, 0, None) {
+            Ok(r) => r,
+            Err(e) => {
+                return StepOutcome::CheckFailed(CheckFailure::new(
+                    "clones_stacked_err",
+                    ACT_QUERY_PARITY,
+                    format!("{e:#}"),
+                ));
+            }
+        };
+        let c_clones = match cold_eng.clones(4000, None, 0, None) {
+            Ok(r) => r,
+            Err(e) => {
+                return StepOutcome::CheckFailed(CheckFailure::new(
+                    "clones_cold_err",
+                    ACT_QUERY_PARITY,
+                    format!("{e:#}"),
+                ));
+            }
+        };
+        if s_clones.unsigned_symbols != c_clones.unsigned_symbols
+            || s_clones.signed_symbols != c_clones.signed_symbols
+        {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "clones_symbol_count_parity",
+                ACT_QUERY_PARITY,
+                format!(
+                    "clones symbol count mismatch: stacked=(signed={}, unsigned={}) vs cold=(signed={}, unsigned={})",
+                    s_clones.signed_symbols,
+                    s_clones.unsigned_symbols,
+                    c_clones.signed_symbols,
+                    c_clones.unsigned_symbols
+                ),
+            ));
         }
 
         StepOutcome::Ok

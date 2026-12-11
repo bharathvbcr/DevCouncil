@@ -2546,16 +2546,23 @@ impl<'a> StoreQueryEngine<'a> {
             // and reports `truncated` for the right reason.
             let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
             self.cancel.check()?;
-            let page = if let Some(stacked) = self.stacked {
-                stacked.dead_page(limit, &self.cancel)?
+            let reconciled = if let Some(stacked) = self.stacked {
+                stacked.dead_page_reconciled(limit, &self.cancel)?
             } else {
-                self.store.dead_page(limit)?
+                self.store
+                    .dead_page(limit)?
+                    .map(|page| crate::stacked::ReconciledDeadPage {
+                        page,
+                        walk_incomplete: None,
+                        dead_clusters_incomplete: None,
+                    })
             };
-            let Some(page) = page else {
+            let Some(reconciled) = reconciled else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "no persisted generation is available".to_string(),
                 }));
             };
+            let page = reconciled.page;
             let mut rows = page.rows;
             self.locate_dead_evidence(&mut rows)?;
             let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
@@ -2570,9 +2577,7 @@ impl<'a> StoreQueryEngine<'a> {
             response.hidden = response.total.saturating_sub(response.shown);
             response.truncated = response.hidden > 0;
             response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
-            // A lane's list is the base's with the delta's resurrections
-            // removed; what the delta killed is not in it, so say so.
-            if let Some(reason) = self.stacked.and_then(|s| s.dead_lower_bound_reason()) {
+            if let Some(reason) = reconciled.walk_incomplete {
                 response.walk_incomplete =
                     devmap_analyze::combine_reasons(response.walk_incomplete.take(), Some(reason));
             }
@@ -2584,11 +2589,7 @@ impl<'a> StoreQueryEngine<'a> {
             // entire class of finding. `DeadClusterScan::clusters` is capped at
             // `DEAD_CLUSTER_CAP` by the producer, so this needs no budget of its
             // own; what the cap dropped travels beside it.
-            let dropped = self.stacked.and_then(|s| s.dead_clusters_dropped_reason());
-            if let Some(reason) = dropped {
-                // The base's scan describes the base, not this lane.
-                response.dead_clusters_incomplete = Some(reason);
-            } else if let Some(scan) = page.dead_clusters {
+            if let Some(scan) = page.dead_clusters {
                 if scan.refused_oversized_graph {
                     // The one outcome an `Option<Vec<_>>` cannot hold. Leaving the
                     // empty list here would say the walk ran and found nothing.
@@ -2601,6 +2602,12 @@ impl<'a> StoreQueryEngine<'a> {
                     response.dead_clusters_truncated = scan.truncated_clusters;
                     response.dead_clusters = Some(scan.clusters);
                 }
+            }
+            if let Some(reason) = reconciled.dead_clusters_incomplete {
+                response.dead_clusters_incomplete = devmap_analyze::combine_reasons(
+                    response.dead_clusters_incomplete.take(),
+                    Some(reason),
+                );
             }
             Ok(response)
         })
