@@ -705,6 +705,20 @@ pub enum IpcCommand {
         #[serde(default)]
         path: Option<String>,
     },
+    /// Compare two branches or worktree paths for hunk-scoped direct and
+    /// 1-hop caller/callee semantic conflicts against the shared base CSR graph.
+    SemanticConflicts {
+        target_a: String,
+        target_b: String,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default = "default_semantic_conflicts_limit")]
+        limit: usize,
+    },
+}
+
+fn default_semantic_conflicts_limit() -> usize {
+    devmap_query::DEFAULT_SEMANTIC_CONFLICTS_LIMIT
 }
 
 fn default_preview_confidence() -> f32 {
@@ -1191,6 +1205,37 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 }
             }
             (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::SemanticConflicts {
+            target_a,
+            target_b,
+            base_ref,
+            limit,
+        } => {
+            if target_a.trim().is_empty() || target_b.trim().is_empty() {
+                return Err(
+                    "semantic_conflicts requires non-empty target_a and target_b".to_string(),
+                );
+            }
+            if target_a.len() > MAX_QUERY_BYTES || target_b.len() > MAX_QUERY_BYTES {
+                return Err(format!(
+                    "semantic_conflicts target exceeds {MAX_QUERY_BYTES} bytes"
+                ));
+            }
+            if let Some(base) = base_ref {
+                if base.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "semantic_conflicts base_ref exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+            }
+            if *limit == 0 {
+                return Err("semantic_conflicts limit must be at least 1".to_string());
+            }
+            if *limit > 1024 {
+                return Err("semantic_conflicts limit exceeds 1024".to_string());
+            }
+            ("", default_budget(), 1, None)
         }
     };
     if text.len() > MAX_QUERY_BYTES {
@@ -2073,6 +2118,24 @@ pub(crate) fn dispatch_with_stacked(
                 min_nodes,
                 path.as_deref(),
             )?)?)
+        }
+        IpcCommand::SemanticConflicts {
+            target_a,
+            target_b,
+            base_ref,
+            limit,
+        } => {
+            let root = route_scan_root(store)?;
+            let report = devmap_query::query_semantic_conflicts(
+                &root,
+                store,
+                &target_a,
+                &target_b,
+                base_ref.as_deref(),
+                limit,
+            )?;
+            cancel.check()?;
+            Ok(serde_json::to_value(report)?)
         }
     }
 }
