@@ -123,7 +123,7 @@ async fn raw_state_directory_aliases_are_refused_before_canonicalization() {
 }
 
 #[test]
-fn every_tool_declares_optional_repo_path() {
+fn every_tool_declares_required_repo_path_and_omits_legacy_root_alias() {
     for spec in tool_specs() {
         let name = spec["name"].as_str().unwrap();
         let properties = spec["inputSchema"]["properties"]
@@ -134,32 +134,42 @@ fn every_tool_declares_optional_repo_path() {
             "{name} must accept repo_path"
         );
         assert!(
-            properties.contains_key("root"),
-            "{name} must accept root as an alias of repo_path"
+            !properties.contains_key("root"),
+            "{name} must not advertise legacy root alias in inputSchema"
         );
         let description = spec["description"].as_str().unwrap_or("");
         assert!(
             description.contains("repo_path"),
             "{name} description must mention repo_path so a host that cached an empty schema still sees the argument: {description}"
         );
+        assert!(
+            description.contains("repository.root"),
+            "{name} description must mention repository.root: {description}"
+        );
+        assert!(
+            description.contains("Cursor shares one process across tabs"),
+            "{name} description must carry the Cursor multi-tab warning: {description}"
+        );
         let required = spec["inputSchema"]["required"]
             .as_array()
             .cloned()
             .unwrap_or_default();
         assert!(
-            !required.iter().any(|v| v.as_str() == Some("repo_path")),
-            "{name}: repo_path is optional so a single-root client still works"
+            required.iter().any(|v| v.as_str() == Some("repo_path")),
+            "{name}: standalone unpinned schema must declare repo_path as required"
         );
     }
 }
 
 #[test]
-fn to_ipc_command_accepts_repo_path_without_forwarding_it() {
+fn to_ipc_command_accepts_repo_path_and_legacy_root_without_forwarding_them() {
     to_ipc_command(
         "devmap_status",
         Some(&json!({"repo_path": "/tmp/some-repo"})),
     )
     .unwrap_or_else(|err| panic!("repo_path must not be an unknown argument: {err:?}"));
+    to_ipc_command("devmap_status", Some(&json!({"root": "/tmp/some-repo"})))
+        .unwrap_or_else(|err| panic!("legacy root must still be accepted at runtime: {err:?}"));
 }
 
 #[tokio::test]

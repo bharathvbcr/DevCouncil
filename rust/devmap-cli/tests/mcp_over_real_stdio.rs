@@ -80,6 +80,10 @@ impl Server {
     /// `start`, with `env` set on the child. `DEVMAP_MCP_TOOLS` is cleared
     /// first, so an ambient value never changes what a test sees.
     fn spawn(db: &PathBuf, env: &[(&str, &str)]) -> Self {
+        Self::spawn_with_args(db, env, &[])
+    }
+
+    fn spawn_with_args(db: &PathBuf, env: &[(&str, &str)], extra_mcp_args: &[&str]) -> Self {
         let mut command = Command::new(devmap());
         command.env_remove("DEVMAP_MCP_TOOLS");
         for (key, value) in env {
@@ -89,6 +93,7 @@ impl Server {
             .arg("--db")
             .arg(db)
             .arg("mcp")
+            .args(extra_mcp_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -199,20 +204,30 @@ fn an_agent_host_can_speak_mcp_to_the_binary_over_a_pipe() {
         "negotiated {negotiated}, which is not a version this server declares: {:?}",
         devmap_serve::mcp::HANDSHAKE_PROTOCOL_VERSIONS
     );
+    let instructions = reply["result"]["instructions"]
+        .as_str()
+        .unwrap_or_else(|| panic!("initialize returned no instructions: {reply}"));
+    assert!(
+        !instructions.contains("record a gap rather than switching tools"),
+        "initialize must not leak evaluation gap directive: {instructions}"
+    );
+    assert!(
+        instructions.contains("devmap_ask_evidence") && instructions.contains("devmap_status"),
+        "initialize must carry the Core routing guide: {instructions}"
+    );
 
     // --- tools/list -------------------------------------------------------
     let reply = server.request(json!(2), "tools/list", json!({}), "tools/list");
     let tools = reply["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("tools/list returned no tools array: {reply}"));
-    // Measured against the list the server publishes, not against a number
-    // typed here — otherwise "all tools were checked" is only a claim.
+    // Standalone `devmap mcp` defaults to the 7 Core tools.
     assert_eq!(
         tools.len(),
-        devmap_serve::mcp::TOOL_NAMES.len(),
-        "the pipe delivered {} tools against {} published",
+        devmap_serve::mcp::CORE_TOOL_NAMES.len(),
+        "the pipe delivered {} tools against {} Core tools published",
         tools.len(),
-        devmap_serve::mcp::TOOL_NAMES.len()
+        devmap_serve::mcp::CORE_TOOL_NAMES.len()
     );
     for tool in tools {
         let name = tool["name"].as_str().expect("every tool has a name");
@@ -336,6 +351,68 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
     );
 
     server.shutdown();
+}
+
+/// Power users and hosts that want all 24 standalone tools opt in via
+/// `DEVMAP_MCP_TOOLS=all` or `--tools all`, receiving the full tool list and
+/// expanded routing instructions.
+#[test]
+fn all_tool_set_via_env_and_flag_lists_all_tools_and_expanded_instructions() {
+    for (label, env, extra_args) in [
+        ("env", vec![("DEVMAP_MCP_TOOLS", "all")], vec![]),
+        ("flag", vec![], vec!["--tools", "all"]),
+    ] {
+        let dir = scratch(&format!("all-tools-{label}"));
+        let db = dir.join("devmap.sqlite");
+        let mut server = Server::spawn_with_args(&db, &env, &extra_args);
+        let init = server.request(
+            json!(1),
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "devmap-e2e", "version": "0"}
+            }),
+            "initialize",
+        );
+        let instructions = init["result"]["instructions"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: initialize returned no instructions: {init}"));
+        assert!(
+            !instructions.contains("record a gap rather than switching tools"),
+            "{label}: evaluation gap directive leaked: {instructions}"
+        );
+        assert!(
+            instructions.contains("devmap_blast") && instructions.contains("devmap_dependencies"),
+            "{label}: All mode must include expanded routing instructions: {instructions}"
+        );
+
+        let reply = server.request(json!(2), "tools/list", json!({}), "tools/list");
+        let tools = reply["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label}: tools/list returned no tools array: {reply}"));
+        assert_eq!(
+            tools.len(),
+            devmap_serve::mcp::TOOL_NAMES.len(),
+            "{label}: expected all {} tools, got {}",
+            devmap_serve::mcp::TOOL_NAMES.len(),
+            tools.len()
+        );
+
+        // A non-core tool is served when `all` is enabled.
+        let reply = server.request(
+            json!(3),
+            "tools/call",
+            json!({"name": "devmap_dead_symbols", "arguments": {}}),
+            "tools/call devmap_dead_symbols",
+        );
+        assert!(
+            reply.get("error").is_none(),
+            "{label}: non-core tool must be served in All mode: {reply}"
+        );
+
+        server.shutdown();
+    }
 }
 
 /// The success path, over the same pipe, against a real index.
