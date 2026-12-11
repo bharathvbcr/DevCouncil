@@ -131,6 +131,31 @@ func RenderMarkdown(r Report) string {
 	fmt.Fprintf(&b, "| Sensitive config/workflow paths | %d |\n", r.Summary.SensitivePaths)
 	fmt.Fprintf(&b, "| Affected test files (DevMap) | %d |\n", r.Summary.AffectedTests)
 
+	if len(r.Blast.AffectedSubsystems) > 0 {
+		b.WriteString("\n#### Affected Subsystems\n\n")
+		b.WriteString("| Subsystem | Layer | Changed Files | Seeds | Impacted |\n| --- | --- | ---: | ---: | ---: |\n")
+		limit := len(r.Blast.AffectedSubsystems)
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			s := r.Blast.AffectedSubsystems[i]
+			subLabel := EscapeMarkdownPath(s.Subsystem)
+			if s.Subsystem == "." {
+				subLabel = "`.`"
+			}
+			layerLabel := "-"
+			if s.Layer != "" {
+				layerLabel = "`" + safeWord(s.Layer) + "`"
+			}
+			fmt.Fprintf(&b, "| %s | %s | %d | %d | %d |\n",
+				subLabel, layerLabel, s.ChangedFiles, s.Seeds, s.Impacted)
+		}
+		if len(r.Blast.AffectedSubsystems) > limit {
+			fmt.Fprintf(&b, "\n_... and %d more subsystem(s) omitted._\n", len(r.Blast.AffectedSubsystems)-limit)
+		}
+	}
+
 	if len(r.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")
 		b.WriteString("| Severity | Blocking | Gate | Location | Summary |\n| --- | --- | --- | --- | --- |\n")

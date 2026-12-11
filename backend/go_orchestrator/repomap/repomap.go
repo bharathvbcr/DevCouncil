@@ -49,11 +49,13 @@
 package repomap
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -243,6 +245,29 @@ type Map struct {
 	// for freshness digests, so Degraded can catch a stamp that claims both
 	// computed and unavailable at once.
 	stampUnavailable map[string]string
+	// declaredSubsystems holds authoritative subsystem area prefixes from
+	// repo_map.json sorted longest-first for deterministic prefix resolution.
+	declaredSubsystems []string
+	// layerOf maps each known area to its architectural layer.
+	layerOf map[string]string
+	// manifestDegraded records any degradation noticed while overlaying
+	// repo_map.json subsystem metadata.
+	manifestDegraded []string
+}
+
+type repoMapManifest struct {
+	Subsystems []repoMapSubsystem `json:"subsystems"`
+	Files      []repoMapFile      `json:"files"`
+}
+
+type repoMapSubsystem struct {
+	Area  string `json:"area"`
+	Layer string `json:"layer"`
+}
+
+type repoMapFile struct {
+	Path string `json:"path"`
+	Area string `json:"area"`
 }
 
 // vocabulary is what build observed of the producer's field values, kept so
@@ -349,7 +374,9 @@ func (m *Map) Stats() Stats { return m.stats }
 // take the memory of the process that was about to report it.
 const MaxGraphBytes int64 = 256 << 20
 
-// Load reads a code graph artifact.
+// Load reads a code graph artifact and, when a sibling repo_map.json is present
+// in the same directory, overlays its authoritative subsystem hierarchy while
+// retaining uncapped edge adjacency from code_graph.json.
 //
 // An empty graph is an error rather than an empty map. A Map with no files
 // answers "unknown area" to every question, which the policy layer records as a
@@ -358,9 +385,26 @@ const MaxGraphBytes int64 = 256 << 20
 // that knows it is blind and one that reports blindness on every decision.
 func Load(graphPath string) (*Map, error) { return loadBounded(graphPath, MaxGraphBytes) }
 
+// LoadWithManifest reads code_graph.json and overlays DevMap's authoritative
+// subsystem hierarchy from repoMapPath while computing uncapped adjacency from
+// code_graph.json edges.
+func LoadWithManifest(graphPath, repoMapPath string) (*Map, error) {
+	return loadBoundedWithManifest(graphPath, repoMapPath, MaxGraphBytes, true)
+}
+
+// LoadForRoot loads the repository's unified DevMap subsystem map if present.
+func LoadForRoot(root string) (*Map, error) {
+	return LoadIfPresent(CodeGraphPath(root))
+}
+
 // loadBounded is Load with the bound as an argument, so a test can drive the
 // refusal without producing a quarter of a gigabyte to reach it.
 func loadBounded(graphPath string, max int64) (*Map, error) {
+	sibling := filepath.Join(filepath.Dir(graphPath), "repo_map.json")
+	return loadBoundedWithManifest(graphPath, sibling, max, false)
+}
+
+func loadBoundedWithManifest(graphPath, repoMapPath string, max int64, requireManifest bool) (*Map, error) {
 	file, err := os.Open(graphPath)
 	if err != nil {
 		return nil, fmt.Errorf("repomap: reading %s: %w", graphPath, err)
@@ -385,7 +429,44 @@ func loadBounded(graphPath string, max int64) (*Map, error) {
 	if len(g.Nodes) == 0 {
 		return nil, fmt.Errorf("repomap: %s holds no nodes; the index has not been built", graphPath)
 	}
-	return build(g), nil
+
+	var manifest *repoMapManifest
+	var manifestNote string
+	if repoMapPath != "" {
+		m, mErr := readRepoMapManifest(repoMapPath, max)
+		if mErr != nil {
+			if requireManifest {
+				return nil, mErr
+			}
+			if !os.IsNotExist(mErr) {
+				manifestNote = fmt.Sprintf("sibling repo_map.json at %s could not be read (%v); using code_graph.json areas only", repoMapPath, mErr)
+			}
+		} else {
+			manifest = m
+		}
+	}
+	res := buildWithManifest(g, manifest)
+	if manifestNote != "" {
+		res.manifestDegraded = append(res.manifestDegraded, manifestNote)
+	}
+	return res, nil
+}
+
+func readRepoMapManifest(repoMapPath string, max int64) (*repoMapManifest, error) {
+	f, err := os.Open(repoMapPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := readBounded(f, max)
+	if err != nil {
+		return nil, fmt.Errorf("repomap: reading %s: %w", repoMapPath, err)
+	}
+	var m repoMapManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("repomap: %s is not a valid repo_map manifest: %w", repoMapPath, err)
+	}
+	return &m, nil
 }
 
 // readBounded reads a source whole, or refuses it for being larger than max.
@@ -449,9 +530,14 @@ func readBounded(source *os.File, max int64) ([]byte, error) {
 }
 
 func build(g graph) *Map {
+	return buildWithManifest(g, nil)
+}
+
+func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 	m := &Map{
 		areaOf:   map[string]string{},
 		adjacent: map[string]map[string]bool{},
+		layerOf:  map[string]string{},
 		vocab:    vocabulary{rejectedValues: map[string]bool{}},
 	}
 	rust := g.Meta.DevmapRust
@@ -502,21 +588,78 @@ func build(g graph) *Map {
 		m.prov.InventoryCappedFrom = &capped
 	}
 
+	// Prepare authoritative subsystem hierarchy from repo_map.json when present.
+	// Longest prefix wins, matching rust/devmap-query/src/manifest.rs.
+	var manifestFileArea map[string]string
+	if manifest != nil {
+		seenSub := make(map[string]bool, len(manifest.Subsystems))
+		for _, sub := range manifest.Subsystems {
+			a := normalize(sub.Area)
+			if a == "" || a == "." || seenSub[a] {
+				continue
+			}
+			seenSub[a] = true
+			m.declaredSubsystems = append(m.declaredSubsystems, a)
+			if layer := strings.TrimSpace(sub.Layer); layer != "" {
+				m.layerOf[a] = layer
+			} else {
+				m.layerOf[a] = InferLayer(a)
+			}
+		}
+		sort.Slice(m.declaredSubsystems, func(i, j int) bool {
+			if len(m.declaredSubsystems[i]) != len(m.declaredSubsystems[j]) {
+				return len(m.declaredSubsystems[i]) > len(m.declaredSubsystems[j])
+			}
+			return m.declaredSubsystems[i] < m.declaredSubsystems[j]
+		})
+		if len(manifest.Files) > 0 {
+			manifestFileArea = make(map[string]string, len(manifest.Files))
+			for _, f := range manifest.Files {
+				fp := normalize(f.Path)
+				fa := normalize(f.Area)
+				if fp != "" && fa != "" {
+					manifestFileArea[fp] = fa
+				}
+			}
+		}
+	}
+
+	resolveAuthoritativeArea := func(p, graphArea string) string {
+		if p != "" && len(m.declaredSubsystems) > 0 {
+			for _, sub := range m.declaredSubsystems {
+				if p == sub || strings.HasPrefix(p, sub+"/") {
+					return sub
+				}
+			}
+		}
+		if p != "" && manifestFileArea != nil {
+			if fa := manifestFileArea[p]; fa != "" {
+				return fa
+			}
+		}
+		if graphArea != "" {
+			return graphArea
+		}
+		if p != "" {
+			return path.Dir(p)
+		}
+		return ""
+	}
+
 	// nodeArea covers every node, not only files, because edges join symbols.
 	nodeArea := make(map[string]string, len(g.Nodes))
 	for _, n := range g.Nodes {
-		area := normalize(n.Area)
-		if area != "" {
+		p := normalize(n.Path)
+		declaredGraphArea := normalize(n.Area)
+		if declaredGraphArea != "" {
 			m.vocab.declaredAreas++
 		}
-		if area == "" {
-			// A node with no declared area falls back to its directory, which
-			// is the same vocabulary `files[].area` uses. Leaving it empty
-			// would silently exclude the node from adjacency.
-			area = path.Dir(normalize(n.Path))
+		area := resolveAuthoritativeArea(p, declaredGraphArea)
+		if area != "" && declaredGraphArea == "" && manifest != nil {
+			m.vocab.declaredAreas++
 		}
 		nodeArea[n.ID] = area
-		if p := normalize(n.Path); p != "" {
+		if p != "" {
 			// A file node is authoritative for its own path; a symbol node
 			// only fills a gap, so a file's area is never overwritten by a
 			// symbol that happens to sort later.
@@ -525,10 +668,26 @@ func build(g graph) *Map {
 			}
 		}
 	}
+	if manifestFileArea != nil {
+		for fp := range manifestFileArea {
+			if m.areaOf[fp] == "" {
+				m.areaOf[fp] = resolveAuthoritativeArea(fp, "")
+			}
+		}
+	}
 
 	m.areas = make(map[string]bool, len(m.areaOf))
 	for _, area := range m.areaOf {
+		if area == "" {
+			continue
+		}
 		m.areas[area] = true
+		if _, ok := m.layerOf[area]; !ok {
+			m.layerOf[area] = InferLayer(area)
+		}
+	}
+	for _, sub := range m.declaredSubsystems {
+		m.areas[sub] = true
 	}
 
 	for _, e := range g.Edges {
@@ -602,6 +761,11 @@ func (m *Map) AreaForPath(p string) (string, bool) {
 	if area, ok := m.areaOf[p]; ok {
 		return area, true
 	}
+	for _, sub := range m.declaredSubsystems {
+		if p == sub || strings.HasPrefix(p, sub+"/") {
+			return sub, true
+		}
+	}
 	for dir := path.Dir(p); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
 		if _, known := m.adjacent[dir]; known {
 			return dir, true
@@ -665,7 +829,7 @@ func (m *Map) Areas() []AreaSummary {
 	}
 	out := make([]AreaSummary, 0, len(counts))
 	for area, n := range counts {
-		out = append(out, AreaSummary{Name: area, Files: n})
+		out = append(out, AreaSummary{Name: area, Files: n, Layer: m.LayerForArea(area)})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Files != out[j].Files {
@@ -676,10 +840,74 @@ func (m *Map) Areas() []AreaSummary {
 	return out
 }
 
-// AreaSummary is one subsystem and its size.
+// AreaSummary is one subsystem, its size, and its architectural layer.
 type AreaSummary struct {
-	Name  string
-	Files int
+	Name  string `json:"name"`
+	Files int    `json:"files"`
+	Layer string `json:"layer,omitempty"`
+}
+
+// LayerForArea returns the architectural layer for a subsystem area.
+func (m *Map) LayerForArea(area string) string {
+	norm := normalize(area)
+	if m != nil {
+		if layer, ok := m.layerOf[norm]; ok && layer != "" {
+			return layer
+		}
+	}
+	return InferLayer(norm)
+}
+
+// SubsystemForPath resolves both the subsystem area and architectural layer for p.
+func (m *Map) SubsystemForPath(p string) (area, layer string, ok bool) {
+	if m == nil {
+		return "", "", false
+	}
+	area, ok = m.AreaForPath(p)
+	if !ok {
+		return "", "", false
+	}
+	return area, m.LayerForArea(area), true
+}
+
+// InferLayer classifies a normalized subsystem area into a deterministic
+// architectural layer.
+func InferLayer(area string) string {
+	norm := strings.ToLower(normalize(area))
+	if norm == "" || norm == "." {
+		return "root"
+	}
+	parts := strings.Split(norm, "/")
+	has := func(candidates ...string) bool {
+		for _, part := range parts {
+			for _, c := range candidates {
+				if part == c {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	switch {
+	case has("test", "tests", "testdata", "benchmarks", "fixtures"):
+		return "tests"
+	case has("docs", "specs", "examples"):
+		return "docs"
+	case has("cmd", "cli", "bin", "devmap-cli"):
+		return "cli"
+	case has("verify", "prgate", "prgateapp", "dc-verify", "dc-evidence", "stopgate"):
+		return "verification"
+	case has("policy", "gate", "grants", "flags", "gating", "gatescfg", "fnmatch", "gussetfn", "gusset-engine"):
+		return "policy"
+	case has("repomap", "devmap", "devmap-extract", "devmap-resolve", "devmap-analyze", "devmap-query", "devmap-serve"):
+		return "analysis"
+	case has("store", "dc-store", "devmap-store"):
+		return "storage"
+	case has("devcouncil", "go_orchestrator", "workflow", "scheduler", "mcp", "spec", "agents"):
+		return "orchestration"
+	default:
+		return "core"
+	}
 }
 
 // Neighbours lists an area's neighbours, sorted, for reporting.
@@ -844,6 +1072,7 @@ func (m *Map) Degraded() []string {
 				reason))
 		}
 	}
+	out = append(out, m.manifestDegraded...)
 	return out
 }
 

@@ -35,6 +35,8 @@ func FixedGapMessage(gapType string) string {
 		return "Diff has low substantive line ratio."
 	case "diff_not_exercised":
 		return "Added lines were not exercised by supplied coverage profile."
+	case "architecture_drift":
+		return "Changed symbol lies outside the planned DevMap dependency cone."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
 	default:
@@ -58,6 +60,8 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case verify.DegradedDevMapConeIncomplete:
+		return "DevMap symbol-cone traversal was incomplete; scope containment could not be verified."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -98,7 +102,7 @@ func Evaluate(in EvalInput) Report {
 		return errorReport(in, "checkout_head_mismatch", "devcouncil pr-gate: checked-out HEAD does not match PR head SHA")
 	}
 
-	blastQ := QualifyBlast(in.Blast, in.BlastErr, in.HeadSHA)
+	blastQ := QualifyBlastWithMap(in.Blast, in.BlastErr, in.HeadSHA, in.RepoMap)
 
 	findings := make([]FindingItem, 0, len(in.Range.Gaps))
 	stubAllowed := make([]StubAllowedItem, 0, in.Range.StubAllowedCount)

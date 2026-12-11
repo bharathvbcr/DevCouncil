@@ -10,6 +10,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 const DefaultLeaseTTL = 15 * time.Minute
@@ -68,6 +69,9 @@ type LeaseService struct {
 	// caller that has already decided (a test, an embedder); leave it empty to
 	// follow the config.
 	GateMode string
+	// AreasProvider supplies authoritative DevMap subsystem areas (Map.Areas())
+	// for orchestration context when a repo map is available.
+	AreasProvider func() []repomap.AreaSummary
 }
 
 func (s *LeaseService) ttl() time.Duration {
@@ -246,7 +250,7 @@ func (s *LeaseService) checkoutPayload(taskID string, task *store.Task, lease *s
 		expected = []string{}
 	}
 	gate := s.GateState()
-	return withGateConfigError(map[string]any{
+	payload := map[string]any{
 		"ok":                 true,
 		"task_id":            taskID,
 		"lease_token":        lease.Token,
@@ -261,7 +265,13 @@ func (s *LeaseService) checkoutPayload(taskID string, task *store.Task, lease *s
 		"applied_skills":     AppliedSkillNames(),
 		"prompt":             "",
 		"semantic_context":   nil,
-	}, gate)
+	}
+	if s.AreasProvider != nil {
+		if areas := s.AreasProvider(); len(areas) > 0 {
+			payload["subsystem_areas"] = areas
+		}
+	}
+	return withGateConfigError(payload, gate)
 }
 
 // Renew extends a lease; expired returns the Python renew/verify shape.

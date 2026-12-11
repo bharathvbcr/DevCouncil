@@ -16,6 +16,7 @@ package prgate
 import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 const (
@@ -56,24 +57,40 @@ type EvalInput struct {
 	Range        verify.RangeResult
 	Blast        *devmap.Blast
 	BlastErr     error
+	// RepoMap provides optional authoritative DevMap subsystem and layer
+	// ownership for BlastQualification. When nil, QualifyBlast derives
+	// deterministic directory-based subsystem and layer summaries.
+	RepoMap *repomap.Map
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }
 
+// SubsystemBlast summarizes blast counts attributed to one DevMap subsystem
+// and its architectural layer.
+type SubsystemBlast struct {
+	Subsystem    string `json:"subsystem"`
+	Layer        string `json:"layer,omitempty"`
+	ChangedFiles int    `json:"changed_files"`
+	Seeds        int    `json:"seeds"`
+	Impacted     int    `json:"impacted"`
+}
+
 // BlastQualification is the qualified blast summary and its completeness signals.
 type BlastQualification struct {
-	Available         bool           `json:"available"`
-	Complete          bool           `json:"complete"`
-	HeadSHA           string         `json:"head_sha,omitempty"`
-	Error             bool           `json:"error,omitempty"`
-	ErrorCode         string         `json:"error_code,omitempty"`
-	ChangedFilesCount int            `json:"changed_files_count"`
-	SeedsCount        int            `json:"seeds_count"`
-	ImpactedCount     int            `json:"impacted_count"`
-	AffectedTests     []string       `json:"affected_tests"`
-	UnattributedCount int            `json:"unattributed_count"`
-	Degraded          []DegradedItem `json:"degraded"`
-	Notices           []NoticeItem   `json:"notices"`
+	Available          bool             `json:"available"`
+	Complete           bool             `json:"complete"`
+	HeadSHA            string           `json:"head_sha,omitempty"`
+	Error              bool             `json:"error,omitempty"`
+	ErrorCode          string           `json:"error_code,omitempty"`
+	ChangedFilesCount  int              `json:"changed_files_count"`
+	SeedsCount         int              `json:"seeds_count"`
+	ImpactedCount      int              `json:"impacted_count"`
+	AffectedTests      []string         `json:"affected_tests"`
+	AffectedSubsystems []SubsystemBlast `json:"affected_subsystems,omitempty"`
+	AffectedLayers     []string         `json:"affected_layers,omitempty"`
+	UnattributedCount  int              `json:"unattributed_count"`
+	Degraded           []DegradedItem   `json:"degraded"`
+	Notices            []NoticeItem     `json:"notices"`
 }
 
 // FindingItem is one privacy-safe finding in the PR Gate report.
