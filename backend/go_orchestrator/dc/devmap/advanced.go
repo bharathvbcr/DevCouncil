@@ -339,8 +339,8 @@ func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if status == nil {
 		return fmt.Errorf("devmap status is missing")
 	}
-	if status.HostContractVersion != 1 {
-		return fmt.Errorf("devmap host contract %d is unsupported; this build requires 1", status.HostContractVersion)
+	if status.HostContractVersion != 1 && status.HostContractVersion != 2 {
+		return fmt.Errorf("devmap host contract %d is unsupported; this build requires 1 or 2", status.HostContractVersion)
 	}
 	// The versioned host contract owns compatibility. Schema numbers and the
 	// relation string are diagnostics; treating exact equality as the contract

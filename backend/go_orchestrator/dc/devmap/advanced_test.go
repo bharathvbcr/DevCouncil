@@ -54,7 +54,7 @@ func TestAdvancedQueryRefusesUnboundedOrMalformedArguments(t *testing.T) {
 
 func TestAdvancedQueryRefusesUnadvertisedOrIncompatibleProducer(t *testing.T) {
 	cases := map[string]string{
-		"future contract":    `{"host_contract_version":2,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"generation_id":7,"capabilities":{"impact":true}}`,
+		"future contract":    `{"host_contract_version":3,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"generation_id":7,"capabilities":{"impact":true}}`,
 		"schema mismatch":    `{"host_contract_version":1,"schema_version":18,"expected_schema_version":19,"schema_relation":"upgradeable","reader_ready":false,"query_ready":false,"generation_id":7,"capabilities":{"impact":true}}`,
 		"missing capability": `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"generation_id":7,"capabilities":{"impact":false}}`,
 	}
@@ -136,28 +136,30 @@ func TestAdvancedStatusRequiresConcreteSnapshotIdentity(t *testing.T) {
 }
 
 func TestAdvancedStatusUsesTheVersionedReadinessContract(t *testing.T) {
-	status := &Status{
-		DBPath: "db", GenerationID: 7,
-		HostContractVersion: 1, SchemaVersion: 18, ExpectedSchemaVersion: 19,
-		SchemaRelation: "compatible", ReaderReady: true, QueryReady: true,
-		Capabilities: map[string]any{"impact": true},
-	}
-	if err := validateAdvancedStatus(status, QueryImpact); err != nil {
-		t.Fatalf("versioned host contract declared this store readable and queryable: %v", err)
+	for _, version := range []int{1, 2} {
+		status := &Status{
+			DBPath: "db", GenerationID: 7,
+			HostContractVersion: version, SchemaVersion: 18, ExpectedSchemaVersion: 19,
+			SchemaRelation: "compatible", ReaderReady: true, QueryReady: true,
+			Capabilities: map[string]any{"impact": true},
+		}
+		if err := validateAdvancedStatus(status, QueryImpact); err != nil {
+			t.Fatalf("versioned host contract v%d declared this store readable and queryable: %v", version, err)
+		}
 	}
 }
 
 func TestAdvancedResultRefusesInvalidAdapterStatusAndCompleteness(t *testing.T) {
 	validStatus := &Status{
 		DBPath: "db", GenerationID: 7,
-		HostContractVersion: 1, SchemaVersion: 19, ExpectedSchemaVersion: 19,
+		HostContractVersion: 2, SchemaVersion: 19, ExpectedSchemaVersion: 19,
 		SchemaRelation: "current", ReaderReady: true, QueryReady: true,
 		Capabilities: map[string]any{"impact": true},
 	}
 	validData := json.RawMessage(`{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0}`)
 
 	incompatible := *validStatus
-	incompatible.HostContractVersion = 2
+	incompatible.HostContractVersion = 3
 	cases := map[string]AdvancedResult{
 		"incompatible adapter status": {
 			Data: validData, Index: &incompatible,

@@ -9726,10 +9726,12 @@ mod tests {
                 })
                 .collect(),
             shown: 80,
+            hidden: 0,
             total: 80,
             truncated: false,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            walk_incomplete: None,
         };
         let text = format_skeleton_for_hook(&report);
         assert!(text.contains("list cut:"), "{text}");
@@ -9777,10 +9779,12 @@ mod tests {
                 },
             ],
             shown: 2,
+            hidden: 0,
             total: 2,
             truncated: false,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            walk_incomplete: None,
         };
         let text = format_skeleton_for_hook(&report);
         let rows: Vec<_> = text.lines().filter(|l| l.starts_with("  L")).collect();
@@ -9800,20 +9804,24 @@ mod tests {
             presence: devmap_query::SkeletonPresence::NotInIndex,
             items: vec![],
             shown: 0,
+            hidden: 0,
             total: 0,
             truncated: false,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            walk_incomplete: None,
         });
         let empty = format_skeleton_for_hook(&devmap_query::SkeletonReport {
             file: "empty.py".into(),
             presence: devmap_query::SkeletonPresence::Empty,
             items: vec![],
             shown: 0,
+            hidden: 0,
             total: 0,
             truncated: false,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            walk_incomplete: None,
         });
         assert!(missing.contains("not in the DevMap index"), "{missing}");
         assert!(empty.contains("no definitions"), "{empty}");
