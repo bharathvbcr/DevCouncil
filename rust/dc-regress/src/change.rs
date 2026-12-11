@@ -272,14 +272,79 @@ impl ChangeSet {
 ///
 /// Splits on the **last** colon: a path may contain one, a line range never
 /// does. A bare path means the whole file.
+fn is_windows_drive_colon(prefix: &str, suffix: &str) -> bool {
+    let prefix = prefix
+        .strip_prefix(r"\\?\")
+        .or_else(|| prefix.strip_prefix("//?/"))
+        .unwrap_or(prefix);
+    prefix.len() == 1
+        && prefix.as_bytes()[0].is_ascii_alphabetic()
+        && (suffix.is_empty() || suffix.starts_with(['/', '\\']))
+}
+
+fn normalize_location_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let folded = trimmed.replace('\\', "/");
+    let plain = match folded.strip_prefix("//?/") {
+        Some(rest)
+            if rest.len() >= 2
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':' =>
+        {
+            rest
+        }
+        _ => folded.as_str(),
+    };
+    let (prefix, rest) = if plain.len() >= 3
+        && plain.as_bytes()[0].is_ascii_alphabetic()
+        && plain.as_bytes()[1] == b':'
+        && plain.as_bytes()[2] == b'/'
+    {
+        (&plain[..3], &plain[3..])
+    } else if plain.len() >= 2
+        && plain.as_bytes()[0].is_ascii_alphabetic()
+        && plain.as_bytes()[1] == b':'
+    {
+        (&plain[..2], &plain[2..])
+    } else if let Some(rest) = plain.strip_prefix('/') {
+        ("/", rest)
+    } else {
+        ("", plain)
+    };
+    let segments: Vec<&str> = rest
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if segments.is_empty() {
+        return prefix.to_string();
+    }
+    let joined = segments.join("/");
+    if prefix.is_empty() {
+        joined
+    } else {
+        format!("{prefix}{joined}")
+    }
+}
+
 pub fn parse_location(at: &str) -> Result<(String, u32, u32), String> {
     let at = at.trim();
     if at.is_empty() {
         return Err("a location needs a path, optionally followed by `:start-end`".to_string());
     }
     let Some((path, range)) = at.rsplit_once(':') else {
-        return Ok((at.to_string(), 1, WHOLE_FILE_END_LINE));
+        let normalized = normalize_location_path(at);
+        if normalized.is_empty() {
+            return Err("a location needs a path, optionally followed by `:start-end`".to_string());
+        }
+        return Ok((normalized, 1, WHOLE_FILE_END_LINE));
     };
+    if is_windows_drive_colon(path, range) {
+        let normalized = normalize_location_path(at);
+        return Ok((normalized, 1, WHOLE_FILE_END_LINE));
+    }
     let parse_line = |field: &str| -> Result<u32, String> {
         let value: u32 = field.trim().parse().map_err(|_| {
             format!(
@@ -305,10 +370,11 @@ pub fn parse_location(at: &str) -> Result<(String, u32, u32), String> {
              names no lines"
         ));
     }
-    if path.is_empty() {
+    let normalized = normalize_location_path(path);
+    if normalized.is_empty() {
         return Err("a location needs a path before the line range".to_string());
     }
-    Ok((path.to_string(), start, end))
+    Ok((normalized, start, end))
 }
 
 /// How many parents `commit` has.
@@ -1305,6 +1371,26 @@ mod tests {
         assert_eq!(
             parse_location("C:/src/f.rs:4").expect("parses"),
             ("C:/src/f.rs".to_string(), 4, 4)
+        );
+    }
+
+    #[test]
+    fn location_normalizes_dot_slash_and_preserves_windows_drive_paths() {
+        assert_eq!(
+            parse_location("./src/lib.rs:10-20").expect("dot-slash range"),
+            ("src/lib.rs".to_string(), 10, 20)
+        );
+        assert_eq!(
+            parse_location(r"C:\repo\src\lib.rs").expect("bare windows drive path"),
+            ("C:/repo/src/lib.rs".to_string(), 1, WHOLE_FILE_END_LINE)
+        );
+        assert_eq!(
+            parse_location(r"C:\repo\src\lib.rs:10-20").expect("windows drive path with range"),
+            ("C:/repo/src/lib.rs".to_string(), 10, 20)
+        );
+        assert_eq!(
+            parse_location(r"\\?\C:\repo\.\src\\lib.rs").expect("verbatim windows drive path"),
+            ("C:/repo/src/lib.rs".to_string(), 1, WHOLE_FILE_END_LINE)
         );
     }
 
