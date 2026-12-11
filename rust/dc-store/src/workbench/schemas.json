@@ -2863,6 +2863,12 @@
               "null"
             ]
           },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "limit": {
             "type": [
               "integer",
@@ -2900,6 +2906,12 @@
               "done",
               "inbox",
               null
+            ]
+          },
+          "updated_since": {
+            "type": [
+              "integer",
+              "null"
             ]
           },
           "workspace_id": {
