@@ -130,6 +130,11 @@ func RenderMarkdown(r Report) string {
 	fmt.Fprintf(&b, "| Degraded checks | %d |\n", r.Summary.Degraded)
 	fmt.Fprintf(&b, "| Sensitive config/workflow paths | %d |\n", r.Summary.SensitivePaths)
 	fmt.Fprintf(&b, "| Affected test files (DevMap) | %d |\n", r.Summary.AffectedTests)
+	fmt.Fprintf(&b, "| Affected tests covered (attested) | %d |\n", r.Summary.AffectedTestsCovered)
+	fmt.Fprintf(&b, "| Affected tests missing (attested) | %d |\n", r.Summary.AffectedTestsMissing)
+	if r.Summary.AffectedTestsFailed > 0 {
+		fmt.Fprintf(&b, "| Affected tests failed (attested) | %d |\n", r.Summary.AffectedTestsFailed)
+	}
 
 	if len(r.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")

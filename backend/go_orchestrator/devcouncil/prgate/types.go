@@ -58,6 +58,10 @@ type EvalInput struct {
 	BlastErr     error
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
+	// Attestation is the commit-bound Go test attestation for HeadSHA.
+	Attestation *verify.TestAttestation
+	// AttestationErr records any read/decode error when loading the attestation file.
+	AttestationErr error
 }
 
 // BlastQualification is the qualified blast summary and its completeness signals.
@@ -116,42 +120,61 @@ type CoverageSummary struct {
 	Status   string `json:"status"`
 }
 
+// TestAttestationSummary summarizes commit-bound affected-test attestation
+// coverage using only fixed vocabulary, counts, and redacted repo paths.
+type TestAttestationSummary struct {
+	Provided     bool     `json:"provided"`
+	Valid        bool     `json:"valid"`
+	HeadSHA      string   `json:"head_sha,omitempty"`
+	ErrorCode    string   `json:"error_code,omitempty"`
+	CoveredCount int      `json:"covered_count"`
+	PassedCount  int      `json:"passed_count"`
+	FailedCount  int      `json:"failed_count"`
+	MissingCount int      `json:"missing_count"`
+	FailedTests  []string `json:"failed_tests"`
+	MissingTests []string `json:"missing_tests"`
+}
+
 // SummaryCounts holds aggregate counts rendered in JSON, Markdown, and status descriptions.
 type SummaryCounts struct {
-	ChangedFiles     int `json:"changed_files"`
-	BlockingFindings int `json:"blocking_findings"`
-	AdvisoryFindings int `json:"advisory_findings"`
-	HardSafety       int `json:"hard_safety"`
-	StubAllowed      int `json:"stub_allowed"`
-	Degraded         int `json:"degraded"`
-	Notices          int `json:"notices"`
-	SensitivePaths   int `json:"sensitive_paths"`
-	DependencyPaths  int `json:"dependency_paths"`
-	AffectedTests    int `json:"affected_tests"`
+	ChangedFiles         int `json:"changed_files"`
+	BlockingFindings     int `json:"blocking_findings"`
+	AdvisoryFindings     int `json:"advisory_findings"`
+	HardSafety           int `json:"hard_safety"`
+	StubAllowed          int `json:"stub_allowed"`
+	Degraded             int `json:"degraded"`
+	Notices              int `json:"notices"`
+	SensitivePaths       int `json:"sensitive_paths"`
+	DependencyPaths      int `json:"dependency_paths"`
+	AffectedTests        int `json:"affected_tests"`
+	AffectedTestsCovered int `json:"affected_tests_covered"`
+	AffectedTestsMissing int `json:"affected_tests_missing"`
+	AffectedTestsFailed  int `json:"affected_tests_failed"`
 }
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.
 type Report struct {
-	Schema            string             `json:"schema"`
-	Outcome           string             `json:"outcome"`
-	ExitCode          int                `json:"exit_code"`
-	ShouldPost        bool               `json:"should_post"`
-	StatusContext     string             `json:"status_context"`
-	StatusState       string             `json:"status_state,omitempty"`
-	StatusDescription string             `json:"status_description,omitempty"`
-	Mode              string             `json:"mode"`
-	BaseSHA           string             `json:"base_sha,omitempty"`
-	HeadSHA           string             `json:"head_sha,omitempty"`
-	MergeBaseSHA      string             `json:"merge_base_sha,omitempty"`
-	ErrorCode         string             `json:"error_code,omitempty"`
-	Summary           SummaryCounts      `json:"summary"`
-	GatesRun          []string           `json:"gates_run"`
-	Coverage          CoverageSummary    `json:"coverage"`
-	Blast             BlastQualification `json:"blast"`
-	Findings          []FindingItem      `json:"findings"`
-	StubAllowed       []StubAllowedItem  `json:"stub_allowed"`
-	Degraded          []DegradedItem     `json:"degraded"`
-	Notices           []NoticeItem       `json:"notices"`
-	SensitivePaths    []string           `json:"sensitive_paths"`
-	DependencyPaths   []string           `json:"dependency_paths"`
+	Schema            string                 `json:"schema"`
+	Outcome           string                 `json:"outcome"`
+	ExitCode          int                    `json:"exit_code"`
+	ShouldPost        bool                   `json:"should_post"`
+	StatusContext     string                 `json:"status_context"`
+	StatusState       string                 `json:"status_state,omitempty"`
+	StatusDescription string                 `json:"status_description,omitempty"`
+	Mode              string                 `json:"mode"`
+	BaseSHA           string                 `json:"base_sha,omitempty"`
+	HeadSHA           string                 `json:"head_sha,omitempty"`
+	MergeBaseSHA      string                 `json:"merge_base_sha,omitempty"`
+	ErrorCode         string                 `json:"error_code,omitempty"`
+	Summary           SummaryCounts          `json:"summary"`
+	GatesRun          []string               `json:"gates_run"`
+	Coverage          CoverageSummary        `json:"coverage"`
+	TestAttestation   TestAttestationSummary `json:"test_attestation"`
+	Blast             BlastQualification     `json:"blast"`
+	Findings          []FindingItem          `json:"findings"`
+	StubAllowed       []StubAllowedItem      `json:"stub_allowed"`
+	Degraded          []DegradedItem         `json:"degraded"`
+	Notices           []NoticeItem           `json:"notices"`
+	SensitivePaths    []string               `json:"sensitive_paths"`
+	DependencyPaths   []string               `json:"dependency_paths"`
 }

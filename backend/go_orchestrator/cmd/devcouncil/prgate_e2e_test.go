@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -107,6 +108,24 @@ const (
 	e2eSecretDCVerify = `{"ok":true,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"app.go","line":2,"evidence":"key = [REDACTED]","message":"credential detected"},{"gate":"stub_detection","severity":"blocking","strength":"derived","path":"app.go","line":3,"evidence":"todo!()","message":"stub detected"}],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
 )
 
+func writeTestAttestationForPRGate(t *testing.T, dir, headSHA string, targets []verify.TestTargetAttestation) string {
+	t.Helper()
+	att := &verify.TestAttestation{
+		SchemaVersion: verify.TestAttestationSchemaVersion,
+		HeadSHA:       headSHA,
+		Targets:       targets,
+	}
+	raw, err := att.Encode()
+	if err != nil {
+		t.Fatalf("encode attestation: %v", err)
+	}
+	p := filepath.Join(dir, "attestation.json")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestPRGateE2EPassAndOutputs(t *testing.T) {
 	repo, git := setupPRGateRepo(t)
 	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
@@ -122,6 +141,10 @@ func TestPRGateE2EPassAndOutputs(t *testing.T) {
 	devmapBin := makeFakeDevmapForPRGate(t, base, head)
 	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
 	outDir := t.TempDir()
+	logSHA, _, _ := verify.HashTestLogs("PASS", "")
+	attPath := writeTestAttestationForPRGate(t, outDir, head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
 	jsonPath := filepath.Join(outDir, "pr-gate.json")
 	mdPath := filepath.Join(outDir, "pr-gate.md")
 	sarifPath := filepath.Join(outDir, "pr-gate.sarif")
@@ -136,6 +159,7 @@ func TestPRGateE2EPassAndOutputs(t *testing.T) {
 		"--mode", "enforce",
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--format", "json",
 		"--json-out", jsonPath,
 		"--markdown-out", mdPath,
@@ -675,6 +699,10 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 
 	devmapBin := makeFakeDevmapForPRGate(t, base, head)
 	covDir := t.TempDir()
+	logSHA, _, _ := verify.HashTestLogs("PASS", "")
+	attPath := writeTestAttestationForPRGate(t, covDir, head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
 
 	// 1. Omitted --coverage -> coverage.measured=false, status="not measured".
 	stdoutNoCov, restoreOut0 := swapStdout(t)
@@ -686,6 +714,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--head", head,
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--format", "json",
 	})
 	restoreErr0()
@@ -720,6 +749,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--head", head,
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--coverage", coveredProf,
 		"--format", "json",
 		"--markdown-out", mdCovPath,
@@ -761,6 +791,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--head", head,
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--coverage", uncoveredProf,
 		"--format", "json",
 	})
@@ -817,4 +848,76 @@ func mustReadFile(t *testing.T, path string) string {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	return string(b)
+}
+
+func TestPRGateE2ETestAttestationFlag(t *testing.T) {
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	devmapBin := makeFakeDevmapForPRGate(t, base, head)
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+	logSHA, _, _ := verify.HashTestLogs("output", "")
+
+	run := func(extraArgs ...string) (int, prgate.Report) {
+		t.Helper()
+		args := []string{
+			"pr-gate",
+			"--repo", repo,
+			"--base", base,
+			"--head", head,
+			"--mode", "enforce",
+			"--devmap", devmapBin,
+			"--dcverify", dcverifyBin,
+			"--format", "json",
+		}
+		args = append(args, extraArgs...)
+		stdout, restoreOut := swapStdout(t)
+		_, restoreErr := swapStderr(t)
+		code := dispatch(args)
+		restoreErr()
+		restoreOut()
+		var rep prgate.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("json unmarshal (exit=%d): %v\n%s", code, err, stdout.String())
+		}
+		return code, rep
+	}
+
+	// 1. Missing --test-attestation when AffectedTests is non-empty -> exit 2.
+	if code, rep := run(); code != prgate.ExitError || rep.ErrorCode != "attestation_missing" {
+		t.Fatalf("missing attestation: exit=%d rep=%+v", code, rep)
+	}
+
+	// 2. Stale attestation bound to base instead of head -> exit 2.
+	stalePath := writeTestAttestationForPRGate(t, t.TempDir(), base, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
+	if code, rep := run("--test-attestation", stalePath); code != prgate.ExitError || rep.ErrorCode != "attestation_head_mismatch" {
+		t.Fatalf("stale attestation: exit=%d rep=%+v", code, rep)
+	}
+
+	// 3. Malformed attestation file -> exit 2.
+	badPath := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{not valid json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, rep := run("--test-attestation", badPath); code != prgate.ExitError || rep.ErrorCode != "attestation_invalid" {
+		t.Fatalf("malformed attestation: exit=%d rep=%+v", code, rep)
+	}
+
+	// 4. Failing affected test -> exit 1 (OutcomeFailure).
+	failPath := writeTestAttestationForPRGate(t, t.TempDir(), head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetFailed, ExitCode: 1, LogSHA256: logSHA},
+	})
+	if code, rep := run("--test-attestation", failPath); code != prgate.ExitFail || rep.Outcome != prgate.OutcomeFailure {
+		t.Fatalf("failing attestation: exit=%d rep=%+v", code, rep)
+	}
 }

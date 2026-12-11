@@ -302,25 +302,99 @@ func CriterionExecutor(method dc.VerificationMethod) (string, bool) {
 	return string(exec), ok
 }
 
+// criteriaDispatchResult summarizes acceptance-criterion dispatch outcomes.
+type criteriaDispatchResult struct {
+	gaps             []Gap
+	automatedCount   int
+	mappedDischarged int
+}
+
+// criterionAttestationEvidence carries the test attestation and subject binding
+// used to discharge automated acceptance criteria.
+type criterionAttestationEvidence struct {
+	GateMode        string
+	Attestation     *TestAttestation
+	AttestationErr  error
+	ExpectedSubject string
+	External        bool
+}
+
+// hasAutomatedCriteria reports whether any claimed criterion uses an automated
+// command/test executor.
+func hasAutomatedCriteria(claimed []string, linked store.LinkedRequirements) bool {
+	if len(claimed) == 0 {
+		return false
+	}
+	want := make(map[string]bool, len(claimed))
+	for _, id := range claimed {
+		want[id] = true
+	}
+	for _, req := range linked.Requirements {
+		for _, ac := range req.AcceptanceCriteria {
+			if want[ac.ID] && criterionExecutors[ac.Method] == executorCommands {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// judgeMappedTargets verifies that every mapped test target in criterion has a
+// passing entry in the validated, subject-bound test attestation.
+func judgeMappedTargets(criterion dc.AcceptanceCriterion, ev criterionAttestationEvidence) []string {
+	if ev.AttestationErr != nil {
+		return []string{"test attestation could not be read: " + ev.AttestationErr.Error()}
+	}
+	if ev.Attestation == nil {
+		return []string{"no test attestation was recorded for this run"}
+	}
+	if err := ev.Attestation.Validate(); err != nil {
+		return []string{"test attestation is invalid: " + err.Error()}
+	}
+	if ev.ExpectedSubject != "" {
+		if ev.Attestation.SubjectHash == "" {
+			if ev.External {
+				return []string{"test attestation is not bound to working tree subject " + ev.ExpectedSubject}
+			}
+		} else if ev.Attestation.SubjectHash != ev.ExpectedSubject {
+			return []string{fmt.Sprintf("test attestation subject_hash %s does not match working tree subject %s",
+				ev.Attestation.SubjectHash, ev.ExpectedSubject)}
+		}
+	}
+	var reasons []string
+	for _, target := range criterion.TestTargets {
+		entry, ok := ev.Attestation.TargetStatus(target)
+		if !ok {
+			reasons = append(reasons, "mapped test target "+target+" did not run")
+			continue
+		}
+		if entry.Status != TestTargetPassed {
+			reasons = append(reasons, fmt.Sprintf("mapped test target %s did not pass (status=%s, exit_code=%d)",
+				target, entry.Status, entry.ExitCode))
+		}
+	}
+	return reasons
+}
+
 // dispatchCriteria turns the criteria a task claims into gaps.
 //
 // commandsPassed is true only when at least one verification command ran and
 // every one of them passed. readErr is set when the task's requirements could
 // not be read; then every claimed criterion blocks, because a criterion nobody
 // could read is not one with nothing to prove.
-func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence) []Gap {
+func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence, attEv criterionAttestationEvidence) criteriaDispatchResult {
 	if len(claimed) == 0 {
-		return nil
+		return criteriaDispatchResult{}
 	}
 	type located struct {
 		requirementID string
 		criterion     dc.AcceptanceCriterion
 	}
 	// One id defined twice the same way is one criterion. Defined twice
-	// differently — another method, text or required flag under the same id —
-	// it is two claims with one name, and dispatching on either would let the
-	// other pass unproven (an llm_review criterion discharged by a unit_test
-	// twin's commands). It blocks instead.
+	// differently — another method, text, test_targets or required flag under
+	// the same id — it is two claims with one name, and dispatching on either
+	// would let the other pass unproven (an llm_review criterion discharged by
+	// a unit_test twin's commands). It blocks instead.
 	byID := make(map[string]located)
 	conflicting := make(map[string][]string)
 	for _, req := range linked.Requirements {
@@ -330,7 +404,7 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 				byID[ac.ID] = located{requirementID: req.ID, criterion: ac}
 				continue
 			}
-			if prev.criterion != ac {
+			if !prev.criterion.Equal(ac) {
 				if len(conflicting[ac.ID]) == 0 {
 					conflicting[ac.ID] = []string{prev.requirementID + " (" + string(prev.criterion.Method) + ")"}
 				}
@@ -339,19 +413,19 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 		}
 	}
 
-	var gaps []Gap
-	var discharged []string
+	var res criteriaDispatchResult
+	var coarseDischarged []string
 	for _, id := range claimed {
 		acID := id
 		if readErr != nil {
-			gaps = append(gaps, unprovenCriterion(taskID, acID, nil, nil, true,
+			res.gaps = append(res.gaps, unprovenCriterion(taskID, acID, nil, nil, true,
 				"The task's requirements could not be read, so acceptance criterion "+acID+
 					" cannot be dispatched on its verification method.",
 				[]string{"requirements could not be read: " + readErr.Error()}))
 			continue
 		}
 		if defs := conflicting[acID]; len(defs) > 0 {
-			gaps = append(gaps, unprovenCriterion(taskID, acID, nil, nil, true,
+			res.gaps = append(res.gaps, unprovenCriterion(taskID, acID, nil, nil, true,
 				"Acceptance criterion "+acID+" is defined differently by more than one linked requirement, "+
 					"so which of them the task must prove is ambiguous.",
 				[]string{"defined by: " + strings.Join(defs, ", ")}))
@@ -363,7 +437,7 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 			if len(linked.Missing) > 0 {
 				evidence = append(evidence, "linked requirements with no row: "+strings.Join(linked.Missing, ", "))
 			}
-			gaps = append(gaps, unprovenCriterion(taskID, acID, nil, nil, true,
+			res.gaps = append(res.gaps, unprovenCriterion(taskID, acID, nil, nil, true,
 				"Acceptance criterion "+acID+" is claimed by this task but defined by no requirement it links to.",
 				evidence))
 			continue
@@ -373,7 +447,7 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 		executor, has := criterionExecutors[found.criterion.Method]
 		switch {
 		case !has:
-			gaps = append(gaps, Gap{
+			res.gaps = append(res.gaps, Gap{
 				ID:       StableGapID(taskID, "ACMETHOD", "method:"+acID),
 				Severity: "high",
 				GapType:  "unsupported_verification_method",
@@ -391,7 +465,7 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 		case executor == executorReview:
 			reasons, record := judgeReview(taskID, found.criterion, reviews)
 			if len(reasons) > 0 {
-				gaps = append(gaps, Gap{
+				res.gaps = append(res.gaps, Gap{
 					ID:       StableGapID(taskID, "AC", "ac:"+acID),
 					Severity: "high",
 					GapType:  "llm_review_unproven",
@@ -407,34 +481,52 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 					ExpectedVerificationMethod: &method,
 				})
 			} else if g := reviewFindingsGap(taskID, acID, &reqID, record); g != nil {
-				gaps = append(gaps, *g)
+				res.gaps = append(res.gaps, *g)
 			}
-		case executor == executorCommands && commandsPassed:
-			discharged = append(discharged, acID)
-		default:
-			why := "a verification command failed or could not run"
-			if len(commands) == 0 {
-				why = "the task has no expected_tests or allowed_commands to run"
+		case executor == executorCommands:
+			res.automatedCount++
+			if len(found.criterion.TestTargets) == 0 {
+				if modeEnforces(attEv.GateMode) {
+					res.gaps = append(res.gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+						"Acceptance criterion "+acID+" ("+method+") has no mapped test_targets; enforce mode refuses coarse task-command passes.",
+						[]string{"acceptance criterion has an empty test_targets list"}))
+				} else if commandsPassed {
+					coarseDischarged = append(coarseDischarged, acID)
+				} else {
+					why := "a verification command failed or could not run"
+					if len(commands) == 0 {
+						why = "the task has no expected_tests or allowed_commands to run"
+					}
+					res.gaps = append(res.gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+						"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+why+".",
+						[]string{why}))
+				}
+				continue
 			}
-			gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
-				"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+why+".",
-				[]string{why}))
+			reasons := judgeMappedTargets(found.criterion, attEv)
+			if len(reasons) == 0 {
+				res.mappedDischarged++
+			} else {
+				res.gaps = append(res.gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+					"Acceptance criterion "+acID+" ("+method+") is not proved by its mapped test_targets.",
+					reasons))
+			}
 		}
 	}
-	if len(discharged) > 0 {
-		gaps = append(gaps, Gap{
+	if len(coarseDischarged) > 0 {
+		res.gaps = append(res.gaps, Gap{
 			ID:       StableGapID(taskID, "COARSEAC"),
 			Severity: "low",
 			GapType:  "coarse_acceptance_proof",
 			TaskID:   taskID,
-			Description: "Acceptance criteria " + strings.Join(discharged, ", ") +
+			Description: "Acceptance criteria " + strings.Join(coarseDischarged, ", ") +
 				" are proven only by the task's verification commands passing, not by a per-criterion check.",
 			Evidence:       []string{"commands: " + strings.Join(commands, "; ")},
-			RecommendedFix: "Add a test that exercises each listed criterion specifically.",
+			RecommendedFix: "Add test_targets that map each listed criterion to specific tests.",
 			Blocking:       false,
 		})
 	}
-	return gaps
+	return res
 }
 
 func unprovenCriterion(taskID, acID string, reqID, method *string, blocking bool, description string, evidence []string) Gap {

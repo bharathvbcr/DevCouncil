@@ -8,6 +8,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -37,6 +38,8 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case "affected_test_failed":
+		return "Affected test failed in test attestation."
 	default:
 		return "Verification finding detected."
 	}
@@ -84,6 +87,7 @@ func Evaluate(in EvalInput) Report {
 			MergeBaseSHA:    in.MergeBaseSHA,
 			GatesRun:        []string{},
 			Coverage:        CoverageSummary{Measured: false, Status: "not measured"},
+			TestAttestation: TestAttestationSummary{FailedTests: []string{}, MissingTests: []string{}},
 			Blast:           BlastQualification{AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
 			Findings:        []FindingItem{},
 			StubAllowed:     []StubAllowedItem{},
@@ -208,6 +212,19 @@ func Evaluate(in EvalInput) Report {
 		cov.Status = "measured"
 	}
 
+	attSummary := evaluateTestAttestation(blastQ.AffectedTests, in.HeadSHA, in.Attestation, in.AttestationErr)
+	for i, failedPath := range attSummary.FailedTests {
+		findings = append(findings, FindingItem{
+			ID:       fmt.Sprintf("ATTEST-FAIL-%d", i+1),
+			GapType:  "affected_test_failed",
+			Severity: "high",
+			Blocking: true,
+			Path:     failedPath,
+			Message:  FixedGapMessage("affected_test_failed"),
+		})
+		blockingCount++
+	}
+
 	rep := Report{
 		Schema:          SchemaVersion,
 		ShouldPost:      true,
@@ -218,6 +235,7 @@ func Evaluate(in EvalInput) Report {
 		MergeBaseSHA:    in.MergeBaseSHA,
 		GatesRun:        gatesRun,
 		Coverage:        cov,
+		TestAttestation: attSummary,
 		Blast:           blastQ,
 		Findings:        findings,
 		StubAllowed:     stubAllowed,
@@ -226,16 +244,19 @@ func Evaluate(in EvalInput) Report {
 		SensitivePaths:  sensitive,
 		DependencyPaths: deps,
 		Summary: SummaryCounts{
-			ChangedFiles:     len(in.Range.ChangedFiles),
-			BlockingFindings: blockingCount,
-			AdvisoryFindings: advisoryCount,
-			HardSafety:       hardSafetyCount,
-			StubAllowed:      len(stubAllowed),
-			Degraded:         len(degraded),
-			Notices:          len(notices),
-			SensitivePaths:   len(sensitive),
-			DependencyPaths:  len(deps),
-			AffectedTests:    len(blastQ.AffectedTests),
+			ChangedFiles:         len(in.Range.ChangedFiles),
+			BlockingFindings:     blockingCount,
+			AdvisoryFindings:     advisoryCount,
+			HardSafety:           hardSafetyCount,
+			StubAllowed:          len(stubAllowed),
+			Degraded:             len(degraded),
+			Notices:              len(notices),
+			SensitivePaths:       len(sensitive),
+			DependencyPaths:      len(deps),
+			AffectedTests:        len(blastQ.AffectedTests),
+			AffectedTestsCovered: attSummary.CoveredCount,
+			AffectedTestsMissing: attSummary.MissingCount,
+			AffectedTestsFailed:  attSummary.FailedCount,
 		},
 	}
 
@@ -248,7 +269,7 @@ func Evaluate(in EvalInput) Report {
 	// Strict fail-closed outcome & exit-code mapping.
 	// Degraded NEVER maps to neutral or success.
 	// Success also requires in.Range.Status == "verified" && in.Range.Passed
-	// (defence in depth so the two verdicts can never disagree).
+	// and full passing attestation for every BlastQualification.AffectedTests path.
 	switch {
 	case in.Range.RigorError:
 		rep.Outcome = OutcomeError
@@ -285,6 +306,18 @@ func Evaluate(in EvalInput) Report {
 		rep.StatusState = "error"
 		rep.ErrorCode = "range_not_verified"
 		rep.StatusDescription = clampDescription("devcouncil pr-gate: range verification did not reach verified state")
+	case attSummary.ErrorCode != "":
+		rep.Outcome = OutcomeError
+		rep.ExitCode = ExitError
+		rep.StatusState = "error"
+		rep.ErrorCode = attSummary.ErrorCode
+		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: test attestation error (%s)", safeWord(attSummary.ErrorCode)))
+	case attSummary.MissingCount > 0:
+		rep.Outcome = OutcomeError
+		rep.ExitCode = ExitError
+		rep.StatusState = "error"
+		rep.ErrorCode = "attestation_affected_tests_missing"
+		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: %d affected test(s) missing from attestation", attSummary.MissingCount))
 	default:
 		rep.Outcome = OutcomeSuccess
 		rep.ExitCode = ExitPass
@@ -293,6 +326,63 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	return rep
+}
+
+// evaluateTestAttestation validates a commit-bound Go test attestation against
+// HeadSHA and BlastQualification.AffectedTests using fixed vocabulary only.
+func evaluateTestAttestation(affectedTests []string, headSHA string, att *verify.TestAttestation, attErr error) TestAttestationSummary {
+	summary := TestAttestationSummary{
+		FailedTests:  []string{},
+		MissingTests: []string{},
+	}
+	if attErr != nil {
+		summary.Provided = true
+		summary.ErrorCode = "attestation_invalid"
+		summary.MissingTests = redactPaths(affectedTests)
+		summary.MissingCount = len(summary.MissingTests)
+		return summary
+	}
+	if att == nil {
+		if len(affectedTests) > 0 {
+			summary.ErrorCode = "attestation_missing"
+			summary.MissingTests = redactPaths(affectedTests)
+			summary.MissingCount = len(summary.MissingTests)
+		}
+		return summary
+	}
+	summary.Provided = true
+	if err := att.Validate(); err != nil {
+		summary.ErrorCode = "attestation_invalid"
+		summary.MissingTests = redactPaths(affectedTests)
+		summary.MissingCount = len(summary.MissingTests)
+		return summary
+	}
+	summary.HeadSHA = att.HeadSHA
+	if !gitrev.IsSHA40(headSHA) || att.HeadSHA != headSHA {
+		summary.ErrorCode = "attestation_head_mismatch"
+		summary.MissingTests = redactPaths(affectedTests)
+		summary.MissingCount = len(summary.MissingTests)
+		return summary
+	}
+	summary.Valid = true
+	for _, testPath := range affectedTests {
+		entry, ok := att.TargetStatus(testPath)
+		if !ok || entry.Status == verify.TestTargetSkipped {
+			summary.MissingTests = append(summary.MissingTests, redactSecretPath(testPath))
+			continue
+		}
+		if entry.Status == verify.TestTargetFailed {
+			summary.FailedTests = append(summary.FailedTests, redactSecretPath(testPath))
+			continue
+		}
+		summary.PassedCount++
+	}
+	sort.Strings(summary.FailedTests)
+	sort.Strings(summary.MissingTests)
+	summary.FailedCount = len(summary.FailedTests)
+	summary.MissingCount = len(summary.MissingTests)
+	summary.CoveredCount = summary.PassedCount + summary.FailedCount
+	return summary
 }
 
 func changedFilesAgree(rangeChanged []string, blastChanged []devmap.BlastChangedFile) bool {
@@ -338,6 +428,7 @@ func errorReport(in EvalInput, code, desc string) Report {
 		ErrorCode:         code,
 		GatesRun:          []string{},
 		Coverage:          CoverageSummary{Measured: false, Status: "not measured"},
+		TestAttestation:   TestAttestationSummary{FailedTests: []string{}, MissingTests: []string{}},
 		Blast:             BlastQualification{AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
 		Findings:          []FindingItem{},
 		StubAllowed:       []StubAllowedItem{},

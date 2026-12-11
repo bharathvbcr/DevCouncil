@@ -42,7 +42,7 @@ func CommandIsMalformed(outcome CommandOutcome) bool {
 // Invariant: a command that could not run yields invalid_verification_command
 // or skipped_verification_command — never a silent pass.
 func RunVerificationCommands(taskID string, commands []string, run func(string) CommandOutcome) []Gap {
-	gaps, _ := runVerificationCommands(taskID, commands, run)
+	gaps, _, _ := runVerificationCommands(taskID, commands, run)
 	return gaps
 }
 
@@ -96,16 +96,19 @@ func truncateTail(s string, limit int) string {
 	return s[cut:]
 }
 
-func runVerificationCommands(taskID string, commands []string, run func(string) CommandOutcome) ([]Gap, []CommandRecord) {
+func runVerificationCommands(taskID string, commands []string, run func(string) CommandOutcome) ([]Gap, []CommandRecord, []commandExecution) {
 	if len(commands) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if run == nil {
 		var gaps []Gap
 		records := make([]CommandRecord, 0, len(commands))
+		execs := make([]commandExecution, 0, len(commands))
 		for _, cmd := range commands {
 			c := cmd
+			outcome := CommandOutcome{ExitCode: -1, Skipped: true, Reason: "command runner unavailable"}
 			records = append(records, CommandRecord{Command: cmd, ExitCode: -1, Skipped: true, Reason: "command runner unavailable"})
+			execs = append(execs, commandExecution{Command: cmd, Outcome: outcome})
 			gaps = append(gaps, Gap{
 				ID:       StableGapID(taskID, "SKIP-"+cmd),
 				Severity: "low",
@@ -119,18 +122,21 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 				SuggestedCommand: &c,
 			})
 		}
-		return gaps, records
+		return gaps, records, execs
 	}
 	var gaps []Gap
 	records := make([]CommandRecord, 0, len(commands))
+	execs := make([]commandExecution, 0, len(commands))
 	for _, cmd := range commands {
 		c := cmd
 		began := time.Now()
 		outcome := run(cmd)
 		records = append(records, commandRecord(cmd, outcome, time.Since(began)))
+		unattested := false
 		// First, before the exit code is read: a stopped command reports -1,
 		// which is otherwise the "could not run" shape.
 		if outcome.TimedOut {
+			execs = append(execs, commandExecution{Command: cmd, Outcome: outcome})
 			reason := outcome.Reason
 			if reason == "" {
 				reason = "stopped before it finished"
@@ -149,6 +155,7 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 			continue
 		}
 		if outcome.Skipped {
+			execs = append(execs, commandExecution{Command: cmd, Outcome: outcome})
 			reason := outcome.Reason
 			if reason == "" {
 				reason = "not applicable"
@@ -181,7 +188,8 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 			continue
 		}
 		if outcome.ExitCode == 0 {
-			if reason, unattested := InspectTestRunnerOutcome(cmd, outcome); unattested {
+			if reason, bad := InspectTestRunnerOutcome(cmd, outcome); bad {
+				unattested = true
 				gaps = append(gaps, Gap{
 					ID:       StableGapID(taskID, "UNATTESTED-"+cmd),
 					Severity: "high",
@@ -196,8 +204,10 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 					SuggestedCommand: &c,
 				})
 			}
+			execs = append(execs, commandExecution{Command: cmd, Outcome: outcome, Unattested: unattested})
 			continue
 		}
+		execs = append(execs, commandExecution{Command: cmd, Outcome: outcome})
 		summary := outcome.Summary
 		if summary == "" {
 			summary = strings.TrimSpace(outcome.Stderr)
@@ -237,7 +247,7 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 			SuggestedCommand: &c,
 		})
 	}
-	return gaps, records
+	return gaps, records, execs
 }
 
 // DefaultRunCommand shells out through verifyShell (/bin/sh -c, or cmd.exe on
