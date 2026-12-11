@@ -391,9 +391,16 @@ fn consumer_manifest_json(
     lookup_areas.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     let AreaCoupling {
         adjacency,
+        depends_on,
+        depended_by,
         handoffs,
+        external_call_areas,
         unresolved_endpoints,
     } = area_adjacency(&lookup_areas, &file_paths, edges);
+    let extractions_by_path: BTreeMap<&str, &Extraction> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext))
+        .collect();
     let mut neighbors_shown = 0usize;
     let mut neighbors_total = 0usize;
     let mut handoff_paths_shown = 0usize;
@@ -423,16 +430,15 @@ fn consumer_manifest_json(
             // rank order rather than alphabetically: membership is what the
             // policy gate asks, but a reader deciding which coupling matters
             // needs the strongest first, and the cap has to cut the weakest.
-            let mut ranked: Vec<(&String, &usize)> =
-                coupled.map(|map| map.iter().collect()).unwrap_or_default();
-            ranked.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
-            let names: Vec<&str> = ranked
-                .iter()
-                .take(SUBSYSTEM_NEIGHBOR_CAP)
-                .map(|(name, _)| name.as_str())
-                .collect();
+            let names = ranked_area_names(coupled, SUBSYSTEM_NEIGHBOR_CAP);
             neighbors_shown += names.len();
             neighbors_total += total;
+            let outgoing = depends_on.get(area);
+            let incoming = depended_by.get(area);
+            let fan_out = outgoing.map_or(0, BTreeMap::len);
+            let fan_in = incoming.map_or(0, BTreeMap::len);
+            let depends_on_names = ranked_area_names(outgoing, SUBSYSTEM_NEIGHBOR_CAP);
+            let depended_by_names = ranked_area_names(incoming, SUBSYSTEM_NEIGHBOR_CAP);
             // The same coupling at file granularity and with its direction
             // kept. `neighbors` answers "which areas is this one bound to";
             // `handoff_paths` answers "through which files does this one reach
@@ -462,15 +468,44 @@ fn consumer_manifest_json(
                 .copied()
                 .filter(|path| path.starts_with(&prefix))
                 .collect();
-            let (buckets, bucket_counts) = role_buckets(&area_files, &lowered_paths);
+            let (buckets, bucket_counts) = role_buckets(
+                &area_files,
+                &lowered_paths,
+                &extractions_by_path,
+                &external_call_areas,
+            );
             role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
             role_files_total += bucket_counts.values().sum::<usize>();
+            let has_entry_root = bucket_counts.contains_key("entry")
+                || area_files.iter().any(|path| {
+                    !devmap_extract::languages::is_test_path(path)
+                        && extractions_by_path.get(*path).is_some_and(|ext| {
+                            !ext.wiring.iter().any(|w| {
+                                matches!(w.kind, WiringKind::TestFile | WiringKind::Fixture)
+                            }) && is_entry_root(ext)
+                        })
+                });
+            let layer = subsystem_layer(has_entry_root, fan_in, fan_out);
+            let key_exports = subsystem_key_exports(&area_files, &extractions_by_path);
             json!({
                 "area": area,
-                "summary": subsystem_summary(area, &area_files, &bucket_counts, extractions),
+                "layer": layer,
+                "summary": subsystem_summary(
+                    area,
+                    layer,
+                    &area_files,
+                    &bucket_counts,
+                    &key_exports,
+                    fan_out,
+                    fan_in,
+                    &extractions_by_path,
+                ),
                 "entry_points": entry.entry_points,
                 "critical_files": [entry.path],
                 "neighbors": names,
+                "depends_on": depends_on_names,
+                "depended_by": depended_by_names,
+                "key_exports": key_exports,
                 "handoff_paths": handoff_paths,
                 "role_files": buckets,
                 // The real per-role totals. Without these the capped sample
@@ -1007,19 +1042,17 @@ const SUBSYSTEM_HANDOFF_CAP: usize = 16;
 /// kept so the two producers' artifacts stay comparable.
 const SUBSYSTEM_ROLE_FILE_CAP: usize = 4;
 
-/// What role a file plays inside its subsystem: `(role, suffixes, tokens)`.
-///
-/// The vocabulary and the order are the retired Python writer's
-/// `_GENERIC_ROLE_RULES` (removed in d232dea), deliberately: `test_resolver.py`,
-/// `wiki.py`, `map_viz.py` and the generated agent guide were all written
-/// against these names, and a second vocabulary here would make the field's
-/// history unreadable for no gain.
-///
-/// **Ordered most-specific first, first match wins**, so `routes/user_test.py`
-/// is a test rather than an `api` file and a migration is a migration before it
-/// is an `entry`. Without that a path lands in several buckets and they stop
-/// partitioning the subsystem — which matters concretely, because
-/// `verification/test_resolver.py` runs what it finds in `tests`.
+/// Key exported symbols surfaced per subsystem for orientation.
+const SUBSYSTEM_KEY_EXPORT_CAP: usize = 5;
+
+/// Top exported symbols cited inline inside `subsystems[].summary`.
+const SUBSYSTEM_SUMMARY_EXPORT_CAP: usize = 3;
+
+/// Top non-other roles cited inline inside `subsystems[].summary`.
+const SUBSYSTEM_SUMMARY_ROLE_CAP: usize = 4;
+
+/// Path-based role hints paired with structural AST, wiring, `file_kind`, and
+/// graph-edge signals in [`classify_file_role`].
 ///
 /// An empty suffix list means the rule does not care about the extension.
 type RoleRule = (
@@ -1081,6 +1114,39 @@ const GENERIC_ROLE_RULES: &[RoleRule] = &[
     ("docs", &["md", "rst", "adoc"], &["/docs/"]),
 ];
 
+fn matches_path_role(role_name: &str, lowered: &str, suffix: &str) -> bool {
+    GENERIC_ROLE_RULES
+        .iter()
+        .find(|(role, _, _)| *role == role_name)
+        .is_some_and(|(_, suffixes, tokens)| {
+            (suffixes.is_empty() || suffixes.contains(&suffix))
+                && tokens.iter().any(|token| lowered.contains(token))
+        })
+}
+
+/// Rank area names by edge count descending, then lexicographically by name,
+/// and cap to `limit`.
+fn ranked_area_names(counts: Option<&BTreeMap<String, usize>>, limit: usize) -> Vec<&str> {
+    let mut ranked: Vec<(&String, &usize)> =
+        counts.map(|map| map.iter().collect()).unwrap_or_default();
+    ranked.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+/// Effective language label for an extraction, matching the rule used in
+/// `files[].language`.
+fn extraction_language(ext: &Extraction) -> &str {
+    if ext.language == "c" {
+        devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+    } else {
+        ext.language.as_str()
+    }
+}
+
 /// The lowercased extension of a path, without the dot; `""` when it has none.
 fn path_suffix(lower_name: &str) -> &str {
     match lower_name.rsplit_once('.') {
@@ -1135,51 +1201,130 @@ fn file_kind(path: &str, language: &str) -> &'static str {
     }
 }
 
-/// One subsystem described by what it is made of.
+/// Deterministic architectural layer derived from entry roots and directed
+/// area coupling (`entry`, `orchestration`, `domain`, `foundation`, or
+/// `isolated`).
+fn subsystem_layer(has_entry_root: bool, fan_in: usize, fan_out: usize) -> &'static str {
+    if has_entry_root && fan_in == 0 {
+        return "entry";
+    }
+    if fan_in == 0 && fan_out == 0 {
+        return "isolated";
+    }
+    if fan_in > 0 && (fan_out == 0 || fan_in >= fan_out * 2) {
+        return "foundation";
+    }
+    if fan_out > fan_in {
+        return "orchestration";
+    }
+    "domain"
+}
+
+/// Top exported symbols declared in non-test files of a subsystem.
 ///
-/// This field was the literal `""` for the whole life of the kernel writer,
-/// and six consumers render it as prose: `wiki.py:214` opens a subsystem page
-/// with it, `wiki.py:311` writes `- [area](…) — ` and `map_artifacts.py:69`
-/// writes ``1. `area/` — ``, both of which have been emitting a dangling dash.
+/// Ranked deterministically by export status (explicitly exported symbols
+/// first, with top-level non-underscore declarations as fallback for languages
+/// like Python that only set `is_exported` when `__all__` is present),
+/// symbol-kind tier (types first, then functions/macros/routes, then methods),
+/// and lexicographically by symbol name, deduplicated and capped at
+/// [`SUBSYSTEM_KEY_EXPORT_CAP`].
+fn subsystem_key_exports(
+    area_files: &[&str],
+    extractions_by_path: &BTreeMap<&str, &Extraction>,
+) -> Vec<String> {
+    let mut exported: BTreeSet<(u8, &str)> = BTreeSet::new();
+    let mut fallback: BTreeSet<(u8, &str)> = BTreeSet::new();
+    for path in area_files {
+        if devmap_extract::languages::is_test_path(path) {
+            continue;
+        }
+        let Some(ext) = extractions_by_path.get(*path) else {
+            continue;
+        };
+        if ext
+            .wiring
+            .iter()
+            .any(|w| matches!(w.kind, WiringKind::TestFile | WiringKind::Fixture))
+        {
+            continue;
+        }
+        for sym in &ext.symbols {
+            if sym.name.is_empty() {
+                continue;
+            }
+            let tier = match sym.kind {
+                SymbolKind::Struct
+                | SymbolKind::Enum
+                | SymbolKind::Interface
+                | SymbolKind::Trait
+                | SymbolKind::Class => 0,
+                SymbolKind::Function
+                | SymbolKind::Macro
+                | SymbolKind::Route
+                | SymbolKind::Endpoint => 1,
+                SymbolKind::Method => 2,
+                _ => continue,
+            };
+            if sym.is_exported {
+                exported.insert((tier, sym.name.as_str()));
+            } else if !sym.name.starts_with('_') && tier <= 1 {
+                fallback.insert((tier, sym.name.as_str()));
+            }
+        }
+    }
+    let ranked = if exported.is_empty() {
+        fallback
+    } else {
+        exported
+    };
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut exports = Vec::new();
+    for (_, name) in ranked {
+        if seen.insert(name) {
+            exports.push(name.to_string());
+            if exports.len() >= SUBSYSTEM_KEY_EXPORT_CAP {
+                break;
+            }
+        }
+    }
+    exports
+}
+
+/// One subsystem described strictly from verified graph facts: architectural
+/// layer, file and language composition, top non-other roles, key exported
+/// symbols, and directed coupling counts.
 ///
-/// A generated sentence about *purpose* would be a fabrication — this producer
-/// has no way to know why a subsystem exists. Composition it does know, from
-/// the same `role_buckets` and language data the entry beside it already
-/// carries, so the summary states that and nothing more: how many files, which
-/// languages, and which roles are present. Every clause is a count this
-/// function can point at.
+/// Keeps the leading `"{area}: "` prefix so downstream summary strippers
+/// (`code-map`'s `summaryWithoutArea`) continue to work unchanged.
 ///
-/// Deterministic by construction (R4): the inputs are sorted maps and a slice
-/// in the map's own file order, and the language tally is resolved by count
-/// then by name so a tie cannot be broken by hash order.
+/// Deterministic by construction (R4): every input is a sorted map or slice,
+/// and all ties are broken lexicographically.
+#[allow(clippy::too_many_arguments)]
 fn subsystem_summary(
     area: &str,
+    layer: &str,
     area_files: &[&str],
     role_counts: &BTreeMap<&'static str, usize>,
-    extractions: &[Extraction],
+    key_exports: &[String],
+    fan_out: usize,
+    fan_in: usize,
+    extractions_by_path: &BTreeMap<&str, &Extraction>,
 ) -> String {
     let file_count = area_files.len();
-    // The area's own files, by language. Built from the extraction list rather
-    // than from the path, because the language is a decision `detect_language`
-    // already made and re-deriving it here would be a second answer to one
-    // question.
-    let members: BTreeSet<&str> = area_files.iter().copied().collect();
     let mut by_language: BTreeMap<&str, usize> = BTreeMap::new();
-    for ext in extractions {
-        let lang = if ext.language == "c" {
-            devmap_extract::model::code_language_of(&ext.language, &ext.engine)
-        } else {
-            ext.language.as_str()
-        };
-        if members.contains(ext.file_path.as_str()) && !lang.is_empty() && lang != "unknown" {
-            *by_language.entry(lang).or_insert(0) += 1;
+    for path in area_files {
+        if let Some(ext) = extractions_by_path.get(*path) {
+            let lang = extraction_language(ext);
+            if !lang.is_empty() && lang != "unknown" {
+                *by_language.entry(lang).or_insert(0) += 1;
+            }
         }
     }
     let mut ranked: Vec<(&&str, &usize)> = by_language.iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
 
     let mut summary = format!(
-        "{area}: {file_count} file{}",
+        "{area}: {layer} layer, {file_count} file{}",
         if file_count == 1 { "" } else { "s" }
     );
     match ranked.len() {
@@ -1193,18 +1338,192 @@ fn subsystem_summary(
             summary.push_str(&format!(", mostly {}", named.join(", ")));
         }
     }
-    // Roles, in the order `role_buckets` keys them, so two renderings agree.
-    // `other` is deliberately not recited: it is the residue, and naming it
-    // would pad every summary with a word that distinguishes nothing.
-    let roles: Vec<String> = role_counts
+    // Top non-other roles by count descending, then role name ascending.
+    let mut ranked_roles: Vec<(&&'static str, &usize)> = role_counts
         .iter()
         .filter(|(role, count)| **role != "other" && **count > 0)
+        .collect();
+    ranked_roles.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+    let roles: Vec<String> = ranked_roles
+        .into_iter()
+        .take(SUBSYSTEM_SUMMARY_ROLE_CAP)
         .map(|(role, count)| format!("{count} {role}"))
         .collect();
     if !roles.is_empty() {
         summary.push_str(&format!(" ({})", roles.join(", ")));
     }
+    if !key_exports.is_empty() {
+        let top_exports: Vec<&str> = key_exports
+            .iter()
+            .take(SUBSYSTEM_SUMMARY_EXPORT_CAP)
+            .map(String::as_str)
+            .collect();
+        summary.push_str(&format!("; exports: {}", top_exports.join(", ")));
+    }
+    summary.push_str(&format!("; depends on {fan_out}, depended on by {fan_in}"));
     summary
+}
+
+/// Deterministic multi-signal role classifier for one file inside a subsystem.
+///
+/// Ordered most-specific first so every file lands in exactly one bucket:
+/// 1. `tests` (path rule or `TestFile`/`Fixture` wiring)
+/// 2. `migrations` (path rule)
+/// 3. Non-code `file_kind` alignment (`docs`, `config`, `scripts`, `database`)
+/// 4. `entry` (entry wiring excluding `FrameworkDecorator`-only and test-harness
+///    `RuntimeEntryPoint`, or `entry` path rule)
+/// 5. `api` (routes, `Route`/`Endpoint`/`EventSubscriber` symbols,
+///    `FrameworkDecorator` wiring, or `api` path rule)
+/// 6. `ui` (`MarkupAnchor`/`StyleRule` symbols or static markup/stylesheet code)
+/// 7. `models` (majority type declarations or `models` path rule)
+/// 8. `services` (`services` path rule or coordinating calls to 2+ external
+///    subsystems over `extracted` `ResolvedEdge`s)
+/// 9. `core` (source module exporting functions, methods, or macros)
+/// 10. `other` (files without structural signals)
+fn classify_file_role(
+    path: &str,
+    lowered: &str,
+    ext: Option<&Extraction>,
+    external_call_areas: &BTreeMap<&str, BTreeSet<String>>,
+) -> &'static str {
+    if devmap_extract::languages::is_test_path(path)
+        || ext.is_some_and(|e| {
+            e.wiring
+                .iter()
+                .any(|w| matches!(w.kind, WiringKind::TestFile | WiringKind::Fixture))
+        })
+    {
+        return "tests";
+    }
+
+    let lower_name = lowered.rsplit('/').next().unwrap_or("");
+    let suffix = path_suffix(lower_name);
+
+    if matches_path_role("migrations", lowered, suffix) {
+        return "migrations";
+    }
+
+    let lang = ext.map(extraction_language).unwrap_or("");
+    match file_kind(path, lang) {
+        "doc" => return "docs",
+        "config" => return "config",
+        "script" => return "scripts",
+        "database" => return "database",
+        _ => {}
+    }
+    if matches_path_role("config", lowered, suffix) {
+        return "config";
+    }
+    if matches_path_role("docs", lowered, suffix) {
+        return "docs";
+    }
+
+    // Entry: entry roots (excluding `FrameworkDecorator`-only files, which
+    // classify as `api`), launchers, non-test-harness runtime entry points,
+    // config entry points, or entry path rules.
+    let has_entry_wiring = ext.is_some_and(|e| {
+        e.wiring.iter().any(|w| match w.kind {
+            WiringKind::ScriptEntry
+            | WiringKind::TargetRoot
+            | WiringKind::ToolConfig
+            | WiringKind::Launcher
+            | WiringKind::ConfigEntryPoint => true,
+            WiringKind::RuntimeEntryPoint => {
+                !devmap_extract::wiring::is_test_harness_reason(&w.details)
+            }
+            _ => false,
+        })
+    });
+    if has_entry_wiring || matches_path_role("entry", lowered, suffix) {
+        return "entry";
+    }
+
+    // API: declared routes, route/endpoint/subscriber symbols, framework
+    // decorator wiring, or api path rules.
+    let has_api_signal = ext.is_some_and(|e| {
+        !e.routes.is_empty()
+            || e.symbols.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Route | SymbolKind::Endpoint | SymbolKind::EventSubscriber
+                )
+            })
+            || e.wiring
+                .iter()
+                .any(|w| w.kind == WiringKind::FrameworkDecorator)
+    });
+    if has_api_signal || matches_path_role("api", lowered, suffix) {
+        return "api";
+    }
+
+    // UI: markup anchors, stylesheet rules, or static markup / stylesheet code.
+    let has_ui_signal = ext.is_some_and(|e| {
+        e.symbols
+            .iter()
+            .any(|s| matches!(s.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule))
+    }) || matches!(suffix, "html" | "htm" | "css" | "scss" | "sass" | "less")
+        || matches!(lang, "html" | "css" | "scss" | "sass" | "less");
+    if has_ui_signal {
+        return "ui";
+    }
+
+    // Models: type declarations form the majority of declared symbols, or
+    // path matches the models rule.
+    let has_majority_types = ext.is_some_and(|e| {
+        let mut type_count = 0usize;
+        let mut callable_count = 0usize;
+        for s in &e.symbols {
+            match s.kind {
+                SymbolKind::Struct
+                | SymbolKind::Enum
+                | SymbolKind::Interface
+                | SymbolKind::Trait
+                | SymbolKind::Class => type_count += 1,
+                SymbolKind::Function
+                | SymbolKind::Method
+                | SymbolKind::Macro
+                | SymbolKind::Route
+                | SymbolKind::Endpoint
+                | SymbolKind::EventSubscriber => callable_count += 1,
+                _ => {}
+            }
+        }
+        type_count > 0 && type_count * 2 > type_count + callable_count
+    });
+    if has_majority_types || matches_path_role("models", lowered, suffix) {
+        return "models";
+    }
+
+    // Services: path matches the services rule or the module coordinates calls
+    // to multiple external subsystems through resolved edges.
+    let coordinates_external_subsystems = external_call_areas
+        .get(path)
+        .is_some_and(|targets| targets.len() >= 2);
+    if coordinates_external_subsystems || matches_path_role("services", lowered, suffix) {
+        return "services";
+    }
+
+    // Core: remaining source modules that declare exported (or public-by-convention)
+    // functions, methods, or macros.
+    let exports_callable = ext.is_some_and(|e| {
+        e.symbols.iter().any(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::Macro
+            ) && (s.is_exported || !s.name.starts_with('_'))
+        }) || (!e.exports.is_empty()
+            && e.symbols.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Function | SymbolKind::Method | SymbolKind::Macro
+                )
+            }))
+    });
+    if exports_callable {
+        return "core";
+    }
+
+    "other"
 }
 
 /// Bucket one subsystem's files by the role they play, with the real totals.
@@ -1222,6 +1541,8 @@ fn subsystem_summary(
 fn role_buckets<'paths>(
     area_files: &[&'paths str],
     lowered_paths: &BTreeMap<&'paths str, String>,
+    extractions_by_path: &BTreeMap<&'paths str, &Extraction>,
+    external_call_areas: &BTreeMap<&str, BTreeSet<String>>,
 ) -> (
     BTreeMap<&'static str, Vec<String>>,
     BTreeMap<&'static str, usize>,
@@ -1243,33 +1564,16 @@ fn role_buckets<'paths>(
             unclaimed.push(path);
             continue;
         };
-        if devmap_extract::languages::is_test_path(path) {
-            let bucket = by_role.entry("tests").or_default();
+        let ext = extractions_by_path.get(*path).copied();
+        let role = classify_file_role(path, lowered, ext, external_call_areas);
+        if role == "other" {
+            unclaimed.push(path);
+        } else {
+            let bucket = by_role.entry(role).or_default();
             if bucket.len() < SUBSYSTEM_ROLE_FILE_CAP {
                 bucket.push((*path).to_string());
             }
-            *counts.entry("tests").or_default() += 1;
-            continue;
-        }
-        let lower_name = lowered.rsplit('/').next().unwrap_or("");
-        let suffix = path_suffix(lower_name);
-
-        let matched = GENERIC_ROLE_RULES.iter().find(|(_, suffixes, tokens)| {
-            if !suffixes.is_empty() && !suffixes.contains(&suffix) {
-                return false;
-            }
-            tokens.iter().any(|token| lowered.contains(token))
-        });
-
-        match matched {
-            Some((role, _, _)) => {
-                let bucket = by_role.entry(role).or_default();
-                if bucket.len() < SUBSYSTEM_ROLE_FILE_CAP {
-                    bucket.push((*path).to_string());
-                }
-                *counts.entry(role).or_default() += 1;
-            }
-            None => unclaimed.push(path),
+            *counts.entry(role).or_default() += 1;
         }
     }
 
@@ -1289,18 +1593,25 @@ fn role_buckets<'paths>(
 
 /// One sweep's account of how the generation's areas couple.
 ///
-/// Both fields come from the same pass over the same filtered edges so they can
+/// All fields come from the same pass over the same filtered edges so they can
 /// never contradict each other: `adjacency` is the relation made symmetric and
-/// projected onto area names, `handoffs` is the same relation kept directed and
-/// kept at file granularity.
+/// projected onto area names, `depends_on` and `depended_by` keep the directed
+/// fan-out and fan-in, `handoffs` keeps file-pair granularity, and
+/// `external_call_areas` tracks cross-subsystem call fan-out per source file.
 struct AreaCoupling<'edges> {
     /// area -> coupled area -> how many edges run between them, both ways.
     adjacency: BTreeMap<String, BTreeMap<String, usize>>,
+    /// area -> target area -> how many directed coupling edges leave `area`.
+    depends_on: BTreeMap<String, BTreeMap<String, usize>>,
+    /// area -> source area -> how many directed coupling edges enter `area`.
+    depended_by: BTreeMap<String, BTreeMap<String, usize>>,
     /// area -> ordered (source file, target file) -> how many edges leave this
     /// area through that pair. Keys borrow from `edges` rather than allocating:
     /// a generation has hundreds of thousands of edges, and the same handful of
     /// paths appear in most of them.
     handoffs: BTreeMap<String, BTreeMap<(&'edges str, &'edges str), usize>>,
+    /// source file -> distinct external target areas called via `EdgeKind::Calls`.
+    external_call_areas: BTreeMap<&'edges str, BTreeSet<String>>,
     /// Coupling edges with an endpoint this generation could place in no area.
     unresolved_endpoints: usize,
 }
@@ -1417,7 +1728,10 @@ fn area_adjacency<'edges>(
     // once per distinct endpoint rather than once per edge.
     let mut area_of: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut adjacency: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut depends_on: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut depended_by: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut handoffs: BTreeMap<String, BTreeMap<(&str, &str), usize>> = BTreeMap::new();
+    let mut external_call_areas: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut unresolved = 0usize;
     for edge in edges {
         if !is_area_coupling(edge.edge_kind) {
@@ -1469,7 +1783,23 @@ fn area_adjacency<'edges>(
                 .or_default()
                 .entry((source, target))
                 .or_default() += 1;
+            if edge.edge_kind == EdgeKind::Calls {
+                external_call_areas
+                    .entry(source)
+                    .or_default()
+                    .insert(to.clone());
+            }
         }
+        *depends_on
+            .entry(from.clone())
+            .or_default()
+            .entry(to.clone())
+            .or_default() += 1;
+        *depended_by
+            .entry(to.clone())
+            .or_default()
+            .entry(from.clone())
+            .or_default() += 1;
         *adjacency
             .entry(from.clone())
             .or_default()
@@ -1479,7 +1809,10 @@ fn area_adjacency<'edges>(
     }
     AreaCoupling {
         adjacency,
+        depends_on,
+        depended_by,
         handoffs,
+        external_call_areas,
         unresolved_endpoints: unresolved,
     }
 }
@@ -2073,5 +2406,314 @@ mod tests {
         for path in [ours, theirs, unmarked, broken] {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    fn call_edge(source: &str, target: &str) -> ResolvedEdge {
+        ResolvedEdge {
+            source_file: source.to_string(),
+            target_file: target.to_string(),
+            source_symbol: format!("{source}::caller"),
+            target_symbol: format!("{target}::callee"),
+            edge_kind: EdgeKind::Calls,
+            confidence: Confidence::DETERMINISTIC,
+            resolution: None,
+            details: None,
+            evidence: None,
+        }
+    }
+
+    fn sym(name: &str, kind: SymbolKind, is_exported: bool) -> ExtractedSymbol {
+        ExtractedSymbol {
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            kind,
+            span: Span {
+                start_byte: 0,
+                end_byte: 1,
+            },
+            is_exported,
+            docstring: None,
+            signature: None,
+            parent_symbol: None,
+            body_signature: None,
+            declaration_hash: None,
+            return_type: None,
+        }
+    }
+
+    fn wiring(kind: WiringKind, target: &str, details: &str) -> WiringAnnotation {
+        WiringAnnotation {
+            kind,
+            target_symbol: target.to_string(),
+            details: details.to_string(),
+        }
+    }
+
+    fn role_of_ext(
+        ext: &Extraction,
+        external_calls: &BTreeMap<&str, BTreeSet<String>>,
+    ) -> &'static str {
+        let lowered = format!(
+            "/{}",
+            ext.file_path.replace('\\', "/").trim_start_matches('/')
+        )
+        .to_ascii_lowercase();
+        classify_file_role(&ext.file_path, &lowered, Some(ext), external_calls)
+    }
+
+    #[test]
+    fn role_classifier_aligns_non_code_file_kinds_with_named_buckets() {
+        let no_calls = BTreeMap::new();
+
+        let doc = extract_file("pkg/NOTES.md", "# Notes\n");
+        assert_eq!(file_kind(&doc.file_path, extraction_language(&doc)), "doc");
+        assert_eq!(role_of_ext(&doc, &no_calls), "docs");
+
+        let cfg = extract_file("pkg/Cargo.toml", "[package]\nname = \"x\"\n");
+        assert_eq!(
+            file_kind(&cfg.file_path, extraction_language(&cfg)),
+            "config"
+        );
+        assert_eq!(role_of_ext(&cfg, &no_calls), "config");
+
+        let script = extract_file("pkg/build.sh", "#!/bin/sh\necho hi\n");
+        assert_eq!(
+            file_kind(&script.file_path, extraction_language(&script)),
+            "script"
+        );
+        assert_eq!(role_of_ext(&script, &no_calls), "scripts");
+
+        let db = extract_file("pkg/state.sqlite", "");
+        assert_eq!(
+            file_kind(&db.file_path, extraction_language(&db)),
+            "database"
+        );
+        assert_eq!(role_of_ext(&db, &no_calls), "database");
+    }
+
+    #[test]
+    fn role_classifier_respects_ordered_precedence_and_graph_signals() {
+        let mut external_calls: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        external_calls.insert(
+            "pkg/coordinator.rs",
+            ["area_a".to_string(), "area_b".to_string()]
+                .into_iter()
+                .collect(),
+        );
+
+        // 1. Fixture / TestFile wiring beats api path and routes.
+        let mut fixture = extract_file("pkg/api/sample.py", "def handle():\n    return 1\n");
+        fixture
+            .wiring
+            .push(wiring(WiringKind::Fixture, "pkg/api/sample.py", "fixture"));
+        assert_eq!(role_of_ext(&fixture, &external_calls), "tests");
+
+        // 2. Entry wiring (Launcher / ConfigEntryPoint / non-test RuntimeEntryPoint) beats api.
+        let mut launcher = extract_file("pkg/api/boot.py", "def start():\n    pass\n");
+        launcher
+            .wiring
+            .push(wiring(WiringKind::Launcher, "pkg/api/boot.py", "launcher"));
+        assert_eq!(role_of_ext(&launcher, &external_calls), "entry");
+
+        // Inline #[test] RuntimeEntryPoint must NOT misclassify a regular module as entry.
+        let mut inline_test_mod = extract_file("pkg/engine.rs", "pub fn run() {}\n");
+        inline_test_mod.wiring.push(wiring(
+            WiringKind::RuntimeEntryPoint,
+            "pkg/engine.rs::tests::it_works",
+            devmap_extract::wiring::RUST_TEST_HARNESS,
+        ));
+        assert_eq!(role_of_ext(&inline_test_mod, &external_calls), "core");
+
+        // 3. FrameworkDecorator-only file classifies as api (not entry).
+        let mut decorated = extract_file("pkg/users.py", "def list_users():\n    return []\n");
+        decorated.wiring.push(wiring(
+            WiringKind::FrameworkDecorator,
+            "pkg/users.py",
+            "route decorator",
+        ));
+        assert_eq!(role_of_ext(&decorated, &external_calls), "api");
+
+        // 4. UI: MarkupAnchor / StyleRule or static markup / stylesheet.
+        let mut ui_mod = extract_file("pkg/widget.ts", "const x = 1;\n");
+        ui_mod
+            .symbols
+            .push(sym("#app", SymbolKind::MarkupAnchor, false));
+        assert_eq!(role_of_ext(&ui_mod, &external_calls), "ui");
+
+        let css = extract_file("pkg/theme.css", ".btn { color: red; }\n");
+        assert_eq!(role_of_ext(&css, &external_calls), "ui");
+
+        // 5. Models: majority type declarations.
+        let types_only = extract_file(
+            "pkg/records.rs",
+            "pub struct Alpha { pub id: u32 }\npub enum Beta { One, Two }\npub fn helper() {}\n",
+        );
+        assert_eq!(role_of_ext(&types_only, &external_calls), "models");
+
+        // 6. Services: coordinates calls across 2+ external subsystems.
+        let coordinator = extract_file("pkg/coordinator.rs", "pub fn orchestrate() {}\n");
+        assert_eq!(role_of_ext(&coordinator, &external_calls), "services");
+
+        // 7. Core: exported function/method/macro without earlier signals.
+        let core_mod = extract_file(
+            "pkg/compute.rs",
+            "pub fn calculate(x: i32) -> i32 { x + 1 }\n",
+        );
+        assert_eq!(role_of_ext(&core_mod, &external_calls), "core");
+
+        // 8. Other: file without structural signals.
+        let mut empty = extract_file("pkg/blob.bin", "");
+        empty.language = "unknown".to_string();
+        empty.symbols.clear();
+        empty.wiring.clear();
+        assert_eq!(role_of_ext(&empty, &external_calls), "other");
+    }
+
+    #[test]
+    fn subsystem_layer_classifies_all_five_topologies() {
+        assert_eq!(subsystem_layer(true, 0, 2), "entry");
+        assert_eq!(subsystem_layer(true, 0, 0), "entry");
+        assert_eq!(subsystem_layer(false, 0, 0), "isolated");
+        assert_eq!(subsystem_layer(false, 3, 0), "foundation");
+        assert_eq!(subsystem_layer(true, 4, 0), "foundation");
+        assert_eq!(subsystem_layer(false, 4, 2), "foundation");
+        assert_eq!(subsystem_layer(false, 1, 3), "orchestration");
+        assert_eq!(subsystem_layer(false, 0, 2), "orchestration");
+        assert_eq!(subsystem_layer(false, 2, 2), "domain");
+        assert_eq!(subsystem_layer(false, 1, 1), "domain");
+    }
+
+    #[test]
+    fn consumer_manifest_emits_layers_directed_coupling_key_exports_and_byte_identical_json() {
+        let extractions = vec![
+            script_entry("cli/main.py"),
+            extract_file("orch/runner.py", "def dispatch():\n    return 1\n"),
+            extract_file(
+                "domain/order.py",
+                "class Order:\n    pass\n\ndef process_order():\n    return Order()\n",
+            ),
+            extract_file(
+                "foundation/store.py",
+                "class Store:\n    pass\n\ndef save():\n    pass\n",
+            ),
+            extract_file("isolated/notes.md", "# Standalone documentation\n"),
+        ];
+        let edges = vec![
+            // cli -> orch (cli: entry, fan_in=0, fan_out=1)
+            call_edge("cli/main.py", "orch/runner.py"),
+            // orch -> domain, orch -> foundation (orch: orchestration, fan_in=1, fan_out=2)
+            call_edge("orch/runner.py", "domain/order.py"),
+            call_edge("orch/runner.py", "foundation/store.py"),
+            // domain -> foundation (domain: domain, fan_in=1, fan_out=1; foundation: foundation, fan_in=2, fan_out=0)
+            call_edge("domain/order.py", "foundation/store.py"),
+        ];
+        let communities = vec![
+            CommunityReport {
+                community_id: 0,
+                name: "c0".into(),
+                members: vec!["cli/main.py".into()],
+                cohesion_score: 1.0,
+            },
+            CommunityReport {
+                community_id: 1,
+                name: "c1".into(),
+                members: vec!["orch/runner.py".into()],
+                cohesion_score: 1.0,
+            },
+            CommunityReport {
+                community_id: 2,
+                name: "c2".into(),
+                members: vec!["domain/order.py".into()],
+                cohesion_score: 1.0,
+            },
+            CommunityReport {
+                community_id: 3,
+                name: "c3".into(),
+                members: vec!["foundation/store.py".into()],
+                cohesion_score: 1.0,
+            },
+            CommunityReport {
+                community_id: 4,
+                name: "c4".into(),
+                members: vec!["isolated/notes.md".into()],
+                cohesion_score: 1.0,
+            },
+        ];
+        let mut analysis = empty_analysis();
+        analysis.total_files = extractions.len();
+        analysis.communities = communities;
+
+        let fresh = freshness();
+        let lean = lean_manifest(&extractions, &analysis, fresh.clone());
+        let first_json = consumer_manifest_json(
+            &extractions,
+            &analysis,
+            &fresh,
+            &lean,
+            &edges,
+            &crate::inventory::RepoInventory::unavailable("fixture"),
+            None,
+        );
+        let second_json = consumer_manifest_json(
+            &extractions,
+            &analysis,
+            &fresh,
+            &lean,
+            &edges,
+            &crate::inventory::RepoInventory::unavailable("fixture"),
+            None,
+        );
+        assert_eq!(
+            first_json, second_json,
+            "two consecutive builds of the same generation must be byte-identical"
+        );
+
+        let map: Value = serde_json::from_str(&first_json).expect("valid JSON");
+        let by_area = |area: &str| -> &Value {
+            map["subsystems"]
+                .as_array()
+                .expect("subsystems")
+                .iter()
+                .find(|s| s["area"] == area)
+                .unwrap_or_else(|| panic!("missing subsystem {area}"))
+        };
+
+        let cli = by_area("cli");
+        assert_eq!(cli["layer"], json!("entry"));
+        assert_eq!(cli["depends_on"], json!(["orch"]));
+        assert_eq!(cli["depended_by"], json!([]));
+
+        let orch = by_area("orch");
+        assert_eq!(orch["layer"], json!("orchestration"));
+        assert_eq!(orch["depends_on"], json!(["domain", "foundation"]));
+        assert_eq!(orch["depended_by"], json!(["cli"]));
+        assert_eq!(
+            orch["role_files"]["services"],
+            json!(["orch/runner.py"]),
+            "coordinating calls to 2 external subsystems classifies as services"
+        );
+
+        let domain = by_area("domain");
+        assert_eq!(domain["layer"], json!("domain"));
+        assert_eq!(domain["depends_on"], json!(["foundation"]));
+        assert_eq!(domain["depended_by"], json!(["orch"]));
+        assert_eq!(domain["key_exports"], json!(["Order", "process_order"]));
+        let domain_summary = domain["summary"].as_str().unwrap();
+        assert!(domain_summary.starts_with("domain: domain layer, "));
+        assert!(domain_summary.contains("exports: Order, process_order"));
+        assert!(domain_summary.contains("depends on 1, depended on by 1"));
+
+        let foundation = by_area("foundation");
+        assert_eq!(foundation["layer"], json!("foundation"));
+        assert_eq!(foundation["depends_on"], json!([]));
+        assert_eq!(foundation["depended_by"], json!(["domain", "orch"]));
+
+        let isolated = by_area("isolated");
+        assert_eq!(isolated["layer"], json!("isolated"));
+        assert_eq!(isolated["role_files"]["docs"], json!(["isolated/notes.md"]));
+        assert!(isolated["summary"]
+            .as_str()
+            .unwrap()
+            .contains("depends on 0, depended on by 0"));
     }
 }
