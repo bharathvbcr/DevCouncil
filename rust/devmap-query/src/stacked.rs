@@ -67,6 +67,16 @@ use crate::overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
 /// `(generation, repository root, [(path, language)])`: the file list a scope resolves against.
 pub type ScopeInputs = (u32, Option<String>, Vec<(String, String)>);
 
+/// Result of [`StackedStore::dead_page_reconciled`], carrying the reconciled
+/// [`DeadPage`] alongside targeted incompleteness disclosures when exemption,
+/// resolution, or cycle coverage over the stacked delta is partial.
+#[derive(Debug, Clone)]
+pub struct ReconciledDeadPage {
+    pub page: DeadPage,
+    pub walk_incomplete: Option<String>,
+    pub dead_clusters_incomplete: Option<String>,
+}
+
 /// Format of both the lease and the published manifest. 2 moved the base into
 /// the lane (`stack/`); a v1 lease named a shared cache entry.
 pub const STACK_FORMAT_VERSION: u32 = 2;
@@ -1961,15 +1971,14 @@ impl StackedStore {
         ))
     }
 
-    /// Why the base's abandoned-cycle scan is not reported over this lane, or
-    /// `None` when the delta changes nothing. The scan is a whole-graph pass
-    /// over the base; a delta that deletes a cycle's file, or adds a caller
-    /// into one, makes its clusters false, and the engine does not re-run it
-    /// over the merged edges, so it is dropped rather than passed through.
+    /// Why the base's abandoned-cycle scan is partial over this lane, or `None`
+    /// when the delta changes nothing. Valid base clusters whose members are
+    /// untouched and have no new confirmed external caller are kept, while
+    /// newly formed cycles involving dirty files require a full rebuild.
     pub fn dead_clusters_dropped_reason(&self) -> Option<String> {
         let delta = self.delta_files_summary()?;
         Some(format!(
-            "abandoned-cycle clusters are not reported over this lane: the base's cluster scan cannot see the stacked delta, which {delta}; run `devmap build` for the cluster list"
+            "base abandoned-cycle clusters were filtered against the stacked delta ({delta}); newly formed cycles involving those files require `devmap build`"
         ))
     }
 
@@ -2959,16 +2968,44 @@ impl StackedStore {
         limit: usize,
         cancel: &crate::cancel::Cancel,
     ) -> Result<Option<DeadPage>> {
+        Ok(self
+            .dead_page_reconciled(limit, cancel)?
+            .map(|reconciled| reconciled.page))
+    }
+
+    /// Reconcile base dead-symbol and abandoned-cycle diagnostics against the
+    /// stacked overlay incrementally:
+    /// - Refills base rows via offset slices until `limit` survivors are
+    ///   collected or base rows are exhausted.
+    /// - Filters base rows using `devmap-analyze` reachability rules scoped to
+    ///   `target_file == row.file_path`.
+    /// - Evaluates local liveness deltas for symbols in `overlay.modified_files`
+    ///   and base symbols whose callers were removed by delta edits/tombstones.
+    /// - Filters base `DeadClusterScan` entries against delta edits, deletions,
+    ///   and newly added confirmed external reaching edges.
+    pub fn dead_page_reconciled(
+        &self,
+        limit: usize,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<ReconciledDeadPage>> {
         if !self.has_delta_changes() {
-            return Ok(self.base.dead_page(limit)?);
+            return Ok(self.base.dead_page(limit)?.map(|page| ReconciledDeadPage {
+                page,
+                walk_incomplete: None,
+                dead_clusters_incomplete: None,
+            }));
         }
-        let fetch = limit.saturating_add(self.overlay.modified_files.len() * 8 + 64);
-        let Some(mut page) = self.base.dead_page(fetch)? else {
+
+        cancel.check()?;
+        let initial_batch = limit.max(64);
+        let Some(mut page) = self.base.dead_page(initial_batch)? else {
             return Ok(None);
         };
-        let edges_opt = self.generation_edges_with_id(cancel)?.map(|(_, idx)| idx);
-        let before_filter = page.rows.len();
-        page.rows.retain(|row| {
+        let generation = page.generation;
+        let base_total_non_exempt = page.total_non_exempt;
+        let merged_edges = self.generation_edges_with_id(cancel)?.map(|(_, idx)| idx);
+
+        let is_surviving_base_row = |row: &devmap_analyze::DeadSymbolReport| -> bool {
             let p = Path::new(&row.file_path);
             let qn = node_id_of(&row.file_path, &row.symbol_name);
             if self.overlay.is_file_tombstoned(p)
@@ -2978,28 +3015,386 @@ impl StackedStore {
             {
                 return false;
             }
-            if let Some(ref idx) = edges_opt {
-                let has_inbound_call = idx
-                    .into_target_symbol(&qn)
-                    .iter()
-                    .chain(idx.into_target_symbol(&row.symbol_name).iter())
-                    .any(|id| {
-                        idx.kind(*id) != devmap_extract::model::EdgeKind::Contains
-                            && idx.source_symbol(*id) != qn
-                            && idx.source_symbol(*id) != row.symbol_name
-                    });
-                if has_inbound_call {
+            if let Some(ref idx) = merged_edges {
+                if has_confirmed_inbound_edge(
+                    idx,
+                    &row.file_path,
+                    &qn,
+                    &row.symbol_name,
+                    None,
+                    false,
+                ) {
                     return false;
                 }
             }
             true
-        });
-        let removed_count = before_filter.saturating_sub(page.rows.len());
-        page.total_non_exempt = page.total_non_exempt.saturating_sub(removed_count);
-        if page.rows.len() > limit {
-            page.rows.truncate(limit);
+        };
+
+        let mut offset = page.rows.len();
+        let mut base_exhausted = page.rows.len() < initial_batch || offset >= base_total_non_exempt;
+        let mut base_removed = 0usize;
+        let mut base_survivors = Vec::with_capacity(limit);
+
+        for (i, row) in std::mem::take(&mut page.rows).into_iter().enumerate() {
+            cancel.check_every(i)?;
+            if is_surviving_base_row(&row) {
+                base_survivors.push(row);
+            } else {
+                base_removed += 1;
+            }
         }
-        Ok(Some(page))
+
+        let mut batch_size = initial_batch;
+        while base_survivors.len() < limit && !base_exhausted {
+            cancel.check()?;
+            batch_size = batch_size.saturating_mul(2).min(4096);
+            let slice = self
+                .base
+                .dead_symbols_slice(generation, offset, batch_size)?;
+            let fetched = slice.len();
+            offset = offset.saturating_add(fetched);
+            if fetched < batch_size || offset >= base_total_non_exempt {
+                base_exhausted = true;
+            }
+            for (i, row) in slice.into_iter().enumerate() {
+                cancel.check_every(i)?;
+                if is_surviving_base_row(&row) {
+                    base_survivors.push(row);
+                } else {
+                    base_removed += 1;
+                }
+            }
+        }
+
+        // Local liveness deltas for modified files and base symbols whose
+        // callers were removed by delta edits or tombstones.
+        let base_edges = self.base.generation_edges_with_id()?.map(|(_, idx)| idx);
+        let base_has_coverage_gap = page
+            .analysis
+            .as_ref()
+            .is_some_and(|a| !matches!(a.status, devmap_analyze::AnalysisStatus::Ok));
+
+        let mut partial_exemption = false;
+        let mut partial_resolution = false;
+        let mut newly_dead: Vec<devmap_analyze::DeadSymbolReport> = Vec::new();
+
+        // Bare names of symbols in dirty/tombstoned files that had confirmed
+        // callers from unmodified base files: a newly added delta symbol with
+        // the same bare name might be the new target in a cold build.
+        let mut dropped_incoming_callees: HashSet<String> = HashSet::new();
+        if let Some(ref b_idx) = base_edges {
+            for dirty_path in self
+                .overlay
+                .tombstoned_files
+                .iter()
+                .chain(self.overlay.modified_files.keys())
+            {
+                let Some(dirty_str) = dirty_path.to_str() else {
+                    continue;
+                };
+                for &id in b_idx.into_target_file(dirty_str) {
+                    if !is_confirmed_reaching_edge(b_idx, id) {
+                        continue;
+                    }
+                    let src_p = Path::new(b_idx.source_file(id));
+                    if self.overlay.is_file_tombstoned(src_p)
+                        || self.overlay.modified_files.contains_key(src_p)
+                    {
+                        continue;
+                    }
+                    if let Some(tail) = bare_tail(b_idx.target_symbol(id)) {
+                        dropped_incoming_callees.insert(tail.to_string());
+                    }
+                }
+            }
+        }
+
+        // Population A: symbols in modified / added delta files.
+        let mut unresolved_live_cache: HashMap<String, bool> = HashMap::new();
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for rel_path in dirty_paths {
+            cancel.check()?;
+            let Some(ext) = self.overlay.added_extractions.get(rel_path) else {
+                continue;
+            };
+            for cand in devmap_analyze::local_dead_candidates_for_file(ext) {
+                if let Some(ref idx) = merged_edges {
+                    if has_confirmed_inbound_edge(
+                        idx,
+                        rel_path,
+                        &cand.qualified_name,
+                        &cand.symbol_name,
+                        Some(&cand.bare_name),
+                        true,
+                    ) {
+                        continue;
+                    }
+                    if cand
+                        .parent_symbol
+                        .as_deref()
+                        .is_some_and(|parent| has_heritage_edge(idx, parent))
+                    {
+                        partial_exemption = true;
+                        continue;
+                    }
+                }
+                if cand.may_have_corpus_exemption {
+                    partial_exemption = true;
+                    continue;
+                }
+                if dropped_incoming_callees.contains(&cand.bare_name) {
+                    partial_resolution = true;
+                    continue;
+                }
+                let has_live_base_unresolved =
+                    if let Some(&cached) = unresolved_live_cache.get(&cand.bare_name) {
+                        cached
+                    } else {
+                        let sources = self
+                            .base
+                            .unresolved_call_source_files_for_callee(generation, &cand.bare_name)?;
+                        let live = sources.into_iter().any(|src| {
+                            let p = Path::new(&src);
+                            !self.overlay.is_file_tombstoned(p)
+                                && !self.overlay.modified_files.contains_key(p)
+                        });
+                        unresolved_live_cache.insert(cand.bare_name.clone(), live);
+                        live
+                    };
+                if has_live_base_unresolved {
+                    partial_resolution = true;
+                    continue;
+                }
+                let has_ambiguous = merged_edges.as_ref().is_some_and(|idx| {
+                    has_ambiguous_inbound_edge(
+                        idx,
+                        rel_path,
+                        &cand.qualified_name,
+                        &cand.symbol_name,
+                        Some(&cand.bare_name),
+                    )
+                });
+                newly_dead.push(build_local_dead_report(
+                    rel_path,
+                    &cand,
+                    has_ambiguous,
+                    base_has_coverage_gap,
+                ));
+            }
+        }
+
+        // Population B: unmodified base symbols whose callers were removed by
+        // delta edits or tombstones.
+        if let Some(ref b_idx) = base_edges {
+            let mut orphaned_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for dirty_path in self
+                .overlay
+                .tombstoned_files
+                .iter()
+                .chain(self.overlay.modified_files.keys())
+            {
+                cancel.check()?;
+                let Some(dirty_str) = dirty_path.to_str() else {
+                    continue;
+                };
+                for &id in b_idx.from_source_file(dirty_str) {
+                    if !is_confirmed_reaching_edge(b_idx, id) {
+                        continue;
+                    }
+                    let dst_file = b_idx.target_file(id);
+                    let dst_sym = b_idx.target_symbol(id);
+                    let dst_p = Path::new(dst_file);
+                    if self.overlay.is_file_tombstoned(dst_p)
+                        || self.overlay.modified_files.contains_key(dst_p)
+                        || self.overlay.is_symbol_tombstoned(dst_sym)
+                    {
+                        continue;
+                    }
+                    let still_called = merged_edges.as_ref().is_some_and(|idx| {
+                        let short = dst_sym.rsplit("::").next().unwrap_or(dst_sym);
+                        has_confirmed_inbound_edge(idx, dst_file, dst_sym, short, None, true)
+                    });
+                    if !still_called {
+                        orphaned_by_file
+                            .entry(dst_file.to_string())
+                            .or_default()
+                            .insert(dst_sym.to_string());
+                    }
+                }
+            }
+
+            for (target_file, lost_targets) in orphaned_by_file {
+                cancel.check()?;
+                let Some(ext) = self.base.latest_extraction_for_path(&target_file)? else {
+                    continue;
+                };
+                for cand in devmap_analyze::local_dead_candidates_for_file(&ext) {
+                    let targeted = lost_targets.contains(&cand.qualified_name)
+                        || lost_targets.contains(&cand.symbol_name)
+                        || lost_targets.contains(&cand.bare_name);
+                    if !targeted {
+                        continue;
+                    }
+                    if let Some(ref idx) = merged_edges {
+                        if has_confirmed_inbound_edge(
+                            idx,
+                            &target_file,
+                            &cand.qualified_name,
+                            &cand.symbol_name,
+                            Some(&cand.bare_name),
+                            true,
+                        ) {
+                            continue;
+                        }
+                        if cand
+                            .parent_symbol
+                            .as_deref()
+                            .is_some_and(|parent| has_heritage_edge(idx, parent))
+                        {
+                            partial_exemption = true;
+                            continue;
+                        }
+                    }
+                    if cand.may_have_corpus_exemption {
+                        partial_exemption = true;
+                        continue;
+                    }
+                    let has_ambiguous = merged_edges.as_ref().is_some_and(|idx| {
+                        has_ambiguous_inbound_edge(
+                            idx,
+                            &target_file,
+                            &cand.qualified_name,
+                            &cand.symbol_name,
+                            Some(&cand.bare_name),
+                        )
+                    });
+                    newly_dead.push(build_local_dead_report(
+                        &target_file,
+                        &cand,
+                        has_ambiguous,
+                        base_has_coverage_gap,
+                    ));
+                }
+            }
+        }
+
+        // Merge surviving base rows and newly dead delta/orphaned rows,
+        // deduplicating by `(file_path, symbol_name)`.
+        let mut seen_keys: HashSet<(String, String)> =
+            HashSet::with_capacity(base_survivors.len().saturating_add(newly_dead.len()));
+        let mut merged_rows =
+            Vec::with_capacity(base_survivors.len().saturating_add(newly_dead.len()));
+        for row in base_survivors {
+            if seen_keys.insert((row.file_path.clone(), row.symbol_name.clone())) {
+                merged_rows.push(row);
+            }
+        }
+        let mut added_count = 0usize;
+        for row in newly_dead {
+            if seen_keys.insert((row.file_path.clone(), row.symbol_name.clone())) {
+                merged_rows.push(row);
+                added_count += 1;
+            }
+        }
+        merged_rows.sort_by(|left, right| {
+            right
+                .confidence
+                .total_cmp(&left.confidence)
+                .then_with(|| left.file_path.cmp(&right.file_path))
+                .then_with(|| left.symbol_name.cmp(&right.symbol_name))
+        });
+
+        page.total_non_exempt = if base_exhausted {
+            merged_rows.len()
+        } else {
+            base_total_non_exempt
+                .saturating_sub(base_removed)
+                .saturating_add(added_count)
+                .max(merged_rows.len())
+        };
+        if merged_rows.len() > limit {
+            merged_rows.truncate(limit);
+        }
+        page.rows = merged_rows;
+
+        // Delta-aware filtering of base abandoned-cycle clusters.
+        if let Some(ref mut scan) = page.dead_clusters {
+            if !scan.refused_oversized_graph {
+                scan.clusters.retain(|cluster| {
+                    // If the cluster was capped at `DEAD_CLUSTER_MEMBER_CAP`,
+                    // unlisted members cannot be verified against the delta.
+                    if cluster.size > cluster.members.len() {
+                        return false;
+                    }
+                    let member_set: HashSet<&str> =
+                        cluster.members.iter().map(String::as_str).collect();
+                    for member_id in &cluster.members {
+                        if self.overlay.is_symbol_tombstoned(member_id) {
+                            return false;
+                        }
+                        let (file_part, sym_part) = match member_id.split_once("::") {
+                            Some((f, s)) => (f, Some(s)),
+                            None => (member_id.as_str(), None),
+                        };
+                        let p = Path::new(file_part);
+                        if self.overlay.is_file_tombstoned(p)
+                            || self.overlay.modified_files.contains_key(p)
+                        {
+                            return false;
+                        }
+                        if let Some(ref idx) = merged_edges {
+                            let has_external_caller = idx
+                                .into_target_symbol(member_id)
+                                .iter()
+                                .chain(
+                                    sym_part
+                                        .into_iter()
+                                        .flat_map(|s| idx.into_target_symbol(s).iter()),
+                                )
+                                .any(|&id| {
+                                    idx.target_file(id) == file_part
+                                        && is_confirmed_reaching_edge(idx, id)
+                                        && !member_set.contains(idx.source_symbol(id))
+                                });
+                            if has_external_caller {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+                scan.unreachable_files.retain(|file| {
+                    let p = Path::new(file);
+                    !self.overlay.is_file_tombstoned(p)
+                        && !self.overlay.modified_files.contains_key(p)
+                });
+            }
+        }
+
+        let walk_incomplete = if partial_exemption || partial_resolution {
+            self.delta_files_summary().map(|delta| {
+                let coverage_kind = match (partial_exemption, partial_resolution) {
+                    (true, true) => "exemption and cross-file resolution",
+                    (true, false) => "corpus-wide exemption",
+                    (false, true) => "cross-file resolution",
+                    (false, false) => unreachable!(),
+                };
+                format!(
+                    "dead symbols over this lane are a lower bound due to partial {coverage_kind} coverage over the stacked delta ({delta}); run `devmap build` for a complete answer"
+                )
+            })
+        } else {
+            None
+        };
+
+        let dead_clusters_incomplete = self.dead_clusters_dropped_reason();
+
+        Ok(Some(ReconciledDeadPage {
+            page,
+            walk_incomplete,
+            dead_clusters_incomplete,
+        }))
     }
 
     pub fn callers_page(
@@ -3098,9 +3493,16 @@ impl StackedStore {
     }
 
     pub fn latest_clone_candidates(&self) -> Result<(Vec<devmap_analyze::CloneCandidate>, usize)> {
-        let (mut candidates, mut unsigned) = self.base.latest_clone_candidates()?;
         if !self.has_delta_changes() {
-            return Ok((candidates, unsigned));
+            return Ok(self.base.latest_clone_candidates()?);
+        }
+        let (mut candidates, mut unsigned, unsigned_by_file) =
+            self.base.latest_clone_candidates_with_unsigned_by_file()?;
+        for (path, count) in unsigned_by_file {
+            let p = Path::new(&path);
+            if self.overlay.is_file_tombstoned(p) || self.overlay.modified_files.contains_key(p) {
+                unsigned = unsigned.saturating_sub(count);
+            }
         }
         candidates.retain(|cand| {
             let p = Path::new(&cand.file_path);
@@ -3492,6 +3894,231 @@ fn phrase_matches_tokens(haystack: &[String], phrase: &[String]) -> bool {
     haystack.windows(phrase.len()).any(|window| {
         window[..prefix.len()] == *prefix && window[prefix.len()].starts_with(last.as_str())
     })
+}
+
+fn effective_resolution_kind(idx: &GenerationEdges, id: u32) -> ResolutionKind {
+    idx.resolution_label(id)
+        .and_then(ResolutionKind::from_label)
+        .unwrap_or_else(|| idx.resolution(id).kind)
+}
+
+/// Whether edge `id` in `idx` is a confirmed reaching symbol edge, matching
+/// `devmap-analyze`'s `called_and_ambiguous_symbols` and `is_reaching_edge`.
+/// Excludes structural edges (`Contains`, `Defines`, `MemberOf`, `Imports`),
+/// `Unresolved` edges, and unproven candidate sets (`AmbiguousGlobal`,
+/// `LanguageServerDispatch`, and multi-candidate `Dispatch`).
+fn is_confirmed_reaching_edge(idx: &GenerationEdges, id: u32) -> bool {
+    if matches!(
+        idx.kind(id),
+        devmap_extract::model::EdgeKind::Contains
+            | devmap_extract::model::EdgeKind::Defines
+            | devmap_extract::model::EdgeKind::MemberOf
+            | devmap_extract::model::EdgeKind::Imports
+    ) {
+        return false;
+    }
+    match effective_resolution_kind(idx, id) {
+        ResolutionKind::AmbiguousGlobal
+        | ResolutionKind::LanguageServerDispatch
+        | ResolutionKind::Unresolved => false,
+        ResolutionKind::Dispatch => {
+            let src = idx.source_symbol(id);
+            let tail = bare_tail(idx.target_symbol(id));
+            let same_tail_dispatch_count = idx
+                .from_source_symbol(src)
+                .iter()
+                .filter(|&&oid| {
+                    effective_resolution_kind(idx, oid) == ResolutionKind::Dispatch
+                        && bare_tail(idx.target_symbol(oid)) == tail
+                })
+                .count();
+            same_tail_dispatch_count <= 1
+        }
+        ResolutionKind::SameFile
+        | ResolutionKind::SamePackage
+        | ResolutionKind::ImportScoped
+        | ResolutionKind::ReceiverType
+        | ResolutionKind::LanguageServer
+        | ResolutionKind::UniqueGlobal
+        | ResolutionKind::Structural => true,
+    }
+}
+
+/// Whether edge `id` in `idx` is an unproven candidate-set symbol edge (such as
+/// `AmbiguousGlobal`, `LanguageServerDispatch`, or multi-candidate `Dispatch`).
+fn is_unproven_symbol_edge(idx: &GenerationEdges, id: u32) -> bool {
+    if matches!(
+        idx.kind(id),
+        devmap_extract::model::EdgeKind::Contains
+            | devmap_extract::model::EdgeKind::Defines
+            | devmap_extract::model::EdgeKind::MemberOf
+            | devmap_extract::model::EdgeKind::Imports
+    ) {
+        return false;
+    }
+    effective_resolution_kind(idx, id) != ResolutionKind::Unresolved
+        && !is_confirmed_reaching_edge(idx, id)
+}
+
+fn has_confirmed_inbound_edge(
+    idx: &GenerationEdges,
+    file_path: &str,
+    qn: &str,
+    symbol_name: &str,
+    bare_name: Option<&str>,
+    allow_self_call: bool,
+) -> bool {
+    let matches_edge = |id: u32| {
+        idx.target_file(id) == file_path
+            && is_confirmed_reaching_edge(idx, id)
+            && (allow_self_call
+                || (idx.source_symbol(id) != qn && idx.source_symbol(id) != symbol_name))
+    };
+    if idx
+        .into_target_symbol(qn)
+        .iter()
+        .any(|&id| matches_edge(id))
+    {
+        return true;
+    }
+    if symbol_name != qn
+        && idx
+            .into_target_symbol(symbol_name)
+            .iter()
+            .any(|&id| matches_edge(id))
+    {
+        return true;
+    }
+    if let Some(bare) = bare_name {
+        if bare != qn
+            && bare != symbol_name
+            && idx
+                .into_target_symbol(bare)
+                .iter()
+                .any(|&id| matches_edge(id))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_ambiguous_inbound_edge(
+    idx: &GenerationEdges,
+    file_path: &str,
+    qn: &str,
+    symbol_name: &str,
+    bare_name: Option<&str>,
+) -> bool {
+    let matches_edge =
+        |id: u32| idx.target_file(id) == file_path && is_unproven_symbol_edge(idx, id);
+    if idx
+        .into_target_symbol(qn)
+        .iter()
+        .any(|&id| matches_edge(id))
+    {
+        return true;
+    }
+    if symbol_name != qn
+        && idx
+            .into_target_symbol(symbol_name)
+            .iter()
+            .any(|&id| matches_edge(id))
+    {
+        return true;
+    }
+    if let Some(bare) = bare_name {
+        if bare != qn
+            && bare != symbol_name
+            && idx
+                .into_target_symbol(bare)
+                .iter()
+                .any(|&id| matches_edge(id))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_heritage_edge(idx: &GenerationEdges, parent_symbol: &str) -> bool {
+    idx.from_source_symbol(parent_symbol).iter().any(|&id| {
+        matches!(
+            idx.kind(id),
+            devmap_extract::model::EdgeKind::Extends | devmap_extract::model::EdgeKind::Implements
+        )
+    })
+}
+
+fn build_local_dead_report(
+    file_path: &str,
+    cand: &devmap_analyze::LocalDeadCandidate,
+    has_ambiguous: bool,
+    base_has_coverage_gap: bool,
+) -> devmap_analyze::DeadSymbolReport {
+    let cap = |confidence: f32| {
+        if base_has_coverage_gap {
+            confidence.min(devmap_analyze::HIGHEST_DEGRADED_CONFIDENCE)
+        } else {
+            confidence
+        }
+    };
+    if has_ambiguous {
+        return devmap_analyze::DeadSymbolReport {
+            symbol_name: cand.symbol_name.clone(),
+            file_path: file_path.to_string(),
+            confidence: cap(0.4),
+            is_exempt: false,
+            exemption_reason: Some("only_ambiguous_callers".to_string()),
+            evidence: Some(devmap_analyze::DeadEvidence::none()),
+        };
+    }
+    if cand.file_is_call_blind {
+        return devmap_analyze::DeadSymbolReport {
+            symbol_name: cand.symbol_name.clone(),
+            file_path: file_path.to_string(),
+            confidence: devmap_analyze::HIGHEST_DEGRADED_CONFIDENCE,
+            is_exempt: false,
+            exemption_reason: Some(devmap_analyze::CALL_BLIND_REASON.to_string()),
+            evidence: None,
+        };
+    }
+    let confidence = cap(0.9);
+    if confidence > devmap_analyze::HIGHEST_DEGRADED_CONFIDENCE
+        && !devmap_analyze::confident_tier_eligible(&cand.language)
+    {
+        let mut reason = devmap_analyze::confident_tier_unproven_reason(&cand.language);
+        if let Some(note) = &cand.own_file_note {
+            reason.push_str("; ");
+            reason.push_str(note);
+        }
+        return devmap_analyze::DeadSymbolReport {
+            symbol_name: cand.symbol_name.clone(),
+            file_path: file_path.to_string(),
+            confidence: devmap_analyze::UNPROVEN_TIER_CONFIDENCE,
+            is_exempt: false,
+            exemption_reason: Some(reason),
+            evidence: Some(devmap_analyze::DeadEvidence::none()),
+        };
+    }
+    let exemption_reason = if base_has_coverage_gap {
+        let mut reason = devmap_analyze::COVERAGE_LOSS_REASON.to_string();
+        if let Some(note) = &cand.own_file_note {
+            reason.push_str("; ");
+            reason.push_str(note);
+        }
+        Some(reason)
+    } else {
+        None
+    };
+    devmap_analyze::DeadSymbolReport {
+        symbol_name: cand.symbol_name.clone(),
+        file_path: file_path.to_string(),
+        confidence,
+        is_exempt: false,
+        exemption_reason,
+        evidence: None,
+    }
 }
 
 fn bare_tail(symbol: &str) -> Option<&str> {
@@ -4501,10 +5128,26 @@ fn merge_generation_edges(
         }
     }
 
-    Ok(
-        GenerationEdges::build(Arc::new(merged), base_index.analysis().cloned())?
-            .with_generation(generation),
-    )
+    let mut builder = devmap_store::edge_index::GenerationEdgesBuilder::with_capacity(merged.len());
+    for edge in &merged {
+        let source_file = builder.intern_file(&edge.source_file);
+        let target_file = builder.intern_file(&edge.target_file);
+        builder.push_ranked(
+            source_file,
+            target_file,
+            &edge.source_symbol,
+            &edge.target_symbol,
+            &edge.edge_kind,
+            f64::from(edge.confidence),
+            edge.resolution.as_deref(),
+        )?;
+    }
+    Ok(builder
+        .finish_with_stored_evidence(
+            base_index.analysis().cloned(),
+            devmap_store::edge_index::EdgeOrder::AsPushed,
+        )?
+        .with_generation(generation))
 }
 
 fn build_overlay_from_delta(
@@ -10857,6 +11500,328 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "ENOTDIR-removed base file must be tombstoned"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[test]
+    fn dead_page_edge_filtering_ignores_structural_unproven_and_cross_file_edges() {
+        let edges = vec![
+            // Structural edges targeting a.py::orphan
+            StoredEdge {
+                source_file: "a.py".into(),
+                target_file: "a.py".into(),
+                source_symbol: "a.py".into(),
+                target_symbol: "a.py::orphan".into(),
+                edge_kind: "Defines".into(),
+                confidence: 1.0,
+                resolution: Some("SameFile".into()),
+            },
+            StoredEdge {
+                source_file: "a.py".into(),
+                target_file: "a.py".into(),
+                source_symbol: "a.py::Cls".into(),
+                target_symbol: "a.py::orphan".into(),
+                edge_kind: "MemberOf".into(),
+                confidence: 1.0,
+                resolution: Some("SameFile".into()),
+            },
+            StoredEdge {
+                source_file: "b.py".into(),
+                target_file: "a.py".into(),
+                source_symbol: "b.py".into(),
+                target_symbol: "a.py::orphan".into(),
+                edge_kind: "Imports".into(),
+                confidence: 1.0,
+                resolution: Some("ImportScoped".into()),
+            },
+            // Unproven / Unresolved edges targeting a.py::orphan
+            StoredEdge {
+                source_file: "b.py".into(),
+                target_file: "a.py".into(),
+                source_symbol: "b.py::caller".into(),
+                target_symbol: "a.py::orphan".into(),
+                edge_kind: "Calls".into(),
+                confidence: 0.3,
+                resolution: Some("AmbiguousGlobal".into()),
+            },
+            StoredEdge {
+                source_file: "b.py".into(),
+                target_file: "a.py".into(),
+                source_symbol: "b.py::caller".into(),
+                target_symbol: "a.py::orphan".into(),
+                edge_kind: "Calls".into(),
+                confidence: 0.3,
+                resolution: Some("Unresolved".into()),
+            },
+            // Cross-file bare-name call targeting b.py, NOT a.py
+            StoredEdge {
+                source_file: "c.py".into(),
+                target_file: "b.py".into(),
+                source_symbol: "c.py::driver".into(),
+                target_symbol: "orphan".into(),
+                edge_kind: "Calls".into(),
+                confidence: 0.9,
+                resolution: Some("UniqueGlobal".into()),
+            },
+        ];
+        let idx = GenerationEdges::build(Arc::new(edges), None).unwrap();
+        assert!(
+            !has_confirmed_inbound_edge(&idx, "a.py", "a.py::orphan", "orphan", None, false),
+            "Defines, MemberOf, Imports, AmbiguousGlobal, Unresolved, and cross-file edges must not suppress a.py::orphan"
+        );
+        assert!(
+            has_confirmed_inbound_edge(&idx, "b.py", "b.py::orphan", "orphan", None, false),
+            "confirmed UniqueGlobal call targeting b.py must suppress b.py::orphan"
+        );
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn dead_page_refills_past_filtered_base_window_without_underfilling() {
+        let mut a_src = String::new();
+        for i in 0..100 {
+            a_src.push_str(&format!("def dead_a_{i:03}():\n    return {i}\n\n"));
+        }
+        let mut z_src = String::new();
+        for i in 0..20 {
+            z_src.push_str(&format!("def dead_z_{i:03}():\n    return {i}\n\n"));
+        }
+        let (root, _anchor, lane) = lane_over(
+            "dead-refill-paging",
+            &[("src/a.py", a_src.as_str()), ("src/z.py", z_src.as_str())],
+        );
+        // Deleting src/a.py wipes out the entire first base SQL window.
+        fs::remove_file(lane.join("src/a.py")).unwrap();
+        a3_sync(&lane);
+
+        let stacked = StackedStore::open(&lane).unwrap();
+        let engine =
+            crate::StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+
+        // Tight budget: 5 rows (5 * 30 = 150 tokens). Must refill from src/z.py
+        // instead of underfilling while reporting truncated: true.
+        let tight = engine.dead_symbols(150).unwrap();
+        assert_eq!(tight.shown, 5, "tight page must be full: {tight:?}");
+        assert!(tight.truncated, "20 survivors > 5 shown must be truncated");
+        assert_eq!(tight.shown + tight.hidden, tight.total);
+        assert!(
+            tight.items.iter().all(|r| r.file_path == "src/z.py"),
+            "all surviving rows must come from src/z.py"
+        );
+
+        // Large budget: all 20 surviving rows fit; truncated must be false.
+        let full = engine.dead_symbols(4000).unwrap();
+        assert_eq!(full.shown, 20, "all 20 surviving rows must be returned");
+        assert_eq!(full.total, 20);
+        assert_eq!(full.hidden, 0);
+        assert!(
+            !full.truncated,
+            "exact exhausted page must not be truncated"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn dead_page_evaluates_newly_dead_modified_and_orphaned_base_symbols() {
+        let (root, _anchor, lane) = lane_over(
+            "dead-local-liveness-deltas",
+            &[
+                ("src/lib.py", "def helper():\n    return 1\n"),
+                ("src/caller.py", "def run():\n    return helper()\n"),
+            ],
+        );
+        // Edit src/caller.py so it stops calling helper() and adds a newly dead function.
+        fs::write(
+            lane.join("src/caller.py"),
+            "def run():\n    return 0\n\ndef brand_new_dead():\n    return 42\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+
+        let stacked = StackedStore::open(&lane).unwrap();
+        let engine =
+            crate::StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+        let answer = engine.dead_symbols(4000).unwrap();
+        let dead_set: BTreeSet<(String, String)> = answer
+            .items
+            .iter()
+            .map(|r| (r.file_path.clone(), r.symbol_name.clone()))
+            .collect();
+        assert!(
+            dead_set.contains(&("src/lib.py".to_string(), "helper".to_string())),
+            "orphaned base symbol helper must appear as newly dead: {dead_set:?}"
+        );
+        assert!(
+            dead_set.contains(&("src/caller.py".to_string(), "brand_new_dead".to_string())),
+            "newly dead symbol in modified file must appear: {dead_set:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn dead_clusters_retains_valid_base_clusters_and_drops_invalidated_ones() {
+        let (root, _anchor, lane) = lane_over(
+            "dead-clusters-incremental",
+            &[
+                (
+                    "src/cyc_keep.py",
+                    "def keep_a():\n    return keep_b()\n\ndef keep_b():\n    return keep_a()\n",
+                ),
+                (
+                    "src/cyc_drop.py",
+                    "def drop_a():\n    return drop_b()\n\ndef drop_b():\n    return drop_a()\n",
+                ),
+                ("src/other.py", "def unrelated():\n    return 1\n"),
+            ],
+        );
+
+        // 1. Unrelated edit in src/other.py: both base clusters stay visible.
+        fs::write(
+            lane.join("src/other.py"),
+            "def unrelated():\n    return 2\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+        {
+            let stacked = StackedStore::open(&lane).unwrap();
+            let engine =
+                crate::StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+            let answer = engine.dead_symbols(4000).unwrap();
+            let clusters = answer
+                .dead_clusters
+                .as_ref()
+                .expect("valid base clusters must remain visible on dirty lane");
+            let joined = format!("{clusters:?}");
+            assert!(
+                joined.contains("keep_a"),
+                "keep cluster must survive: {joined}"
+            );
+            assert!(
+                joined.contains("drop_a"),
+                "drop cluster must survive: {joined}"
+            );
+            assert!(
+                answer.dead_clusters_incomplete.as_deref().is_some_and(|r| r
+                    .contains("newly formed cycles")
+                    && r.contains("src/other.py")),
+                "must disclose that newly formed cycles require rebuild: {:?}",
+                answer.dead_clusters_incomplete
+            );
+        }
+
+        // 2. Delta adds a confirmed external caller into drop_a: drop cluster is removed, keep remains.
+        fs::write(
+            lane.join("src/other.py"),
+            "from src.cyc_drop import drop_a\n\ndef unrelated():\n    return drop_a()\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+        {
+            let stacked = StackedStore::open(&lane).unwrap();
+            let engine =
+                crate::StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+            let answer = engine.dead_symbols(4000).unwrap();
+            let clusters = answer
+                .dead_clusters
+                .as_ref()
+                .expect("untouched base cluster must remain visible");
+            let joined = format!("{clusters:?}");
+            assert!(
+                joined.contains("keep_a"),
+                "keep cluster must still survive: {joined}"
+            );
+            assert!(
+                !joined.contains("drop_a"),
+                "resurrected drop cluster must be filtered out: {joined}"
+            );
+        }
+
+        // 3. Delta deletes src/cyc_keep.py: keep cluster is removed too.
+        fs::remove_file(lane.join("src/cyc_keep.py")).unwrap();
+        a3_sync(&lane);
+        {
+            let stacked = StackedStore::open(&lane).unwrap();
+            let engine =
+                crate::StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+            let answer = engine.dead_symbols(4000).unwrap();
+            let clusters = answer.dead_clusters.as_deref().unwrap_or(&[]);
+            assert!(
+                clusters.is_empty(),
+                "deleted cluster must be removed: {clusters:?}"
+            );
+        }
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn clones_unsigned_symbols_matches_cold_store_after_modify_and_delete() {
+        let dup_body = "    x = a + 1\n    y = x * 2\n    z = y - 3\n    return z + a\n";
+        let (root, _anchor, lane) = lane_over(
+            "clones-unsigned-parity",
+            &[
+                (
+                    "src/a.py",
+                    &format!("CONST_A = 1\n\ndef fn_a(a):\n{dup_body}"),
+                ),
+                (
+                    "src/b.py",
+                    &format!("CONST_B = 2\n\ndef fn_b(a):\n{dup_body}"),
+                ),
+                ("src/c.py", "CONST_C = 3\n\ndef tiny():\n    return 1\n"),
+            ],
+        );
+
+        // Modify src/a.py and delete src/c.py.
+        fs::write(
+            lane.join("src/a.py"),
+            format!("CONST_A = 10\nEXTRA = 20\n\ndef fn_a(a):\n{dup_body}"),
+        )
+        .unwrap();
+        fs::remove_file(lane.join("src/c.py")).unwrap();
+        a3_sync(&lane);
+
+        let stacked = StackedStore::open(&lane).unwrap();
+        let stacked_eng =
+            crate::StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+        let stacked_report = stacked_eng.clones(4000, None, 0, None).unwrap();
+
+        // Build a cold flat store over the exact same working tree.
+        let mut exts = Vec::new();
+        for rel in ["src/a.py", "src/b.py"] {
+            let src = fs::read_to_string(lane.join(rel)).unwrap();
+            exts.push(devmap_extract::extract_file(rel, &src));
+        }
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let resolution = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &resolution);
+        let cold_store = Store::open_in_memory().unwrap();
+        cold_store
+            .save_generation_with_opts(
+                &exts,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+            )
+            .unwrap();
+        let cold_eng = crate::StoreQueryEngine::new(&cold_store);
+        let cold_report = cold_eng.clones(4000, None, 0, None).unwrap();
+
+        assert_eq!(
+            stacked_report.unsigned_symbols, cold_report.unsigned_symbols,
+            "stacked unsigned_symbols must match cold flat store after modify and delete"
+        );
+        assert_eq!(
+            stacked_report.signed_symbols, cold_report.signed_symbols,
+            "stacked signed_symbols must match cold flat store after modify and delete"
         );
 
         let _ = remove_readonly_tree(&root);

@@ -16,7 +16,7 @@ use devmap_extract::model::{Extraction, SymbolKind};
 use rusqlite::types::ToSql;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter, Connection, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
@@ -1574,9 +1574,56 @@ impl Store {
     /// Ordering is unchanged. The old query sorted by `is_exempt` first, so
     /// filtering on it makes that key constant and leaves the surviving rows in
     /// exactly the order they already had.
+    /// Fetch a ranked slice of non-exempt dead-symbol rows for a pinned
+    /// generation starting at `offset`.
+    pub fn dead_symbols_slice(
+        &self,
+        generation: u32,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DeadSymbolReport>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        Self::dead_symbols_slice_in(&conn, generation, offset, limit)
+    }
+
+    /// Distinct `source_file` values in `generation_unresolved` that record an
+    /// unresolved call naming `callee_name` in `generation`. Backed by
+    /// `idx_generation_unresolved_callee(generation_id, callee_name)`.
+    pub fn unresolved_call_source_files_for_callee(
+        &self,
+        generation: u32,
+        callee_name: &str,
+    ) -> Result<Vec<String>> {
+        if callee_name.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT source_file
+             FROM generation_unresolved
+             WHERE generation_id = ?1 AND callee_name = ?2",
+        )?;
+        let rows = stmt.query_map(params![generation, callee_name], |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.collect()
+    }
+
     fn dead_symbols_page_in(
         snapshot: &Connection,
         gen: u32,
+        limit: usize,
+    ) -> Result<Vec<DeadSymbolReport>> {
+        Self::dead_symbols_slice_in(snapshot, gen, 0, limit)
+    }
+
+    fn dead_symbols_slice_in(
+        snapshot: &Connection,
+        gen: u32,
+        offset: usize,
         limit: usize,
     ) -> Result<Vec<DeadSymbolReport>> {
         let mut stmt = snapshot.prepare(
@@ -1585,10 +1632,14 @@ impl Store {
              FROM generation_dead_symbols
              WHERE generation_id = ?1 AND is_exempt = 0
              ORDER BY confidence DESC, file_path, symbol_name, ordinal
-             LIMIT ?2",
+             LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt.query_map(
-            params![gen, i64::try_from(limit).unwrap_or(i64::MAX)],
+            params![
+                gen,
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                i64::try_from(offset).unwrap_or(i64::MAX),
+            ],
             |row| {
                 Ok(DeadSymbolReport {
                     symbol_name: row.get(0)?,
@@ -1690,9 +1741,26 @@ impl Store {
     /// rows to their payloads' symbols: a range scan of `payload_nodes` per
     /// file, in the order the symbols were written.
     pub fn latest_clone_candidates(&self) -> Result<(Vec<CloneCandidate>, usize)> {
+        let (candidates, unsigned, _) = self.latest_clone_candidates_inner(false)?;
+        Ok((candidates, unsigned))
+    }
+
+    /// Like [`Self::latest_clone_candidates`], also returning per-file unsigned
+    /// symbol counts so stacked overlay queries can subtract base unsigned
+    /// symbols for tombstoned and modified files without schema changes.
+    pub fn latest_clone_candidates_with_unsigned_by_file(
+        &self,
+    ) -> Result<(Vec<CloneCandidate>, usize, HashMap<String, usize>)> {
+        self.latest_clone_candidates_inner(true)
+    }
+
+    fn latest_clone_candidates_inner(
+        &self,
+        track_per_file_unsigned: bool,
+    ) -> Result<(Vec<CloneCandidate>, usize, HashMap<String, usize>)> {
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), 0, HashMap::new()));
         };
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
@@ -1721,12 +1789,16 @@ impl Store {
 
         let mut candidates = Vec::new();
         let mut unsigned = 0usize;
+        let mut unsigned_by_file: HashMap<String, usize> = HashMap::new();
         for row in rows {
             let (path, name, qn, kind, start, end, exact, structural, nodes) = row?;
             // All three or none. A row missing any part carries no usable
             // signature, and half a signature must not be grouped on.
             let (Some(exact), Some(structural), Some(nodes)) = (exact, structural, nodes) else {
                 unsigned += 1;
+                if track_per_file_unsigned {
+                    *unsigned_by_file.entry(path).or_insert(0) += 1;
+                }
                 continue;
             };
             // A kind this binary does not know cannot be grouped: the Type-2
@@ -1734,6 +1806,9 @@ impl Store {
             // uninterpretable one would be a guess.
             let Some(kind) = SymbolKind::from_persisted(&kind) else {
                 unsigned += 1;
+                if track_per_file_unsigned {
+                    *unsigned_by_file.entry(path).or_insert(0) += 1;
+                }
                 continue;
             };
             let (span_start, span_end) = checked_span(&path, &name, start, end)?;
@@ -1750,7 +1825,7 @@ impl Store {
                 nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
             });
         }
-        Ok((candidates, unsigned))
+        Ok((candidates, unsigned, unsigned_by_file))
     }
 
     /// Count dead-symbol rows whose persisted confidence is at least `min`

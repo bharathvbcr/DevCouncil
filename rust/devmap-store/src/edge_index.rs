@@ -1088,6 +1088,22 @@ impl GenerationEdges {
         }
     }
 
+    /// Ids of the edges leaving `file`, ascending.
+    pub fn from_source_file(&self, file: &str) -> &[u32] {
+        match self.text.files.binary_search_by(|f| f.as_ref().cmp(file)) {
+            Ok(rank) => self.by_source_file.run(rank as u32),
+            Err(_) => &self.empty,
+        }
+    }
+
+    /// Ids of the edges entering `file`, ascending.
+    pub fn into_target_file(&self, file: &str) -> &[u32] {
+        match self.text.files.binary_search_by(|f| f.as_ref().cmp(file)) {
+            Ok(rank) => self.by_target_file.run(rank as u32),
+            Err(_) => &self.empty,
+        }
+    }
+
     /// Number of distinct ranked symbols in this generation's edge index.
     pub fn symbol_count(&self) -> usize {
         self.text.symbols.len()

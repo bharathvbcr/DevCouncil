@@ -3685,6 +3685,195 @@ pub fn exempt_symbol_names(
         .collect()
 }
 
+/// A single-file dead-symbol candidate evaluated without whole-corpus
+/// extractions, used by stacked overlay incremental liveness reconciliation.
+#[derive(Debug, Clone)]
+pub struct LocalDeadCandidate {
+    /// Canonical dead-symbol identity (`dead_symbol_identity`, i.e. qualified
+    /// name stripped of `file_path::`).
+    pub symbol_name: String,
+    /// Full qualified name as stored in `ExtractedSymbol::qualified_name`.
+    pub qualified_name: String,
+    /// Bare symbol name (`ExtractedSymbol::name`).
+    pub bare_name: String,
+    /// Parent symbol qualified name, if any.
+    pub parent_symbol: Option<String>,
+    /// Effective code language (`ext.code_language()`).
+    pub language: String,
+    /// Whether the file's language lacks call extraction.
+    pub file_is_call_blind: bool,
+    /// Partial-parse note on the file, if any.
+    pub own_file_note: Option<String>,
+    /// True when the symbol is exported or subject to a corpus-wide exemption
+    /// rule that cannot be decided from `ext` alone.
+    pub may_have_corpus_exemption: bool,
+}
+
+/// Evaluate single-file liveness exemptions for `ext` using the same rules as
+/// [`analyze_liveness_with_coverage`], returning candidates that are not
+/// locally exempt.
+pub fn local_dead_candidates_for_file(ext: &Extraction) -> Vec<LocalDeadCandidate> {
+    let is_parse_failed = matches!(
+        ext.parse_outcome,
+        ParseOutcome::Failed { .. } | ParseOutcome::Fallback { .. } | ParseOutcome::Skipped { .. }
+    );
+    if is_parse_failed || matches!(ext.file_liveness(), FileLiveness::NotCode { .. }) {
+        return Vec::new();
+    }
+
+    let file_wiring: Vec<_> = ext
+        .wiring
+        .iter()
+        .filter(|w| w.target_symbol == ext.file_path)
+        .collect();
+    let exempting_wiring = file_wiring.iter().copied().find(|w| {
+        (w.kind == WiringKind::ScriptEntry
+            && script_entry_exempts_its_symbols(ext.language.as_str()))
+            || matches!(
+                w.kind,
+                WiringKind::Vendored
+                    | WiringKind::TestFile
+                    | WiringKind::Fixture
+                    | WiringKind::GeneratedFile
+                    | WiringKind::StructuralExempt
+                    | WiringKind::FrameworkDecorator
+                    | WiringKind::Launcher
+                    | WiringKind::ReExportPackage
+                    | WiringKind::AllowUnwired
+            )
+    });
+    if exempting_wiring.is_some() {
+        return Vec::new();
+    }
+    let script_callable_claim = file_wiring.iter().copied().find(|w| {
+        w.kind == WiringKind::ScriptEntry && script_entry_exempts_callables(ext.language.as_str())
+    });
+
+    let wired: HashSet<&str> = ext
+        .wiring
+        .iter()
+        .filter(|w| w.target_symbol != ext.file_path)
+        .filter(|w| {
+            matches!(
+                w.kind,
+                WiringKind::RuntimeEntryPoint | WiringKind::StructuralExempt
+            )
+        })
+        .map(|w| w.target_symbol.as_str())
+        .collect();
+    let python_contracts = python_contract_exemptions(ext);
+    let exported_owners: HashSet<&str> = if member_visibility_is_conventional(&ext.language) {
+        ext.symbols
+            .iter()
+            .filter(|sym| sym.is_exported && sym.kind != SymbolKind::File)
+            .map(|sym| sym.qualified_name.as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let go_types = go_type_mentions(std::slice::from_ref(ext));
+    let file_has_heritage = ext.references.iter().any(|reference| {
+        matches!(
+            reference.kind,
+            ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+        )
+    });
+
+    let file_names: BTreeSet<&str> = ext
+        .symbols
+        .iter()
+        .map(|symbol| symbol.qualified_name.as_str())
+        .collect();
+    let mut overlaps_by_identity: HashMap<&str, bool> = HashMap::new();
+    for sym in &ext.symbols {
+        let overlaps = match &ext.parse_outcome {
+            ParseOutcome::Partial { error_ranges, .. } => error_ranges.iter().any(|range| {
+                sym.span.start_byte < range.end_byte && range.start_byte < sym.span.end_byte
+            }),
+            ParseOutcome::Clean
+            | ParseOutcome::Failed { .. }
+            | ParseOutcome::Fallback { .. }
+            | ParseOutcome::Skipped { .. } => false,
+        };
+        let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
+        *overlaps_by_identity.entry(identity).or_default() |= overlaps;
+    }
+
+    let file_is_call_blind = ext.is_call_blind();
+    let own_file_note = charged_partial_note(ext);
+    let language = ext.code_language().to_string();
+    let mut reported: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+
+    for sym in &ext.symbols {
+        if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
+            continue;
+        }
+        let canonical = cfg_canonical(sym.qualified_name.as_str(), &file_names);
+        if canonical != sym.qualified_name.as_str() || !reported.insert(canonical) {
+            continue;
+        }
+        if overlaps_by_identity
+            .get(sym.qualified_name.as_str())
+            .copied()
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if script_callable_claim.is_some() && sym.kind != SymbolKind::Variable {
+            continue;
+        }
+        if wired.contains(sym.qualified_name.as_str())
+            || python_contracts.contains_key(&sym.qualified_name)
+            || sym
+                .parent_symbol
+                .as_deref()
+                .is_some_and(|parent| exported_owners.contains(parent))
+        {
+            continue;
+        }
+        if ext.language == "go"
+            && matches!(
+                sym.kind,
+                SymbolKind::Struct | SymbolKind::Interface | SymbolKind::Class
+            )
+            && go_types
+                .get(&(ext.file_path.as_str(), sym.name.as_str()))
+                .is_some_and(|writers| {
+                    writers.iter().any(|writer| {
+                        *writer != sym.qualified_name
+                            && !writer.starts_with(&format!("{}.", sym.qualified_name))
+                    })
+                })
+        {
+            continue;
+        }
+
+        let may_have_corpus_exemption = sym.is_exported
+            || (ext.language == "go"
+                && matches!(sym.kind, SymbolKind::Method | SymbolKind::Function))
+            || (is_c_family_language(&ext.language) && !is_c_header_path(&ext.file_path))
+            || (ext.language == "swift"
+                && sym.signature.as_deref() == Some(devmap_extract::model::SWIFT_STORED_PROPERTY))
+            || (matches!(ext.language.as_str(), "kotlin" | "java")
+                && sym.kind == SymbolKind::Class)
+            || (file_has_heritage && sym.parent_symbol.is_some());
+
+        out.push(LocalDeadCandidate {
+            symbol_name: dead_symbol_identity(sym, &ext.file_path),
+            qualified_name: sym.qualified_name.clone(),
+            bare_name: sym.name.clone(),
+            parent_symbol: sym.parent_symbol.clone(),
+            language: language.clone(),
+            file_is_call_blind,
+            own_file_note: own_file_note.clone(),
+            may_have_corpus_exemption,
+        });
+    }
+
+    out
+}
+
 /// Dead-symbol findings only.
 ///
 /// Thin delegate over [`analyze_liveness_with_coverage`], kept because callers
