@@ -51,6 +51,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use devmap_query::stacked::{StackedFreshnessStamp, StackedStore};
 use devmap_store::Store;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -60,12 +61,38 @@ use crate::protocol::{
     dispatch, dispatch_with_stacked, validate_request, IpcCommand, IpcRequest, PROTOCOL_VERSION,
 };
 use crate::repo_scope::{
-    canonicalize_path, corrupt_store_message, infer_root_from_store, open_mcp_store_classified,
-    store_for_repo_path, CacheLookup, CorruptContext, DamageKind, DamageMemory, DamageStamp,
-    IdleSweeper, OpenFailure, RepositoryRef, StoreFileIdentity, StoreLru, StoreOrigin,
-    DAMAGE_MEMORY_TTL, STORE_IDLE_SWEEP,
+    canonicalize_path, corrupt_store_message, infer_root_from_store, open_lane_for_call,
+    open_mcp_store_classified, store_for_repo_path, CacheLookup, Clock, CorruptContext, DamageKind,
+    DamageMemory, DamageStamp, IdleSweeper, OpenFailure, RepositoryRef, StackedCacheLookup,
+    StoreFileIdentity, StoreLru, StoreOrigin, DAMAGE_MEMORY_TTL, STORE_IDLE_SWEEP,
 };
 use crate::root_resolve::{file_uri_to_path, roots_with_stores, RootResolveInput, MAX_ROOTS};
+
+/// What [`StoreSlot::open_target_for_call`] resolved for one MCP tool call:
+/// either a plain store or a cached stacked worktree lane.
+pub enum OpenedTarget {
+    Plain(Arc<Store>),
+    Stacked(Arc<StackedStore>),
+}
+
+impl OpenedTarget {
+    /// Underlying `Store` handle: the plain store itself, or the shared
+    /// immutable base snapshot of a stacked lane.
+    pub fn base_store_arc(&self) -> Arc<Store> {
+        match self {
+            OpenedTarget::Plain(store) => Arc::clone(store),
+            OpenedTarget::Stacked(stacked) => stacked.base_store_arc(),
+        }
+    }
+
+    /// The cached stacked lane when this target is a stacked worktree.
+    pub fn as_stacked(&self) -> Option<&Arc<StackedStore>> {
+        match self {
+            OpenedTarget::Stacked(stacked) => Some(stacked),
+            OpenedTarget::Plain(_) => None,
+        }
+    }
+}
 
 /// How this slot decides which store file to open.
 #[derive(Debug)]
@@ -258,6 +285,15 @@ untracked registry lists, or call through an unpinned server.",
     /// Serve `tool_set` instead of every tool.
     pub fn with_tool_set(mut self, tool_set: ToolSet) -> Self {
         self.tool_set = tool_set;
+        self
+    }
+
+    /// Inject a clock for idle-TTL and damage-memory expiry (used by tests to
+    /// exercise eviction past [`crate::repo_scope::STORE_IDLE_TTL`] without
+    /// sleeping).
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.opened = Arc::new(Mutex::new(StoreLru::with_clock(Arc::clone(&clock))));
+        self.damaged = Mutex::new(DamageMemory::with_clock(clock));
         self
     }
 
@@ -711,13 +747,15 @@ with an absolute repository path."
                 return Err(failure.message);
             }
         };
-        let mut cache = crate::lock_recover(&self.opened);
-        cache.insert(
-            key.clone(),
-            Arc::clone(&store),
-            StoreOrigin::Opened(identity),
-        );
-        drop(cache);
+        let evicted = {
+            let mut cache = crate::lock_recover(&self.opened);
+            cache.insert(
+                key.clone(),
+                Arc::clone(&store),
+                StoreOrigin::Opened(identity),
+            )
+        };
+        drop(evicted);
         self.remember_alias(store_path, &key);
         self.sweeper
             .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));
@@ -853,26 +891,160 @@ with an absolute repository path."
             || cache.holds_caller_owned(store_path)
     }
 
+    /// Forget any cached stacked lane for `attr_root`, dropping it outside the
+    /// cache lock.
+    fn evict_lane(&self, attr_root: &Path) {
+        let wt_canon = canonicalize_path(attr_root);
+        let evicted = {
+            let mut cache = crate::lock_recover(&self.opened);
+            let mut evicted = cache.evict_stacked(&wt_canon);
+            if wt_canon != attr_root {
+                evicted.extend(cache.evict_stacked(attr_root));
+            }
+            evicted
+        };
+        drop(evicted);
+    }
+
+    /// Open or reuse the cached [`StackedStore`] for `attr_root` if the
+    /// worktree holds a `stack_lease.json`.
+    ///
+    /// * Refuses with the exact recovery error if `store_path` exists beside
+    ///   `stack_lease.json`, evicting any stale cached lane.
+    /// * Evicts and falls back to `Ok(None)` (plain store) if
+    ///   `stack_lease.json` is absent, keeping `refuse_legacy_base_store_ref`
+    ///   intact.
+    /// * On unchanged `StackedFreshnessStamp`, returns the cached
+    ///   `Arc<StackedStore>` in `O(1)` without reopening SQLite files.
+    /// * On delta-only changes, reloads only `delta.sqlite` and
+    ///   `WorktreeOverlay` over the cached immutable `Arc<Store>` base.
+    /// * On lease, `base.sqlite`, or `base.sqlite.csr` changes, evicts and
+    ///   performs a full sealed reopen with `MCP_READER_MEMORY`.
+    fn open_lane_cached(&self, attr_root: &Path) -> Result<Option<Arc<StackedStore>>, String> {
+        let wt_canon = canonicalize_path(attr_root);
+        if !devmap_extract::paths::stack_lease_path(&wt_canon).is_file() {
+            self.evict_lane(&wt_canon);
+            devmap_query::stacked::refuse_legacy_base_store_ref(&wt_canon)
+                .map_err(|err| err.to_string())?;
+            return Ok(None);
+        }
+        if devmap_extract::paths::store_path(&wt_canon).is_file() {
+            self.evict_lane(&wt_canon);
+            return Err(format!(
+                "{} has its own store beside a stale stack lease (an interrupted materialize); \
+                 run `devmap seed --sync-delta` there to retire the lease",
+                wt_canon.display()
+            ));
+        }
+
+        let format_lane_error = |error: anyhow::Error| -> String {
+            let named = name_lane_damage(&wt_canon, error);
+            if let Some(lane) = named.downcast_ref::<LaneDamage>() {
+                format!("{lane} (raw: {named:#})")
+            } else {
+                format!("{named:#}")
+            }
+        };
+
+        // Capture the freshness stamp BEFORE any open so a concurrent write
+        // during open is detected on the next call rather than cached as fresh.
+        let stamp = StackedFreshnessStamp::capture(&wt_canon);
+        if let Some(current_stamp) = stamp {
+            let (idle, lookup) = {
+                let mut cache = crate::lock_recover(&self.opened);
+                let idle = cache.evict_idle();
+                let lookup = cache.get_stacked(&wt_canon, current_stamp);
+                (idle, lookup)
+            };
+            drop(idle);
+            match lookup {
+                StackedCacheLookup::Hit(stacked) => {
+                    if !stacked.is_poisoned() {
+                        return Ok(Some(stacked));
+                    }
+                    self.evict_lane(&wt_canon);
+                    drop(stacked);
+                }
+                StackedCacheLookup::DeltaStale(prev) => {
+                    if !prev.base_store().is_poisoned() {
+                        let refreshed = StackedStore::open_with_shared_base(
+                            &prev,
+                            devmap_store::delta::DEFAULT_READ_WAIT,
+                        );
+                        match refreshed {
+                            Ok(stacked) => {
+                                let arc = Arc::new(stacked);
+                                let evicted = {
+                                    let mut cache = crate::lock_recover(&self.opened);
+                                    cache.insert_stacked(
+                                        wt_canon.clone(),
+                                        Arc::clone(&arc),
+                                        current_stamp,
+                                    )
+                                };
+                                drop(prev);
+                                drop(evicted);
+                                self.sweeper.get_or_init(|| {
+                                    IdleSweeper::start(
+                                        Arc::downgrade(&self.opened),
+                                        STORE_IDLE_SWEEP,
+                                    )
+                                });
+                                return Ok(Some(arc));
+                            }
+                            Err(err) => {
+                                drop(prev);
+                                return Err(format_lane_error(err));
+                            }
+                        }
+                    }
+                    drop(prev);
+                }
+                StackedCacheLookup::BaseStale(evicted) => {
+                    drop(evicted);
+                }
+                StackedCacheLookup::Miss => {}
+            }
+        } else {
+            self.evict_lane(&wt_canon);
+        }
+
+        let Some(stacked) = open_lane_for_call(&wt_canon).map_err(format_lane_error)? else {
+            self.evict_lane(&wt_canon);
+            return Ok(None);
+        };
+        let arc = Arc::new(stacked);
+        if let Some(current_stamp) = stamp {
+            let evicted = {
+                let mut cache = crate::lock_recover(&self.opened);
+                cache.insert_stacked(wt_canon, Arc::clone(&arc), current_stamp)
+            };
+            drop(evicted);
+            self.sweeper
+                .get_or_init(|| IdleSweeper::start(Arc::downgrade(&self.opened), STORE_IDLE_SWEEP));
+        }
+        Ok(Some(arc))
+    }
+
     /// Replace the cached connection for the candidate's path with it.
     fn adopt(&self, candidate: Candidate) {
         let replaced = {
             let mut cache = crate::lock_recover(&self.opened);
-            let replaced = cache.evict_opened(&candidate.key);
-            cache.insert(
+            let mut replaced = cache.evict_opened(&candidate.key);
+            replaced.extend(cache.insert(
                 candidate.key,
                 candidate.store,
                 StoreOrigin::Opened(candidate.identity),
-            );
+            ));
             replaced
         };
         drop(replaced);
     }
 
-    /// Open the store this call should read, honouring optional `repo_path`.
-    pub fn open_for_call(
+    fn resolve_attribution_for_call(
         &self,
         repo_path: Option<&str>,
-    ) -> Result<(Arc<Store>, RepositoryRef), String> {
+    ) -> Result<RepositoryRef, String> {
         if let Some(raw) = repo_path {
             let requested_root = crate::root_resolve::validate_repo_path(raw)?;
             if let Some(pin) = self.explicit_root() {
@@ -892,14 +1064,55 @@ and select with repo_path.",
                     ));
                 }
             }
-            let attr = store_for_repo_path(raw)?;
-            let store = self.cache_open(&attr.store)?;
-            return Ok((store, attr));
+            match store_for_repo_path(raw) {
+                Ok(attr) => return Ok(attr),
+                Err(err) => {
+                    if !devmap_extract::paths::stack_lease_path(&requested_root).is_file() {
+                        self.evict_lane(&requested_root);
+                    }
+                    return Err(err);
+                }
+            }
         }
         let resolved = self.resolve_path()?;
-        let attr = self.attribution_for_resolved(&resolved);
-        let store = self.cache_open(&resolved)?;
-        Ok((store, attr))
+        Ok(self.attribution_for_resolved(&resolved))
+    }
+
+    /// Open the plain store or cached stacked lane this call should read,
+    /// honouring optional `repo_path`.
+    pub fn open_target_for_call(
+        &self,
+        repo_path: Option<&str>,
+    ) -> Result<(OpenedTarget, RepositoryRef), String> {
+        let attr = self.resolve_attribution_for_call(repo_path)?;
+        if !self.holds_caller_owned(&attr.store) {
+            if let Some(stacked) = self.open_lane_cached(&attr.root)? {
+                return Ok((OpenedTarget::Stacked(stacked), attr));
+            }
+        }
+        let store = self.cache_open(&attr.store)?;
+        Ok((OpenedTarget::Plain(store), attr))
+    }
+
+    /// Open the store this call should read, honouring optional `repo_path`.
+    ///
+    /// For a stacked worktree, returns the cached lane's shared `Arc<Store>`
+    /// base without opening a duplicate `base.sqlite` handle in `StoreLru`.
+    pub fn open_for_call(
+        &self,
+        repo_path: Option<&str>,
+    ) -> Result<(Arc<Store>, RepositoryRef), String> {
+        let (target, attr) = self.open_target_for_call(repo_path)?;
+        Ok((target.base_store_arc(), attr))
+    }
+
+    fn reopen_target(&self, db_path: &Path, attr_root: &Path) -> Result<OpenedTarget, String> {
+        if !self.holds_caller_owned(db_path) {
+            if let Some(stacked) = self.open_lane_cached(attr_root)? {
+                return Ok(OpenedTarget::Stacked(stacked));
+            }
+        }
+        self.reopen(db_path).map(OpenedTarget::Plain)
     }
 
     /// The store, or the reason there isn't one.
@@ -3582,11 +3795,22 @@ async fn call_tool(
     // a retryable condition rather than a permanent one.
     // `repo_path` is honoured before the slot's MCP-root resolve, and a miss
     // is a tool error naming that path — never a fallback to another repository.
-    let (engine, attribution) = match store.open_for_call(repo_path.as_deref()) {
-        Ok(opened) => opened,
-        Err(reason) => {
-            log_err(&PathBuf::new(), &reason);
-            return Ok(tool_error(reason));
+    let is_workspace = crate::workspace_tools::is_workspace_command(&request.command);
+    let (target, attribution) = if is_workspace {
+        match store.resolve_attribution_for_call(repo_path.as_deref()) {
+            Ok(attribution) => (None, attribution),
+            Err(reason) => {
+                log_err(&PathBuf::new(), &reason);
+                return Ok(tool_error(reason));
+            }
+        }
+    } else {
+        match store.open_target_for_call(repo_path.as_deref()) {
+            Ok((opened, attribution)) => (Some(opened), attribution),
+            Err(reason) => {
+                log_err(&PathBuf::new(), &reason);
+                return Ok(tool_error(reason));
+            }
         }
     };
     let db_path = attribution.store.clone();
@@ -3597,14 +3821,26 @@ async fn call_tool(
     // Dropping a blocking task's handle only detaches it; the flag is the only
     // thing that actually stops the traversal.
     let attr_root = attribution.root.clone();
-    let mut outcome = run_dispatch(
-        engine,
-        attr_root.clone(),
-        request,
-        &cancel,
-        CALL_TIMEOUT.saturating_sub(started.elapsed()),
-    )
-    .await;
+    let mut outcome = match target {
+        Some(opened) => {
+            run_dispatch(
+                opened,
+                attr_root.clone(),
+                request,
+                &cancel,
+                CALL_TIMEOUT.saturating_sub(started.elapsed()),
+            )
+            .await
+        }
+        None => {
+            let worker_cancel = cancel.clone();
+            let ws_root = attr_root.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                crate::workspace_tools::answer(&ws_root, &request.command, &worker_cancel)
+            });
+            tokio::time::timeout(CALL_TIMEOUT.saturating_sub(started.elapsed()), handle).await
+        }
+    };
 
     // The one seam every tool call passes through. A query that reports
     // `SQLITE_CORRUPT` on a cached connection is never answered from that
@@ -3619,7 +3855,7 @@ async fn call_tool(
                 store,
                 first,
                 &db_path,
-                attr_root,
+                attr_root.clone(),
                 (&name, params.get("arguments")),
                 &cancel,
                 started,
@@ -3631,7 +3867,7 @@ async fn call_tool(
                 store,
                 first,
                 &db_path,
-                attr_root,
+                attr_root.clone(),
                 (&name, params.get("arguments")),
                 &cancel,
                 started,
@@ -3677,6 +3913,7 @@ async fn call_tool(
         Ok(Err(join)) => {
             if join.is_panic() {
                 store.evict_cached(&db_path);
+                store.evict_lane(&attr_root);
             }
             Err(RpcError::new(
                 codes::INTERNAL_ERROR,
@@ -3799,6 +4036,7 @@ async fn recover_from_damage(
 ) -> DispatchOutcome {
     let report = |message: String| -> DispatchOutcome { Ok(Ok(Err(anyhow::anyhow!(message)))) };
     if let Some(lane) = first.downcast_ref::<LaneDamage>() {
+        slot.evict_lane(&attr_root);
         return report(format!("{lane} (raw: {first:#})"));
     }
     let stamp_before = StoreSlot::damage_stamp(db_path);
@@ -3840,8 +4078,8 @@ async fn recover_from_damage(
         Err(err) => return report(err.message().to_string()),
     };
     let again = run_dispatch(
-        engine,
-        attr_root,
+        OpenedTarget::Plain(engine),
+        attr_root.clone(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -3853,6 +4091,7 @@ async fn recover_from_damage(
     match again {
         Ok(Ok(Err(second))) if Store::is_database_corrupt(&second) => {
             if let Some(lane) = second.downcast_ref::<LaneDamage>() {
+                slot.evict_lane(&attr_root);
                 return report(format!("{lane} (raw: {second:#})"));
             }
             slot.evict_cached(db_path);
@@ -3870,17 +4109,21 @@ async fn recover_from_damage(
 }
 
 fn is_store_mutex_poisoned(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string().contains("store mutex poisoned"))
+    error.chain().any(|cause| {
+        let text = cause.to_string();
+        text.contains("store mutex poisoned")
+            || text.contains("delta store mutex poisoned")
+            || text.contains("StackedStore merged_edges mutex poisoned")
+    })
 }
 
 /// A query met a poisoned SQLite connection mutex on a cached store handle.
 ///
 /// Unlike on-disk corruption, mutex poison belongs solely to the in-memory
-/// `Store` instance whose thread unwound while holding `conn`. Evict the
-/// poisoned entry (unless caller-owned), reopen a fresh connection, and retry
-/// the query once without recording `DamageMemory` against the file.
+/// `Store` or `StackedStore` instance whose thread unwound while holding a
+/// mutex. Evict the poisoned entry (unless caller-owned), reopen a fresh
+/// connection, and retry the query once without recording `DamageMemory`
+/// against the file.
 async fn recover_from_poison(
     slot: &StoreSlot,
     first: anyhow::Error,
@@ -3893,8 +4136,9 @@ async fn recover_from_poison(
     if matches!(slot.evict_cached(db_path), Eviction::CallerOwned) {
         return Ok(Ok(Err(first)));
     }
-    let engine = match slot.reopen(db_path) {
-        Ok(engine) => engine,
+    slot.evict_lane(&attr_root);
+    let target = match slot.reopen_target(db_path, &attr_root) {
+        Ok(target) => target,
         Err(reason) => {
             return Ok(Ok(Err(anyhow::anyhow!(
                 "{reason} (the first failure on this call was: {first:#})"
@@ -3906,7 +4150,7 @@ async fn recover_from_poison(
         Err(err) => return Ok(Ok(Err(anyhow::anyhow!(err.message().to_string())))),
     };
     run_dispatch(
-        engine,
+        target,
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -3985,7 +4229,7 @@ async fn recover_from_full_text_damage(
         Err(err) => return report(err.message().to_string()),
     };
     let again = run_dispatch(
-        Arc::clone(&candidate.store),
+        OpenedTarget::Plain(Arc::clone(&candidate.store)),
         attr_root,
         IpcRequest {
             version: PROTOCOL_VERSION,
@@ -4032,7 +4276,7 @@ type DispatchOutcome =
 /// The cancel flag is what stops the traversal when the budget runs out;
 /// dropping a blocking task's handle only detaches it.
 async fn run_dispatch(
-    engine: Arc<Store>,
+    target: OpenedTarget,
     attr_root: PathBuf,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
@@ -4041,33 +4285,26 @@ async fn run_dispatch(
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
     let handle = tokio::task::spawn_blocking(move || {
-        dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
+        dispatch_target(target, &attr_root, request, &worker_cancel, &unapplied)
     });
     tokio::time::timeout(budget, handle).await
 }
 
-fn dispatch_with_stacked_overlay(
-    engine: &Store,
+fn dispatch_target(
+    target: OpenedTarget,
     attr_root: &Path,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
 ) -> anyhow::Result<Value> {
-    // The lane opens its own base and delta, never the cached `engine`, and the
-    // open reads both files: damage met there (a corrupt delta fails the open)
-    // is attributed like damage met later, so the open is inside the naming.
-    // Answered from the call's own repository, before any lane: a lane's base
-    // store belongs to another worktree, and the registry is this one's.
     if crate::workspace_tools::is_workspace_command(&request.command) {
         return crate::workspace_tools::answer(attr_root, &request.command, cancel);
     }
-    let stacked = match crate::repo_scope::open_lane_for_call(attr_root) {
-        Ok(Some(stacked)) => stacked,
-        Ok(None) => return dispatch(engine, request, cancel, unapplied),
-        Err(error) => return Err(name_lane_damage(attr_root, error)),
-    };
-    lane_answer(&stacked, request, cancel, unapplied)
-        .map_err(|error| name_lane_damage(attr_root, error))
+    match target {
+        OpenedTarget::Plain(engine) => dispatch(&engine, request, cancel, unapplied),
+        OpenedTarget::Stacked(stacked) => lane_answer(&stacked, request, cancel, unapplied)
+            .map_err(|error| name_lane_damage(attr_root, error)),
+    }
 }
 
 fn lane_answer(

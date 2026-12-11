@@ -174,6 +174,13 @@ pub enum StoreOrigin {
     CallerOwned,
 }
 
+/// An entry held by [`StoreLru`], returned to the caller so closing SQLite
+/// connections and freeing edge indexes always happens outside the cache lock.
+pub enum CachedHandle {
+    Plain(Arc<Store>),
+    Stacked(Arc<devmap_query::stacked::StackedStore>),
+}
+
 /// What a cache lookup found.
 pub enum CacheLookup {
     /// The cached store, still the file at its path.
@@ -185,14 +192,51 @@ pub enum CacheLookup {
     Miss,
 }
 
+/// What a stacked-lane cache lookup found.
+pub enum StackedCacheLookup {
+    /// Lease, base, CSR, delta, and sidecars all match: serve directly in O(1).
+    Hit(Arc<devmap_query::stacked::StackedStore>),
+    /// Lease, base, and CSR match, but `delta.sqlite` (or its sidecar) changed.
+    /// The stale entry has been removed and is returned so the caller can
+    /// reload only delta over its shared `Arc<Store>` base and drop it outside
+    /// the cache lock.
+    DeltaStale(Arc<devmap_query::stacked::StackedStore>),
+    /// Lease, `base.sqlite`, or `base.sqlite.csr` changed. The stale entry has
+    /// been removed and is returned so the caller drops it outside the cache
+    /// lock before performing a full sealed reopen.
+    BaseStale(Arc<devmap_query::stacked::StackedStore>),
+    /// No cached stacked lane for this worktree.
+    Miss,
+}
+
+enum LruKind {
+    Plain {
+        store: Arc<Store>,
+        origin: StoreOrigin,
+    },
+    Stacked {
+        stacked: Arc<devmap_query::stacked::StackedStore>,
+        stamp: Box<devmap_query::stacked::StackedFreshnessStamp>,
+    },
+}
+
+impl LruKind {
+    fn into_handle(self) -> CachedHandle {
+        match self {
+            LruKind::Plain { store, .. } => CachedHandle::Plain(store),
+            LruKind::Stacked { stacked, .. } => CachedHandle::Stacked(stacked),
+        }
+    }
+}
+
 struct LruEntry {
     key: PathBuf,
-    store: Arc<Store>,
-    origin: StoreOrigin,
+    kind: LruKind,
     last_used: Instant,
 }
 
-/// Bounded LRU of open stores, keyed by canonical store path.
+/// Bounded LRU of open stores and stacked worktree lanes, keyed by canonical
+/// store path (plain) or canonical worktree root (stacked).
 pub struct StoreLru {
     entries: Vec<LruEntry>,
     clock: Clock,
@@ -224,28 +268,51 @@ impl StoreLru {
         self.entries.is_empty()
     }
 
-    /// Take out the store this cache opened under `key`. A caller-owned store
-    /// is never taken: it may exist nowhere else, so it is reported on and
-    /// kept, not dropped and lost.
+    /// Take out the store or stacked lane this cache opened under `key`. A
+    /// caller-owned store is never taken: it may exist nowhere else, so it is
+    /// reported on and kept, not dropped and lost.
     ///
     /// The evicted handles are returned, not dropped here: closing a SQLite
     /// connection and freeing an edge index must not happen while the caller
     /// holds the cache lock and other calls wait on it. The caller drops them
     /// after releasing it.
     #[must_use = "drop the evicted stores after releasing the cache lock"]
-    pub fn evict_opened(&mut self, key: &Path) -> Vec<Arc<Store>> {
-        self.take_where(|entry| entry.key == key && matches!(entry.origin, StoreOrigin::Opened(_)))
+    pub fn evict_opened(&mut self, key: &Path) -> Vec<CachedHandle> {
+        self.take_where(|entry| match &entry.kind {
+            LruKind::Plain { origin, .. } => {
+                entry.key == key && matches!(origin, StoreOrigin::Opened(_))
+            }
+            LruKind::Stacked { stacked, .. } => {
+                entry.key == key || stacked.lease().base_sqlite_path() == key
+            }
+        })
     }
 
-    /// Take out every store this cache opened that has gone [`STORE_IDLE_TTL`]
-    /// without a lookup. Returned for the caller to drop outside the lock, as
-    /// [`Self::evict_opened`] explains.
+    /// Take out any cached stacked lane for canonical worktree `wt_canon`.
+    /// Returned for the caller to drop outside the cache lock.
     #[must_use = "drop the evicted stores after releasing the cache lock"]
-    pub fn evict_idle(&mut self) -> Vec<Arc<Store>> {
+    pub fn evict_stacked(&mut self, wt_canon: &Path) -> Vec<CachedHandle> {
+        self.take_where(|entry| {
+            entry.key == wt_canon && matches!(entry.kind, LruKind::Stacked { .. })
+        })
+    }
+
+    /// Take out every store or stacked lane this cache opened that has gone
+    /// [`STORE_IDLE_TTL`] without a lookup. Returned for the caller to drop
+    /// outside the lock, as [`Self::evict_opened`] explains.
+    #[must_use = "drop the evicted stores after releasing the cache lock"]
+    pub fn evict_idle(&mut self) -> Vec<CachedHandle> {
         let now = (self.clock)();
-        self.take_where(|entry| match entry.origin {
-            StoreOrigin::CallerOwned => false,
-            StoreOrigin::Opened(_) => {
+        self.take_where(|entry| match &entry.kind {
+            LruKind::Plain {
+                origin: StoreOrigin::CallerOwned,
+                ..
+            } => false,
+            LruKind::Plain {
+                origin: StoreOrigin::Opened(_),
+                ..
+            }
+            | LruKind::Stacked { .. } => {
                 now.saturating_duration_since(entry.last_used) >= STORE_IDLE_TTL
             }
         })
@@ -253,17 +320,24 @@ impl StoreLru {
 
     /// Whether the entry under `key` was handed in by the caller.
     pub fn holds_caller_owned(&self, key: &Path) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.key == key && matches!(entry.origin, StoreOrigin::CallerOwned))
+        self.entries.iter().any(|entry| {
+            entry.key == key
+                && matches!(
+                    entry.kind,
+                    LruKind::Plain {
+                        origin: StoreOrigin::CallerOwned,
+                        ..
+                    }
+                )
+        })
     }
 
-    fn take_where(&mut self, mut selected: impl FnMut(&LruEntry) -> bool) -> Vec<Arc<Store>> {
+    fn take_where(&mut self, mut selected: impl FnMut(&LruEntry) -> bool) -> Vec<CachedHandle> {
         let mut taken = Vec::new();
         let mut kept = Vec::with_capacity(self.entries.len());
         for entry in self.entries.drain(..) {
             if selected(&entry) {
-                taken.push(entry.store);
+                taken.push(entry.kind.into_handle());
             } else {
                 kept.push(entry);
             }
@@ -273,11 +347,14 @@ impl StoreLru {
     }
 
     pub fn last_store_path(&self) -> Option<PathBuf> {
-        self.entries.last().map(|entry| entry.key.clone())
+        self.entries.last().map(|entry| match &entry.kind {
+            LruKind::Plain { .. } => entry.key.clone(),
+            LruKind::Stacked { stacked, .. } => stacked.lease().base_sqlite_path(),
+        })
     }
 
-    /// The cached store under `key`, provided the file at `key` is still the
-    /// one it was opened on.
+    /// The cached plain store under `key`, provided the file at `key` is still
+    /// the one it was opened on.
     ///
     /// `stat` is asked at most once — `FnOnce` makes that a property of the
     /// signature — and only when an entry exists, so a steady-state hit costs
@@ -289,10 +366,18 @@ impl StoreLru {
         key: &Path,
         stat: impl FnOnce(&Path) -> std::io::Result<std::fs::Metadata>,
     ) -> CacheLookup {
-        let Some(pos) = self.entries.iter().position(|entry| entry.key == key) else {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key && matches!(entry.kind, LruKind::Plain { .. }))
+        else {
             return CacheLookup::Miss;
         };
-        if let StoreOrigin::Opened(recorded) = self.entries[pos].origin {
+        if let LruKind::Plain {
+            origin: StoreOrigin::Opened(recorded),
+            ..
+        } = self.entries[pos].kind
+        {
             let current = stat(key)
                 .ok()
                 .filter(std::fs::Metadata::is_file)
@@ -304,25 +389,107 @@ impl StoreLru {
         }
         let mut entry = self.entries.remove(pos);
         entry.last_used = (self.clock)();
-        let store = Arc::clone(&entry.store);
+        let store = match &entry.kind {
+            LruKind::Plain { store, .. } => Arc::clone(store),
+            LruKind::Stacked { .. } => unreachable!("position matched LruKind::Plain"),
+        };
         self.entries.push(entry);
         CacheLookup::Hit(store)
     }
 
-    pub fn insert(&mut self, key: PathBuf, store: Arc<Store>, origin: StoreOrigin) {
-        if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
-            self.entries.remove(pos);
+    /// Look up a cached stacked lane for canonical worktree `wt_canon` against
+    /// `current_stamp`.
+    pub fn get_stacked(
+        &mut self,
+        wt_canon: &Path,
+        current_stamp: devmap_query::stacked::StackedFreshnessStamp,
+    ) -> StackedCacheLookup {
+        let Some(pos) = self.entries.iter().position(|entry| {
+            entry.key == wt_canon && matches!(entry.kind, LruKind::Stacked { .. })
+        }) else {
+            return StackedCacheLookup::Miss;
+        };
+        let recorded_stamp = match &self.entries[pos].kind {
+            LruKind::Stacked { stamp, .. } => **stamp,
+            LruKind::Plain { .. } => unreachable!("position matched LruKind::Stacked"),
+        };
+        if recorded_stamp == current_stamp {
+            let mut entry = self.entries.remove(pos);
+            entry.last_used = (self.clock)();
+            let stacked = match &entry.kind {
+                LruKind::Stacked { stacked, .. } => Arc::clone(stacked),
+                LruKind::Plain { .. } => unreachable!("position matched LruKind::Stacked"),
+            };
+            self.entries.push(entry);
+            return StackedCacheLookup::Hit(stacked);
+        }
+        let removed = self.entries.remove(pos);
+        let stacked = match removed.kind {
+            LruKind::Stacked { stacked, .. } => stacked,
+            LruKind::Plain { .. } => unreachable!("position matched LruKind::Stacked"),
+        };
+        if recorded_stamp.base == current_stamp.base {
+            StackedCacheLookup::DeltaStale(stacked)
+        } else {
+            StackedCacheLookup::BaseStale(stacked)
+        }
+    }
+
+    pub fn insert(
+        &mut self,
+        key: PathBuf,
+        store: Arc<Store>,
+        origin: StoreOrigin,
+    ) -> Vec<CachedHandle> {
+        let mut evicted = Vec::new();
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key && matches!(entry.kind, LruKind::Plain { .. }))
+        {
+            evicted.push(self.entries.remove(pos).kind.into_handle());
         }
         if self.entries.len() >= STORE_CACHE_CAP {
-            self.entries.remove(0);
+            evicted.push(self.entries.remove(0).kind.into_handle());
         }
         let last_used = (self.clock)();
         self.entries.push(LruEntry {
             key,
-            store,
-            origin,
+            kind: LruKind::Plain { store, origin },
             last_used,
         });
+        evicted
+    }
+
+    /// Insert or replace a cached stacked lane for canonical worktree
+    /// `wt_canon`, evicting the oldest entry if the combined cache is at
+    /// [`STORE_CACHE_CAP`]. Returned handles must be dropped outside the lock.
+    #[must_use = "drop the evicted stores after releasing the cache lock"]
+    pub fn insert_stacked(
+        &mut self,
+        wt_canon: PathBuf,
+        stacked: Arc<devmap_query::stacked::StackedStore>,
+        stamp: devmap_query::stacked::StackedFreshnessStamp,
+    ) -> Vec<CachedHandle> {
+        let mut evicted = Vec::new();
+        if let Some(pos) = self.entries.iter().position(|entry| {
+            entry.key == wt_canon && matches!(entry.kind, LruKind::Stacked { .. })
+        }) {
+            evicted.push(self.entries.remove(pos).kind.into_handle());
+        }
+        if self.entries.len() >= STORE_CACHE_CAP {
+            evicted.push(self.entries.remove(0).kind.into_handle());
+        }
+        let last_used = (self.clock)();
+        self.entries.push(LruEntry {
+            key: wt_canon,
+            kind: LruKind::Stacked {
+                stacked,
+                stamp: Box::new(stamp),
+            },
+            last_used,
+        });
+        evicted
     }
 }
 

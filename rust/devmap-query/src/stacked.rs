@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1636,6 +1637,150 @@ fn make_tree_writable_best_effort(path: &Path) {
     }
 }
 
+static BASE_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
+static MERGE_EDGES_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of `base.sqlite` opens performed through `open_lane_base` in this
+/// process. Used by tests and benchmarks to verify steady-state cache hits
+/// perform zero base reopens.
+pub fn base_open_count() -> u64 {
+    BASE_OPEN_COUNT.load(AtomicOrdering::Relaxed)
+}
+
+/// Number of `merge_generation_edges` builds performed in this process. Used
+/// by tests and benchmarks to verify steady-state cache hits perform zero
+/// edge-merge rebuilds.
+pub fn merge_edges_count() -> u64 {
+    MERGE_EDGES_COUNT.load(AtomicOrdering::Relaxed)
+}
+
+/// Filesystem metadata stamp of one file for stacked lane freshness checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    id: Option<devmap_extract::safe_fs::FileIdentity>,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    /// Capture the stamp of `path` if it is a regular file.
+    pub fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
+        Some(Self::from_metadata(&metadata, path))
+    }
+
+    fn from_metadata(metadata: &fs::Metadata, path: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let _ = path;
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime_sec: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                id: devmap_extract::safe_fs::FileIdentity::of_path(path).ok(),
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+}
+
+/// Read SQLite's 4-byte file change counter (header bytes `24..28`) without
+/// opening a SQLite connection or creating sidecars. Returns `None` if the
+/// file is shorter than 28 bytes or unreadable.
+fn sqlite_change_counter(path: &Path) -> Option<[u8; 4]> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 28];
+    file.read_exact(&mut header).ok()?;
+    Some([header[24], header[25], header[26], header[27]])
+}
+
+/// Freshness stamp covering the immutable base components of a stacked lane:
+/// `stack_lease.json`, `stack/base.sqlite`, and optional `stack/base.sqlite.csr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackedBaseStamp {
+    pub lease: FileStamp,
+    pub base_sqlite: FileStamp,
+    pub base_csr: Option<FileStamp>,
+}
+
+/// Freshness stamp covering the mutable delta components of a stacked lane:
+/// `delta.sqlite` (plus its SQLite file change counter) and rollback-journal
+/// `-journal` / `-wal` sidecars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackedDeltaStamp {
+    pub delta_sqlite: Option<FileStamp>,
+    pub delta_change_counter: Option<[u8; 4]>,
+    pub delta_journal: Option<FileStamp>,
+    pub delta_wal: Option<FileStamp>,
+}
+
+/// Complete filesystem freshness stamp for a cached [`StackedStore`].
+///
+/// Split into [`StackedBaseStamp`] and [`StackedDeltaStamp`] so a delta-only
+/// change can reload `delta.sqlite` over the cached `Arc<Store>` base without
+/// reopening `base.sqlite`, while any lease or base change triggers a full
+/// sealed reopen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackedFreshnessStamp {
+    pub base: StackedBaseStamp,
+    pub delta: StackedDeltaStamp,
+}
+
+impl StackedFreshnessStamp {
+    /// Capture the current on-disk stamp for canonical worktree `wt_canon`.
+    ///
+    /// Returns `None` when `stack_lease.json` or `stack/base.sqlite` is absent
+    /// or not a regular file. Must be captured *before* opening so a concurrent
+    /// write during open is caught on the next call.
+    pub fn capture(wt_canon: &Path) -> Option<Self> {
+        let lease = FileStamp::of(&stack_lease_path(wt_canon))?;
+        let stack = stack_dir(wt_canon);
+        let base_sqlite = FileStamp::of(&stack.join(BASE_SQLITE))?;
+        let base_csr = FileStamp::of(&stack.join(BASE_CSR));
+
+        let delta_path = stack_delta_path(wt_canon);
+        let delta_sqlite = FileStamp::of(&delta_path);
+        let delta_change_counter = delta_sqlite
+            .as_ref()
+            .and_then(|_| sqlite_change_counter(&delta_path));
+        let delta_journal = FileStamp::of(&sidecar(&delta_path, "-journal"));
+        let delta_wal = FileStamp::of(&sidecar(&delta_path, "-wal"));
+
+        Some(Self {
+            base: StackedBaseStamp {
+                lease,
+                base_sqlite,
+                base_csr,
+            },
+            delta: StackedDeltaStamp {
+                delta_sqlite,
+                delta_change_counter,
+                delta_journal,
+                delta_wal,
+            },
+        })
+    }
+}
+
 /// A lane's lease and its base, admitted for reading: the one place a lane's
 /// base is opened, shared by [`StackedStore::open`] and the MCP engine.
 struct LaneBase {
@@ -1689,6 +1834,7 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
                 )
             })?;
     check_lease_matches_base(&base, &lease, &lease_path)?;
+    BASE_OPEN_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(LaneBase {
         lease,
         lease_path,
@@ -1749,9 +1895,9 @@ pub struct StackedStore {
     /// The lane's own `base.sqlite`, held open: the connection, a materialize
     /// and any re-check all go through this descriptor, never a name. `None`
     /// only after [`Self::release_stack_handles`], once the lane is a store.
-    base_file: Option<File>,
-    csr_file: Option<File>,
-    base: Store,
+    base_file: Option<Arc<File>>,
+    csr_file: Option<Arc<File>>,
+    base: Arc<Store>,
     /// `None` until `delta.sqlite` exists. A read path (hook, MCP, status) never
     /// creates or migrates it: a missing delta reads as an empty one.
     delta: Option<DeltaStore>,
@@ -1838,9 +1984,47 @@ impl StackedStore {
         Ok(Self {
             worktree_root: wt_canon,
             lease,
-            base_file: Some(base_file),
-            csr_file,
-            base,
+            base_file: Some(Arc::new(base_file)),
+            csr_file: csr_file.map(Arc::new),
+            base: Arc::new(base),
+            delta,
+            delta_writable: false,
+            delta_extraction_schema_version,
+            overlay,
+            merged_edges: Mutex::new(None),
+        })
+    }
+
+    /// Reopen only `delta.sqlite` and rebuild `WorktreeOverlay` over a
+    /// previously verified immutable base snapshot (`Arc<Store>`).
+    ///
+    /// Keeps `previous.base` (including its `repo_root_override`, reader memory
+    /// settings, and warm `edge_index`) without reopening `base.sqlite` or
+    /// mutating `previous` while in-flight readers hold it. The caller must
+    /// have verified via [`StackedFreshnessStamp`] that `stack_lease.json`,
+    /// `base.sqlite`, and `base.sqlite.csr` have not changed on disk.
+    pub fn open_with_shared_base(previous: &Self, wait: Duration) -> Result<Self> {
+        let deadline = Instant::now() + wait;
+        let wt_root_str = previous.worktree_root.to_string_lossy().into_owned();
+        let delta = DeltaStore::open_read_only_within(
+            stack_delta_path(&previous.worktree_root),
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        if let Some(delta) = &delta {
+            delta.limit_wait(deadline.saturating_duration_since(Instant::now()))?;
+        }
+        let (overlay, delta_extraction_schema_version) = build_overlay_from_delta(
+            &wt_root_str,
+            previous.lease.generation_id,
+            &previous.base,
+            delta.as_ref(),
+        )?;
+        Ok(Self {
+            worktree_root: previous.worktree_root.clone(),
+            lease: previous.lease.clone(),
+            base_file: previous.base_file.clone(),
+            csr_file: previous.csr_file.clone(),
+            base: Arc::clone(&previous.base),
             delta,
             delta_writable: false,
             delta_extraction_schema_version,
@@ -1899,6 +2083,20 @@ impl StackedStore {
 
     pub fn base_store(&self) -> &Store {
         &self.base
+    }
+
+    /// Shared handle to the immutable base snapshot, allowing callers to reuse
+    /// or inspect it without reopening `base.sqlite`.
+    pub fn base_store_arc(&self) -> Arc<Store> {
+        Arc::clone(&self.base)
+    }
+
+    /// Whether any internal mutex (`base`, `delta`, or `merged_edges`) was
+    /// poisoned by a panic in an earlier call.
+    pub fn is_poisoned(&self) -> bool {
+        self.base.is_poisoned()
+            || self.merged_edges.is_poisoned()
+            || self.delta.as_ref().is_some_and(DeltaStore::is_poisoned)
     }
 
     pub fn delta_store(&self) -> Option<&DeltaStore> {
@@ -2407,8 +2605,10 @@ impl StackedStore {
             .merged_edges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.base = Store::open_in_memory()
-            .context("cannot release the lane's base connection after materializing")?;
+        self.base = Arc::new(
+            Store::open_in_memory()
+                .context("cannot release the lane's base connection after materializing")?,
+        );
         Ok(())
     }
 
@@ -2660,6 +2860,7 @@ impl StackedStore {
         let Some((generation, base_index)) = self.base.generation_edges_with_id()? else {
             return Ok(None);
         };
+        MERGE_EDGES_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
         let built = Arc::new(merge_generation_edges(
             &base_index,
             &self.overlay,

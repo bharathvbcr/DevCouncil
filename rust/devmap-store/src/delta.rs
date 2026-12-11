@@ -305,6 +305,12 @@ impl DeltaStore {
         Ok(())
     }
 
+    /// Whether the SQLite connection mutex was poisoned by a panic in an
+    /// earlier call.
+    pub fn is_poisoned(&self) -> bool {
+        self.conn.is_poisoned()
+    }
+
     fn open_read_only_untagged(path: &Path, wait: Duration) -> Result<Option<Self>> {
         let path = path.to_path_buf();
         if !path.is_file() {
