@@ -1375,7 +1375,11 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
     if !rows.iter().any(|row| route_row_matches_filter(row, target)) {
         // No route can match, so no client scan is needed; the miss still
         // names the close routes (from every row) like a scanned miss does.
-        return api_impact_miss(target, &route_rows_for_hints(&rows), ScanReport::default().to_json());
+        return api_impact_miss(
+            target,
+            &route_rows_for_hints(&rows),
+            ScanReport::default().to_json(),
+        );
     }
     // One tree scan, not the Python's four.
     let mapped = route_map(root, graph, budget);
