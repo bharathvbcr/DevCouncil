@@ -30,6 +30,16 @@ import (
 //     re-diffed with `--text` so hidden secrets/stubs are still scanned.
 //   - A diff exceeding gitDiffLimit sets DiffTooLarge and clears Diff rather
 //     than running a partial scan.
+//
+// DiffBatch is one bounded slice of a commit range's unified diff that fits
+// within gitDiffLimit (and dcverify's MAX_CHECK_BYTES).
+type DiffBatch struct {
+	Paths            []string
+	BinarySuppressed []string
+	BinaryPaths      []string
+	Diff             string
+}
+
 type RangeState struct {
 	BaseSHA string
 	HeadSHA string
@@ -38,9 +48,11 @@ type RangeState struct {
 	Added   map[string]struct{}
 	Deleted map[string]struct{}
 
-	Diff         string
-	Empty        bool
-	DiffTooLarge bool
+	Diff           string
+	DiffBatches    []DiffBatch
+	UnscannedPaths []string
+	Empty          bool
+	DiffTooLarge   bool
 
 	MovedGitlinks    []proc.GitlinkChange
 	BinarySuppressed []string
@@ -130,6 +142,7 @@ type RangeResult struct {
 	CoverageMeasured      bool
 	CoverageSkippedReason string
 
+	UnscannedPaths  []string
 	Degraded        []RangeDegraded
 	DegradedReasons []string
 }
@@ -299,57 +312,194 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 	// the primary pass and re-diff them with `--text` so each path appears at
 	// most once in the combined diff (dcverify rejects duplicate path sections)
 	// while still scanning lines hidden behind `.gitattributes -diff`.
-	primaryArgs := []string{"-c", "core.quotePath=false", "diff", "--no-renames", baseSHA, headSHA}
+	primaryArgs := []string{"-c", "core.quotePath=false", "diff", "--no-renames", "--end-of-options", baseSHA, headSHA}
 	if len(state.BinarySuppressed) > 0 {
 		primaryArgs = append(primaryArgs, "--", ".")
 		for _, p := range state.BinarySuppressed {
 			primaryArgs = append(primaryArgs, ":(top,exclude,literal)"+p)
 		}
 	}
+	needsBatching := false
 	diffBytes, err := runGit(ctx, git, gitDiffLimit, primaryArgs...)
 	if errors.Is(err, ErrGitOutputTruncated) {
-		state.DiffTooLarge = true
-		state.Diff = ""
-		return state, nil
-	}
-	if err != nil {
+		needsBatching = true
+	} else if err != nil {
 		return RangeState{}, err
 	}
 
 	var combined strings.Builder
-	combined.Write(diffBytes)
+	if !needsBatching {
+		combined.Write(diffBytes)
+		if len(state.BinarySuppressed) > 0 {
+			remaining := gitDiffLimit - combined.Len()
+			if remaining <= 0 {
+				needsBatching = true
+			} else {
+				textArgs := append([]string{"-c", "core.quotePath=false", "diff", "--text", "--no-renames", "--end-of-options", baseSHA, headSHA}, literalSpec(state.BinarySuppressed, false)...)
+				textBytes, err := runGit(ctx, git, remaining, textArgs...)
+				if errors.Is(err, ErrGitOutputTruncated) {
+					needsBatching = true
+				} else if err != nil {
+					return RangeState{}, err
+				} else {
+					if combined.Len() > 0 && len(textBytes) > 0 && !strings.HasSuffix(combined.String(), "\n") {
+						combined.WriteByte('\n')
+					}
+					combined.Write(textBytes)
+					if combined.Len() > gitDiffLimit {
+						needsBatching = true
+					}
+				}
+			}
+		}
+	}
 
-	if len(state.BinarySuppressed) > 0 {
-		remaining := gitDiffLimit - combined.Len()
-		if remaining <= 0 {
-			state.DiffTooLarge = true
+	if needsBatching {
+		suppressedSet := make(map[string]struct{}, len(state.BinarySuppressed))
+		for _, p := range state.BinarySuppressed {
+			suppressedSet[p] = struct{}{}
+		}
+		binarySet := make(map[string]struct{}, len(state.BinaryPaths))
+		for _, p := range state.BinaryPaths {
+			binarySet[p] = struct{}{}
+		}
+		batches, unscanned, batchErr := collectRangeDiffBatches(ctx, git, baseSHA, headSHA, state.Changed, suppressedSet, binarySet)
+		if batchErr != nil {
+			return RangeState{}, batchErr
+		}
+		sort.Strings(unscanned)
+		state.DiffBatches = batches
+		state.UnscannedPaths = unscanned
+		state.DiffTooLarge = len(unscanned) > 0
+		if len(batches) == 1 && len(unscanned) == 0 {
+			state.Diff = batches[0].Diff
+		} else {
 			state.Diff = ""
-			return state, nil
 		}
-		textArgs := append([]string{"-c", "core.quotePath=false", "diff", "--text", "--no-renames", baseSHA, headSHA}, literalSpec(state.BinarySuppressed, false)...)
-		textBytes, err := runGit(ctx, git, remaining, textArgs...)
-		if errors.Is(err, ErrGitOutputTruncated) {
-			state.DiffTooLarge = true
-			state.Diff = ""
-			return state, nil
-		}
-		if err != nil {
-			return RangeState{}, err
-		}
-		if combined.Len() > 0 && len(textBytes) > 0 && !strings.HasSuffix(combined.String(), "\n") {
-			combined.WriteByte('\n')
-		}
-		combined.Write(textBytes)
-		if combined.Len() > gitDiffLimit {
-			state.DiffTooLarge = true
-			state.Diff = ""
-			return state, nil
-		}
+		state.Empty = len(state.Changed) == 0
+		return state, nil
 	}
 
 	state.Diff = combined.String()
 	state.Empty = len(state.Changed) == 0 && strings.TrimSpace(state.Diff) == ""
 	return state, nil
+}
+
+// rangeDiffBatchSize is the initial number of paths requested per git diff
+// batch when a range diff exceeds gitDiffLimit. Oversized batches bisect
+// deterministically down to single files.
+const rangeDiffBatchSize = 64
+
+// collectRangeDiffBatches partitions changed paths into deterministic batches
+// whose unified diff each fits within gitDiffLimit (32 MiB). Any single path
+// whose own diff exceeds gitDiffLimit is recorded in unscanned rather than
+// aborting the rest of the range.
+func collectRangeDiffBatches(
+	ctx context.Context,
+	git *proc.GitSession,
+	baseSHA, headSHA string,
+	changed []string,
+	suppressedSet, binarySet map[string]struct{},
+) ([]DiffBatch, []string, error) {
+	var batches []DiffBatch
+	var unscanned []string
+	for start := 0; start < len(changed); start += rangeDiffBatchSize {
+		end := start + rangeDiffBatchSize
+		if end > len(changed) {
+			end = len(changed)
+		}
+		if err := collectDiffBatchSlice(ctx, git, baseSHA, headSHA, changed[start:end], suppressedSet, binarySet, &batches, &unscanned); err != nil {
+			return nil, nil, err
+		}
+	}
+	return batches, unscanned, nil
+}
+
+func collectDiffBatchSlice(
+	ctx context.Context,
+	git *proc.GitSession,
+	baseSHA, headSHA string,
+	paths []string,
+	suppressedSet, binarySet map[string]struct{},
+	batches *[]DiffBatch,
+	unscanned *[]string,
+) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	var normalPaths, suppressedPaths, batchBinaryPaths []string
+	for _, p := range paths {
+		if _, ok := suppressedSet[p]; ok {
+			suppressedPaths = append(suppressedPaths, p)
+		} else {
+			normalPaths = append(normalPaths, p)
+		}
+		if _, ok := binarySet[p]; ok {
+			batchBinaryPaths = append(batchBinaryPaths, p)
+		}
+	}
+
+	var combined strings.Builder
+	truncated := false
+
+	if len(normalPaths) > 0 {
+		args := append([]string{"-c", "core.quotePath=false", "diff", "--no-renames", "--end-of-options", baseSHA, headSHA}, literalSpec(normalPaths, false)...)
+		out, err := runGit(ctx, git, gitDiffLimit, args...)
+		if errors.Is(err, ErrGitOutputTruncated) {
+			truncated = true
+		} else if err != nil {
+			return err
+		} else {
+			combined.Write(out)
+		}
+	}
+
+	if !truncated && len(suppressedPaths) > 0 {
+		remaining := gitDiffLimit - combined.Len()
+		if remaining <= 0 {
+			truncated = true
+		} else {
+			args := append([]string{"-c", "core.quotePath=false", "diff", "--text", "--no-renames", "--end-of-options", baseSHA, headSHA}, literalSpec(suppressedPaths, false)...)
+			out, err := runGit(ctx, git, remaining, args...)
+			if errors.Is(err, ErrGitOutputTruncated) {
+				truncated = true
+			} else if err != nil {
+				return err
+			} else {
+				if combined.Len() > 0 && len(out) > 0 && !strings.HasSuffix(combined.String(), "\n") {
+					combined.WriteByte('\n')
+				}
+				combined.Write(out)
+				if combined.Len() > gitDiffLimit {
+					truncated = true
+				}
+			}
+		}
+	}
+
+	if truncated {
+		if len(paths) > 1 {
+			mid := len(paths) / 2
+			if err := collectDiffBatchSlice(ctx, git, baseSHA, headSHA, paths[:mid], suppressedSet, binarySet, batches, unscanned); err != nil {
+				return err
+			}
+			return collectDiffBatchSlice(ctx, git, baseSHA, headSHA, paths[mid:], suppressedSet, binarySet, batches, unscanned)
+		}
+		*unscanned = append(*unscanned, paths[0])
+		return nil
+	}
+
+	*batches = append(*batches, DiffBatch{
+		Paths:            copySorted(paths),
+		BinarySuppressed: copySorted(suppressedPaths),
+		BinaryPaths:      copySorted(batchBinaryPaths),
+		Diff:             combined.String(),
+	})
+	return nil
 }
 
 // probeBlobBinary inspects the first binaryProbeBytes of headSHA:path for a NUL byte.
@@ -478,6 +628,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		Gaps:             []Gap{},
 		StubAllowed:      []Gap{},
 		RigorApplied:     []string{},
+		UnscannedPaths:   copySorted(in.State.UnscannedPaths),
 		Degraded:         []RangeDegraded{},
 	}
 
@@ -513,7 +664,15 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 
 	// Record structural range degradations first (these hold regardless of
 	// dcverify findings).
-	if in.State.DiffTooLarge {
+	if len(res.UnscannedPaths) > 0 {
+		for _, p := range res.UnscannedPaths {
+			res.Degraded = append(res.Degraded, RangeDegraded{
+				Code: DegradedDiffTooLarge,
+				Path: p,
+			})
+			meta.DegradedReasons = append(meta.DegradedReasons, "diff exceeded size limit on path: "+toolStatePath(p))
+		}
+	} else if in.State.DiffTooLarge {
 		res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedDiffTooLarge})
 		meta.DegradedReasons = append(meta.DegradedReasons, diffTooLargeError{}.Error())
 	}
@@ -555,7 +714,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			RecommendedFix: "Install dcverify and pass --dcverify or ensure it is on PATH outside the repository.",
 			Blocking:       true,
 		})
-	} else if !in.State.DiffTooLarge {
+	} else if len(in.State.DiffBatches) > 0 || !in.State.DiffTooLarge {
 		// Pass BinaryPaths as planned so dcverify reads and secret-scans the
 		// post-image bytes of binary sections from the clean working tree
 		// (same pattern as addToolStateSecretScan's ToolStateBinaryPaths).
@@ -572,56 +731,135 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			}
 			binaryPlanned = binaryPlanned[:maxToolStateBinaryPaths]
 		}
-		inner := Input{
-			Root:         in.Root,
-			GateMode:     mode,
-			ChangedFiles: in.State.Changed,
-			AddedFiles:   in.State.Added,
-			DiffContent:  in.State.Diff,
-			DiffEmpty:    in.State.Empty,
-			Rigor:        in.Rigor,
-			CoveragePath: in.CoveragePath,
+		plannedSet := make(map[string]struct{}, len(binaryPlanned))
+		for _, p := range binaryPlanned {
+			plannedSet[p] = struct{}{}
 		}
-		rigor := runDiffRigorGates(ctx, inner, taskID, binaryPlanned)
-		gaps = append(gaps, rigor.gaps...)
-		res.RigorApplied = append([]string(nil), rigor.applied...)
-		res.CoverageMeasured = rigor.coverageMeasured
-		res.CoverageSkippedReason = rigor.coverageSkippedReason
-		meta.RigorApplied = rigor.applied
-		meta.RigorSkippedReason = rigor.skippedReason
-		meta.CoverageMeasured = rigor.coverageMeasured
-		meta.CoverageSkippedReason = rigor.coverageSkippedReason
-		meta.DegradedReasons = append(meta.DegradedReasons, rigor.degradedReasons...)
 
-		for _, reason := range rigor.degradedReasons {
-			switch {
-			case strings.HasPrefix(reason, "secret scan did not read "):
-				res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedBinarySecretScanSkipped})
-			default:
-				res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedStubASTFallback})
+		batches := in.State.DiffBatches
+		if len(batches) == 0 {
+			batches = []DiffBatch{{
+				Paths:            in.State.Changed,
+				BinarySuppressed: in.State.BinarySuppressed,
+				BinaryPaths:      binaryPlanned,
+				Diff:             in.State.Diff,
+			}}
+		}
+
+		var intersectedApplied []string
+		appliedInitialized := false
+		allCoverageMeasured := true
+		anyBatchRan := false
+		var firstCoverageSkip string
+		var firstSkippedReason string
+		seenDegradedReasons := make(map[string]struct{})
+
+		for _, batch := range batches {
+			batchChanged := batch.Paths
+			if len(batchChanged) == 0 {
+				batchChanged = in.State.Changed
 			}
-		}
-
-		// Detect dcverify errors or empty diff with changed paths.
-		for _, g := range rigor.gaps {
-			if g.GapType == "rigor_check_unavailable" {
-				res.RigorError = true
-				if strings.TrimSpace(in.State.Diff) == "" && len(in.State.Changed) > 0 {
-					res.RigorErrorCode = RangeErrEmptyDiffWithPaths
-				} else {
-					res.RigorErrorCode = RangeErrDCVerifyFailed
+			batchAdded := make(map[string]struct{}, len(batchChanged))
+			for _, p := range batchChanged {
+				if _, ok := in.State.Added[p]; ok {
+					batchAdded[p] = struct{}{}
 				}
-				res.RigorErrorDetail = g.Description
-				break
+			}
+			var batchBinary []string
+			for _, p := range batch.BinaryPaths {
+				if _, ok := plannedSet[p]; ok {
+					batchBinary = append(batchBinary, p)
+				}
+			}
+			batchEmpty := in.State.Empty || (len(batchChanged) == 0 && strings.TrimSpace(batch.Diff) == "")
+			inner := Input{
+				Root:         in.Root,
+				GateMode:     mode,
+				ChangedFiles: batchChanged,
+				AddedFiles:   batchAdded,
+				DiffContent:  batch.Diff,
+				DiffEmpty:    batchEmpty,
+				Rigor:        in.Rigor,
+				CoveragePath: in.CoveragePath,
+			}
+			rigor := runDiffRigorGates(ctx, inner, taskID, batchBinary)
+			gaps = append(gaps, rigor.gaps...)
+
+			if !batchEmpty {
+				anyBatchRan = true
+				if !appliedInitialized {
+					intersectedApplied = copySorted(rigor.applied)
+					appliedInitialized = true
+				} else {
+					intersectedApplied = intersectStrings(intersectedApplied, rigor.applied)
+				}
+				if !rigor.coverageMeasured {
+					allCoverageMeasured = false
+					if firstCoverageSkip == "" && rigor.coverageSkippedReason != "" {
+						firstCoverageSkip = rigor.coverageSkippedReason
+					}
+				}
+			} else if firstCoverageSkip == "" && rigor.coverageSkippedReason != "" {
+				firstCoverageSkip = rigor.coverageSkippedReason
+			}
+			if firstSkippedReason == "" && rigor.skippedReason != "" {
+				firstSkippedReason = rigor.skippedReason
+			}
+
+			for _, reason := range rigor.degradedReasons {
+				if _, dup := seenDegradedReasons[reason]; dup {
+					continue
+				}
+				seenDegradedReasons[reason] = struct{}{}
+				meta.DegradedReasons = append(meta.DegradedReasons, reason)
+				switch {
+				case strings.HasPrefix(reason, "secret scan did not read "):
+					res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedBinarySecretScanSkipped})
+				default:
+					res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedStubASTFallback})
+				}
+			}
+
+			// Detect dcverify errors or empty diff with changed paths.
+			if !res.RigorError {
+				for _, g := range rigor.gaps {
+					if g.GapType == "rigor_check_unavailable" {
+						res.RigorError = true
+						if strings.TrimSpace(batch.Diff) == "" && len(batchChanged) > 0 {
+							res.RigorErrorCode = RangeErrEmptyDiffWithPaths
+						} else {
+							res.RigorErrorCode = RangeErrDCVerifyFailed
+						}
+						res.RigorErrorDetail = g.Description
+						break
+					}
+				}
 			}
 		}
 
-		// Fail closed if secret_scan or stub_detection did not run on a non-empty diff.
-		if !in.State.Empty && !res.RigorError {
-			if !hasGate(rigor.applied, dcverify.GateSecretScan) || !hasGate(rigor.applied, dcverify.GateStubDetection) {
+		res.RigorApplied = intersectedApplied
+		if res.RigorApplied == nil {
+			res.RigorApplied = []string{}
+		}
+		res.CoverageMeasured = anyBatchRan && allCoverageMeasured && len(res.UnscannedPaths) == 0
+		if !res.CoverageMeasured {
+			if len(res.UnscannedPaths) > 0 {
+				res.CoverageSkippedReason = "one or more files exceeded diff size limit"
+			} else {
+				res.CoverageSkippedReason = firstCoverageSkip
+			}
+		}
+		meta.RigorApplied = res.RigorApplied
+		meta.RigorSkippedReason = firstSkippedReason
+		meta.CoverageMeasured = res.CoverageMeasured
+		meta.CoverageSkippedReason = res.CoverageSkippedReason
+
+		// Fail closed if secret_scan or stub_detection did not run on every non-empty batch.
+		if !in.State.Empty && anyBatchRan && !res.RigorError {
+			if !hasGate(res.RigorApplied, dcverify.GateSecretScan) || !hasGate(res.RigorApplied, dcverify.GateStubDetection) {
 				res.RigorError = true
 				res.RigorErrorCode = RangeErrRequiredGatesAbsent
-				res.RigorErrorDetail = fmt.Sprintf("required rigor gates missing from applied=%v", rigor.applied)
+				res.RigorErrorDetail = fmt.Sprintf("required rigor gates missing from applied=%v", res.RigorApplied)
 				gaps = append(gaps, Gap{
 					ID:             StableGapID(taskID, "RIGOR-MISSING-GATES"),
 					Severity:       "high",
@@ -632,14 +870,14 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 					RecommendedFix: "Upgrade or repair dcverify so both secret_scan and stub_detection run.",
 					Blocking:       true,
 				})
-			} else if !hasGate(rigor.applied, dcverify.GateAssertFreeTest) {
+			} else if !hasGate(res.RigorApplied, dcverify.GateAssertFreeTest) {
 				// Language with no AST stub checks (StubASTParsedFiles == 0):
 				// listed as not applicable, NOT degraded.
 				res.StubASTNotApplicable = true
 			}
 		}
 	} else {
-		// DiffTooLarge: coverage and rigor did not run (never a partial scan).
+		// DiffTooLarge with zero scannable batches: coverage and rigor did not run.
 		res.CoverageSkippedReason = "diff exceeded size limit"
 	}
 
@@ -692,6 +930,30 @@ func hasGate(applied []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func intersectStrings(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return []string{}
+	}
+	inB := make(map[string]struct{}, len(b))
+	for _, s := range b {
+		inB[s] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(a))
+	out := make([]string, 0, len(a))
+	for _, s := range a {
+		if _, ok := inB[s]; !ok {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func copySorted(in []string) []string {
