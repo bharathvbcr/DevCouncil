@@ -16,7 +16,9 @@
 
 use std::sync::Arc;
 
-use devmap_serve::mcp::{handle_line, serve_streams, to_ipc_command, tool_specs, StoreSlot};
+use devmap_serve::mcp::{
+    handle_line, serve_streams, to_ipc_command, tool_specs, StoreSlot, ToolSet,
+};
 mod common;
 
 use devmap_store::Store;
@@ -1061,4 +1063,132 @@ async fn a_scope_that_cannot_be_honoured_is_a_tool_error() {
         );
         assert!(response.to_string().contains(names), "{tool}: {response}");
     }
+}
+
+#[tokio::test]
+async fn initialize_and_discover_return_grouped_routing_guide_without_gap_directive() {
+    let all_slot = Arc::new(StoreSlot::new(std::path::PathBuf::from(
+        "/tmp/nonexistent-all.sqlite",
+    )));
+    let core_slot = Arc::new(
+        StoreSlot::new(std::path::PathBuf::from("/tmp/nonexistent-core.sqlite"))
+            .with_tool_set(ToolSet::Core),
+    );
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}
+        }
+    })
+    .to_string();
+    let discover_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "server/discover",
+        "params": {}
+    })
+    .to_string();
+
+    for (label, slot, is_core) in [("all", &all_slot, false), ("core", &core_slot, true)] {
+        let init = handle_line(slot, &init_req).await.expect("init reply");
+        let discover = handle_line(slot, &discover_req)
+            .await
+            .expect("discover reply");
+        let init_instr = init["result"]["instructions"]
+            .as_str()
+            .expect("initialize instructions");
+        let discover_instr = discover["result"]["instructions"]
+            .as_str()
+            .expect("discover instructions");
+        assert_eq!(
+            init_instr, discover_instr,
+            "{label}: initialize and server/discover must emit the same instructions"
+        );
+        assert!(
+            !init_instr.contains("record a gap rather than switching tools"),
+            "{label}: evaluation-only gap directive must be removed: {init_instr}"
+        );
+        assert!(
+            init_instr.contains("devmap_status") && init_instr.contains("source files"),
+            "{label}: instructions must include production fallback guidance: {init_instr}"
+        );
+        assert!(
+            init_instr.contains("repo_path") && init_instr.contains("repository.root"),
+            "{label}: instructions must include repo_path and repository.root: {init_instr}"
+        );
+        if is_core {
+            assert!(
+                !init_instr.contains("devmap_workspace_search")
+                    && !init_instr.contains("devmap_routes"),
+                "core instructions must not advertise non-core tools: {init_instr}"
+            );
+        } else {
+            for group in [
+                "Navigation:",
+                "Impact:",
+                "Diff/audit:",
+                "Routes:",
+                "Workspace:",
+            ] {
+                assert!(
+                    init_instr.contains(group),
+                    "full instructions must include grouped routing section {group}: {init_instr}"
+                );
+            }
+        }
+    }
+
+    let all_init = handle_line(&all_slot, &init_req).await.unwrap();
+    let core_init = handle_line(&core_slot, &init_req).await.unwrap();
+    let all_len = all_init["result"]["instructions"].as_str().unwrap().len();
+    let core_len = core_init["result"]["instructions"].as_str().unwrap().len();
+    assert!(
+        core_len < all_len,
+        "core instructions ({core_len} bytes) must be shorter than full instructions ({all_len} bytes)"
+    );
+}
+
+#[test]
+fn overlapping_tool_descriptions_explicitly_cross_route() {
+    let specs = tool_specs();
+    let desc = |name: &str| -> String {
+        specs
+            .iter()
+            .find(|spec| spec["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))["description"]
+            .as_str()
+            .expect("description string")
+            .to_string()
+    };
+
+    assert!(desc("devmap_ask").contains("devmap_ask_evidence"));
+    assert!(desc("devmap_ask_evidence").contains("devmap_ask"));
+
+    let impact = desc("devmap_impact");
+    assert!(impact.contains("devmap_blast"));
+    assert!(impact.contains("devmap_neighbors"));
+    assert!(impact.contains("devmap_explore"));
+
+    let blast = desc("devmap_blast");
+    assert!(blast.contains("devmap_impact"));
+    assert!(blast.contains("devmap_neighbors"));
+    assert!(blast.contains("devmap_explore"));
+
+    let neighbors = desc("devmap_neighbors");
+    assert!(neighbors.contains("devmap_impact"));
+    assert!(neighbors.contains("devmap_blast"));
+    assert!(neighbors.contains("devmap_explore"));
+
+    let explore = desc("devmap_explore");
+    assert!(explore.contains("devmap_impact"));
+    assert!(explore.contains("devmap_neighbors"));
+    assert!(explore.contains("devmap_blast"));
+
+    assert!(desc("devmap_trace").contains("devmap_dependencies"));
+    assert!(desc("devmap_dependencies").contains("devmap_trace"));
 }
