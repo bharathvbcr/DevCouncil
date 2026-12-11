@@ -431,7 +431,7 @@ const ERROR_ECHO_BYTES: usize = 200;
 /// A path made safe to put in an MCP error: control, bidi, zero-width and tag
 /// characters escaped, cut at [`ERROR_ECHO_BYTES`]. A directory name is
 /// attacker-controlled text, and the error is read by an agent.
-fn shown(path: &Path) -> String {
+pub(crate) fn shown(path: &Path) -> String {
     devmap_query::bounded_text(&path.display().to_string(), ERROR_ECHO_BYTES)
 }
 

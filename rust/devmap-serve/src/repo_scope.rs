@@ -688,14 +688,26 @@ pub fn store_for_repo_path(raw: &str) -> Result<RepositoryRef, String> {
     let root = validate_repo_path(raw)?;
     let Some(store) = crate::root_resolve::effective_store_for_root(&root)? else {
         let expected = devmap_extract::paths::store_path(&root);
-        let remedy = if devmap_extract::main_checkout_of(&root).is_some() {
-            " Run `devmap seed` (or `devmap build --manifest`) in that worktree first."
-        } else {
-            ""
-        };
+        let enclosing_hint = devmap_extract::git_worktree_root(&root)
+            .map(|wt| wt.canonicalize().unwrap_or(wt))
+            .filter(|wt| wt != &root)
+            .map(|wt| {
+                format!(
+                    " This directory is inside git repository root {}; pass that root as \
+repo_path instead.",
+                    crate::root_resolve::shown(&wt)
+                )
+            })
+            .unwrap_or_default();
+        let remedy =
+            if enclosing_hint.is_empty() && devmap_extract::main_checkout_of(&root).is_some() {
+                " Run `devmap seed` (or `devmap build --manifest`) in that worktree first."
+            } else {
+                ""
+            };
         return Err(format!(
             "repo_path {}: no readable DevMap store at {}. This call will not fall back to \
-another repository.{remedy}",
+another repository.{enclosing_hint}{remedy}",
             root.display(),
             expected.display()
         ));
@@ -1207,5 +1219,68 @@ mod tests {
             ),
             CacheLookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn store_for_repo_path_fails_closed_on_subdirectory_with_enclosing_git_root_hint() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-repo-scope-subdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("monorepo");
+        let subdir = repo.join("packages").join("api");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        // Put a real store at the repo root to prove store_for_repo_path still
+        // refuses the subdirectory and never silently opens the parent store.
+        let store_path = devmap_extract::paths::store_path(&repo);
+        std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        std::fs::write(&store_path, b"placeholder").unwrap();
+
+        let canonical_repo = repo.canonicalize().unwrap();
+        let err = super::store_for_repo_path(&subdir.to_string_lossy())
+            .expect_err("monorepo subdirectory must fail closed");
+        assert!(
+            err.contains("no readable DevMap store"),
+            "missing-store wording must remain intact: {err}"
+        );
+        assert!(
+            err.contains(&canonical_repo.display().to_string()),
+            "error must name enclosing git root {}: {err}",
+            canonical_repo.display()
+        );
+        assert!(
+            err.contains("pass that root as repo_path instead"),
+            "error must give actionable retry hint: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_for_repo_path_omits_enclosing_hint_at_git_root_itself() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-repo-scope-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let err = super::store_for_repo_path(&repo.to_string_lossy())
+            .expect_err("unindexed git root must fail closed");
+        assert!(
+            !err.contains("inside git repository root"),
+            "git root itself must not claim to be inside another root: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
