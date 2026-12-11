@@ -12,6 +12,7 @@ members = [
     "dc-evidence",
     "dc-regress",
     "dc-regress-store",
+    "dc-breaking-check",
     "devmap-extract",
     "devmap-resolve",
     "devmap-analyze",

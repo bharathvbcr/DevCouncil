@@ -56,8 +56,29 @@ type EvalInput struct {
 	Range        verify.RangeResult
 	Blast        *devmap.Blast
 	BlastErr     error
+	Breaking     *devmap.BreakingCheckReport
+	BreakingErr  error
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
+}
+
+// BreakingQualification summarizes structured breaking-change results from
+// `dc-breaking-check` in a privacy-safe form (counts and verdict only).
+type BreakingQualification struct {
+	Available                    bool   `json:"available"`
+	Schema                       string `json:"schema,omitempty"`
+	Verdict                      string `json:"verdict,omitempty"`
+	BlockingCount                int    `json:"blocking_count"`
+	AdvisoryCount                int    `json:"advisory_count"`
+	BrokenCallersCount           int    `json:"broken_callers_count"`
+	TransitiveBrokenCallersCount int    `json:"transitive_broken_callers_count"`
+	UpdatedCallersCount          int    `json:"updated_callers_count"`
+	RouteMismatchesCount         int    `json:"route_mismatches_count"`
+	RangeCacheHit                bool   `json:"range_cache_hit,omitempty"`
+	FileCacheHits                int    `json:"file_cache_hits,omitempty"`
+	FileCacheMisses              int    `json:"file_cache_misses,omitempty"`
+	Error                        bool   `json:"error,omitempty"`
+	ErrorCode                    string `json:"error_code,omitempty"`
 }
 
 // BlastQualification is the qualified blast summary and its completeness signals.
@@ -118,40 +139,45 @@ type CoverageSummary struct {
 
 // SummaryCounts holds aggregate counts rendered in JSON, Markdown, and status descriptions.
 type SummaryCounts struct {
-	ChangedFiles     int `json:"changed_files"`
-	BlockingFindings int `json:"blocking_findings"`
-	AdvisoryFindings int `json:"advisory_findings"`
-	HardSafety       int `json:"hard_safety"`
-	StubAllowed      int `json:"stub_allowed"`
-	Degraded         int `json:"degraded"`
-	Notices          int `json:"notices"`
-	SensitivePaths   int `json:"sensitive_paths"`
-	DependencyPaths  int `json:"dependency_paths"`
-	AffectedTests    int `json:"affected_tests"`
+	ChangedFiles            int `json:"changed_files"`
+	BlockingFindings        int `json:"blocking_findings"`
+	AdvisoryFindings        int `json:"advisory_findings"`
+	HardSafety              int `json:"hard_safety"`
+	StubAllowed             int `json:"stub_allowed"`
+	Degraded                int `json:"degraded"`
+	Notices                 int `json:"notices"`
+	SensitivePaths          int `json:"sensitive_paths"`
+	DependencyPaths         int `json:"dependency_paths"`
+	AffectedTests           int `json:"affected_tests"`
+	BreakingBlocking        int `json:"breaking_blocking,omitempty"`
+	BreakingBrokenCallers   int `json:"breaking_broken_callers,omitempty"`
+	BreakingUpdatedCallers  int `json:"breaking_updated_callers,omitempty"`
+	BreakingRouteMismatches int `json:"breaking_route_mismatches,omitempty"`
 }
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.
 type Report struct {
-	Schema            string             `json:"schema"`
-	Outcome           string             `json:"outcome"`
-	ExitCode          int                `json:"exit_code"`
-	ShouldPost        bool               `json:"should_post"`
-	StatusContext     string             `json:"status_context"`
-	StatusState       string             `json:"status_state,omitempty"`
-	StatusDescription string             `json:"status_description,omitempty"`
-	Mode              string             `json:"mode"`
-	BaseSHA           string             `json:"base_sha,omitempty"`
-	HeadSHA           string             `json:"head_sha,omitempty"`
-	MergeBaseSHA      string             `json:"merge_base_sha,omitempty"`
-	ErrorCode         string             `json:"error_code,omitempty"`
-	Summary           SummaryCounts      `json:"summary"`
-	GatesRun          []string           `json:"gates_run"`
-	Coverage          CoverageSummary    `json:"coverage"`
-	Blast             BlastQualification `json:"blast"`
-	Findings          []FindingItem      `json:"findings"`
-	StubAllowed       []StubAllowedItem  `json:"stub_allowed"`
-	Degraded          []DegradedItem     `json:"degraded"`
-	Notices           []NoticeItem       `json:"notices"`
-	SensitivePaths    []string           `json:"sensitive_paths"`
-	DependencyPaths   []string           `json:"dependency_paths"`
+	Schema            string                 `json:"schema"`
+	Outcome           string                 `json:"outcome"`
+	ExitCode          int                    `json:"exit_code"`
+	ShouldPost        bool                   `json:"should_post"`
+	StatusContext     string                 `json:"status_context"`
+	StatusState       string                 `json:"status_state,omitempty"`
+	StatusDescription string                 `json:"status_description,omitempty"`
+	Mode              string                 `json:"mode"`
+	BaseSHA           string                 `json:"base_sha,omitempty"`
+	HeadSHA           string                 `json:"head_sha,omitempty"`
+	MergeBaseSHA      string                 `json:"merge_base_sha,omitempty"`
+	ErrorCode         string                 `json:"error_code,omitempty"`
+	Summary           SummaryCounts          `json:"summary"`
+	GatesRun          []string               `json:"gates_run"`
+	Coverage          CoverageSummary        `json:"coverage"`
+	Blast             BlastQualification     `json:"blast"`
+	Breaking          *BreakingQualification `json:"breaking,omitempty"`
+	Findings          []FindingItem          `json:"findings"`
+	StubAllowed       []StubAllowedItem      `json:"stub_allowed"`
+	Degraded          []DegradedItem         `json:"degraded"`
+	Notices           []NoticeItem           `json:"notices"`
+	SensitivePaths    []string               `json:"sensitive_paths"`
+	DependencyPaths   []string               `json:"dependency_paths"`
 }

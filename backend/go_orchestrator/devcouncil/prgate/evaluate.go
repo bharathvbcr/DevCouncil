@@ -37,6 +37,14 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case "breaking_symbol_removed":
+		return "Removed symbol has un-updated downstream callers."
+	case "breaking_signature_change":
+		return "Changed symbol declaration has un-updated downstream callers."
+	case "breaking_transitive_caller":
+		return "Transitive downstream caller may be broken by declaration change."
+	case "breaking_route_mismatch":
+		return "API route response contract mismatch detected with downstream consumers."
 	default:
 		return "Verification finding detected."
 	}
@@ -58,6 +66,12 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case "store_schema_mismatch", "breaking_store_schema_mismatch":
+		return "DevMap store schema version does not match breaking-change engine; rebuild index."
+	case "breaking_check_unavailable":
+		return "Breaking-change check could not run completely."
+	case "git_rev_invalid", "git_diff_failed", "file_blob_unreadable", "caller_resolution_failed", "route_contract_check_failed":
+		return "Breaking-change check degraded on repository or graph read."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -169,6 +183,71 @@ func Evaluate(in EvalInput) Report {
 			Message: d.Message,
 		})
 	}
+
+	var breakingQ *BreakingQualification
+	if in.BreakingErr != nil {
+		breakingQ = &BreakingQualification{
+			Available: false,
+			Error:     true,
+			ErrorCode: "breaking_check_unavailable",
+		}
+		degraded = append(degraded, DegradedItem{
+			Code:    "breaking_check_unavailable",
+			Message: FixedDegradedMessage("breaking_check_unavailable"),
+		})
+	} else if in.Breaking != nil {
+		b := in.Breaking
+		breakingQ = &BreakingQualification{
+			Available:                    true,
+			Schema:                       b.Schema,
+			Verdict:                      b.Verdict,
+			BlockingCount:                b.BlockingCount,
+			AdvisoryCount:                b.AdvisoryCount,
+			BrokenCallersCount:           b.BrokenCallersCount,
+			TransitiveBrokenCallersCount: b.TransitiveBrokenCallersCount,
+			UpdatedCallersCount:          b.UpdatedCallersCount,
+			RouteMismatchesCount:         b.RouteMismatchesCount,
+			RangeCacheHit:                b.CacheStats.RangeCacheHit,
+			FileCacheHits:                b.CacheStats.FileCacheHits,
+			FileCacheMisses:              b.CacheStats.FileCacheMisses,
+		}
+		for _, bf := range b.Findings {
+			gapType := breakingFindingGapType(bf.Kind)
+			item := FindingItem{
+				ID:         bf.ID,
+				GapType:    gapType,
+				Severity:   bf.Severity,
+				Blocking:   bf.Blocking,
+				HardSafety: false,
+				Path:       redactSecretPath(bf.FilePath),
+				Line:       bf.Line,
+				Message:    FixedGapMessage(gapType),
+			}
+			findings = append(findings, item)
+			if bf.Blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
+		for _, bd := range b.Degraded {
+			code := safeWord(bd.Code)
+			if code == "unknown" {
+				code = "breaking_check_unavailable"
+			}
+			degraded = append(degraded, DegradedItem{
+				Code:    code,
+				Path:    redactSecretPath(bd.Path),
+				Message: FixedDegradedMessage(code),
+			})
+		}
+		if b.Verdict == "degraded" && len(b.Degraded) == 0 {
+			degraded = append(degraded, DegradedItem{
+				Code:    "breaking_check_unavailable",
+				Message: FixedDegradedMessage("breaking_check_unavailable"),
+			})
+		}
+	}
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem
@@ -219,6 +298,7 @@ func Evaluate(in EvalInput) Report {
 		GatesRun:        gatesRun,
 		Coverage:        cov,
 		Blast:           blastQ,
+		Breaking:        breakingQ,
 		Findings:        findings,
 		StubAllowed:     stubAllowed,
 		Degraded:        degraded,
@@ -226,16 +306,20 @@ func Evaluate(in EvalInput) Report {
 		SensitivePaths:  sensitive,
 		DependencyPaths: deps,
 		Summary: SummaryCounts{
-			ChangedFiles:     len(in.Range.ChangedFiles),
-			BlockingFindings: blockingCount,
-			AdvisoryFindings: advisoryCount,
-			HardSafety:       hardSafetyCount,
-			StubAllowed:      len(stubAllowed),
-			Degraded:         len(degraded),
-			Notices:          len(notices),
-			SensitivePaths:   len(sensitive),
-			DependencyPaths:  len(deps),
-			AffectedTests:    len(blastQ.AffectedTests),
+			ChangedFiles:            len(in.Range.ChangedFiles),
+			BlockingFindings:        blockingCount,
+			AdvisoryFindings:        advisoryCount,
+			HardSafety:              hardSafetyCount,
+			StubAllowed:             len(stubAllowed),
+			Degraded:                len(degraded),
+			Notices:                 len(notices),
+			SensitivePaths:          len(sensitive),
+			DependencyPaths:         len(deps),
+			AffectedTests:           len(blastQ.AffectedTests),
+			BreakingBlocking:        breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.BlockingCount }),
+			BreakingBrokenCallers:   breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.BrokenCallersCount + b.TransitiveBrokenCallersCount }),
+			BreakingUpdatedCallers:  breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.UpdatedCallersCount }),
+			BreakingRouteMismatches: breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.RouteMismatchesCount }),
 		},
 	}
 
@@ -293,6 +377,28 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	return rep
+}
+
+func breakingFindingGapType(kind string) string {
+	switch kind {
+	case "symbol_removed":
+		return "breaking_symbol_removed"
+	case "signature_changed", "declaration_changed":
+		return "breaking_signature_change"
+	case "transitive_caller_broken":
+		return "breaking_transitive_caller"
+	case "route_shape_mismatch", "route_high_risk_impact":
+		return "breaking_route_mismatch"
+	default:
+		return "breaking_signature_change"
+	}
+}
+
+func breakingCountField(b *BreakingQualification, fn func(*BreakingQualification) int) int {
+	if b == nil {
+		return 0
+	}
+	return fn(b)
 }
 
 func changedFilesAgree(rangeChanged []string, blastChanged []devmap.BlastChangedFile) bool {

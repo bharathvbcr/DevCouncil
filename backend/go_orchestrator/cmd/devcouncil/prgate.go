@@ -263,9 +263,11 @@ Exit codes:
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast on mergeBase..headSHA.
+	// Run DevMap build (if requested) + blast + breaking-check on mergeBase..headSHA.
 	var blast *devmap.Blast
 	var blastErr error
+	var breaking *devmap.BreakingCheckReport
+	var breakingErr error
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
 	} else {
@@ -282,6 +284,7 @@ Exit codes:
 			}
 			if blastErr == nil {
 				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
+				breaking, breakingErr = dm.BreakingCheck(ctx, mergeBaseSHA, headSHA)
 			}
 		}
 	}
@@ -294,6 +297,8 @@ Exit codes:
 		Range:        rangeRes,
 		Blast:        blast,
 		BlastErr:     blastErr,
+		Breaking:     breaking,
+		BreakingErr:  breakingErr,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

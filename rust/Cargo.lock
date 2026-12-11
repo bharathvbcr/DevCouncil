@@ -275,6 +275,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-breaking-check"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "dc-glob",
+ "dc-proc",
+ "devmap-extract",
+ "devmap-query",
+ "devmap-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "dc-evidence"
 version = "0.2.5"
 dependencies = [
@@ -392,6 +408,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "clap",
+ "dc-breaking-check",
  "dc-evidence",
  "dc-redact",
  "dc-regress",

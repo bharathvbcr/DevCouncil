@@ -130,6 +130,12 @@ func RenderMarkdown(r Report) string {
 	fmt.Fprintf(&b, "| Degraded checks | %d |\n", r.Summary.Degraded)
 	fmt.Fprintf(&b, "| Sensitive config/workflow paths | %d |\n", r.Summary.SensitivePaths)
 	fmt.Fprintf(&b, "| Affected test files (DevMap) | %d |\n", r.Summary.AffectedTests)
+	if r.Breaking != nil && r.Breaking.Available {
+		fmt.Fprintf(&b, "| Breaking-change blocks | %d |\n", r.Summary.BreakingBlocking)
+		fmt.Fprintf(&b, "| Un-updated broken callers | %d |\n", r.Summary.BreakingBrokenCallers)
+		fmt.Fprintf(&b, "| Callers updated in diff | %d |\n", r.Summary.BreakingUpdatedCallers)
+		fmt.Fprintf(&b, "| API route contract mismatches | %d |\n", r.Summary.BreakingRouteMismatches)
+	}
 
 	if len(r.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")
