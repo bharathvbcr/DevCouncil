@@ -1422,6 +1422,11 @@ pub(super) fn extract_treesitter_before_deadline(
                     diagnostics,
                     routes,
                     wiring,
+                    module_docstring: crate::module_doc::extract_module_docstring(
+                        root,
+                        source,
+                        effective_lang,
+                    ),
                     go_package: (lang == "go")
                         .then(|| go_package_name(root, source))
                         .flatten(),

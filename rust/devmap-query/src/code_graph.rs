@@ -1280,6 +1280,31 @@ pub fn build_code_graph_value(
         .map(|ext| ext.file_path.as_str())
         .collect();
     let intel = devmap_analyze::graph_intel(edges, &churn, &known_files);
+    let computed_arch;
+    let arch: &devmap_analyze::ArchitectureSummary = if analysis.architecture.computed {
+        &analysis.architecture
+    } else {
+        computed_arch =
+            devmap_analyze::analyze_architecture(extractions, edges, &analysis.communities);
+        &computed_arch
+    };
+    let architecture_subsystems: Vec<Value> = arch
+        .subsystems
+        .iter()
+        .map(|sub| {
+            json!({
+                "area": sub.area,
+                "layer": sub.layer.as_str(),
+                "topological_depth": sub.topological_depth,
+                "in_cycle": sub.in_cycle,
+                "cycle_peers": sub.cycle_peers,
+                "upstream": sub.upstream,
+                "downstream": sub.downstream,
+                "role_file_counts": sub.role_counts,
+                "key_exports": sub.key_exports,
+            })
+        })
+        .collect();
 
     let payload = json!({
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,
@@ -1346,6 +1371,9 @@ pub fn build_code_graph_value(
             // written, so the Hotspots tab said "(no churn data)" on a
             // repository with three months of history.
             "hotspots": intel.hotspots,
+            "architecture": {
+                "subsystems": architecture_subsystems,
+            },
             "devmap_rust": {
                 "engine": CONSUMER_MAP_ENGINE,
                 "generation_id": freshness.generation_id,
@@ -1427,6 +1455,7 @@ pub fn build_code_graph_value(
                 // Whether a churn bound cut the history short. `true` makes
                 // every `churn` count a lower bound rather than the window's.
                 "hotspots_churn_truncated": intel.hotspots_churn_truncated,
+                "architecture_computed": true,
                 "unavailable": unavailable,
             },
         },

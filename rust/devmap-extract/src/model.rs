@@ -2112,6 +2112,13 @@ pub struct Extraction {
     pub routes: Vec<ExtractedRoute>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wiring: Vec<WiringAnnotation>,
+    /// First plain-text sentence of the file's module-level doc comment or
+    /// docstring (`//!` in Rust, module docstring in Python, package comment in
+    /// Go, leading JSDoc in TypeScript/JavaScript), bounded and stripped of
+    /// markdown links. Cleared by [`crate::secret::withhold_secret_values`] on
+    /// secret paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_docstring: Option<String>,
     /// Go `package` clause. Required after durable persist strips `source_code`,
     /// so G20 stars and package-level import edges survive reload.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -400,18 +400,17 @@ fn consumer_manifest_json(
     let mut handoff_paths_total = 0usize;
     let mut role_files_shown = 0usize;
     let mut role_files_total = 0usize;
-    // `/`-prefixed and lowercased once per file, for the role rules below. The
-    // leading slash is what lets a token like `/tests/` anchor on a segment
-    // boundary rather than matching `mytests/`.
-    let lowered_paths: BTreeMap<&str, String> = file_paths
+    let computed_arch;
+    let arch: &devmap_analyze::ArchitectureSummary = if analysis.architecture.computed {
+        &analysis.architecture
+    } else {
+        computed_arch =
+            devmap_analyze::analyze_architecture(extractions, edges, &analysis.communities);
+        &computed_arch
+    };
+    let extractions_by_path: BTreeMap<&str, &Extraction> = extractions
         .iter()
-        .map(|path| {
-            (
-                *path,
-                format!("/{}", path.replace('\\', "/").trim_start_matches('/'))
-                    .to_ascii_lowercase(),
-            )
-        })
+        .map(|ext| (ext.file_path.as_str(), ext))
         .collect();
     let subsystems: Vec<Value> = kept
         .iter()
@@ -462,12 +461,34 @@ fn consumer_manifest_json(
                 .copied()
                 .filter(|path| path.starts_with(&prefix))
                 .collect();
-            let (buckets, bucket_counts) = role_buckets(&area_files, &lowered_paths);
+            let (buckets, bucket_counts) = role_buckets(&area_files, arch, &extractions_by_path);
             role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
             role_files_total += bucket_counts.values().sum::<usize>();
+            let sub_arch = arch.subsystem(area);
+            let layer = sub_arch
+                .map(|s| s.layer)
+                .unwrap_or(devmap_analyze::LayerTier::Isolated);
+            let topological_depth = sub_arch.map_or(0, |s| s.topological_depth);
+            let in_cycle = sub_arch.is_some_and(|s| s.in_cycle);
+            let upstream = sub_arch.map(|s| s.upstream.as_slice()).unwrap_or(&[]);
+            let downstream = sub_arch.map(|s| s.downstream.as_slice()).unwrap_or(&[]);
+            let key_exports = sub_arch.map(|s| s.key_exports.as_slice()).unwrap_or(&[]);
             json!({
                 "area": area,
-                "summary": subsystem_summary(area, &area_files, &bucket_counts, extractions),
+                "layer": layer.as_str(),
+                "topological_depth": topological_depth,
+                "in_cycle": in_cycle,
+                "upstream": upstream,
+                "downstream": downstream,
+                "key_exports": key_exports,
+                "summary": subsystem_summary(
+                    area,
+                    &area_files,
+                    &bucket_counts,
+                    extractions,
+                    sub_arch,
+                    inventory,
+                ),
                 "entry_points": entry.entry_points,
                 "critical_files": [entry.path],
                 "neighbors": names,
@@ -839,6 +860,7 @@ fn consumer_manifest_json(
                 // directly, but nothing computed it.
                 "frameworks_computed": true,
                 "subsystem_summaries_computed": true,
+                "architecture_computed": true,
                 // Both read from the repository inventory rather than from the
                 // extractions. `true` here means the walk ran and the lists
                 // above are its answer, empty or not; `false` means no
@@ -1007,80 +1029,6 @@ const SUBSYSTEM_HANDOFF_CAP: usize = 16;
 /// kept so the two producers' artifacts stay comparable.
 const SUBSYSTEM_ROLE_FILE_CAP: usize = 4;
 
-/// What role a file plays inside its subsystem: `(role, suffixes, tokens)`.
-///
-/// The vocabulary and the order are the retired Python writer's
-/// `_GENERIC_ROLE_RULES` (removed in d232dea), deliberately: `test_resolver.py`,
-/// `wiki.py`, `map_viz.py` and the generated agent guide were all written
-/// against these names, and a second vocabulary here would make the field's
-/// history unreadable for no gain.
-///
-/// **Ordered most-specific first, first match wins**, so `routes/user_test.py`
-/// is a test rather than an `api` file and a migration is a migration before it
-/// is an `entry`. Without that a path lands in several buckets and they stop
-/// partitioning the subsystem — which matters concretely, because
-/// `verification/test_resolver.py` runs what it finds in `tests`.
-///
-/// An empty suffix list means the rule does not care about the extension.
-type RoleRule = (
-    &'static str,
-    &'static [&'static str],
-    &'static [&'static str],
-);
-const GENERIC_ROLE_RULES: &[RoleRule] = &[
-    (
-        "migrations",
-        &[],
-        &["/migrations/", "/migrate", "migration_"],
-    ),
-    (
-        "entry",
-        &[],
-        &[
-            "/main.",
-            "/index.",
-            "/__main__.",
-            "/app.",
-            "/server.",
-            "/cmd/",
-        ],
-    ),
-    (
-        "api",
-        &[],
-        &[
-            "/router",
-            "/routes",
-            "/handler",
-            "/controller",
-            "/api/",
-            "/endpoints",
-        ],
-    ),
-    (
-        "models",
-        &[],
-        &["/model", "/schema", "/types.", "/entities", ".proto"],
-    ),
-    (
-        "services",
-        &[],
-        &[
-            "/service",
-            "/client",
-            "/provider",
-            "/adapter",
-            "/repository",
-        ],
-    ),
-    (
-        "config",
-        &["yaml", "yml", "toml", "ini", "env"],
-        &["/config", ".config.", "settings"],
-    ),
-    ("docs", &["md", "rst", "adoc"], &["/docs/"]),
-];
-
 /// The lowercased extension of a path, without the dot; `""` when it has none.
 fn path_suffix(lower_name: &str) -> &str {
     match lower_name.rsplit_once('.') {
@@ -1152,17 +1100,47 @@ fn file_kind(path: &str, language: &str) -> &'static str {
 /// Deterministic by construction (R4): the inputs are sorted maps and a slice
 /// in the map's own file order, and the language tally is resolved by count
 /// then by name so a tie cannot be broken by hash order.
+/// Look up a verified package manifest description for `area` (exact match or
+/// nearest non-root owning package directory such as `rust/devmap-analyze/src`
+/// -> `rust/devmap-analyze`), falling back to the subsystem's extracted root
+/// `module_docstring`. Never fabricates prose when neither exists.
+fn subsystem_verified_description<'a>(
+    area: &str,
+    sub_arch: Option<&'a devmap_analyze::SubsystemArchitecture>,
+    inventory: &'a crate::inventory::RepoInventory,
+) -> Option<&'a str> {
+    // 1. Exact directory match in package manifest descriptions.
+    if let Some(desc) = inventory.package_descriptions.get(area) {
+        return Some(desc.as_str());
+    }
+    // 2. Nearest non-root parent directory (e.g. `rust/devmap-analyze/src` -> `rust/devmap-analyze`).
+    let mut cursor = area;
+    while let Some((parent, _)) = cursor.rsplit_once('/') {
+        if parent.is_empty() || parent == "." {
+            break;
+        }
+        if let Some(desc) = inventory.package_descriptions.get(parent) {
+            return Some(desc.as_str());
+        }
+        cursor = parent;
+    }
+    // 3. Verified module docstring from the subsystem's root/primary file.
+    sub_arch.and_then(|s| s.module_docstring.as_deref())
+}
+
+/// One subsystem described from its authoritative [`devmap_analyze::SubsystemArchitecture`]
+/// and verified [`crate::inventory::RepoInventory`] metadata: layer tier,
+/// verified package or module description when present, file/language/role
+/// composition, key exports, and upstream/downstream dependencies.
 fn subsystem_summary(
     area: &str,
     area_files: &[&str],
-    role_counts: &BTreeMap<&'static str, usize>,
+    role_counts: &BTreeMap<String, usize>,
     extractions: &[Extraction],
+    sub_arch: Option<&devmap_analyze::SubsystemArchitecture>,
+    inventory: &crate::inventory::RepoInventory,
 ) -> String {
     let file_count = area_files.len();
-    // The area's own files, by language. Built from the extraction list rather
-    // than from the path, because the language is a decision `detect_language`
-    // already made and re-deriving it here would be a second answer to one
-    // question.
     let members: BTreeSet<&str> = area_files.iter().copied().collect();
     let mut by_language: BTreeMap<&str, usize> = BTreeMap::new();
     for ext in extractions {
@@ -1178,112 +1156,89 @@ fn subsystem_summary(
     let mut ranked: Vec<(&&str, &usize)> = by_language.iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
 
-    let mut summary = format!(
-        "{area}: {file_count} file{}",
+    let layer_tag = match sub_arch {
+        Some(s) if s.in_cycle => format!("{}, cycle", s.layer.as_str()),
+        Some(s) => s.layer.as_str().to_string(),
+        None => devmap_analyze::LayerTier::Isolated.as_str().to_string(),
+    };
+
+    let mut summary = format!("{area} [{layer_tag}]: ");
+    if let Some(desc) = subsystem_verified_description(area, sub_arch, inventory) {
+        summary.push_str(desc);
+        summary.push_str(" — ");
+    }
+
+    summary.push_str(&format!(
+        "{file_count} file{}",
         if file_count == 1 { "" } else { "s" }
-    );
+    ));
     match ranked.len() {
         0 => {}
         1 => summary.push_str(&format!(", {}", ranked[0].0)),
         _ => {
-            // The top three by file count. "mostly" is a claim about rank, not
-            // a majority, and the cap is why: naming every language of a
-            // 400-file area would be an inventory, not a summary.
             let named: Vec<&str> = ranked.iter().take(3).map(|(name, _)| **name).collect();
             summary.push_str(&format!(", mostly {}", named.join(", ")));
         }
     }
-    // Roles, in the order `role_buckets` keys them, so two renderings agree.
-    // `other` is deliberately not recited: it is the residue, and naming it
-    // would pad every summary with a word that distinguishes nothing.
+
     let roles: Vec<String> = role_counts
         .iter()
-        .filter(|(role, count)| **role != "other" && **count > 0)
+        .filter(|(role, count)| role.as_str() != "other" && **count > 0)
         .map(|(role, count)| format!("{count} {role}"))
         .collect();
     if !roles.is_empty() {
         summary.push_str(&format!(" ({})", roles.join(", ")));
     }
+
+    if let Some(arch) = sub_arch {
+        if !arch.key_exports.is_empty() {
+            let exports: Vec<&str> = arch
+                .key_exports
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            summary.push_str(&format!("; exports {}", exports.join(", ")));
+        }
+        if !arch.downstream.is_empty() {
+            let deps: Vec<&str> = arch.downstream.iter().take(3).map(String::as_str).collect();
+            summary.push_str(&format!("; depends on {}", deps.join(", ")));
+        }
+        if !arch.upstream.is_empty() {
+            let callers: Vec<&str> = arch.upstream.iter().take(3).map(String::as_str).collect();
+            summary.push_str(&format!("; used by {}", callers.join(", ")));
+        }
+    }
+
     summary
 }
 
-/// Bucket one subsystem's files by the role they play, with the real totals.
-///
-/// The sample and the counts are produced in one pass so they can never
-/// disagree about what was matched: a file that matched a role is counted and
-/// marked used even when it lost the cap, so `other` holds only genuinely
-/// unclassified files.
-///
-/// **`other` is always emitted when anything is left over, even if no rule
-/// matched at all.** The retired writer returned `{}` in that case, which
-/// reintroduces exactly the ambiguity this field is being fixed to remove — an
-/// area the map emits has files under it by construction, so it always has an
-/// answer, and "these files play no role I recognise" is one.
-fn role_buckets<'paths>(
-    area_files: &[&'paths str],
-    lowered_paths: &BTreeMap<&'paths str, String>,
-) -> (
-    BTreeMap<&'static str, Vec<String>>,
-    BTreeMap<&'static str, usize>,
-) {
-    let mut by_role: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
-    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut unclaimed: Vec<&str> = Vec::new();
+/// Bucket one subsystem's files by their authoritative structural role from
+/// [`devmap_analyze::ArchitectureSummary`], with real per-role totals.
+fn role_buckets(
+    area_files: &[&str],
+    arch: &devmap_analyze::ArchitectureSummary,
+    extractions_by_path: &BTreeMap<&str, &Extraction>,
+) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, usize>) {
+    let mut by_role: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for path in area_files {
-        // Normalized once for the whole generation, not once per area. Areas
-        // nest — `src/devcouncil` and `src/devcouncil/cli` both claim
-        // `src/devcouncil/cli/main.py` — so a per-area normalization pays for
-        // the deepest file as many times as it has ancestors.
-        let Some(lowered) = lowered_paths.get(*path) else {
-            // Unreachable while the table is built from the same `file_paths`
-            // this slice is filtered from, but a file whose role could not be
-            // *asked* must not disappear from the counts as well — that is a
-            // silent undercount wearing the same shape as "nothing matched".
-            unclaimed.push(path);
-            continue;
-        };
-        if devmap_extract::languages::is_test_path(path) {
-            let bucket = by_role.entry("tests").or_default();
-            if bucket.len() < SUBSYSTEM_ROLE_FILE_CAP {
-                bucket.push((*path).to_string());
-            }
-            *counts.entry("tests").or_default() += 1;
-            continue;
+        let role = arch
+            .role_of(path)
+            .or_else(|| {
+                extractions_by_path
+                    .get(path)
+                    .map(|ext| devmap_analyze::classify_file_role(ext))
+            })
+            .unwrap_or("other");
+        let bucket = by_role.entry(role.to_string()).or_default();
+        if bucket.len() < SUBSYSTEM_ROLE_FILE_CAP {
+            bucket.push((*path).to_string());
         }
-        let lower_name = lowered.rsplit('/').next().unwrap_or("");
-        let suffix = path_suffix(lower_name);
-
-        let matched = GENERIC_ROLE_RULES.iter().find(|(_, suffixes, tokens)| {
-            if !suffixes.is_empty() && !suffixes.contains(&suffix) {
-                return false;
-            }
-            tokens.iter().any(|token| lowered.contains(token))
-        });
-
-        match matched {
-            Some((role, _, _)) => {
-                let bucket = by_role.entry(role).or_default();
-                if bucket.len() < SUBSYSTEM_ROLE_FILE_CAP {
-                    bucket.push((*path).to_string());
-                }
-                *counts.entry(role).or_default() += 1;
-            }
-            None => unclaimed.push(path),
-        }
+        *counts.entry(role.to_string()).or_default() += 1;
     }
 
-    if !unclaimed.is_empty() {
-        by_role.insert(
-            "other",
-            unclaimed
-                .iter()
-                .take(SUBSYSTEM_ROLE_FILE_CAP)
-                .map(|path| (*path).to_string())
-                .collect(),
-        );
-        counts.insert("other", unclaimed.len());
-    }
     (by_role, counts)
 }
 

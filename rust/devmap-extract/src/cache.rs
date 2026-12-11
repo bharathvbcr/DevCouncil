@@ -957,7 +957,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+/// v110 adds `module_docstring`: the first plain-text sentence of a file's
+/// module-level doc comment or docstring (`//!`/`/*!` in Rust, module
+/// docstring in Python, package comment in Go, leading JSDoc in TS/JS). A
+/// v109 payload omits the field, which `serde(default)` reads back as `None`,
+/// so reusing cached rows would mix partial docstring coverage across
+/// subsystems.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

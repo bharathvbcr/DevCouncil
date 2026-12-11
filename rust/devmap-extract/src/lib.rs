@@ -44,6 +44,8 @@ pub mod lean;
 /// walks a parse tree is behind `parse`.
 pub mod markup;
 pub mod model;
+pub mod module_doc;
+pub use module_doc::{normalize_doc_sentence, DOC_SUMMARY_MAX_CHARS};
 
 /// Which characters are escaped wherever outside text is shown to an agent or
 /// a terminal. Ungated, and shared by the resolver and the query layer.
