@@ -832,6 +832,24 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
                 tx.execute(&format!("DELETE FROM {table}"), [])?;
             }
         }
+        let has_trigrams: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'trigram_terms'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_trigrams > 0 {
+            let literal_kind = crate::trigram::TrigramKind::Literal.as_i64();
+            tx.execute(
+                "DELETE FROM payload_trigram_terms
+                  WHERE term_id IN (SELECT term_id FROM trigram_terms WHERE kind = ?1)",
+                [literal_kind],
+            )?;
+            tx.execute(
+                "DELETE FROM trigram_postings WHERE kind = ?1",
+                [literal_kind],
+            )?;
+            tx.execute("DELETE FROM trigram_terms WHERE kind = ?1", [literal_kind])?;
+        }
 
         let has_file_payloads: i64 = tx.query_row(
             "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'file_payloads'",

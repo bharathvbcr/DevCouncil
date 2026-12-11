@@ -10,8 +10,10 @@ pub mod extract_cache;
 pub(crate) mod payload_codec;
 pub mod schema;
 pub mod seed;
+pub mod trigram;
 
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
+pub use trigram::{FuzzyCandidate, TrigramKind};
 
 pub use delta::{
     DeltaBusy, DeltaDamaged, DeltaEdgeRecord, DeltaFileRecord, DeltaSnapshot, DeltaStore,

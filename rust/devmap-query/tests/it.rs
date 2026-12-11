@@ -89,6 +89,8 @@ mod every_store_answer_leaves_with_the_stores_verdict;
 mod explore_and_affected;
 #[cfg(feature = "parse")]
 mod file_liveness_characterization;
+#[cfg(feature = "parse")]
+mod fuzzy_recovery;
 mod git_is_bounded_on_the_artifact_path;
 #[cfg(feature = "parse")]
 mod graph_intel_is_emitted;

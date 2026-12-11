@@ -254,6 +254,115 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
+    fn fuzzy_candidates(
+        &self,
+        kind: devmap_store::TrigramKind,
+        query: &str,
+        limit: usize,
+    ) -> Vec<crate::model::RecoveryCandidate> {
+        let kind_label = match kind {
+            devmap_store::TrigramKind::Symbol => "symbol",
+            devmap_store::TrigramKind::Path => "path",
+            devmap_store::TrigramKind::Literal => "literal",
+        };
+        let raw = if let Some(stacked) = self.stacked {
+            stacked
+                .fuzzy_candidates(kind, query, limit)
+                .unwrap_or_default()
+        } else {
+            self.store
+                .fuzzy_candidates(kind, query, limit)
+                .unwrap_or_default()
+        };
+        raw.into_iter()
+            .map(|c| crate::model::RecoveryCandidate {
+                value: c.value,
+                kind: kind_label.to_string(),
+                score: c.score,
+            })
+            .collect()
+    }
+
+    fn fuzzy_symbol_or_path_candidates(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Vec<crate::model::RecoveryCandidate> {
+        let mut combined = self.fuzzy_candidates(devmap_store::TrigramKind::Symbol, query, limit);
+        for cand in self.fuzzy_candidates(devmap_store::TrigramKind::Path, query, limit) {
+            if !combined.iter().any(|c| c.value == cand.value) {
+                combined.push(cand);
+            }
+        }
+        combined.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.value.cmp(&b.value)));
+        combined.truncate(limit);
+        combined
+    }
+
+    fn symbol_miss_recovery(&self, code: &str, target: &str) -> crate::model::RecoveryHint {
+        let candidates = self.fuzzy_symbol_or_path_candidates(target, 5);
+        let message = if candidates.is_empty() {
+            format!(
+                "No indexed symbol or file matched '{target}'. Try `search` to locate the exact symbol or file path."
+            )
+        } else {
+            let preview = candidates
+                .iter()
+                .take(3)
+                .map(|c| format!("'{}'", c.value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "No indexed symbol or file matched '{target}'. Closest indexed matches: {preview}. Try `search` to locate the exact symbol or file path."
+            )
+        };
+        crate::model::RecoveryHint {
+            code: code.to_string(),
+            message,
+            next_tool: Some("search".to_string()),
+            candidates,
+            detail: Some(serde_json::json!({ "target": target })),
+        }
+    }
+
+    fn search_recovery_hint(&self, query: &str, next_tool: &str) -> crate::model::RecoveryHint {
+        let mut combined = self.fuzzy_candidates(devmap_store::TrigramKind::Symbol, query, 5);
+        for cand in self.fuzzy_candidates(devmap_store::TrigramKind::Path, query, 3) {
+            if !combined.iter().any(|c| c.value == cand.value) {
+                combined.push(cand);
+            }
+        }
+        for cand in self.fuzzy_candidates(devmap_store::TrigramKind::Literal, query, 3) {
+            if !combined.iter().any(|c| c.value == cand.value) {
+                combined.push(cand);
+            }
+        }
+        combined.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.value.cmp(&b.value)));
+        combined.truncate(5);
+        let message = if combined.is_empty() {
+            format!(
+                "No indexed definitions matched '{query}'. Try `{next_tool}` or broaden the query."
+            )
+        } else {
+            let preview = combined
+                .iter()
+                .take(3)
+                .map(|c| format!("'{}'", c.value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "No indexed definitions matched '{query}'. Closest indexed matches: {preview}. Try `{next_tool}` or broaden the query."
+            )
+        };
+        crate::model::RecoveryHint {
+            code: "no_matches".to_string(),
+            message,
+            next_tool: Some(next_tool.to_string()),
+            candidates: combined,
+            detail: Some(serde_json::json!({ "query": query })),
+        }
+    }
+
     /// Symbols the index records as test entry points (a `#[test]` function,
     /// a Go `TestX`, …), including ones inside non-test files such as a Rust
     /// `#[cfg(test)]` module. Public for `impact --no-tests`, which must not
@@ -435,6 +544,8 @@ impl<'a> StoreQueryEngine<'a> {
                     devmap_analyze::combine_reasons(response.walk_incomplete.take(), outside.note);
                 if let Some(reason) = outside.reason {
                     response.resolution = ResolutionAvailability::Unavailable { reason };
+                } else {
+                    response.recovery = Some(self.search_recovery_hint(&req.query, "literals"));
                 }
             }
             response.scope = scope;
@@ -668,7 +779,9 @@ impl<'a> StoreQueryEngine<'a> {
             traversal::refuse_ambiguous(target, &named.iter().cloned().collect::<Vec<_>>())?;
         }
         if named.is_empty() {
-            return Ok(not_indexed());
+            let mut resp = not_indexed();
+            resp.recovery = Some(self.symbol_miss_recovery("symbol_not_indexed", target));
+            return Ok(resp);
         }
         self.cancel.check()?;
         let call_blind = self.call_blind_starts(named.iter().map(|(_, file)| file.as_str()))?;
@@ -1268,15 +1381,103 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let path = match search {
                 PathSearch::Found(path) => path,
-                // The only outcome that is a claim about the graph.
+                // Check whether `from` or `to` exist in the index before claiming
+                // "no indexed path" — a mistyped endpoint is a different fact from
+                // two indexed symbols that do not connect.
                 PathSearch::NoPath => {
-                    return Ok(unavailable(format!(
-                        "no indexed path from {from:?} to {to:?}"
-                    )))
+                    let from_exists = !indexed_traversal_starts(&index, from, false, 0.0, &self.cancel)?
+                        .is_empty()
+                        || !indexed_traversal_starts(&index, from, true, 0.0, &self.cancel)?
+                            .is_empty();
+                    let to_exists = !indexed_traversal_starts(&index, to, false, 0.0, &self.cancel)?
+                        .is_empty()
+                        || !indexed_traversal_starts(&index, to, true, 0.0, &self.cancel)?
+                            .is_empty();
+                    match (from_exists, to_exists) {
+                        (false, false) => {
+                            let mut candidates = self.fuzzy_symbol_or_path_candidates(from, 3);
+                            for cand in self.fuzzy_symbol_or_path_candidates(to, 3) {
+                                if !candidates.iter().any(|c| c.value == cand.value) {
+                                    candidates.push(cand);
+                                }
+                            }
+                            candidates.truncate(5);
+                            let mut resp = unavailable(format!(
+                                "neither {from:?} nor {to:?} is indexed"
+                            ));
+                            resp.recovery = Some(crate::model::RecoveryHint {
+                                code: "endpoints_not_indexed".to_string(),
+                                message: format!(
+                                    "Neither source endpoint {from:?} nor target endpoint {to:?} was found in the index. Use `search` to find valid symbol names."
+                                ),
+                                next_tool: Some("search".to_string()),
+                                candidates,
+                                detail: Some(serde_json::json!({
+                                    "missing": ["from", "to"],
+                                    "from": from,
+                                    "to": to,
+                                })),
+                            });
+                            return Ok(resp);
+                        }
+                        (false, true) => {
+                            let candidates = self.fuzzy_symbol_or_path_candidates(from, 5);
+                            let mut resp = unavailable(format!(
+                                "source endpoint {from:?} is not indexed"
+                            ));
+                            resp.recovery = Some(crate::model::RecoveryHint {
+                                code: "from_endpoint_not_indexed".to_string(),
+                                message: format!(
+                                    "Source endpoint {from:?} was not found in the index (target {to:?} is indexed). Use `search` to locate the source symbol."
+                                ),
+                                next_tool: Some("search".to_string()),
+                                candidates,
+                                detail: Some(serde_json::json!({
+                                    "missing": ["from"],
+                                    "from": from,
+                                })),
+                            });
+                            return Ok(resp);
+                        }
+                        (true, false) => {
+                            let candidates = self.fuzzy_symbol_or_path_candidates(to, 5);
+                            let mut resp = unavailable(format!(
+                                "target endpoint {to:?} is not indexed"
+                            ));
+                            resp.recovery = Some(crate::model::RecoveryHint {
+                                code: "to_endpoint_not_indexed".to_string(),
+                                message: format!(
+                                    "Target endpoint {to:?} was not found in the index (source {from:?} is indexed). Use `search` to locate the target symbol."
+                                ),
+                                next_tool: Some("search".to_string()),
+                                candidates,
+                                detail: Some(serde_json::json!({
+                                    "missing": ["to"],
+                                    "to": to,
+                                })),
+                            });
+                            return Ok(resp);
+                        }
+                        (true, true) => {
+                            let mut resp = unavailable(format!(
+                                "no indexed path from {from:?} to {to:?}"
+                            ));
+                            resp.recovery = Some(crate::model::RecoveryHint {
+                                code: "no_indexed_path".to_string(),
+                                message: format!(
+                                    "Both {from:?} and {to:?} are indexed, but no directed call path connects them. Try `impact` on {to:?} or `deps` on {from:?} to inspect their neighborhoods."
+                                ),
+                                next_tool: Some("impact".to_string()),
+                                candidates: Vec::new(),
+                                detail: None,
+                            });
+                            return Ok(resp);
+                        }
+                    }
                 }
                 // A limit stopped the walk, so the graph was never asked. Saying
                 // "no path" here is how an agent concludes two symbols are
-                // unrelated when the path is merely longer than `--depth`.
+                // unrelated when the path is merely longer than `max_depth`.
                 PathSearch::Exhausted {
                     depth_capped,
                     node_capped,
@@ -1296,11 +1497,25 @@ impl<'a> StoreQueryEngine<'a> {
                     } else {
                         limits.join(" and ")
                     };
-                    return Ok(unavailable(format!(
+                    let mut resp = unavailable(format!(
                         "search from {from:?} to {to:?} stopped at {limits} after visiting \
                          {visited} nodes without reaching the target; whether a path exists \
-                         is unknown — retry with a larger --depth"
-                    )));
+                         is unknown — retry with a larger max_depth"
+                    ));
+                    resp.recovery = Some(crate::model::RecoveryHint {
+                        code: "trace_budget_exhausted".to_string(),
+                        message: format!(
+                            "Trace stopped at {limits} after visiting {visited} nodes. Retry `trace` with a larger `max_depth`."
+                        ),
+                        next_tool: Some("trace".to_string()),
+                        candidates: Vec::new(),
+                        detail: Some(serde_json::json!({
+                            "parameter": "max_depth",
+                            "current_max_depth": max_depth,
+                            "visited": visited,
+                        })),
+                    });
+                    return Ok(resp);
                 }
             };
             let mut response = atomic_budget_take(path, req.token_budget, |_| 25);
@@ -1802,10 +2017,12 @@ impl<'a> StoreQueryEngine<'a> {
                 None => format!("{target} has no indexed traversal start"),
             };
             let coverage_gap = unscoped_gap;
+            let recovery = Some(self.symbol_miss_recovery("traversal_start_not_indexed", target));
             let mut response = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
             });
             response.walk_incomplete = coverage_gap.clone();
+            response.recovery = recovery.clone();
             // "Nothing looked" and "nothing was found" must not render alike on
             // either half: the bands go out `Unavailable` with the target named,
             // never as a radius of zero.
@@ -1816,6 +2033,7 @@ impl<'a> StoreQueryEngine<'a> {
                     let mut layers =
                         unavailable_response(ResolutionAvailability::Unavailable { reason });
                     layers.walk_incomplete = coverage_gap.clone();
+                    layers.recovery = recovery;
                     layers
                 },
                 seeds_total: 0,
@@ -2788,8 +3006,20 @@ impl<'a> StoreQueryEngine<'a> {
                         resolution: ResolutionAvailability::Unavailable {
                             reason: "no persisted generation is available".to_string(),
                         },
+                        recovery: None,
                     });
                 }
+                let candidates =
+                    self.fuzzy_candidates(devmap_store::TrigramKind::Path, &path, 5);
+                let message = if candidates.is_empty() {
+                    format!(
+                        "Path {path:?} is not in the index. Use `search` to locate indexed files."
+                    )
+                } else {
+                    format!(
+                        "Path {path:?} is not in the index. Try one of the close indexed paths or use `search`."
+                    )
+                };
                 return Ok(SkeletonReport {
                     file: path,
                     presence: SkeletonPresence::NotInIndex,
@@ -2799,6 +3029,13 @@ impl<'a> StoreQueryEngine<'a> {
                     truncated: false,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
+                    recovery: Some(crate::model::RecoveryHint {
+                        code: "path_not_in_index".to_string(),
+                        message,
+                        next_tool: Some("search".to_string()),
+                        candidates,
+                        detail: None,
+                    }),
                 });
             };
 
@@ -2812,6 +3049,7 @@ impl<'a> StoreQueryEngine<'a> {
                     truncated: false,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
+                    recovery: None,
                 });
             }
 
@@ -2890,6 +3128,7 @@ impl<'a> StoreQueryEngine<'a> {
                 truncated: packed.truncated,
                 source_freshness: freshness,
                 resolution: ResolutionAvailability::Available,
+                recovery: None,
             })
         })
     }
@@ -3055,6 +3294,7 @@ impl<'a> StoreQueryEngine<'a> {
                 truncated: false,
                 tokens_used: 0,
                 walk_incomplete: Some("no persisted generation is available".to_string()),
+                recovery: None,
             });
         };
         let fetched = page.rows.len();
@@ -3092,6 +3332,36 @@ impl<'a> StoreQueryEngine<'a> {
                     "literal page cap of {LITERAL_PAGE_CAP} cut the read; {total} sites match and {fetched} were loaded"
                 )
             });
+        let recovery = (total == 0).then(|| {
+            let candidates =
+                self.fuzzy_candidates(devmap_store::TrigramKind::Literal, query, 5);
+            let message = if exact {
+                if candidates.is_empty() {
+                    format!(
+                        "No exact string literal matched {query:?}. Retry `literals` with `exact: false` for substring matching, or use `search` for symbol names."
+                    )
+                } else {
+                    format!(
+                        "No exact string literal matched {query:?}. Try one of the close indexed literals or retry `literals` with `exact: false`."
+                    )
+                }
+            } else if candidates.is_empty() {
+                format!(
+                    "No indexed string literal matched {query:?}. Check casing (literal matching is case-sensitive) or use `search` for symbol names."
+                )
+            } else {
+                format!(
+                    "No indexed string literal matched {query:?}. Try one of the close indexed literals or adjust casing."
+                )
+            };
+            crate::model::RecoveryHint {
+                code: "literal_not_found".to_string(),
+                message,
+                next_tool: Some("literals".to_string()),
+                candidates,
+                detail: exact.then(|| serde_json::json!({"relax_exact": true})),
+            }
+        });
         Ok(LiteralReport {
             query: query.to_string(),
             exact,
@@ -3102,6 +3372,7 @@ impl<'a> StoreQueryEngine<'a> {
             truncated: hidden > 0,
             tokens_used,
             walk_incomplete,
+            recovery,
         })
     }
 
@@ -3244,6 +3515,9 @@ impl<'a> StoreQueryEngine<'a> {
                 .then(|| index.coverage_note(query, &head))
                 .flatten(),
         );
+        if response.total == 0 {
+            response.recovery = Some(self.search_recovery_hint(query, "literals"));
+        }
         Ok(response)
     }
 
@@ -3559,6 +3833,7 @@ impl<'a> StoreQueryEngine<'a> {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             response.walk_incomplete =
                 devmap_analyze::combine_reasons(coverage_gap, empty_ask_gap(query));
+            response.recovery = Some(self.search_recovery_hint(query, "search"));
             return Ok((response, Vec::new()));
         }
         // The evidence shape puts implementation ahead of tests on both paths
@@ -3898,6 +4173,7 @@ impl<'a> StoreQueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                recovery: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is

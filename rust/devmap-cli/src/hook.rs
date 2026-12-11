@@ -9722,6 +9722,7 @@ mod tests {
             truncated: false,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            recovery: None,
         };
         let text = format_skeleton_for_hook(&report);
         assert!(text.contains("list cut:"), "{text}");
@@ -9773,6 +9774,7 @@ mod tests {
             truncated: false,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            recovery: None,
         };
         let text = format_skeleton_for_hook(&report);
         let rows: Vec<_> = text.lines().filter(|l| l.starts_with("  L")).collect();
@@ -9796,6 +9798,7 @@ mod tests {
             truncated: false,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            recovery: None,
         });
         let empty = format_skeleton_for_hook(&devmap_query::SkeletonReport {
             file: "empty.py".into(),
@@ -9806,6 +9809,7 @@ mod tests {
             truncated: false,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            recovery: None,
         });
         assert!(missing.contains("not in the DevMap index"), "{missing}");
         assert!(empty.contains("no definitions"), "{empty}");

@@ -589,6 +589,8 @@ impl Store {
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
+        tx.prepare_cached("DELETE FROM payload_trigram_terms WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
         Ok(fts)
     }
 
@@ -644,6 +646,9 @@ impl Store {
             fts_rows += Self::delete_payload_rows(tx, *payload_id)?;
             tx.prepare_cached("DELETE FROM file_payloads WHERE payload_id = ?1")?
                 .execute(params![payload_id])?;
+        }
+        if !orphans.is_empty() {
+            crate::trigram::prune_orphan_trigram_terms(tx)?;
         }
         Ok(fts_rows)
     }

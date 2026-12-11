@@ -582,15 +582,27 @@ impl Store {
               WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
                 AND value <> ?2",
         )?;
+        let mut drop_secret_trigrams = tx.prepare(
+            "DELETE FROM payload_trigram_terms
+              WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
+                AND term_id IN (SELECT term_id FROM trigram_terms WHERE kind = ?2)",
+        )?;
         let mut payloads =
             tx.prepare("SELECT payload_id, extraction_json FROM file_payloads WHERE file_id = ?1")?;
         let mut rewrite = tx.prepare(
             "UPDATE file_payloads SET extraction_json = ?2, entry_wiring_json = ?3
               WHERE payload_id = ?1",
         )?;
+        let mut scrubbed_any_trigrams = false;
         for (id, path) in secret_ids {
             withhold.execute(params![id, WITHHELD_LITERAL_VALUE])?;
             drop_values.execute(params![id, WITHHELD_LITERAL_VALUE])?;
+            if drop_secret_trigrams
+                .execute(params![id, crate::trigram::TrigramKind::Literal.as_i64()])?
+                > 0
+            {
+                scrubbed_any_trigrams = true;
+            }
             let rows = payloads
                 .query_map(params![id], |row| {
                     let payload_id: i64 = row.get(0)?;
@@ -618,6 +630,9 @@ impl Store {
                     ])?;
                 }
             }
+        }
+        if scrubbed_any_trigrams {
+            crate::trigram::prune_orphan_trigram_terms(tx)?;
         }
         Ok(())
     }
@@ -729,6 +744,36 @@ impl Store {
                 lit.enclosing_qualified_name,
                 lit.enclosing_name,
             ])?;
+        }
+        // Persist bounded trigram lookup entries for this payload's path,
+        // symbols, and non-secret literals.
+        {
+            use crate::trigram::{index_payload_term, TrigramKind, MAX_LITERALS_PER_PAYLOAD};
+            use devmap_extract::secret::{is_secret_path, WITHHELD_LITERAL_VALUE};
+
+            index_payload_term(tx, payload_id, TrigramKind::Path, &extraction.file_path)?;
+            for sym in &extraction.symbols {
+                index_payload_term(tx, payload_id, TrigramKind::Symbol, &sym.name)?;
+                if sym.qualified_name != sym.name {
+                    index_payload_term(tx, payload_id, TrigramKind::Symbol, &sym.qualified_name)?;
+                }
+            }
+            if !is_secret_path(&extraction.file_path) {
+                let mut indexed_literals = 0usize;
+                let mut seen_literals = std::collections::HashSet::new();
+                for lit in &extraction.literals {
+                    if indexed_literals >= MAX_LITERALS_PER_PAYLOAD {
+                        break;
+                    }
+                    if lit.value == WITHHELD_LITERAL_VALUE
+                        || !seen_literals.insert(lit.value.as_str())
+                    {
+                        continue;
+                    }
+                    index_payload_term(tx, payload_id, TrigramKind::Literal, &lit.value)?;
+                    indexed_literals += 1;
+                }
+            }
         }
         Ok(())
     }

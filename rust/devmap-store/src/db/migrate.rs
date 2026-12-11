@@ -7,10 +7,10 @@ use crate::schema::{
     MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
     MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
-    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
-    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
-    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
-    SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V3_TO_V4,
+    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
+    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
+    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -288,6 +288,74 @@ impl Store {
     fn migrate_to_v30(conn: &Connection) -> Result<()> {
         if !Self::has_column(conn, "generations", "policy_rule_set")? {
             conn.execute_batch(MIGRATION_V29_TO_V30)?;
+        }
+        Ok(())
+    }
+
+    /// The v31 rung: create the trigram lookup tables (`MIGRATION_V30_TO_V31`)
+    /// and backfill existing payloads' paths, symbols, and non-secret literals.
+    pub(crate) fn migrate_to_v31(conn: &Connection) -> Result<()> {
+        use crate::trigram::{index_payload_term, TrigramKind, MAX_LITERALS_PER_PAYLOAD};
+        use devmap_extract::secret::{is_secret_path, WITHHELD_LITERAL_VALUE};
+
+        conn.execute_batch(MIGRATION_V30_TO_V31)?;
+
+        // Backfill payloads that do not yet have any rows in `payload_trigram_terms`.
+        let payloads: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT fp.payload_id, p.path
+                   FROM file_payloads fp
+                   JOIN paths p ON p.id = fp.file_id
+                  WHERE fp.payload_id NOT IN (SELECT DISTINCT payload_id FROM payload_trigram_terms)",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>>>()?;
+            rows
+        };
+        if payloads.is_empty() {
+            return Ok(());
+        }
+
+        let mut sym_stmt =
+            conn.prepare("SELECT name, qualified_name FROM payload_nodes WHERE payload_id = ?1")?;
+        let mut lit_stmt = conn.prepare(
+            "SELECT DISTINCT value FROM payload_literals WHERE payload_id = ?1 LIMIT ?2",
+        )?;
+
+        for (payload_id, path) in payloads {
+            index_payload_term(conn, payload_id, TrigramKind::Path, &path)?;
+
+            let syms: Vec<(String, String)> = sym_stmt
+                .query_map(params![payload_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>>>()?;
+            for (name, qname) in syms {
+                index_payload_term(conn, payload_id, TrigramKind::Symbol, &name)?;
+                if qname != name {
+                    index_payload_term(conn, payload_id, TrigramKind::Symbol, &qname)?;
+                }
+            }
+
+            if !is_secret_path(&path) {
+                let lits: Vec<String> = lit_stmt
+                    .query_map(
+                        params![
+                            payload_id,
+                            i64::try_from(MAX_LITERALS_PER_PAYLOAD).unwrap_or(256)
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )?
+                    .collect::<Result<Vec<_>>>()?;
+                for value in lits {
+                    if value != WITHHELD_LITERAL_VALUE {
+                        index_payload_term(conn, payload_id, TrigramKind::Literal, &value)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -801,6 +869,7 @@ impl Store {
             Self::migrate_to_v28(tx)?;
             Self::migrate_to_v29(tx)?;
             Self::migrate_to_v30(tx)?;
+            Self::migrate_to_v31(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1228,6 +1297,11 @@ impl Store {
             Self::migrate_to_v30(conn)?;
             conn.execute("PRAGMA user_version = 30", [])?;
             version = 30;
+        }
+        if version == 30 {
+            Self::migrate_to_v31(conn)?;
+            conn.execute("PRAGMA user_version = 31", [])?;
+            version = 31;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

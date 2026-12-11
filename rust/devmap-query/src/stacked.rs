@@ -3186,6 +3186,100 @@ impl StackedStore {
         }
         Ok(Some(devmap_store::LiteralPage { total, rows }))
     }
+
+    /// Bounded trigram lookup across the stacked base snapshot and per-worktree
+    /// delta overlay.
+    ///
+    /// Base candidates whose only backing files are modified or tombstoned in
+    /// the delta are excluded, while delta-added symbols, paths, and non-secret
+    /// literals are merged and re-ranked. Secret-path literals are never
+    /// returned.
+    pub fn fuzzy_candidates(
+        &self,
+        kind: devmap_store::TrigramKind,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<devmap_store::FuzzyCandidate>> {
+        use devmap_extract::secret::{is_secret_path, WITHHELD_LITERAL_VALUE};
+        use devmap_store::trigram::{
+            is_indexable, rank_candidates, TrigramKind, DEFAULT_MIN_SCORE, MAX_LITERALS_PER_PAYLOAD,
+        };
+
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.has_delta_changes() {
+            return Ok(self.base.fuzzy_candidates_in(
+                self.lease.generation_id,
+                kind,
+                query,
+                limit,
+            )?);
+        }
+
+        let mut excluded: BTreeSet<String> = BTreeSet::new();
+        for p in self.overlay.modified_files.keys() {
+            excluded.insert(p.to_string_lossy().into_owned());
+        }
+        for p in &self.overlay.tombstoned_files {
+            excluded.insert(p.to_string_lossy().into_owned());
+        }
+
+        let base_fetch = limit.saturating_mul(4).max(20);
+        let mut pool: Vec<String> = self
+            .base
+            .fuzzy_candidates_in_excluding_files(
+                self.lease.generation_id,
+                kind,
+                query,
+                &excluded,
+                base_fetch,
+            )?
+            .into_iter()
+            .map(|c| c.value)
+            .collect();
+
+        for (path, ext) in &self.overlay.added_extractions {
+            match kind {
+                TrigramKind::Path => {
+                    if is_indexable(TrigramKind::Path, path) {
+                        pool.push(path.clone());
+                    }
+                }
+                TrigramKind::Symbol => {
+                    for sym in &ext.symbols {
+                        if is_indexable(TrigramKind::Symbol, &sym.name) {
+                            pool.push(sym.name.clone());
+                        }
+                        if sym.qualified_name != sym.name
+                            && is_indexable(TrigramKind::Symbol, &sym.qualified_name)
+                        {
+                            pool.push(sym.qualified_name.clone());
+                        }
+                    }
+                }
+                TrigramKind::Literal => {
+                    if is_secret_path(path) {
+                        continue;
+                    }
+                    let mut count = 0usize;
+                    for lit in &ext.literals {
+                        if count >= MAX_LITERALS_PER_PAYLOAD {
+                            break;
+                        }
+                        if lit.value != WITHHELD_LITERAL_VALUE
+                            && is_indexable(TrigramKind::Literal, &lit.value)
+                        {
+                            pool.push(lit.value.clone());
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(rank_candidates(query, pool, limit, DEFAULT_MIN_SCORE))
+    }
     pub fn status(&self) -> Result<StackedStatus> {
         let delta_bytes = self.delta.as_ref().map_or(0, DeltaStore::bytes_on_disk);
         let dirty_files = self.overlay.modified_files.len();

@@ -2111,6 +2111,35 @@ fn with_repo_path_guidance(description: &str) -> String {
 /// triple are the fields a reader has to consult before concluding that an empty
 /// `items` means "nothing is there", and they are the fields a client could not
 /// see declared anywhere before.
+fn recovery_output_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "Structured recovery hint attached when a query misses on a built index \
+    or a Cypher query is refused: machine-readable `code`, human-readable `message`, optional \
+    `next_tool`, ranked fuzzy `candidates` (`value`, `kind`, `score`), and optional `detail`.",
+        "properties": {
+            "code": {"type": "string"},
+            "message": {"type": "string"},
+            "next_tool": {"type": ["string", "null"]},
+            "candidates": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "score": {"type": "integer"}
+                    },
+                    "required": ["value", "kind", "score"]
+                }
+            },
+            "detail": {"type": ["object", "null"]}
+        },
+        "required": ["code", "message"],
+        "additionalProperties": true
+    })
+}
+
 fn budgeted_envelope(items: &str) -> Value {
     json!({
         "type": "object",
@@ -2137,7 +2166,8 @@ fn budgeted_envelope(items: &str) -> Value {
             "note": {"type": ["string", "null"],
                 "description": "Present when a complete answer has something worth reading — for \
     `deps`, an empty list over a target that has callers, or edges hidden by `min_rung`. It is \
-    information, not a warning: it never means the answer is partial."}
+    information, not a warning: it never means the answer is partial."},
+            "recovery": recovery_output_schema()
         },
         "required": ["items", "shown", "hidden", "total", "truncated", "tokens_used", "resolution"],
         "additionalProperties": true
@@ -2315,7 +2345,8 @@ Candidate list to verify, not a delete list.",
                     "description": "Signature plus span per definition; `signature_note` is set when the signature was not extracted."},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
-                "truncated": {"type": "boolean"}
+                "truncated": {"type": "boolean"},
+                "recovery": recovery_output_schema()
             },
             "required": ["file", "presence", "items", "shown", "total", "truncated"],
             "additionalProperties": true
@@ -2534,7 +2565,8 @@ Candidate list to verify, not a delete list.",
         framework."},
                 "risk": {"type": "string"},
                 "risk_reason": {"type": "string"},
-                "scan": {"type": "object"}
+                "scan": {"type": "object"},
+                "recovery": recovery_output_schema()
             },
             "required": ["route", "found", "consumers", "shape_mismatches", "risk",
                          "risk_reason", "scan"],
@@ -2556,7 +2588,8 @@ Candidate list to verify, not a delete list.",
                 "limit_requested": {"type": "integer"},
                 "limit_applied": {"type": "integer"},
                 "limit_capped": {"type": "boolean",
-                    "description": "True when a LIMIT above the server ceiling was cut to it."}
+                    "description": "True when a LIMIT above the server ceiling was cut to it."},
+                "recovery": recovery_output_schema()
             },
             "required": ["ok", "rows", "shown", "total", "truncated", "limit_applied"],
             "additionalProperties": true
@@ -2696,7 +2729,8 @@ Candidate list to verify, not a delete list.",
                 "tokens_used": {"type": "integer"},
                 "walk_incomplete": {"type": "string",
                     "description": "Set when the page cap cut the read, so hidden includes sites \
-        this page never loaded, or when no generation was available."}
+        this page never loaded, or when no generation was available."},
+                "recovery": recovery_output_schema()
             },
             "required": ["query", "exact", "items", "shown", "hidden", "total", "truncated",
                 "tokens_used"],
@@ -6079,5 +6113,36 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[test]
+    fn mcp_output_schemas_declare_optional_recovery() {
+        for cmd in [
+            "search",
+            "ask",
+            "deps",
+            "impact",
+            "trace",
+            "skeleton",
+            "literals",
+            "api_impact",
+            "cypher",
+        ] {
+            let schema = super::describe_output(cmd);
+            let props = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{cmd} output schema missing properties"));
+            assert!(
+                props.contains_key("recovery"),
+                "{cmd} output schema must declare optional `recovery` property"
+            );
+            let required = schema["required"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{cmd} output schema missing required"));
+            assert!(
+                !required.iter().any(|v| v == "recovery"),
+                "{cmd} output schema must keep `recovery` optional (not in required)"
+            );
+        }
     }
 }

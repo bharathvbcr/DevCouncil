@@ -305,6 +305,46 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    /// Structured recovery guidance when a query misses on a built index:
+    /// ranked fuzzy candidates from the store trigram index and recommended
+    /// next-tool guidance. Absent on hits and on unbuilt-store refusals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
+}
+
+/// One ranked fuzzy suggestion returned in [`RecoveryHint::candidates`].
+///
+/// The suggested text is stored under `value` so that literal candidates
+/// remain covered by [`CONTENT_BEARING_KEYS`] for host read-gating policies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecoveryCandidate {
+    /// Suggested symbol name, file path, non-secret literal, or route.
+    pub value: String,
+    /// Candidate kind: `"symbol"`, `"path"`, `"literal"`, `"route"`, or `"relationship"`.
+    pub kind: String,
+    /// Similarity score in `0..=100` (higher is closer).
+    pub score: u32,
+}
+
+/// Structured recovery hint attached to built-index misses and Cypher refusals.
+///
+/// Separate from `walk_incomplete`: a complete-index miss is a completed check
+/// and must never populate `walk_incomplete`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecoveryHint {
+    /// Machine-readable miss or refusal code.
+    pub code: String,
+    /// Human-readable guidance explaining why the query missed and how to recover.
+    pub message: String,
+    /// Recommended next tool to invoke (e.g. `"search"`, `"literals"`, `"routes"`, `"trace"`, `"cypher"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_tool: Option<String>,
+    /// Ranked fuzzy candidates from the persisted trigram index (or route map).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<RecoveryCandidate>,
+    /// Optional structured parameters (e.g. missing endpoints or suggested parameter name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
 }
 
 /// The unresolved call sites that name an `impact` target. See
@@ -819,6 +859,8 @@ pub struct LiteralReport {
     pub tokens_used: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
 }
 
 /// A test file the inbound walk reached, and how far away it was.
@@ -989,4 +1031,6 @@ pub struct SkeletonReport {
     pub truncated: bool,
     pub source_freshness: SourceFreshness,
     pub resolution: ResolutionAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
 }
