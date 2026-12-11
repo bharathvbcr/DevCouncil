@@ -1753,6 +1753,86 @@ impl Store {
         Ok((candidates, unsigned))
     }
 
+    /// Read symbol bloat and complexity metrics for the latest generation.
+    ///
+    /// Returns `(rows, unmeasured_symbols)` where `rows` carries every symbol
+    /// with a known persisted kind (so file-level god-file counts see all
+    /// symbols in each file) and `unmeasured_symbols` counts rows lacking the
+    /// schema-v31 AST metrics (`line_span IS NULL`) or carrying an unknown kind.
+    pub fn latest_symbol_metrics(&self) -> Result<(Vec<devmap_analyze::SymbolMetricsRow>, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok((Vec::new(), 0));
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
+                    n.body_nodes, n.line_span, n.param_arity, n.branch_count, n.max_nesting
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY r.row_id, n.ord_in_file",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+            ))
+        })?;
+
+        let clamp_opt = |v: Option<i64>| v.map(|n| n.clamp(0, i64::from(u32::MAX)) as u32);
+        let mut out = Vec::new();
+        let mut unmeasured = 0usize;
+        for row in rows {
+            let (
+                path,
+                name,
+                qn,
+                kind,
+                start,
+                end,
+                body_nodes,
+                line_span,
+                param_arity,
+                branch_count,
+                max_nesting,
+            ) = row?;
+            let Some(kind) = SymbolKind::from_persisted(&kind) else {
+                unmeasured += 1;
+                continue;
+            };
+            let (span_start, span_end) = checked_span(&path, &name, start, end)?;
+            if line_span.is_none() {
+                unmeasured += 1;
+            }
+            out.push(devmap_analyze::SymbolMetricsRow {
+                file_path: path,
+                symbol_name: name,
+                qualified_name: qn,
+                kind,
+                span_start,
+                span_end,
+                body_nodes: clamp_opt(body_nodes),
+                line_span: clamp_opt(line_span),
+                param_arity: clamp_opt(param_arity),
+                branch_count: clamp_opt(branch_count),
+                max_nesting: clamp_opt(max_nesting),
+            });
+        }
+        Ok((out, unmeasured))
+    }
+
     /// Count dead-symbol rows whose persisted confidence is at least `min`
     /// in milliconfidence space, so `0.9` matches HIGH rows SQLite REAL
     /// cannot round-trip from `f32`.

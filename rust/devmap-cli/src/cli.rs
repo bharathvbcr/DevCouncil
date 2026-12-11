@@ -577,6 +577,15 @@ pub(crate) enum Commands {
     /// `structural` groups are the same shape under renaming, and are limited
     /// to callables.
     Clones(commands::clones::Args),
+    /// Report structural bloat and AST complexity diagnostics in the latest
+    /// generation: oversized symbols, god files, high-arity callables,
+    /// high-complexity bodies, and deep nesting.
+    Bloat(commands::bloat::Args),
+    /// Report interactive graph intelligence: confidence-filtered god nodes
+    /// with AST complexity context, barrel-exempted circular imports, and
+    /// churn x coupling hotspots.
+    #[command(name = "graph-intel")]
+    GraphIntel(commands::graph_intel::Args),
     /// Write the consumer artifacts: `repo_map.json` and its symbol-level
     /// companion `code_graph.json`.
     ///
@@ -1026,6 +1035,8 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_confidence(*min_confidence)
         }
         Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
+        Commands::Bloat(commands::bloat::Args { budget, .. }) => check_budget(*budget),
+        Commands::GraphIntel(commands::graph_intel::Args { budget, .. }) => check_budget(*budget),
         Commands::History(commands::history::Args { last }) => {
             if *last == 0 {
                 return Err("--last must be at least 1".to_string());
@@ -1126,6 +1137,8 @@ impl Commands {
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
             Commands::Clones(_) => "clones",
+            Commands::Bloat(_) => "bloat",
+            Commands::GraphIntel(_) => "graph_intel",
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
@@ -1246,6 +1259,12 @@ mod tests {
                 "devmap_preview",
             ),
             (&["devmap", "clones"], "clones", "devmap_clones"),
+            (&["devmap", "bloat"], "bloat", "devmap_bloat"),
+            (
+                &["devmap", "graph-intel"],
+                "graph_intel",
+                "devmap_graph_intel",
+            ),
             (
                 &["devmap", "cypher", "MATCH (a)-[r]->(b) RETURN a, b LIMIT 1"],
                 "cypher",

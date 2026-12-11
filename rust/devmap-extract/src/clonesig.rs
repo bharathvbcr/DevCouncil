@@ -88,7 +88,202 @@ mod parse_impl {
     use crate::model::{ExtractedSymbol, SymbolKind};
     use tree_sitter::Node;
 
-    /// Hash the subtree rooted at `node` into a Type-1 and a Type-2 signature.
+    /// Whether a tree-sitter node kind introduces a control-flow nesting level.
+    #[inline]
+    fn is_nesting_construct(kind: &str) -> bool {
+        matches!(
+            kind,
+            "if_statement"
+                | "if_expression"
+                | "for_statement"
+                | "for_expression"
+                | "for_in_statement"
+                | "while_statement"
+                | "while_expression"
+                | "loop_expression"
+                | "do_statement"
+                | "match_expression"
+                | "switch_statement"
+                | "expression_switch_statement"
+                | "type_switch_statement"
+                | "select_statement"
+                | "try_statement"
+                | "with_statement"
+        )
+    }
+
+    /// Whether a tree-sitter node kind represents an `else if` continuation that
+    /// should not add another nesting level on top of its enclosing `if`.
+    #[inline]
+    fn is_else_if_continuation(node: Node) -> bool {
+        if !matches!(node.kind(), "if_statement" | "if_expression") {
+            return false;
+        }
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if parent.kind() == "else_clause" {
+            return true;
+        }
+        matches!(parent.kind(), "if_statement" | "if_expression")
+            && parent
+                .child_by_field_name("alternative")
+                .is_some_and(|alt| alt.id() == node.id())
+    }
+
+    /// Whether a tree-sitter node kind represents a control-flow branch point.
+    #[inline]
+    fn is_branch_construct(kind: &str) -> bool {
+        matches!(
+            kind,
+            "if_statement"
+                | "if_expression"
+                | "elif_clause"
+                | "for_statement"
+                | "for_expression"
+                | "for_in_statement"
+                | "while_statement"
+                | "while_expression"
+                | "loop_expression"
+                | "do_statement"
+                | "match_arm"
+                | "switch_case"
+                | "case_clause"
+                | "expression_case"
+                | "type_case"
+                | "communication_case"
+                | "except_clause"
+                | "catch_clause"
+                | "conditional_expression"
+                | "ternary_expression"
+        )
+    }
+
+    /// Whether a leaf token is a short-circuit boolean operator (`&&`, `||`, `and`, `or`).
+    #[inline]
+    fn is_short_circuit_operator(node: Node) -> bool {
+        match node.kind() {
+            "&&" | "||" => true,
+            "and" | "or" => node
+                .parent()
+                .is_some_and(|p| p.kind() == "boolean_operator"),
+            _ => false,
+        }
+    }
+
+    /// Locate the parameter-list node of a callable declaration, or `None` for
+    /// non-callables / unsupported grammar constructs.
+    fn parameter_list_of<'a>(node: Node<'a>, symbol_kind: Option<SymbolKind>) -> Option<Node<'a>> {
+        if let Some(kind) = symbol_kind {
+            if !matches!(kind, SymbolKind::Function | SymbolKind::Method) {
+                return None;
+            }
+        }
+        // Direct `parameters` field (Rust, Python, JS/TS, Go, Java, C/C++, etc.).
+        if let Some(params) = node.child_by_field_name("parameters") {
+            return Some(params);
+        }
+        // JS/TS `const f = (a, b) => { ... }` where the symbol span is on
+        // `variable_declarator` or `pair` and the callable is the `value` child.
+        if let Some(value) = node.child_by_field_name("value") {
+            if let Some(params) = value.child_by_field_name("parameters") {
+                return Some(params);
+            }
+            // Single unparenthesized arrow parameter: `const f = x => ...`
+            if value.kind() == "arrow_function" {
+                if let Some(param) = value.child_by_field_name("parameter") {
+                    return Some(param);
+                }
+            }
+        }
+        // Single unparenthesized arrow parameter directly on `arrow_function`.
+        if node.kind() == "arrow_function" {
+            if let Some(param) = node.child_by_field_name("parameter") {
+                return Some(param);
+            }
+        }
+        None
+    }
+
+    /// Count declared parameters inside a grammar's parameter-list node.
+    ///
+    /// Excludes implicit receiver parameters (`self_parameter` in Rust, leading
+    /// `self`/`cls` in Python methods) and punctuation/separators (`/`, `*`,
+    /// comments). Expands Go multi-name `parameter_declaration` (`a, b int`).
+    fn count_parameters(
+        params_node: Node,
+        bytes: &[u8],
+        symbol_kind: Option<SymbolKind>,
+    ) -> Option<u32> {
+        // Single unparenthesized JS/TS arrow parameter (`x => ...`).
+        if params_node.kind() == "identifier" {
+            return Some(1);
+        }
+        if !matches!(
+            params_node.kind(),
+            "parameters" | "formal_parameters" | "parameter_list"
+        ) {
+            return None;
+        }
+        let mut cursor = params_node.walk();
+        let mut count: u32 = 0;
+        let mut seen_first = false;
+        let is_method = symbol_kind == Some(SymbolKind::Method);
+
+        for child in params_node.named_children(&mut cursor) {
+            let ckind = child.kind();
+            if is_comment_kind(ckind) {
+                continue;
+            }
+            match ckind {
+                // Rust implicit receiver (`self`, `&self`, `&mut self`).
+                "self_parameter" => {
+                    seen_first = true;
+                    continue;
+                }
+                // Python positional-only (`/`) and keyword-only (`*`) markers.
+                "positional_separator" | "keyword_separator" => continue,
+                // Go parameter declaration: `a, b int` has 2 `name` fields; `int` has 0.
+                "parameter_declaration" => {
+                    seen_first = true;
+                    let mut name_cursor = child.walk();
+                    let names = child
+                        .children_by_field_name("name", &mut name_cursor)
+                        .count();
+                    let add = if names > 0 { names as u32 } else { 1 };
+                    count = count.saturating_add(add);
+                }
+                "variadic_parameter_declaration" => {
+                    seen_first = true;
+                    count = count.saturating_add(1);
+                }
+                _ => {
+                    // Exclude leading Python `self`/`cls` receiver on methods.
+                    if !seen_first && is_method && params_node.kind() == "parameters" {
+                        seen_first = true;
+                        let first_ident = match ckind {
+                            "identifier" => bytes.get(child.byte_range()),
+                            "typed_parameter" => child
+                                .named_child(0)
+                                .filter(|n| n.kind() == "identifier")
+                                .and_then(|n| bytes.get(n.byte_range())),
+                            _ => None,
+                        };
+                        if matches!(first_ident, Some(b"self" | b"cls")) {
+                            continue;
+                        }
+                    } else {
+                        seen_first = true;
+                    }
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        Some(count)
+    }
+
+    /// Hash the subtree rooted at `node` into a Type-1 and a Type-2 signature,
+    /// computing structural complexity metrics in the same explicit worklist pass.
     ///
     /// Returns `None` when the body is smaller than [`MIN_SIGNATURE_NODES`],
     /// which is a claim about the *body*, not a failure: there is nothing there
@@ -99,18 +294,38 @@ mod parse_impl {
     /// and keywords, and `a + b` would carry the same structural signature as
     /// `a - b` — a "same shape" report that is simply wrong.
     pub fn signature_of(node: Node, source: &str) -> Option<BodySignature> {
+        signature_of_with_kind(node, source, None)
+    }
+
+    fn signature_of_with_kind(
+        node: Node,
+        source: &str,
+        symbol_kind: Option<SymbolKind>,
+    ) -> Option<BodySignature> {
         let bytes = source.as_bytes();
         let mut exact = FNV_OFFSET_BASIS;
         let mut structural = FNV_OFFSET_BASIS;
         let mut nodes: u32 = 0;
+        let mut branch_count: u32 = 0;
+        let mut max_nesting: u32 = 0;
+
+        let line_span = u32::try_from(
+            node.end_position()
+                .row
+                .saturating_sub(node.start_position().row)
+                .saturating_add(1),
+        )
+        .unwrap_or(u32::MAX);
+        let param_arity = parameter_list_of(node, symbol_kind)
+            .and_then(|params| count_parameters(params, bytes, symbol_kind));
 
         // Explicit worklist rather than recursion, for the same reason
         // `walk_tree` uses one: a deeply nested expression must not overflow
         // the stack. Children are pushed in reverse so `pop` yields tree-sitter
         // pre-order, which makes the hash a function of the tree alone.
-        let mut stack = vec![node];
+        let mut stack: Vec<(Node, u32)> = vec![(node, 0)];
         let mut cursor = node.walk();
-        while let Some(current) = stack.pop() {
+        while let Some((current, depth)) = stack.pop() {
             let kind = current.kind();
             if is_comment_kind(kind) {
                 continue;
@@ -119,8 +334,25 @@ mod parse_impl {
             structural = mix(structural, kind.as_bytes());
             exact = mix(exact, kind.as_bytes());
 
+            if is_branch_construct(kind) {
+                branch_count = branch_count.saturating_add(1);
+            }
+
+            let next_depth = if is_nesting_construct(kind) && !is_else_if_continuation(current) {
+                let d = depth.saturating_add(1);
+                if d > max_nesting {
+                    max_nesting = d;
+                }
+                d
+            } else {
+                depth
+            };
+
             let child_count = current.child_count();
             if child_count == 0 {
+                if is_short_circuit_operator(current) {
+                    branch_count = branch_count.saturating_add(1);
+                }
                 // A leaf carries the only text the kind sequence cannot: the
                 // identifier or literal. It separates Type-1 from Type-2.
                 let range = current.byte_range();
@@ -130,13 +362,17 @@ mod parse_impl {
                 continue;
             }
             let children: Vec<Node> = current.children(&mut cursor).collect();
-            stack.extend(children.into_iter().rev());
+            stack.extend(children.into_iter().rev().map(|child| (child, next_depth)));
         }
 
         (nodes >= MIN_SIGNATURE_NODES).then_some(BodySignature {
             exact,
             structural,
             nodes,
+            line_span: Some(line_span),
+            param_arity,
+            branch_count: Some(branch_count),
+            max_nesting: Some(max_nesting),
         })
     }
 
@@ -230,7 +466,7 @@ mod parse_impl {
             let Some(node) = root.descendant_for_byte_range(start, end) else {
                 continue;
             };
-            symbol.body_signature = signature_of(node, source);
+            symbol.body_signature = signature_of_with_kind(node, source, Some(symbol.kind));
         }
     }
 
@@ -465,5 +701,173 @@ function fetchPrimary(client, options) {
                 .all(|s| s.body_signature.is_none()),
             "the regex fallback emitted a body signature"
         );
+    }
+
+    #[test]
+    fn ast_metrics_rust_function_and_method() {
+        let src = r#"
+pub fn evaluate(alpha: i32, beta: i32, gamma: bool) -> i32 {
+    let mut acc = alpha + beta;
+    if gamma && alpha > 0 {
+        for i in 0..beta {
+            if i % 2 == 0 {
+                acc += i;
+            } else if i % 3 == 0 {
+                acc -= i;
+            }
+        }
+    }
+    acc
+}
+
+pub struct Engine {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub w: i32,
+    pub v: i32,
+    pub u: i32,
+}
+
+impl Engine {
+    pub fn process(&self, a: i32, b: i32) -> i32 {
+        let mut total = self.x + a + b;
+        if total > 10 || a < 0 {
+            total += self.y;
+        }
+        total
+    }
+}
+"#;
+        let eval = sig("src/lib.rs", src, "evaluate").expect("evaluate signed");
+        assert_eq!(eval.line_span, Some(13));
+        assert_eq!(eval.param_arity, Some(3));
+        // if + && + for + if + else if = 5 branches
+        assert_eq!(eval.branch_count, Some(5));
+        // if (1) -> for (2) -> if/else if (3)
+        assert_eq!(eval.max_nesting, Some(3));
+
+        let proc_m = sig("src/lib.rs", src, "process").expect("process signed");
+        assert_eq!(proc_m.line_span, Some(7));
+        // &self excluded -> 2 params
+        assert_eq!(proc_m.param_arity, Some(2));
+        // if + || = 2 branches
+        assert_eq!(proc_m.branch_count, Some(2));
+        assert_eq!(proc_m.max_nesting, Some(1));
+
+        let eng = sig("src/lib.rs", src, "Engine").expect("Engine struct signed");
+        assert_eq!(eng.line_span, Some(8));
+        assert_eq!(eng.param_arity, None, "structs must emit NULL param_arity");
+        assert_eq!(eng.branch_count, Some(0));
+        assert_eq!(eng.max_nesting, Some(0));
+    }
+
+    #[test]
+    fn ast_metrics_python_function_and_method() {
+        let src = r#"
+def compute(rows, rate, bonus=0):
+    # if comment and or while should not count
+    total = 0
+    for row in rows:
+        if row.active and rate > 0:
+            total += row.amount * rate
+        elif row.fallback:
+            total += bonus
+    return total
+
+class Runner:
+    def execute(self, items, limit):
+        count = 0
+        for item in items:
+            if item > limit:
+                count += 1
+        return count
+"#;
+        let comp = sig("mod.py", src, "compute").expect("compute signed");
+        assert_eq!(comp.line_span, Some(9));
+        assert_eq!(comp.param_arity, Some(3));
+        // for + if + and + elif = 4 branches
+        assert_eq!(comp.branch_count, Some(4));
+        // for (1) -> if/elif (2)
+        assert_eq!(comp.max_nesting, Some(2));
+
+        let exec = sig("mod.py", src, "execute").expect("execute signed");
+        assert_eq!(exec.line_span, Some(6));
+        // self excluded on Method -> 2 params
+        assert_eq!(exec.param_arity, Some(2));
+        assert_eq!(exec.branch_count, Some(2));
+        assert_eq!(exec.max_nesting, Some(2));
+    }
+
+    #[test]
+    fn ast_metrics_typescript_and_javascript() {
+        let ts_src = r#"
+export function scoreItems(items: number[], threshold: number, weight: number, bias: number): number {
+  let total = bias;
+  for (const item of items) {
+    if (item > threshold || weight > 1) {
+      total += item * weight;
+    } else if (item < 0) {
+      total -= 1;
+    }
+  }
+  return total > 0 ? total : 0;
+}
+"#;
+        let ts = sig("score.ts", ts_src, "scoreItems").expect("scoreItems signed");
+        assert_eq!(ts.line_span, Some(11));
+        assert_eq!(ts.param_arity, Some(4));
+        // for_in + if + || + else if + ternary = 5 branches
+        assert_eq!(ts.branch_count, Some(5));
+        // for (1) -> if/else if (2)
+        assert_eq!(ts.max_nesting, Some(2));
+
+        let js_src = r#"
+function filterRecords(list, minVal) {
+  // if (fake) && || inside comment
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] >= minVal && list[i] !== null) {
+      out.push(list[i]);
+    }
+  }
+  return out;
+}
+"#;
+        let js = sig("filter.js", js_src, "filterRecords").expect("filterRecords signed");
+        assert_eq!(js.line_span, Some(10));
+        assert_eq!(js.param_arity, Some(2));
+        // for + if + && = 3 branches
+        assert_eq!(js.branch_count, Some(3));
+        assert_eq!(js.max_nesting, Some(2));
+    }
+
+    #[test]
+    fn ast_metrics_go_multi_name_params_and_nesting() {
+        let go_src = r#"package metrics
+
+func Aggregate(a, b int, factor float64, items []int) int {
+	total := a + b
+	for _, item := range items {
+		if item > 0 && factor > 0 {
+			switch item {
+			case 1:
+				total += 1
+			case 2:
+				total += 2
+			}
+		}
+	}
+	return total
+}
+"#;
+        let go = sig("agg.go", go_src, "Aggregate").expect("Aggregate signed");
+        assert_eq!(go.line_span, Some(14));
+        // a, b (2) + factor (1) + items (1) = 4
+        assert_eq!(go.param_arity, Some(4));
+        // for + if + && + 2 expression_case = 5 branches
+        assert_eq!(go.branch_count, Some(5));
+        // for (1) -> if (2) -> switch (3)
+        assert_eq!(go.max_nesting, Some(3));
     }
 }

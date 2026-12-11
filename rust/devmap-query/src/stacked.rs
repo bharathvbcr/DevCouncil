@@ -3134,6 +3134,42 @@ impl StackedStore {
         Ok((candidates, unsigned))
     }
 
+    pub fn latest_symbol_metrics(&self) -> Result<(Vec<devmap_analyze::SymbolMetricsRow>, usize)> {
+        let (mut rows, base_unmeasured) = self.base.latest_symbol_metrics()?;
+        if !self.has_delta_changes() {
+            return Ok((rows, base_unmeasured));
+        }
+        rows.retain(|row| {
+            let p = Path::new(&row.file_path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self.overlay.is_symbol_tombstoned(&row.qualified_name)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            if let Some(ext) = self.overlay.added_extractions.get(path) {
+                for sym in &ext.symbols {
+                    rows.push(devmap_analyze::SymbolMetricsRow {
+                        file_path: path.clone(),
+                        symbol_name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        kind: sym.kind,
+                        span_start: sym.span.start_byte,
+                        span_end: sym.span.end_byte,
+                        body_nodes: sym.body_signature.map(|s| s.nodes),
+                        line_span: sym.body_signature.and_then(|s| s.line_span),
+                        param_arity: sym.body_signature.and_then(|s| s.param_arity),
+                        branch_count: sym.body_signature.and_then(|s| s.branch_count),
+                        max_nesting: sym.body_signature.and_then(|s| s.max_nesting),
+                    });
+                }
+            }
+        }
+        let unmeasured = rows.iter().filter(|r| r.line_span.is_none()).count();
+        Ok((rows, unmeasured))
+    }
+
     pub fn search_literals(
         &self,
         query: &str,

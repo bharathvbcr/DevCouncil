@@ -573,6 +573,42 @@ pub struct CloneReport {
     pub unsigned_symbols: usize,
 }
 
+/// Ranked bloat and complexity findings over the latest generation, with
+/// explicit measured/unmeasured symbol denominators.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloatReport {
+    pub oversized_symbols: Response<devmap_analyze::SymbolBloatFinding>,
+    pub god_files: Response<devmap_analyze::GodFileFinding>,
+    pub high_arity: Response<devmap_analyze::SymbolBloatFinding>,
+    pub high_complexity: Response<devmap_analyze::SymbolBloatFinding>,
+    pub deep_nesting: Response<devmap_analyze::SymbolBloatFinding>,
+    pub measured_symbols: usize,
+    pub unmeasured_symbols: usize,
+    pub thresholds: devmap_analyze::BloatThresholds,
+}
+
+/// Which section of [`GraphIntelReport`] a caller asked to inspect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphIntelKind {
+    GodNodes,
+    Cycles,
+    Hotspots,
+}
+
+/// Interactive graph-intelligence report: god nodes (with optional AST size and
+/// complexity context), circular imports (barrel-exempted, confidence-filtered),
+/// and churn × coupling hotspots (import + call fan-in).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphIntelReport {
+    pub god_nodes: Response<devmap_analyze::GodNode>,
+    pub circular_imports: Response<devmap_analyze::ImportCycle>,
+    pub hotspots: Response<devmap_analyze::Hotspot>,
+    pub hotspots_computed: bool,
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolHit {
     pub symbol_name: String,

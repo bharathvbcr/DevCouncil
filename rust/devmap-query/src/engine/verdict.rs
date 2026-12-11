@@ -7,8 +7,8 @@
 
 use crate::evidence::EvidencePack;
 use crate::model::{
-    AffectedTestsReport, BlastRadius, CloneReport, ExploreReport, LayeredImpact, Neighbors,
-    Response, SkeletonReport, SourceFreshness,
+    AffectedTestsReport, BlastRadius, BloatReport, CloneReport, ExploreReport, GraphIntelReport,
+    LayeredImpact, Neighbors, Response, SkeletonReport, SourceFreshness,
 };
 
 pub(super) trait StoreVerdict {
@@ -64,6 +64,24 @@ impl StoreVerdict for AffectedTestsReport {
 impl StoreVerdict for CloneReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.groups.stamp(verdict);
+    }
+}
+
+impl StoreVerdict for BloatReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.oversized_symbols.stamp(verdict);
+        self.god_files.stamp(verdict);
+        self.high_arity.stamp(verdict);
+        self.high_complexity.stamp(verdict);
+        self.deep_nesting.stamp(verdict);
+    }
+}
+
+impl StoreVerdict for GraphIntelReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.god_nodes.stamp(verdict);
+        self.circular_imports.stamp(verdict);
+        self.hotspots.stamp(verdict);
     }
 }
 

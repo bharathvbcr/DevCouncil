@@ -23,6 +23,7 @@
 //! `hotspots` from a repository with no history is never the same answer as an
 //! empty one from a repository whose files nothing has touched.
 
+use crate::bloat::SymbolMetricsRow;
 use crate::dead_clusters::strongly_connected_components;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,8 +42,9 @@ pub const IMPORT_CYCLE_CAP: usize = 30;
 /// to 30, so 20 is the bound that ever bit.
 pub const HOTSPOT_CAP: usize = 20;
 
-/// One heavily-connected node, in the shape `viz.py:967` indexes.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+/// One heavily-connected node, in the shape `viz.py:967` indexes, optionally
+/// enriched with AST size and complexity context when symbol metrics are available.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GodNode {
     pub id: String,
     pub path: String,
@@ -50,10 +52,20 @@ pub struct GodNode {
     pub degree: u32,
     pub fan_in: u32,
     pub fan_out: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_span: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_nodes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_arity: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nesting: Option<u32>,
 }
 
 /// One strongly connected component of the file import graph.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImportCycle {
     pub nodes: Vec<String>,
     pub length: usize,
@@ -66,7 +78,7 @@ pub struct ImportCycle {
 /// part of the artifact's contract, not a display choice: the value is written
 /// into JSON that two runs must render identically, and a 17-digit float whose
 /// last digits depend on summation order is how that stops being true.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Hotspot {
     pub path: String,
     pub churn: u32,
@@ -176,12 +188,26 @@ fn name_of(node_id: &str) -> &str {
     }
 }
 
-/// Python package barrels. `__init__.py` files import their siblings and are
-/// imported by them, so nearly every package is a cycle through one — true,
-/// and not actionable. The Python original excluded them for the same reason
-/// and counted them separately.
+/// Package barrel files across languages: Python `__init__.py`, Rust `mod.rs`,
+/// and JS/TS `index.*`. Barrels import their siblings and are imported by them,
+/// so nearly every package forms a non-actionable cycle through one.
 fn is_package_init(path: &str) -> bool {
-    path.replace('\\', "/").rsplit('/').next() == Some("__init__.py")
+    let normalized = path.replace('\\', "/");
+    matches!(
+        normalized.rsplit('/').next(),
+        Some(
+            "__init__.py"
+                | "mod.rs"
+                | "index.js"
+                | "index.jsx"
+                | "index.ts"
+                | "index.tsx"
+                | "index.mjs"
+                | "index.cjs"
+                | "index.mts"
+                | "index.cts"
+        )
+    )
 }
 
 /// Rank the graph's hubs, find its import cycles, and score its hotspots.
@@ -196,17 +222,38 @@ pub fn graph_intel(
     churn: &FileChurn,
     known_files: &BTreeSet<&str>,
 ) -> GraphIntel {
+    let empty: BTreeMap<&str, &SymbolMetricsRow> = BTreeMap::new();
+    graph_intel_with_metrics(edges, churn, known_files, &empty)
+}
+
+/// Rank the graph's hubs (enriched with optional AST size and complexity
+/// context), find its import cycles, and score its hotspots.
+pub fn graph_intel_with_metrics(
+    edges: &[ResolvedEdge],
+    churn: &FileChurn,
+    known_files: &BTreeSet<&str>,
+    symbol_metrics: &BTreeMap<&str, &SymbolMetricsRow>,
+) -> GraphIntel {
     GraphIntel::default()
-        .with_god_nodes(edges)
+        .with_god_nodes(edges, symbol_metrics)
         .with_import_cycles(edges)
         .with_hotspots(edges, churn, known_files)
 }
 
 impl GraphIntel {
-    fn with_god_nodes(mut self, edges: &[ResolvedEdge]) -> Self {
+    fn with_god_nodes(
+        mut self,
+        edges: &[ResolvedEdge],
+        symbol_metrics: &BTreeMap<&str, &SymbolMetricsRow>,
+    ) -> Self {
         // BTreeMap, not HashMap: the ranking is emitted into an artifact whose
         // bytes must be identical for two renderings of one generation (R4),
         // and a degree tie broken by hash order is exactly how that fails.
+        //
+        // Deduplicate `(source_symbol, target_symbol)` pairs so a symbol that
+        // both imports and calls another (or calls it multiple times) is counted
+        // as one coupling edge rather than inflating degree.
+        let mut seen_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
         let mut degree: BTreeMap<&str, u32> = BTreeMap::new();
         let mut fan_in: BTreeMap<&str, u32> = BTreeMap::new();
         let mut fan_out: BTreeMap<&str, u32> = BTreeMap::new();
@@ -215,6 +262,9 @@ impl GraphIntel {
                 continue;
             }
             let (source, target) = (edge.source_symbol.as_str(), edge.target_symbol.as_str());
+            if !seen_pairs.insert((source, target)) {
+                continue;
+            }
             *degree.entry(source).or_insert(0) += 1;
             *degree.entry(target).or_insert(0) += 1;
             *fan_out.entry(source).or_insert(0) += 1;
@@ -237,26 +287,38 @@ impl GraphIntel {
         self.god_nodes = ranked
             .into_iter()
             .take(GOD_NODE_CAP)
-            .map(|(id, deg)| GodNode {
-                id: id.to_string(),
-                path: file_of(id).to_string(),
-                name: name_of(id).to_string(),
-                degree: deg,
-                fan_in: fan_in.get(id).copied().unwrap_or(0),
-                fan_out: fan_out.get(id).copied().unwrap_or(0),
+            .map(|(id, deg)| {
+                let metrics = symbol_metrics.get(id).copied();
+                GodNode {
+                    id: id.to_string(),
+                    path: file_of(id).to_string(),
+                    name: name_of(id).to_string(),
+                    degree: deg,
+                    fan_in: fan_in.get(id).copied().unwrap_or(0),
+                    fan_out: fan_out.get(id).copied().unwrap_or(0),
+                    line_span: metrics.and_then(|m| m.line_span),
+                    body_nodes: metrics.and_then(|m| m.body_nodes),
+                    param_arity: metrics.and_then(|m| m.param_arity),
+                    branch_count: metrics.and_then(|m| m.branch_count),
+                    max_nesting: metrics.and_then(|m| m.max_nesting),
+                }
             })
             .collect();
         self
     }
 
     fn with_import_cycles(mut self, edges: &[ResolvedEdge]) -> Self {
-        // File-level import edges only. A symbol-level edge cannot make a file
-        // cycle, and a self-import is not one either.
+        // File-level import edges only, at or above `METRIC_FLOOR_MILLIS` (400).
+        // A symbol-level edge cannot make a file cycle, a self-import is not
+        // one either, and low-confidence speculative imports must not invent
+        // circular dependencies.
         let mut index_of: BTreeMap<&str, u32> = BTreeMap::new();
         let mut names: Vec<&str> = Vec::new();
         let mut pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
         for edge in edges {
-            if edge.edge_kind != EdgeKind::Imports {
+            if edge.edge_kind != EdgeKind::Imports
+                || devmap_extract::model::confidence_millis(edge.confidence.0) < METRIC_FLOOR_MILLIS
+            {
                 continue;
             }
             let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
@@ -340,15 +402,13 @@ impl GraphIntel {
             return self;
         }
 
-        // File-level import fan-in, deduplicated by (importer, imported): a
-        // file that imports five symbols from another is one importer of it,
-        // not five. The Python original reached the same number by counting
-        // only edges whose *both* endpoints were file nodes; this counts the
-        // distinct file pairs behind every import edge, which is the same
-        // question asked of a model that carries the file on every edge.
+        // File-level coupling fan-in across both `Imports` and `Calls` at or
+        // above `METRIC_FLOOR_MILLIS` (400), deduplicated by `(source_file, target_file)`:
+        // a file that imports and calls five symbols from another is one
+        // dependent file, not six.
         let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
         for edge in edges {
-            if edge.edge_kind != EdgeKind::Imports {
+            if !is_metric_edge(edge) {
                 continue;
             }
             let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
@@ -556,5 +616,139 @@ mod tests {
         assert_eq!(name_of("a/b.py::Klass::method"), "method");
         assert_eq!(file_of("a/b.py"), "a/b.py");
         assert_eq!(name_of("a/b.py"), "a/b.py");
+    }
+
+    fn call_edge(
+        source_file: &str,
+        source_symbol: &str,
+        target_file: &str,
+        target_symbol: &str,
+        confidence: f32,
+    ) -> ResolvedEdge {
+        ResolvedEdge {
+            source_file: source_file.to_string(),
+            target_file: target_file.to_string(),
+            source_symbol: source_symbol.to_string(),
+            target_symbol: target_symbol.to_string(),
+            edge_kind: EdgeKind::Calls,
+            confidence: devmap_extract::model::Confidence(confidence),
+            resolution: None,
+            details: None,
+            evidence: None,
+        }
+    }
+
+    #[test]
+    fn god_nodes_deduplicate_source_target_pairs_and_attach_metrics() {
+        let edges = vec![
+            call_edge("a.rs", "a.rs::caller", "b.rs", "b.rs::hub", 0.9),
+            // Duplicate call between same pair must not inflate degree/fan_in.
+            call_edge("a.rs", "a.rs::caller", "b.rs", "b.rs::hub", 0.9),
+            // Import between same symbol pair also deduplicates.
+            ResolvedEdge {
+                source_file: "a.rs".to_string(),
+                target_file: "b.rs".to_string(),
+                source_symbol: "a.rs::caller".to_string(),
+                target_symbol: "b.rs::hub".to_string(),
+                edge_kind: EdgeKind::Imports,
+                confidence: devmap_extract::model::Confidence::DETERMINISTIC,
+                resolution: None,
+                details: None,
+                evidence: None,
+            },
+            call_edge("c.rs", "c.rs::other", "b.rs", "b.rs::hub", 0.8),
+        ];
+        let hub_metrics = SymbolMetricsRow {
+            file_path: "b.rs".to_string(),
+            symbol_name: "hub".to_string(),
+            qualified_name: "b.rs::hub".to_string(),
+            kind: devmap_extract::model::SymbolKind::Function,
+            span_start: 0,
+            span_end: 200,
+            body_nodes: Some(500),
+            line_span: Some(95),
+            param_arity: Some(7),
+            branch_count: Some(12),
+            max_nesting: Some(4),
+        };
+        let mut metrics = BTreeMap::new();
+        metrics.insert(hub_metrics.qualified_name.as_str(), &hub_metrics);
+
+        let intel =
+            graph_intel_with_metrics(&edges, &FileChurn::default(), &BTreeSet::new(), &metrics);
+        let hub = intel
+            .god_nodes
+            .iter()
+            .find(|n| n.id == "b.rs::hub")
+            .expect("hub ranked");
+        assert_eq!(
+            hub.fan_in, 2,
+            "duplicate (source, target) edges must deduplicate"
+        );
+        assert_eq!(hub.degree, 2);
+        assert_eq!(hub.line_span, Some(95));
+        assert_eq!(hub.body_nodes, Some(500));
+        assert_eq!(hub.param_arity, Some(7));
+        assert_eq!(hub.branch_count, Some(12));
+        assert_eq!(hub.max_nesting, Some(4));
+    }
+
+    #[test]
+    fn cycles_and_hotspots_enforce_metric_floor_and_hotspots_include_calls() {
+        let mut low_a_b = import_edge("a.py", "b.py");
+        low_a_b.confidence = devmap_extract::model::Confidence(0.39);
+        let mut low_b_a = import_edge("b.py", "a.py");
+        low_b_a.confidence = devmap_extract::model::Confidence(0.39);
+
+        let high_call = call_edge("caller.py", "caller.py::run", "hub.py", "hub.py::core", 0.8);
+        let low_call = call_edge("weak.py", "weak.py::run", "hub.py", "hub.py::core", 0.2);
+
+        let churn = churn_of(&[("hub.py", 5)]);
+        let known: BTreeSet<&str> = ["a.py", "b.py", "caller.py", "weak.py", "hub.py"]
+            .into_iter()
+            .collect();
+        let intel = graph_intel(&[low_a_b, low_b_a, high_call, low_call], &churn, &known);
+        assert!(
+            intel.circular_imports.is_empty(),
+            "below-floor import edges must not form cycles"
+        );
+        assert_eq!(
+            intel.hotspots[0].fan_in, 1,
+            "hotspots must include above-floor call fan-in and drop below-floor edges"
+        );
+    }
+
+    #[test]
+    fn barrel_exemptions_cover_python_rust_and_js_ts() {
+        for barrel in [
+            "pkg/__init__.py",
+            "pkg\\__init__.py",
+            "src/mod.rs",
+            "web/index.ts",
+            "web/index.tsx",
+            "web/index.js",
+            "web/index.jsx",
+            "web/index.mjs",
+            "web/index.cjs",
+            "web/index.mts",
+            "web/index.cts",
+        ] {
+            assert!(
+                is_package_init(barrel),
+                "expected barrel exemption for {barrel}"
+            );
+        }
+        assert!(!is_package_init("src/lib.rs"));
+        assert!(!is_package_init("web/main.ts"));
+
+        // A cycle solely through `mod.rs` or `index.ts` is exempted.
+        let edges = vec![
+            import_edge("src/mod.rs", "src/sub.rs"),
+            import_edge("src/sub.rs", "src/mod.rs"),
+            import_edge("web/index.ts", "web/util.ts"),
+            import_edge("web/util.ts", "web/index.ts"),
+        ];
+        let intel = graph_intel(&edges, &FileChurn::default(), &BTreeSet::new());
+        assert!(intel.circular_imports.is_empty());
     }
 }
