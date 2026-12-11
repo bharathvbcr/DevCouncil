@@ -705,6 +705,25 @@ pub enum IpcCommand {
         #[serde(default)]
         path: Option<String>,
     },
+    /// Unified diagnostics facade over dead symbols, filtered clones, and
+    /// `code_graph.json` health panels (`god_nodes`, `circular_imports`,
+    /// `hotspots`, and provenance metadata).
+    Diagnostics {
+        /// Which diagnostic check to run: `dead_symbols`, `clones`, or
+        /// `graph_health`.
+        check: String,
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// Clone-only filter: `exact`, `structural`, or absent for both.
+        #[serde(default)]
+        kind: Option<String>,
+        /// Clone-only filter: ignore groups smaller than this AST node count.
+        #[serde(default)]
+        min_nodes: u32,
+        /// Clone-only filter: repository-relative file or directory.
+        #[serde(default)]
+        path: Option<String>,
+    },
 }
 
 fn default_preview_confidence() -> f32 {
@@ -1192,6 +1211,54 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             (path.as_deref().unwrap_or(""), *budget, 1, None)
         }
+        IpcCommand::Diagnostics {
+            check,
+            budget,
+            kind,
+            min_nodes,
+            path,
+        } => match check.as_str() {
+            "dead_symbols" | "graph_health" => {
+                let mut rejected = Vec::new();
+                if kind.is_some() {
+                    rejected.push("kind");
+                }
+                if *min_nodes > 0 {
+                    rejected.push("min_nodes");
+                }
+                if path.is_some() {
+                    rejected.push("path");
+                }
+                if !rejected.is_empty() {
+                    return Err(format!(
+                        "clone-only parameter{} ({}) cannot be used when check is '{check}'",
+                        if rejected.len() == 1 { "" } else { "s" },
+                        rejected.join(", ")
+                    ));
+                }
+                ("", *budget, 1, None)
+            }
+            "clones" => {
+                if let Some(kind) = kind {
+                    if devmap_query::parse_clone_kind(kind).is_none() {
+                        return Err(format!(
+                            "clone kind must be 'exact' or 'structural', got '{kind}'"
+                        ));
+                    }
+                }
+                if let Some(path) = path.as_deref() {
+                    if !std::path::Path::new(path).is_absolute() {
+                        devmap_query::clone_path_scope(path, None)?;
+                    }
+                }
+                (path.as_deref().unwrap_or(""), *budget, 1, None)
+            }
+            other => {
+                return Err(format!(
+                        "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+                    ));
+            }
+        },
     };
     if text.len() > MAX_QUERY_BYTES {
         return Err(format!("query exceeds {MAX_QUERY_BYTES} bytes"));
@@ -2074,7 +2141,201 @@ pub(crate) fn dispatch_with_stacked(
                 path.as_deref(),
             )?)?)
         }
+        IpcCommand::Diagnostics {
+            check,
+            budget,
+            kind,
+            min_nodes,
+            path,
+        } => match check.as_str() {
+            "dead_symbols" => {
+                let mut payload = serde_json::to_value(engine.dead_symbols(budget)?)?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("check".to_string(), json!("dead_symbols"));
+                }
+                Ok(payload)
+            }
+            "clones" => {
+                let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let mut payload = serde_json::to_value(engine.clones(
+                    budget,
+                    wanted,
+                    min_nodes,
+                    path.as_deref(),
+                )?)?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("check".to_string(), json!("clones"));
+                }
+                Ok(payload)
+            }
+            "graph_health" => load_graph_health_from_store(store),
+            other => anyhow::bail!(
+                "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+            ),
+        },
     }
+}
+
+fn unavailable_graph_health(reason: impl Into<String>, path: Option<String>) -> Value {
+    let reason_str = reason.into();
+    json!({
+        "check": "graph_health",
+        "available": false,
+        "reason": reason_str,
+        "path": path,
+        "generation_id": null,
+        "analysis_status": null,
+        "god_nodes": [],
+        "god_nodes_computed": false,
+        "god_nodes_shown": 0,
+        "god_nodes_total": 0,
+        "god_nodes_truncated": false,
+        "circular_imports": [],
+        "circular_imports_computed": false,
+        "circular_imports_shown": 0,
+        "circular_imports_total": 0,
+        "circular_imports_truncated": false,
+        "hotspots": [],
+        "hotspots_computed": false,
+        "hotspots_unavailable_reason": reason_str,
+        "hotspots_shown": 0,
+        "hotspots_total": 0,
+        "hotspots_truncated": false,
+        "hotspots_churn_truncated": false,
+        "unavailable": [],
+    })
+}
+
+fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
+    let Some(repo_root) = store.latest_repo_root()? else {
+        return Ok(unavailable_graph_health(
+            "no indexed repository root recorded in store; run `devmap build --manifest` first",
+            None,
+        ));
+    };
+    let path = devmap_query::paths::code_graph_path(&repo_root);
+    let path_str = path.to_string_lossy().into_owned();
+    if !path.is_file() {
+        return Ok(unavailable_graph_health(
+            format!("no code_graph.json at {path_str}; run `devmap build --manifest` first"),
+            Some(path_str),
+        ));
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return Ok(unavailable_graph_health(
+                format!("failed to read code_graph.json at {path_str}: {err}"),
+                Some(path_str),
+            ));
+        }
+    };
+    let doc: Value = match serde_json::from_str(&raw) {
+        Ok(doc) => doc,
+        Err(err) => {
+            return Ok(unavailable_graph_health(
+                format!("failed to parse code_graph.json at {path_str}: {err}"),
+                Some(path_str),
+            ));
+        }
+    };
+    let Some(meta) = doc.get("meta").and_then(Value::as_object) else {
+        return Ok(unavailable_graph_health(
+            format!("code_graph.json at {path_str} is missing a `meta` object"),
+            Some(path_str),
+        ));
+    };
+    let rust_meta = meta.get("devmap_rust").and_then(Value::as_object);
+
+    let god_nodes = meta
+        .get("god_nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let circular_imports = meta
+        .get("circular_imports")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let hotspots = meta
+        .get("hotspots")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let bool_field = |key: &str| -> bool {
+        rust_meta
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let usize_field = |key: &str, fallback: usize| -> usize {
+        rust_meta
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(fallback)
+    };
+    let str_field = |key: &str| -> String {
+        rust_meta
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let god_nodes_shown = usize_field("god_nodes_shown", god_nodes.len());
+    let god_nodes_total = usize_field("god_nodes_total", god_nodes_shown);
+    let circular_imports_shown = usize_field("circular_imports_shown", circular_imports.len());
+    let circular_imports_total = usize_field("circular_imports_total", circular_imports_shown);
+    let hotspots_shown = usize_field("hotspots_shown", hotspots.len());
+    let hotspots_total = usize_field("hotspots_total", hotspots_shown);
+    let hotspots_computed = bool_field("hotspots_computed");
+    let mut hotspots_unavailable_reason = str_field("hotspots_unavailable_reason");
+    if !hotspots_computed && hotspots_unavailable_reason.is_empty() {
+        hotspots_unavailable_reason =
+            "hotspots were not computed in this code_graph.json".to_string();
+    }
+
+    let generation_id = rust_meta
+        .and_then(|m| m.get("generation_id"))
+        .and_then(Value::as_i64);
+    let analysis_status = rust_meta
+        .and_then(|m| m.get("analysis_status"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let unavailable = rust_meta
+        .and_then(|m| m.get("unavailable"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    Ok(json!({
+        "check": "graph_health",
+        "available": true,
+        "reason": null,
+        "path": path_str,
+        "generation_id": generation_id,
+        "analysis_status": analysis_status,
+        "god_nodes": god_nodes,
+        "god_nodes_computed": bool_field("god_nodes_computed"),
+        "god_nodes_shown": god_nodes_shown,
+        "god_nodes_total": god_nodes_total,
+        "god_nodes_truncated": bool_field("god_nodes_truncated"),
+        "circular_imports": circular_imports,
+        "circular_imports_computed": bool_field("circular_imports_computed"),
+        "circular_imports_shown": circular_imports_shown,
+        "circular_imports_total": circular_imports_total,
+        "circular_imports_truncated": bool_field("circular_imports_truncated"),
+        "hotspots": hotspots,
+        "hotspots_computed": hotspots_computed,
+        "hotspots_unavailable_reason": hotspots_unavailable_reason,
+        "hotspots_shown": hotspots_shown,
+        "hotspots_total": hotspots_total,
+        "hotspots_truncated": bool_field("hotspots_truncated"),
+        "hotspots_churn_truncated": bool_field("hotspots_churn_truncated"),
+        "unavailable": unavailable,
+    }))
 }
 
 async fn write_envelope<S>(stream: &mut S, envelope: &Envelope) -> anyhow::Result<()>
