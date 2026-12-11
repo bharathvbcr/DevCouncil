@@ -18,7 +18,7 @@
 use devmap_analyze::model::{AnalysisStatus, AnalysisSummary, CommunityReport};
 use devmap_extract::extract_file;
 use devmap_extract::model::Extraction;
-use devmap_query::manifest::generate_manifest_with_edges;
+use devmap_query::manifest::{generate_manifest_with_edges, CONSUMER_SUBSYSTEM_CAP};
 use devmap_query::model::FreshnessInfo;
 use serde_json::Value;
 
@@ -86,18 +86,20 @@ fn len_of(map: &Value, key: &str) -> usize {
     map[key].as_array().expect("a list").len()
 }
 
-/// The ON direction: 40 communities become 20 entries and 30 important files
-/// become 15, and both truncations are now countable by the consumer.
+/// The ON direction: more communities than `CONSUMER_SUBSYSTEM_CAP` are
+/// truncated to `CONSUMER_SUBSYSTEM_CAP` and 30 important files become 15, and
+/// both truncations are countable by the consumer.
 #[test]
 fn a_truncated_subsystem_and_important_file_list_carry_their_totals() {
-    let (mut extractions, communities) = packages(40);
+    let total_communities = (CONSUMER_SUBSYSTEM_CAP + 20) as u32;
+    let (mut extractions, communities) = packages(total_communities);
     extractions.extend(plans(30));
     let map = render(&extractions, communities);
 
     let subsystems = &map["liveness_meta"]["subsystems"];
     assert_eq!(
-        subsystems["shown"], 20,
-        "the cap still holds; the point is that it is stated"
+        subsystems["shown"], CONSUMER_SUBSYSTEM_CAP,
+        "the consumer cap still holds; the point is that it is stated"
     );
     assert_eq!(
         subsystems["shown"].as_u64().unwrap() as usize,
@@ -106,7 +108,7 @@ fn a_truncated_subsystem_and_important_file_list_carry_their_totals() {
          cap admitted before later filtering"
     );
     assert_eq!(
-        subsystems["total"], 40,
+        subsystems["total"], total_communities,
         "`total` is what a complete answer would have held — the count of \
          communities the analysis found"
     );
@@ -151,12 +153,14 @@ fn lists_that_fit_are_not_reported_as_truncated() {
 /// The area filter is a second, independent narrowing, and `total - shown` on
 /// its own would blame the cap for it. A community whose representative file
 /// sits at the repository root has no directory area to join against, so it is
-/// dropped — correctly — and the drop is counted separately from the cut.
+/// dropped — correctly — counted separately from the cut, and backfilled from
+/// the remaining ranked communities so no consumer slot is lost.
 #[test]
 fn subsystems_dropped_by_the_area_filter_are_counted_apart_from_the_cap() {
-    let (mut extractions, mut communities) = packages(40);
+    let valid_communities = (CONSUMER_SUBSYSTEM_CAP + 20) as u32;
+    let (mut extractions, mut communities) = packages(valid_communities);
     // Three members, so this sorts ahead of every two-member community and is
-    // certainly inside the cap; all at the root, so `file_area` yields ".".
+    // certainly examined before the cap; all at the root, so `file_area` yields ".".
     let rootless = vec![
         "top_a.py".to_string(),
         "top_b.py".to_string(),
@@ -170,14 +174,14 @@ fn subsystems_dropped_by_the_area_filter_are_counted_apart_from_the_cap() {
     let map = render(&extractions, communities);
 
     let subsystems = &map["liveness_meta"]["subsystems"];
-    assert_eq!(subsystems["total"], 41);
+    assert_eq!(subsystems["total"], valid_communities + 1);
     assert_eq!(
         subsystems["dropped_no_area"], 1,
-        "the root-level community was filtered out after the cap admitted it"
+        "the root-level community was filtered out while filling the cap"
     );
     assert_eq!(
-        subsystems["shown"], 19,
-        "20 admitted by the cap, one dropped by the filter"
+        subsystems["shown"], CONSUMER_SUBSYSTEM_CAP,
+        "backfilled from remaining ranked communities so no slot is lost"
     );
     assert_eq!(
         subsystems["shown"].as_u64().unwrap() as usize,
