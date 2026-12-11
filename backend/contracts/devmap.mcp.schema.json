@@ -9,6 +9,12 @@
           "null"
         ]
       },
+      "budget_refused": {
+        "type": [
+          "object",
+          "null"
+        ]
+      },
       "coverage_gaps": {
         "type": "object"
       },
@@ -39,6 +45,9 @@
           "null"
         ]
       },
+      "expected_schema_version": {
+        "type": "integer"
+      },
       "generation_id": {
         "type": [
           "integer",
@@ -51,6 +60,9 @@
           "null"
         ]
       },
+      "host_contract_version": {
+        "type": "integer"
+      },
       "is_fresh": {
         "type": "boolean"
       },
@@ -60,8 +72,35 @@
       "pending_count": {
         "type": "integer"
       },
+      "policy_rule_set": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "policy_stamp_current": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "quarantined_count": {
         "type": "integer"
+      },
+      "quarantined_paths": {
+        "type": "array"
+      },
+      "query_ready": {
+        "type": "boolean"
+      },
+      "rebuild_reason": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "rebuild_required": {
+        "type": "boolean"
       },
       "resolution_rate": {
         "type": [
@@ -69,7 +108,19 @@
           "null"
         ]
       },
+      "schema_outdated": {
+        "type": "boolean"
+      },
+      "schema_version": {
+        "type": "integer"
+      },
+      "search_index_damaged": {
+        "type": "boolean"
+      },
       "source_freshness": {
+        "type": "object"
+      },
+      "source_freshness_verified": {
         "type": [
           "boolean",
           "null"
@@ -82,13 +133,26 @@
       "node_count",
       "edge_count",
       "is_fresh",
+      "query_ready",
+      "rebuild_required",
+      "rebuild_reason",
+      "schema_outdated",
+      "schema_version",
+      "expected_schema_version",
+      "host_contract_version",
       "source_freshness",
+      "source_freshness_verified",
       "analyzer_freshness",
       "degraded_reason",
       "head_sha",
+      "search_index_damaged",
       "delta",
       "quarantined_count",
+      "quarantined_paths",
       "coverage_gaps",
+      "policy_rule_set",
+      "policy_stamp_current",
+      "budget_refused",
       "edge_resolution_source",
       "edge_confidence_mismatches",
       "resolution_rate"
@@ -112,6 +176,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          },
+          "summary": {
+            "default": false,
+            "description": "Omit per-file path lists inside coverage_gaps, returning only counts (total, shown: 0, truncated).",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -131,13 +200,57 @@
           },
           "kind": {
             "description": "One symbol kind, ignoring case (function, struct). Same as a single entry of kinds.",
-            "maxLength": 4096,
+            "enum": [
+              "file",
+              "module",
+              "class",
+              "struct",
+              "enum",
+              "interface",
+              "trait",
+              "function",
+              "method",
+              "field",
+              "variable",
+              "route",
+              "endpoint",
+              "eventsubscriber",
+              "markupanchor",
+              "stylerule",
+              "macro",
+              "dependency",
+              "subsystem",
+              "community"
+            ],
+            "maxLength": 64,
             "minLength": 1,
             "type": "string"
           },
           "kinds": {
             "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass.",
             "items": {
+              "enum": [
+                "file",
+                "module",
+                "class",
+                "struct",
+                "enum",
+                "interface",
+                "trait",
+                "function",
+                "method",
+                "field",
+                "variable",
+                "route",
+                "endpoint",
+                "eventsubscriber",
+                "markupanchor",
+                "stylerule",
+                "macro",
+                "dependency",
+                "subsystem",
+                "community"
+              ],
               "maxLength": 64,
               "minLength": 1,
               "type": "string"
@@ -221,6 +334,12 @@
             "minimum": 1,
             "type": "integer"
           },
+          "language": {
+            "description": "One language, as the index labels it. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
           "languages": {
             "description": "Restrict the question to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
             "items": {
@@ -238,6 +357,21 @@
             "maximum": 1.0,
             "minimum": 0.0,
             "type": "number"
+          },
+          "min_rung": {
+            "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+            "enum": [
+              "deterministic",
+              "high",
+              "speculative"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "One repository-relative path prefix. Same as a single entry of paths.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
           },
           "paths": {
             "description": "Restrict the question to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
@@ -286,6 +420,12 @@
             "minimum": 1,
             "type": "integer"
           },
+          "language": {
+            "description": "One language, as the index labels it. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
           "languages": {
             "description": "Restrict the question to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
             "items": {
@@ -303,6 +443,21 @@
             "maximum": 1.0,
             "minimum": 0.0,
             "type": "number"
+          },
+          "min_rung": {
+            "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+            "enum": [
+              "deterministic",
+              "high",
+              "speculative"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "One repository-relative path prefix. Same as a single entry of paths.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
           },
           "paths": {
             "description": "Restrict the question to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
@@ -380,7 +535,7 @@
             "type": "string"
           },
           "target": {
-            "description": "File path or symbol name.",
+            "description": "File path, symbol name, or `file::symbol` to disambiguate a common name.",
             "maxLength": 4096,
             "type": "string"
           }
@@ -415,6 +570,13 @@
             "description": "Also band the reached symbols by hop distance (`blast_radius.layers`). The budget is split between the bands and the edge list.",
             "type": "boolean"
           },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
           "min_rung": {
             "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
             "enum": [
@@ -437,7 +599,7 @@
             "type": "string"
           },
           "target": {
-            "description": "File path or symbol name.",
+            "description": "File path, symbol name, or `file::symbol` to disambiguate a common name.",
             "maxLength": 4096,
             "type": "string"
           }
@@ -468,9 +630,16 @@
             "type": "integer"
           },
           "from": {
-            "description": "Origin symbol or file.",
+            "description": "Origin symbol, file path, or `file::symbol` to disambiguate a common name.",
             "maxLength": 4096,
             "type": "string"
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
           },
           "min_rung": {
             "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
@@ -494,7 +663,7 @@
             "type": "string"
           },
           "to": {
-            "description": "Optional destination; when set, returns paths between the two.",
+            "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two.",
             "maxLength": 4096,
             "type": "string"
           }
@@ -553,7 +722,7 @@
             "type": "string"
           },
           "targets": {
-            "description": "Symbols or file paths. More than the maximum is refused, never silently trimmed.",
+            "description": "Symbols, file paths, or `file::symbol` IDs to disambiguate common names. More than the maximum is refused, never silently trimmed.",
             "items": {
               "maxLength": 4096,
               "type": "string"
@@ -749,13 +918,57 @@
           },
           "kind": {
             "description": "One symbol kind, ignoring case. Same as a single entry of kinds.",
-            "maxLength": 4096,
+            "enum": [
+              "file",
+              "module",
+              "class",
+              "struct",
+              "enum",
+              "interface",
+              "trait",
+              "function",
+              "method",
+              "field",
+              "variable",
+              "route",
+              "endpoint",
+              "eventsubscriber",
+              "markupanchor",
+              "stylerule",
+              "macro",
+              "dependency",
+              "subsystem",
+              "community"
+            ],
+            "maxLength": 64,
             "minLength": 1,
             "type": "string"
           },
           "kinds": {
             "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass.",
             "items": {
+              "enum": [
+                "file",
+                "module",
+                "class",
+                "struct",
+                "enum",
+                "interface",
+                "trait",
+                "function",
+                "method",
+                "field",
+                "variable",
+                "route",
+                "endpoint",
+                "eventsubscriber",
+                "markupanchor",
+                "stylerule",
+                "macro",
+                "dependency",
+                "subsystem",
+                "community"
+              ],
               "maxLength": 64,
               "minLength": 1,
               "type": "string"
@@ -794,6 +1007,15 @@
             "maximum": 1.0,
             "minimum": 0.0,
             "type": "number"
+          },
+          "min_rung": {
+            "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+            "enum": [
+              "deterministic",
+              "high",
+              "speculative"
+            ],
+            "type": "string"
           },
           "path": {
             "description": "One repository-relative path prefix. Same as a single entry of paths.",
@@ -955,6 +1177,15 @@
             "minimum": 0.0,
             "type": "number"
           },
+          "min_rung": {
+            "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+            "enum": [
+              "deterministic",
+              "high",
+              "speculative"
+            ],
+            "type": "string"
+          },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
@@ -968,7 +1199,7 @@
             "type": "string"
           },
           "targets": {
-            "description": "Symbols or file paths the change touches. More than the maximum is refused, never silently trimmed.",
+            "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the maximum is refused, never silently trimmed.",
             "items": {
               "maxLength": 4096,
               "type": "string"
