@@ -40,7 +40,7 @@ fn write_fixture(root: &Path) {
     .expect("write target fixture");
     fs::write(
         root.join("src/caller.py"),
-        "from target import durable_symbol\n\n\ndef caller():\n    return durable_symbol()\n",
+        "from target import durable_symbol\n\n\ndef caller():\n    return durable_symbol()\n\n\nif __name__ == \"__main__\":\n    caller()\n",
     )
     .expect("write caller fixture");
 }

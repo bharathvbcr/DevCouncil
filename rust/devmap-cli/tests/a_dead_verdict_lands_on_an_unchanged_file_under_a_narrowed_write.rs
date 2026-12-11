@@ -60,7 +60,7 @@ fn deleting_the_only_caller_makes_a_symbol_in_an_unchanged_file_dead() {
     std::fs::write(root.join("lib.py"), "def x():\n    return 1\n").unwrap();
     std::fs::write(
         root.join("b.py"),
-        "from lib import x\n\n\ndef use():\n    return x()\n",
+        "from lib import x\n\n\ndef use():\n    return x()\n\n\nif __name__ == \"__main__\":\n    use()\n",
     )
     .unwrap();
     run(&root, &["build", "."]);

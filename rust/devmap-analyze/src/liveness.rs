@@ -3140,6 +3140,222 @@ pub struct LivenessOutcome {
     /// owned so the outcome carries no lifetime. Handed on for the same reason
     /// as [`Self::exempt_names`].
     pub unresolved_names: std::collections::BTreeSet<String>,
+    /// Dead clusters and unreachable files computed from the same unified
+    /// condensation-DAG pass as `reports` (or `refused_oversized_graph = true`
+    /// when the graph exceeded `DEAD_CLUSTER_MAX_NODES` and liveness fell back
+    /// to one-hop).
+    pub dead_clusters: crate::dead_clusters::DeadClusterScan,
+}
+
+/// Canonical classification of a symbol for unified liveness and cluster
+/// condensation-DAG reachability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SymbolSeedKind {
+    /// Externally reachable live root (exempt wiring, script-spared callable,
+    /// `symbol_exemption_index` match, `NotCode` file, or exported symbol
+    /// without `module_private_proof`). Seeds forward reachability in the
+    /// condensation DAG.
+    LiveRoot,
+    /// Safety-guarded symbol (`ParseOutcome::Partial` error-range overlap,
+    /// `Failed`/`Fallback`/`Skipped` file, `is_call_blind()` file,
+    /// `is_never_dead_candidate`, or `_`-prefixed). Fails open as a live seed
+    /// in the condensation DAG so it is never reported in `dead_clusters` or
+    /// `unreachable_files` and never causes false-positive cascades.
+    SafetyGuarded,
+    /// Liveness candidate that must be reached from a live seed via
+    /// deterministic reaching edges to stay live.
+    Candidate,
+}
+
+impl SymbolSeedKind {
+    pub(crate) fn is_live_seed(self) -> bool {
+        matches!(self, Self::LiveRoot | Self::SafetyGuarded)
+    }
+}
+
+/// Corpus-wide canonical symbol seed and guard table shared by `dead_symbols`,
+/// `dead_clusters`, and `unreachable_files`.
+pub(crate) struct SymbolSeedTable {
+    /// Canonical `qualified_name` -> [`SymbolSeedKind`].
+    pub(crate) seeds: HashMap<String, SymbolSeedKind>,
+    /// Canonical `qualified_name` -> `module_private_proof` reason string for
+    /// exported symbols widened to [`SymbolSeedKind::Candidate`].
+    pub(crate) module_private_proofs: HashMap<String, String>,
+    /// Canonical `qualified_name` -> pre-formatted unconfirmed qualification
+    /// reason (from `module_private_proof` or `unconfirmed_dispatch_reason`)
+    /// that propagates forward along dead SCCs so callees never escalate above
+    /// the unconfirmed (0.4) tier.
+    pub(crate) soft_qualifications: HashMap<String, String>,
+    /// Non-canonical `#[cfg]` variant `qualified_name` -> canonical
+    /// `qualified_name`.
+    pub(crate) cfg_canonical_map: HashMap<String, String>,
+}
+
+fn file_exempting_wiring(ext: &Extraction) -> Option<&WiringAnnotation> {
+    ext.wiring.iter().find(|w| {
+        w.target_symbol == ext.file_path
+            && ((w.kind == WiringKind::ScriptEntry
+                && script_entry_exempts_its_symbols(ext.language.as_str()))
+                || matches!(
+                    w.kind,
+                    WiringKind::Vendored
+                        | WiringKind::TestFile
+                        | WiringKind::Fixture
+                        | WiringKind::GeneratedFile
+                        | WiringKind::StructuralExempt
+                        | WiringKind::FrameworkDecorator
+                        | WiringKind::Launcher
+                        | WiringKind::ReExportPackage
+                        | WiringKind::AllowUnwired
+                ))
+    })
+}
+
+fn file_script_callable_claim(ext: &Extraction) -> Option<&WiringAnnotation> {
+    ext.wiring.iter().find(|w| {
+        w.target_symbol == ext.file_path
+            && w.kind == WiringKind::ScriptEntry
+            && script_entry_exempts_callables(ext.language.as_str())
+    })
+}
+
+fn is_parse_failed_file(ext: &Extraction) -> bool {
+    matches!(
+        ext.parse_outcome,
+        ParseOutcome::Failed { .. } | ParseOutcome::Fallback { .. } | ParseOutcome::Skipped { .. }
+    )
+}
+
+fn partial_parse_overlaps<'a>(
+    ext: &'a Extraction,
+    file_names: &BTreeSet<&'a str>,
+) -> HashMap<&'a str, bool> {
+    let mut overlaps_by_identity: HashMap<&'a str, bool> = HashMap::new();
+    for sym in &ext.symbols {
+        let overlaps = match &ext.parse_outcome {
+            ParseOutcome::Partial { error_ranges, .. } => error_ranges.iter().any(|range| {
+                sym.span.start_byte < range.end_byte && range.start_byte < sym.span.end_byte
+            }),
+            ParseOutcome::Clean
+            | ParseOutcome::Failed { .. }
+            | ParseOutcome::Fallback { .. }
+            | ParseOutcome::Skipped { .. } => false,
+        };
+        let identity = cfg_canonical(sym.qualified_name.as_str(), file_names);
+        *overlaps_by_identity.entry(identity).or_default() |= overlaps;
+    }
+    overlaps_by_identity
+}
+
+/// Build the canonical [`SymbolSeedTable`] for `extractions` and `resolution`.
+///
+/// Single owner of all live-root and safety-guard rules for `dead_symbols`,
+/// `dead_clusters`, and `unreachable_files`.
+pub(crate) fn classify_symbol_seeds(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    exempt_qualified: &BTreeSet<String>,
+) -> SymbolSeedTable {
+    let scopes = manifest_scopes(extractions);
+    let supertypes = supertypes_by_type(resolution);
+    let external_bases = external_supertypes(extractions, &supertypes);
+    classify_symbol_seeds_with_context(
+        extractions,
+        exempt_qualified,
+        &scopes,
+        &external_bases,
+        &supertypes,
+    )
+}
+
+fn classify_symbol_seeds_with_context<'a>(
+    extractions: &'a [Extraction],
+    exempt_qualified: &BTreeSet<String>,
+    scopes: &ManifestScopes<'a>,
+    external_bases: &HashMap<(&'a str, &'a str), &'a str>,
+    supertypes: &HashMap<(&'a str, &'a str), Vec<(&'a str, &'a str)>>,
+) -> SymbolSeedTable {
+    let mut seeds: HashMap<String, SymbolSeedKind> = HashMap::new();
+    let mut module_private_proofs: HashMap<String, String> = HashMap::new();
+    let mut soft_qualifications: HashMap<String, String> = HashMap::new();
+    let mut cfg_canonical_map: HashMap<String, String> = HashMap::new();
+
+    for ext in extractions {
+        let is_parse_failed = is_parse_failed_file(ext);
+        let file_is_call_blind = ext.is_call_blind();
+        let is_not_code = matches!(ext.file_liveness(), FileLiveness::NotCode { .. });
+        let exempting_wiring = file_exempting_wiring(ext);
+        let script_callable_claim = file_script_callable_claim(ext);
+
+        let file_names: BTreeSet<&str> = ext
+            .symbols
+            .iter()
+            .map(|symbol| symbol.qualified_name.as_str())
+            .collect();
+        let overlaps_by_identity = partial_parse_overlaps(ext, &file_names);
+
+        for sym in &ext.symbols {
+            let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
+            if identity != sym.qualified_name.as_str() {
+                cfg_canonical_map.insert(sym.qualified_name.clone(), identity.to_string());
+            }
+
+            let overlaps_parse_error = overlaps_by_identity.get(identity).copied().unwrap_or(false);
+
+            let kind = if is_never_dead_candidate(sym.kind)
+                || sym.name.starts_with('_')
+                || is_parse_failed
+                || file_is_call_blind
+                || overlaps_parse_error
+            {
+                SymbolSeedKind::SafetyGuarded
+            } else if is_not_code
+                || exempting_wiring.is_some()
+                || (script_callable_claim.is_some() && sym.kind != SymbolKind::Variable)
+                || exempt_qualified.contains(sym.qualified_name.as_str())
+                || exempt_qualified.contains(identity)
+            {
+                SymbolSeedKind::LiveRoot
+            } else if sym.is_exported {
+                if let Some(proof) =
+                    module_private_proof(ext, sym, scopes, external_bases, supertypes)
+                {
+                    module_private_proofs.insert(identity.to_string(), proof.to_string());
+                    soft_qualifications
+                        .insert(identity.to_string(), exported_unreferenced_reason(proof));
+                    SymbolSeedKind::Candidate
+                } else {
+                    SymbolSeedKind::LiveRoot
+                }
+            } else {
+                let dead_id = dead_symbol_identity(sym, &ext.file_path);
+                if let Some(reason) =
+                    unconfirmed_dispatch_reason(ext, sym, &dead_id, supertypes, external_bases)
+                {
+                    soft_qualifications.insert(identity.to_string(), reason);
+                }
+                SymbolSeedKind::Candidate
+            };
+
+            // Fail open across `#[cfg]` variants: if any variant is a live root
+            // or safety-guarded, the canonical symbol is a live seed.
+            seeds
+                .entry(identity.to_string())
+                .and_modify(|existing| {
+                    if !existing.is_live_seed() && kind.is_live_seed() {
+                        *existing = kind;
+                    }
+                })
+                .or_insert(kind);
+        }
+    }
+
+    SymbolSeedTable {
+        seeds,
+        module_private_proofs,
+        soft_qualifications,
+        cfg_canonical_map,
+    }
 }
 
 /// The two symbol sets the whole liveness question turns on: what an edge
@@ -3749,54 +3965,48 @@ pub fn analyze_liveness_with_coverage(
     let supertypes = supertypes_by_type(resolution);
     let external_bases = external_supertypes(extractions, &supertypes);
 
-    for ext in extractions {
-        // X6: Parse-failed files must NEVER be reported as confirmed dead code
-        // candidates — and neither must pattern-recovered ones.
-        //
-        // A `Fallback` file had its declarations recovered by line pattern
-        // because no grammar exists for its language, and that tier extracts no
-        // calls at all. So *every* symbol in such a file is uncalled by
-        // construction, and reporting them would hand `devmap dead` one false
-        // candidate per declaration in every `.proto`, `.ps1` and `.vb` in the
-        // tree. "Nothing calls it" is only evidence when calls were looked for.
-        //
-        // `Skipped` joins them under the same sentence. Today its only symbol
-        // is the `File` node, which the loop below exempts anyway, so this
-        // changes no verdict — it is here because the rule is "nothing calls it
-        // is only evidence when calls were looked for", and a file nobody
-        // parsed is the clearest case of calls not being looked for. Leaving it
-        // out would make the guard depend on the `File`-node exemption holding
-        // somewhere else.
-        let is_parse_failed = matches!(
-            ext.parse_outcome,
-            ParseOutcome::Failed { .. }
-                | ParseOutcome::Fallback { .. }
-                | ParseOutcome::Skipped { .. }
-        );
+    let unresolved_names_owned: BTreeSet<String> = unresolved_names
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    let seed_table = classify_symbol_seeds_with_context(
+        extractions,
+        &exempt_names,
+        &scopes,
+        &external_bases,
+        &supertypes,
+    );
+    let reachability = crate::dead_clusters::compute_symbol_reachability(
+        extractions,
+        resolution,
+        &seed_table,
+        &unresolved_names_owned,
+    );
+    let (live_symbols, called_by_live, reached_from_module_private, dead_clusters) =
+        match reachability {
+            crate::dead_clusters::SymbolReachability::Computed {
+                live_symbols,
+                called_by_live,
+                reached_from_module_private,
+                scan,
+            } => (
+                Some(live_symbols),
+                Some(called_by_live),
+                reached_from_module_private,
+                scan,
+            ),
+            crate::dead_clusters::SymbolReachability::Oversized { scan } => {
+                (None, None, HashMap::new(), scan)
+            }
+        };
 
-        // The same sentence as `is_parse_failed`, one step further out: a file
-        // whose grammar succeeded but whose language has no call extractor also
-        // extracted no calls, so every symbol in it is uncalled by
-        // construction. `is_parse_failed` could not see this because the parse
-        // did not fail — that is exactly how CFML and Terraform symbols reached
-        // the `extracted` tier.
-        // `Extraction::is_call_blind` is the one predicate `impact` and
-        // `trace` refuse an empty answer with, so the two surfaces cannot
-        // disagree about which files were never looked at.
+    for ext in extractions {
+        let is_parse_failed = is_parse_failed_file(ext);
         let file_is_call_blind = ext.is_call_blind();
         // Once per file: a dead verdict for a symbol of a file that lost bytes to
         // a parse says so on the row, whatever the corpus-wide reason is.
         let own_file_note = charged_partial_note(ext);
 
-        // Every finding about a symbol in this file, priced against the
-        // blindness that actually bears on it.
-        //
-        // `file_is_call_blind` used to select only the *reason string*; the
-        // confidence still came from `coverage.cap`, which is a corpus-wide
-        // ratio. So in a 99-Python / 1-Terraform corpus a `.tf` symbol published
-        // at the top of `inferred` carrying "this language has no call extractor
-        // in this build" — a permanent property of the build, priced as a one
-        // percent transient. The reason and the number now agree.
         let cap = |confidence: f32| {
             if file_is_call_blind {
                 coverage.cap_call_blind_file_for(ext.code_language(), confidence)
@@ -3805,88 +4015,12 @@ pub fn analyze_liveness_with_coverage(
             }
         };
 
-        // A wiring annotation is file-scoped only when it targets the file
-        // itself. Symbol-scoped annotations must never be read as file-scoped:
-        // one `#[test] fn` would otherwise exempt every symbol in the file,
-        // which is the same over-exemption the file-level decorator rule
-        // already suffers from.
-        // The symbol-scoped half now lives in `symbol_exemption_index`, which
-        // applies the same rule: an annotation is file-scoped only when it
-        // targets the file itself, or one `#[test] fn` would exempt every
-        // symbol in the file.
-        let file_wiring: Vec<_> = ext
-            .wiring
-            .iter()
-            .filter(|w| w.target_symbol == ext.file_path)
-            .collect();
-
-        // Deliberately **narrower** than `Extraction::file_liveness()`'s
-        // exempt set, and the difference is the same one `TargetRoot` was
-        // introduced for. A file-level exemption says nothing reaches the
-        // *file*; this list exempts every symbol *in* it. `TargetRoot`,
-        // `ToolConfig`, `PackageMarker`, `AmbientDeclaration` and
-        // `DirectoryUnit` are all claims about the file, and an unused helper
-        // somebody tucked inside a `src/bin/tool.rs` or a `noxfile.py` is
-        // exactly as dead as one anywhere else —
-        // `test_runtime_entry_points_are_exempt_without_exempting_their_file`
-        // exists to refuse that widening.
-        //
-        // What the canonical predicate *is* consulted for is `NotCode`. A
-        // Markdown or YAML file declares nothing, so today the branch is
-        // vacuous; it is here because the rule is "a file outside the liveness
-        // population is outside every liveness verdict", and leaving one
-        // surface to rediscover that the day a YAML grammar is linked is how
-        // the three surfaces disagreed in the first place.
-        let exempting_wiring = file_wiring.iter().copied().find(|w| {
-            // A Go `main.go` or a Rust `main.rs` is a binary's entry *file*,
-            // and the language's entry *function* is already exempt by
-            // name at symbol level (`go_runtime_entry_reason`, the Rust
-            // `main` attribute rule). Exempting the whole file on top of
-            // that spared every other function in it: an uncalled helper
-            // in `main.go` was never reported while the same helper in the
-            // package's next file was. The rule this list states — a
-            // file-level claim is not a claim about the symbols in it —
-            // applies, so for these two the annotation stays a claim about
-            // the file — and so for Python, JavaScript and TypeScript, whose
-            // entry is a call edge; see `script_entry_exempts_its_symbols`.
-            (w.kind == WiringKind::ScriptEntry
-                && script_entry_exempts_its_symbols(ext.language.as_str()))
-                || matches!(
-                    w.kind,
-                    WiringKind::Vendored
-                        | WiringKind::TestFile
-                        // Fixture data, golden output and examples are test
-                        // material under another name, and `is_test_path` does
-                        // not know those directories — it is pinned equal to
-                        // the Python rule. Same verdict as `TestFile`, for both
-                        // the file and its symbols.
-                        | WiringKind::Fixture
-                        | WiringKind::GeneratedFile
-                        | WiringKind::StructuralExempt
-                        | WiringKind::FrameworkDecorator
-                        | WiringKind::Launcher
-                        | WiringKind::ReExportPackage
-                        // An explicit author declaration. The Python side has
-                        // honoured this since it was introduced and the kernel
-                        // did not, so a file whose author had already answered
-                        // the question was reported as dead on every build.
-                        | WiringKind::AllowUnwired
-                )
-        });
+        let exempting_wiring = file_exempting_wiring(ext);
         let is_file_exempt = is_parse_failed
             || matches!(ext.file_liveness(), FileLiveness::NotCode { .. })
             || exempting_wiring.is_some();
-        // What survives of a script's file-level claim for Python, JavaScript
-        // and TypeScript: every symbol but module-level variables.
-        let script_callable_claim = file_wiring.iter().copied().find(|w| {
-            w.kind == WiringKind::ScriptEntry
-                && script_entry_exempts_callables(ext.language.as_str())
-        });
+        let script_callable_claim = file_script_callable_claim(ext);
 
-        // Per-symbol exemptions: a runtime, framework, or harness reaches the
-        // symbol without an explicit call site, or the language forbids the
-        // symbol from ever being marked public. Keyed by `qualified_name`,
-        // which is what the extractor writes into `target_symbol`.
         let file_reason = if matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }) {
             Some(
                 "Declarations recovered by pattern, no call extraction — \
@@ -3894,54 +4028,24 @@ pub fn analyze_liveness_with_coverage(
                     .to_string(),
             )
         } else if let ParseOutcome::Skipped { reason } = &ext.parse_outcome {
-            // Ahead of the `is_parse_failed` arm, which now covers this outcome
-            // and would label it "Parse failed" — the exact sentence this
-            // outcome exists to stop the map from printing about a file that
-            // was never handed to a grammar.
             Some(format!("{reason} — excluded from dead code candidates"))
         } else if is_parse_failed {
             Some("Parse failed — excluded from dead code candidates".to_string())
         } else {
-            // From the annotation that exempted the file, never merely the
-            // first one it carries: a Go `main.go`'s `ScriptEntry` no longer
-            // exempts its symbols, and naming it as their reason would say it
-            // did.
             exempting_wiring.map(|w| w.details.clone())
         };
 
-        // One report per graph identity. Two `#[cfg]` variants of one method —
-        // `ShutdownSignals::recv` for unix and for windows — are two extracted
-        // symbols. The later copy's qualified name is `base@<start_byte>` so
-        // each body keeps its own calls; the row is still the base. Reporting
-        // the suffix as well listed the same finding twice. The parse-error
-        // overlap is a fact about one variant's span and is taken over all of
-        // them, so the row is exempt if any variant could hide a caller.
         let file_names: BTreeSet<&str> = ext
             .symbols
             .iter()
             .map(|symbol| symbol.qualified_name.as_str())
             .collect();
-        let mut overlaps_by_identity: HashMap<&str, bool> = HashMap::new();
-        for sym in &ext.symbols {
-            let overlaps = match &ext.parse_outcome {
-                ParseOutcome::Partial { error_ranges, .. } => error_ranges.iter().any(|range| {
-                    sym.span.start_byte < range.end_byte && range.start_byte < sym.span.end_byte
-                }),
-                ParseOutcome::Clean
-                | ParseOutcome::Failed { .. }
-                | ParseOutcome::Fallback { .. }
-                | ParseOutcome::Skipped { .. } => false,
-            };
-            let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
-            *overlaps_by_identity.entry(identity).or_default() |= overlaps;
-        }
+        let overlaps_by_identity = partial_parse_overlaps(ext, &file_names);
         let mut reported: HashSet<&str> = HashSet::new();
 
         for sym in &ext.symbols {
-            // `starts_with("__")` was also tested here and is subsumed by the
-            // single-underscore check — dead code that no mutant could kill.
             if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
-                continue; // See `is_never_dead_candidate`; plus underscore-private
+                continue;
             }
             let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
             if identity != sym.qualified_name.as_str() {
@@ -3951,8 +4055,31 @@ pub fn analyze_liveness_with_coverage(
                 continue;
             }
 
-            let is_called = called_symbols.contains(&(ext.file_path.clone(), sym.name.clone()))
-                || called_symbols.contains(&(ext.file_path.clone(), sym.qualified_name.clone()));
+            let seed_kind = seed_table
+                .seeds
+                .get(sym.qualified_name.as_str())
+                .copied()
+                .unwrap_or(SymbolSeedKind::Candidate);
+            let is_called = match (&live_symbols, &called_by_live) {
+                // Unified condensation-DAG reachability: a candidate is live iff
+                // reachable from a live root or safety-guarded seed; an exempt
+                // live root is marked called iff targeted by a live caller (so
+                // uncalled exempt roots still emit their `is_exempt: true` row).
+                (Some(live), Some(called_live)) => {
+                    if seed_kind == SymbolSeedKind::Candidate {
+                        live.contains(sym.qualified_name.as_str())
+                    } else {
+                        called_live.contains(sym.qualified_name.as_str())
+                    }
+                }
+                // Oversized-graph fallback (> DEAD_CLUSTER_MAX_NODES): bounded
+                // one-hop liveness over deterministic edges.
+                _ => {
+                    called_symbols.contains(&(ext.file_path.clone(), sym.name.clone()))
+                        || called_symbols
+                            .contains(&(ext.file_path.clone(), sym.qualified_name.clone()))
+                }
+            };
             let is_ambiguously_called = ambiguous_symbols
                 .contains(&(ext.file_path.clone(), sym.name.clone()))
                 || ambiguous_symbols.contains(&(ext.file_path.clone(), sym.qualified_name.clone()));
@@ -4046,6 +4173,23 @@ pub fn analyze_liveness_with_coverage(
                     confidence: cap(0.4),
                     is_exempt: false,
                     exemption_reason: Some(reason),
+                    evidence: Some(DeadEvidence::none()),
+                });
+            } else if let Some(reason) = (!is_called && !is_exported && unspared)
+                .then(|| reached_from_module_private.get(sym.qualified_name.as_str()))
+                .flatten()
+            {
+                // Reachable only from an unconfirmed-tier caller (e.g. a
+                // module-private export or an object-literal dispatch member):
+                // inherit the unconfirmed (0.4) tier so callees never falsely
+                // escalate above their caller.
+                pending.push((reports.len(), ext.file_path.as_str(), sym));
+                reports.push(DeadSymbolReport {
+                    symbol_name: identity,
+                    file_path: ext.file_path.clone(),
+                    confidence: cap(UNPROVEN_TIER_CONFIDENCE),
+                    is_exempt: false,
+                    exemption_reason: Some(reason.clone()),
                     evidence: Some(DeadEvidence::none()),
                 });
             } else if !is_called && !is_exported && unspared {
@@ -4154,10 +4298,8 @@ pub fn analyze_liveness_with_coverage(
         reports,
         coverage,
         exempt_names,
-        unresolved_names: unresolved_names
-            .iter()
-            .map(|name| name.to_string())
-            .collect(),
+        unresolved_names: unresolved_names_owned,
+        dead_clusters,
     }
 }
 

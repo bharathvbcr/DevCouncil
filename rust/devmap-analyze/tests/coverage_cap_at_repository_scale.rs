@@ -66,7 +66,7 @@ fn q1_pair() -> Vec<Extraction> {
         ),
         extract_file(
             "app.py",
-            "from lib import helper\n\n\ndef main():\n    return helper()\n",
+            "from lib import helper\n\n\ndef main():\n    return helper()\n\n\nif __name__ == \"__main__\":\n    main()\n",
         ),
     ]
 }
@@ -78,7 +78,7 @@ fn filler(count: usize) -> Vec<Extraction> {
         .map(|index| {
             extract_file(
                 &format!("pkg/clean_{index}.py"),
-                "def live():\n    return 1\n\n\ndef caller():\n    return live()\n",
+                "def live():\n    return 1\n\n\ndef caller():\n    return live()\n\n\nif __name__ == \"__main__\":\n    caller()\n",
             )
         })
         .collect()
