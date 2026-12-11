@@ -329,3 +329,273 @@ func TestLeaseServiceCheckoutDetectsRemoteSymbolConflicts(t *testing.T) {
 		t.Fatalf("expected remote_symbol_warnings with symbol name, got: %+v", warned["remote_symbol_warnings"])
 	}
 }
+
+// The checkout path: the store keeps planned files clean (it refuses a ".."
+// segment outright), so the spelling that can differ is the remote edit's.
+func TestLeaseServiceCheckoutSeesRemoteEditUnderAnotherSpelling(t *testing.T) {
+	client := store.New(testsupport.DCStore(t), filepath.Join(t.TempDir(), "state.sqlite"))
+	t.Cleanup(client.Close)
+	if _, err := client.ActiveLeases(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	testsupport.SeedTask(t, client.DB, testsupport.TaskSeed{
+		ID:     "T-SPELLING",
+		Title:  "Edit auth handler",
+		Status: "ready",
+		Scope:  `{"planned_files":[{"path":"src/auth.rs","allowed_change":"modify"}]}`,
+	})
+
+	tracker := devcouncil.NewRemoteOwnershipTracker(time.Minute)
+	tracker.RecordRemoteEdit(devcouncil.RemoteSymbolEdit{DeviceID: "dev-remote", Path: "./src//lib/../auth.rs", Seq: 1})
+	svc := &devcouncil.LeaseService{Store: client, RemoteOwnership: tracker, RejectOnRemoteConflict: true}
+	rejected := svc.Checkout(context.Background(), "T-SPELLING", "dev-local", "claude", false)
+	if rejected["ok"] != false || rejected["code"] != "remote_symbol_conflict" {
+		t.Fatalf("expected remote_symbol_conflict rejection, got: %+v", rejected)
+	}
+	conflicts, ok := rejected["remote_conflicts"].([]devcouncil.RemoteLeaseConflict)
+	if !ok || len(conflicts) != 1 || conflicts[0].Path != "src/auth.rs" {
+		t.Fatalf("unexpected remote_conflicts: %+v", rejected["remote_conflicts"])
+	}
+}
+
+// equivalentSpellings are the ways one repository-relative file can be written
+// that the tracker has to treat as the same path.
+var equivalentSpellings = []string{
+	"a/b.go",
+	"./a/b.go",
+	"a//b.go",
+	"a/./b.go",
+	"a/x/../b.go",
+	"a/b.go/",
+	`a\b.go`,
+	`.\a\x\..\b.go`,
+}
+
+func TestRemoteOwnershipConflictsIgnorePlannedPathSpelling(t *testing.T) {
+	for _, planned := range equivalentSpellings {
+		t.Run(planned, func(t *testing.T) {
+			tracker := devcouncil.NewRemoteOwnershipTracker(time.Minute)
+			tracker.RecordRemoteEdit(devcouncil.RemoteSymbolEdit{DeviceID: "dev-remote", Path: "a/b.go", Seq: 7})
+			got := tracker.ConflictsForPaths("dev-local", []string{planned})
+			if len(got) != 1 || got[0].Path != "a/b.go" || got[0].DeviceID != "dev-remote" || got[0].Seq != 7 {
+				t.Fatalf("planned %q against a remote edit of a/b.go: conflicts = %+v, want one on a/b.go", planned, got)
+			}
+		})
+	}
+}
+
+func TestRemoteOwnershipConflictsIgnoreRecordedPathSpelling(t *testing.T) {
+	for _, recorded := range equivalentSpellings {
+		t.Run(recorded, func(t *testing.T) {
+			tracker := devcouncil.NewRemoteOwnershipTracker(time.Minute)
+			tracker.RecordRemoteEdit(devcouncil.RemoteSymbolEdit{DeviceID: "dev-remote", Path: recorded, Seq: 3})
+			got := tracker.ConflictsForPaths("dev-local", []string{"a/b.go"})
+			if len(got) != 1 || got[0].Path != "a/b.go" || got[0].DeviceID != "dev-remote" {
+				t.Fatalf("remote edit recorded as %q against planned a/b.go: conflicts = %+v, want one on a/b.go", recorded, got)
+			}
+		})
+	}
+}
+
+// Two spellings of one file from one device are one live edit, not two.
+func TestRemoteOwnershipRecordsOneEditPerFile(t *testing.T) {
+	tracker := devcouncil.NewRemoteOwnershipTracker(time.Minute)
+	tracker.RecordRemoteEdit(devcouncil.RemoteSymbolEdit{DeviceID: "dev-remote", Path: "a/b.go", Seq: 1})
+	tracker.RecordRemoteEdit(devcouncil.RemoteSymbolEdit{DeviceID: "dev-remote", Path: "./a//b.go", Seq: 2})
+	got := tracker.ConflictsForPaths("dev-local", []string{"a/b.go", "a/x/../b.go"})
+	if len(got) != 1 || got[0].Seq != 2 {
+		t.Fatalf("conflicts = %+v, want the single latest edit (seq 2)", got)
+	}
+}
+
+// A peer publishes the digest of the clean path (Waylode refuses to hash a
+// path holding an empty, "." or ".." segment or a backslash), so the planned
+// side has to be cleaned before it is hashed or the digests never meet.
+func TestRemoteOwnershipOpaqueDigestMatchesAnyPlannedSpelling(t *testing.T) {
+	spaceKey := []byte("0123456789abcdef0123456789abcdef")
+	repoHash := strings.Repeat("a", 64)
+	for _, planned := range equivalentSpellings {
+		t.Run(planned, func(t *testing.T) {
+			tracker := devcouncil.NewRemoteOwnershipTracker(time.Minute)
+			tracker.ConfigureSpaceKey(spaceKey, repoHash)
+			tracker.ObserveDeltaFrame(devcouncil.DeltaFrame{
+				Seq:          9,
+				SpaceID:      "space-1",
+				DeviceID:     "dev-remote",
+				ScopeDigests: []string{devcouncil.ScopedPathDigest(spaceKey, repoHash, "a/b.go")},
+			})
+			got := tracker.ConflictsForPaths("dev-local", []string{planned})
+			if len(got) != 1 || got[0].Path != "a/b.go" || got[0].Seq != 9 {
+				t.Fatalf("planned %q against a peer digest of a/b.go: conflicts = %+v, want one on a/b.go", planned, got)
+			}
+		})
+	}
+}
+
+// ScopedPathDigest is the wire format shared with the publishing peer: it
+// hashes exactly the bytes it is given. Normalising belongs to its callers.
+func TestScopedPathDigestIsByteExact(t *testing.T) {
+	spaceKey := []byte("0123456789abcdef0123456789abcdef")
+	repoHash := strings.Repeat("a", 64)
+	// HMAC-SHA256(space_key, "gitpulse-file-v1\0" || repo_hash || "\0" || path),
+	// computed independently of this package.
+	const want = "d09c90ef45963cd3b00c60758a3458322f879f09b9183ee17dea6ae09fac51e0"
+	if got := devcouncil.ScopedPathDigest(spaceKey, repoHash, "a/b.go"); got != want {
+		t.Fatalf("digest of a/b.go = %s, want %s", got, want)
+	}
+	if devcouncil.ScopedPathDigest(spaceKey, repoHash, "./a/b.go") == want {
+		t.Fatal("ScopedPathDigest normalised its input; it must hash the bytes it is given")
+	}
+}
+
+// An empty path names no file. Cleaning must not turn it into "." and let it
+// meet an edit recorded against the repository root.
+func TestRemoteOwnershipEmptyPathNamesNoFile(t *testing.T) {
+	tracker := devcouncil.NewRemoteOwnershipTracker(time.Minute)
+	tracker.RecordRemoteEdit(devcouncil.RemoteSymbolEdit{DeviceID: "dev-remote", Path: ""})
+	if got := tracker.ConflictsForPaths("dev-local", []string{"", ".", "./"}); len(got) != 0 {
+		t.Fatalf("an edit with an empty path was recorded: %+v", got)
+	}
+	tracker.RecordRemoteEdit(devcouncil.RemoteSymbolEdit{DeviceID: "dev-remote", Path: "."})
+	if got := tracker.ConflictsForPaths("dev-local", []string{""}); len(got) != 0 {
+		t.Fatalf("an empty planned path matched a recorded edit: %+v", got)
+	}
+}
+
+func deltaLedgerLine(t *testing.T, frame devcouncil.DeltaFrame) string {
+	t.Helper()
+	encoded, err := json.Marshal(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded) + "\n"
+}
+
+// The ledger must read back whatever Append wrote. A line longer than the
+// loader's old 256KB token limit used to end the load there: every later
+// frame was dropped and the next Append reused a sequence number.
+func TestDeltaLedgerReloadsPastAnOverlongLine(t *testing.T) {
+	ledgerPath := filepath.Join(t.TempDir(), "long.jsonl")
+	ledger, err := devcouncil.OpenDeltaLedger(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("A", 300*1024)
+	for i, env := range []string{"QQ==", long, "Qg=="} {
+		if _, err := ledger.Append(devcouncil.DeltaFrame{SpaceID: "space-long", DeviceID: "dev-1", EnvelopeB64: env}); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	if err := ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := devcouncil.OpenDeltaLedger(ledgerPath)
+	if err != nil {
+		t.Fatalf("reopen ledger: %v", err)
+	}
+	defer reopened.Close()
+	if got := reopened.LatestSeq("space-long"); got != 3 {
+		t.Fatalf("reopened latest seq = %d, want 3", got)
+	}
+	frames := reopened.ReplaySince("space-long", 0, 0)
+	if len(frames) != 3 || frames[1].EnvelopeB64 != long || frames[2].EnvelopeB64 != "Qg==" {
+		t.Fatalf("reopened %d frames, want all 3 with the long one intact", len(frames))
+	}
+	next, err := reopened.Append(devcouncil.DeltaFrame{SpaceID: "space-long", DeviceID: "dev-1", EnvelopeB64: "Qw=="})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Seq != 4 {
+		t.Fatalf("next seq after reopen = %d, want 4 (a reused sequence number hides the frame from every caught-up peer)", next.Seq)
+	}
+}
+
+// A ledger whose last line has no newline (a write cut short, or a file edited
+// by hand) must not have the next appended frame glued onto that line, where
+// the next load cannot parse either of them.
+func TestDeltaLedgerAppendAfterUnterminatedTail(t *testing.T) {
+	first := devcouncil.DeltaFrame{Seq: 1, SpaceID: "space-torn", DeviceID: "dev-1", EnvelopeB64: "QQ=="}
+	second := devcouncil.DeltaFrame{Seq: 2, SpaceID: "space-torn", DeviceID: "dev-1", EnvelopeB64: "Qg=="}
+	cases := []struct {
+		name     string
+		contents func(t *testing.T) string
+		loaded   uint64
+	}{
+		{"torn line", func(t *testing.T) string { return deltaLedgerLine(t, first) + `{"seq":2,"space_id":"space-to` }, 1},
+		{"whole line without newline", func(t *testing.T) string {
+			return deltaLedgerLine(t, first) + strings.TrimSuffix(deltaLedgerLine(t, second), "\n")
+		}, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ledgerPath := filepath.Join(t.TempDir(), "torn.jsonl")
+			if err := os.WriteFile(ledgerPath, []byte(tc.contents(t)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ledger, err := devcouncil.OpenDeltaLedger(ledgerPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ledger.LatestSeq("space-torn"); got != tc.loaded {
+				t.Fatalf("loaded latest seq = %d, want %d", got, tc.loaded)
+			}
+			appended, err := ledger.Append(devcouncil.DeltaFrame{SpaceID: "space-torn", DeviceID: "dev-1", EnvelopeB64: "Qw=="})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if appended.Seq != tc.loaded+1 {
+				t.Fatalf("appended seq = %d, want %d", appended.Seq, tc.loaded+1)
+			}
+			if err := ledger.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			reopened, err := devcouncil.OpenDeltaLedger(ledgerPath)
+			if err != nil {
+				t.Fatalf("reopen ledger: %v", err)
+			}
+			defer reopened.Close()
+			if got := reopened.LatestSeq("space-torn"); got != appended.Seq {
+				t.Fatalf("reopened latest seq = %d, want %d: the frame appended after the unterminated line was lost", got, appended.Seq)
+			}
+			frames := reopened.ReplaySince("space-torn", 0, 0)
+			if len(frames) != int(appended.Seq) || frames[len(frames)-1].EnvelopeB64 != "Qw==" {
+				t.Fatalf("reopened frames = %+v, want %d ending in the appended one", frames, appended.Seq)
+			}
+		})
+	}
+}
+
+// A line that is not a frame is skipped and the frames around it still load.
+func TestDeltaLedgerSkipsUnparseableLines(t *testing.T) {
+	ledgerPath := filepath.Join(t.TempDir(), "mixed.jsonl")
+	contents := deltaLedgerLine(t, devcouncil.DeltaFrame{Seq: 1, SpaceID: "space-mixed", DeviceID: "dev-1", EnvelopeB64: "QQ=="}) +
+		"not json\n\n  \r\n" +
+		strings.TrimSuffix(deltaLedgerLine(t, devcouncil.DeltaFrame{Seq: 2, SpaceID: "space-mixed", DeviceID: "dev-1", EnvelopeB64: "Qg=="}), "\n") + "\r\n"
+	if err := os.WriteFile(ledgerPath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := devcouncil.OpenDeltaLedger(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	if frames := ledger.ReplaySince("space-mixed", 0, 0); len(frames) != 2 || frames[0].Seq != 1 || frames[1].Seq != 2 {
+		t.Fatalf("frames = %+v, want seq 1 and 2", frames)
+	}
+}
+
+// A ledger that exists but cannot be read is an error, never an empty ledger:
+// starting from sequence 0 over existing history reuses sequence numbers.
+func TestOpenDeltaLedgerReportsUnreadableLedger(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ledger-is-a-directory")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := devcouncil.OpenDeltaLedger(dir)
+	if err == nil {
+		ledger.Close()
+		t.Fatal("opening a directory as a ledger succeeded")
+	}
+}
