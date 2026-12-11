@@ -22,7 +22,7 @@
 //! unconditionally, which is the flag `CLAUDE.md` already tells agents means
 //! "ignore `unreachable_files`".
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 
 use crate::artifacts::{file_area, refuse_foreign_artifact, write_atomic, write_consumer_artifact};
@@ -455,15 +455,68 @@ fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
 /// include its subdirectories, and treating `app/store` as covering
 /// `app/store/internal/x.go` would exempt a genuinely stranded file one level
 /// down.
-fn file_is_in_imported_go_package(ext: &Extraction, imported: &BTreeSet<&str>) -> bool {
-    if ext.language != "go" || imported.is_empty() {
-        return false;
+/// Iterative Tarjan's SCC over a file dependency graph.
+///
+/// Returns components in reverse topological order (sinks before sources), so
+/// iterating in reverse visits sources before sinks.
+fn file_strongly_connected_components(adjacency: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    let n = adjacency.len();
+    const UNVISITED: u32 = u32::MAX;
+
+    let mut index = vec![UNVISITED; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<u32> = Vec::new();
+    let mut components: Vec<Vec<u32>> = Vec::new();
+    let mut next_index: u32 = 0;
+
+    for root in 0..n {
+        if index[root] != UNVISITED {
+            continue;
+        }
+        let mut call_stack: Vec<(u32, usize)> = vec![(root as u32, 0)];
+        index[root] = next_index;
+        lowlink[root] = next_index;
+        next_index += 1;
+        stack.push(root as u32);
+        on_stack[root] = true;
+
+        while let Some(&mut (node, ref mut child_position)) = call_stack.last_mut() {
+            let neighbours = &adjacency[node as usize];
+            if *child_position < neighbours.len() {
+                let child = neighbours[*child_position];
+                *child_position += 1;
+                if index[child as usize] == UNVISITED {
+                    index[child as usize] = next_index;
+                    lowlink[child as usize] = next_index;
+                    next_index += 1;
+                    stack.push(child);
+                    on_stack[child as usize] = true;
+                    call_stack.push((child, 0));
+                } else if on_stack[child as usize] {
+                    lowlink[node as usize] = lowlink[node as usize].min(index[child as usize]);
+                }
+                continue;
+            }
+
+            call_stack.pop();
+            if let Some(&(parent, _)) = call_stack.last() {
+                lowlink[parent as usize] = lowlink[parent as usize].min(lowlink[node as usize]);
+            }
+            if lowlink[node as usize] == index[node as usize] {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack[member as usize] = false;
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                components.push(component);
+            }
+        }
     }
-    let directory = match ext.file_path.rsplit_once('/') {
-        Some((directory, _file)) => directory,
-        None => "",
-    };
-    imported.contains(directory)
+    components
 }
 
 pub(crate) fn unwired_candidates(
@@ -471,18 +524,6 @@ pub(crate) fn unwired_candidates(
     edges: &[ResolvedEdge],
 ) -> UnwiredScan {
     // Files whose *import* of something is not evidence that a human wired it.
-    //
-    // `TestFile` was here alone, and the same sentence is true of the other two
-    // — more strongly, if anything. A test importing a module is a real
-    // dependency that says nothing about production wiring; a **vendored**
-    // bundle importing one is a third party's dependency in a tree this
-    // repository does not author, and a **generated** file's import was written
-    // by a code generator from a spec, not by anyone deciding the module should
-    // exist. Either one silently cleared a genuinely stranded module: one
-    // vendored blob with a broad import surface can mark half a tree wired.
-    //
-    // Pre-existing, and `is_wiring_evidence` widened the surface it applies to,
-    // which is what makes it worth closing now rather than noting.
     //
     // Only the *source* side is filtered. A vendored file can still be an
     // unwired candidate itself — that question is answered by the
@@ -499,61 +540,15 @@ pub(crate) fn unwired_candidates(
         })
         .map(|ext| ext.file_path.as_str())
         .collect();
-    // Kept under its old name for the two later reads that mean exactly "a
-    // test", so widening this set could not silently widen those.
+    // Kept under its old name for the dynamic-import read that means exactly
+    // "a test", so widening `non_authoring_importers` does not silently widen it.
     let test_files: BTreeSet<&str> = extractions
         .iter()
         .filter(|ext| ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile))
         .map(|ext| ext.file_path.as_str())
         .collect();
 
-    let mut depended_on_by_production: BTreeSet<&str> = BTreeSet::new();
-    // Directories named by a Go package import. `go_import_edge_targets`
-    // collapses an `import "app/store"` onto one synthetic
-    // `package:app/store/store` node instead of one edge per file, so the files
-    // in an imported package have **no inbound file-level edge at all** and
-    // every one of them was reported as unwired. Measured on this repository:
-    // nine of the eleven remaining Go candidates were files in packages that
-    // other packages import.
-    //
-    // The collapse itself is right — it is what keeps a 200-file package from
-    // fanning one import into 200 edges — so this reads the node back rather
-    // than undoing it.
-    let mut imported_go_packages: BTreeSet<&str> = BTreeSet::new();
-    for edge in edges {
-        if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
-            continue;
-        }
-        if non_authoring_importers.contains(edge.source_file.as_str()) {
-            continue;
-        }
-        if let Some(package_node) = edge.target_file.strip_prefix("package:") {
-            // `package:<dir>/<pkg>` — the package name is the last segment and
-            // the directory is what precedes it.
-            if let Some((directory, _package)) = package_node.rsplit_once('/') {
-                imported_go_packages.insert(directory);
-            }
-            continue;
-        }
-        // A Swift `import Kit` lands on `module:Kit`. That names the module,
-        // not every file in it: a sibling production never mentions is still
-        // unwired, the same way a Python module imported only by its test is.
-        // Skipping the node here keeps `is_wiring_evidence` edges (calls,
-        // type uses) as the file-level answer.
-        if edge.target_file.starts_with("module:") {
-            continue;
-        }
-        depended_on_by_production.insert(edge.target_file.as_str());
-    }
-
     // W3.3: files a *dynamic* reference reaches, which no import edge records.
-    //
-    // A lazily imported plugin, a code-split route and a worker entry point are
-    // all reachable and all invisible to the edge walk above. The Python wiring
-    // module has cleared them since it was written; the kernel did not, so it
-    // called them unwired on every build. Test files are skipped here for the
-    // same reason they are skipped for import edges: a reference from a test is
-    // not production wiring.
     let dynamic_forms: BTreeSet<&str> = extractions
         .iter()
         .filter(|ext| !test_files.contains(ext.file_path.as_str()))
@@ -562,6 +557,208 @@ pub(crate) fn unwired_candidates(
         .map(|wiring| wiring.target_symbol.as_str())
         .collect();
 
+    // Assign compact node ids to every extracted file, plus any external file
+    // referenced by wiring edges.
+    let mut id_of: HashMap<&str, u32> = HashMap::with_capacity(extractions.len());
+    let mut is_peelable: Vec<bool> = Vec::with_capacity(extractions.len());
+    let mut go_files_by_dir: HashMap<&str, Vec<u32>> = HashMap::new();
+
+    for ext in extractions {
+        let path = ext.file_path.as_str();
+        let has_entry_wiring = ext.wiring.iter().any(|w| {
+            matches!(
+                w.kind,
+                WiringKind::RuntimeEntryPoint
+                    | WiringKind::ConfigEntryPoint
+                    | WiringKind::FrameworkDecorator
+                    | WiringKind::Launcher
+                    | WiringKind::ScriptEntry
+            )
+        });
+        let peelable = matches!(
+            ext.file_liveness(),
+            devmap_extract::model::FileLiveness::Candidate
+        ) && !has_entry_wiring
+            && !ext.is_parse_failure()
+            && !matches!(ext.parse_outcome, ParseOutcome::Fallback { .. })
+            && ext.capabilities().contains(Capability::Imports)
+            && !reached_dynamically(path, &dynamic_forms);
+        let id = match id_of.get(path) {
+            Some(&existing) => {
+                // If duplicated, stay conservative (non-peelable wins).
+                is_peelable[existing as usize] &= peelable;
+                existing
+            }
+            None => {
+                let id = is_peelable.len() as u32;
+                id_of.insert(path, id);
+                is_peelable.push(peelable);
+                id
+            }
+        };
+        if ext.language == "go" {
+            let directory = match path.rsplit_once('/') {
+                Some((directory, _file)) => directory,
+                None => "",
+            };
+            go_files_by_dir.entry(directory).or_default().push(id);
+        }
+    }
+
+    let mut out_adj: Vec<Vec<u32>> = vec![Vec::new(); is_peelable.len()];
+    let mut in_adj: Vec<Vec<u32>> = vec![Vec::new(); is_peelable.len()];
+
+    for edge in edges {
+        if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
+            continue;
+        }
+        if non_authoring_importers.contains(edge.source_file.as_str()) {
+            continue;
+        }
+        if edge.target_file.starts_with("module:") {
+            continue;
+        }
+        let source_id = match id_of.get(edge.source_file.as_str()) {
+            Some(&id) => id,
+            None => {
+                let id = is_peelable.len() as u32;
+                id_of.insert(edge.source_file.as_str(), id);
+                is_peelable.push(false);
+                out_adj.push(Vec::new());
+                in_adj.push(Vec::new());
+                id
+            }
+        };
+        if let Some(package_node) = edge.target_file.strip_prefix("package:") {
+            // `package:<dir>/<pkg>` — expand to every Go file in `<dir>` so
+            // Go package imports participate in both peeling and cycle checks.
+            if let Some((directory, _package)) = package_node.rsplit_once('/') {
+                if let Some(go_targets) = go_files_by_dir.get(directory) {
+                    for &target_id in go_targets {
+                        if target_id != source_id {
+                            out_adj[source_id as usize].push(target_id);
+                            in_adj[target_id as usize].push(source_id);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let target_id = match id_of.get(edge.target_file.as_str()) {
+            Some(&id) => id,
+            None => {
+                let id = is_peelable.len() as u32;
+                id_of.insert(edge.target_file.as_str(), id);
+                is_peelable.push(false);
+                out_adj.push(Vec::new());
+                in_adj.push(Vec::new());
+                id
+            }
+        };
+        out_adj[source_id as usize].push(target_id);
+        in_adj[target_id as usize].push(source_id);
+    }
+
+    for neighbours in &mut out_adj {
+        neighbours.sort_unstable();
+        neighbours.dedup();
+    }
+    for neighbours in &mut in_adj {
+        neighbours.sort_unstable();
+        neighbours.dedup();
+    }
+
+    let n = is_peelable.len();
+    let mut unwired = vec![false; n];
+
+    // Phase 1: Kahn-style iterative peeling over the file dependency graph.
+    // Any peelable candidate whose only authoring importers are themselves
+    // unwired is peeled, uncovering multi-hop dead import chains (`A -> B -> C`)
+    // and dead entries into import cycles (`A -> B <-> C`).
+    let mut in_degree: Vec<usize> = in_adj.iter().map(Vec::len).collect();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    for id in 0..n {
+        if is_peelable[id] && in_degree[id] == 0 {
+            unwired[id] = true;
+            queue.push_back(id as u32);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        for &v in &out_adj[u as usize] {
+            in_degree[v as usize] = in_degree[v as usize].saturating_sub(1);
+            if in_degree[v as usize] == 0 && is_peelable[v as usize] && !unwired[v as usize] {
+                unwired[v as usize] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+
+    // Phase 2: Residual file-level SCC check in topological order.
+    // An isolated import cycle (`A <-> B`) or a tail off an isolated import
+    // cycle (`A <-> B -> C`) whose members are all peelable candidates and
+    // whose external inbound edges come only from already-unwired files is
+    // marked unwired as well.
+    let mut residual_id_of: Vec<u32> = vec![u32::MAX; n];
+    let mut orig_id_of: Vec<u32> = Vec::new();
+    for id in 0..n {
+        if !unwired[id] {
+            residual_id_of[id] = orig_id_of.len() as u32;
+            orig_id_of.push(id as u32);
+        }
+    }
+    if !orig_id_of.is_empty() {
+        let mut residual_adj: Vec<Vec<u32>> = vec![Vec::new(); orig_id_of.len()];
+        for (res_u, &orig_u) in orig_id_of.iter().enumerate() {
+            for &orig_v in &out_adj[orig_u as usize] {
+                let res_v = residual_id_of[orig_v as usize];
+                if res_v != u32::MAX {
+                    residual_adj[res_u].push(res_v);
+                }
+            }
+        }
+        let components = file_strongly_connected_components(&residual_adj);
+        let mut comp_of: Vec<u32> = vec![u32::MAX; orig_id_of.len()];
+        for (comp_id, members) in components.iter().enumerate() {
+            for &member in members {
+                comp_of[member as usize] = comp_id as u32;
+            }
+        }
+        let mut comp_external_inbound: Vec<Vec<u32>> = vec![Vec::new(); components.len()];
+        for (res_u, neighbours) in residual_adj.iter().enumerate() {
+            let from = comp_of[res_u];
+            for &res_v in neighbours {
+                let into = comp_of[res_v as usize];
+                if from != into {
+                    comp_external_inbound[into as usize].push(from);
+                }
+            }
+        }
+        for inbound in &mut comp_external_inbound {
+            inbound.sort_unstable();
+            inbound.dedup();
+        }
+
+        let mut comp_unwired = vec![false; components.len()];
+        for comp_id in (0..components.len()).rev() {
+            let members = &components[comp_id];
+            let all_peelable = members
+                .iter()
+                .all(|&res_id| is_peelable[orig_id_of[res_id as usize] as usize]);
+            if !all_peelable {
+                continue;
+            }
+            let all_inbound_unwired = comp_external_inbound[comp_id]
+                .iter()
+                .all(|&from_comp| comp_unwired[from_comp as usize]);
+            if all_inbound_unwired {
+                comp_unwired[comp_id] = true;
+                for &res_id in members {
+                    unwired[orig_id_of[res_id as usize] as usize] = true;
+                }
+            }
+        }
+    }
+
     let mut excluded_coverage_loss = 0usize;
     let mut excluded_import_blind = 0usize;
     let mut excluded_import_blind_paths: Vec<String> = Vec::new();
@@ -569,76 +766,48 @@ pub(crate) fn unwired_candidates(
     let mut excluded_not_code_reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut excluded_exempt = 0usize;
     let mut excluded_directory_unit = 0usize;
-    let mut candidates: Vec<String> = extractions
-        .iter()
-        .filter(|ext| {
-            // Wiring evidence first, and uncounted: a file something depends on
-            // is not *excluded* from the finding, it simply is not one.
-            if depended_on_by_production.contains(ext.file_path.as_str())
-                || file_is_in_imported_go_package(ext, &imported_go_packages)
-                || reached_dynamically(&ext.file_path, &dynamic_forms)
-            {
-                return false;
+    let mut candidates: Vec<String> = Vec::new();
+
+    for ext in extractions {
+        let id = id_of[ext.file_path.as_str()] as usize;
+        if is_peelable[id] {
+            if unwired[id] {
+                candidates.push(ext.file_path.clone());
             }
-            // The one predicate that decides whether a file can be named by a
-            // file-level finding at all.
-            //
-            // This replaces three separate gates that stood here — an
-            // `is_entry_root` call, a hand-written list of wiring kinds, and
-            // `!ext.grammar_read_this_file()` — of which the third was
-            // answering a question about *which engine ran*. Prose was kept out
-            // of this list only because no grammar is linked for it, and the
-            // comment that used to sit here admitted the exclusion "predates
-            // the reason given for it": link a YAML grammar and every `.yaml`
-            // in every repository becomes a delete-this suggestion again.
-            //
-            // `dead_clusters::files_wholly_inside_clusters` and
-            // `analyze_liveness` ask the same function, so the three surfaces
-            // can no longer disagree about a README.
-            match ext.file_liveness() {
-                devmap_extract::model::FileLiveness::NotCode { reason } => {
-                    excluded_not_code += 1;
-                    *excluded_not_code_reasons.entry(reason).or_default() += 1;
-                    return false;
+            continue;
+        }
+        // Wiring evidence first, and uncounted: a file something live depends
+        // on is not *excluded* from the finding, it simply is not one.
+        let has_live_wiring = reached_dynamically(&ext.file_path, &dynamic_forms)
+            || in_adj[id].iter().any(|&src| !unwired[src as usize]);
+        if has_live_wiring {
+            continue;
+        }
+        match ext.file_liveness() {
+            devmap_extract::model::FileLiveness::NotCode { reason } => {
+                excluded_not_code += 1;
+                *excluded_not_code_reasons.entry(reason).or_default() += 1;
+                continue;
+            }
+            devmap_extract::model::FileLiveness::Exempt { kind, .. } => {
+                excluded_exempt += 1;
+                if kind == WiringKind::DirectoryUnit {
+                    excluded_directory_unit += 1;
                 }
-                devmap_extract::model::FileLiveness::Exempt { kind, .. } => {
-                    excluded_exempt += 1;
-                    if kind == WiringKind::DirectoryUnit {
-                        excluded_directory_unit += 1;
-                    }
-                    return false;
-                }
-                devmap_extract::model::FileLiveness::Candidate => {}
+                continue;
             }
-            // Counted only among files that would otherwise have been reported,
-            // so the number answers "how much did this filter remove from the
-            // finding" rather than "how many unreadable files exist" — the
-            // second is `meta.devmap_rust.parse_failed_files`, and conflating
-            // the two would let a vendored unparseable file inflate it.
-            if ext.is_parse_failure() || matches!(ext.parse_outcome, ParseOutcome::Fallback { .. })
-            {
-                excluded_coverage_loss += 1;
-                return false;
-            }
-            // The kernel never looked for an import of this file, so its
-            // absence is not evidence of one.
-            //
-            // Gated on the file's **own** language rather than on its potential
-            // importers'. An import names a module in the importer's own
-            // language — no `.ts` file imports a `.java` — so the set of files
-            // that could ever produce an inbound `Imports` edge for this one
-            // shares its language, and that language's capability is the whole
-            // answer. Checked after the parse-failure branch so a file with
-            // both holes is charged once, to the more specific of the two.
-            if !ext.capabilities().contains(Capability::Imports) {
-                excluded_import_blind += 1;
-                excluded_import_blind_paths.push(ext.file_path.clone());
-                return false;
-            }
-            true
-        })
-        .map(|ext| ext.file_path.clone())
-        .collect();
+            devmap_extract::model::FileLiveness::Candidate => {}
+        }
+        if ext.is_parse_failure() || matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }) {
+            excluded_coverage_loss += 1;
+            continue;
+        }
+        if !ext.capabilities().contains(Capability::Imports) {
+            excluded_import_blind += 1;
+            excluded_import_blind_paths.push(ext.file_path.clone());
+            continue;
+        }
+    }
     candidates.sort();
     candidates.dedup();
     excluded_import_blind_paths.sort();
@@ -2741,6 +2910,7 @@ mod tests {
 
         let edges = vec![
             edge("test_lib.py", "lib.py", EdgeKind::Imports, Confidence::HIGH),
+            edge("main.py", "app.py", EdgeKind::Imports, Confidence::HIGH),
             edge("app.py", "used.py", EdgeKind::Imports, Confidence::HIGH),
         ];
         let value = graph(&[lib, test, main, used, app], &empty_analysis(), &edges);
@@ -3435,5 +3605,206 @@ mod tests {
         assert_eq!(meta["duplicate_route_ids_dropped"], json!(1));
         assert_eq!(meta["duplicate_node_ids_dropped"], json!(1));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unwired_peels_multi_hop_dead_import_chains_and_spares_entry_wired_chains() {
+        let a = extract_file("a.py", "import b\n");
+        let b = extract_file("b.py", "import c\n");
+        let c = extract_file("c.py", "def leaf(): return 1\n");
+        let chain_edges = vec![
+            edge("a.py", "b.py", EdgeKind::Imports, Confidence::HIGH),
+            edge("b.py", "c.py", EdgeKind::Imports, Confidence::HIGH),
+        ];
+
+        // ON: nothing wires `a.py`, so `a -> b -> c` all peel as unwired.
+        let value = graph(
+            &[a.clone(), b.clone(), c.clone()],
+            &empty_analysis(),
+            &chain_edges,
+        );
+        let unwired: Vec<&str> = value["unwired_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            unwired,
+            vec!["a.py", "b.py", "c.py"],
+            "every file in an unwired import chain must peel: {unwired:?}"
+        );
+
+        // OFF: an entry root importing `a.py` keeps the entire chain wired.
+        let mut main = extract_file("main.py", "import a\n");
+        main.wiring.push(devmap_extract::model::WiringAnnotation {
+            kind: WiringKind::ScriptEntry,
+            target_symbol: "main.py".to_string(),
+            details: "entry".to_string(),
+        });
+        let mut live_edges = chain_edges;
+        live_edges.push(edge("main.py", "a.py", EdgeKind::Imports, Confidence::HIGH));
+        let live_value = graph(&[main, a, b, c], &empty_analysis(), &live_edges);
+        let live_unwired: Vec<&str> = live_value["unwired_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            live_unwired.is_empty(),
+            "an entry root importing the head keeps the whole chain wired: {live_unwired:?}"
+        );
+    }
+
+    #[test]
+    fn unwired_detects_isolated_import_cycles_with_dead_entries_and_tails() {
+        let entry = extract_file("entry.py", "import a\n");
+        let a = extract_file("a.py", "import b\n");
+        let b = extract_file("b.py", "import a\nimport tail\n");
+        let tail = extract_file("tail.py", "def leaf(): return 1\n");
+        let edges = vec![
+            edge("entry.py", "a.py", EdgeKind::Imports, Confidence::HIGH),
+            edge("a.py", "b.py", EdgeKind::Imports, Confidence::HIGH),
+            edge("b.py", "a.py", EdgeKind::Imports, Confidence::HIGH),
+            edge("b.py", "tail.py", EdgeKind::Imports, Confidence::HIGH),
+        ];
+
+        // ON: `entry -> a <-> b -> tail` is completely unwired.
+        let value = graph(
+            &[entry.clone(), a.clone(), b.clone(), tail.clone()],
+            &empty_analysis(),
+            &edges,
+        );
+        let unwired: Vec<&str> = value["unwired_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            unwired,
+            vec!["a.py", "b.py", "entry.py", "tail.py"],
+            "dead entry, isolated import cycle, and dead tail must all be unwired: {unwired:?}"
+        );
+
+        // A test-only importer into the cycle still leaves the cycle unwired.
+        let mut test = extract_file("test_a.py", "import a\n");
+        test.wiring.push(devmap_extract::model::WiringAnnotation {
+            kind: WiringKind::TestFile,
+            target_symbol: "test_a.py".to_string(),
+            details: "test file".to_string(),
+        });
+        let mut test_edges = edges.clone();
+        test_edges.push(edge(
+            "test_a.py",
+            "a.py",
+            EdgeKind::Imports,
+            Confidence::HIGH,
+        ));
+        let test_value = graph(
+            &[test, entry.clone(), a.clone(), b.clone(), tail.clone()],
+            &empty_analysis(),
+            &test_edges,
+        );
+        let test_unwired: Vec<&str> = test_value["unwired_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            test_unwired,
+            vec!["a.py", "b.py", "entry.py", "tail.py"],
+            "a test-only importer must not keep an import cycle wired: {test_unwired:?}"
+        );
+
+        // OFF: an entry root importing `a.py` keeps `a`, `b`, and `tail` wired
+        // (leaving only the dead `entry.py` unwired).
+        let mut main = extract_file("main.py", "import a\n");
+        main.wiring.push(devmap_extract::model::WiringAnnotation {
+            kind: WiringKind::ScriptEntry,
+            target_symbol: "main.py".to_string(),
+            details: "entry".to_string(),
+        });
+        let mut live_edges = edges;
+        live_edges.push(edge("main.py", "a.py", EdgeKind::Imports, Confidence::HIGH));
+        let live_value = graph(&[main, entry, a, b, tail], &empty_analysis(), &live_edges);
+        let live_unwired: Vec<&str> = live_value["unwired_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            live_unwired,
+            vec!["entry.py"],
+            "entry-wired cycle keeps a, b, and tail wired: {live_unwired:?}"
+        );
+    }
+
+    #[test]
+    fn unwired_cycle_and_peeling_respect_file_exclusions() {
+        // Parse-failed, import-blind, NotCode, Vendored, GeneratedFile, and
+        // DynamicImport-targeted files must never be reported as unwired.
+        let mut broken = extract_file("broken.py", "import a\n");
+        broken.parse_outcome = ParseOutcome::Failed {
+            reason: "forced failure".to_string(),
+        };
+        let blind = extract_file("query.sql", "SELECT 1;\n");
+        let readme = extract_file("README.md", "# Docs\n");
+        let mut vendored = extract_file("vendor/v.py", "def v(): return 1\n");
+        vendored
+            .wiring
+            .push(devmap_extract::model::WiringAnnotation {
+                kind: WiringKind::Vendored,
+                target_symbol: "vendor/v.py".to_string(),
+                details: "vendored".to_string(),
+            });
+        let mut generated = extract_file("gen_pb2.py", "def g(): return 1\n");
+        generated
+            .wiring
+            .push(devmap_extract::model::WiringAnnotation {
+                kind: WiringKind::GeneratedFile,
+                target_symbol: "gen_pb2.py".to_string(),
+                details: "generated".to_string(),
+            });
+        let mut dynamic_target = extract_file("plugin.py", "import peer\n");
+        dynamic_target
+            .wiring
+            .push(devmap_extract::model::WiringAnnotation {
+                kind: WiringKind::DynamicImport,
+                target_symbol: "plugin.py".to_string(),
+                details: "loaded dynamically".to_string(),
+            });
+        let peer = extract_file("peer.py", "import plugin\n");
+        let edges = vec![
+            edge("plugin.py", "peer.py", EdgeKind::Imports, Confidence::HIGH),
+            edge("peer.py", "plugin.py", EdgeKind::Imports, Confidence::HIGH),
+        ];
+
+        let value = graph(
+            &[
+                broken,
+                blind,
+                readme,
+                vendored,
+                generated,
+                dynamic_target,
+                peer,
+            ],
+            &empty_analysis(),
+            &edges,
+        );
+        let unwired: Vec<&str> = value["unwired_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            unwired.is_empty(),
+            "excluded files and dynamically reached cycles must never be unwired: {unwired:?}"
+        );
     }
 }

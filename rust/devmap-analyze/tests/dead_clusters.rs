@@ -44,7 +44,8 @@ const ABANDONED: &str = "def alpha():\n    return beta()\n\n\n\
 const REACHED: &str = "def alpha():\n    return beta()\n\n\n\
                        def beta():\n    return gamma()\n\n\n\
                        def gamma():\n    return alpha()\n\n\n\
-                       def main():\n    return alpha()\n";
+                       def main():\n    return alpha()\n\n\n\
+                       if __name__ == \"__main__\":\n    main()\n";
 
 /// The recall hole, closed.
 #[test]
@@ -112,21 +113,77 @@ fn an_exported_member_keeps_the_cluster_alive() {
     );
 }
 
-/// A straight chain is not a cluster.
+/// A straight chain is not a cluster — iterative peeling owns it instead.
 ///
-/// `a -> b -> c` with nothing calling `a` is three ordinary dead symbols, which
-/// the single-symbol pass already owns. Reporting it here would duplicate every
-/// finding in the corpus into two lists.
+/// `a -> b -> c` with nothing calling `a` is three dead symbols: `a` directly
+/// callerless, and `b`, `c` peeled with transitive confidence capping.
+/// `dead_clusters` reports zero clusters (no duplication across lists), while
+/// `unreachable_files` still includes `chain.py` because every symbol in the
+/// file is dead.
 #[test]
 fn an_acyclic_chain_is_not_a_cluster() {
-    let scan = scan(&[(
+    let (extractions, resolution) = resolve(&[(
         "chain.py",
         "def a():\n    return b()\n\n\ndef b():\n    return c()\n\n\ndef c():\n    return 1\n",
     )]);
+    let summary = analyze(&extractions, &resolution);
+
+    let dead_names: Vec<&str> = summary
+        .dead_symbols
+        .iter()
+        .filter(|r| !r.is_exempt)
+        .map(|r| r.symbol_name.as_str())
+        .collect();
     assert!(
-        scan.clusters.is_empty(),
-        "a chain has no cycle; its head is an ordinary single-symbol finding: {scan:?}"
+        dead_names.contains(&"a") && dead_names.contains(&"b") && dead_names.contains(&"c"),
+        "iterative peeling must report all three links in a dead chain: {dead_names:?}"
     );
+    for peeled in ["b", "c"] {
+        let report = summary
+            .dead_symbols
+            .iter()
+            .find(|r| r.symbol_name == peeled && !r.is_exempt)
+            .unwrap();
+        assert_eq!(
+            report.exemption_reason.as_deref(),
+            Some(ONLY_DEAD_CALLERS_REASON),
+            "{peeled} should record transitive dead-caller provenance: {report:?}"
+        );
+        assert!(
+            report.confidence <= TRANSITIVE_DEAD_CONFIDENCE,
+            "{peeled} confidence must be capped at TRANSITIVE_DEAD_CONFIDENCE: {report:?}"
+        );
+    }
+
+    assert!(
+        summary.dead_clusters.clusters.is_empty(),
+        "a chain has no cycle and must not duplicate into dead_clusters: {:?}",
+        summary.dead_clusters
+    );
+    assert_eq!(
+        summary.dead_clusters.unreachable_files,
+        vec!["chain.py".to_string()],
+        "a file composed solely of a peeled dead chain is unreachable: {:?}",
+        summary.dead_clusters
+    );
+
+    // OFF direction: reaching the head from a live entry keeps the entire chain live.
+    let (live_ext, live_res) = resolve(&[(
+        "chain.py",
+        "def a():\n    return b()\n\n\ndef b():\n    return c()\n\n\ndef c():\n    return 1\n\n\n\
+         if __name__ == \"__main__\":\n    a()\n",
+    )]);
+    let live_summary = analyze(&live_ext, &live_res);
+    assert!(
+        live_summary
+            .dead_symbols
+            .iter()
+            .filter(|r| !r.is_exempt)
+            .all(|r| !["a", "b", "c"].contains(&r.symbol_name.as_str())),
+        "a live entry into the chain keeps a, b, and c live: {:?}",
+        live_summary.dead_symbols
+    );
+    assert!(live_summary.dead_clusters.unreachable_files.is_empty());
 }
 
 /// A single self-recursive function is a cluster of one.
@@ -408,5 +465,219 @@ fn a_file_that_declares_nothing_is_not_unreachable() {
         scan.unreachable_files,
         vec!["orphan.py".to_string()],
         "prose and data declare nothing, so they are not unreachable: {scan:?}"
+    );
+}
+
+/// A dead entry into a cycle (`A -> B <-> C`) no longer blocks SCC detection.
+///
+/// `entry` is peeled by `analyze_liveness`, so `dead_clusters` runs over the
+/// residual unpeeled subgraph and reports `{alpha, beta}` without duplicating
+/// `entry` across both lists.
+#[test]
+fn a_dead_entry_into_a_cycle_is_peeled_and_exposes_the_cycle() {
+    let (extractions, resolution) = resolve(&[(
+        "dead_entry.py",
+        "def entry():\n    return alpha()\n\n\n\
+         def alpha():\n    return beta()\n\n\n\
+         def beta():\n    return alpha()\n",
+    )]);
+    let summary = analyze(&extractions, &resolution);
+
+    let dead_names: Vec<&str> = summary
+        .dead_symbols
+        .iter()
+        .filter(|r| !r.is_exempt)
+        .map(|r| r.symbol_name.as_str())
+        .collect();
+    assert_eq!(
+        dead_names,
+        vec!["entry"],
+        "only the acyclic dead entry should be in dead_symbols: {dead_names:?}"
+    );
+
+    assert_eq!(
+        summary.dead_clusters.clusters.len(),
+        1,
+        "residual SCC detection must find the cycle behind the dead entry: {:?}",
+        summary.dead_clusters
+    );
+    let cluster = &summary.dead_clusters.clusters[0];
+    assert_eq!(
+        cluster.size, 2,
+        "entry must not be duplicated into the cluster: {cluster:?}"
+    );
+    assert!(
+        cluster.members.iter().any(|m| m.ends_with("::alpha"))
+            && cluster.members.iter().any(|m| m.ends_with("::beta"))
+            && !cluster.members.iter().any(|m| m.ends_with("::entry")),
+        "cluster members should be alpha and beta only: {cluster:?}"
+    );
+    assert_eq!(
+        summary.dead_clusters.unreachable_files,
+        vec!["dead_entry.py".to_string()],
+        "peeled entry + cycle cover the entire file: {:?}",
+        summary.dead_clusters
+    );
+
+    // OFF direction: a live entry into the cycle keeps both entry and cycle live.
+    let (live_ext, live_res) = resolve(&[(
+        "dead_entry.py",
+        "def entry():\n    return alpha()\n\n\n\
+         def alpha():\n    return beta()\n\n\n\
+         def beta():\n    return alpha()\n\n\n\
+         if __name__ == \"__main__\":\n    entry()\n",
+    )]);
+    let live_summary = analyze(&live_ext, &live_res);
+    assert!(live_summary.dead_clusters.clusters.is_empty());
+    assert!(live_summary.dead_clusters.unreachable_files.is_empty());
+}
+
+/// A dead tail off a cycle (`A <-> B -> C`) is attached to the dead cluster and
+/// makes a tail-only file unreachable.
+#[test]
+fn a_dead_tail_off_a_cycle_is_absorbed_into_the_cluster_and_unreachable_files() {
+    let (extractions, resolution) = resolve(&[
+        (
+            "cycle.py",
+            "from tail import leaf\n\n\n\
+             def alpha():\n    return beta()\n\n\n\
+             def beta():\n    leaf()\n    return alpha()\n",
+        ),
+        ("tail.py", "def leaf():\n    return 1\n"),
+    ]);
+    let summary = analyze(&extractions, &resolution);
+
+    assert!(
+        summary.dead_symbols.iter().all(|r| r.is_exempt),
+        "none of alpha, beta, or leaf should duplicate into dead_symbols: {:?}",
+        summary.dead_symbols
+    );
+    assert_eq!(
+        summary.dead_clusters.clusters.len(),
+        1,
+        "cycle + tail form one dead cluster: {:?}",
+        summary.dead_clusters
+    );
+    let cluster = &summary.dead_clusters.clusters[0];
+    assert_eq!(
+        cluster.size, 3,
+        "tail should be attached to the owning cluster: {cluster:?}"
+    );
+    assert!(
+        cluster.members.iter().any(|m| m.ends_with("::leaf")),
+        "leaf must be included in the cluster: {cluster:?}"
+    );
+    assert_eq!(
+        summary.dead_clusters.unreachable_files,
+        vec!["cycle.py".to_string(), "tail.py".to_string()],
+        "both the cycle file and the tail-only file are unreachable: {:?}",
+        summary.dead_clusters
+    );
+
+    // OFF direction: if a live caller also invokes `leaf`, `leaf` stays live and
+    // `tail.py` is not unreachable.
+    let (live_ext, live_res) = resolve(&[
+        (
+            "cycle.py",
+            "from tail import leaf\n\n\n\
+             def alpha():\n    return beta()\n\n\n\
+             def beta():\n    leaf()\n    return alpha()\n",
+        ),
+        ("tail.py", "def leaf():\n    return 1\n"),
+        (
+            "app.py",
+            "from tail import leaf\n\n\nif __name__ == \"__main__\":\n    leaf()\n",
+        ),
+    ]);
+    let live_summary = analyze(&live_ext, &live_res);
+    assert_eq!(live_summary.dead_clusters.clusters.len(), 1);
+    assert_eq!(
+        live_summary.dead_clusters.clusters[0].size, 2,
+        "live leaf must not be attached to the dead cluster: {:?}",
+        live_summary.dead_clusters.clusters[0]
+    );
+    assert_eq!(
+        live_summary.dead_clusters.unreachable_files,
+        vec!["cycle.py".to_string()],
+        "tail.py has a live caller and must stay reachable: {:?}",
+        live_summary.dead_clusters.unreachable_files
+    );
+}
+
+/// Shared liveness guard parity: `dead_clusters` honors the same symbol/file
+/// guards as `analyze_liveness` (`_` prefix, `ParseOutcome::Partial` error
+/// ranges, `call_blind`, `ScriptEntry` on Go `main.go`, and `module_private_proof`).
+#[test]
+fn dead_clusters_shares_liveness_guards_and_module_private_semantics() {
+    // 1. Underscore-prefixed symbols are excluded from both passes.
+    let (u_ext, u_res) = resolve(&[(
+        "priv.py",
+        "def _alpha():\n    return _beta()\n\n\ndef _beta():\n    return _alpha()\n",
+    )]);
+    let u_summary = analyze(&u_ext, &u_res);
+    assert!(u_summary.dead_clusters.clusters.is_empty());
+
+    // 2. Partial parse error range overlapping a cycle member excludes the cycle.
+    let (mut p_ext, p_res) = resolve(&[("broken.py", ABANDONED)]);
+    let alpha_span = p_ext[0]
+        .symbols
+        .iter()
+        .find(|s| s.name == "alpha")
+        .unwrap()
+        .span
+        .clone();
+    p_ext[0].parse_outcome = ParseOutcome::Partial {
+        error_ranges: vec![devmap_extract::model::TextRange {
+            start_byte: alpha_span.start_byte,
+            end_byte: alpha_span.end_byte,
+        }],
+        nameless_ranges: vec![],
+    };
+    let p_scan = dead_clusters(&p_ext, &p_res);
+    assert!(
+        p_scan.clusters.is_empty(),
+        "a cycle overlapping a partial parse error range must be excluded: {p_scan:?}"
+    );
+
+    // 3. A call-blind file's cycle is excluded from dead_clusters and unreachable_files.
+    let (mut cb_ext, cb_res) = resolve(&[("blind.py", ABANDONED)]);
+    cb_ext[0].language = "hcl".to_string();
+    let cb_scan = dead_clusters(&cb_ext, &cb_res);
+    assert!(cb_scan.clusters.is_empty());
+    assert!(cb_scan.unreachable_files.is_empty());
+
+    // 4. Go `main.go` carries `ScriptEntry`, which does NOT blanket-exempt
+    //    uncalled helper cycles in the same file.
+    let (go_ext, go_res) = resolve(&[(
+        "main.go",
+        "package main\n\n\
+         func main() {}\n\n\
+         func alpha() int { return beta() }\n\n\
+         func beta() int { return alpha() }\n",
+    )]);
+    let go_scan = dead_clusters(&go_ext, &go_res);
+    assert_eq!(
+        go_scan.clusters.len(),
+        1,
+        "an uncalled helper cycle in Go main.go must still be detected: {go_scan:?}"
+    );
+
+    // 5. Rust `pub(crate)` cycle is module-private (not blindly exempt) and
+    //    published at the qualified/unconfirmed tier (`DEAD_CLUSTER_QUALIFIED_CONFIDENCE`).
+    let (rs_ext, rs_res) = resolve(&[(
+        "src/internal.rs",
+        "pub(crate) fn alpha() -> i32 { beta() }\n\
+         pub(crate) fn beta() -> i32 { alpha() }\n",
+    )]);
+    let rs_scan = dead_clusters(&rs_ext, &rs_res);
+    assert_eq!(
+        rs_scan.clusters.len(),
+        1,
+        "pub(crate) cycle should be detected via module_private_proof: {rs_scan:?}"
+    );
+    assert!(
+        rs_scan.clusters[0].confidence <= DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
+        "module-private cluster must be capped at DEAD_CLUSTER_QUALIFIED_CONFIDENCE: {:?}",
+        rs_scan.clusters[0]
     );
 }

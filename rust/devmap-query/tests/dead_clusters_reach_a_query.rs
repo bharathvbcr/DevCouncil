@@ -38,9 +38,9 @@ use devmap_store::Store;
 const CORPUS: &[(&str, &str)] = &[
     (
         "app/ring.py",
-        "def _alpha():\n    return _beta()\n\n\n\
-         def _beta():\n    return _gamma()\n\n\n\
-         def _gamma():\n    return _alpha()\n",
+        "def alpha():\n    return beta()\n\n\n\
+         def beta():\n    return gamma()\n\n\n\
+         def gamma():\n    return alpha()\n",
     ),
     (
         "app/lonely.py",
@@ -94,9 +94,9 @@ fn a_dead_query_carries_the_abandoned_cycles_of_its_generation() {
     let cluster = &clusters[0];
     assert_eq!(cluster.size, 3, "the size is the real membership");
     for member in [
-        "app/ring.py::_alpha",
-        "app/ring.py::_beta",
-        "app/ring.py::_gamma",
+        "app/ring.py::alpha",
+        "app/ring.py::beta",
+        "app/ring.py::gamma",
     ] {
         assert!(
             cluster.members.iter().any(|name| name == member),
@@ -360,8 +360,8 @@ fn a_capped_cluster_list_carries_what_the_cap_cut() {
             (
                 format!("app/ring_{index}.py"),
                 format!(
-                    "def _first_{index}():\n    return _second_{index}()\n\n\n\
-                     def _second_{index}():\n    return _first_{index}()\n"
+                    "def first_{index}():\n    return second_{index}()\n\n\n\
+                     def second_{index}():\n    return first_{index}()\n"
                 ),
             )
         })
