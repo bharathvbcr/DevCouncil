@@ -480,18 +480,46 @@ pub fn error_chain(error: &dyn std::error::Error) -> String {
 /// The stacked lane at `attr_root`, opened for one call, if the worktree holds
 /// a lease.
 ///
-/// A lane call opens its own base and delta and never queries the cached
-/// `base.sqlite` handle, so the server's reader memory is applied to the base
-/// connection the call actually reads through.
+/// Opens a fresh base connection and applies [`MCP_READER_MEMORY`] to it.
+/// Prefer [`open_lane_for_call_with_base`] when the caller already holds the
+/// `StoreLru`-cached `base.sqlite` handle for this lane.
 pub fn open_lane_for_call(
     attr_root: &Path,
 ) -> anyhow::Result<Option<devmap_query::stacked::StackedStore>> {
-    let Some(stacked) = devmap_query::stacked::StackedStore::open_if_leased(attr_root)? else {
+    open_lane_for_call_with_base(attr_root, None)
+}
+
+/// The stacked lane at `attr_root`, opened for one call, reusing `cached_base`
+/// from `StoreLru` when it matches the lane's admitted `base.sqlite`.
+///
+/// When `cached_base` is reused, `MCP_READER_MEMORY` was already applied when
+/// `open_mcp_store_classified` cached it, so no redundant SQLite open or
+/// reader-memory PRAGMA runs on the call. When `cached_base` is `None` or does
+/// not match the lease (fallback), the freshly opened base receives
+/// [`MCP_READER_MEMORY`].
+pub fn open_lane_for_call_with_base(
+    attr_root: &Path,
+    cached_base: Option<Arc<Store>>,
+) -> anyhow::Result<Option<devmap_query::stacked::StackedStore>> {
+    let stacked = match cached_base.as_ref() {
+        Some(base) => devmap_query::stacked::StackedStore::open_if_leased_with_base(
+            attr_root,
+            Arc::clone(base),
+            devmap_store::DEFAULT_READ_WAIT,
+        )?,
+        None => devmap_query::stacked::StackedStore::open_if_leased(attr_root)?,
+    };
+    let Some(stacked) = stacked else {
         return Ok(None);
     };
-    stacked
-        .base_store()
-        .apply_reader_memory(MCP_READER_MEMORY)?;
+    let reused = cached_base
+        .as_ref()
+        .is_some_and(|base| Arc::ptr_eq(&stacked.base_store_arc(), base));
+    if !reused {
+        stacked
+            .base_store()
+            .apply_reader_memory(MCP_READER_MEMORY)?;
+    }
     Ok(Some(stacked))
 }
 

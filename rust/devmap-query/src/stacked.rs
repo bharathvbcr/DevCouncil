@@ -1643,14 +1643,38 @@ struct LaneBase {
     lease_path: PathBuf,
     pinned: PinnedDir,
     base_file: File,
-    base: Store,
+    base: Arc<Store>,
+}
+
+fn cached_base_matches(
+    cached: &Store,
+    base_sqlite_path: &Path,
+    wt_root_str: &str,
+    lease_base: &FileRecord,
+) -> bool {
+    let Some(id) = cached.snapshot_file_identity() else {
+        return false;
+    };
+    id.len == lease_base.len
+        && id.mtime_ns == lease_base.mtime_ns
+        && id.ctime_ns == lease_base.ctime_ns
+        && id.ino == lease_base.ino
+        && id.dev == lease_base.dev
+        && id.ino_hi == lease_base.ino_hi
+        && cached.path() == Some(base_sqlite_path)
+        && cached.repo_root_override() == Some(wt_root_str)
 }
 
 /// Read the lease of the canonical worktree `wt_canon`, refuse it unless it is
-/// this lane's, and open the lane's own `base.sqlite`: its directory by
-/// descriptor, the file checked against the identity the lease admitted, the
-/// connection bound to that descriptor. Nothing under `bases/` is named.
-fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result<LaneBase> {
+/// this lane's, and open (or reuse `cached_base` for) the lane's own
+/// `base.sqlite`: its directory by descriptor, the file checked against the
+/// identity the lease admitted, the connection bound to that descriptor.
+/// Nothing under `bases/` is named.
+fn open_lane_base(
+    wt_canon: &Path,
+    repo_root_override: Option<String>,
+    cached_base: Option<Arc<Store>>,
+) -> Result<LaneBase> {
     let lease_path = stack_lease_path(wt_canon);
     let hint = restack_hint(&lease_path);
     let lease = parse_lease(&read_lease_bytes(&lease_path)?, &lease_path)?;
@@ -1680,15 +1704,32 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
         "base snapshot",
         Some((&lease_path, &lease.base)),
     )?;
-    let base =
-        Store::open_immutable_snapshot_file(&base_file, &base_sqlite_path, repo_root_override)
+    let reused = cached_base.filter(|cached| {
+        repo_root_override
+            .as_deref()
+            .is_some_and(|root| cached_base_matches(cached, &base_sqlite_path, root, &lease.base))
+    });
+    let base = match reused {
+        Some(cached) => {
+            check_lease_matches_base(&cached, &lease, &lease_path)?;
+            cached
+        }
+        None => {
+            let opened = Store::open_immutable_snapshot_file(
+                &base_file,
+                &base_sqlite_path,
+                repo_root_override,
+            )
             .with_context(|| {
                 format!(
                     "cannot open the lane's base snapshot {}; {hint}",
                     base_sqlite_path.display()
                 )
             })?;
-    check_lease_matches_base(&base, &lease, &lease_path)?;
+            check_lease_matches_base(&opened, &lease, &lease_path)?;
+            Arc::new(opened)
+        }
+    };
     Ok(LaneBase {
         lease,
         lease_path,
@@ -1730,7 +1771,11 @@ pub fn open_lane_base_store(base_sqlite: &Path) -> Result<Store> {
             restack_hint(&lease_path)
         );
     }
-    open_lane_base(&wt_canon, None).map(|lane| lane.base)
+    let wt_root_str = wt_canon.to_string_lossy().into_owned();
+    let lane = open_lane_base(&wt_canon, Some(wt_root_str), None)?;
+    Ok(Arc::try_unwrap(lane.base)
+        .ok()
+        .expect("freshly opened lane base has a unique Arc"))
 }
 
 /// What `seed --sync-delta` found in a lane.
@@ -1751,7 +1796,7 @@ pub struct StackedStore {
     /// only after [`Self::release_stack_handles`], once the lane is a store.
     base_file: Option<File>,
     csr_file: Option<File>,
-    base: Store,
+    base: Arc<Store>,
     /// `None` until `delta.sqlite` exists. A read path (hook, MCP, status) never
     /// creates or migrates it: a missing delta reads as an empty one.
     delta: Option<DeltaStore>,
@@ -1791,6 +1836,14 @@ impl StackedStore {
     /// (reachable with `downcast_ref`), never an empty delta. The caller owns the
     /// budget; this crate names no deadline of its own.
     pub fn open_within(worktree_root: &Path, wait: Duration) -> Result<Self> {
+        Self::open_within_with_base(worktree_root, None, wait)
+    }
+
+    fn open_within_with_base(
+        worktree_root: &Path,
+        cached_base: Option<Arc<Store>>,
+        wait: Duration,
+    ) -> Result<Self> {
         let deadline = Instant::now() + wait;
         let wt_canon = worktree_root
             .canonicalize()
@@ -1802,7 +1855,7 @@ impl StackedStore {
             pinned,
             base_file,
             base,
-        } = open_lane_base(&wt_canon, Some(wt_root_str.clone()))?;
+        } = open_lane_base(&wt_canon, Some(wt_root_str.clone()), cached_base)?;
         let hint = restack_hint(&lease_path);
 
         let csr_file = match &lease.csr {
@@ -1859,6 +1912,30 @@ impl StackedStore {
     /// [`open_if_leased`](Self::open_if_leased) with the delta wait bound of
     /// [`open_within`](Self::open_within).
     pub fn open_if_leased_within(worktree_root: &Path, wait: Duration) -> Result<Option<Self>> {
+        Self::open_if_leased_with_optional_base(worktree_root, None, wait)
+    }
+
+    /// [`open_if_leased_within`](Self::open_if_leased_within), reusing
+    /// `cached_base` when its snapshot file identity, path, and worktree root
+    /// override match `stack_lease.json`'s admitted `base.sqlite`, and falling
+    /// back to opening `base.sqlite` fresh otherwise.
+    ///
+    /// All lease, `store_path` absence, `base.sqlite` seal identity, and
+    /// `base.csr` checks still run on every call, and `delta.sqlite` is still
+    /// opened and read fresh.
+    pub fn open_if_leased_with_base(
+        worktree_root: &Path,
+        cached_base: Arc<Store>,
+        wait: Duration,
+    ) -> Result<Option<Self>> {
+        Self::open_if_leased_with_optional_base(worktree_root, Some(cached_base), wait)
+    }
+
+    fn open_if_leased_with_optional_base(
+        worktree_root: &Path,
+        cached_base: Option<Arc<Store>>,
+        wait: Duration,
+    ) -> Result<Option<Self>> {
         if !stack_lease_path(worktree_root).is_file() {
             refuse_legacy_base_store_ref(worktree_root)?;
             return Ok(None);
@@ -1870,7 +1947,7 @@ impl StackedStore {
                 worktree_root.display()
             );
         }
-        Self::open_within(worktree_root, wait).map(Some)
+        Self::open_within_with_base(worktree_root, cached_base, wait).map(Some)
     }
 
     /// [`open_if_leased`](Self::open_if_leased) for `seed --sync-delta`, a write
@@ -1899,6 +1976,10 @@ impl StackedStore {
 
     pub fn base_store(&self) -> &Store {
         &self.base
+    }
+
+    pub fn base_store_arc(&self) -> Arc<Store> {
+        Arc::clone(&self.base)
     }
 
     pub fn delta_store(&self) -> Option<&DeltaStore> {
@@ -2407,8 +2488,10 @@ impl StackedStore {
             .merged_edges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.base = Store::open_in_memory()
-            .context("cannot release the lane's base connection after materializing")?;
+        self.base = Arc::new(
+            Store::open_in_memory()
+                .context("cannot release the lane's base connection after materializing")?,
+        );
         Ok(())
     }
 
@@ -10857,6 +10940,111 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "ENOTDIR-removed base file must be tombstoned"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn open_if_leased_with_base_reuses_matching_cached_base_and_warms_edge_index() {
+        let root = temp_repo_dir("reuse-base-hit");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let lane_canon = lane.canonicalize().unwrap();
+
+        let cached = Arc::new(
+            open_lane_base_store(&lease.base_sqlite_path())
+                .expect("open_lane_base_store must open the lane's base"),
+        );
+        assert_eq!(
+            cached.repo_root_override(),
+            Some(lane_canon.to_string_lossy().as_ref()),
+            "open_lane_base_store must set repo_root_override to canonical worktree root"
+        );
+        assert!(!cached.has_cached_edge_index());
+
+        let stacked1 =
+            StackedStore::open_if_leased_with_base(&lane, Arc::clone(&cached), DEFAULT_READ_WAIT)
+                .unwrap()
+                .expect("leased lane opens");
+        assert!(
+            Arc::ptr_eq(&stacked1.base_store_arc(), &cached),
+            "matching cached_base must be reused without reopening base.sqlite"
+        );
+        let cancel = crate::cancel::Cancel::new();
+        let (_, edges1) = stacked1
+            .generation_edges_with_id(&cancel)
+            .unwrap()
+            .expect("base generation edges");
+        assert!(cached.has_cached_edge_index());
+        drop(stacked1);
+
+        let stacked2 =
+            StackedStore::open_if_leased_with_base(&lane, Arc::clone(&cached), DEFAULT_READ_WAIT)
+                .unwrap()
+                .expect("leased lane opens a second time");
+        assert!(Arc::ptr_eq(&stacked2.base_store_arc(), &cached));
+        let (_, edges2) = stacked2
+            .generation_edges_with_id(&cancel)
+            .unwrap()
+            .expect("warm generation edges");
+        assert!(
+            Arc::ptr_eq(&edges1, &edges2),
+            "clean stacked calls must short-circuit to the same cached GenerationEdges Arc"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn open_if_leased_with_base_falls_back_on_mismatched_base_or_override() {
+        let root = temp_repo_dir("reuse-base-fallback");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // 1. An unrelated in-memory store has no snapshot_file_identity -> falls back.
+        let unrelated = Arc::new(Store::open_in_memory().unwrap());
+        let stacked = StackedStore::open_if_leased_with_base(
+            &lane,
+            Arc::clone(&unrelated),
+            DEFAULT_READ_WAIT,
+        )
+        .unwrap()
+        .expect("fallback opens fresh base");
+        assert!(
+            !Arc::ptr_eq(&stacked.base_store_arc(), &unrelated),
+            "unrelated cached_base must not be reused"
+        );
+        drop(stacked);
+
+        // 2. Same base.sqlite opened with a wrong repo_root_override -> falls back.
+        let wrong_override = Arc::new(
+            Store::open_immutable_snapshot(
+                lease.base_sqlite_path(),
+                Some(root.join("other-worktree").to_string_lossy().into_owned()),
+            )
+            .unwrap(),
+        );
+        let stacked = StackedStore::open_if_leased_with_base(
+            &lane,
+            Arc::clone(&wrong_override),
+            DEFAULT_READ_WAIT,
+        )
+        .unwrap()
+        .expect("fallback opens fresh base with lane root override");
+        assert!(
+            !Arc::ptr_eq(&stacked.base_store_arc(), &wrong_override),
+            "cached_base with mismatched repo_root_override must not be reused"
+        );
+        assert_eq!(
+            stacked.base_store().repo_root_override(),
+            Some(lane.canonicalize().unwrap().to_string_lossy().as_ref())
         );
 
         let _ = remove_readonly_tree(&root);

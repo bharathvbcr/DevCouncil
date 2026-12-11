@@ -1,6 +1,6 @@
 use super::{
-    refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory, SidecarLinks, Store,
-    WriterLock, WriterLockWait, CONNECTION_SETUP,
+    refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory, SidecarLinks,
+    SnapshotFileIdentity, Store, WriterLock, WriterLockWait, CONNECTION_SETUP,
 };
 use crate::schema::CURRENT_SCHEMA_VERSION;
 use rusqlite::{Connection, Result, TransactionBehavior};
@@ -357,6 +357,7 @@ impl Store {
             read_only: true,
             full_text_damage,
             repo_root_override: None,
+            snapshot_identity: None,
         })
     }
 
@@ -548,6 +549,7 @@ impl Store {
             read_only,
             full_text_damage: None,
             repo_root_override: None,
+            snapshot_identity: None,
         })
     }
 
@@ -1019,6 +1021,27 @@ impl Store {
         self.db_path.as_deref()
     }
 
+    /// Worktree root override recorded when this store was opened as an
+    /// immutable snapshot on behalf of a stacked worktree, if any.
+    pub fn repo_root_override(&self) -> Option<&str> {
+        self.repo_root_override.as_deref()
+    }
+
+    /// File-stat identity recorded when this store was opened via
+    /// [`Self::open_immutable_snapshot_file`], if any.
+    pub fn snapshot_file_identity(&self) -> Option<SnapshotFileIdentity> {
+        self.snapshot_identity
+    }
+
+    /// Whether the in-memory `GenerationEdges` index for the latest generation
+    /// has already been loaded on this `Store` handle.
+    pub fn has_cached_edge_index(&self) -> bool {
+        self.edge_index
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
+    }
+
     /// Longest a writer waits for another process's writer lock before giving
     /// up and naming the holder.
     ///
@@ -1417,6 +1440,8 @@ impl Store {
             }
         }
 
+        let snapshot_identity = SnapshotFileIdentity::from_file(file, &metadata, path)?;
+
         let setup = CONNECTION_SETUP
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
@@ -1452,6 +1477,7 @@ impl Store {
             read_only: true,
             full_text_damage: None,
             repo_root_override,
+            snapshot_identity: Some(snapshot_identity),
         })
     }
 
@@ -1475,6 +1501,7 @@ impl Store {
             read_only: false,
             full_text_damage: None,
             repo_root_override: None,
+            snapshot_identity: None,
         })
     }
 }
