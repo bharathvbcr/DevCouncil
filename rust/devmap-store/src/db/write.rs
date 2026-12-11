@@ -22,7 +22,7 @@ use rusqlite::OptionalExtension;
 #[cfg(feature = "parse")]
 use rusqlite::{params, params_from_iter, Connection, Result, ToSql};
 #[cfg(feature = "parse")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "parse")]
 use std::path::Path;
 #[cfg(feature = "parse")]
@@ -30,6 +30,11 @@ use std::sync::{mpsc, Mutex, PoisonError};
 
 #[cfg(feature = "parse")]
 const FTS_CHUNK_SIZE: usize = 50;
+
+#[cfg(feature = "parse")]
+const PAYLOAD_LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
+    (payload_id, line, span_start, value, symbol_ord)
+ VALUES (?1, ?2, ?3, ?4, ?5)";
 
 #[cfg(feature = "parse")]
 const FTS_50_SQL: &str = concat!(
@@ -571,8 +576,8 @@ impl Store {
         // generation copy to reach separately.
         let mut withhold = tx.prepare(
             "INSERT OR IGNORE INTO payload_literals
-                (payload_id, line, span_start, value, qualified_name, symbol_name)
-             SELECT payload_id, line, span_start, ?2, qualified_name, symbol_name
+                (payload_id, line, span_start, value, symbol_ord)
+             SELECT payload_id, line, span_start, ?2, symbol_ord
                FROM payload_literals
               WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
                 AND value <> ?2",
@@ -655,8 +660,18 @@ impl Store {
             Self::delete_payload_rows(tx, payload_id)?;
         }
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut symbol_ords: HashMap<(&str, &str), i64> = if extraction.literals.is_empty() {
+            HashMap::new()
+        } else {
+            HashMap::with_capacity(extraction.symbols.len())
+        };
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
+            if !extraction.literals.is_empty() {
+                symbol_ords
+                    .entry((sym.qualified_name.as_str(), sym.name.as_str()))
+                    .or_insert(ord_in_file as i64);
+            }
             {
                 let _charge = charge(&mut spent.nodes);
                 tx.prepare_cached(
@@ -712,23 +727,32 @@ impl Store {
             }
         }
         let _charge = charge(&mut spent.literals);
-        for lit in &extraction.literals {
-            if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
-                continue;
+        if !extraction.literals.is_empty() {
+            let mut lit_stmt = tx.prepare_cached(PAYLOAD_LITERAL_INSERT_SQL)?;
+            for lit in &extraction.literals {
+                if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
+                    continue;
+                }
+                let symbol_ord =
+                    if lit.enclosing_qualified_name.is_empty() && lit.enclosing_name.is_empty() {
+                        -1
+                    } else {
+                        symbol_ords
+                            .get(&(
+                                lit.enclosing_qualified_name.as_str(),
+                                lit.enclosing_name.as_str(),
+                            ))
+                            .copied()
+                            .unwrap_or(-1)
+                    };
+                lit_stmt.execute(params![
+                    payload_id,
+                    i64::from(lit.line),
+                    i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
+                    lit.value,
+                    symbol_ord,
+                ])?;
             }
-            tx.prepare_cached(
-                "INSERT OR IGNORE INTO payload_literals
-                    (payload_id, line, span_start, value, qualified_name, symbol_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?
-            .execute(params![
-                payload_id,
-                i64::from(lit.line),
-                i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
-                lit.value,
-                lit.enclosing_qualified_name,
-                lit.enclosing_name,
-            ])?;
         }
         Ok(())
     }
@@ -1227,6 +1251,28 @@ impl Store {
             })
             .collect();
 
+        // Mirror the cold-build index deferral used for `idx_unresolved_rows_callee`:
+        // when `payload_literals` is empty and this write inserts literals, drop
+        // `idx_payload_literals_value` before the fresh-payload loop and rebuild it
+        // in one bulk sort afterwards. Discard any cached insert statement before
+        // dropping and after rebuilding so incremental writes plan with the index.
+        let has_fresh_literals = fresh.iter().any(|e| !e.literals.is_empty());
+        let rebuild_literals_index = if has_fresh_literals {
+            let empty: bool = tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
+                [],
+                |row| row.get(0),
+            )?;
+            empty
+        } else {
+            false
+        };
+        if rebuild_literals_index {
+            let _charge = charge(&mut spent.literals);
+            tx.prepare_cached(PAYLOAD_LITERAL_INSERT_SQL)?.discard();
+            tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
+        }
+
         // The serializer threads, started once for the whole write and only
         // when there is more than one extraction and more than one thread to
         // give it. `job_tx` and `done_tx` are moved into the scope below, so
@@ -1386,6 +1432,15 @@ impl Store {
             }
             Ok(())
         })?;
+
+        if rebuild_literals_index {
+            let _charge = charge(&mut spent.literals);
+            tx.prepare_cached(PAYLOAD_LITERAL_INSERT_SQL)?.discard();
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
+                     ON payload_literals (value);",
+            )?;
+        }
 
         // Retire the membership this generation does not keep: every row that
         // was open before the write and names a file that is neither carried nor

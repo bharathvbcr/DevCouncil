@@ -3043,7 +3043,10 @@ generation {latest}; run `devmap status` to re-verify",
             return Ok(None);
         };
         let mut stmt = snapshot.prepare(&format!(
-            "SELECT l.value FROM {} WHERE l.qualified_name = ?2",
+            "SELECT l.value FROM {}
+             JOIN payload_nodes n
+               ON n.payload_id = l.payload_id AND n.ord_in_file = l.symbol_ord
+             WHERE n.qualified_name = ?2",
             crate::db::LITERAL_SITES
         ))?;
         for name in qualified_names {

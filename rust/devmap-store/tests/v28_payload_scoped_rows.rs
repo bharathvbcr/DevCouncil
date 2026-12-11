@@ -247,6 +247,7 @@ fn a_v27_store_migrates_with_every_generation_reading_the_same_rows() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V30_TO_V29).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V29_TO_V28).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V28_TO_V27).unwrap();
@@ -347,6 +348,7 @@ fn a_migration_that_fails_part_way_leaves_the_v27_store_untouched() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V30_TO_V29).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V29_TO_V28).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V28_TO_V27).unwrap();
@@ -1584,4 +1586,184 @@ fn a_store_with_the_digest_column_but_unstamped_rows_is_stamped_on_open() {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+/// v31 literal equivalence: enclosed literals resolve through `payload_nodes`,
+/// unenclosed module-level literals store `symbol_ord = -1` and project empty
+/// symbol names, secret-scrubbed rows keep their `symbol_ord` while withholding
+/// values, `writes_identifier_literal_in` matches enclosed identifiers, and the
+/// cold-build deferred index `idx_payload_literals_value` is rebuilt cleanly.
+#[test]
+fn v31_literals_preserve_enclosed_unenclosed_and_scrubbed_search_results() {
+    let dir = tmp_dir("v31-literals");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+    let files: Files = vec![
+        (
+            "pkg/app.py".into(),
+            concat!(
+                "print(\"top-level-sentinel\")\n",
+                "def handler():\n",
+                "    tag = \"enclosed-sentinel\"\n",
+                "    kernel = \"my_kernel_fn\"\n",
+                "    return tag, kernel\n",
+            )
+            .into(),
+        ),
+        (
+            ".env".into(),
+            "API_KEY=\"sk-live-0123456789abcdef\"\n".into(),
+        ),
+    ];
+    commit(&store, &files, &[], &[]);
+
+    // Cold build must leave `idx_payload_literals_value` intact.
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'index' AND name = 'idx_payload_literals_value'"
+        ),
+        1,
+        "cold write must recreate idx_payload_literals_value"
+    );
+
+    // Enclosed literal resolves qualified_name and symbol_name via payload_nodes.
+    let enclosed = store
+        .search_literals("enclosed-sentinel", true, 10)
+        .unwrap()
+        .expect("generation exists");
+    assert_eq!(enclosed.total, 1);
+    assert_eq!(enclosed.rows.len(), 1);
+    assert_eq!(enclosed.rows[0].file_path, "pkg/app.py");
+    assert_eq!(enclosed.rows[0].symbol_name, "handler");
+    assert!(
+        enclosed.rows[0].qualified_name.ends_with("handler"),
+        "expected handler qualified_name, got {:?}",
+        enclosed.rows[0].qualified_name
+    );
+
+    // Unenclosed literal stores symbol_ord = -1 and projects empty names.
+    let unenclosed = store
+        .search_literals("top-level-sentinel", true, 10)
+        .unwrap()
+        .expect("generation exists");
+    assert_eq!(unenclosed.total, 1);
+    assert_eq!(unenclosed.rows.len(), 1);
+    assert_eq!(unenclosed.rows[0].file_path, "pkg/app.py");
+    assert_eq!(unenclosed.rows[0].qualified_name, "");
+    assert_eq!(unenclosed.rows[0].symbol_name, "");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM payload_literals
+              WHERE value = 'top-level-sentinel' AND symbol_ord = -1"
+        ),
+        1,
+        "unenclosed literal must persist symbol_ord = -1"
+    );
+
+    // Secret-scrubbed literal does not leak its raw value.
+    let leaked = store
+        .search_literals("sk-live-0123456789abcdef", false, 10)
+        .unwrap()
+        .expect("generation exists");
+    assert_eq!(leaked.total, 0);
+
+    // `writes_identifier_literal_in` joins payload_nodes on symbol_ord.
+    let qname = enclosed.rows[0].qualified_name.clone();
+    assert_eq!(
+        store
+            .writes_identifier_literal_in(1, &[qname.as_str()])
+            .unwrap(),
+        Some(true),
+        "handler writes identifier literal my_kernel_fn"
+    );
+    assert_eq!(
+        store
+            .writes_identifier_literal_in(1, &["pkg/app.py::nonexistent"])
+            .unwrap(),
+        Some(false)
+    );
+
+    // Incremental write after cold build keeps index and updates literals.
+    let updated: Files = vec![
+        (
+            "pkg/app.py".into(),
+            concat!(
+                "print(\"top-level-sentinel\")\n",
+                "def handler():\n",
+                "    return \"incremental-sentinel\"\n",
+            )
+            .into(),
+        ),
+        (
+            ".env".into(),
+            "API_KEY=\"sk-live-0123456789abcdef\"\n".into(),
+        ),
+    ];
+    commit(&store, &updated, &["pkg/app.py"], &[]);
+    let inc = store
+        .search_literals("incremental-sentinel", true, 10)
+        .unwrap()
+        .expect("generation 2 exists");
+    assert_eq!(inc.total, 1);
+    assert_eq!(inc.rows[0].symbol_name, "handler");
+
+    // v30 -> v31 migration preserves enclosed and unenclosed literals identically.
+    let before_view = {
+        let conn = Connection::open(&db).unwrap();
+        let mut rows: Vec<(i64, String, String, String)> = conn
+            .prepare(
+                "SELECT generation_id, value, qualified_name, symbol_name
+                   FROM generation_literals
+                  ORDER BY generation_id, value, qualified_name, symbol_name",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.sort();
+        rows
+    };
+    drop(store);
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
+        conn.execute_batch("PRAGMA user_version = 30;").unwrap();
+    }
+    let reopened = Store::open(&db).expect("v30 store migrates cleanly to v31");
+    let after_view = {
+        let conn = Connection::open(&db).unwrap();
+        let mut rows: Vec<(i64, String, String, String)> = conn
+            .prepare(
+                "SELECT generation_id, value, qualified_name, symbol_name
+                   FROM generation_literals
+                  ORDER BY generation_id, value, qualified_name, symbol_name",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(
+        after_view, before_view,
+        "v30 -> v31 migration must preserve generation_literals rows"
+    );
+    let after_inc = reopened
+        .search_literals("incremental-sentinel", true, 10)
+        .unwrap()
+        .expect("reopened generation exists");
+    assert_eq!(after_inc.total, 1);
+    assert_eq!(after_inc.rows[0].symbol_name, "handler");
+    let _ = fs::remove_dir_all(&dir);
 }

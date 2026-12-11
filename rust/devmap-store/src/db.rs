@@ -2957,12 +2957,12 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     (
         "payload_literals",
         &[
+            "id",
             "payload_id",
             "line",
             "span_start",
             "value",
-            "qualified_name",
-            "symbol_name",
+            "symbol_ord",
         ],
     ),
     (
