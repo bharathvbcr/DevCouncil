@@ -1373,15 +1373,9 @@ fn close_route_names(mapped: &Value, target: &str) -> Vec<String> {
 pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str) -> Value {
     let (rows, _) = routes_from_graph(graph);
     if !rows.iter().any(|row| route_row_matches_filter(row, target)) {
-        return json!({
-            "route": target,
-            "found": false,
-            "consumers": [],
-            "shape_mismatches": [],
-            "risk": "unknown",
-            "risk_reason": "no route matched this name",
-            "scan": ScanReport::default().to_json(),
-        });
+        // No route can match, so no client scan is needed; the miss still
+        // names the close routes (from every row) like a scanned miss does.
+        return api_impact_miss(target, &route_rows_for_hints(&rows), ScanReport::default().to_json());
     }
     // One tree scan, not the Python's four.
     let mapped = route_map(root, graph, budget);
@@ -1401,33 +1395,11 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
         .find(|r| r["path"].as_str() == Some(target) || r["id"].as_str() == Some(target))
         .or(matched.first())
     else {
-        let close = close_route_names(mapped, target);
-        let risk_reason = if close.is_empty() {
-            format!("no route matched {target:?}. Run devmap_routes to list indexed routes.")
-        } else {
-            format!(
-                "no route matched {target:?}. Close routes: {}. Run devmap_routes to list indexed routes.",
-                close.join(", ")
-            )
-        };
         let all_routes = mapped["routes"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let suggestions = crate::recovery::suggest_routes(all_routes, target);
-        let recovery = crate::recovery::route_not_found_hint(target, suggestions);
-        return json!({
-            "route": target,
-            "found": false,
-            "consumers": [],
-            "shape_mismatches": [],
-            "risk": "unknown",
-            // Not "none": the kernel knows of no route by this name, which is a
-            // different fact from a route that nothing calls.
-            "risk_reason": risk_reason,
-            "scan": mapped["scan"],
-            "recovery": recovery,
-        });
+        return api_impact_miss(target, all_routes, mapped["scan"].clone());
     };
 
     let shape = shape_check_over(mapped, route["path"].as_str().or(Some(target)));
@@ -1469,6 +1441,48 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
         "risk_reason": reason,
         "scan": mapped["scan"],
     })
+}
+
+/// The `api_impact` answer for a target no route matches, with the close
+/// routes and the recovery hint drawn from `all_routes` (every indexed route,
+/// not only the filtered ones, or there is nothing to suggest).
+fn api_impact_miss(target: &str, all_routes: &[Value], scan: Value) -> Value {
+    let close = close_route_names(&json!({ "routes": all_routes }), target);
+    let risk_reason = if close.is_empty() {
+        format!("no route matched {target:?}. Run devmap_routes to list indexed routes.")
+    } else {
+        format!(
+            "no route matched {target:?}. Close routes: {}. Run devmap_routes to list indexed routes.",
+            close.join(", ")
+        )
+    };
+    let suggestions = crate::recovery::suggest_routes(all_routes, target);
+    let recovery = crate::recovery::route_not_found_hint(target, suggestions);
+    json!({
+        "route": target,
+        "found": false,
+        "consumers": [],
+        "shape_mismatches": [],
+        "risk": "unknown",
+        // Not "none": the kernel knows of no route by this name, which is a
+        // different fact from a route that nothing calls.
+        "risk_reason": risk_reason,
+        "scan": scan,
+        "recovery": recovery,
+    })
+}
+
+/// The fields of each route row the miss hints read, without a client scan.
+fn route_rows_for_hints(rows: &[RouteRow]) -> Vec<Value> {
+    rows.iter()
+        .map(|row| {
+            json!({
+                "id": route_row_id(row),
+                "path": row.path,
+                "normalized_path": normalize_route_path(&row.path),
+            })
+        })
+        .collect()
 }
 
 fn route_row_id(row: &RouteRow) -> String {
@@ -1881,6 +1895,16 @@ pub fn api_impact_from_store(
     target: &str,
 ) -> anyhow::Result<Value> {
     let mapped = route_map_from_store(root, store, budget, Some(target))?;
+    let none_matched = mapped["routes"].as_array().is_none_or(Vec::is_empty);
+    if none_matched {
+        // The filtered map is empty on a miss; the hints need every route.
+        let (all_rows, _, _) = routes_from_store(root, store, &budget.cancel)?;
+        return Ok(api_impact_miss(
+            target,
+            &route_rows_for_hints(&all_rows),
+            mapped["scan"].clone(),
+        ));
+    }
     Ok(api_impact_over(&mapped, target))
 }
 
