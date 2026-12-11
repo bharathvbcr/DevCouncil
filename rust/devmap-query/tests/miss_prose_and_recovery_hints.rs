@@ -3,7 +3,7 @@
 //! recovery notes.
 
 use devmap_extract::extract_file;
-use devmap_query::{Request, ResolutionAvailability, StoreQueryEngine};
+use devmap_query::{IndexState, Request, ResolutionAvailability, StoreQueryEngine};
 use devmap_resolve::Resolver;
 use devmap_store::{GenerationWriteOpts, Store};
 
@@ -126,10 +126,16 @@ fn unbuilt_store_symbol_dependencies_keeps_existing_error_branch() {
     let store = Store::open_in_memory().expect("empty store");
     let engine = StoreQueryEngine::new(&store);
     let answer = engine.dependencies(req("validate_tokn", 3)).unwrap();
+    // The zero-generation branch is #129's pre-query readiness gate, which
+    // answers before any symbol lookup: the uniform "not built" refusal with a
+    // typed `Unbuilt` state and a recovery command, never near-match prose
+    // computed from an index that does not exist.
     assert_eq!(
         unavailable_reason(&answer.resolution),
-        "validate_tokn is not indexed"
+        "no persisted generation is available; the code index has not been built yet"
     );
+    assert_eq!(answer.index_state, IndexState::Unbuilt);
+    assert!(answer.recovery_action.is_some(), "{answer:?}");
 }
 
 #[test]
