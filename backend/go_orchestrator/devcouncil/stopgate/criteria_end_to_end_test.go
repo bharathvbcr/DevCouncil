@@ -62,7 +62,9 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 		wantGapType string
 	}{
 		{"manual", "blocked", "unsupported_verification_method"},
-		{"unit_test", "verified", "coarse_acceptance_proof"},
+		// Automated criteria require a verified dcverify evidence bundle unless
+		// explicit coarse fallback is enabled.
+		{"unit_test", "blocked", "acceptance_criteria_unproven"},
 		// A passing expected test is not a review: with none recorded, an
 		// llm_review criterion blocks.
 		{"llm_review", "blocked", "llm_review_unproven"},

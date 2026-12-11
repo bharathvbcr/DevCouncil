@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
@@ -32,11 +33,16 @@ import (
 // criterionExecutor names the evidence that discharges a criterion.
 type criterionExecutor string
 
+// executorEvidence discharges an automated criterion (unit_test,
+// integration_test, static_check) only when `dcverify evidence-check` reports a
+// `passed` verdict for both the bundle and that specific criterion ID.
+const executorEvidence criterionExecutor = "evidence_bundle"
+
 // executorCommands discharges a criterion when the task's verification
 // commands (expected_tests, falling back to allowed_commands) all ran and
 // passed. That is task-level evidence, not a check of this criterion in
-// particular, so a criterion discharged this way is also reported as a
-// non-blocking coarse_acceptance_proof.
+// particular, so it is used only under an explicit AllowCoarseFallback opt-in
+// and is reported as a non-blocking coarse_acceptance_proof.
 const executorCommands criterionExecutor = "verification_commands"
 
 // executorReview discharges a criterion from a recorded review
@@ -53,9 +59,9 @@ const executorReview criterionExecutor = "review_record"
 // dc.VerificationMethods must be added here or it lands in the unsupported
 // branch; criteria_test.go walks the whole list.
 var criterionExecutors = map[dc.VerificationMethod]criterionExecutor{
-	dc.VerifyUnitTest:        executorCommands,
-	dc.VerifyIntegrationTest: executorCommands,
-	dc.VerifyStaticCheck:     executorCommands,
+	dc.VerifyUnitTest:        executorEvidence,
+	dc.VerifyIntegrationTest: executorEvidence,
+	dc.VerifyStaticCheck:     executorEvidence,
 	dc.VerifyLLMReview:       executorReview,
 }
 
@@ -302,15 +308,30 @@ func CriterionExecutor(method dc.VerificationMethod) (string, bool) {
 	return string(exec), ok
 }
 
-// dispatchCriteria turns the criteria a task claims into gaps.
+// dispatchCriteria turns the criteria a task claims into gaps and returns the
+// effective VerificationMode ("evidence" when all claimed automated criteria
+// discharged via verified dcverify evidence-check bundles, "coarse" otherwise).
 //
 // commandsPassed is true only when at least one verification command ran and
-// every one of them passed. readErr is set when the task's requirements could
-// not be read; then every claimed criterion blocks, because a criterion nobody
-// could read is not one with nothing to prove.
-func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence) []Gap {
+// every one of them passed. It is consulted for automated criteria ONLY when
+// allowCoarseFallback is true and no evidence bundle was supplied. readErr is
+// set when the task's requirements could not be read; then every claimed
+// criterion blocks, because a criterion nobody could read is not one with
+// nothing to prove.
+func dispatchCriteria(
+	taskID string,
+	claimed []string,
+	linked store.LinkedRequirements,
+	readErr error,
+	commands []string,
+	commandsPassed bool,
+	reviews ReviewEvidence,
+	evidenceReport *dcverify.EvidenceReport,
+	evidenceErr error,
+	allowCoarseFallback bool,
+) ([]Gap, string) {
 	if len(claimed) == 0 {
-		return nil
+		return nil, "coarse"
 	}
 	type located struct {
 		requirementID string
@@ -339,8 +360,17 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 		}
 	}
 
+	evidenceByID := make(map[string]dcverify.EvidenceCriterionResult)
+	if evidenceReport != nil {
+		for _, cr := range evidenceReport.Criteria {
+			evidenceByID[cr.ID] = cr
+		}
+	}
+
 	var gaps []Gap
-	var discharged []string
+	var coarseDischarged []string
+	automatedTotal := 0
+	evidenceDischarged := 0
 	for _, id := range claimed {
 		acID := id
 		if readErr != nil {
@@ -409,8 +439,56 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 			} else if g := reviewFindingsGap(taskID, acID, &reqID, record); g != nil {
 				gaps = append(gaps, *g)
 			}
+		case executor == executorEvidence:
+			automatedTotal++
+			switch {
+			case evidenceErr != nil:
+				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+					"Acceptance criterion "+acID+" ("+method+") could not be verified by dcverify evidence-check: "+evidenceErr.Error()+".",
+					[]string{"evidence_check_error: " + evidenceErr.Error()}))
+			case evidenceReport != nil:
+				cr, present := evidenceByID[acID]
+				switch {
+				case !present:
+					gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+						"Acceptance criterion "+acID+" ("+method+") is missing from the verified evidence bundle.",
+						[]string{"bundle_verdict: " + evidenceReport.Verdict, "missing_criterion: " + acID}))
+				case cr.Verdict != dcverify.EvidenceVerdictPassed:
+					ev := []string{"criterion_verdict: " + cr.Verdict}
+					if cr.Reason != "" {
+						ev = append(ev, "reason: "+cr.Reason)
+					}
+					gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+						"Acceptance criterion "+acID+" ("+method+") did not pass in the verified evidence bundle (verdict: "+cr.Verdict+").",
+						ev))
+				case evidenceReport.Verdict != dcverify.EvidenceVerdictPassed:
+					ev := []string{"bundle_verdict: " + evidenceReport.Verdict}
+					for _, iss := range evidenceReport.Issues {
+						ev = append(ev, "issue: "+iss.Code+" ("+iss.Verdict+")")
+					}
+					gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+						"Acceptance criterion "+acID+" ("+method+") cannot discharge because the evidence bundle verdict is "+evidenceReport.Verdict+".",
+						ev))
+				default:
+					evidenceDischarged++
+				}
+			case allowCoarseFallback && commandsPassed:
+				coarseDischarged = append(coarseDischarged, acID)
+			case allowCoarseFallback:
+				why := "a verification command failed or could not run"
+				if len(commands) == 0 {
+					why = "the task has no expected_tests or allowed_commands to run"
+				}
+				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+					"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+why+".",
+					[]string{why}))
+			default:
+				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+					"Acceptance criterion "+acID+" ("+method+") has no verified dcverify evidence bundle.",
+					[]string{"no verified evidence bundle supplied"}))
+			}
 		case executor == executorCommands && commandsPassed:
-			discharged = append(discharged, acID)
+			coarseDischarged = append(coarseDischarged, acID)
 		default:
 			why := "a verification command failed or could not run"
 			if len(commands) == 0 {
@@ -421,20 +499,24 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 				[]string{why}))
 		}
 	}
-	if len(discharged) > 0 {
+	if len(coarseDischarged) > 0 {
 		gaps = append(gaps, Gap{
 			ID:       StableGapID(taskID, "COARSEAC"),
 			Severity: "low",
 			GapType:  "coarse_acceptance_proof",
 			TaskID:   taskID,
-			Description: "Acceptance criteria " + strings.Join(discharged, ", ") +
+			Description: "Acceptance criteria " + strings.Join(coarseDischarged, ", ") +
 				" are proven only by the task's verification commands passing, not by a per-criterion check.",
 			Evidence:       []string{"commands: " + strings.Join(commands, "; ")},
-			RecommendedFix: "Add a test that exercises each listed criterion specifically.",
+			RecommendedFix: "Provide a verified dc-evidence bundle exercising each listed criterion.",
 			Blocking:       false,
 		})
 	}
-	return gaps
+	mode := "coarse"
+	if automatedTotal > 0 && evidenceDischarged == automatedTotal && len(coarseDischarged) == 0 {
+		mode = "evidence"
+	}
+	return gaps, mode
 }
 
 func unprovenCriterion(taskID, acID string, reqID, method *string, blocking bool, description string, evidence []string) Gap {

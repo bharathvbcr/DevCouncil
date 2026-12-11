@@ -14,6 +14,7 @@
 package prgate
 
 import (
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
@@ -47,6 +48,21 @@ const (
 	MaxMarkdownRows      = 100
 )
 
+// EvidenceEvalInput holds pre-evaluated dcverify evidence-check results and
+// passing test paths bound to HeadSHA from the verified bundle.
+type EvidenceEvalInput struct {
+	// Provided is true when evidence inputs were supplied to pr-gate.
+	Provided bool
+	// Report is the validated dcverify evidence-check report when evaluation ran.
+	Report *dcverify.EvidenceReport
+	// Err is non-nil when evidence could not be loaded or dcverify evidence-check failed.
+	Err error
+	// HeadSHA is the commit SHA bound to the verified evidence bundle.
+	HeadSHA string
+	// PassedTests lists repository-relative test paths reported as passing in the verified bundle.
+	PassedTests []string
+}
+
 // EvalInput holds the pre-collected verification and blast inputs for Evaluate.
 type EvalInput struct {
 	Mode         string
@@ -56,6 +72,8 @@ type EvalInput struct {
 	Range        verify.RangeResult
 	Blast        *devmap.Blast
 	BlastErr     error
+	// Evidence carries the dcverify evidence-check outcome and observed test facts.
+	Evidence *EvidenceEvalInput
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }
@@ -116,18 +134,37 @@ type CoverageSummary struct {
 	Status   string `json:"status"`
 }
 
+// EvidenceSummary is the privacy-safe acceptance evidence summary in Report.
+// Contains ONLY fixed-vocabulary status/verdict/error/issue codes and integer
+// counts — never raw fact values, symbol names, or subprocess stderr.
+type EvidenceSummary struct {
+	Required             bool     `json:"required"`
+	Verified             bool     `json:"verified"`
+	Status               string   `json:"status"`
+	Verdict              string   `json:"verdict,omitempty"`
+	ErrorCode            string   `json:"error_code,omitempty"`
+	AffectedTestsTotal   int      `json:"affected_tests_total"`
+	AffectedTestsPassed  int      `json:"affected_tests_passed"`
+	AffectedTestsMissing int      `json:"affected_tests_missing"`
+	CriteriaTotal        int      `json:"criteria_total"`
+	CriteriaPassed       int      `json:"criteria_passed"`
+	IssueCodes           []string `json:"issue_codes"`
+}
+
 // SummaryCounts holds aggregate counts rendered in JSON, Markdown, and status descriptions.
 type SummaryCounts struct {
-	ChangedFiles     int `json:"changed_files"`
-	BlockingFindings int `json:"blocking_findings"`
-	AdvisoryFindings int `json:"advisory_findings"`
-	HardSafety       int `json:"hard_safety"`
-	StubAllowed      int `json:"stub_allowed"`
-	Degraded         int `json:"degraded"`
-	Notices          int `json:"notices"`
-	SensitivePaths   int `json:"sensitive_paths"`
-	DependencyPaths  int `json:"dependency_paths"`
-	AffectedTests    int `json:"affected_tests"`
+	ChangedFiles          int `json:"changed_files"`
+	BlockingFindings      int `json:"blocking_findings"`
+	AdvisoryFindings      int `json:"advisory_findings"`
+	HardSafety            int `json:"hard_safety"`
+	StubAllowed           int `json:"stub_allowed"`
+	Degraded              int `json:"degraded"`
+	Notices               int `json:"notices"`
+	SensitivePaths        int `json:"sensitive_paths"`
+	DependencyPaths       int `json:"dependency_paths"`
+	AffectedTests         int `json:"affected_tests"`
+	VerifiedAffectedTests int `json:"verified_affected_tests"`
+	MissingAffectedTests  int `json:"missing_affected_tests"`
 }
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.
@@ -147,6 +184,7 @@ type Report struct {
 	Summary           SummaryCounts      `json:"summary"`
 	GatesRun          []string           `json:"gates_run"`
 	Coverage          CoverageSummary    `json:"coverage"`
+	Evidence          EvidenceSummary    `json:"evidence"`
 	Blast             BlastQualification `json:"blast"`
 	Findings          []FindingItem      `json:"findings"`
 	StubAllowed       []StubAllowedItem  `json:"stub_allowed"`

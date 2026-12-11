@@ -20,6 +20,12 @@ import (
 // that read added lines run regardless; only the diff∩coverage gate needs one,
 // and without it the report says so rather than reporting a diff as exercised.
 func RunCLI(ctx context.Context, root string, client *store.Client, taskID string, gate GateState, sandbox, coveragePath string, jsonOut bool) int {
+	return RunCLIWithOptions(ctx, root, client, taskID, gate, sandbox, coveragePath, jsonOut, VerifyOptions{})
+}
+
+// RunCLIWithOptions implements `devcouncil verify` with optional evidence bundle
+// admission and explicit coarse fallback controls.
+func RunCLIWithOptions(ctx context.Context, root string, client *store.Client, taskID string, gate GateState, sandbox, coveragePath string, jsonOut bool, opts VerifyOptions) int {
 	if gate.Mode == "" {
 		gate.Mode = "off"
 	}
@@ -62,7 +68,7 @@ func RunCLI(ctx context.Context, root string, client *store.Client, taskID strin
 	}
 
 	for _, id := range taskIDs {
-		mcp, gaps, err := VerifyTask(ctx, root, client, id, gate, sandbox, coveragePath)
+		mcp, gaps, err := VerifyTaskWithOptions(ctx, root, client, id, gate, sandbox, coveragePath, opts)
 		if err != nil {
 			if reason, notRun := notRunReason(err); notRun {
 				return reportNotRun(cli, reason, id, err.Error(), jsonOut)

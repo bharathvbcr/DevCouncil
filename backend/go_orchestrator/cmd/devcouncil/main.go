@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -1052,10 +1053,84 @@ func runVerify(args []string) int {
 	taskID := ""
 	modeFlag := ""
 	coveragePath := ""
+	allowCoarseFallback := false
+	var ev verify.EvidenceBundle
+	hasEvidenceFlag := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--json":
 			jsonOut = true
+		case "--allow-coarse-fallback":
+			allowCoarseFallback = true
+		case "--evidence-contract":
+			i++
+			if i >= len(args) {
+				console.Errorln("--evidence-contract needs a path")
+				return 2
+			}
+			ev.ContractPath = args[i]
+			hasEvidenceFlag = true
+		case "--evidence-bundle":
+			i++
+			if i >= len(args) {
+				console.Errorln("--evidence-bundle needs a path")
+				return 2
+			}
+			ev.BundlePath = args[i]
+			hasEvidenceFlag = true
+		case "--evidence-artifacts-root":
+			i++
+			if i >= len(args) {
+				console.Errorln("--evidence-artifacts-root needs a directory path")
+				return 2
+			}
+			ev.ArtifactsRoot = args[i]
+			hasEvidenceFlag = true
+		case "--expected-contract-sha256":
+			i++
+			if i >= len(args) {
+				console.Errorln("--expected-contract-sha256 needs a 64-hex SHA-256")
+				return 2
+			}
+			ev.ExpectedContractSHA256 = args[i]
+			hasEvidenceFlag = true
+		case "--expected-capability-sha256":
+			i++
+			if i >= len(args) {
+				console.Errorln("--expected-capability-sha256 needs a 64-hex SHA-256")
+				return 2
+			}
+			ev.ExpectedCapabilitySHA256 = args[i]
+			hasEvidenceFlag = true
+		case "--expected-run-id":
+			i++
+			if i >= len(args) {
+				console.Errorln("--expected-run-id needs a run ID")
+				return 2
+			}
+			ev.ExpectedRunID = args[i]
+			hasEvidenceFlag = true
+		case "--expected-session-id":
+			i++
+			if i >= len(args) {
+				console.Errorln("--expected-session-id needs a session ID")
+				return 2
+			}
+			ev.ExpectedSessionID = args[i]
+			hasEvidenceFlag = true
+		case "--expected-epoch":
+			i++
+			if i >= len(args) {
+				console.Errorln("--expected-epoch needs a positive integer")
+				return 2
+			}
+			epoch, err := strconv.ParseUint(args[i], 10, 64)
+			if err != nil || epoch == 0 {
+				console.Errorf("--expected-epoch must be a positive integer (got %q)\n", args[i])
+				return 2
+			}
+			ev.ExpectedEpoch = epoch
+			hasEvidenceFlag = true
 		case "--coverage":
 			i++
 			if i >= len(args) {
@@ -1091,7 +1166,10 @@ func runVerify(args []string) int {
 			root = r
 		case "-h", "--help":
 			console.Errorln("usage: devcouncil verify TASK_ID [--json] [--mode off|advisory|enforce] " +
-				"[--sandbox local] [--coverage PATH]")
+				"[--sandbox local] [--coverage PATH] [--allow-coarse-fallback] " +
+				"[--evidence-contract PATH --evidence-bundle PATH --evidence-artifacts-root DIR " +
+				"--expected-contract-sha256 HEX --expected-capability-sha256 HEX " +
+				"--expected-run-id ID --expected-session-id ID --expected-epoch N]")
 			return 0
 		default:
 			if strings.HasPrefix(args[i], "-") {
@@ -1128,5 +1206,9 @@ func runVerify(args []string) int {
 		}
 		gate = verify.GateState{Mode: parsed, Origin: "flag"}
 	}
-	return verify.RunCLI(console.Context(), root, reg.Store, taskID, gate, sandbox, coveragePath, jsonOut)
+	opts := verify.VerifyOptions{AllowCoarseFallback: allowCoarseFallback}
+	if hasEvidenceFlag {
+		opts.Evidence = &ev
+	}
+	return verify.RunCLIWithOptions(console.Context(), root, reg.Store, taskID, gate, sandbox, coveragePath, jsonOut, opts)
 }

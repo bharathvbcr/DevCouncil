@@ -36,9 +36,12 @@ package dcverify
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -58,6 +61,23 @@ const BinaryEnv = "MANVI_VERIFY_BINARY"
 // SchemaVersion must match dcverify's `health.schema_version`. A mismatch is
 // refused rather than decoded through the wrong shape.
 const SchemaVersion = 1
+
+// EvidenceSchemaVersion must match dc-evidence's `evidence_schema_version`
+// (Acceptance Evidence Protocol v1, protocols/evidence/v1.md).
+const EvidenceSchemaVersion = 1
+
+// Evidence verdicts emitted by `dcverify evidence-check` (dc_evidence::Verdict).
+// Note that `dcverify evidence-check` exits 0 for all three evaluated verdicts;
+// consumers must inspect Report.Verdict and never rely on exit status alone.
+const (
+	EvidenceVerdictPassed     = "passed"
+	EvidenceVerdictFailed     = "failed"
+	EvidenceVerdictIncomplete = "incomplete"
+)
+
+// maxEvidenceHashBytes matches dc-evidence's MAX_BUNDLE_BYTES (4 MiB) to bound
+// raw file hashing when callers pin exact contract/bundle bytes.
+const maxEvidenceHashBytes = 4 << 20
 
 // identity is how the binary names itself to a health probe. A binary that
 // answers with anything else is some other program that happens to sit at the
@@ -579,6 +599,195 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 	return out, nil
 }
 
+// EvidenceCheckRequest holds the eight independent admission inputs required by
+// `dcverify evidence-check` (rust/dc-verify/src/evidence_cli.rs).
+//
+// Expected hashes and identity fields must be supplied independently of the
+// bundle (rust/dc-evidence/PROTOCOL.md). Use SHA256Hex or FileSHA256Hex on exact
+// raw contract bytes rather than reserialized JSON.
+type EvidenceCheckRequest struct {
+	ContractPath             string
+	BundlePath               string
+	ArtifactsRoot            string
+	ExpectedContractSHA256   string
+	ExpectedCapabilitySHA256 string
+	ExpectedRunID            string
+	ExpectedSessionID        string
+	ExpectedEpoch            uint64
+}
+
+// EvidenceCriterionResult is one criterion verdict in dc_evidence::Report.
+type EvidenceCriterionResult struct {
+	ID       string `json:"id"`
+	Required bool   `json:"required"`
+	Verdict  string `json:"verdict"`
+	Reason   string `json:"reason"`
+}
+
+// EvidenceIssue is one structured diagnostic issue in dc_evidence::Report.
+type EvidenceIssue struct {
+	Code    string `json:"code"`
+	Verdict string `json:"verdict"`
+}
+
+// EvidenceReport is the parsed JSON output of `dcverify evidence-check`
+// matching rust/dc-evidence/src/types.rs (`dc_evidence::Report`).
+type EvidenceReport struct {
+	OK                    bool                      `json:"ok"`
+	Error                 string                    `json:"error,omitempty"`
+	EvidenceSchemaVersion uint32                    `json:"evidence_schema_version"`
+	Verdict               string                    `json:"verdict"`
+	ContractSHA256        string                    `json:"contract_sha256"`
+	BundleSHA256          string                    `json:"bundle_sha256"`
+	RunID                 string                    `json:"run_id"`
+	Criteria              []EvidenceCriterionResult `json:"criteria"`
+	Issues                []EvidenceIssue           `json:"issues"`
+}
+
+// SHA256Hex returns the 64-character lowercase hex SHA-256 of exact raw bytes.
+// Per rust/dc-evidence/PROTOCOL.md, contract and bundle hashes must be computed
+// over raw bytes rather than reserialized JSON.
+func SHA256Hex(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// FileSHA256Hex computes the lowercase hex SHA-256 of exact raw bytes of a
+// regular file, bounded by maxEvidenceHashBytes.
+func FileSHA256Hex(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("evidence hash path is empty")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxEvidenceHashBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", path, err)
+	}
+	if n > maxEvidenceHashBytes {
+		return "", fmt.Errorf("%s exceeds %d byte hash limit", path, maxEvidenceHashBytes)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// EvidenceCheck runs `dcverify evidence-check` with all eight admission flags
+// and returns the validated dc_evidence::Report.
+//
+// Evaluated `failed` and `incomplete` verdicts exit 0 and return a non-nil
+// EvidenceReport with nil error; callers must inspect report.Verdict.
+// Malformed, oversized, or unsupported inputs exit 2 (`ok: false`) and return
+// a Go error.
+func (c *Client) EvidenceCheck(ctx context.Context, req EvidenceCheckRequest) (*EvidenceReport, error) {
+	if c == nil || c.Binary == "" {
+		return nil, ErrNoBinary
+	}
+	if err := validateEvidenceRequest(req); err != nil {
+		return nil, err
+	}
+
+	args := []string{
+		"evidence-check",
+		"--contract", req.ContractPath,
+		"--bundle", req.BundlePath,
+		"--artifacts-root", req.ArtifactsRoot,
+		"--expected-contract-sha256", req.ExpectedContractSHA256,
+		"--expected-capability-sha256", req.ExpectedCapabilitySHA256,
+		"--expected-run-id", req.ExpectedRunID,
+		"--expected-session-id", req.ExpectedSessionID,
+		"--expected-epoch", strconv.FormatUint(req.ExpectedEpoch, 10),
+	}
+
+	var report EvidenceReport
+	if err := c.run(ctx, args, "", &report); err != nil {
+		return nil, err
+	}
+	if err := validateEvidenceReport(&report); err != nil {
+		return nil, err
+	}
+	return &report, nil
+}
+
+func validateEvidenceRequest(req EvidenceCheckRequest) error {
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{"contract path", req.ContractPath},
+		{"bundle path", req.BundlePath},
+		{"artifacts root", req.ArtifactsRoot},
+		{"expected contract sha256", req.ExpectedContractSHA256},
+		{"expected capability sha256", req.ExpectedCapabilitySHA256},
+		{"expected run id", req.ExpectedRunID},
+		{"expected session id", req.ExpectedSessionID},
+	} {
+		if strings.TrimSpace(field.val) == "" {
+			return fmt.Errorf("evidence-check missing %s", field.name)
+		}
+	}
+	if req.ExpectedEpoch == 0 {
+		return errors.New("evidence-check expected epoch must be positive")
+	}
+	return nil
+}
+
+func validateEvidenceReport(rep *EvidenceReport) error {
+	if rep.EvidenceSchemaVersion != EvidenceSchemaVersion {
+		return fmt.Errorf("evidence-check reported schema version %d, want %d",
+			rep.EvidenceSchemaVersion, EvidenceSchemaVersion)
+	}
+	if !validEvidenceVerdict(rep.Verdict) {
+		return fmt.Errorf("evidence-check reported unrecognized verdict %q", rep.Verdict)
+	}
+	if !isLowerHex64(rep.ContractSHA256) {
+		return fmt.Errorf("evidence-check reported invalid contract_sha256 %q", rep.ContractSHA256)
+	}
+	if !isLowerHex64(rep.BundleSHA256) {
+		return fmt.Errorf("evidence-check reported invalid bundle_sha256 %q", rep.BundleSHA256)
+	}
+	if strings.TrimSpace(rep.RunID) == "" {
+		return errors.New("evidence-check reported empty run_id")
+	}
+	for _, c := range rep.Criteria {
+		if !validEvidenceVerdict(c.Verdict) {
+			return fmt.Errorf("evidence-check criterion %q carries unrecognized verdict %q", c.ID, c.Verdict)
+		}
+	}
+	for _, iss := range rep.Issues {
+		if !validEvidenceVerdict(iss.Verdict) {
+			return fmt.Errorf("evidence-check issue %q carries unrecognized verdict %q", iss.Code, iss.Verdict)
+		}
+	}
+	return nil
+}
+
+func validEvidenceVerdict(v string) bool {
+	return v == EvidenceVerdictPassed || v == EvidenceVerdictFailed || v == EvidenceVerdictIncomplete
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // encodePlanned renders the planned paths for the `--planned` flag, which
 // separates them by newline.
 //
@@ -834,6 +1043,8 @@ func okOf(out any) (bool, string) {
 	case *wireResult:
 		return reply.OK, reply.Error
 	case *healthReply:
+		return reply.OK, reply.Error
+	case *EvidenceReport:
 		return reply.OK, reply.Error
 	default:
 		return false, "the client decoded a reply shape it does not know how to check"

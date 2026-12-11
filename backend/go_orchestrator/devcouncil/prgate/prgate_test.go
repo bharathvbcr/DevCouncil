@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
@@ -44,6 +45,28 @@ func cleanRange() verify.RangeResult {
 		HeadSHA:      testHead,
 		ChangedFiles: []string{"pkg/a.go"},
 		RigorApplied: []string{"secret_scan", "stub_detection", "substance"},
+	}
+}
+
+func cleanEvidence(tests ...string) *EvidenceEvalInput {
+	if len(tests) == 0 {
+		tests = []string{"pkg/a_test.go"}
+	}
+	return &EvidenceEvalInput{
+		Provided: true,
+		HeadSHA:  testHead,
+		Report: &dcverify.EvidenceReport{
+			OK:                    true,
+			EvidenceSchemaVersion: dcverify.EvidenceSchemaVersion,
+			Verdict:               dcverify.EvidenceVerdictPassed,
+			ContractSHA256:        strings.Repeat("a", 64),
+			BundleSHA256:          strings.Repeat("b", 64),
+			RunID:                 "run-pr-1",
+			Criteria: []dcverify.EvidenceCriterionResult{{
+				ID: "affected-tests", Required: true, Verdict: dcverify.EvidenceVerdictPassed, Reason: "RAW_REASON_DO_NOT_LEAK",
+			}},
+		},
+		PassedTests: tests,
 	}
 }
 
@@ -120,13 +143,16 @@ func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 	// Pass -> 0, status success.
 	rep := Evaluate(EvalInput{
 		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
-		Range: cleanRange(), Blast: cleanBlast(),
+		Range: cleanRange(), Blast: cleanBlast(), Evidence: cleanEvidence(),
 	})
 	if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass || rep.StatusState != "success" || !rep.ShouldPost {
 		t.Fatalf("pass report = %+v", rep)
 	}
 	if rep.Coverage.Status != "not measured" {
 		t.Fatalf("coverage status = %q, want not measured", rep.Coverage.Status)
+	}
+	if !rep.Evidence.Verified || rep.Evidence.Status != "passed" || rep.Summary.VerifiedAffectedTests != 1 {
+		t.Fatalf("evidence summary = %+v summary = %+v", rep.Evidence, rep.Summary)
 	}
 
 	// Blocking finding -> 1, status failure.
@@ -180,7 +206,7 @@ func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 	rngNotVerified.Passed = false
 	repNotVerified := Evaluate(EvalInput{
 		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
-		Range: rngNotVerified, Blast: cleanBlast(),
+		Range: rngNotVerified, Blast: cleanBlast(), Evidence: cleanEvidence(),
 	})
 	if repNotVerified.Outcome != OutcomeError || repNotVerified.ExitCode != ExitError || repNotVerified.ErrorCode != "range_not_verified" {
 		t.Fatalf("non-verified range yielded %+v", repNotVerified)
@@ -191,11 +217,145 @@ func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 	bMismatchFiles.ChangedFiles = []devmap.BlastChangedFile{{Path: "pkg/other.go", Status: "modified"}}
 	repFilesMismatch := Evaluate(EvalInput{
 		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
-		Range: cleanRange(), Blast: bMismatchFiles,
+		Range: cleanRange(), Blast: bMismatchFiles, Evidence: cleanEvidence(),
 	})
 	if repFilesMismatch.Outcome != OutcomeError || repFilesMismatch.ExitCode != ExitError || repFilesMismatch.ErrorCode != "blast_changed_files_mismatch" {
 		t.Fatalf("blast changed files mismatch yielded %+v", repFilesMismatch)
 	}
+}
+
+func TestEvaluateEvidenceContract(t *testing.T) {
+	t.Run("missing_evidence_in_enforce_with_affected_tests_returns_error", func(t *testing.T) {
+		rep := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: cleanRange(), Blast: cleanBlast(),
+		})
+		if rep.Outcome != OutcomeError || rep.ExitCode != ExitError {
+			t.Fatalf("got outcome=%s exit=%d, want error/2", rep.Outcome, rep.ExitCode)
+		}
+		if rep.Evidence.Status != "missing" || rep.Evidence.ErrorCode != "evidence_missing" {
+			t.Fatalf("evidence = %+v", rep.Evidence)
+		}
+	})
+
+	t.Run("unreadable_evidence_returns_error", func(t *testing.T) {
+		rep := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: cleanRange(), Blast: cleanBlast(),
+			Evidence: &EvidenceEvalInput{Provided: true, Err: errors.New("RAW_STDERR_SECRET_DO_NOT_LEAK")},
+		})
+		if rep.Outcome != OutcomeError || rep.ExitCode != ExitError {
+			t.Fatalf("got outcome=%s exit=%d, want error/2", rep.Outcome, rep.ExitCode)
+		}
+		if rep.Evidence.Status != "error" || rep.Evidence.ErrorCode != "evidence_unavailable" {
+			t.Fatalf("evidence = %+v", rep.Evidence)
+		}
+		md := RenderMarkdown(rep)
+		if strings.Contains(md, "RAW_STDERR_SECRET_DO_NOT_LEAK") {
+			t.Fatalf("RenderMarkdown leaked evidence error: %s", md)
+		}
+	})
+
+	t.Run("incomplete_verdict_returns_error", func(t *testing.T) {
+		ev := cleanEvidence()
+		ev.Report.Verdict = dcverify.EvidenceVerdictIncomplete
+		ev.Report.Issues = []dcverify.EvidenceIssue{{Code: "journal_incomplete", Verdict: dcverify.EvidenceVerdictIncomplete}}
+		rep := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: cleanRange(), Blast: cleanBlast(), Evidence: ev,
+		})
+		if rep.Outcome != OutcomeError || rep.ExitCode != ExitError {
+			t.Fatalf("got outcome=%s exit=%d, want error/2", rep.Outcome, rep.ExitCode)
+		}
+		if rep.Evidence.Status != "incomplete" || rep.Evidence.Verdict != "incomplete" {
+			t.Fatalf("evidence = %+v", rep.Evidence)
+		}
+	})
+
+	t.Run("failed_verdict_returns_failure", func(t *testing.T) {
+		ev := cleanEvidence()
+		ev.Report.Verdict = dcverify.EvidenceVerdictFailed
+		rep := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: cleanRange(), Blast: cleanBlast(), Evidence: ev,
+		})
+		if rep.Outcome != OutcomeFailure || rep.ExitCode != ExitFail {
+			t.Fatalf("got outcome=%s exit=%d, want failure/1", rep.Outcome, rep.ExitCode)
+		}
+		if rep.Evidence.Status != "failed" || rep.Evidence.ErrorCode != "evidence_failed" {
+			t.Fatalf("evidence = %+v", rep.Evidence)
+		}
+	})
+
+	t.Run("omitted_affected_test_returns_failure", func(t *testing.T) {
+		b := cleanBlast()
+		b.Tests = []devmap.BlastTest{
+			{Distance: 1, Path: "pkg/a_test.go"},
+			{Distance: 1, Path: "pkg/b_test.go"},
+		}
+		rep := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: cleanRange(), Blast: b, Evidence: cleanEvidence("pkg/a_test.go"),
+		})
+		if rep.Outcome != OutcomeFailure || rep.ExitCode != ExitFail {
+			t.Fatalf("got outcome=%s exit=%d, want failure/1", rep.Outcome, rep.ExitCode)
+		}
+		if rep.Summary.AffectedTests != 2 || rep.Summary.VerifiedAffectedTests != 1 || rep.Summary.MissingAffectedTests != 1 {
+			t.Fatalf("summary = %+v", rep.Summary)
+		}
+		md := RenderMarkdown(rep)
+		if !strings.Contains(md, "| Verified affected test files | 1 |") {
+			t.Fatalf("markdown missing verified affected test count:\n%s", md)
+		}
+		if strings.Contains(md, "RAW_REASON_DO_NOT_LEAK") {
+			t.Fatalf("markdown leaked raw criterion reason:\n%s", md)
+		}
+	})
+
+	t.Run("stale_head_sha_returns_failure", func(t *testing.T) {
+		ev := cleanEvidence()
+		ev.HeadSHA = strings.Repeat("9", 40)
+		rep := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: cleanRange(), Blast: cleanBlast(), Evidence: ev,
+		})
+		if rep.Outcome != OutcomeFailure || rep.ExitCode != ExitFail {
+			t.Fatalf("got outcome=%s exit=%d, want failure/1", rep.Outcome, rep.ExitCode)
+		}
+		if rep.Evidence.ErrorCode != "evidence_head_mismatch" {
+			t.Fatalf("evidence = %+v", rep.Evidence)
+		}
+	})
+
+	t.Run("empty_affected_tests_passes_without_evidence", func(t *testing.T) {
+		b := cleanBlast()
+		b.Tests = nil
+		rep := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: cleanRange(), Blast: b,
+		})
+		if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass {
+			t.Fatalf("got outcome=%s exit=%d, want success/0", rep.Outcome, rep.ExitCode)
+		}
+		if rep.Evidence.Status != "not_required" {
+			t.Fatalf("evidence = %+v", rep.Evidence)
+		}
+	})
+
+	t.Run("advisory_mode_does_not_require_evidence", func(t *testing.T) {
+		rng := cleanRange()
+		rng.GateMode = "advisory"
+		rep := Evaluate(EvalInput{
+			Mode: "advisory", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: rng, Blast: cleanBlast(),
+		})
+		if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass {
+			t.Fatalf("got outcome=%s exit=%d, want success/0", rep.Outcome, rep.ExitCode)
+		}
+		if rep.Evidence.Status != "not_required" {
+			t.Fatalf("evidence = %+v", rep.Evidence)
+		}
+	})
 }
 
 func TestPrivacyNoSecretOrSymbolOrStderrLeaks(t *testing.T) {
