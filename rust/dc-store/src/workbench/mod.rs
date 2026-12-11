@@ -40,7 +40,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// version is refused, so every host sharing a profile must be built at the
 /// same one; `dcstore --version` reports it so a host can check that before
 /// handing a profile to a store it did not build.
-pub const WORKBENCH_SCHEMA: i64 = 17;
+pub const WORKBENCH_SCHEMA: i64 = 18;
 const MAX_INTEGER: i64 = 9_007_199_254_740_990;
 // Reserve envelope/cursor space within a 2 MiB response. The collector stops
 // fetching rows at this bound, including for full revision and event documents.
@@ -57,6 +57,23 @@ const STATUSES: &[&str] = &["backlog", "ready", "in_progress", "review", "done"]
 /// (schema 16). It is still accepted from a caller, as an alias, and is never
 /// stored as a task's status or returned as one.
 const LEGACY_INBOX: &str = "inbox";
+
+/// Validates a canonical relay account ID: `gh:<1-18 digits>`, `g:<sub>`, or `oidc:<sub>`
+/// (1-255 ASCII graphic characters).
+fn is_valid_owner_account_id(id: &str) -> bool {
+    if let Some(digits) = id.strip_prefix("gh:") {
+        return !digits.is_empty()
+            && digits.len() <= 18
+            && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(sub) = id.strip_prefix("g:") {
+        return !sub.is_empty() && sub.len() <= 255 && sub.bytes().all(|b| b.is_ascii_graphic());
+    }
+    if let Some(sub) = id.strip_prefix("oidc:") {
+        return !sub.is_empty() && sub.len() <= 255 && sub.bytes().all(|b| b.is_ascii_graphic());
+    }
+    false
+}
 
 /// The one place a task status from outside is read, for a save and for a
 /// listing alike: the legacy `inbox` is `backlog`, and any other word outside
@@ -902,6 +919,14 @@ fn migrate_step(conn: &Connection, from: i64) -> Result<()> {
             // tables or their invariants and must refuse this profile.
             conn.execute_batch(include_str!("queue_outbox.sql"))?;
         }
+        17 => {
+            // Structured assignee identity: items gain optional `owner_account_id`
+            // (`gh:<digits>`, `g:<sub>`, or `oidc:<sub>`) alongside plain-text `owner`.
+            // No table changes; existing items without `owner_account_id` remain
+            // readable and editable. Older hosts that rewrite item bodies without
+            // preserving `owner_account_id` must refuse this profile.
+            conn.execute("UPDATE work_meta SET version=18 WHERE id=1", [])?;
+        }
         other => {
             return Err(Error {
                 code: "schema_unsupported",
@@ -1576,6 +1601,7 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
         "priority",
         "severity",
         "owner",
+        "owner_account_id",
         "due_at",
         "labels",
         "acceptance_criteria",
@@ -1641,6 +1667,27 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
         return Err(Error::invalid("unknown severity"));
     }
     let owner = input.header_text("owner", 300)?;
+    let owner_account_id_kind = input.kind("owner_account_id")?;
+    let owner_account_id_explicit = owner_account_id_kind.is_some();
+    let owner_account_id = match owner_account_id_kind.as_deref() {
+        None | Some("null") => None,
+        Some(_) => {
+            let raw_id = input.header_text("owner_account_id", 300)?;
+            match raw_id {
+                None => None,
+                Some(ref val) if val.trim().is_empty() => None,
+                Some(val) => {
+                    let trimmed = val.trim();
+                    if !is_valid_owner_account_id(trimmed) {
+                        return Err(Error::invalid(
+                            "owner_account_id must be a canonical relay account id (gh:<digits>, g:<sub>, or oidc:<sub>)",
+                        ));
+                    }
+                    Some(trimmed.to_string())
+                }
+            }
+        }
+    };
     input.integer("due_at", Some(0), MAX_INTEGER)?;
     input.header_strings("labels", 64, 128, false)?;
     input.strings("acceptance_criteria", 128, 4096, false)?;
@@ -1669,6 +1716,21 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
     // only an explicit empty array / empty string clears. This also keeps
     // ordinary edits from wiping evidence a previous revision stored.
     let body: String = input.conn.query_row("SELECT json_set(?1,'$.locked_fields',json(coalesce(json_extract(?2,'$.locked_fields'),(SELECT json_extract(body,'$.locked_fields') FROM work_items WHERE id=?3),'[]')),'$.logs',coalesce(json_extract(?2,'$.logs'),(SELECT json_extract(body,'$.logs') FROM work_items WHERE id=?3),''))", params![body,input.raw,id], |r|r.get(0))?;
+    // Preserve `owner_account_id` when omitted by callers that do not edit
+    // assignment; an explicit null or empty string clears it.
+    let body: String = if owner_account_id_explicit {
+        input.conn.query_row(
+            "SELECT json_set(?1,'$.owner_account_id',?2)",
+            params![body, owner_account_id],
+            |r| r.get(0),
+        )?
+    } else {
+        input.conn.query_row(
+            "SELECT json_set(?1,'$.owner_account_id',(SELECT json_extract(body,'$.owner_account_id') FROM work_items WHERE id=?2))",
+            params![body, id],
+            |r| r.get(0),
+        )?
+    };
     let deleted: bool = input.conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_items WHERE id=?1 AND deleted=1)",
         [id],
