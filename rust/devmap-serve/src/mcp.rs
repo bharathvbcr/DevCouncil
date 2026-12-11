@@ -7024,7 +7024,12 @@ mod cache_open_stat_and_poison_tests {
 
         // Validate structuredContent with and without `recovery`.
         let base_skeleton = json!({
-            "repository": {"name": "demo", "root": "/tmp/demo"},
+            "repository": {
+                "name": "demo",
+                "root": "/tmp/demo",
+                "store": "/tmp/demo/.devcouncil/codeintel/devmap.sqlite",
+                "resolved_from": "repo_path"
+            },
             "file": "src/missing.py",
             "presence": "not_in_index",
             "index_state": "ready",
@@ -7040,7 +7045,12 @@ mod cache_open_stat_and_poison_tests {
             None
         );
         let with_recovery = json!({
-            "repository": {"name": "demo", "root": "/tmp/demo"},
+            "repository": {
+                "name": "demo",
+                "root": "/tmp/demo",
+                "store": "/tmp/demo/.devcouncil/codeintel/devmap.sqlite",
+                "resolved_from": "repo_path"
+            },
             "file": "src/missing.py",
             "presence": "not_in_index",
             "index_state": "ready",
