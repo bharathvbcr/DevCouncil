@@ -23,6 +23,7 @@ pub mod export;
 pub mod federate;
 pub mod freshness;
 pub mod guides;
+pub mod hierarchy;
 pub mod host;
 pub mod hygiene;
 pub mod inventory;

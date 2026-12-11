@@ -644,6 +644,24 @@ pub struct BlastLayer {
     pub dispatch: Vec<String>,
 }
 
+/// Impacted symbols grouped by their package-derived architectural layer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchitecturalLayer {
+    /// Topological layer label (e.g. `"foundation"`, `"core"`, `"application"`).
+    pub layer: String,
+    /// Topological rank (`0` = foundation, increasing toward dependents).
+    pub layer_rank: usize,
+    /// Distinct package areas in this architectural layer that were reached.
+    pub packages: Vec<String>,
+    /// Sampled impacted symbol ids in this architectural layer.
+    pub nodes: Vec<String>,
+    /// Total distinct impacted symbols in this architectural layer.
+    pub node_count: u32,
+    /// Impacted symbols omitted by the per-layer sample cap.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub nodes_omitted: u32,
+}
+
 /// What an inbound walk from a set of seeds reaches, banded by distance.
 ///
 /// Distance is the point of the shape: "42 symbols are affected" is far less
@@ -673,6 +691,11 @@ pub struct BlastRadius {
     pub layers: Response<BlastLayer>,
     /// Distinct nodes reached, excluding the seeds themselves.
     pub total_impacted: u32,
+    /// Package-derived architectural layer breakdown of the reached symbols,
+    /// ordered by `(layer_rank, layer)`. Omitted when empty so callers that
+    /// do not populate architectural layers keep the exact prior wire shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architectural_layers: Vec<ArchitecturalLayer>,
 }
 
 /// An `impact` answer together with how far each reached symbol actually is.

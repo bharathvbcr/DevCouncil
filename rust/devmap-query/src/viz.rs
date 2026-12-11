@@ -349,12 +349,23 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
                 .and_then(|extras| extras.get("liveness_reason"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let hierarchy_path = extras
+                .and_then(|extras| extras.get("hierarchy_path"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let layer = extras
+                .and_then(|extras| extras.get("layer"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             json!({
                 "id": id,
                 "name": node.get("name").and_then(Value::as_str).unwrap_or(id),
                 "kind": node.get("kind").and_then(Value::as_str).unwrap_or(""),
                 "path": path,
                 "area": node.get("area").and_then(Value::as_str).unwrap_or(""),
+                "hierarchy_path": hierarchy_path,
+                "layer": layer,
                 "community": node.get("community").and_then(Value::as_str).unwrap_or(""),
                 "language": node.get("language").and_then(Value::as_str).unwrap_or(""),
                 "liveness": liveness,

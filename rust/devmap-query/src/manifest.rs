@@ -384,10 +384,47 @@ fn consumer_manifest_json(
             Some((entry, area))
         })
         .collect();
+    let kept_by_area: BTreeMap<String, &SubsystemEntry> = kept
+        .iter()
+        .map(|(entry, area)| (area.clone(), *entry))
+        .collect();
+    let seed_areas: Vec<String> = kept.iter().map(|(_, area)| area.clone()).collect();
+    let hierarchy_fallback_reason = if !inventory.computed {
+        Some(if inventory.unavailable_reason.is_empty() {
+            "no repository root was recorded for this generation, so build manifests were not read; fell back to directory-prefix hierarchy".to_string()
+        } else {
+            format!(
+                "{}; fell back to directory-prefix hierarchy",
+                inventory.unavailable_reason
+            )
+        })
+    } else if inventory.manifest_roots.is_empty() {
+        Some(
+            "no build manifests (Cargo.toml, go.mod, package.json, pyproject.toml) were found \
+             under the repository root; fell back to directory-prefix hierarchy"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let hierarchy = crate::hierarchy::build_hierarchy(
+        &file_paths,
+        edges,
+        &seed_areas,
+        &inventory.manifest_roots,
+        inventory.computed,
+        hierarchy_fallback_reason,
+    );
+    let emitted_areas: Vec<String> = if hierarchy.manifest_anchored {
+        hierarchy.nodes.keys().cloned().collect()
+    } else {
+        kept.iter().map(|(_, area)| area.clone()).collect()
+    };
+    let all_entry_roots: BTreeSet<String> = entry_root_paths(extractions).into_iter().collect();
     // The areas a consumer can resolve a path to, longest first — the order
     // `subsystem_map.area_for_path` matches in, so adjacency is computed in the
     // vocabulary the lookup will use rather than in a second one beside it.
-    let mut lookup_areas: Vec<String> = kept.iter().map(|(_, area)| area.clone()).collect();
+    let mut lookup_areas: Vec<String> = emitted_areas.clone();
     lookup_areas.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     let AreaCoupling {
         adjacency,
@@ -413,9 +450,9 @@ fn consumer_manifest_json(
             )
         })
         .collect();
-    let subsystems: Vec<Value> = kept
+    let subsystems: Vec<Value> = emitted_areas
         .iter()
-        .map(|(entry, area)| {
+        .map(|area| {
             let coupled = adjacency.get(area);
             let total = coupled.map_or(0, BTreeMap::len);
             // Ranked by how many coupling edges run between the two areas, then
@@ -454,8 +491,8 @@ fn consumer_manifest_json(
             handoff_paths_shown += handoff_paths.len();
             handoff_paths_total += handoff_total;
             // The subsystem's own files, in the map's sorted order so the
-            // buckets are deterministic (R4). `kept` guarantees at least one,
-            // so every subsystem gets a non-empty answer.
+            // buckets are deterministic (R4). Every emitted area has at least
+            // one indexed file beneath it.
             let prefix = format!("{area}/");
             let area_files: Vec<&str> = file_paths
                 .iter()
@@ -465,11 +502,46 @@ fn consumer_manifest_json(
             let (buckets, bucket_counts) = role_buckets(&area_files, &lowered_paths);
             role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
             role_files_total += bucket_counts.values().sum::<usize>();
+            let (entry_points, critical_files) = match kept_by_area.get(area) {
+                Some(entry) => (entry.entry_points.clone(), vec![entry.path.clone()]),
+                None => {
+                    let mut eps: Vec<String> = area_files
+                        .iter()
+                        .filter(|path| all_entry_roots.contains(**path))
+                        .take(2)
+                        .map(|path| (*path).to_string())
+                        .collect();
+                    if eps.is_empty() {
+                        eps = area_files
+                            .iter()
+                            .take(2)
+                            .map(|path| (*path).to_string())
+                            .collect();
+                    }
+                    let critical = area_files
+                        .first()
+                        .map(|path| vec![(*path).to_string()])
+                        .unwrap_or_default();
+                    (eps, critical)
+                }
+            };
+            let hierarchy_node = hierarchy.nodes.get(area);
+            let parent_area = hierarchy_node.and_then(|node| node.parent_area.clone());
+            let children = hierarchy_node
+                .map(|node| node.children.clone())
+                .unwrap_or_default();
+            let hierarchy_path = hierarchy_node
+                .map(|node| node.hierarchy_path.clone())
+                .unwrap_or_else(|| vec![area.clone()]);
+            let layer = hierarchy_node
+                .map(|node| node.layer.clone())
+                .unwrap_or_else(|| crate::hierarchy::layer_label(0, 0));
+            let layer_rank = hierarchy_node.map_or(0, |node| node.layer_rank);
             json!({
                 "area": area,
                 "summary": subsystem_summary(area, &area_files, &bucket_counts, extractions),
-                "entry_points": entry.entry_points,
-                "critical_files": [entry.path],
+                "entry_points": entry_points,
+                "critical_files": critical_files,
                 "neighbors": names,
                 "handoff_paths": handoff_paths,
                 "role_files": buckets,
@@ -478,6 +550,11 @@ fn consumer_manifest_json(
                 // subsystem has four tests" to every consumer that does not
                 // know about the cap.
                 "role_file_counts": bucket_counts,
+                "parent_area": parent_area,
+                "children": children,
+                "hierarchy_path": hierarchy_path,
+                "layer": layer,
+                "layer_rank": layer_rank,
             })
         })
         .collect();
@@ -486,8 +563,8 @@ fn consumer_manifest_json(
     // directory area to join against. `total - shown` alone would blame the cap
     // for both, and a reader deciding whether to ask for a bigger map needs to
     // know which one it was.
-    let subsystems_total = analysis.communities.len();
-    let subsystems_dropped_no_area = lean.subsystems.len().saturating_sub(subsystems.len());
+    let subsystems_total = analysis.communities.len().max(subsystems.len());
+    let subsystems_dropped_no_area = lean.subsystems.len().saturating_sub(kept.len());
     let important_files_total = important_file_paths(extractions).len();
 
     let (graph_degraded, graph_degraded_reason) = match &analysis.status {
@@ -839,6 +916,10 @@ fn consumer_manifest_json(
                 // directly, but nothing computed it.
                 "frameworks_computed": true,
                 "subsystem_summaries_computed": true,
+                "subsystem_hierarchy_computed": true,
+                "subsystem_layers_computed": true,
+                "subsystem_hierarchy_manifest_anchored": hierarchy.manifest_anchored,
+                "subsystem_hierarchy_fallback_reason": hierarchy.fallback_reason.unwrap_or_default(),
                 // Both read from the repository inventory rather than from the
                 // extractions. `true` here means the walk ran and the lists
                 // above are its answer, empty or not; `false` means no

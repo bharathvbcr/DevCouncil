@@ -820,6 +820,7 @@ impl<'a> StoreQueryEngine<'a> {
                         seeds_total: 0,
                         seeds_omitted: 0,
                         total_impacted: 0,
+                        architectural_layers: Vec::new(),
                     },
                 });
             };
@@ -1821,6 +1822,7 @@ impl<'a> StoreQueryEngine<'a> {
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                architectural_layers: Vec::new(),
             });
             return Ok((response, bands));
         }
@@ -1890,14 +1892,49 @@ impl<'a> StoreQueryEngine<'a> {
             .reason()
             .filter(|_| call_blind.every_start_is_blind() && traversed.is_empty());
         let mut bands = band_budget.map(|budget| {
-            blast_radius_from_edges(
+            let mut radius = blast_radius_from_edges(
                 &start,
                 &traversed,
                 reverse,
                 max_depth,
                 budget,
                 incomplete.clone(),
-            )
+            );
+            if !traversed.is_empty() && refuse_empty.is_none() {
+                let arch_budget = budget.saturating_sub(radius.layers.tokens_used);
+                if arch_budget > 0 {
+                    let reached_files: BTreeSet<&str> = traversed
+                        .iter()
+                        .flat_map(|edge| [edge.source_file.as_str(), edge.target_file.as_str()])
+                        .collect();
+                    let repo_root = self.latest_repo_root().ok().flatten();
+                    let manifest_roots = repo_root
+                        .as_deref()
+                        .map(|root| {
+                            crate::inventory::discover_manifest_roots_for_files(
+                                Path::new(root),
+                                reached_files.iter().copied(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    let hierarchy = crate::hierarchy::build_hierarchy(
+                        &reached_files,
+                        &traversed,
+                        &[],
+                        &manifest_roots,
+                        repo_root.is_some(),
+                        None,
+                    );
+                    radius.architectural_layers = crate::hierarchy::build_architectural_layers(
+                        &hierarchy,
+                        &start,
+                        &traversed,
+                        25,
+                        arch_budget,
+                    );
+                }
+            }
+            radius
         });
         let mut response = budget_take(traversed, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
@@ -2063,6 +2100,7 @@ impl<'a> StoreQueryEngine<'a> {
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                architectural_layers: Vec::new(),
             },
             budget,
             scope: None,
@@ -2273,6 +2311,7 @@ impl<'a> StoreQueryEngine<'a> {
                     seeds_total: 0,
                     seeds_omitted: 0,
                     total_impacted: 0,
+                    architectural_layers: Vec::new(),
                 },
             };
             if self.store.latest_generation_id()?.is_none() {

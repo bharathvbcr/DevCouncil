@@ -135,6 +135,11 @@ const NESTED_MARKERS: &[&str] = &[
     "gradlew",
 ];
 
+/// Build-manifest basenames that anchor package containment roots in
+/// `repo_map.json`, `code_graph.json`, and `impact_layered`.
+pub const PACKAGE_MANIFEST_MARKERS: &[&str] =
+    &["Cargo.toml", "go.mod", "package.json", "pyproject.toml"];
+
 /// Marker basenames that only count at the repository root.
 ///
 /// A lock file names the manager *this repository* is built with. One inside a
@@ -199,6 +204,9 @@ pub struct RepoInventory {
     pub files_total: Option<usize>,
     /// Total failures; `unreadable` is a bounded sample of this many failures.
     pub unreadable_count: usize,
+    /// Sorted, deduplicated repository-relative directories containing a
+    /// [`PACKAGE_MANIFEST_MARKERS`] file (`"."` for the repository root).
+    pub manifest_roots: Vec<String>,
 }
 
 impl RepoInventory {
@@ -225,6 +233,7 @@ impl RepoInventory {
 struct Markers {
     top_level: BTreeSet<String>,
     nested: BTreeSet<String>,
+    manifest_roots: BTreeSet<String>,
     has_python_test: bool,
     truncated: bool,
     directories_visited: usize,
@@ -258,6 +267,15 @@ impl Markers {
         }
         if NESTED_MARKERS.contains(&name) {
             self.nested.insert(name.to_string());
+        }
+        if PACKAGE_MANIFEST_MARKERS.contains(&name) {
+            let dir = relative
+                .parent()
+                .and_then(|parent| parent.to_str())
+                .map(|parent| parent.replace('\\', "/"))
+                .filter(|parent| !parent.is_empty() && parent != ".")
+                .unwrap_or_else(|| ".".to_string());
+            self.manifest_roots.insert(dir);
         }
         if !self.has_python_test && name.ends_with(".py") {
             self.has_python_test = devmap_extract::languages::is_test_path_with_fixtures(
@@ -752,7 +770,67 @@ pub fn scan(root: &Path) -> RepoInventory {
         entries_examined: markers.entries_examined,
         files_total: markers.files_total,
         unreadable_count,
+        manifest_roots: markers.manifest_roots.into_iter().collect(),
     }
+}
+
+/// Discover build-manifest directories along the ancestor chains of the given
+/// repo-relative file paths without spawning subprocesses or walking the full
+/// repository tree.
+///
+/// Used by bounded query paths (`code_graph`, `impact_layered`) so manifest
+/// anchoring stays strictly proportional to the files in the answer.
+pub(crate) fn discover_manifest_roots_for_files<I, S>(root: &Path, file_paths: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut dirs_to_check: BTreeSet<String> = BTreeSet::new();
+    for path in file_paths {
+        let normalized = path.as_ref().replace('\\', "/");
+        let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
+        let mut current = Path::new(trimmed).parent();
+        while let Some(dir) = current {
+            let label = dir
+                .to_str()
+                .map(|s| s.replace('\\', "/"))
+                .filter(|s| !s.is_empty() && s != ".")
+                .unwrap_or_else(|| ".".to_string());
+            let inserted = dirs_to_check.insert(label.clone());
+            if !inserted || label == "." {
+                break;
+            }
+            current = dir.parent();
+        }
+    }
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    for dir in dirs_to_check {
+        if dir != "." {
+            let segments: Vec<&str> = dir.split('/').collect();
+            if segments
+                .iter()
+                .enumerate()
+                .any(|(depth, seg)| skip_dir(seg, depth))
+            {
+                continue;
+            }
+        }
+        let abs_dir = if dir == "." {
+            root.to_path_buf()
+        } else {
+            root.join(&dir)
+        };
+        if PACKAGE_MANIFEST_MARKERS
+            .iter()
+            .any(|marker| abs_dir.join(marker).is_file())
+        {
+            found.insert(dir);
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// One bounded `git log`, and the per-file commit counts it yields.
