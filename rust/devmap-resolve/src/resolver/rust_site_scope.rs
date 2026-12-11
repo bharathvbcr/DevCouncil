@@ -1669,13 +1669,64 @@ impl Resolver {
         }
     }
 
-    /// Whether the corpus-unique rung must not bind a bare Rust call or
-    /// reference to a declaration of `target_file`: the origin of the name is
-    /// `Unknown` here (unknown macro in scope, missing `rust_scope_facts`, or
-    /// unprovable block glob), so a `>= 0.9` `UniqueGlobal` guess must abstain
-    /// unless `target_file` itself is directly glob-imported in an unmacroed
-    /// sole block glob and plainly declares the visible item (`rs.s35c`).
+    fn rust_sole_block_glob_provides(
+        &self,
+        file: &str,
+        name: &str,
+        target_file: &str,
+        site: Site,
+    ) -> bool {
+        if target_file == file {
+            return false;
+        }
+        let Some(spec) = self
+            .rust_site_scope
+            .get(file)
+            .and_then(|scope| scope.sole_block_glob_specifier_if_unmacroed(site.pos))
+        else {
+            return false;
+        };
+        self.resolve_import_path(file, "rust", spec).as_deref() == Some(target_file)
+            && self
+                .rust_site_scope
+                .get(target_file)
+                .filter(|s| s.is_known())
+                .and_then(|s| s.root_decl(name))
+                .is_some_and(|decl| self.rust_decl_is_visible_to(file, target_file, &decl.vis))
+    }
+
+    /// Whether the corpus-unique rung must not bind a bare Rust reference to a
+    /// declaration of `target_file`: the origin of the name is `Absent` (proven
+    /// not in scope) or `Unknown` here (unknown macro in scope, missing
+    /// `rust_scope_facts`, or unprovable block glob), so a `>= 0.9`
+    /// `UniqueGlobal` guess must abstain unless the origin is `Unknown` and
+    /// `target_file` itself is directly glob-imported in an unmacroed sole
+    /// block glob and plainly declares the visible item (`rs.s35c`).
     pub(super) fn rust_unique_rung_declines(
+        &self,
+        family: super::LangFamily,
+        file: &str,
+        name: &str,
+        target_file: &str,
+        site: Site,
+    ) -> bool {
+        if family != super::LangFamily::Rust {
+            return false;
+        }
+        match self.rust_origin_at(file, name, site) {
+            Some(RustOrigin::Absent) => true,
+            Some(RustOrigin::Unknown) => {
+                !self.rust_sole_block_glob_provides(file, name, target_file, site)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the corpus-unique rung must not bind a bare Rust call to a
+    /// declaration of `target_file`: declines `Unknown` (subject to the
+    /// `rs.s35c` sole-block-glob exception) while keeping `Absent` available for
+    /// call-site visibility and `include!`-style unowned callees.
+    pub(super) fn rust_call_unique_rung_declines(
         &self,
         family: super::LangFamily,
         file: &str,
@@ -1689,27 +1740,7 @@ impl Resolver {
         if self.rust_origin_at(file, name, site) != Some(RustOrigin::Unknown) {
             return false;
         }
-        if target_file != file {
-            if let Some(spec) = self
-                .rust_site_scope
-                .get(file)
-                .and_then(|scope| scope.sole_block_glob_specifier_if_unmacroed(site.pos))
-            {
-                if self.resolve_import_path(file, "rust", spec).as_deref() == Some(target_file)
-                    && self
-                        .rust_site_scope
-                        .get(target_file)
-                        .filter(|s| s.is_known())
-                        .and_then(|s| s.root_decl(name))
-                        .is_some_and(|decl| {
-                            self.rust_decl_is_visible_to(file, target_file, &decl.vis)
-                        })
-                {
-                    return false;
-                }
-            }
-        }
-        true
+        !self.rust_sole_block_glob_provides(file, name, target_file, site)
     }
 
     /// Whether the import rung must stand aside for a bare Rust call: a
