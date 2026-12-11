@@ -210,3 +210,54 @@ func TestNoTasksMeansEveryCriterionIsUnowned(t *testing.T) {
 		t.Fatalf("unowned = %v, want both criteria", got)
 	}
 }
+
+func TestAcceptanceCriterionTestTargetsOptionalAndBackwardCompatible(t *testing.T) {
+	// Existing JSON without test_targets still decodes cleanly and omits the field on marshal.
+	var legacy AcceptanceCriterion
+	if err := json.Unmarshal([]byte(
+		`{"id":"AC-1","description":"legacy","verification_method":"unit_test"}`), &legacy); err != nil {
+		t.Fatalf("legacy decode failed: %v", err)
+	}
+	if len(legacy.TestTargets) != 0 {
+		t.Fatalf("legacy test_targets = %v, want empty", legacy.TestTargets)
+	}
+	rawLegacy, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("legacy marshal failed: %v", err)
+	}
+	if strings.Contains(string(rawLegacy), "test_targets") {
+		t.Errorf("omitted test_targets should not appear in marshaled JSON: %s", rawLegacy)
+	}
+
+	// JSON with test_targets decodes and round-trips cleanly.
+	var mapped AcceptanceCriterion
+	if err := json.Unmarshal([]byte(
+		`{"id":"AC-2","description":"mapped","verification_method":"unit_test","test_targets":["pkg/a_test.go","TestFoo"]}`), &mapped); err != nil {
+		t.Fatalf("mapped decode failed: %v", err)
+	}
+	want := []string{"pkg/a_test.go", "TestFoo"}
+	if !slices.Equal(mapped.TestTargets, want) {
+		t.Fatalf("test_targets = %v, want %v", mapped.TestTargets, want)
+	}
+	if mapped.Equal(legacy) {
+		t.Error("Equal reported different criteria as equal")
+	}
+	var mappedCopy AcceptanceCriterion
+	rawMapped, err := json.Marshal(mapped)
+	if err != nil {
+		t.Fatalf("mapped marshal failed: %v", err)
+	}
+	if err := json.Unmarshal(rawMapped, &mappedCopy); err != nil {
+		t.Fatalf("mapped re-decode failed: %v", err)
+	}
+	if !mapped.Equal(mappedCopy) {
+		t.Errorf("round-tripped criterion differs: %+v vs %+v", mapped, mappedCopy)
+	}
+
+	// Blank test_targets entry is rejected.
+	var bad AcceptanceCriterion
+	if err := json.Unmarshal([]byte(
+		`{"id":"AC-3","description":"bad","verification_method":"unit_test","test_targets":["  "]}`), &bad); err == nil || !strings.Contains(err.Error(), "AC-3") {
+		t.Errorf("blank test_targets entry err = %v, want error naming AC-3", err)
+	}
+}

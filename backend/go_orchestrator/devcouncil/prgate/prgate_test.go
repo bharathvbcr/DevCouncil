@@ -47,6 +47,24 @@ func cleanRange() verify.RangeResult {
 	}
 }
 
+func cleanAttestation() *verify.TestAttestation {
+	logSHA, outSHA, errSHA := verify.HashTestLogs("PASS", "")
+	return &verify.TestAttestation{
+		SchemaVersion: verify.TestAttestationSchemaVersion,
+		HeadSHA:       testHead,
+		Targets: []verify.TestTargetAttestation{
+			{
+				Target:       "pkg/a_test.go",
+				Status:       verify.TestTargetPassed,
+				ExitCode:     0,
+				LogSHA256:    logSHA,
+				StdoutSHA256: outSHA,
+				StderrSHA256: errSHA,
+			},
+		},
+	}
+}
+
 func TestQualifyBlastContractTable(t *testing.T) {
 	depth, reached := 3, 250
 
@@ -117,13 +135,16 @@ func TestQualifyBlastContractTable(t *testing.T) {
 }
 
 func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
-	// Pass -> 0, status success.
+	// Pass -> 0, status success (only when affected tests are attested as passed for HeadSHA).
 	rep := Evaluate(EvalInput{
 		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
-		Range: cleanRange(), Blast: cleanBlast(),
+		Range: cleanRange(), Blast: cleanBlast(), Attestation: cleanAttestation(),
 	})
 	if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass || rep.StatusState != "success" || !rep.ShouldPost {
 		t.Fatalf("pass report = %+v", rep)
+	}
+	if rep.Summary.AffectedTestsCovered != 1 || rep.Summary.AffectedTestsMissing != 0 || rep.Summary.AffectedTestsFailed != 0 {
+		t.Fatalf("unexpected affected test summary = %+v", rep.Summary)
 	}
 	if rep.Coverage.Status != "not measured" {
 		t.Fatalf("coverage status = %q, want not measured", rep.Coverage.Status)
@@ -475,5 +496,106 @@ func TestRenderScrubbedCatchesPlantedTokensAndFailsClosed(t *testing.T) {
 		if _, err := RenderScrubbed(ctx, rep, failScrubber); err == nil {
 			t.Fatal("expected RenderScrubbed to fail closed when dcredact crashes")
 		}
+	}
+}
+
+func TestEvaluateTestAttestationMatrixAndMarkdownPrivacy(t *testing.T) {
+	logSHA, _, _ := verify.HashTestLogs("RAW_TEST_LOG_SENTINEL", "RAW_STDERR_SENTINEL")
+
+	// 1. Missing attestation when AffectedTests is non-empty -> OutcomeError (exit 2).
+	repMissing := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(),
+	})
+	if repMissing.Outcome != OutcomeError || repMissing.ExitCode != ExitError || repMissing.ErrorCode != "attestation_missing" {
+		t.Fatalf("missing attestation = %+v", repMissing)
+	}
+	if repMissing.Summary.AffectedTestsCovered != 0 || repMissing.Summary.AffectedTestsMissing != 1 {
+		t.Fatalf("missing summary = %+v", repMissing.Summary)
+	}
+	mdMissing := RenderMarkdown(repMissing)
+	if !strings.Contains(mdMissing, "| Affected tests covered (attested) | 0 |") ||
+		!strings.Contains(mdMissing, "| Affected tests missing (attested) | 1 |") {
+		t.Errorf("markdown missing covered/missing counts:\n%s", mdMissing)
+	}
+
+	// 2. Malformed / unreadable attestation -> OutcomeError (exit 2), never leaks raw error text.
+	repInvalid := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(),
+		AttestationErr: errors.New("ATTEST_PARSE_ERROR_SENTINEL: unexpected token"),
+	})
+	if repInvalid.Outcome != OutcomeError || repInvalid.ExitCode != ExitError || repInvalid.ErrorCode != "attestation_invalid" {
+		t.Fatalf("invalid attestation = %+v", repInvalid)
+	}
+	if strings.Contains(RenderMarkdown(repInvalid), "ATTEST_PARSE_ERROR_SENTINEL") {
+		t.Fatal("Markdown leaked raw attestation parse error")
+	}
+
+	// 3. Stale attestation (different HeadSHA) -> OutcomeError (exit 2).
+	staleAtt := cleanAttestation()
+	staleAtt.HeadSHA = strings.Repeat("9", 40)
+	repStale := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(), Attestation: staleAtt,
+	})
+	if repStale.Outcome != OutcomeError || repStale.ExitCode != ExitError || repStale.ErrorCode != "attestation_head_mismatch" {
+		t.Fatalf("stale attestation = %+v", repStale)
+	}
+
+	// 4. Attestation omits an affected test -> OutcomeError (exit 2).
+	bTwo := cleanBlast()
+	bTwo.Tests = []devmap.BlastTest{
+		{Distance: 1, Path: "pkg/a_test.go"},
+		{Distance: 1, Path: "pkg/b_test.go"},
+	}
+	repOmitted := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bTwo, Attestation: cleanAttestation(),
+	})
+	if repOmitted.Outcome != OutcomeError || repOmitted.ExitCode != ExitError || repOmitted.ErrorCode != "attestation_affected_tests_missing" {
+		t.Fatalf("omitted affected test = %+v", repOmitted)
+	}
+	if repOmitted.Summary.AffectedTestsCovered != 1 || repOmitted.Summary.AffectedTestsMissing != 1 {
+		t.Fatalf("omitted summary = %+v", repOmitted.Summary)
+	}
+
+	// 5. Failing affected test -> OutcomeFailure (exit 1), fixed vocabulary only.
+	failAtt := &verify.TestAttestation{
+		SchemaVersion: verify.TestAttestationSchemaVersion,
+		HeadSHA:       testHead,
+		Targets: []verify.TestTargetAttestation{
+			{Target: "pkg/a_test.go", Status: verify.TestTargetFailed, Command: "RAW_CMD_SENTINEL", ExitCode: 1, LogSHA256: logSHA},
+		},
+	}
+	repFailed := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(), Attestation: failAtt,
+	})
+	if repFailed.Outcome != OutcomeFailure || repFailed.ExitCode != ExitFail || repFailed.StatusState != "failure" {
+		t.Fatalf("failed affected test = %+v", repFailed)
+	}
+	if repFailed.Summary.AffectedTestsCovered != 1 || repFailed.Summary.AffectedTestsFailed != 1 || repFailed.Summary.AffectedTestsMissing != 0 {
+		t.Fatalf("failed summary = %+v", repFailed.Summary)
+	}
+	mdFailed := RenderMarkdown(repFailed)
+	for _, sentinel := range []string{"RAW_TEST_LOG_SENTINEL", "RAW_STDERR_SENTINEL", "RAW_CMD_SENTINEL"} {
+		if strings.Contains(mdFailed, sentinel) {
+			t.Errorf("Markdown leaked %q:\n%s", sentinel, mdFailed)
+		}
+	}
+	if !strings.Contains(mdFailed, "Affected test failed in test attestation.") {
+		t.Errorf("Markdown missing fixed vocabulary message for failed affected test:\n%s", mdFailed)
+	}
+
+	// 6. Empty AffectedTests with no attestation -> OutcomeSuccess (exit 0).
+	bNoTests := cleanBlast()
+	bNoTests.Tests = []devmap.BlastTest{}
+	repNoTests := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bNoTests,
+	})
+	if repNoTests.Outcome != OutcomeSuccess || repNoTests.ExitCode != ExitPass {
+		t.Fatalf("no affected tests without attestation = %+v", repNoTests)
 	}
 }

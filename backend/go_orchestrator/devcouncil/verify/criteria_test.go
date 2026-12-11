@@ -19,6 +19,10 @@ import (
 )
 
 func criterionInput(method dc.VerificationMethod, required bool, commandExit int, commands ...string) verify.Input {
+	return criterionInputWithTargets(method, required, []string{"go test ./..."}, commandExit, commands...)
+}
+
+func criterionInputWithTargets(method dc.VerificationMethod, required bool, targets []string, commandExit int, commands ...string) verify.Input {
 	return verify.Input{
 		Task: &store.Task{
 			ID:                     "TASK-AC",
@@ -37,7 +41,7 @@ func criterionInput(method dc.VerificationMethod, required bool, commandExit int
 		Requirements: store.LinkedRequirements{Requirements: []dc.Requirement{{
 			ID: "REQ-1", Priority: dc.PriorityHigh, Source: dc.SourceUser,
 			AcceptanceCriteria: []dc.AcceptanceCriterion{
-				{ID: "AC-1", Description: "adds", Method: method, Required: required},
+				{ID: "AC-1", Description: "adds", Method: method, Required: required, TestTargets: targets},
 			},
 		}}},
 	}
@@ -75,13 +79,16 @@ func TestEveryVerificationMethodIsDischargedOrBlocks(t *testing.T) {
 				return
 			}
 			if ok {
-				// Discharged by the passing command, and labelled as the
-				// task-level proof it is.
+				// Discharged by mapped test targets in the attestation, setting
+				// VerificationMode to mapped_attestation with no coarse gap.
 				if len(unsupported)+len(unproven) != 0 {
-					t.Fatalf("a passing command did not discharge %s: %+v", method, gaps)
+					t.Fatalf("a passing mapped target did not discharge %s: %+v", method, gaps)
 				}
-				if len(coarse) != 1 || coarse[0].Blocking {
-					t.Fatalf("want one non-blocking coarse_acceptance_proof, got %+v", coarse)
+				if len(coarse) != 0 {
+					t.Fatalf("mapped attestation should not emit coarse_acceptance_proof, got %+v", coarse)
+				}
+				if res := verify.ToMCP("TASK-AC", gaps, meta); res.VerificationMode != "mapped_attestation" {
+					t.Errorf("verification_mode = %q, want mapped_attestation", res.VerificationMode)
 				}
 				if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "verified" {
 					t.Errorf("status = %s: %+v", status, gaps)
@@ -191,5 +198,85 @@ func TestATaskWithNoCriteriaGetsNoCriterionGaps(t *testing.T) {
 		if n := len(gapsOfType(gaps, kind)); n != 0 {
 			t.Errorf("%d %s gaps for a task with no criteria", n, kind)
 		}
+	}
+}
+
+func TestEmptyTestTargetsBlocksInEnforceMode(t *testing.T) {
+	for _, method := range []dc.VerificationMethod{dc.VerifyUnitTest, dc.VerifyIntegrationTest, dc.VerifyStaticCheck} {
+		t.Run(string(method), func(t *testing.T) {
+			in := criterionInputWithTargets(method, true, nil, 0, "go test ./...")
+			gaps, meta := verify.Run(context.Background(), in)
+			unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+			if len(unproven) != 1 || !unproven[0].Blocking {
+				t.Fatalf("empty test_targets in enforce mode must block: %+v", gaps)
+			}
+			if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" {
+				t.Errorf("status = %s, want blocked", status)
+			}
+			if res := verify.ToMCP("TASK-AC", gaps, meta); res.VerificationMode != "coarse" {
+				t.Errorf("verification_mode = %q, want coarse", res.VerificationMode)
+			}
+		})
+	}
+}
+
+func TestMappedTargetFailingOrUnexecutedBlocks(t *testing.T) {
+	for _, method := range []dc.VerificationMethod{dc.VerifyUnitTest, dc.VerifyIntegrationTest, dc.VerifyStaticCheck} {
+		t.Run(string(method)+"/unexecuted", func(t *testing.T) {
+			in := criterionInputWithTargets(method, true, []string{"pkg/missing_test.go"}, 0, "go test ./pkg/other_test.go")
+			gaps, meta := verify.Run(context.Background(), in)
+			unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+			if len(unproven) != 1 || !unproven[0].Blocking {
+				t.Fatalf("unexecuted mapped target must block: %+v", gaps)
+			}
+			if !strings.Contains(strings.Join(unproven[0].Evidence, " "), "did not run") {
+				t.Errorf("evidence should report unexecuted target: %v", unproven[0].Evidence)
+			}
+			if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" {
+				t.Errorf("status = %s, want blocked", status)
+			}
+		})
+
+		t.Run(string(method)+"/failing", func(t *testing.T) {
+			in := criterionInputWithTargets(method, true, []string{"TestTargetFail"}, 1, "go test -v ./pkg/a_test.go")
+			in.RunCommand = func(string) verify.CommandOutcome {
+				return verify.CommandOutcome{
+					ExitCode: 1,
+					Stdout:   "--- FAIL: TestTargetFail (0.00s)\nFAIL\n",
+				}
+			}
+			gaps, meta := verify.Run(context.Background(), in)
+			unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+			if len(unproven) != 1 || !unproven[0].Blocking {
+				t.Fatalf("failing mapped target must block: %+v", gaps)
+			}
+			if !strings.Contains(strings.Join(unproven[0].Evidence, " "), "did not pass") {
+				t.Errorf("evidence should report failing target: %v", unproven[0].Evidence)
+			}
+			if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" {
+				t.Errorf("status = %s, want blocked", status)
+			}
+		})
+	}
+}
+
+func TestMappedAttestationRejectsStaleSubjectHash(t *testing.T) {
+	logSHA, _, _ := verify.HashTestLogs("PASS", "")
+	in := criterionInputWithTargets(dc.VerifyUnitTest, true, []string{"pkg/a_test.go"}, 0, "go test ./pkg/a_test.go")
+	in.SubjectHash = "tree-sha256:" + strings.Repeat("a", 64)
+	in.TestAttestation = &verify.TestAttestation{
+		SchemaVersion: verify.TestAttestationSchemaVersion,
+		SubjectHash:   "tree-sha256:" + strings.Repeat("b", 64),
+		Targets: []verify.TestTargetAttestation{
+			{Target: "pkg/a_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+		},
+	}
+	gaps, meta := verify.Run(context.Background(), in)
+	unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+	if len(unproven) != 1 || !unproven[0].Blocking {
+		t.Fatalf("stale subject_hash attestation must block: %+v", gaps)
+	}
+	if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" {
+		t.Errorf("status = %s, want blocked", status)
 	}
 }
