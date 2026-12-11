@@ -6,7 +6,9 @@ use crate::output::{emit_search, open_for_read};
 #[derive(clap::Args)]
 #[group(id = "Search")]
 pub(crate) struct Args {
+    /// Symbol name or search query.
     pub(crate) query: String,
+    /// Maximum token budget for the response.
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
     /// Rank by TF-IDF similarity of symbol names instead of FTS5 prefix
@@ -63,7 +65,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&resp)?)?;
     } else {
-        emit_search(&resp);
+        emit_search(&resp, cli.verbose);
         store.warn_incomplete()?;
     }
     Ok(())

@@ -6,9 +6,12 @@ use crate::output::{emit_edges, open_for_read};
 #[derive(clap::Args)]
 #[group(id = "Deps")]
 pub(crate) struct Args {
+    /// Repository-relative file path or symbol to inspect.
     pub(crate) file: String,
+    /// Maximum token budget for the response.
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Minimum edge confidence threshold (0.0 to 1.0).
     #[arg(long, default_value_t = 0.0)]
     pub(crate) min_confidence: f32,
     /// Keep only edges at or above a named rung on the resolution ladder:

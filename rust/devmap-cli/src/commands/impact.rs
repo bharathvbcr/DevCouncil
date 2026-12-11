@@ -8,9 +8,12 @@ use crate::output::{emit_blast_radius, emit_edges, open_for_read};
 #[derive(clap::Args)]
 #[group(id = "Impact")]
 pub(crate) struct Args {
+    /// File path or symbol to compute inbound impact for.
     pub(crate) target: String,
+    /// Maximum token budget for the response.
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Maximum traversal depth for inbound callers.
     #[arg(long, default_value_t = 3)]
     pub(crate) depth: usize,
     /// Keep only edges at or above a named rung on the resolution ladder:

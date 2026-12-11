@@ -6,10 +6,14 @@ use crate::output::{emit_edges, open_for_read};
 #[derive(clap::Args)]
 #[group(id = "Trace")]
 pub(crate) struct Args {
+    /// Starting symbol or file to trace from.
     pub(crate) from: String,
+    /// Optional destination symbol to find a path to.
     pub(crate) to: Option<String>,
+    /// Maximum token budget for the response.
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Maximum traversal depth.
     #[arg(long, default_value_t = 3)]
     pub(crate) depth: usize,
     /// Keep only edges at or above a named rung on the resolution ladder:
