@@ -199,6 +199,10 @@ pub struct RepoInventory {
     pub files_total: Option<usize>,
     /// Total failures; `unreadable` is a bounded sample of this many failures.
     pub unreadable_count: usize,
+    /// Verified, normalized package descriptions keyed by manifest directory
+    /// (`"."` for repository root, `"rust/devmap-analyze"` for
+    /// `rust/devmap-analyze/Cargo.toml`), read within [`MANIFEST_READ_CAP`].
+    pub package_descriptions: BTreeMap<String, String>,
 }
 
 impl RepoInventory {
@@ -225,6 +229,9 @@ impl RepoInventory {
 struct Markers {
     top_level: BTreeSet<String>,
     nested: BTreeSet<String>,
+    /// Repo-relative paths of `Cargo.toml`, `package.json`, and `pyproject.toml`
+    /// manifests discovered during the bounded walk, normalized with `/`.
+    manifest_paths: BTreeSet<String>,
     has_python_test: bool,
     truncated: bool,
     directories_visited: usize,
@@ -258,6 +265,10 @@ impl Markers {
         }
         if NESTED_MARKERS.contains(&name) {
             self.nested.insert(name.to_string());
+        }
+        if matches!(name, "Cargo.toml" | "package.json" | "pyproject.toml") {
+            let norm = relative.to_string_lossy().replace('\\', "/");
+            self.manifest_paths.insert(norm);
         }
         if !self.has_python_test && name.ends_with(".py") {
             self.has_python_test = devmap_extract::languages::is_test_path_with_fixtures(
@@ -733,6 +744,7 @@ pub fn scan(root: &Path) -> RepoInventory {
     let mut unreadable = markers.unreadable.clone();
     let package_managers = package_managers(&markers);
     let test_commands = test_commands(root, &markers, &mut refused, &mut unreadable);
+    let package_descriptions = package_descriptions(root, &markers);
     refused.sort();
     refused.dedup();
     let unreadable_count = markers.unreadable_count + unreadable.len() - markers.unreadable.len();
@@ -752,6 +764,136 @@ pub fn scan(root: &Path) -> RepoInventory {
         entries_examined: markers.entries_examined,
         files_total: markers.files_total,
         unreadable_count,
+        package_descriptions,
+    }
+}
+
+/// Extract bounded, normalized package descriptions from discovered
+/// `Cargo.toml`, `pyproject.toml`, and `package.json` manifests.
+///
+/// Each file is read under [`MANIFEST_READ_CAP`]; oversized, unreadable, or
+/// malformed manifests are skipped without failing the scan. When multiple
+/// manifests sit in the same directory, precedence is deterministic:
+/// `Cargo.toml` > `pyproject.toml` > `package.json`.
+fn package_descriptions(root: &Path, markers: &Markers) -> BTreeMap<String, String> {
+    let mut by_dir: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for rel in &markers.manifest_paths {
+        let dir = crate::artifacts::file_area(rel);
+        by_dir.entry(dir).or_default().push(rel.as_str());
+    }
+
+    let manifest_priority = |path: &str| -> u8 {
+        match path.rsplit('/').next().unwrap_or(path) {
+            "Cargo.toml" => 0,
+            "pyproject.toml" => 1,
+            "package.json" => 2,
+            _ => 3,
+        }
+    };
+
+    let mut descriptions: BTreeMap<String, String> = BTreeMap::new();
+    for (dir, mut paths) in by_dir {
+        paths.sort_by(|a, b| {
+            manifest_priority(a)
+                .cmp(&manifest_priority(b))
+                .then_with(|| a.cmp(b))
+        });
+        for rel in paths {
+            let full = root.join(rel);
+            let Ok(meta) = std::fs::metadata(&full) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MANIFEST_READ_CAP {
+                continue;
+            }
+            let Ok(text) = devmap_extract::read_source_with_limit(&full, MANIFEST_READ_CAP) else {
+                continue;
+            };
+            let raw = match rel.rsplit('/').next().unwrap_or(rel) {
+                "package.json" => parse_package_json_description(&text),
+                "Cargo.toml" => parse_toml_description(&text, &["package"]),
+                "pyproject.toml" => parse_toml_description(&text, &["project", "tool.poetry"]),
+                _ => None,
+            };
+            if let Some(raw_desc) = raw {
+                if let Some(clean) = devmap_extract::normalize_doc_sentence(
+                    &raw_desc,
+                    devmap_extract::DOC_SUMMARY_MAX_CHARS,
+                ) {
+                    descriptions.insert(dir, clean);
+                    break;
+                }
+            }
+        }
+    }
+    descriptions
+}
+
+fn parse_package_json_description(text: &str) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_str(text).ok()?;
+    doc.get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// Minimal deterministic reader for `description = "..."` / `'...'` inside
+/// named TOML tables (e.g. `[package]`, `[project]`, `[tool.poetry]`), avoiding
+/// any new crate dependency in `devmap-query`.
+fn parse_toml_description(document: &str, allowed_tables: &[&str]) -> Option<String> {
+    let mut current_table = String::new();
+    for line in document.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            if let Some(end) = trimmed.find(']') {
+                current_table = trimmed[1..end].trim().to_string();
+            }
+            continue;
+        }
+        if !allowed_tables.iter().any(|t| *t == current_table) {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "description" {
+            continue;
+        }
+        if let Some(parsed) = parse_toml_string_literal(value.trim()) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn parse_toml_string_literal(raw: &str) -> Option<String> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        // Basic TOML string: handle simple escape sequences until unescaped `"`.
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push(' '),
+                    Some('t') => out.push(' '),
+                    Some(other) => out.push(other),
+                    None => return None,
+                },
+                other => out.push(other),
+            }
+        }
+        None
+    } else if let Some(rest) = raw.strip_prefix('\'') {
+        // Literal TOML string: no escapes.
+        let end = rest.find('\'')?;
+        Some(rest[..end].to_string())
+    } else {
+        None
     }
 }
 
@@ -1059,6 +1201,55 @@ mod tests {
         }
         assert_eq!(markers.unreadable_count, 1000);
         assert_eq!(markers.unreadable.len(), ERROR_SAMPLE_CAP);
+    }
+
+    #[test]
+    fn scan_records_bounded_descriptions_from_cargo_package_and_pyproject() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-inventory-desc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("crates/core")).unwrap();
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(root.join("pypkg")).unwrap();
+
+        std::fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"core\"\ndescription = \"Graph analysis for [DevMap](https://example.com). Second sentence.\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("web/package.json"),
+            r#"{"name": "web", "description": "Interactive map UI."}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("pypkg/pyproject.toml"),
+            "[project]\nname = \"pypkg\"\ndescription = 'Python helpers for indexing.'\n",
+        )
+        .unwrap();
+
+        let inv = scan(&root);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            inv.package_descriptions
+                .get("crates/core")
+                .map(String::as_str),
+            Some("Graph analysis for DevMap.")
+        );
+        assert_eq!(
+            inv.package_descriptions.get("web").map(String::as_str),
+            Some("Interactive map UI.")
+        );
+        assert_eq!(
+            inv.package_descriptions.get("pypkg").map(String::as_str),
+            Some("Python helpers for indexing.")
+        );
     }
 }
 
