@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -462,15 +463,28 @@ func (c *Client) runCLIWithStdin(ctx context.Context, timeout time.Duration, std
 	stderr := &proc.CappedBuffer{Limit: errLimit}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
+	var returned atomic.Bool
+	runErr, timedOut := proc.RunBoundedWithCleanup(runCtx, func() error {
+		defer returned.Store(true)
+		return cmd.Run()
+	})
+	if timedOut {
+		if returned.Load() {
+			return nil, fmt.Errorf("devmap %s was cancelled or passed its %s deadline; the child was stopped and reaped: %w",
+				args[0], timeout, runCtx.Err())
+		}
+		return nil, fmt.Errorf("devmap %s did not return within %s and its child was not reaped within the cleanup wait (the process could not be started or reaped): %w",
+			args[0], timeout, runCtx.Err())
+	}
+	if runErr != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail == "" {
 			detail = strings.TrimSpace(stdout.String())
 		}
 		if detail != "" {
-			return nil, fmt.Errorf("devmap %s failed: %w: %s", args[0], err, detail)
+			return nil, fmt.Errorf("devmap %s failed: %w: %s", args[0], runErr, detail)
 		}
-		return nil, fmt.Errorf("devmap %s failed: %w", args[0], err)
+		return nil, fmt.Errorf("devmap %s failed: %w", args[0], runErr)
 	}
 	if stdout.Overflowed() {
 		return nil, fmt.Errorf("devmap %s failed: %w", args[0], errCapped)
