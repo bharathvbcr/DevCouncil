@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -432,6 +433,25 @@ func (n NeighborEntry) identified() bool { return n.Target != "" }
 
 type neighborsResult struct {
 	Neighbors []NeighborEntry `json:"neighbors"`
+}
+
+func (r neighborsResult) annotations() (string, string) {
+	var notes, incompletes []string
+	for _, entry := range r.Neighbors {
+		if entry.Callers.Note != "" {
+			notes = append(notes, fmt.Sprintf("%s (callers): %s", entry.Target, entry.Callers.Note))
+		}
+		if entry.Callees.Note != "" {
+			notes = append(notes, fmt.Sprintf("%s (callees): %s", entry.Target, entry.Callees.Note))
+		}
+		if entry.Callers.WalkIncomplete != "" {
+			incompletes = append(incompletes, fmt.Sprintf("%s (callers): %s", entry.Target, entry.Callers.WalkIncomplete))
+		}
+		if entry.Callees.WalkIncomplete != "" {
+			incompletes = append(incompletes, fmt.Sprintf("%s (callees): %s", entry.Target, entry.Callees.WalkIncomplete))
+		}
+	}
+	return strings.Join(notes, "; "), strings.Join(incompletes, "; ")
 }
 
 // Result wraps any answer with what the caller needs to judge it.
@@ -1139,6 +1159,15 @@ func runQuery[T any, W any](ctx context.Context, c *Client,
 	if status.Quarantined > 0 {
 		result.Degraded = append(result.Degraded,
 			fmt.Sprintf("%d file(s) are quarantined and are not represented", status.Quarantined))
+	}
+	if len(status.CoverageGaps) > 0 {
+		keys := make([]string, 0, len(status.CoverageGaps))
+		for k := range status.CoverageGaps {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		result.Degraded = append(result.Degraded,
+			fmt.Sprintf("index reports coverage gaps (%s)", strings.Join(keys, ", ")))
 	}
 	if hidden > 0 {
 		result.Degraded = append(result.Degraded,

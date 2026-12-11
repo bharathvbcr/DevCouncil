@@ -132,3 +132,140 @@ fn a_genuinely_absent_file_still_reports_nothing() {
         "an absent file is a complete comparison against nothing, not a failed one"
     );
 }
+
+#[test]
+fn blast_walk_and_preview_report_call_blind_start_files() {
+    let root = scratch("call-blind");
+    let tf_before = "variable \"region\" {\n  default = \"us-east-1\"\n}\n\nvariable \"env\" {\n  default = \"prod\"\n}\n";
+    let tf_after = "variable \"region\" {\n  default = \"us-east-1\"\n}\n";
+    std::fs::create_dir_all(root.join("infra")).unwrap();
+    std::fs::write(root.join("infra/main.tf"), tf_before).unwrap();
+    std::fs::write(root.join("mod.py"), MODULE).unwrap();
+
+    let extractions = vec![
+        extract_file("infra/main.tf", tf_before),
+        extract_file("mod.py", MODULE),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+
+    // 1. blast_walk (via affected_tests) must surface call-blind start file in walk_incomplete,
+    //    both when querying by qualified symbol and by path.
+    for target in ["infra/main.tf::variable.region", "infra/main.tf"] {
+        let affected = engine
+            .affected_tests(&[target.to_string()], 10_000, 0.0, 3)
+            .expect("affected_tests succeeds");
+        let walk_reason = affected
+            .tests
+            .walk_incomplete
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            walk_reason.contains("no call extractor"),
+            "expected call-blind walk_incomplete on blast_walk for {target}, got {walk_reason:?}"
+        );
+        let layer_reason = affected
+            .blast_radius
+            .layers
+            .walk_incomplete
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            layer_reason.contains("no call extractor"),
+            "expected call-blind walk_incomplete on blast_radius layers for {target}, got {layer_reason:?}"
+        );
+    }
+
+    // 2. preview on the call-blind file must populate broken_callers.walk_incomplete
+    //    and append the reason to degraded_reason.
+    let report = engine
+        .preview("infra/main.tf", tf_after, 10_000, 0.0)
+        .expect("preview succeeds");
+    let preview_walk = report
+        .broken_callers
+        .walk_incomplete
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        preview_walk.contains("no call extractor"),
+        "expected call-blind broken_callers.walk_incomplete, got {preview_walk:?}"
+    );
+    let preview_degraded = report.degraded_reason.as_deref().unwrap_or_default();
+    assert!(
+        preview_degraded.contains("no call extractor"),
+        "expected call-blind degraded_reason, got {preview_degraded:?}"
+    );
+}
+
+#[test]
+fn preview_reports_generation_analysis_coverage_gap() {
+    let root = scratch("analysis-gap");
+    std::fs::write(root.join("mod.py"), MODULE).unwrap();
+    let broken_py = "def broken():\n    pass\n";
+    std::fs::write(root.join("broken.py"), broken_py).unwrap();
+
+    // A second Python file whose parse failed forces AnalysisStatus::Partial in the same language family.
+    let mut broken_extraction = extract_file("broken.py", broken_py);
+    broken_extraction.parse_outcome = devmap_extract::model::ParseOutcome::Failed {
+        reason: "simulated parse failure".to_string(),
+    };
+    let extractions = vec![extract_file("mod.py", MODULE), broken_extraction];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    assert!(
+        matches!(
+            analysis.status,
+            devmap_analyze::model::AnalysisStatus::Partial { .. }
+        ),
+        "fixture must produce AnalysisStatus::Partial, got {:?}",
+        analysis.status
+    );
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+
+    let report = StoreQueryEngine::new(&store)
+        .preview("mod.py", EDIT_REMOVING_BETA, 10_000, 0.0)
+        .expect("preview succeeds");
+    let walk_reason = report
+        .broken_callers
+        .walk_incomplete
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        !walk_reason.is_empty(),
+        "expected non-empty broken_callers.walk_incomplete when generation has analysis coverage gaps"
+    );
+    let degraded = report.degraded_reason.as_deref().unwrap_or_default();
+    assert!(
+        !degraded.is_empty(),
+        "expected non-empty degraded_reason when generation has analysis coverage gaps"
+    );
+}

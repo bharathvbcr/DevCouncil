@@ -40,8 +40,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
-use dc_regress::{AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol};
-use devmap_query::model::Request;
+use dc_regress::{
+    AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol, WalkCompleteness,
+};
+use devmap_query::model::{Request, ResolutionAvailability};
 use devmap_query::{StackedStore, StoreQueryEngine};
 use devmap_store::Store;
 
@@ -301,6 +303,100 @@ fn fold_band(nodes: &[String], distance: u32, nearest: &mut HashMap<String, (Str
     }
 }
 
+/// Prefix emitted by `devmap_analyze::traversal::TraversalStop::reason`.
+const WALK_STOP_PREFIX: &str = "the walk did not complete: ";
+/// Suffix emitted by `devmap_analyze::traversal::TraversalStop::reason`.
+const WALK_STOP_SUFFIX: &str = "; the result is a lower bound, not the full blast radius";
+
+/// Fold a `devmap_query::model::Response::walk_incomplete` string into
+/// `WalkCompleteness`, keeping depth/node/start stop clauses under `capped`
+/// and routing graph coverage gaps (call-blind files, partial parses,
+/// unresolved attribution) to `graph_gaps`.
+fn record_walk_incomplete(completeness: &mut WalkCompleteness, reason: Option<&str>) {
+    let Some(reason) = reason.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if reason.starts_with(WALK_STOP_PREFIX) {
+        if let Some(end) = reason.find(WALK_STOP_SUFFIX) {
+            completeness.capped = true;
+            let rest = reason[end + WALK_STOP_SUFFIX.len()..].trim();
+            let rest = rest.strip_prefix(';').map(str::trim).unwrap_or(rest);
+            if !rest.is_empty() {
+                WalkCompleteness::push_unique(&mut completeness.graph_gaps, rest.to_string());
+            }
+            return;
+        }
+    }
+    WalkCompleteness::push_unique(&mut completeness.graph_gaps, reason.to_string());
+}
+
+fn record_resolution(completeness: &mut WalkCompleteness, resolution: &ResolutionAvailability) {
+    if let ResolutionAvailability::Unavailable { reason } = resolution {
+        WalkCompleteness::push_unique(&mut completeness.resolution_unavailable, reason.clone());
+    }
+}
+
+#[cfg(test)]
+mod completeness_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn cap_only_walk_incomplete_sets_capped_without_graph_gaps() {
+        let mut c = WalkCompleteness::complete();
+        record_walk_incomplete(
+            &mut c,
+            Some("the walk did not complete: stopped at depth 3; the result is a lower bound, not the full blast radius"),
+        );
+        assert!(c.capped);
+        assert!(c.graph_gaps.is_empty());
+        assert!(!c.has_coverage_gap());
+    }
+
+    #[test]
+    fn cap_plus_coverage_gap_populates_both_fields() {
+        let mut c = WalkCompleteness::complete();
+        record_walk_incomplete(
+            &mut c,
+            Some("the walk did not complete: stopped at depth 3; the result is a lower bound, not the full blast radius; main.tf (`terraform`) is in a language with no call extractor"),
+        );
+        assert!(c.capped);
+        assert_eq!(
+            c.graph_gaps,
+            vec!["main.tf (`terraform`) is in a language with no call extractor".to_string()]
+        );
+    }
+
+    #[test]
+    fn standalone_coverage_gap_does_not_set_capped() {
+        let mut c = WalkCompleteness::complete();
+        record_walk_incomplete(
+            &mut c,
+            Some("the analysis is partial: 1 file(s) failed to parse"),
+        );
+        assert!(!c.capped);
+        assert_eq!(
+            c.graph_gaps,
+            vec!["the analysis is partial: 1 file(s) failed to parse".to_string()]
+        );
+    }
+
+    #[test]
+    fn unavailable_resolution_is_recorded() {
+        let mut c = WalkCompleteness::complete();
+        record_resolution(
+            &mut c,
+            &ResolutionAvailability::Unavailable {
+                reason: "no target matched".to_string(),
+            },
+        );
+        assert!(!c.capped);
+        assert_eq!(
+            c.resolution_unavailable,
+            vec!["no target matched".to_string()]
+        );
+    }
+}
+
 impl CodeGraph for StoreGraph<'_> {
     fn blob_reader(&self) -> Option<&BlobReader> {
         Some(&self.blobs)
@@ -311,7 +407,7 @@ impl CodeGraph for StoreGraph<'_> {
         (symbols, self.basis_for(file))
     }
 
-    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
         // **Forward**, not inbound. This walked `impact_layered` first, which
         // is the wrong direction and produced a cone holding nothing but the
         // seed: impact answers "what breaks if I change this", and the
@@ -328,9 +424,25 @@ impl CodeGraph for StoreGraph<'_> {
             min_confidence: 0.0,
             max_depth: depth as usize,
         };
-        let Ok(traced) = engine.trace(request) else {
-            return (Vec::new(), true);
+        let traced = match engine.trace(request) {
+            Ok(traced) => traced,
+            Err(err) => {
+                return (
+                    Vec::new(),
+                    WalkCompleteness {
+                        resolution_unavailable: vec![format!("trace query failed: {err}")],
+                        ..WalkCompleteness::default()
+                    },
+                );
+            }
         };
+
+        let mut completeness = WalkCompleteness::complete();
+        if traced.truncated {
+            completeness.capped = true;
+        }
+        record_resolution(&mut completeness, &traced.resolution);
+        record_walk_incomplete(&mut completeness, traced.walk_incomplete.as_deref());
 
         // `trace` hands back an edge set, not bands, so the distances are
         // assigned here by breadth-first search from the seed. BFS rather than
@@ -372,12 +484,10 @@ impl CodeGraph for StoreGraph<'_> {
             }
         }
 
-        // A truncated edge set means the walk is a lower bound, and so is every
-        // suspect list built on it.
-        (entries, traced.truncated)
+        (entries, completeness)
     }
 
-    fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
         // **Inbound**, the opposite of `cone` above. A change breaks what
         // calls it; what it calls is unaffected by it. `impact_layered` is the
         // inbound walk and — unlike `trace` — it already bands by distance, so
@@ -385,11 +495,11 @@ impl CodeGraph for StoreGraph<'_> {
         // for the banding to drift from the one `explore` and `affected`
         // publish.
         if seeds.is_empty() {
-            return (Vec::new(), false);
+            return (Vec::new(), WalkCompleteness::complete());
         }
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, (String, u32)> = HashMap::new();
-        let mut incomplete = false;
+        let mut completeness = WalkCompleteness::complete();
 
         // One request per seed. `impact_layered` takes a single query, and a
         // seed set of hundreds is the normal case for a change — so the bands
@@ -402,17 +512,30 @@ impl CodeGraph for StoreGraph<'_> {
                 min_confidence: 0.0,
                 max_depth: depth as usize,
             };
-            let Ok(layered) = engine.impact_layered(request) else {
-                incomplete = true;
-                continue;
+            let layered = match engine.impact_layered(request) {
+                Ok(layered) => layered,
+                Err(err) => {
+                    WalkCompleteness::push_unique(
+                        &mut completeness.resolution_unavailable,
+                        format!("impact_layered query failed: {err}"),
+                    );
+                    continue;
+                }
             };
             // A target the walk could not resolve contributes nothing, and a
             // silent nothing is the failure this whole crate is built around.
-            if !layered.blast_radius.unmatched_targets.is_empty() {
-                incomplete = true;
+            for target in &layered.blast_radius.unmatched_targets {
+                WalkCompleteness::push_unique(&mut completeness.unmatched_targets, target.clone());
             }
+            record_resolution(&mut completeness, &layered.blast_radius.layers.resolution);
+            record_resolution(&mut completeness, &layered.edges.resolution);
+            record_walk_incomplete(
+                &mut completeness,
+                layered.blast_radius.layers.walk_incomplete.as_deref(),
+            );
+            record_walk_incomplete(&mut completeness, layered.edges.walk_incomplete.as_deref());
             if layered.blast_radius.layers.truncated || layered.edges.truncated {
-                incomplete = true;
+                completeness.capped = true;
             }
             for layer in &layered.blast_radius.layers.items {
                 // A band that was trimmed by the per-layer cap is a band
@@ -420,7 +543,7 @@ impl CodeGraph for StoreGraph<'_> {
                 // count is right there, so read it rather than trusting the
                 // list's length.
                 if layer.nodes_omitted > 0 {
-                    incomplete = true;
+                    completeness.capped = true;
                 }
                 fold_band(&layer.nodes, layer.depth as u32, &mut nearest);
             }
@@ -441,12 +564,16 @@ impl CodeGraph for StoreGraph<'_> {
                 .then(a.file_path.cmp(&b.file_path))
                 .then(a.qualified_name.cmp(&b.qualified_name))
         });
-        (entries, incomplete)
+        (entries, completeness)
     }
 
-    fn affected_tests(&self, seeds: &[String], depth: u32) -> (Vec<AffectedTestFile>, bool) {
+    fn affected_tests(
+        &self,
+        seeds: &[String],
+        depth: u32,
+    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
         if seeds.is_empty() {
-            return (Vec::new(), false);
+            return (Vec::new(), WalkCompleteness::complete());
         }
         // `affected_tests` refuses more than `MAX_NEIGHBOR_TARGETS` targets
         // outright rather than trimming, so a change touching more symbols
@@ -457,15 +584,36 @@ impl CodeGraph for StoreGraph<'_> {
         // seeds that did not fit, with nothing in the report to say so.
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, u32> = HashMap::new();
-        let mut incomplete = false;
+        let mut completeness = WalkCompleteness::complete();
 
         for chunk in seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
-            let Ok(report) = engine.affected_tests(chunk, TESTS_BUDGET, 0.0, depth as usize) else {
-                incomplete = true;
-                continue;
+            let report = match engine.affected_tests(chunk, TESTS_BUDGET, 0.0, depth as usize) {
+                Ok(report) => report,
+                Err(err) => {
+                    WalkCompleteness::push_unique(
+                        &mut completeness.resolution_unavailable,
+                        format!("affected_tests query failed: {err}"),
+                    );
+                    continue;
+                }
             };
+            for target in &report.blast_radius.unmatched_targets {
+                WalkCompleteness::push_unique(&mut completeness.unmatched_targets, target.clone());
+            }
+            record_resolution(&mut completeness, &report.tests.resolution);
+            record_resolution(&mut completeness, &report.blast_radius.layers.resolution);
+            record_walk_incomplete(&mut completeness, report.tests.walk_incomplete.as_deref());
+            record_walk_incomplete(
+                &mut completeness,
+                report.blast_radius.layers.walk_incomplete.as_deref(),
+            );
             if report.tests.truncated || report.blast_radius.layers.truncated {
-                incomplete = true;
+                completeness.capped = true;
+            }
+            for layer in &report.blast_radius.layers.items {
+                if layer.nodes_omitted > 0 {
+                    completeness.capped = true;
+                }
             }
             for test in &report.tests.items {
                 let distance = test.depth as u32;
@@ -481,7 +629,7 @@ impl CodeGraph for StoreGraph<'_> {
             .map(|(path, distance)| AffectedTestFile { path, distance })
             .collect();
         tests.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.path.cmp(&b.path)));
-        (tests, incomplete)
+        (tests, completeness)
     }
 
     fn resolve_symptom(&self, symptom: &str) -> Vec<String> {
@@ -812,8 +960,11 @@ mod tests {
             assert!(matches!(delta_basis, BlobIdentity::Worktree { .. }));
 
             // Cone from delta symptom reaches committed target_fn.
-            let (cone, incomplete) = graph.cone("src/delta_caller.rs::delta_symptom", 3);
-            assert!(!incomplete);
+            let (cone, completeness) = graph.cone("src/delta_caller.rs::delta_symptom", 3);
+            assert!(
+                completeness.is_complete(),
+                "unexpected completeness: {completeness:?}"
+            );
             assert!(
                 cone.iter()
                     .any(|e| e.qualified_name == "src/lib.rs::target_fn"),

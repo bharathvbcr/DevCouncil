@@ -94,6 +94,42 @@ func TestQualifyBlastContractTable(t *testing.T) {
 		t.Fatalf("unknown unavailable: err=%t degraded=%+v", qUnknown.Error, qUnknown.Degraded)
 	}
 
+	// 3b. Typed graph coverage gaps & resolution unavailable -> degraded (OutcomeError / exit 2),
+	//     while depth-only impact_incomplete remains in Notices.
+	for _, tc := range []struct {
+		kind     string
+		wantCode string
+	}{
+		{"graph_coverage_gap", BlastDegGraphCoverageGap},
+		{"graph_resolution_unavailable", BlastDegGraphResolutionUnavail},
+	} {
+		t.Run("unavailable_"+tc.kind, func(t *testing.T) {
+			bGap := cleanBlast()
+			bGap.Complete = false
+			bGap.Unavailable = []devmap.BlastUnavailable{
+				{Kind: "impact_incomplete", Depth: &depth, Reached: &reached},
+				{Kind: tc.kind, Raw: []byte(`{"kind":"` + tc.kind + `","reason":"SECRET_SYMBOL_NAME_DO_NOT_LEAK"}`)},
+			}
+			qGap := QualifyBlast(bGap, nil, testHead)
+			if qGap.Error || len(qGap.Degraded) != 1 || qGap.Degraded[0].Code != tc.wantCode {
+				t.Fatalf("kind %s: err=%t degraded=%+v", tc.kind, qGap.Error, qGap.Degraded)
+			}
+			if len(qGap.Notices) != 1 || qGap.Notices[0].Code != BlastNoticeImpactIncomplete {
+				t.Fatalf("kind %s: expected impact_incomplete in Notices, got %+v", tc.kind, qGap.Notices)
+			}
+			if strings.Contains(qGap.Degraded[0].Message, "SECRET_SYMBOL_NAME_DO_NOT_LEAK") {
+				t.Fatalf("kind %s: leaked raw reason in degraded message: %+v", tc.kind, qGap.Degraded[0])
+			}
+			rep := Evaluate(EvalInput{
+				Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+				Range: cleanRange(), Blast: bGap,
+			})
+			if rep.Outcome != OutcomeError || rep.ExitCode != ExitError {
+				t.Fatalf("kind %s: Evaluate outcome=%q exit=%d, want %q / %d", tc.kind, rep.Outcome, rep.ExitCode, OutcomeError, ExitError)
+			}
+		})
+	}
+
 	// 4. Error cases: blastErr, head mismatch, unattributed disagreement, invalid path.
 	if q := QualifyBlast(nil, errors.New("decode failed"), testHead); !q.Error || q.ErrorCode != BlastErrUnavailable {
 		t.Fatalf("blastErr: %+v", q)

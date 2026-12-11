@@ -33,6 +33,9 @@ type UnifiedSearchResult struct {
 	Total       int            `json:"total"`
 	Shown       int            `json:"shown"`
 	Truncated   bool           `json:"truncated"`
+	Stale       bool           `json:"stale,omitempty"`
+	Degraded    []string       `json:"degraded,omitempty"`
+	Note        string         `json:"note,omitempty"`
 	Matches     []UnifiedMatch `json:"matches"`
 	Error       string         `json:"error,omitempty"`
 }
@@ -207,6 +210,9 @@ func routeDevmapSymbol(ctx context.Context, root, query string, maxResults int) 
 		Total:       len(matches) + rawRes.Hidden,
 		Shown:       len(matches),
 		Truncated:   rawRes.Hidden > 0,
+		Stale:       rawRes.Stale,
+		Degraded:    rawRes.Degraded,
+		Note:        rawRes.Note,
 		Matches:     matches,
 	}, nil
 }
@@ -244,6 +250,9 @@ func routeDevmapAst(ctx context.Context, root, query string, maxResults int) (Un
 		Total:       len(matches) + rawRes.Hidden,
 		Shown:       len(matches),
 		Truncated:   rawRes.Hidden > 0,
+		Stale:       rawRes.Stale,
+		Degraded:    rawRes.Degraded,
+		Note:        rawRes.Note,
 		Matches:     matches,
 	}, nil
 }

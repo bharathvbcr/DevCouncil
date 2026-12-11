@@ -67,14 +67,25 @@ impl CodeGraph for FakeGraph {
             self.basis.clone().unwrap_or(BlobIdentity::Unknown),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+        (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn impacted(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::WalkCompleteness) {
+        (Vec::new(), dc_regress::WalkCompleteness::complete())
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (self.tests.clone(), self.tests_incomplete)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, dc_regress::WalkCompleteness) {
+        (
+            self.tests.clone(),
+            dc_regress::WalkCompleteness::from_capped(self.tests_incomplete),
+        )
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()

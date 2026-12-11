@@ -15,12 +15,14 @@ const (
 	BlastErrUnattributedMismatch = "blast_unattributed_mismatch"
 	BlastErrInvalidPath          = "blast_invalid_path"
 
-	BlastDegFileNotIndexed     = "blast_file_not_indexed"
-	BlastDegBasisMismatch      = "blast_basis_mismatch"
-	BlastDegContentUnavailable = "blast_content_unavailable"
-	BlastDegBeyondEndOfFile    = "blast_beyond_end_of_file"
-	BlastDegUnknownUnavailable = "blast_unknown_unavailable"
-	BlastDegUnknownUnattrib    = "blast_unknown_unattributed"
+	BlastDegFileNotIndexed           = "blast_file_not_indexed"
+	BlastDegBasisMismatch            = "blast_basis_mismatch"
+	BlastDegContentUnavailable       = "blast_content_unavailable"
+	BlastDegBeyondEndOfFile          = "blast_beyond_end_of_file"
+	BlastDegGraphCoverageGap         = "blast_graph_coverage_gap"
+	BlastDegGraphResolutionUnavail   = "blast_graph_resolution_unavailable"
+	BlastDegUnknownUnavailable       = "blast_unknown_unavailable"
+	BlastDegUnknownUnattrib          = "blast_unknown_unattributed"
 
 	BlastNoticeImpactIncomplete   = "blast_impact_incomplete"
 	BlastNoticeTestsIncomplete    = "blast_affected_tests_incomplete"
@@ -131,6 +133,16 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 			q.Notices = append(q.Notices, NoticeItem{
 				Code:    BlastNoticeOwnersUnavailable,
 				Message: "Code ownership data unavailable; not required for PR gate.",
+			})
+		case "graph_coverage_gap":
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegGraphCoverageGap,
+				Message: "Code graph has coverage gaps affecting this change; blast analysis is incomplete.",
+			})
+		case "graph_resolution_unavailable":
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegGraphResolutionUnavail,
+				Message: "Code graph resolution was unavailable for part of the blast walk; blast analysis is incomplete.",
 			})
 		case "change_unattributed":
 			// Resolved per-entry via blast.Unattributed below.

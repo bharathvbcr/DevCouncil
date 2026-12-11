@@ -231,6 +231,13 @@ pub enum Unavailable {
     ImpactIncomplete { depth: u32, reached: usize },
     /// The affected-test walk was trimmed, so the test list is a lower bound.
     AffectedTestsIncomplete { found: usize },
+    /// The code graph has a coverage gap (e.g. call-blind file, partial parse,
+    /// unresolved attribution, or unmatched walk target) affecting the walk,
+    /// so the result is a lower bound rather than a complete answer.
+    GraphCoverageGap { reason: String },
+    /// Code graph resolution was unavailable for part or all of the walk, so
+    /// the result cannot establish completeness.
+    GraphResolutionUnavailable { reason: String },
     /// Recent owners of the changed paths could not be read — git missing,
     /// not a repository, a deadline, a commit cap, or an empty author. The
     /// owners list is then a lower bound (possibly empty), never evidence that
@@ -323,6 +330,12 @@ impl Unavailable {
                 "the affected-test walk was trimmed at {found} test file(s); the test list is \
                  a lower bound"
             ),
+            Unavailable::GraphCoverageGap { reason } => {
+                format!("the code graph has a coverage gap: {reason}; the report is a lower bound")
+            }
+            Unavailable::GraphResolutionUnavailable { reason } => format!(
+                "code graph resolution was unavailable: {reason}; the report is a lower bound"
+            ),
             Unavailable::OwnersUnavailable { reason } => {
                 format!("owners of the changed paths could not be fully read: {reason}")
             }
@@ -352,6 +365,84 @@ pub struct GraphSymbol {
     /// generations whose signatures agree had the same body, whatever moved
     /// around it — which is what separates a real edit from a reformat.
     pub body_exact: Option<i64>,
+}
+
+/// Structured completeness verdict for a [`CodeGraph`] walk.
+///
+/// Separates expected traversal/budget caps from graph coverage gaps,
+/// unmatched targets, and unavailable resolution so callers can route depth
+/// caps to non-blocking notices while failing closed on coverage gaps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalkCompleteness {
+    /// Walk stopped at a depth, node, or presentation budget/trim cap.
+    pub capped: bool,
+    /// Graph coverage gap reasons (e.g. call-blind files, partial parse,
+    /// unresolved attribution).
+    pub graph_gaps: Vec<String>,
+    /// Target symbols or paths that matched no node in the graph.
+    pub unmatched_targets: Vec<String>,
+    /// Reasons graph resolution or query execution was unavailable.
+    pub resolution_unavailable: Vec<String>,
+}
+
+impl WalkCompleteness {
+    /// A complete walk with no caps, coverage gaps, or resolution failures.
+    pub fn complete() -> Self {
+        Self::default()
+    }
+
+    /// A walk that stopped only because of a depth, node, or budget cap.
+    pub fn capped() -> Self {
+        Self {
+            capped: true,
+            ..Self::default()
+        }
+    }
+
+    /// Convenience constructor for a cap-only boolean flag.
+    pub fn from_capped(capped: bool) -> Self {
+        Self {
+            capped,
+            ..Self::default()
+        }
+    }
+
+    /// True when the walk hit neither a cap nor any coverage or resolution gap.
+    pub fn is_complete(&self) -> bool {
+        !self.capped
+            && self.graph_gaps.is_empty()
+            && self.unmatched_targets.is_empty()
+            && self.resolution_unavailable.is_empty()
+    }
+
+    /// True when the walk encountered a coverage gap, unmatched target, or
+    /// unavailable resolution (as distinct from a pure depth/budget cap).
+    pub fn has_coverage_gap(&self) -> bool {
+        !self.graph_gaps.is_empty()
+            || !self.unmatched_targets.is_empty()
+            || !self.resolution_unavailable.is_empty()
+    }
+
+    /// Push a unique non-empty string into `dst`, preserving insertion order.
+    pub fn push_unique(dst: &mut Vec<String>, value: String) {
+        if !value.is_empty() && !dst.contains(&value) {
+            dst.push(value);
+        }
+    }
+
+    /// Merge another walk's completeness signals into `self`.
+    pub fn merge(&mut self, other: WalkCompleteness) {
+        self.capped |= other.capped;
+        for gap in other.graph_gaps {
+            Self::push_unique(&mut self.graph_gaps, gap);
+        }
+        for target in other.unmatched_targets {
+            Self::push_unique(&mut self.unmatched_targets, target);
+        }
+        for reason in other.resolution_unavailable {
+            Self::push_unique(&mut self.resolution_unavailable, reason);
+        }
+    }
 }
 
 /// What this crate needs from a code graph, and nothing more.
@@ -388,9 +479,9 @@ pub trait CodeGraph {
     /// purpose: it returns the symptom alone and the report reads as "no
     /// commit touched anything relevant".
     ///
-    /// The returned flag is `true` when the walk was stopped by a cap — a
-    /// lower bound, not a complete answer.
-    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, bool);
+    /// The returned [`WalkCompleteness`] distinguishes depth/budget caps from
+    /// graph coverage gaps, unmatched targets, and unavailable resolution.
+    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, WalkCompleteness);
 
     /// Symbols that can reach `seeds`, walking **inbound** call edges to
     /// `depth` — everything that would be affected if the seeds changed.
@@ -405,14 +496,14 @@ pub trait CodeGraph {
     /// each with its direction in its contract, cannot be passed the wrong
     /// way round.
     ///
-    /// Seeds are included at distance zero. The returned flag is `true` when
-    /// the walk was stopped by a cap or a budget, which makes the answer a
-    /// lower bound.
+    /// Seeds are included at distance zero. The returned [`WalkCompleteness`]
+    /// distinguishes depth/budget caps from graph coverage gaps, unmatched
+    /// targets, and unavailable resolution.
     ///
     /// Required rather than defaulted: a default returning an empty list would
     /// let a graph that cannot answer this produce a report that reads exactly
     /// like a change affecting nothing.
-    fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, bool);
+    fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, WalkCompleteness);
 
     /// Test files reachable from `seeds` through the same **inbound** walk.
     ///
@@ -421,8 +512,13 @@ pub trait CodeGraph {
     /// its own budget to it, and re-deriving the list from a budget-trimmed
     /// symbol set would silently drop the tests whose band the budget cut.
     ///
-    /// The returned flag is `true` when the list is a lower bound.
-    fn affected_tests(&self, seeds: &[String], depth: u32) -> (Vec<blast::AffectedTestFile>, bool);
+    /// The returned [`WalkCompleteness`] distinguishes budget/trim caps from
+    /// graph coverage gaps, unmatched targets, and unavailable resolution.
+    fn affected_tests(
+        &self,
+        seeds: &[String],
+        depth: u32,
+    ) -> (Vec<blast::AffectedTestFile>, WalkCompleteness);
 
     /// The reader this graph resolves its spans' basis through, if it has
     /// one. An analysis handed a graph that reads the same repository through

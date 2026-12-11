@@ -1370,6 +1370,7 @@ pub struct WalCheckpointResult {
 #[derive(Debug, Clone)]
 pub struct CallersPage {
     pub generation: u32,
+    pub analysis: Option<AnalysisDisclosure>,
     /// Callers at or above the requested floor.
     pub callers: Vec<StoredEdge>,
     /// Callers at floor 0.0 — the denominator the floor is measured against.

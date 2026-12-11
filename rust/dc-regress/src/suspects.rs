@@ -136,10 +136,10 @@ pub fn suspects_bounded<G: CodeGraph>(
     //    qualified name, keeping the *shortest* distance — a symbol reachable
     //    from two targets is as close as its closest route.
     let mut cone: BTreeMap<String, (String, u32)> = BTreeMap::new();
-    let mut cone_incomplete = false;
+    let mut cone_completeness = crate::WalkCompleteness::complete();
     for target in &targets {
-        let (entries, incomplete) = graph.cone(target, depth);
-        cone_incomplete |= incomplete;
+        let (entries, completeness) = graph.cone(target, depth);
+        cone_completeness.merge(completeness);
         for entry in entries {
             cone.entry(entry.qualified_name)
                 .and_modify(|held| {
@@ -163,10 +163,25 @@ pub fn suspects_bounded<G: CodeGraph>(
             }],
         );
     }
-    if cone_incomplete {
+    if cone_completeness.capped {
         unavailable.push(Unavailable::ConeIncomplete {
             depth,
             reached: cone.len(),
+        });
+    }
+    if !cone_completeness.resolution_unavailable.is_empty() {
+        unavailable.push(Unavailable::GraphResolutionUnavailable {
+            reason: cone_completeness.resolution_unavailable.join("; "),
+        });
+    }
+    let mut cone_coverage_reasons = cone_completeness.graph_gaps;
+    if !cone_completeness.unmatched_targets.is_empty() {
+        let count = cone_completeness.unmatched_targets.len();
+        cone_coverage_reasons.push(format!("{count} walk target(s) matched no indexed symbol"));
+    }
+    if !cone_coverage_reasons.is_empty() {
+        unavailable.push(Unavailable::GraphCoverageGap {
+            reason: cone_coverage_reasons.join("; "),
         });
     }
     let cone_size = cone.len();
