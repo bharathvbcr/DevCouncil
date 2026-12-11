@@ -154,4 +154,5 @@ type Report struct {
 	Notices           []NoticeItem       `json:"notices"`
 	SensitivePaths    []string           `json:"sensitive_paths"`
 	DependencyPaths   []string           `json:"dependency_paths"`
+	UnscannedPaths    []string           `json:"unscanned_paths,omitempty"`
 }

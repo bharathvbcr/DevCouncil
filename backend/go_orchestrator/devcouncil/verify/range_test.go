@@ -377,3 +377,112 @@ func TestRunRangeDegradedCases(t *testing.T) {
 		t.Fatalf("non-AST language: status=%q passed=%t na=%t", res.Status, res.Passed, res.StubASTNotApplicable)
 	}
 }
+
+func TestCollectRangeStateAndRunRangeBudgetedPriority(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake requires unix")
+	}
+
+	dir, gitRun := initTestRepo(t)
+	writeFile(t, dir, ".gitattributes", "hidden.txt -diff\n")
+	writeFile(t, dir, ".github/workflows/ci.yml", "name: ci\n")
+	writeFile(t, dir, "hidden.txt", "initial\n")
+	writeFile(t, dir, "app.go", "package main\nfunc main() {}\n")
+	writeFile(t, dir, "fixtures/huge.json", "{}\n")
+	gitRun("add", ".")
+	gitRun("commit", "-m", "base")
+	baseSHA := gitRun("rev-parse", "HEAD")
+
+	// Modify sensitive workflow (with a secret marker), binary-suppressed file,
+	// source file, and a large fixture file that exceeds our test diffLimit.
+	writeFile(t, dir, ".github/workflows/ci.yml", "name: ci\nenv:\n  SECRET_TOKEN: SENTINEL_WORKFLOW_SECRET\n")
+	writeFile(t, dir, "hidden.txt", "updated secret text\n")
+	writeFile(t, dir, "app.go", "package main\nfunc main() { println(1) }\n")
+	writeFile(t, dir, "fixtures/huge.json", strings.Repeat("{\"k\":\"value\"}\n", 1000))
+	gitRun("add", ".")
+	gitRun("commit", "-m", "oversized pr")
+	headSHA := gitRun("rev-parse", "HEAD")
+
+	// Use a 4 KiB limit so the 14 KiB fixture triggers budgeted fallback while
+	// sensitive + binary-suppressed + app.go all fit cleanly.
+	state, err := collectRangeStateWithLimit(context.Background(), dir, baseSHA, headSHA, 4096)
+	if err != nil {
+		t.Fatalf("collectRangeStateWithLimit: %v", err)
+	}
+	if !state.DiffTooLarge {
+		t.Fatalf("expected DiffTooLarge=true")
+	}
+	if !strings.Contains(state.Diff, ".github/workflows/ci.yml") || !strings.Contains(state.Diff, "SENTINEL_WORKFLOW_SECRET") {
+		t.Fatalf("expected .github/workflows/ci.yml diff in priority budget, got:\n%s", state.Diff)
+	}
+	if !strings.Contains(state.Diff, "hidden.txt") || !strings.Contains(state.Diff, "updated secret text") {
+		t.Fatalf("expected binary-suppressed hidden.txt diff in priority budget, got:\n%s", state.Diff)
+	}
+	if !strings.Contains(state.Diff, "app.go") {
+		t.Fatalf("expected app.go in priority budget, got:\n%s", state.Diff)
+	}
+	if strings.Contains(state.Diff, "fixtures/huge.json") {
+		t.Fatalf("expected fixtures/huge.json to be excluded from budget")
+	}
+	if len(state.UnscannedPaths) != 1 || state.UnscannedPaths[0] != "fixtures/huge.json" {
+		t.Fatalf("UnscannedPaths = %v, want [fixtures/huge.json]", state.UnscannedPaths)
+	}
+
+	// Build a fake dcverify that inspects stdin diff for SENTINEL_WORKFLOW_SECRET.
+	bin := filepath.Join(t.TempDir(), "fake-dcverify-secret")
+	script := `#!/bin/sh
+if grep -q "SENTINEL_WORKFLOW_SECRET"; then
+  printf '%s\n' '{"ok":true,"files":3,"in_scope":[],"orphans":[".github/workflows/ci.yml","hidden.txt","app.go"],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":".github/workflows/ci.yml","line":3,"evidence":"SECRET_TOKEN=[REDACTED]","message":"credential detected"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":3,"substantive_lines":3,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":1,"substantive_lines":1}]}}'
+else
+  printf '%s\n' '{"ok":true,"files":3,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":1,"substantive_lines":1}]}}'
+fi
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := dcverify.New(bin, t.TempDir())
+	client.Timeout = 5 * time.Second
+
+	// 1. With a blocking secret in .github/workflows/ci.yml: RunRange runs dcverify,
+	// emits the blocking finding, keeps DegradedDiffTooLarge with unscanned count,
+	// and returns Status="blocked", Passed=false.
+	res := RunRange(context.Background(), RangeInput{
+		Root:     dir,
+		BaseSHA:  baseSHA,
+		HeadSHA:  headSHA,
+		GateMode: "enforce",
+		State:    state,
+		Rigor:    client,
+	})
+	if res.Status != "blocked" || res.Passed {
+		t.Fatalf("expected blocked/not passed on budgeted secret finding, got status=%q passed=%t", res.Status, res.Passed)
+	}
+	if res.BlockingGapCount != 1 {
+		t.Fatalf("BlockingGapCount = %d, want 1; gaps=%+v", res.BlockingGapCount, res.Gaps)
+	}
+	foundDiffTooLarge := false
+	for _, d := range res.Degraded {
+		if d.Code == DegradedDiffTooLarge && d.Detail == "unscanned_paths=1" {
+			foundDiffTooLarge = true
+		}
+	}
+	if !foundDiffTooLarge {
+		t.Fatalf("expected DegradedDiffTooLarge with detail unscanned_paths=1, got %+v", res.Degraded)
+	}
+	if len(res.UnscannedPaths) != 1 || res.UnscannedPaths[0] != "fixtures/huge.json" {
+		t.Fatalf("res.UnscannedPaths = %v, want [fixtures/huge.json]", res.UnscannedPaths)
+	}
+
+	// 2. With zero findings on a partial scan: RunRange still NEVER returns verified.
+	cleanRes := RunRange(context.Background(), RangeInput{
+		Root:     dir,
+		BaseSHA:  baseSHA,
+		HeadSHA:  headSHA,
+		GateMode: "enforce",
+		State:    state,
+		Rigor:    fakeDCVerify(t, cleanDCVerifyJSON),
+	})
+	if cleanRes.Status != "degraded" || cleanRes.Passed {
+		t.Fatalf("expected degraded/not passed when zero findings in partial scan, got status=%q passed=%t", cleanRes.Status, cleanRes.Passed)
+	}
+}
