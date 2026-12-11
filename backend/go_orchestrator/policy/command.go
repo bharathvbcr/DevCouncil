@@ -323,6 +323,13 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		if reason := harnessOnlyViolation(command); reason != "" {
 			return g.noteHardRules(deny(RuleCommandHarnessOnly, reason, normalized, taskID))
 		}
+		// Remote pull-request mutations (`gh pr merge|close|ready|reopen` and
+		// mutating `gh api` PR endpoints). Hard and ahead of the allowlists so
+		// default dev/host postures never demote them. See
+		// RuleCommandRemotePrMutation.
+		if reason := remotePrMutationViolation(command); reason != "" {
+			return g.noteHardRules(deny(RuleCommandRemotePrMutation, reason, normalized, taskID))
+		}
 	}
 
 	var f clauseFindings

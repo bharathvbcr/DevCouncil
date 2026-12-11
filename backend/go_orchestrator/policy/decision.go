@@ -178,6 +178,13 @@ const (
 	// nothing a grant could be scoped to.
 	RulePathEngineUnavailable    RuleID = "path.engine_unavailable"
 	RuleCommandEngineUnavailable RuleID = "command.engine_unavailable"
+
+	// RuleCommandRemotePrMutation refuses commands that mutate remote pull
+	// requests (`gh pr merge`, `gh pr close`, `gh pr ready`, `gh pr reopen`,
+	// and mutating `gh api` PR endpoints). Hard, because remote PR mutations
+	// publish irreversible state outside the local checkout and must never be
+	// silently demoted under default dev or host postures.
+	RuleCommandRemotePrMutation RuleID = "command.remote_pr_mutation"
 )
 
 // severities is the authoritative classification. A rule absent from this map
@@ -220,6 +227,7 @@ var severities = map[RuleID]Severity{
 	RuleCommandOperandUnverifiable: Hard,
 	RulePathEngineUnavailable:      Hard,
 	RuleCommandEngineUnavailable:   Hard,
+	RuleCommandRemotePrMutation:    Hard,
 }
 
 // Subject says what a rule's Target names: a path on disk, or a shell command.
@@ -282,6 +290,7 @@ var subjects = map[RuleID]Subject{
 
 	RulePathEngineUnavailable:    SubjectPath,
 	RuleCommandEngineUnavailable: SubjectCommand,
+	RuleCommandRemotePrMutation:  SubjectCommand,
 }
 
 // SubjectOf returns what a rule's Target names.
