@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+use devmap_mcp_contract::status::{GITFILE_READ_CAP, HEAD_READ_CAP};
 use devmap_query::{
     bounded_reason, Request, StoreQueryEngine, MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH,
 };
@@ -742,7 +744,8 @@ fn default_explore_budget() -> u32 {
 /// A published `maximum` that disagrees with the value enforced here is the
 /// failure the schema checker exists to prevent, one level up: a client-side
 /// validator would accept a call this server refuses.
-pub const MAX_EXPLORE_LIMIT: usize = 100;
+/// Most definitions one `explore` call may expand. Shared with `devmap-mcp-contract`.
+pub use devmap_mcp_contract::MAX_EXPLORE_LIMIT;
 
 #[derive(Debug, Serialize)]
 struct ErrorBody {
@@ -912,17 +915,10 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
     // beside bands that were not — one answer whose halves describe different
     // graphs, and nothing in it saying so.
     if let IpcCommand::Impact {
-        layers: true,
-        min_rung: Some(_),
-        ..
+        layers, min_rung, ..
     } = &request.command
     {
-        return Err(
-            "impact cannot take both layers and min_rung: the distance bands are walked \
-             without a rung floor, so the two halves of the answer would describe \
-             different graphs"
-                .to_string(),
-        );
+        devmap_mcp_contract::validate_impact_args(*layers, min_rung.as_deref())?;
     }
 
     let (text, budget, depth, min_confidence) = match &request.command {
@@ -1239,114 +1235,15 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
 /// RA3 also requires the store to verify current source bytes and analyzer
 /// payload identity. Missing evidence is a degraded reason, never freshness.
 /// One owner keeps CLI and daemon status on the same contract.
-pub fn index_is_fresh(status: &StoreStatus) -> bool {
-    status.is_fresh()
-}
-
-/// Why the index is not current, when it is not.
-///
-/// The store's own `degraded_reason` first — it knows about quarantined paths
-/// and schema trouble. The empty case is added here rather than there because
-/// from the store's side a generation-less store is not damaged, merely empty;
-/// it is only the *freshness* claim that an empty store falsifies. Returning
-/// `None` while `index_is_fresh` is false would leave a caller told the index
-/// is stale with no way to find out why, which is the same defect one step on.
-/// The three coverage-gap listings, in the shape every `status` surface
-/// renders them.
-///
-/// One owner because `devmap status` and the daemon's IPC `status` are two
-/// separate JSON literals over the same `StoreStatus`, and a list added to one
-/// and not the other is a health check that answers differently depending on
-/// whether a daemon happens to be running. Each entry carries `{shown, total,
-/// truncated}` beside its paths: the lists are capped at
-/// `devmap_store::COVERAGE_GAP_SAMPLE`, and a capped list that does not say so
-/// reads exactly like a complete one.
-pub fn coverage_gaps_json(status: &StoreStatus) -> serde_json::Value {
-    let sample = |gap: &devmap_store::CoverageGapSample| {
-        json!({
-            "total": gap.total,
-            "shown": gap.shown.len(),
-            "truncated": gap.truncated(),
-            "paths": gap.shown.iter().map(|row| json!({
-                "path": row.path,
-                "reason": row.reason,
-            })).collect::<Vec<_>>(),
-        })
-    };
-    let over_limit = {
-        let gap = &status.coverage_gaps.over_limit;
-        json!({
-            "total": gap.total,
-            "shown": gap.shown.len(),
-            "truncated": gap.truncated(),
-            "paths": gap.shown.iter().map(|row| {
-                let sizes = devmap_extract::DiscoverySkipReason::parse_over_limit(&row.reason);
-                json!({
-                    "path": row.path,
-                    "reason": row.reason,
-                    "bytes": sizes.map(|(bytes, _)| bytes),
-                    "limit": sizes.map(|(_, limit)| limit),
-                })
-            }).collect::<Vec<_>>(),
-        })
-    };
-    json!({
-        "discovery_refused": sample(&status.coverage_gaps.discovery_refused),
-        "parse_failed": sample(&status.coverage_gaps.parse_failed),
-        "pattern_recovered": sample(&status.coverage_gaps.pattern_recovered),
-        // Not failures: the grammar succeeded and this build has no extractor
-        // for the language. Reported alongside the three failure kinds because
-        // a reader deciding whether to act on a finding needs to know which
-        // kind of blindness produced it — a transient hole a re-index may fill,
-        // or a permanent one no re-run will.
-        "call_blind": sample(&status.coverage_gaps.call_blind),
-        "import_blind": sample(&status.coverage_gaps.import_blind),
-        // Also not a failure, and the only kind here the extractor chose. A
-        // minified bundle contributes no edges because nobody asked it to; the
-        // path is listed so that absence is a stated decision rather than an
-        // empty answer indistinguishable from a file with no dependencies.
-        "not_parsed": sample(&status.coverage_gaps.not_parsed),
-        // Read by a grammar, with ERROR/MISSING nodes: the reason names the
-        // byte ranges lost, because error recovery can swallow everything
-        // after the fault and "parsed" alone hid that.
-        "partial_parse": sample(&status.coverage_gaps.partial_parse),
-        // Not a file: a resolution budget that was exceeded and degraded some
-        // candidate lists instead of refusing the build. One row per budget,
-        // the reason says what was capped and by how much.
-        "resolution_budget": sample(&status.coverage_gaps.resolution_budget),
-        // Skipped for size: never retried, never a refusal, and listed with
-        // the two numbers that explain it. A row whose stored wording does
-        // not parse carries `null` for both rather than an invented zero.
-        "over_limit": over_limit,
-        // Excluded by `PathPolicy` (built-in untracked directory exclusions or
-        // `DEVMAP_INDEX_EXCLUDES`): visible in status rather than silently skipped.
-        "excluded_by_policy": sample(&status.coverage_gaps.excluded_by_policy),
-    })
-}
-
-/// A source delta as both `status` surfaces render it.
-///
-/// One owner, like [`coverage_gaps_json`]: the CLI and the daemon each spelled
-/// this object out, and a field added to one would have left the other
-/// describing the same tree differently. `over_limit` is apart from `removed`
-/// because a file that grew past the size limit is not a deletion.
-pub fn source_delta_json(delta: &devmap_store::SourceTreeDelta) -> serde_json::Value {
-    json!({
-        "added": delta.added,
-        "changed": delta.changed,
-        "removed": delta.removed,
-        "skipped_over_limit": delta.over_limit,
-        "sample_paths": delta.sample_paths,
-    })
-}
+pub use devmap_mcp_contract::{
+    analysis_degraded_clause, budget_degraded_clause, coverage_gaps_json,
+    freshness_degraded_reason, head_degraded_clause, index_is_fresh, source_delta_json,
+    store_degraded_reason,
+};
 
 /// The head a build or drain stamps when `git rev-parse HEAD` cannot be read.
 /// Owned by `devmap_store`, which every writer and status surface shares.
 pub use devmap_store::UNAVAILABLE_HEAD;
-
-pub fn freshness_degraded_reason(status: &StoreStatus) -> Option<String> {
-    status.freshness_reason()
-}
 
 /// Whether a *daemon* may call its index fresh.
 ///
@@ -1358,231 +1255,6 @@ pub fn freshness_degraded_reason(status: &StoreStatus) -> Option<String> {
 /// refused.
 pub fn daemon_index_is_fresh(status: &StoreStatus, unapplied: &UnappliedEdits) -> bool {
     index_is_fresh(status) && unapplied.is_empty()
-}
-
-/// `kind` alone when `reason` is empty, else `kind: reason`.
-fn kind_clause(kind: &str, reason: &str) -> String {
-    if reason.is_empty() {
-        kind.to_owned()
-    } else {
-        format!("{kind}: {}", bounded_reason(reason))
-    }
-}
-
-/// The analysis clause of a degraded reason: the latest generation's own
-/// `Partial`/`Timeout` status, spelled `partial: ...` / `timeout: ...`.
-///
-/// `freshness_degraded_reason` describes the *index* and says nothing about a
-/// generation built from a corpus the extractor could not read in full. The CLI
-/// and the daemon both answer from here so a partial corpus cannot read
-/// `degraded_reason: null` on one surface and a sentence on the other.
-pub fn analysis_degraded_clause(store: &Store) -> anyhow::Result<Option<String>> {
-    Ok(match store.latest_analysis_status()? {
-        Some(devmap_analyze::model::AnalysisStatus::Ok) | None => None,
-        Some(devmap_analyze::model::AnalysisStatus::Partial { reason }) => {
-            Some(kind_clause("partial", &reason))
-        }
-        Some(devmap_analyze::model::AnalysisStatus::Timeout { reason }) => {
-            Some(kind_clause("timeout", &reason))
-        }
-    })
-}
-
-/// The clause for files still refused for the wall-clock parse budget after the
-/// build's serial retry. The cause is the machine's load and the cure is
-/// building again, which is the distinction an operator needs; it is its own
-/// clause rather than a new value of any existing field.
-pub fn budget_degraded_clause(sample: Option<&devmap_store::CoverageGapSample>) -> Option<String> {
-    sample.filter(|sample| sample.total > 0).map(|sample| {
-        format!(
-            "budget-degraded: {} file(s) refused for the parse budget after the serial \
-             retry (load-dependent, not a grammar fault; rebuild when the machine is idle)",
-            sample.total
-        )
-    })
-}
-
-/// Every reason the *store* is degraded, joined in one fixed order: freshness,
-/// then the analysis status, then the parse-budget refusals. The one owner of
-/// that join for `devmap status`, `devmap build`'s status and the daemon.
-/// `budget_refused` is passed in because callers also render the listing.
-pub fn store_degraded_reason(
-    store: &Store,
-    status: &StoreStatus,
-    budget_refused: Option<&devmap_store::CoverageGapSample>,
-) -> anyhow::Result<Option<String>> {
-    let freshness = freshness_degraded_reason(status);
-    let resolver = resolver_degraded_clause(&status.resolver_stamp, freshness.as_deref());
-    Ok(devmap_analyze::combine_reasons(
-        devmap_analyze::combine_reasons(
-            devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(
-                    freshness.map(|reason| bounded_reason(&reason)),
-                    analysis_degraded_clause(store)?,
-                ),
-                budget_degraded_clause(budget_refused),
-            ),
-            resolver,
-        ),
-        head_degraded_clause(status),
-    ))
-}
-
-/// The clause for a latest generation whose edges a different resolver wrote,
-/// when `freshness` has not already said so.
-///
-/// `Store::status` asks the resolver question only of a store with an empty
-/// queue and no other reason, so a stale store that also had a pending change,
-/// a quarantined path or a damaged index read as that one thing and the
-/// staleness surfaced only after the reader had cleared it. The stamp is the
-/// one the status check itself read, so every surface that
-/// joins reasons through [`store_degraded_reason`] names it. A stamp that
-/// cannot be read is said to be unverified, as the status check says it, and
-/// never taken for current. The stamp is the one `status` read in its own
-/// snapshot, not a second read that could describe a later generation.
-fn resolver_degraded_clause(
-    stamp: &Result<devmap_store::ResolverStamp, String>,
-    freshness: Option<&str>,
-) -> Option<String> {
-    let stamp = match stamp {
-        Ok(devmap_store::ResolverStamp::Current) => return None,
-        Ok(stamp) => *stamp,
-        Err(error) => {
-            return Some(bounded_reason(&format!(
-                "resolver epoch unverified: {error}"
-            )));
-        }
-    };
-    let reason = stamp.reason();
-    freshness
-        .is_none_or(|text| !text.contains(reason))
-        .then(|| reason.to_string())
-}
-
-/// The git directory of the working tree `root` is in: a `.git` directory in it
-/// or an ancestor, or the directory a linked worktree's `.git` file names.
-/// `None` outside a git working tree.
-fn git_dir_of(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    root.ancestors().find_map(|dir| {
-        let dot_git = dir.join(".git");
-        // Only "there is no `.git` here" lets the walk go on. A `.git` that
-        // exists but cannot be examined (permission denied, a dangling symlink)
-        // or is not a directory or regular file (a FIFO, a socket) is a broken
-        // checkout, and git stops there rather than judging an enclosing
-        // repository. It is returned unopened, so it has no `HEAD` beneath it
-        // and reads broken.
-        match std::fs::symlink_metadata(&dot_git) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(_) => return Some(dot_git),
-            Ok(_) => {}
-        }
-        let Ok(kind) = std::fs::metadata(&dot_git) else {
-            return Some(dot_git);
-        };
-        if kind.is_dir() {
-            return Some(dot_git);
-        }
-        let Some(pointer) = devmap_query::stat_memo::read_bounded_bytes(&dot_git, GITFILE_READ_CAP)
-        else {
-            return Some(dot_git);
-        };
-        // A `.git` file that is not a `gitdir:` pointer is a broken checkout, and
-        // git stops there ("invalid gitfile format"): the walk must not step
-        // over it and judge an enclosing repository's HEAD. The file itself is
-        // returned, which has no `HEAD` beneath it, so the checkout reads broken.
-        // Bytes, not text: git allows a path that is not UTF-8.
-        let target = pointer
-            .trim_ascii()
-            .strip_prefix(b"gitdir:")
-            .map(<[u8]>::trim_ascii)
-            .filter(|target| !target.is_empty());
-        Some(target.map_or(dot_git, |target| dir.join(path_from_bytes(target))))
-    })
-}
-
-/// A path from the bytes of a `gitdir:` pointer: exact on unix, where a path is
-/// bytes; elsewhere a lossy reading, since a path is not bytes there.
-fn path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
-    }
-    #[cfg(not(unix))]
-    {
-        std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
-    }
-}
-
-/// Largest `HEAD` file read: a legal `ref:` line or an object id fits (a branch
-/// name is bounded by the filesystem's component limit per path part, 255 bytes
-/// on the common ones, and the usual nesting stays far under this cap). A larger
-/// file is refused (reads broken), not truncated, which also means a `ref:` line
-/// followed by junk past the cap reads broken here. Read by
-/// `devmap_query::stat_memo::read_bounded_bytes`, which never blocks on a FIFO.
-const HEAD_READ_CAP: u64 = 4096;
-/// Largest `.git` pointer file read, refused when larger: it holds `gitdir: ` plus a whole path
-/// (`PATH_MAX` is 4096 on Linux) and a newline, which must not be truncated. Sized for
-/// Linux: a Windows checkout with `core.longpaths` can name a longer path, and its pointer
-/// would be refused (read as broken) rather than truncated.
-const GITFILE_READ_CAP: u64 = 8192;
-
-/// Whether the `HEAD` file of the git directory `git_dir` is missing or names
-/// neither a branch (`ref: ...`) nor an object id. A directory walk and a
-/// bounded read and never a git spawn, because `status` is a surface a health
-/// check polls.
-fn git_head_file_is_broken(git_dir: &std::path::Path) -> bool {
-    // Bytes, not text: git allows a ref name that is not UTF-8, and a branch
-    // spelled that way is a healthy HEAD, not a corrupt one.
-    let Some(head) =
-        devmap_query::stat_memo::read_bounded_bytes(&git_dir.join("HEAD"), HEAD_READ_CAP)
-    else {
-        return true;
-    };
-    let head = head.trim_ascii();
-    let names_a_branch = head
-        .strip_prefix(b"ref:")
-        .is_some_and(|name| !name.trim_ascii().is_empty());
-    let names_an_object = matches!(head.len(), 40 | 64) && head.iter().all(u8::is_ascii_hexdigit);
-    !(names_a_branch || names_an_object)
-}
-
-/// The clause for a latest generation stamped [`UNAVAILABLE_HEAD`] inside a git
-/// working tree whose `HEAD` file is missing or malformed, which is what
-/// `git rev-parse HEAD` fails on in a corrupt lane. The commit the graph was
-/// built from is then unknown. The graph is intact and `devmap build` still
-/// indexes such a tree on purpose (the SessionStart hook runs it where git does
-/// not resolve), but `is_fresh: true, degraded_reason: null` hid the one fact
-/// only the `generations` row held. Not named, because they are ordinary:
-/// outside a git tree there is no HEAD to read, and a well-formed `HEAD` that
-/// git cannot resolve is an unborn branch, the state of every repository until
-/// its first commit (the typed `head_sha` field still says `"unavailable"`).
-/// Worded to match none of the phrases `rebuild_required_reason` keys on: a
-/// rebuild cannot cure it.
-///
-/// Reads the head, root and stamp `status` took in its own snapshot, so the
-/// clause describes the generation the rest of that status counted.
-///
-/// What it does not name, on purpose: it checks the `HEAD` file's shape and never
-/// resolves it (a git spawn or a ref and object walk, which a polled `status`
-/// must not pay). So a well-formed `HEAD` that names a ref whose branch file is
-/// absent (an unborn branch looks the same), and a detached sha whose object is
-/// missing, read as ordinary, and a `ref:` line with junk past the read cap reads
-/// as broken instead.
-pub fn head_degraded_clause(status: &StoreStatus) -> Option<String> {
-    if status.head_sha.as_deref() != Some(UNAVAILABLE_HEAD) {
-        return None;
-    }
-    let root = status.repo_root.as_deref()?;
-    let broken = git_dir_of(std::path::Path::new(root))
-        .is_some_and(|git_dir| git_head_file_is_broken(&git_dir));
-    broken.then(|| {
-        format!(
-            "git HEAD is unreadable here, so this generation was stamped (head_sha \
-             \"{UNAVAILABLE_HEAD}\") and the commit it was built from is unknown; the graph is \
-             intact; once HEAD is repaired, run `devmap build` to restamp it"
-        )
-    })
 }
 
 /// Appends the daemon's unapplied-edits fact to a store-level reason.
@@ -1673,42 +1345,15 @@ pub(crate) fn dispatch_with_stacked(
     match request.command {
         IpcCommand::Status => {
             let status = store.status("daemon")?;
-            Ok(json!({
-                "generation_id": status.latest_generation,
-                "pending_count": status.pending_count,
-                "node_count": status.node_count,
-                "edge_count": status.edge_count,
-                // The daemon's answer, not the store's: only this process knows
-                // about changed paths whose queue write the store refused, and
-                // a daemon that reported `index_is_fresh` alone reported an
-                // empty queue as a current index. See `UnappliedEdits`.
-                "is_fresh": daemon_index_is_fresh(&status, unapplied),
-                "source_freshness": status.source_freshness,
-                "analyzer_freshness": status.analyzer_freshness,
-                "degraded_reason": daemon_status_reason(store, &status, unapplied)?,
-                // The commit this generation was built from, or `"unavailable"`
-                // when git could not say; `null` with no generation.
-                "head_sha": status.head_sha,
-                "delta": status.source_delta.as_ref().map(source_delta_json),
-                "quarantined_count": status.quarantined_count,
-                // The paths behind the numbers `degraded_reason` states
-                // (freshness, discovery refusals and the analysis status).
-                // Without them "1 refused by discovery" is a fact an operator
-                // cannot act on or check.
-                "coverage_gaps": coverage_gaps_json(&status),
-                // Whether this generation's edges carry the evidence the
-                // resolver recorded or a reconstruction; `null` with no
-                // generation or no edges. Same owner as the CLI's `status`.
-                "edge_resolution_source": store
-                    .latest_edge_resolution_source()?
-                    .map(|source| source.label()),
-                // One owner with the CLI: SQL over stored edges, never the
-                // in-memory index's divergent recount. `null` with no generation.
-                "edge_confidence_mismatches": store.edge_confidence_mismatches()?,
-                // Same persisted object `devmap build` prints. `null` when
-                // absent — unexplained is not zero. Shared owner with the CLI.
-                "resolution_rate": store.latest_resolution_rate()?,
-            }))
+            let is_fresh = daemon_index_is_fresh(&status, unapplied);
+            let degraded_reason = daemon_status_reason(store, &status, unapplied)?;
+            devmap_mcp_contract::build_status_payload(
+                store,
+                &status,
+                is_fresh,
+                status.source_freshness,
+                degraded_reason,
+            )
         }
         IpcCommand::Search {
             query,
