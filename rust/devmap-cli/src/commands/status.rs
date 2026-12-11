@@ -353,6 +353,7 @@ fn kernel_capabilities() -> serde_json::Value {
             // Named for the host query kind (devmap.QueryAskEvidence), which
             // runs `ask --evidence`: a host checks this before asking.
             "ask_evidence": accepts("ask", "evidence"),
+            "diagnostics": has_command("diagnostics"),
             "html": has_command("html"),
             "seed": has_command("seed"),
             "manifest_graph_output": accepts("manifest", "graph-output"),
@@ -590,7 +591,14 @@ mod tests {
     #[test]
     fn every_host_query_kind_is_advertised() {
         let caps = kernel_capabilities();
-        for kind in ["explore", "impact", "trace", "affected", "ask_evidence"] {
+        for kind in [
+            "explore",
+            "impact",
+            "trace",
+            "affected",
+            "ask_evidence",
+            "diagnostics",
+        ] {
             assert_eq!(
                 caps[kind],
                 serde_json::Value::Bool(true),

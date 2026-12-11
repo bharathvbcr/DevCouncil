@@ -49,13 +49,15 @@ const (
 
 // EvalInput holds the pre-collected verification and blast inputs for Evaluate.
 type EvalInput struct {
-	Mode         string
-	BaseSHA      string
-	HeadSHA      string
-	MergeBaseSHA string
-	Range        verify.RangeResult
-	Blast        *devmap.Blast
-	BlastErr     error
+	Mode           string
+	BaseSHA        string
+	HeadSHA        string
+	MergeBaseSHA   string
+	Range          verify.RangeResult
+	Blast          *devmap.Blast
+	BlastErr       error
+	Diagnostics    *devmap.Diagnostics
+	DiagnosticsErr error
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }

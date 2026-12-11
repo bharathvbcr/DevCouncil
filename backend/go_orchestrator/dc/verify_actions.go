@@ -35,6 +35,8 @@ var categoryByGapType = map[string]string{
 	"unwired_file":                    "fix_code",
 	"dead_symbol":                     "fix_code",
 	"stranded_code":                   "fix_code",
+	"duplicate_code":                  "fix_code",
+	"structural_bloat":                "review",
 	"resolution_regression":           "fix_code",
 	"stale_map":                       "refresh_map",
 	"skipped_verification_command":    "fix_verification",

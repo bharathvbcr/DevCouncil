@@ -17,6 +17,7 @@ pub(crate) mod clones;
 pub(crate) mod cypher;
 pub(crate) mod dead;
 pub(crate) mod deps;
+pub(crate) mod diagnostics;
 pub(crate) mod doc_drift;
 pub(crate) mod doctor;
 pub(crate) mod explore;
@@ -119,6 +120,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Federate(args) => federate::run(cli, args),
         Commands::Savings(args) => savings::run(cli, args),
         Commands::Clones(args) => clones::run(cli, args),
+        Commands::Diagnostics(args) => diagnostics::run(cli, args),
         Commands::Manifest(args) => manifest::run(cli, args),
         Commands::MapHtml(args) => map_html::run(cli, args),
         Commands::Freshness(args) => freshness::run(cli, args),

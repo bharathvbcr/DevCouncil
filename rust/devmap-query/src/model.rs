@@ -20,6 +20,9 @@ impl Budget {
     /// `affected` returns one row per test file plus its blast radius; the rows
     /// are small, so the single-answer default is the right size.
     pub const AFFECTED: u32 = 2000;
+    /// `diagnostics` combines dead symbols, dead clusters, unwired candidates,
+    /// clones, and graph intelligence in one diff-scoped envelope.
+    pub const DIAGNOSTICS: u32 = 4000;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -571,6 +574,65 @@ pub struct CloneReport {
     /// Symbols with none: below the size floor, a kind with no comparable body,
     /// or a file no grammar parsed.
     pub unsigned_symbols: usize,
+}
+
+/// Version of the unified `devmap diagnostics` JSON envelope.
+pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
+
+/// Unwired-file candidates with exclusion and completeness metadata.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnwiredReport {
+    pub paths: Vec<String>,
+    /// Total unwired candidates in the generation before any path scope filter.
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_coverage_loss: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_import_blind: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_not_code: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_exempt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Graph intelligence (`god_nodes`, `hotspots`, `circular_imports`) with
+/// explicit truncation and availability flags.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GraphIntelReport {
+    pub god_nodes: Vec<devmap_analyze::GodNode>,
+    pub god_nodes_total: usize,
+    pub god_nodes_truncated: bool,
+    pub circular_imports: Vec<devmap_analyze::ImportCycle>,
+    pub circular_imports_total: usize,
+    pub circular_imports_truncated: bool,
+    pub hotspots: Vec<devmap_analyze::Hotspot>,
+    pub hotspots_total: usize,
+    pub hotspots_truncated: bool,
+    pub hotspots_computed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Unified, diff-scoped structural diagnostics envelope over a single index
+/// generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+    pub source_freshness: SourceFreshness,
+    pub resolution: ResolutionAvailability,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped_paths: Vec<String>,
+    pub dead: Response<devmap_analyze::DeadSymbolReport>,
+    pub unwired: UnwiredReport,
+    pub clones: CloneReport,
+    pub graph_intel: GraphIntelReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

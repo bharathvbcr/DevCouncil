@@ -2757,6 +2757,296 @@ impl<'a> StoreQueryEngine<'a> {
         })
     }
 
+    /// Unified, diff-scoped structural diagnostics over a single index
+    /// generation.
+    ///
+    /// Combines dead symbols (with abandoned cycles and exclusion metadata),
+    /// unwired candidates, duplicate bodies (`clones`), and graph intelligence
+    /// (`god_nodes`, `hotspots`, `circular_imports`) in one versioned envelope.
+    /// When `paths` is non-empty, findings are scoped to those repository-
+    /// relative files or directory prefixes while preserving all cluster,
+    /// exclusion, truncation, and incomplete-walk metadata.
+    pub fn diagnostics(
+        &self,
+        token_budget: u32,
+        paths: &[String],
+        include_churn: bool,
+    ) -> anyhow::Result<DiagnosticsReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                stacked.delta_source_freshness()
+            } else {
+                SourceFreshness::from_store(self.store.query_source_freshness())
+            };
+            let Some(gen_before) = self.store.latest_generation_id()? else {
+                let reason = "no persisted generation is available".to_string();
+                return Ok(DiagnosticsReport {
+                    schema_version: DIAGNOSTICS_SCHEMA_VERSION,
+                    generation_id: None,
+                    source_freshness: freshness,
+                    resolution: ResolutionAvailability::Unavailable {
+                        reason: reason.clone(),
+                    },
+                    scoped_paths: Vec::new(),
+                    dead: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.clone(),
+                    }),
+                    unwired: UnwiredReport {
+                        incomplete_reason: Some(reason.clone()),
+                        ..UnwiredReport::default()
+                    },
+                    clones: CloneReport {
+                        groups: unavailable_response(ResolutionAvailability::Unavailable {
+                            reason: reason.clone(),
+                        }),
+                        signed_symbols: 0,
+                        unsigned_symbols: 0,
+                    },
+                    graph_intel: GraphIntelReport {
+                        hotspots_computed: false,
+                        hotspots_unavailable_reason: reason.clone(),
+                        incomplete_reason: Some(reason),
+                        ..GraphIntelReport::default()
+                    },
+                });
+            };
+
+            let repo_root = self.latest_repo_root()?;
+            let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
+            let in_scope = |file_path: &str| -> bool {
+                scoped_paths.is_empty()
+                    || scoped_paths
+                        .iter()
+                        .any(|scope| devmap_analyze::path_is_under(file_path, scope))
+            };
+
+            // Split token budget across dead symbols and clones so neither
+            // starves the other.
+            let dead_budget = (token_budget / 2).max(DEAD_SYMBOL_TOKENS);
+            let clone_budget = token_budget.saturating_sub(dead_budget).max(128);
+
+            // 1. Dead symbols + abandoned clusters + excluded population.
+            // When scoped, read a generous page before filtering so legacy
+            // dead symbols outside the diff do not starve changed files.
+            let dead_limit = if scoped_paths.is_empty() {
+                (dead_budget / DEAD_SYMBOL_TOKENS) as usize + 1
+            } else {
+                ((dead_budget / DEAD_SYMBOL_TOKENS) as usize)
+                    .saturating_mul(16)
+                    .clamp(512, 8192)
+            };
+            self.cancel.check()?;
+            let dead_page = if let Some(stacked) = self.stacked {
+                stacked.dead_page(dead_limit, &self.cancel)?
+            } else {
+                self.store.dead_page(dead_limit)?
+            };
+            let mut dead = match dead_page {
+                None => unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: "no persisted generation is available".to_string(),
+                }),
+                Some(page) => {
+                    let page_truncated_before_scope =
+                        !scoped_paths.is_empty() && page.total_non_exempt > page.rows.len();
+                    let mut rows: Vec<_> = page
+                        .rows
+                        .into_iter()
+                        .filter(|row| in_scope(&row.file_path))
+                        .collect();
+                    self.locate_dead_evidence(&mut rows)?;
+                    let mut response = budget_take(rows, dead_budget, |_| DEAD_SYMBOL_TOKENS);
+                    response.source_freshness = freshness.clone();
+                    response.excluded = Some(page.excluded);
+                    if scoped_paths.is_empty() {
+                        response.total = u32::try_from(page.total_non_exempt)
+                            .unwrap_or(u32::MAX)
+                            .max(response.shown);
+                        response.hidden = response.total.saturating_sub(response.shown);
+                        response.truncated = response.hidden > 0;
+                    }
+                    response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
+                    if page_truncated_before_scope {
+                        response.walk_incomplete = devmap_analyze::combine_reasons(
+                            response.walk_incomplete.take(),
+                            Some(format!(
+                                "dead symbol scan capped at {} of {} generation rows before path scoping",
+                                dead_limit, page.total_non_exempt
+                            )),
+                        );
+                    }
+                    if let Some(reason) = self.stacked.and_then(|s| s.dead_lower_bound_reason()) {
+                        response.walk_incomplete = devmap_analyze::combine_reasons(
+                            response.walk_incomplete.take(),
+                            Some(reason),
+                        );
+                    }
+                    self.note_failed_parses(&mut response)?;
+                    let dropped = self.stacked.and_then(|s| s.dead_clusters_dropped_reason());
+                    if let Some(reason) = dropped {
+                        response.dead_clusters_incomplete = Some(reason);
+                    } else if let Some(scan) = page.dead_clusters {
+                        if scan.refused_oversized_graph {
+                            response.dead_clusters_incomplete = Some(format!(
+                                "the call graph exceeded {} distinct symbols, so no \
+                                 component scan ran for this generation",
+                                devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
+                            ));
+                        } else {
+                            response.dead_clusters_truncated = scan.truncated_clusters;
+                            let clusters: Vec<_> = scan
+                                .clusters
+                                .into_iter()
+                                .filter(|cluster| {
+                                    scoped_paths.is_empty()
+                                        || cluster.members.iter().any(|member| {
+                                            let file = member.split("::").next().unwrap_or(member);
+                                            in_scope(file)
+                                        })
+                                })
+                                .collect();
+                            response.dead_clusters = Some(clusters);
+                        }
+                    }
+                    response
+                }
+            };
+
+            // 2. Clones (scoped to groups touching any scoped path, keeping
+            // every member of matching groups so the duplicate location is visible).
+            self.cancel.check()?;
+            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
+                stacked.latest_clone_candidates()?
+            } else {
+                self.store.latest_clone_candidates()?
+            };
+            self.cancel.check()?;
+            let summary = group_clones(&candidates, unsigned);
+            let matching_clones: Vec<_> = summary
+                .groups
+                .into_iter()
+                .filter(|group| {
+                    scoped_paths.is_empty()
+                        || group.members.iter().any(|member| in_scope(&member.file_path))
+                })
+                .collect();
+            let mut clone_groups = budget_take(matching_clones, clone_budget, clone_group_tokens);
+            clone_groups.source_freshness = freshness.clone();
+            let clones = CloneReport {
+                groups: clone_groups,
+                signed_symbols: summary.signed_symbols,
+                unsigned_symbols: summary.unsigned_symbols,
+            };
+
+            // 3. Extractions + edges for unwired_candidates and graph_intel.
+            self.cancel.check()?;
+            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            self.cancel.check()?;
+            let edges = self
+                .store
+                .latest_edges(0.0)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, edge)| {
+                    self.cancel.check_every(index + 1)?;
+                    resolved_edge_from_stored(edge)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            self.cancel.check()?;
+
+            let unwired_scan = crate::code_graph::unwired_candidates(&extractions, &edges);
+            let unwired_total = unwired_scan.paths.len();
+            let unwired_paths: Vec<String> = unwired_scan
+                .paths
+                .into_iter()
+                .filter(|path| in_scope(path))
+                .collect();
+            let mut unwired = UnwiredReport {
+                paths: unwired_paths,
+                total: unwired_total,
+                excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
+                excluded_import_blind: unwired_scan.excluded_import_blind,
+                excluded_not_code: unwired_scan.excluded_not_code,
+                excluded_exempt: unwired_scan.excluded_exempt,
+                incomplete_reason: None,
+            };
+
+            let known_files: std::collections::BTreeSet<&str> = extractions
+                .iter()
+                .map(|ext| ext.file_path.as_str())
+                .collect();
+            let churn = if !include_churn {
+                devmap_analyze::FileChurn::unavailable("churn skipped by caller (--no-churn)")
+            } else {
+                match repo_root.as_deref() {
+                    Some(root) => crate::inventory::churn(Path::new(root)),
+                    None => devmap_analyze::FileChurn::unavailable(
+                        "no repo root recorded for this generation",
+                    ),
+                }
+            };
+            let intel = devmap_analyze::graph_intel(&edges, &churn, &known_files);
+            let god_nodes_truncated = intel.god_nodes_truncated();
+            let circular_imports_truncated = intel.circular_imports_truncated();
+            let hotspots_truncated = intel.hotspots_truncated();
+            let mut graph_intel = GraphIntelReport {
+                god_nodes: intel
+                    .god_nodes
+                    .into_iter()
+                    .filter(|node| in_scope(&node.path))
+                    .collect(),
+                god_nodes_total: intel.god_nodes_total,
+                god_nodes_truncated,
+                circular_imports: intel
+                    .circular_imports
+                    .into_iter()
+                    .filter(|cycle| {
+                        scoped_paths.is_empty() || cycle.nodes.iter().any(|node| in_scope(node))
+                    })
+                    .collect(),
+                circular_imports_total: intel.circular_imports_total,
+                circular_imports_truncated,
+                hotspots: intel
+                    .hotspots
+                    .into_iter()
+                    .filter(|spot| in_scope(&spot.path))
+                    .collect(),
+                hotspots_total: intel.hotspots_total,
+                hotspots_truncated,
+                hotspots_computed: intel.hotspots_computed,
+                hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
+                hotspots_churn_truncated: intel.hotspots_churn_truncated,
+                incomplete_reason: None,
+            };
+
+            // Verify single-generation consistency: if the store advanced while
+            // we were reading, mark the sections incomplete rather than
+            // presenting a torn snapshot as clean.
+            let gen_after = self.store.latest_generation_id()?;
+            if gen_after != Some(gen_before) {
+                let torn = format!(
+                    "index generation changed during diagnostics read (started at {gen_before}, ended at {gen_after:?})"
+                );
+                dead.walk_incomplete =
+                    devmap_analyze::combine_reasons(dead.walk_incomplete.take(), Some(torn.clone()));
+                unwired.incomplete_reason = Some(torn.clone());
+                graph_intel.incomplete_reason = Some(torn);
+            }
+
+            Ok(DiagnosticsReport {
+                schema_version: DIAGNOSTICS_SCHEMA_VERSION,
+                generation_id: Some(gen_before),
+                source_freshness: freshness,
+                resolution: ResolutionAvailability::Available,
+                scoped_paths,
+                dead,
+                unwired,
+                clones,
+                graph_intel,
+            })
+        })
+    }
+
     /// Definitions in one file as signature plus span — never the body.
     ///
     /// An empty file and a path the index does not contain are different
@@ -4233,6 +4523,29 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
 /// and an absolute path, unless `repo_root` is given and it lies under it, in
 /// which case it is the relative path it denotes — the convention
 /// `contained_repo_path` follows for the other path-taking commands.
+/// Normalize a list of repository-relative (or repo-contained absolute) scope
+/// paths for `diagnostics`. Rejects path traversal (`..`) and out-of-repo
+/// absolute paths, deduplicates and sorts the result, and allows paths that are
+/// absent from the index (e.g. deleted or non-code files in a git diff).
+fn normalize_diagnostic_scopes(
+    paths: &[String],
+    repo_root: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let scope = clone_path_scope(trimmed, repo_root)
+            .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+        normalized.push(scope);
+    }
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
+}
+
 pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, String> {
     let whole = || {
         format!(

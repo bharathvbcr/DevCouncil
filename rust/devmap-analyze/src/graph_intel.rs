@@ -42,7 +42,7 @@ pub const IMPORT_CYCLE_CAP: usize = 30;
 pub const HOTSPOT_CAP: usize = 20;
 
 /// One heavily-connected node, in the shape `viz.py:967` indexes.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GodNode {
     pub id: String,
     pub path: String,
@@ -53,7 +53,7 @@ pub struct GodNode {
 }
 
 /// One strongly connected component of the file import graph.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImportCycle {
     pub nodes: Vec<String>,
     pub length: usize,
@@ -66,7 +66,7 @@ pub struct ImportCycle {
 /// part of the artifact's contract, not a display choice: the value is written
 /// into JSON that two runs must render identically, and a 17-digit float whose
 /// last digits depend on summation order is how that stops being true.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Hotspot {
     pub path: String,
     pub churn: u32,
@@ -105,7 +105,7 @@ impl FileChurn {
 }
 
 /// The whole report, each list with the bounds of its own cap.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct GraphIntel {
     pub god_nodes: Vec<GodNode>,
     /// Ranked candidates before the cap. Carried so a reader never mistakes
