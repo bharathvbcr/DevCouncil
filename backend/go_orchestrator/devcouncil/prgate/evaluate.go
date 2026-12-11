@@ -37,6 +37,12 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case "breaking_symbol_removed":
+		return "Removed symbol still has callers in the repository."
+	case "breaking_signature_changed":
+		return "Changed symbol signature affects callers in the repository."
+	case "api_shape_mismatch":
+		return "API route handler response shape is missing fields read by consumers."
 	default:
 		return "Verification finding detected."
 	}
@@ -169,6 +175,21 @@ func Evaluate(in EvalInput) Report {
 			Message: d.Message,
 		})
 	}
+
+	var diffCheckQ *DiffCheckQualification
+	if in.DiffCheck != nil || in.DiffCheckErr != nil {
+		dcQ, dcFindings, dcDegraded := QualifyDiffCheck(in.DiffCheck, in.DiffCheckErr, in.HeadSHA, mode)
+		diffCheckQ = &dcQ
+		for _, item := range dcFindings {
+			findings = append(findings, item)
+			if item.Blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
+		degraded = append(degraded, dcDegraded...)
+	}
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem
@@ -198,6 +219,9 @@ func Evaluate(in EvalInput) Report {
 	if gatesRun == nil {
 		gatesRun = []string{}
 	}
+	if diffCheckQ != nil {
+		gatesRun = append(gatesRun, "devmap_diff_check")
+	}
 	sort.Strings(gatesRun)
 
 	sensitive := redactPaths(in.Range.SensitiveFiles)
@@ -219,6 +243,7 @@ func Evaluate(in EvalInput) Report {
 		GatesRun:        gatesRun,
 		Coverage:        cov,
 		Blast:           blastQ,
+		DiffCheck:       diffCheckQ,
 		Findings:        findings,
 		StubAllowed:     stubAllowed,
 		Degraded:        degraded,
@@ -262,6 +287,12 @@ func Evaluate(in EvalInput) Report {
 		rep.StatusState = "error"
 		rep.ErrorCode = blastQ.ErrorCode
 		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: blast error (%s)", safeWord(blastQ.ErrorCode)))
+	case diffCheckQ != nil && diffCheckQ.Error:
+		rep.Outcome = OutcomeError
+		rep.ExitCode = ExitError
+		rep.StatusState = "error"
+		rep.ErrorCode = diffCheckQ.ErrorCode
+		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: diff-check error (%s)", safeWord(diffCheckQ.ErrorCode)))
 	case blastChangedMismatch:
 		rep.Outcome = OutcomeError
 		rep.ExitCode = ExitError
