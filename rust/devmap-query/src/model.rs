@@ -573,6 +573,40 @@ pub struct CloneReport {
     pub unsigned_symbols: usize,
 }
 
+/// A bloat-diagnostics report (oversized symbols and god files) with explicit
+/// measurement denominators so unmeasured files never read as clean.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloatReport {
+    pub oversized_symbols: Response<devmap_analyze::OversizedSymbol>,
+    pub god_files: Response<devmap_analyze::GodFile>,
+    pub total_symbols: usize,
+    pub measured_symbols: usize,
+    pub unmeasured_symbols: usize,
+    pub total_files: usize,
+    pub unmeasured_files: usize,
+}
+
+/// Which section of [`GraphIntelReport`] a caller asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphIntelKind {
+    GodNodes,
+    CircularImports,
+    Hotspots,
+}
+
+/// Interactive graph-intelligence report: god nodes, circular imports, and
+/// churn hotspots, each in a budgeted envelope with explicit provenance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphIntelReport {
+    pub god_nodes: Response<devmap_analyze::GodNode>,
+    pub circular_imports: Response<devmap_analyze::ImportCycle>,
+    pub hotspots: Response<devmap_analyze::Hotspot>,
+    pub hotspots_computed: bool,
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolHit {
     pub symbol_name: String,

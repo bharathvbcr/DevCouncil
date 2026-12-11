@@ -67,6 +67,21 @@ impl StoreVerdict for CloneReport {
     }
 }
 
+impl StoreVerdict for crate::model::BloatReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.oversized_symbols.stamp(verdict);
+        self.god_files.stamp(verdict);
+    }
+}
+
+impl StoreVerdict for crate::model::GraphIntelReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.god_nodes.stamp(verdict);
+        self.circular_imports.stamp(verdict);
+        self.hotspots.stamp(verdict);
+    }
+}
+
 impl StoreVerdict for SkeletonReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.source_freshness = verdict.clone();

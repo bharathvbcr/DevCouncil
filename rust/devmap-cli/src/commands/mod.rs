@@ -10,6 +10,7 @@ pub(crate) mod api_impact;
 pub(crate) mod ask;
 pub(crate) mod ast;
 pub(crate) mod blast;
+pub(crate) mod bloat;
 pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod claude;
@@ -29,6 +30,7 @@ pub(crate) mod hook;
 pub(crate) mod html;
 pub(crate) mod impact;
 pub(crate) mod integrate;
+pub(crate) mod intel;
 pub(crate) mod lean_tcb;
 pub(crate) mod literals;
 pub(crate) mod logs;
@@ -119,6 +121,8 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Federate(args) => federate::run(cli, args),
         Commands::Savings(args) => savings::run(cli, args),
         Commands::Clones(args) => clones::run(cli, args),
+        Commands::Bloat(args) => bloat::run(cli, args),
+        Commands::Intel(args) => intel::run(cli, args),
         Commands::Manifest(args) => manifest::run(cli, args),
         Commands::MapHtml(args) => map_html::run(cli, args),
         Commands::Freshness(args) => freshness::run(cli, args),

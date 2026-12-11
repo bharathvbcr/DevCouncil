@@ -1279,7 +1279,8 @@ pub fn build_code_graph_value(
         .iter()
         .map(|ext| ext.file_path.as_str())
         .collect();
-    let intel = devmap_analyze::graph_intel(edges, &churn, &known_files);
+    let symbol_sizes = devmap_analyze::symbol_sizes_from_extractions(extractions);
+    let intel = devmap_analyze::graph_intel_with_sizes(edges, &churn, &known_files, &symbol_sizes);
 
     let payload = json!({
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,

@@ -705,6 +705,31 @@ pub enum IpcCommand {
         #[serde(default)]
         path: Option<String>,
     },
+    /// Oversized symbols and god files measured from persisted `payload_nodes`.
+    Bloat {
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// Optional override for minimum AST `body_nodes` count (>= 1).
+        #[serde(default)]
+        min_nodes: Option<u32>,
+        /// Optional override for minimum byte span (>= 1).
+        #[serde(default)]
+        min_bytes: Option<usize>,
+        /// Optional repository-relative file or directory prefix.
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Hardened graph intelligence: god nodes, circular imports, and churn hotspots.
+    Intel {
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// `god_nodes`, `circular_imports`, `hotspots`, or absent for all three.
+        #[serde(default)]
+        kind: Option<String>,
+        /// Optional repository-relative file or directory prefix.
+        #[serde(default)]
+        path: Option<String>,
+    },
 }
 
 fn default_preview_confidence() -> f32 {
@@ -1185,6 +1210,40 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             // Refused here when the rule can decide without the store: an
             // empty path, `.` or `/`, or a `..` component. An absolute path
             // needs the indexed root, which the engine reads.
+            if let Some(path) = path.as_deref() {
+                if !std::path::Path::new(path).is_absolute() {
+                    devmap_query::clone_path_scope(path, None)?;
+                }
+            }
+            (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Bloat {
+            budget,
+            min_nodes,
+            min_bytes,
+            path,
+        } => {
+            if *min_nodes == Some(0) {
+                return Err("min_nodes must be at least 1".to_string());
+            }
+            if *min_bytes == Some(0) {
+                return Err("min_bytes must be at least 1".to_string());
+            }
+            if let Some(path) = path.as_deref() {
+                if !std::path::Path::new(path).is_absolute() {
+                    devmap_query::clone_path_scope(path, None)?;
+                }
+            }
+            (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Intel { budget, kind, path } => {
+            if let Some(kind) = kind {
+                if devmap_query::parse_graph_intel_kind(kind).is_none() {
+                    return Err(format!(
+                        "intel kind must be 'god_nodes', 'circular_imports', or 'hotspots', got '{kind}'"
+                    ));
+                }
+            }
             if let Some(path) = path.as_deref() {
                 if !std::path::Path::new(path).is_absolute() {
                     devmap_query::clone_path_scope(path, None)?;
@@ -2071,6 +2130,27 @@ pub(crate) fn dispatch_with_stacked(
                 budget,
                 wanted,
                 min_nodes,
+                path.as_deref(),
+            )?)?)
+        }
+        IpcCommand::Bloat {
+            budget,
+            min_nodes,
+            min_bytes,
+            path,
+        } => Ok(serde_json::to_value(engine.bloat(
+            budget,
+            min_nodes,
+            min_bytes,
+            path.as_deref(),
+        )?)?),
+        IpcCommand::Intel { budget, kind, path } => {
+            let wanted = kind
+                .as_deref()
+                .and_then(devmap_query::parse_graph_intel_kind);
+            Ok(serde_json::to_value(engine.graph_intel(
+                budget,
+                wanted,
                 path.as_deref(),
             )?)?)
         }

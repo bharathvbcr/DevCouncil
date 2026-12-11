@@ -1258,6 +1258,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_dead_symbols", "dead"),
     ("devmap_skeleton", "skeleton"),
     ("devmap_clones", "clones"),
+    ("devmap_bloat", "bloat"),
+    ("devmap_intel", "intel"),
     ("devmap_preview", "preview"),
     ("devmap_explore", "explore"),
     ("devmap_literals", "literals"),
@@ -1777,6 +1779,36 @@ indexed root is read as the relative path it denotes): only the groups holding a
 with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
 whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
 under."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "bloat" => (
+            "Oversized symbols and god files measured from persisted symbol spans and AST body_nodes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "min_nodes": {"type": "integer", "minimum": 1,
+                        "description": "Override the minimum AST body_nodes threshold for oversized symbols."},
+                    "min_bytes": {"type": "integer", "minimum": 1,
+                        "description": "Override the minimum byte-span threshold for oversized symbols."},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "intel" => (
+            "Structural graph intelligence: deduplicated god nodes with symbol size context, confidence-filtered circular imports excluding barrel files, and churn x coupling hotspots.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "kind": {"type": "string", "enum": ["god_nodes", "circular_imports", "hotspots"],
+                        "description": "Restrict to one intelligence section. Omit for all three."},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus."}
                 },
                 "additionalProperties": false
             }),
@@ -2343,6 +2375,54 @@ Candidate list to verify, not a delete list.",
         with this large means 'we could not look', not 'there is no duplication'."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
+            "additionalProperties": true
+        }),
+        "bloat" => json!({
+            "type": "object",
+            "properties": {
+                "oversized_symbols": {"type": "object",
+                    "description": "A budgeted envelope of oversized symbols."},
+                "god_files": {"type": "object",
+                    "description": "A budgeted envelope of god files."},
+                "total_symbols": {"type": "integer"},
+                "measured_symbols": {"type": "integer"},
+                "unmeasured_symbols": {"type": "integer",
+                    "description": "Symbols with NULL body_nodes or unrecognized kind."},
+                "total_files": {"type": "integer"},
+                "unmeasured_files": {"type": "integer"}
+            },
+            "required": [
+                "oversized_symbols",
+                "god_files",
+                "total_symbols",
+                "measured_symbols",
+                "unmeasured_symbols",
+                "total_files",
+                "unmeasured_files"
+            ],
+            "additionalProperties": true
+        }),
+        "intel" => json!({
+            "type": "object",
+            "properties": {
+                "god_nodes": {"type": "object",
+                    "description": "A budgeted envelope of heavily coupled symbols with size context."},
+                "circular_imports": {"type": "object",
+                    "description": "A budgeted envelope of confidence-filtered import cycles excluding barrel files."},
+                "hotspots": {"type": "object",
+                    "description": "A budgeted envelope of churn x coupling hotspots."},
+                "hotspots_computed": {"type": "boolean"},
+                "hotspots_unavailable_reason": {"type": "string"},
+                "hotspots_churn_truncated": {"type": "boolean"}
+            },
+            "required": [
+                "god_nodes",
+                "circular_imports",
+                "hotspots",
+                "hotspots_computed",
+                "hotspots_unavailable_reason",
+                "hotspots_churn_truncated"
+            ],
             "additionalProperties": true
         }),
         "preview" => json!({
