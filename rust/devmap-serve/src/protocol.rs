@@ -239,6 +239,143 @@ establish — run `devmap build`, or restart the daemon once the store accepts w
 pub struct ServeState {
     pub activity: Activity,
     pub unapplied: UnappliedEdits,
+    pub architecture_cache: Arc<ArchitectureCache>,
+}
+
+const ARCHITECTURE_CACHE_CAPACITY: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileStamp {
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of_path(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(Self {
+            mtime_secs: modified.as_secs(),
+            mtime_nanos: modified.subsec_nanos(),
+            len: meta.len(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DeltaStamp {
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
+}
+
+impl DeltaStamp {
+    fn for_stacked(stacked: &devmap_query::stacked::StackedStore) -> Option<Self> {
+        let delta_path = devmap_query::paths::stack_delta_path(stacked.worktree_root());
+        let mut wal_os = delta_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_os);
+        let db = FileStamp::of_path(&delta_path);
+        let wal = FileStamp::of_path(&wal_path);
+        if db.is_some() || wal.is_some() || stacked.delta_present() {
+            Some(Self { db, wal })
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ArchitectureCacheKey {
+    store_key: std::path::PathBuf,
+    generation_id: u32,
+    delta_mtime: Option<DeltaStamp>,
+}
+
+/// Bounded in-memory cache of unfiltered [`devmap_query::ArchitectureProjection`]
+/// values keyed by `(store_key, generation_id, delta_mtime)`.
+///
+/// Repeated MCP and IPC `architecture` queries reuse the cached projection
+/// without recomputing from SQLite, and automatically invalidate whenever a
+/// new generation commits or `delta.sqlite` (or its WAL) changes on disk.
+#[derive(Default)]
+pub struct ArchitectureCache {
+    entries: std::sync::Mutex<
+        Vec<(
+            ArchitectureCacheKey,
+            Arc<devmap_query::ArchitectureProjection>,
+        )>,
+    >,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+}
+
+impl ArchitectureCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn get_or_project(
+        &self,
+        store: &Store,
+        stacked: Option<&devmap_query::stacked::StackedStore>,
+        cancel: &devmap_query::Cancel,
+    ) -> anyhow::Result<Arc<devmap_query::ArchitectureProjection>> {
+        let Some(generation_id) = store.latest_generation_id()? else {
+            let projection = devmap_query::project_architecture(store, stacked, cancel)?;
+            return Ok(Arc::new(projection));
+        };
+        let store_key = match stacked {
+            Some(stacked) => stacked.worktree_root().to_path_buf(),
+            None => store
+                .path()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default(),
+        };
+        let delta_mtime = stacked.and_then(DeltaStamp::for_stacked);
+        let key = ArchitectureCacheKey {
+            store_key,
+            generation_id,
+            delta_mtime,
+        };
+
+        {
+            let mut guard = crate::lock_recover(&self.entries);
+            if let Some(pos) = guard.iter().position(|(existing, _)| *existing == key) {
+                let entry = guard.remove(pos);
+                let cached = Arc::clone(&entry.1);
+                guard.push(entry);
+                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(cached);
+            }
+        }
+
+        let projected = Arc::new(devmap_query::project_architecture(store, stacked, cancel)?);
+        self.misses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut guard = crate::lock_recover(&self.entries);
+            if let Some(pos) = guard.iter().position(|(existing, _)| *existing == key) {
+                guard.remove(pos);
+            } else if guard.len() >= ARCHITECTURE_CACHE_CAPACITY {
+                guard.remove(0);
+            }
+            guard.push((key, Arc::clone(&projected)));
+        }
+        Ok(projected)
+    }
 }
 
 fn default_true() -> bool {
@@ -690,6 +827,19 @@ pub enum IpcCommand {
         #[serde(default = "default_preview_confidence")]
         min_confidence: f32,
     },
+    /// Query-time architectural projection: inferred layers, subsystems, entry
+    /// points, and cross-subsystem edges over the live generation and any
+    /// stacked delta overlay.
+    Architecture {
+        /// Optional subsystem area prefix or substring filter.
+        #[serde(default)]
+        subsystem: Option<String>,
+        /// Optional inferred architectural layer filter (e.g. `api`, `domain`, `data`).
+        #[serde(default)]
+        layer: Option<String>,
+        #[serde(default = "default_budget")]
+        budget: u32,
+    },
     Clones {
         #[serde(default = "default_budget")]
         budget: u32,
@@ -1086,6 +1236,29 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 ));
             }
             ("", *budget, *depth, Some(*min_confidence))
+        }
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            budget,
+        } => {
+            if subsystem
+                .as_ref()
+                .is_some_and(|value| value.len() > MAX_QUERY_BYTES)
+            {
+                return Err(format!(
+                    "architecture subsystem exceeds {MAX_QUERY_BYTES} bytes"
+                ));
+            }
+            if layer
+                .as_ref()
+                .is_some_and(|value| value.len() > MAX_QUERY_BYTES)
+            {
+                return Err(format!(
+                    "architecture layer exceeds {MAX_QUERY_BYTES} bytes"
+                ));
+            }
+            ("", *budget, 1, None)
         }
         IpcCommand::Dead { budget } => ("", *budget, 1, None),
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
@@ -1639,26 +1812,25 @@ fn route_scan_budget(cancel: &devmap_query::Cancel) -> devmap_query::api_routes:
     }
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch(
     store: &Store,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &UnappliedEdits,
 ) -> anyhow::Result<Value> {
-    dispatch_with_stacked(store, None, request, cancel, unapplied)
+    dispatch_with_stacked_cached(store, None, request, cancel, unapplied, None)
 }
 
-/// [`dispatch`] over a stacked worktree: `stacked` carries the lane's delta, and
-/// the engine answers from the base merged with it. `store` must be the stacked
-/// store's own base (`StackedStore::base_store`); the commands that read the
-/// store directly (`status`, `blast`, `suspects`, the graph and route views)
-/// still answer from that base alone.
-pub(crate) fn dispatch_with_stacked(
+/// Dispatch an IPC request against `store` with an optional `StackedStore`
+/// delta overlay and optional `ArchitectureCache`.
+pub(crate) fn dispatch_with_stacked_cached(
     store: &Store,
     stacked: Option<&devmap_query::stacked::StackedStore>,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &UnappliedEdits,
+    architecture_cache: Option<&ArchitectureCache>,
 ) -> anyhow::Result<Value> {
     if request.version != PROTOCOL_VERSION {
         anyhow::bail!(
@@ -1874,6 +2046,25 @@ pub(crate) fn dispatch_with_stacked(
                 parsed_min_rung(&min_rung),
             )?,
         })),
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            budget,
+        } => {
+            let filter = devmap_query::ArchitectureFilter {
+                subsystem,
+                layer,
+                budget,
+            };
+            let response = match architecture_cache {
+                Some(cache) => {
+                    let projection = cache.get_or_project(store, stacked, cancel)?;
+                    engine.architecture_from_projection(&projection, &filter)?
+                }
+                None => engine.architecture(&filter)?,
+            };
+            Ok(serde_json::to_value(response)?)
+        }
         IpcCommand::Dead { budget } => Ok(serde_json::to_value(engine.dead_symbols(budget)?)?),
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
@@ -2266,6 +2457,7 @@ where
                     QUERY_TIMEOUT,
                     devmap_query::Cancel::new(),
                     &state.unapplied,
+                    Arc::clone(&state.architecture_cache),
                 )
                 .await
             }
@@ -2294,6 +2486,7 @@ async fn dispatch_with_timeout(
     limit: Duration,
     cancel: devmap_query::Cancel,
     unapplied: &UnappliedEdits,
+    architecture_cache: Arc<ArchitectureCache>,
 ) -> Envelope {
     let worker_cancel = cancel.clone();
     // Read out of the shared record before the work moves to the blocking pool:
@@ -2302,7 +2495,16 @@ async fn dispatch_with_timeout(
     let dropped = unapplied.snapshot();
     let dispatched = tokio::time::timeout(
         limit,
-        tokio::task::spawn_blocking(move || dispatch(&store, request, &worker_cancel, &dropped)),
+        tokio::task::spawn_blocking(move || {
+            dispatch_with_stacked_cached(
+                &store,
+                None,
+                request,
+                &worker_cancel,
+                &dropped,
+                Some(&architecture_cache),
+            )
+        }),
     )
     .await;
     match dispatched {
@@ -3679,6 +3881,7 @@ mod tests {
             Duration::from_millis(1),
             cancel.clone(),
             &UnappliedEdits::default(),
+            Arc::new(ArchitectureCache::new()),
         )
         .await;
 
@@ -3732,6 +3935,7 @@ mod tests {
             Duration::from_secs(30),
             cancel.clone(),
             &UnappliedEdits::default(),
+            Arc::new(ArchitectureCache::new()),
         )
         .await;
 

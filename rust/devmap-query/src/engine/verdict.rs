@@ -85,3 +85,9 @@ impl StoreVerdict for crate::model::PreviewReport {
         self.broken_callers.stamp(verdict);
     }
 }
+
+impl StoreVerdict for crate::architecture::ArchitectureResponse {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.source_freshness = verdict.clone();
+    }
+}

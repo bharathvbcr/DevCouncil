@@ -471,6 +471,9 @@ pub(crate) enum Commands {
     /// not appear here. Read `walk_incomplete` before treating an empty or
     /// short list as complete coverage.
     Dead(commands::dead::Args),
+    /// Project inferred architectural layers, subsystems, entry points, and
+    /// cross-subsystem edges over the live index and any stacked worktree delta.
+    Architecture(commands::architecture::Args),
     /// Definitions in one file as signature plus span — never the body.
     ///
     /// When a signature was not extracted the span is still returned and the
@@ -861,6 +864,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
 
     match command {
         Commands::Search(commands::search::Args { budget, .. })
+        | Commands::Architecture(commands::architecture::Args { budget, .. })
         | Commands::Literals(commands::literals::Args { budget, .. })
         | Commands::DocDrift(commands::doc_drift::Args { budget, .. })
         | Commands::Snapshots(commands::snapshots::Args { budget, .. })
@@ -1110,6 +1114,7 @@ impl Commands {
     pub(crate) fn query_tag(&self) -> Option<&'static str> {
         Some(match self {
             Commands::Search(_) => "search",
+            Commands::Architecture(_) => "architecture",
             Commands::Ask(args) if args.evidence => "ask_evidence",
             Commands::Ask(_) => "ask",
             Commands::Deps(_) => "deps",

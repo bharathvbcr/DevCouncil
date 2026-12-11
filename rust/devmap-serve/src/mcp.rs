@@ -57,7 +57,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::admission::Admission;
 use crate::protocol::{
-    dispatch, dispatch_with_stacked, validate_request, IpcCommand, IpcRequest, PROTOCOL_VERSION,
+    dispatch_with_stacked_cached, validate_request, ArchitectureCache, IpcCommand, IpcRequest,
+    PROTOCOL_VERSION,
 };
 use crate::repo_scope::{
     canonicalize_path, corrupt_store_message, infer_root_from_store, open_mcp_store_classified,
@@ -137,6 +138,7 @@ pub struct StoreSlot {
     /// repository its registry lists. `devmap mcp --workspace-tools` opts in.
     /// An unpinned server is not affected.
     workspace_tools_on_pin: bool,
+    architecture_cache: Arc<ArchitectureCache>,
     #[cfg(test)]
     stat_probes: AtomicUsize,
 }
@@ -183,6 +185,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::All,
             workspace_tools_on_pin: false,
+            architecture_cache: Arc::new(ArchitectureCache::new()),
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -221,6 +224,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::All,
             workspace_tools_on_pin: false,
+            architecture_cache: Arc::new(ArchitectureCache::new()),
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -250,6 +254,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::All,
             workspace_tools_on_pin: false,
+            architecture_cache: Arc::new(ArchitectureCache::new()),
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -264,6 +269,11 @@ untracked registry lists, or call through an unpinned server.",
     /// The tools this server lists and answers.
     pub fn tool_set(&self) -> ToolSet {
         self.tool_set
+    }
+
+    /// The shared architecture projection cache held by this MCP slot.
+    pub fn architecture_cache(&self) -> &Arc<ArchitectureCache> {
+        &self.architecture_cache
     }
 
     /// Record whether the client advertised MCP roots on `initialize`.
@@ -1248,6 +1258,7 @@ pub fn tool_for_command(tag: &str) -> Option<&'static str> {
 /// iteration reaching one.
 const TOOLS: &[(&str, &str)] = &[
     ("devmap_status", "status"),
+    ("devmap_architecture", "architecture"),
     ("devmap_search", "search"),
     ("devmap_ask", "ask"),
     ("devmap_ask_evidence", "ask_evidence"),
@@ -1313,6 +1324,7 @@ pub enum ToolSet {
 /// holds that.
 pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_status",
+    "devmap_architecture",
     "devmap_search",
     "devmap_ask_evidence",
     "devmap_impact",
@@ -1906,6 +1918,20 @@ writes nothing.",
                 // does not evaluate `oneOf` would then send both and get a
                 // server refusal it could not have predicted. The refusal is
                 // stated in both descriptions and enforced in `dispatch`.
+                "additionalProperties": false
+            }),
+        ),
+        "architecture" => (
+            "Query-time architectural projection over the live index and any stacked worktree delta: inferred layers, subsystems, entry points, and cross-subsystem edges. Cached in memory per `(generation_id, delta_mtime)`. Filter by `subsystem` or `layer` and control output size with `budget`. Always pass `repo_path`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subsystem": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Filter to subsystems matching this directory area prefix or substring."},
+                    "layer": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Filter to one inferred architectural layer (e.g. `entry`, `presentation`, `api`, `application`, `domain`, `data`, `infrastructure`, `shared`, `tests`, `config`, `other`)."},
+                    "budget": budget_prop(devmap_query::Budget::ARCHITECTURE)
+                },
                 "additionalProperties": false
             }),
         ),
@@ -2735,6 +2761,42 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["available", "docs_scanned", "docs_total", "references", "checked",
                 "skipped", "findings", "shown", "hidden", "total", "truncated", "tokens_used"],
+            "additionalProperties": true
+        }),
+        "architecture" => json!({
+            "type": "object",
+            "properties": {
+                "source_freshness": {"type": "object",
+                    "description": "Freshness status of the store and delta overlay used to compute the projection."},
+                "generation_id": {"type": ["integer", "null"],
+                    "description": "Latest committed generation id, or null when the store has no generation."},
+                "layers": {"type": "array",
+                    "description": "Inferred architectural layers ordered from entry/presentation to data/shared/tests/config."},
+                "subsystems": {"type": "array",
+                    "description": "Projected subsystems matching optional subsystem/layer filters, bounded by budget."},
+                "cross_subsystem_edges": {"type": "array",
+                    "description": "Directed dependencies between subsystems with edge counts and sample handoff paths."},
+                "shown": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "total": {"type": "integer",
+                    "description": "Total subsystems matching the filter before the token budget."},
+                "truncated": {"type": "boolean"},
+                "edges_shown": {"type": "integer"},
+                "edges_total": {"type": "integer"},
+                "edges_truncated": {"type": "boolean"},
+                "budget_used": {"type": "integer"},
+                "budget_limit": {"type": "integer"},
+                "used_stored_communities": {"type": "boolean",
+                    "description": "True when stored generation community summaries were read (clean store with no delta overlay)."},
+                "delta_applied": {"type": "boolean",
+                    "description": "True when live StackedStore delta rows were folded into the projection."},
+                "note": {"type": "string",
+                    "description": "Optional caveat when the store is empty or cold projection caps were reached."}
+            },
+            "required": ["source_freshness", "generation_id", "layers", "subsystems",
+                "cross_subsystem_edges", "shown", "hidden", "total", "truncated",
+                "edges_shown", "edges_total", "edges_truncated", "budget_used",
+                "budget_limit", "used_stored_communities", "delta_applied"],
             "additionalProperties": true
         }),
         other => unreachable!("command tag {other} has no output schema"),
@@ -3603,6 +3665,7 @@ async fn call_tool(
         request,
         &cancel,
         CALL_TIMEOUT.saturating_sub(started.elapsed()),
+        Arc::clone(&store.architecture_cache),
     )
     .await;
 
@@ -3848,6 +3911,7 @@ async fn recover_from_damage(
         },
         cancel,
         CALL_TIMEOUT.saturating_sub(started.elapsed()),
+        Arc::clone(&slot.architecture_cache),
     )
     .await;
     match again {
@@ -3914,6 +3978,7 @@ async fn recover_from_poison(
         },
         cancel,
         CALL_TIMEOUT.saturating_sub(started.elapsed()),
+        Arc::clone(&slot.architecture_cache),
     )
     .await
 }
@@ -3993,6 +4058,7 @@ async fn recover_from_full_text_damage(
         },
         cancel,
         CALL_TIMEOUT.saturating_sub(started.elapsed()),
+        Arc::clone(&slot.architecture_cache),
     )
     .await;
     match again {
@@ -4037,11 +4103,19 @@ async fn run_dispatch(
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     budget: Duration,
+    architecture_cache: Arc<ArchitectureCache>,
 ) -> DispatchOutcome {
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
     let handle = tokio::task::spawn_blocking(move || {
-        dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
+        dispatch_with_stacked_overlay(
+            &engine,
+            &attr_root,
+            request,
+            &worker_cancel,
+            &unapplied,
+            &architecture_cache,
+        )
     });
     tokio::time::timeout(budget, handle).await
 }
@@ -4052,6 +4126,7 @@ fn dispatch_with_stacked_overlay(
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
+    architecture_cache: &ArchitectureCache,
 ) -> anyhow::Result<Value> {
     // The lane opens its own base and delta, never the cached `engine`, and the
     // open reads both files: damage met there (a corrupt delta fails the open)
@@ -4063,10 +4138,19 @@ fn dispatch_with_stacked_overlay(
     }
     let stacked = match crate::repo_scope::open_lane_for_call(attr_root) {
         Ok(Some(stacked)) => stacked,
-        Ok(None) => return dispatch(engine, request, cancel, unapplied),
+        Ok(None) => {
+            return dispatch_with_stacked_cached(
+                engine,
+                None,
+                request,
+                cancel,
+                unapplied,
+                Some(architecture_cache),
+            )
+        }
         Err(error) => return Err(name_lane_damage(attr_root, error)),
     };
-    lane_answer(&stacked, request, cancel, unapplied)
+    lane_answer(&stacked, request, cancel, unapplied, architecture_cache)
         .map_err(|error| name_lane_damage(attr_root, error))
 }
 
@@ -4075,17 +4159,19 @@ fn lane_answer(
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
+    architecture_cache: &ArchitectureCache,
 ) -> anyhow::Result<Value> {
     let st = stacked.status()?;
     let is_status = matches!(request.command, IpcCommand::Status);
     // The engine merges the delta itself (`keyword_page` for search, the merged
     // edge index for every traversal), so no answer is patched afterwards.
-    let mut value = dispatch_with_stacked(
+    let mut value = dispatch_with_stacked_cached(
         stacked.base_store(),
         Some(stacked),
         request,
         cancel,
         unapplied,
+        Some(architecture_cache),
     )?;
     if is_status {
         if let Some(obj) = value.as_object_mut() {

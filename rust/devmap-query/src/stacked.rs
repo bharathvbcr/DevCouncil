@@ -5008,6 +5008,48 @@ mod tests {
         (root, stacked)
     }
 
+    #[cfg(feature = "parse")]
+    #[test]
+    fn architecture_projection_reflects_stacked_delta_without_manifest_rebuild() {
+        let (root, mut stacked) = dirty_stacked_lane("arch-delta");
+        let lane = root.join("lane-1");
+        // Add a brand-new subsystem file in the stacked worktree without
+        // rebuilding the base manifest.
+        fs::create_dir_all(lane.join("src/billing")).unwrap();
+        fs::write(
+            lane.join("src/billing/invoice.ts"),
+            "export function charge() { return 42; }\n",
+        )
+        .unwrap();
+        stacked.sync_worktree().unwrap();
+        assert!(stacked.has_delta_changes());
+
+        let projection = crate::architecture::project_architecture(
+            &stacked.base,
+            Some(&stacked),
+            &crate::cancel::Cancel::new(),
+        )
+        .expect("project stacked architecture");
+        assert!(projection.delta_applied);
+        assert!(
+            !projection.used_stored_communities,
+            "dirty stacked worktree must skip stale base $.communities"
+        );
+        assert!(
+            projection
+                .subsystems
+                .iter()
+                .any(|sub| sub.area == "src/billing"),
+            "expected new delta subsystem src/billing, got {:?}",
+            projection
+                .subsystems
+                .iter()
+                .map(|s| &s.area)
+                .collect::<Vec<_>>()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// The keyword page over a stacked store paired two independent
     /// "latest generation" reads: the rows, then the file list the scope is
     /// resolved against. A commit between them left rows from one generation
