@@ -1401,7 +1401,7 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
         .find(|r| r["path"].as_str() == Some(target) || r["id"].as_str() == Some(target))
         .or(matched.first())
     else {
-        let close = close_route_names(&mapped, target);
+        let close = close_route_names(mapped, target);
         let risk_reason = if close.is_empty() {
             format!("no route matched {target:?}. Run devmap_routes to list indexed routes.")
         } else {
