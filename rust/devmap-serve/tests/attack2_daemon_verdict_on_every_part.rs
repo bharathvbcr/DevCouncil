@@ -198,6 +198,8 @@ async fn every_part_of_every_daemon_and_mcp_answer_carries_the_stale_verdict() {
         ),
         ("devmap_dead_symbols", json!({}), json!({"cmd": "dead"})),
         ("devmap_clones", json!({}), json!({"cmd": "clones"})),
+        ("devmap_bloat", json!({}), json!({"cmd": "bloat"})),
+        ("devmap_intel", json!({}), json!({"cmd": "intel"})),
         (
             "devmap_affected_tests",
             json!({"targets": ["helper"]}),

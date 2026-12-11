@@ -3134,6 +3134,38 @@ impl StackedStore {
         Ok((candidates, unsigned))
     }
 
+    pub fn latest_symbol_sizes(&self) -> Result<(Vec<devmap_analyze::SymbolSizeRecord>, usize)> {
+        let (mut records, unrecognized) = self.base.latest_symbol_sizes()?;
+        if !self.has_delta_changes() {
+            return Ok((records, unrecognized));
+        }
+        records.retain(|rec| {
+            let p = Path::new(&rec.file_path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self.overlay.is_symbol_tombstoned(&rec.qualified_name)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            if let Some(ext) = self.overlay.added_extractions.get(path) {
+                for sym in &ext.symbols {
+                    records.push(devmap_analyze::SymbolSizeRecord {
+                        file_path: path.clone(),
+                        symbol_name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        kind: sym.kind,
+                        span_start: sym.span.start_byte,
+                        span_end: sym.span.end_byte,
+                        is_exported: sym.is_exported,
+                        body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                    });
+                }
+            }
+        }
+        Ok((records, unrecognized))
+    }
+
     pub fn search_literals(
         &self,
         query: &str,

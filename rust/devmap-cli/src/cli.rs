@@ -577,6 +577,12 @@ pub(crate) enum Commands {
     /// `structural` groups are the same shape under renaming, and are limited
     /// to callables.
     Clones(commands::clones::Args),
+
+    /// Oversized symbols and god files measured from persisted symbol spans and `body_nodes`.
+    Bloat(commands::bloat::Args),
+
+    /// Structural graph intelligence: god nodes, circular imports, and churn hotspots.
+    Intel(commands::intel::Args),
     /// Write the consumer artifacts: `repo_map.json` and its symbol-level
     /// companion `code_graph.json`.
     ///
@@ -1026,6 +1032,22 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_confidence(*min_confidence)
         }
         Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
+        Commands::Bloat(commands::bloat::Args {
+            budget,
+            min_nodes,
+            min_bytes,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            if *min_nodes == Some(0) {
+                return Err("--min-nodes must be at least 1".to_string());
+            }
+            if *min_bytes == Some(0) {
+                return Err("--min-bytes must be at least 1".to_string());
+            }
+            Ok(())
+        }
+        Commands::Intel(commands::intel::Args { budget, .. }) => check_budget(*budget),
         Commands::History(commands::history::Args { last }) => {
             if *last == 0 {
                 return Err("--last must be at least 1".to_string());
@@ -1126,6 +1148,8 @@ impl Commands {
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
             Commands::Clones(_) => "clones",
+            Commands::Bloat(_) => "bloat",
+            Commands::Intel(_) => "intel",
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
@@ -1246,6 +1270,8 @@ mod tests {
                 "devmap_preview",
             ),
             (&["devmap", "clones"], "clones", "devmap_clones"),
+            (&["devmap", "bloat"], "bloat", "devmap_bloat"),
+            (&["devmap", "intel"], "intel", "devmap_intel"),
             (
                 &["devmap", "cypher", "MATCH (a)-[r]->(b) RETURN a, b LIMIT 1"],
                 "cypher",

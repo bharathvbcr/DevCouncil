@@ -7,6 +7,7 @@ use super::{
     LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
+use devmap_analyze::bloat::SymbolSizeRecord;
 use devmap_analyze::clones::CloneCandidate;
 use devmap_analyze::model::{
     AnalysisDisclosure, DeadEvidence, DeadSymbolReport, ExcludedPopulation,
@@ -1751,6 +1752,66 @@ impl Store {
             });
         }
         Ok((candidates, unsigned))
+    }
+
+    /// Read symbol spans, `body_nodes`, symbol kinds, and export flags from
+    /// `payload_nodes` for the latest generation (schema v30, no migration).
+    ///
+    /// Symbols whose `body_nodes` is `NULL` are retained with `body_nodes: None`
+    /// so file-level symbol/export counts and byte spans stay exact while
+    /// callers can report explicit unmeasured-symbol denominators. The second
+    /// tuple element counts rows whose persisted `kind` this binary does not
+    /// recognize so they are still accounted for in the unmeasured denominator.
+    pub fn latest_symbol_sizes(&self) -> Result<(Vec<SymbolSizeRecord>, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok((Vec::new(), 0));
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
+                    n.is_exported, n.body_nodes
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY r.row_id, n.ord_in_file",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+            ))
+        })?;
+
+        let mut records = Vec::new();
+        let mut unrecognized = 0usize;
+        for row in rows {
+            let (path, name, qn, kind, start, end, is_exported, nodes) = row?;
+            let Some(kind) = SymbolKind::from_persisted(&kind) else {
+                unrecognized += 1;
+                continue;
+            };
+            let (span_start, span_end) = checked_span(&path, &name, start, end)?;
+            records.push(SymbolSizeRecord {
+                file_path: path,
+                symbol_name: name,
+                qualified_name: qn,
+                kind,
+                span_start,
+                span_end,
+                is_exported: is_exported != 0,
+                body_nodes: nodes.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+            });
+        }
+        Ok((records, unrecognized))
     }
 
     /// Count dead-symbol rows whose persisted confidence is at least `min`

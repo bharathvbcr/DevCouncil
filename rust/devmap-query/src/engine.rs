@@ -2757,6 +2757,301 @@ impl<'a> StoreQueryEngine<'a> {
         })
     }
 
+    /// Store-backed bloat diagnostics: oversized symbols and god files.
+    ///
+    /// Reads symbol spans, `body_nodes`, kinds, and export flags directly from
+    /// `payload_nodes` (schema v30) and reports explicit measurement
+    /// denominators so unmeasured files never read as clean.
+    pub fn bloat(
+        &self,
+        token_budget: u32,
+        min_nodes: Option<u32>,
+        min_bytes: Option<usize>,
+        under: Option<&str>,
+    ) -> anyhow::Result<BloatReport> {
+        self.exit(|| {
+            if min_nodes == Some(0) {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "min_nodes must be at least 1".to_string(),
+                }));
+            }
+            if min_bytes == Some(0) {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "min_bytes must be at least 1".to_string(),
+                }));
+            }
+            if self.store.latest_generation_id()?.is_none() {
+                let reason = "no persisted generation is available";
+                return Ok(BloatReport {
+                    oversized_symbols: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    god_files: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    total_symbols: 0,
+                    measured_symbols: 0,
+                    unmeasured_symbols: 0,
+                    total_files: 0,
+                    unmeasured_files: 0,
+                });
+            }
+            self.cancel.check()?;
+            let (mut records, unrecognized) = if let Some(stacked) = self.stacked {
+                stacked.latest_symbol_sizes()?
+            } else {
+                self.store.latest_symbol_sizes()?
+            };
+            self.cancel.check()?;
+            let scoped_unrecognized = match under {
+                None => unrecognized,
+                Some(raw) => {
+                    let root = self.latest_repo_root()?;
+                    let scope = clone_path_scope(raw, root.as_deref())
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+                    let indexed = records
+                        .iter()
+                        .any(|rec| devmap_analyze::path_is_under(&rec.file_path, &scope))
+                        || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
+                            files
+                                .iter()
+                                .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
+                        });
+                    if !indexed {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "bloat path {raw:?}: no indexed file is under {scope:?}, so a \
+                                 report narrowed to it would be empty for want of a file, not for \
+                                 want of bloat; name a repository-relative file or directory the \
+                                 index holds"
+                            ),
+                        }));
+                    }
+                    records.retain(|rec| devmap_analyze::path_is_under(&rec.file_path, &scope));
+                    0
+                }
+            };
+
+            let mut thresholds = devmap_analyze::BloatThresholds::default();
+            if let Some(nodes) = min_nodes {
+                thresholds.min_body_nodes = nodes;
+            }
+            if let Some(bytes) = min_bytes {
+                thresholds.min_symbol_bytes = bytes;
+            }
+            let summary = devmap_analyze::analyze_bloat(&records, scoped_unrecognized, &thresholds);
+
+            let (symbol_budget, file_budget) = if summary.god_files.is_empty() {
+                (token_budget, 1)
+            } else if summary.oversized_symbols.is_empty() {
+                (1, token_budget)
+            } else {
+                let sym = ((u64::from(token_budget) * 60) / 100).max(1) as u32;
+                let file = token_budget.saturating_sub(sym).max(1);
+                (sym, file)
+            };
+
+            Ok(BloatReport {
+                oversized_symbols: budget_take(
+                    summary.oversized_symbols,
+                    symbol_budget,
+                    oversized_symbol_tokens,
+                ),
+                god_files: budget_take(summary.god_files, file_budget, god_file_tokens),
+                total_symbols: summary.total_symbols,
+                measured_symbols: summary.measured_symbols,
+                unmeasured_symbols: summary.unmeasured_symbols,
+                total_files: summary.total_files,
+                unmeasured_files: summary.unmeasured_files,
+            })
+        })
+    }
+
+    /// Interactive graph intelligence: deduplicated god nodes with symbol size
+    /// context, confidence-filtered import cycles excluding package barrels,
+    /// and churn × coupling hotspots incorporating call fan-in and file size.
+    ///
+    /// Reuses [`devmap_analyze::graph_intel_with_options`] — the exact same
+    /// scoring engine used by `code_graph.json` — so interactive rankings and
+    /// static exports agree for the same generation.
+    pub fn graph_intel(
+        &self,
+        token_budget: u32,
+        kind: Option<GraphIntelKind>,
+        under: Option<&str>,
+    ) -> anyhow::Result<GraphIntelReport> {
+        self.exit(|| {
+            let Some((_, repo_root, files)) = self.latest_scope_inputs()? else {
+                let reason = "no persisted generation is available";
+                return Ok(GraphIntelReport {
+                    god_nodes: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    circular_imports: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    hotspots: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    hotspots_computed: false,
+                    hotspots_unavailable_reason: reason.to_string(),
+                    hotspots_churn_truncated: false,
+                });
+            };
+            self.cancel.check()?;
+
+            let known_files: std::collections::BTreeSet<&str> =
+                files.iter().map(|(path, _)| path.as_str()).collect();
+            let scope = match under {
+                None => None,
+                Some(raw) => {
+                    let scope = clone_path_scope(raw, repo_root.as_deref())
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+                    let indexed = known_files
+                        .iter()
+                        .any(|path| devmap_analyze::path_is_under(path, &scope));
+                    if !indexed {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "intel path {raw:?}: no indexed file is under {scope:?}, so a \
+                                 report narrowed to it would be empty for want of a file, not for \
+                                 want of findings; name a repository-relative file or directory \
+                                 the index holds"
+                            ),
+                        }));
+                    }
+                    Some(scope)
+                }
+            };
+
+            let mut edges = Vec::new();
+            if let Some((_, index)) = self.generation_edges_with_id()? {
+                for id in 0..index.len() as u32 {
+                    if id & 4095 == 0 {
+                        self.cancel.check()?;
+                    }
+                    // Matches `METRIC_FLOOR_MILLIS` (400) in `devmap_analyze::graph_intel`.
+                    if !index.admits(id, 0.4) {
+                        continue;
+                    }
+                    edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
+                }
+            }
+            self.cancel.check()?;
+
+            let (symbol_sizes, _) = if let Some(stacked) = self.stacked {
+                stacked.latest_symbol_sizes()?
+            } else {
+                self.store.latest_symbol_sizes()?
+            };
+            self.cancel.check()?;
+
+            let churn = match kind {
+                Some(GraphIntelKind::GodNodes) => devmap_analyze::FileChurn::unavailable(
+                    "not requested (filtered to god_nodes)",
+                ),
+                Some(GraphIntelKind::CircularImports) => devmap_analyze::FileChurn::unavailable(
+                    "not requested (filtered to circular_imports)",
+                ),
+                None | Some(GraphIntelKind::Hotspots) => match repo_root.as_deref() {
+                    Some(root) => crate::inventory::churn(std::path::Path::new(root)),
+                    None => devmap_analyze::FileChurn::unavailable(
+                        "no repository root was recorded for this generation, so no history was read",
+                    ),
+                },
+            };
+
+            let intel = devmap_analyze::graph_intel_with_options(
+                &edges,
+                &churn,
+                &known_files,
+                &symbol_sizes,
+                devmap_analyze::GraphIntelCaps::UNCAPPED,
+            );
+
+            let want_gods = matches!(kind, None | Some(GraphIntelKind::GodNodes));
+            let want_cycles = matches!(kind, None | Some(GraphIntelKind::CircularImports));
+            let want_hotspots = matches!(kind, None | Some(GraphIntelKind::Hotspots));
+
+            let god_nodes: Vec<_> = if want_gods {
+                intel
+                    .god_nodes
+                    .into_iter()
+                    .filter(|node| {
+                        scope
+                            .as_deref()
+                            .is_none_or(|s| devmap_analyze::path_is_under(&node.path, s))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let circular_imports: Vec<_> = if want_cycles {
+                intel
+                    .circular_imports
+                    .into_iter()
+                    .filter(|cycle| {
+                        scope.as_deref().is_none_or(|s| {
+                            cycle
+                                .nodes
+                                .iter()
+                                .any(|path| devmap_analyze::path_is_under(path, s))
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hotspots: Vec<_> = if want_hotspots {
+                intel
+                    .hotspots
+                    .into_iter()
+                    .filter(|h| {
+                        scope
+                            .as_deref()
+                            .is_none_or(|s| devmap_analyze::path_is_under(&h.path, s))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let (god_budget, cycle_budget, hotspot_budget) = match kind {
+                Some(GraphIntelKind::GodNodes) => (token_budget, 1, 1),
+                Some(GraphIntelKind::CircularImports) => (1, token_budget, 1),
+                Some(GraphIntelKind::Hotspots) => (1, 1, token_budget),
+                None => {
+                    let active = usize::from(!god_nodes.is_empty())
+                        + usize::from(!circular_imports.is_empty())
+                        + usize::from(!hotspots.is_empty());
+                    if active <= 1 {
+                        (token_budget, token_budget, token_budget)
+                    } else {
+                        let share = (token_budget / active as u32).max(1);
+                        let remainder = token_budget.saturating_sub(share * active as u32);
+                        let g = if god_nodes.is_empty() {
+                            1
+                        } else {
+                            share.saturating_add(remainder)
+                        };
+                        let c = if circular_imports.is_empty() { 1 } else { share };
+                        let h = if hotspots.is_empty() { 1 } else { share };
+                        (g, c, h)
+                    }
+                }
+            };
+
+            Ok(GraphIntelReport {
+                god_nodes: budget_take(god_nodes, god_budget, god_node_tokens),
+                circular_imports: budget_take(circular_imports, cycle_budget, import_cycle_tokens),
+                hotspots: budget_take(hotspots, hotspot_budget, hotspot_tokens),
+                hotspots_computed: intel.hotspots_computed,
+                hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
+                hotspots_churn_truncated: intel.hotspots_churn_truncated,
+            })
+        })
+    }
+
     /// Definitions in one file as signature plus span — never the body.
     ///
     /// An empty file and a path the index does not contain are different
@@ -4222,6 +4517,15 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
     }
 }
 
+pub fn parse_graph_intel_kind(name: &str) -> Option<GraphIntelKind> {
+    match name {
+        "god_nodes" => Some(GraphIntelKind::GodNodes),
+        "circular_imports" => Some(GraphIntelKind::CircularImports),
+        "hotspots" => Some(GraphIntelKind::Hotspots),
+        _ => None,
+    }
+}
+
 /// The repository-relative path a `clones` report is narrowed to, or why the
 /// one asked for cannot narrow it.
 ///
@@ -4306,6 +4610,28 @@ pub fn clone_group_tokens(group: &devmap_analyze::CloneGroup) -> u32 {
     /// One member line: a path, a symbol name, and a span.
     const MEMBER_TOKENS: u32 = 25;
     HEADER_TOKENS + group.members.len() as u32 * MEMBER_TOKENS
+}
+
+pub fn oversized_symbol_tokens(sym: &devmap_analyze::OversizedSymbol) -> u32 {
+    const BASE_TOKENS: u32 = 28;
+    BASE_TOKENS + sym.reasons.len() as u32 * 6
+}
+
+pub fn god_file_tokens(file: &devmap_analyze::GodFile) -> u32 {
+    const BASE_TOKENS: u32 = 30;
+    BASE_TOKENS + file.reasons.len() as u32 * 6
+}
+
+pub fn god_node_tokens(_node: &devmap_analyze::GodNode) -> u32 {
+    24
+}
+
+pub fn import_cycle_tokens(cycle: &devmap_analyze::ImportCycle) -> u32 {
+    10 + cycle.nodes.len() as u32 * 8
+}
+
+pub fn hotspot_tokens(_hotspot: &devmap_analyze::Hotspot) -> u32 {
+    24
 }
 
 fn edge_node_matches(file: &str, symbol: &str, query: &str) -> bool {

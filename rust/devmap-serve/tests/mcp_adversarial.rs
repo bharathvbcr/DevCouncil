@@ -359,7 +359,11 @@ async fn every_published_default_is_the_default_that_is_applied() {
         // Minimum arguments that make each tool answerable, so a difference is
         // attributable to the defaulted field and not to a missing required one.
         let base = match tool.as_str() {
-            "devmap_status" | "devmap_dead_symbols" | "devmap_clones" => json!({}),
+            "devmap_status"
+            | "devmap_dead_symbols"
+            | "devmap_clones"
+            | "devmap_bloat"
+            | "devmap_intel" => json!({}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_dependencies" | "devmap_impact" => json!({"target": "core.py"}),
             "devmap_trace" => json!({"from": "helper"}),
@@ -517,6 +521,8 @@ async fn the_two_transports_answer_the_same_question_identically() {
         ),
         ("devmap_dead_symbols", json!({}), json!({"cmd": "dead"})),
         ("devmap_clones", json!({}), json!({"cmd": "clones"})),
+        ("devmap_bloat", json!({}), json!({"cmd": "bloat"})),
+        ("devmap_intel", json!({}), json!({"cmd": "intel"})),
         (
             "devmap_preview",
             json!({"file": "core.py", "content": "def gone():\n    pass\n"}),
