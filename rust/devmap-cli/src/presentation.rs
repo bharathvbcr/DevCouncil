@@ -91,6 +91,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Neighbors(_) => ("Neighbors", "Meeting the neighbors"),
         Commands::Trace(_) => ("Call trail", "Following the call trail"),
         Commands::Dead(_) => ("Dead-code candidates", "Looking for loose ends"),
+        Commands::Unwired(_) => ("Unwired files", "Checking module wiring"),
         Commands::Explore(_) => ("Explore", "Unfolding the map"),
         Commands::Affected(_) => ("Affected tests", "Following the test trails"),
         Commands::Preview(_) => ("Edit preview", "Trying the next shape"),

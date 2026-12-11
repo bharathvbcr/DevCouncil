@@ -588,6 +588,7 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         ("devmap_literals", json!({"query": "session."})),
         ("devmap_doc_drift", json!({})),
         ("devmap_affected_tests", json!({"targets": ["helper"]})),
+        ("devmap_unwired_files", json!({})),
         (
             "devmap_cypher",
             json!({"query": "MATCH (a)-[r:calls]->(b) RETURN a, b"}),

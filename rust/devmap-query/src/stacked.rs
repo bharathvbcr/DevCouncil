@@ -1973,6 +1973,17 @@ impl StackedStore {
         ))
     }
 
+    /// Why base `unreachable_files` are not served over a dirty lane.
+    /// Full-graph dead-cluster SCCs are not recomputed incrementally on stacked
+    /// worktrees, so serving base reachability paths over a dirty delta would
+    /// report stale results.
+    pub fn unreachable_files_dropped_reason(&self) -> Option<String> {
+        let delta = self.delta_files_summary()?;
+        Some(format!(
+            "unreachable files are incomplete over this lane: full-graph reachability cannot see the stacked delta, which {delta}; run `devmap build` for complete reachability"
+        ))
+    }
+
     /// "edits or adds N file(s) (..) and deletes M (..)" for the delta, or
     /// `None` when it changes nothing.
     fn delta_files_summary(&self) -> Option<String> {
@@ -2959,11 +2970,20 @@ impl StackedStore {
         limit: usize,
         cancel: &crate::cancel::Cancel,
     ) -> Result<Option<DeadPage>> {
+        self.dead_page_filtered(limit, &devmap_store::DeadQueryFilter::default(), cancel)
+    }
+
+    pub fn dead_page_filtered(
+        &self,
+        limit: usize,
+        filter: &devmap_store::DeadQueryFilter,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<DeadPage>> {
         if !self.has_delta_changes() {
-            return Ok(self.base.dead_page(limit)?);
+            return Ok(self.base.dead_page_filtered(limit, filter)?);
         }
         let fetch = limit.saturating_add(self.overlay.modified_files.len() * 8 + 64);
-        let Some(mut page) = self.base.dead_page(fetch)? else {
+        let Some(mut page) = self.base.dead_page_filtered(fetch, filter)? else {
             return Ok(None);
         };
         let edges_opt = self.generation_edges_with_id(cancel)?.map(|(_, idx)| idx);
@@ -2998,6 +3018,184 @@ impl StackedStore {
         page.total_non_exempt = page.total_non_exempt.saturating_sub(removed_count);
         if page.rows.len() > limit {
             page.rows.truncate(limit);
+        }
+        Ok(Some(page))
+    }
+
+    pub fn unwired_page(
+        &self,
+        limit: usize,
+        filter: &devmap_store::UnwiredQueryFilter,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<devmap_store::UnwiredPage>> {
+        if !self.has_delta_changes() {
+            return Ok(self.base.unwired_page(limit, filter)?);
+        }
+        let base_filter = devmap_store::UnwiredQueryFilter {
+            paths: filter.paths.clone(),
+            languages: filter.languages.clone(),
+            include_unreachable: false,
+        };
+        let Some(mut page) = self.base.unwired_page(usize::MAX, &base_filter)? else {
+            return Ok(None);
+        };
+        if !page.liveness_recorded {
+            return Ok(Some(page));
+        }
+
+        // Remove tombstoned and modified base files; modified files are re-evaluated below.
+        page.rows.retain(|row| {
+            let p = Path::new(&row.file_path);
+            !self.overlay.is_file_tombstoned(p) && !self.overlay.modified_files.contains_key(p)
+        });
+
+        let overlay_non_authoring: HashSet<&str> = self
+            .overlay
+            .added_extractions
+            .iter()
+            .filter(|(_, ext)| devmap_analyze::is_non_authoring_importer(ext))
+            .map(|(path, _)| path.as_str())
+            .collect();
+
+        let mut overlay_dynamic_forms: BTreeSet<&str> = BTreeSet::new();
+        for (path, ext) in &self.overlay.added_extractions {
+            if self.overlay.is_file_tombstoned(Path::new(path))
+                || overlay_non_authoring.contains(path.as_str())
+            {
+                continue;
+            }
+            for annotation in &ext.wiring {
+                if annotation.kind == WiringKind::DynamicImport {
+                    overlay_dynamic_forms.insert(annotation.details.as_str());
+                }
+            }
+        }
+
+        // Collect wiring evidence from the merged edge index:
+        // - Edges from delta authoring files can clear base unwired files AND wire delta files.
+        // - Edges from base files can wire delta files (checked lazily for non-authoring).
+        let mut delta_wired_files: HashSet<String> = HashSet::new();
+        let mut delta_imported_go_dirs: BTreeSet<String> = BTreeSet::new();
+        let mut any_wired_delta_files: HashSet<String> = HashSet::new();
+        let mut any_imported_go_dirs: BTreeSet<String> = BTreeSet::new();
+        let mut base_non_authoring_cache: HashMap<String, bool> = HashMap::new();
+
+        if let Some((_, index)) = self.generation_edges_with_id(cancel)? {
+            for id in 0..index.len() as u32 {
+                let src = index.source_file(id);
+                let tgt = index.target_file(id);
+                let tgt_sym = index.target_symbol(id);
+                let kind = index.kind(id);
+                let conf = index.confidence(id);
+                if src == tgt || !devmap_analyze::is_wiring_evidence_parts(kind, conf) {
+                    continue;
+                }
+                let src_is_delta = self.overlay.added_extractions.contains_key(src);
+                if src_is_delta {
+                    if overlay_non_authoring.contains(src) {
+                        continue;
+                    }
+                    if !tgt.is_empty() {
+                        delta_wired_files.insert(tgt.to_string());
+                        any_wired_delta_files.insert(tgt.to_string());
+                    }
+                    if let Some(dir) = devmap_analyze::go_package_dir_from_target(tgt_sym) {
+                        delta_imported_go_dirs.insert(dir.to_string());
+                        any_imported_go_dirs.insert(dir.to_string());
+                    }
+                } else {
+                    let targets_delta = (!tgt.is_empty()
+                        && self.overlay.added_extractions.contains_key(tgt))
+                        || devmap_analyze::go_package_dir_from_target(tgt_sym).is_some();
+                    if !targets_delta {
+                        continue;
+                    }
+                    let is_non_auth = if let Some(&cached) = base_non_authoring_cache.get(src) {
+                        cached
+                    } else {
+                        let non_auth = self
+                            .base
+                            .latest_extraction_for_path(src)?
+                            .as_ref()
+                            .is_some_and(devmap_analyze::is_non_authoring_importer);
+                        base_non_authoring_cache.insert(src.to_string(), non_auth);
+                        non_auth
+                    };
+                    if is_non_auth {
+                        continue;
+                    }
+                    if !tgt.is_empty() {
+                        any_wired_delta_files.insert(tgt.to_string());
+                    }
+                    if let Some(dir) = devmap_analyze::go_package_dir_from_target(tgt_sym) {
+                        any_imported_go_dirs.insert(dir.to_string());
+                    }
+                }
+            }
+        }
+
+        let any_imported_go_refs: BTreeSet<&str> =
+            any_imported_go_dirs.iter().map(String::as_str).collect();
+
+        // Clear any base unwired file that gained production wiring or dynamic import from the delta.
+        page.rows.retain(|row| {
+            let in_delta_go_pkg = row.language.eq_ignore_ascii_case("go")
+                && delta_imported_go_dirs
+                    .contains(devmap_analyze::go_file_package_dir(&row.file_path));
+            !delta_wired_files.contains(&row.file_path)
+                && !in_delta_go_pkg
+                && !devmap_analyze::reached_dynamically(&row.file_path, &overlay_dynamic_forms)
+        });
+
+        // Evaluate added/modified overlay files using the shared FileLiveness helper.
+        for (rel_path, ext) in &self.overlay.added_extractions {
+            if self.overlay.is_file_tombstoned(Path::new(rel_path)) {
+                continue;
+            }
+            if !filter.paths.is_empty()
+                && !filter
+                    .paths
+                    .iter()
+                    .any(|prefix| crate::scope::under_prefix(rel_path, prefix))
+            {
+                continue;
+            }
+            if !filter.languages.is_empty()
+                && !filter
+                    .languages
+                    .iter()
+                    .any(|lang| lang.eq_ignore_ascii_case(&ext.language))
+            {
+                continue;
+            }
+            if any_wired_delta_files.contains(rel_path)
+                || devmap_analyze::file_is_in_imported_go_package(ext, &any_imported_go_refs)
+                || devmap_analyze::reached_dynamically(rel_path, &overlay_dynamic_forms)
+            {
+                continue;
+            }
+            if matches!(
+                devmap_analyze::classify_file_liveness(ext),
+                devmap_analyze::FileLivenessDecision::Candidate
+            ) {
+                page.rows.push(devmap_analyze::FileLivenessReport {
+                    file_path: rel_path.clone(),
+                    language: ext.language.clone(),
+                    is_unwired: true,
+                    is_unreachable: false,
+                    exclusion_reason: None,
+                });
+            }
+        }
+
+        page.rows.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        page.rows.dedup_by(|a, b| a.file_path == b.file_path);
+        page.total_matching = page.rows.len();
+        if page.rows.len() > limit {
+            page.rows.truncate(limit);
+        }
+        if filter.include_unreachable {
+            page.unreachable_incomplete = self.unreachable_files_dropped_reason();
         }
         Ok(Some(page))
     }
@@ -9513,6 +9711,115 @@ mod tests {
             "{:?}",
             answer.walk_incomplete
         );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn unwired_over_a_lane_evaluates_delta_and_marks_unreachable_incomplete() {
+        let (root, _anchor, lane) = lane_over(
+            "unwired-stacked-delta",
+            &[
+                (
+                    "app/main.py",
+                    "from app.core import helper\n\nif __name__ == \"__main__\":\n    helper()\n",
+                ),
+                ("app/core.py", "def helper():\n    return 1\n"),
+                ("app/orphan.py", "def stranded():\n    return 2\n"),
+            ],
+        );
+
+        let clean = StackedStore::open(&lane).unwrap();
+        let engine = crate::StoreQueryEngine::new(clean.base_store()).with_stacked(Some(&clean));
+        let clean_unwired = engine.unwired_files(4000, None, false).unwrap();
+        let clean_paths: Vec<&str> = clean_unwired
+            .items
+            .iter()
+            .map(|r| r.file_path.as_str())
+            .collect();
+        assert!(
+            clean_paths.contains(&"app/orphan.py"),
+            "clean base should report app/orphan.py as unwired: {clean_paths:?}"
+        );
+        assert!(
+            !clean_paths.contains(&"app/core.py"),
+            "clean base should not report wired app/core.py: {clean_paths:?}"
+        );
+        assert!(clean_unwired.unreachable_files_incomplete.is_none());
+
+        // Dirty delta: wire app/orphan.py from app/main.py, and add a brand-new unwired file.
+        fs::write(
+            lane.join("app/main.py"),
+            "from app.core import helper\nfrom app.orphan import stranded\n\nif __name__ == \"__main__\":\n    helper()\n    stranded()\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("app/brand_new.py"),
+            "def untouched():\n    return 3\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+
+        let dirty = StackedStore::open(&lane).unwrap();
+        let dirty_engine =
+            crate::StoreQueryEngine::new(dirty.base_store()).with_stacked(Some(&dirty));
+        let dirty_unwired = dirty_engine.unwired_files(4000, None, false).unwrap();
+        let dirty_paths: Vec<&str> = dirty_unwired
+            .items
+            .iter()
+            .map(|r| r.file_path.as_str())
+            .collect();
+        assert!(
+            !dirty_paths.contains(&"app/orphan.py"),
+            "adding a production import in delta must clear base unwired file: {dirty_paths:?}"
+        );
+        assert!(
+            dirty_paths.contains(&"app/brand_new.py"),
+            "adding a new unwired file in delta must report it: {dirty_paths:?}"
+        );
+
+        // Requesting include_unreachable on a dirty lane marks unreachable_files_incomplete.
+        let with_unreachable = dirty_engine.unwired_files(4000, None, true).unwrap();
+        assert!(
+            with_unreachable.unreachable_files_incomplete.is_some(),
+            "dirty lane with include_unreachable must mark unreachable_files_incomplete"
+        );
+
+        // dead_symbols_filtered on a dirty lane also marks unreachable_files_incomplete instead of serving stale base paths.
+        let dirty_dead = dirty_engine.dead_symbols_filtered(4000, None, 0.0).unwrap();
+        assert!(dirty_dead.unreachable_files.is_none());
+        assert!(dirty_dead.unreachable_files_incomplete.is_some());
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn unwired_files_returns_unavailable_when_generation_lacks_liveness_summary() {
+        let (root, anchor, _lane) = lane_over(
+            "unwired-legacy-gen",
+            &[("app/orphan.py", "def stranded():\n    return 1\n")],
+        );
+        let db_path = devmap_extract::paths::store_path(&anchor);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM generation_file_liveness_summary", [])
+            .unwrap();
+        conn.execute("DELETE FROM generation_file_liveness", [])
+            .unwrap();
+        drop(conn);
+
+        let store = Store::open(&db_path).unwrap();
+        let engine = crate::StoreQueryEngine::new(&store);
+        let resp = engine.unwired_files(4000, None, false).unwrap();
+        match resp.resolution {
+            crate::ResolutionAvailability::Unavailable { reason } => {
+                assert!(
+                    reason.contains("not recorded") && reason.contains("devmap build"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected Unavailable for older generation, got {other:?}"),
+        }
         let _ = remove_readonly_tree(&root);
     }
 

@@ -471,6 +471,13 @@ pub(crate) enum Commands {
     /// not appear here. Read `walk_incomplete` before treating an empty or
     /// short list as complete coverage.
     Dead(commands::dead::Args),
+    /// Unwired source files — modules with no production import or wiring
+    /// evidence into them.
+    ///
+    /// Prefer this over `unreachable_files` when checking whether a new module
+    /// is wired into a real caller. Pass `--include-unreachable` to also list
+    /// files marked unreachable by the call-graph dead-cluster pass.
+    Unwired(commands::unwired::Args),
     /// Definitions in one file as signature plus span — never the body.
     ///
     /// When a signature was not extracted the span is still returned and the
@@ -873,7 +880,15 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
-        Commands::Dead(commands::dead::Args { budget }) => check_budget(*budget),
+        Commands::Dead(commands::dead::Args {
+            budget,
+            min_confidence,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            check_confidence(*min_confidence)
+        }
+        Commands::Unwired(commands::unwired::Args { budget, .. }) => check_budget(*budget),
         Commands::Skeleton(commands::skeleton::Args { budget, .. }) => check_budget(*budget),
         Commands::Suspects(commands::suspects::Args { since, depth, .. }) => {
             // A blank revision would make the window `..HEAD`, which git reads
@@ -1117,6 +1132,7 @@ impl Commands {
             Commands::Neighbors(_) => "neighbors",
             Commands::Trace(_) => "trace",
             Commands::Dead(_) => "dead",
+            Commands::Unwired(_) => "unwired",
             Commands::Skeleton(_) => "skeleton",
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
@@ -1206,6 +1222,7 @@ mod tests {
             ),
             (&["devmap", "trace", "a", "b"], "trace", "devmap_trace"),
             (&["devmap", "dead"], "dead", "devmap_dead_symbols"),
+            (&["devmap", "unwired"], "unwired", "devmap_unwired_files"),
             (
                 &["devmap", "skeleton", "src/lib.rs"],
                 "skeleton",

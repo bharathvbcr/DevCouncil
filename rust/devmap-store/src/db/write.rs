@@ -2033,6 +2033,57 @@ impl Store {
         }
         drop(dead_charge);
 
+        {
+            let _charge = charge(&mut spent.dead);
+            let liveness_scan = devmap_analyze::file_liveness_scan(
+                extractions,
+                &resolution.edges,
+                &analysis.dead_clusters.unreachable_files,
+            );
+            let mut insert_row = tx.prepare(
+                "INSERT INTO generation_file_liveness
+                 (generation_id, file_path, language, is_unwired, is_unreachable, exclusion_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for row in &liveness_scan.rows {
+                insert_row.execute(params![
+                    gen_id,
+                    row.file_path,
+                    row.language,
+                    row.is_unwired as i32,
+                    row.is_unreachable as i32,
+                    row.exclusion_reason.as_deref(),
+                ])?;
+            }
+            let not_code_json = serde_json::to_string(&liveness_scan.exclusions.not_code_reasons)
+                .map_err(|error| {
+                refusal(format!(
+                    "file-liveness exclusion serialization failed: {error}"
+                ))
+            })?;
+            let import_blind_paths_json =
+                serde_json::to_string(&liveness_scan.exclusions.import_blind_paths).map_err(
+                    |error| refusal(format!("file-liveness paths serialization failed: {error}")),
+                )?;
+            tx.execute(
+                "INSERT INTO generation_file_liveness_summary
+                 (generation_id, excluded_coverage_loss, excluded_import_blind,
+                  excluded_not_code, excluded_exempt, excluded_directory_unit,
+                  excluded_not_code_json, excluded_import_blind_paths_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    gen_id,
+                    i64::try_from(liveness_scan.exclusions.coverage_loss).unwrap_or(i64::MAX),
+                    i64::try_from(liveness_scan.exclusions.import_blind).unwrap_or(i64::MAX),
+                    i64::try_from(liveness_scan.exclusions.not_code).unwrap_or(i64::MAX),
+                    i64::try_from(liveness_scan.exclusions.exempt).unwrap_or(i64::MAX),
+                    i64::try_from(liveness_scan.exclusions.directory_unit).unwrap_or(i64::MAX),
+                    not_code_json,
+                    import_blind_paths_json,
+                ],
+            )?;
+        }
+
         // D17: the unresolved-call ledger. Written inside the same transaction
         // as everything else, so a generation can never be observable while
         // claiming a completeness it did not record.

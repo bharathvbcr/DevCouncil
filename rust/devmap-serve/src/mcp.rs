@@ -1256,6 +1256,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_trace", "trace"),
     ("devmap_neighbors", "neighbors"),
     ("devmap_dead_symbols", "dead"),
+    ("devmap_unwired_files", "unwired"),
     ("devmap_skeleton", "skeleton"),
     ("devmap_clones", "clones"),
     ("devmap_preview", "preview"),
@@ -1741,7 +1742,48 @@ measured, and `dead_clusters_incomplete` says why when the pass refused. \
 `dead_clusters_truncated` counts clusters the producer's cap left out. Always pass `repo_path`.",
             json!({
                 "type": "object",
-                "properties": {"budget": budget_prop(2000)},
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
+                    "paths": scope_paths_prop("the dead-symbol query"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("the dead-symbol query"),
+                    "kind": singular_filter_prop(
+                        "One symbol kind, ignoring case. Same as a single entry of kinds."),
+                    "kinds": scope_kinds_prop(),
+                    "min_confidence": confidence_prop()
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "unwired" => (
+            "Unwired source files — modules with no production import or wiring evidence into them. \
+Prefer this over `unreachable_files` when checking whether a new module is wired into a real \
+caller; use `devmap_dead_symbols` for symbol-level cleanup. Pass `path`/`paths` and \
+`language`/`languages` to narrow the result, and `include_unreachable: true` to also include \
+files marked unreachable by the call-graph dead-cluster pass. `unwired_exclusions` counts \
+files excluded by coverage loss, import-blind languages, non-code rules, or `FileLiveness::Exempt` \
+so an empty list can be distinguished from a filter that swallowed the repository. On dirty \
+stacked worktrees, unwired status is evaluated incrementally against the delta while \
+`unreachable_files_incomplete` notes that full-graph reachability was not recomputed. Always pass `repo_path`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
+                    "paths": scope_paths_prop("the unwired-files query"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("the unwired-files query"),
+                    "include_unreachable": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Also include files marked unreachable by the call-graph dead-cluster pass."
+                    }
+                },
                 "additionalProperties": false
             }),
         ),
@@ -2301,6 +2343,51 @@ Candidate list to verify, not a delete list.",
                         "description": "Why `dead_clusters` is absent when the pass ran and \
         refused — a graph too large to walk. Never read an absent `dead_clusters` as 'no abandoned \
         subsystems'."}),
+                );
+                properties.insert(
+                    "unreachable_files".into(),
+                    json!({"type": "array",
+                        "description": "File paths unreachable from entry roots according to the \
+        dead-cluster pass. Absent when the pass did not run or was dropped on a dirty stacked lane."}),
+                );
+                properties.insert(
+                    "unreachable_files_incomplete".into(),
+                    json!({"type": "string",
+                        "description": "Why `unreachable_files` is absent or incomplete (e.g. \
+        oversized graph refusal or dirty stacked worktree delta)."}),
+                );
+                properties.insert(
+                    "scope".into(),
+                    json!({"type": "object",
+                        "description": "Echo of the path, language, and kind filters applied."}),
+                );
+            }
+            schema
+        }
+        "unwired" => {
+            let mut schema = budgeted_envelope(
+                "Unwired source files (`file_path`, `language`, `is_unwired`, `is_unreachable`, \
+optional `exclusion_reason`). Read `unwired_exclusions` and `walk_incomplete` before treating \
+an empty list as complete coverage.",
+            );
+            if let Some(properties) = schema["properties"].as_object_mut() {
+                properties.insert(
+                    "unwired_exclusions".into(),
+                    json!({"type": "object",
+                        "description": "Generation-level exclusion counts (`coverage_loss`, \
+        `import_blind`, `import_blind_paths`, `not_code`, `not_code_reasons`, `exempt`, \
+        `directory_unit`)."}),
+                );
+                properties.insert(
+                    "unreachable_files_incomplete".into(),
+                    json!({"type": "string",
+                        "description": "Present when `include_unreachable` was requested over a \
+        dirty stacked lane where full-graph reachability was not recomputed."}),
+                );
+                properties.insert(
+                    "scope".into(),
+                    json!({"type": "object",
+                        "description": "Echo of the path and language filters applied."}),
                 );
             }
             schema
@@ -3056,7 +3143,7 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
 
     // Singular aliases fold after the schema check, which has to see them as
     // declared properties, and before serde, which only knows the plural lists.
-    if matches!(cmd, "search" | "explore") {
+    if matches!(cmd, "search" | "explore" | "dead" | "unwired") {
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }

@@ -229,7 +229,7 @@ def main():
         receipt(run([*base, "build", "--manifest", "--json"], root))
         queries = [
             ["search", "needle"], ["deps", "example.py"], ["impact", "needle"],
-            ["neighbors", "needle"], ["trace", "needle"], ["dead"], ["explore", "needle"],
+            ["neighbors", "needle"], ["trace", "needle"], ["dead"], ["unwired"], ["explore", "needle"],
             ["affected", "needle"], ["preview", "--file", "example.py", "--content", str(root / "example.py")],
             ["workspace", "list"], ["savings"], ["clones"], ["freshness"], ["status"],
             ["doctor"], ["session-report"], ["paths"], ["history"], ["snapshots"],

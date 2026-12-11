@@ -384,3 +384,92 @@ fn file_nodes_carry_a_liveness_verdict_the_page_can_render() {
         "the payload must carry the verdict the legend refers to"
     );
 }
+
+#[test]
+fn live_unwired_and_filtered_dead_cli_agree_with_artifacts() {
+    let root = temp_root("live-cli");
+    fs::create_dir_all(&root).expect("create probe root");
+    write_fixture(&root);
+    let db = root.join("index.sqlite");
+    run(&root, &db, &["build", root.to_str().expect("utf-8 root")]);
+    run(
+        &root,
+        &db,
+        &["manifest", root.to_str().expect("utf-8 root")],
+    );
+    let graph_path = devmap_extract::paths::code_graph_path(&root);
+    let graph: Value =
+        serde_json::from_slice(&fs::read(&graph_path).expect("read code_graph.json"))
+            .expect("parse code_graph.json");
+
+    // 1. `devmap unwired --json` matches `code_graph.json` `unwired_candidates`.
+    let out = run(&root, &db, &["unwired"]);
+    let unwired_json: Value = serde_json::from_slice(&out.stdout).expect("parse unwired json");
+    let live_paths: Vec<String> = unwired_json["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .map(|row| row["file_path"].as_str().unwrap().to_string())
+        .collect();
+    let graph_paths = strings(&graph, "unwired_candidates");
+    assert_eq!(
+        live_paths, graph_paths,
+        "live `devmap unwired` must match `code_graph.json` on a clean generation"
+    );
+    assert!(
+        unwired_json["unwired_exclusions"].is_object(),
+        "unwired response must carry unwired_exclusions"
+    );
+
+    // 2. `devmap unwired --path app --language python --json` narrows to app/orphan.py.
+    let scoped = run(
+        &root,
+        &db,
+        &["unwired", "--path", "app", "--language", "python"],
+    );
+    let scoped_json: Value = serde_json::from_slice(&scoped.stdout).expect("parse scoped json");
+    let scoped_paths: Vec<&str> = scoped_json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|r| r["file_path"].as_str().unwrap())
+        .collect();
+    assert_eq!(scoped_paths, vec!["app/orphan.py"]);
+    assert!(scoped_json["scope"].is_object());
+
+    // 3. `devmap dead --path app --language python --kind function --min-confidence 0.4 --json`
+    //    filters rows and forwards `unreachable_files`.
+    let dead = run(
+        &root,
+        &db,
+        &[
+            "dead",
+            "--path",
+            "app",
+            "--language",
+            "python",
+            "--kind",
+            "function",
+            "--min-confidence",
+            "0.4",
+        ],
+    );
+    let dead_json: Value = serde_json::from_slice(&dead.stdout).expect("parse dead json");
+    assert!(dead_json["scope"].is_object());
+    assert!(
+        dead_json.get("unreachable_files").is_some(),
+        "dead response must forward unreachable_files: {dead_json}"
+    );
+    for item in dead_json["items"].as_array().expect("dead items") {
+        assert!(
+            item["file_path"].as_str().unwrap().starts_with("app/"),
+            "unexpected path in filtered dead output: {item}"
+        );
+        assert!(
+            item["confidence"].as_f64().unwrap() >= 0.4 - 1e-6,
+            "unexpected confidence below min_confidence: {item}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

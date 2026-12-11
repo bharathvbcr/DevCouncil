@@ -84,6 +84,8 @@ pub const EDGE_TOKENS: u32 = 25;
 /// Token cost of one dead-symbol row, and so the divisor that turns a budget
 /// into how many rows are worth reading.
 pub(super) const DEAD_SYMBOL_TOKENS: u32 = 30;
+/// Token cost of one file-liveness row for `unwired_files`.
+pub(super) const UNWIRED_FILE_TOKENS: u32 = 20;
 
 /// Node ids listed per blast-radius band. The band's exact size travels in
 /// `node_count` regardless, so this trims the listing, never the count.

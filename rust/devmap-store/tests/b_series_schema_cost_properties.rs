@@ -43,7 +43,12 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// `generation_id`, in the order it deletes them. Since v28 these are the two
 /// relations that are still per-generation; nodes, literals, full-text rows,
 /// membership and digests are keyed by payload or by range.
-const PRUNED_PER_GENERATION: [&str; 2] = ["generation_coverage_gaps", "generation_dead_symbols"];
+const PRUNED_PER_GENERATION: [&str; 4] = [
+    "generation_coverage_gaps",
+    "generation_dead_symbols",
+    "generation_file_liveness",
+    "generation_file_liveness_summary",
+];
 
 /// What a generation *reads*, through the compatibility views and the two
 /// per-generation tables: the rows a prune must leave whole for a retained
