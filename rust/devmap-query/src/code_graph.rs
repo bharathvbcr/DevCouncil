@@ -22,7 +22,7 @@
 //! unconditionally, which is the flag `CLAUDE.md` already tells agents means
 //! "ignore `unreachable_files`".
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::artifacts::{file_area, refuse_foreign_artifact, write_atomic, write_consumer_artifact};
@@ -358,41 +358,6 @@ pub(crate) struct UnwiredScan {
     pub(crate) excluded_directory_unit: usize,
 }
 
-/// Whether any dynamic reference in the corpus names this file.
-///
-/// Three spellings, because a specifier does not have to name a file the way
-/// the filesystem does:
-///
-/// * the path as written — `import('./src/App.tsx')`;
-/// * the path without its extension — `import('./src/App')`, and `pkg.mod`
-///   arriving as the form `pkg/mod` for `pkg/mod.py`;
-/// * the package directory, for `importlib.import_module("pkg")` reaching
-///   `pkg/__init__.py`.
-fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
-    if forms.contains(path) {
-        return true;
-    }
-    if let Some((stem, _)) = path.rsplit_once('.') {
-        if forms.contains(stem) {
-            return true;
-        }
-    }
-    for init in [
-        "/__init__.py",
-        "/index.ts",
-        "/index.tsx",
-        "/index.js",
-        "/mod.rs",
-    ] {
-        if let Some(package) = path.strip_suffix(init) {
-            if forms.contains(package) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Whether one resolved edge is evidence that another file depends on this one.
 ///
 /// An `Imports` edge is not the only such evidence, and treating it as the only
@@ -441,29 +406,31 @@ fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
         || confidence_millis(edge.confidence.0) >= EXTRACTED_FLOOR_MILLIS
 }
 
-/// Whether this file sits in a Go package something imports.
+/// Index every dynamic-import spelling that can name `path` to `file_id`.
 ///
-/// A Go package is a directory, and an import names the package, not a file —
-/// there is no statement a Go author could write that would name
-/// `store/helpers.go` specifically. So the inbound edge lands on the synthetic
-/// package node and the files behind it are reachable with nothing pointing at
-/// them, which is the same shape as the same-package Java case and needs the
-/// same answer: the question is whether anything depends on this file, and
-/// something depends on the package it constitutes.
-///
-/// Matched on the file's own directory, not on a prefix: a package does not
-/// include its subdirectories, and treating `app/store` as covering
-/// `app/store/internal/x.go` would exempt a genuinely stranded file one level
-/// down.
-fn file_is_in_imported_go_package(ext: &Extraction, imported: &BTreeSet<&str>) -> bool {
-    if ext.language != "go" || imported.is_empty() {
-        return false;
+/// Three spellings, because a specifier does not have to name a file the way
+/// the filesystem does:
+/// * the path as written — `import('./src/App.tsx')`;
+/// * the path without its extension — `import('./src/App')`, and `pkg.mod`
+///   arriving as the form `pkg/mod` for `pkg/mod.py`;
+/// * the package directory, for `importlib.import_module("pkg")` reaching
+///   `pkg/__init__.py`.
+fn index_dynamic_forms<'a>(path: &'a str, file_id: u32, index: &mut HashMap<&'a str, Vec<u32>>) {
+    index.entry(path).or_default().push(file_id);
+    if let Some((stem, _)) = path.rsplit_once('.') {
+        index.entry(stem).or_default().push(file_id);
     }
-    let directory = match ext.file_path.rsplit_once('/') {
-        Some((directory, _file)) => directory,
-        None => "",
-    };
-    imported.contains(directory)
+    for init in [
+        "/__init__.py",
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/mod.rs",
+    ] {
+        if let Some(package) = path.strip_suffix(init) {
+            index.entry(package).or_default().push(file_id);
+        }
+    }
 }
 
 pub(crate) fn unwired_candidates(
@@ -471,22 +438,9 @@ pub(crate) fn unwired_candidates(
     edges: &[ResolvedEdge],
 ) -> UnwiredScan {
     // Files whose *import* of something is not evidence that a human wired it.
-    //
-    // `TestFile` was here alone, and the same sentence is true of the other two
-    // — more strongly, if anything. A test importing a module is a real
-    // dependency that says nothing about production wiring; a **vendored**
-    // bundle importing one is a third party's dependency in a tree this
-    // repository does not author, and a **generated** file's import was written
-    // by a code generator from a spec, not by anyone deciding the module should
-    // exist. Either one silently cleared a genuinely stranded module: one
-    // vendored blob with a broad import surface can mark half a tree wired.
-    //
-    // Pre-existing, and `is_wiring_evidence` widened the surface it applies to,
-    // which is what makes it worth closing now rather than noting.
-    //
-    // Only the *source* side is filtered. A vendored file can still be an
-    // unwired candidate itself — that question is answered by the
-    // `WiringKind::Vendored` exemption further down, on its own grounds.
+    // Outgoing edges from these files are omitted from the file condensation
+    // DAG so tests, vendored bundles, and generated files never propagate
+    // liveness into production modules.
     let non_authoring_importers: BTreeSet<&str> = extractions
         .iter()
         .filter(|ext| {
@@ -499,27 +453,36 @@ pub(crate) fn unwired_candidates(
         })
         .map(|ext| ext.file_path.as_str())
         .collect();
-    // Kept under its old name for the two later reads that mean exactly "a
-    // test", so widening this set could not silently widen those.
-    let test_files: BTreeSet<&str> = extractions
-        .iter()
-        .filter(|ext| ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile))
-        .map(|ext| ext.file_path.as_str())
-        .collect();
 
-    let mut depended_on_by_production: BTreeSet<&str> = BTreeSet::new();
-    // Directories named by a Go package import. `go_import_edge_targets`
-    // collapses an `import "app/store"` onto one synthetic
-    // `package:app/store/store` node instead of one edge per file, so the files
-    // in an imported package have **no inbound file-level edge at all** and
-    // every one of them was reported as unwired. Measured on this repository:
-    // nine of the eleven remaining Go candidates were files in packages that
-    // other packages import.
-    //
-    // The collapse itself is right — it is what keeps a 200-file package from
-    // fanning one import into 200 edges — so this reads the node back rather
-    // than undoing it.
-    let mut imported_go_packages: BTreeSet<&str> = BTreeSet::new();
+    // Assign deterministic node IDs to every indexed file and build fast
+    // lookup tables for Go package directories and dynamic-import spellings.
+    let mut file_id_of: HashMap<&str, u32> = HashMap::with_capacity(extractions.len());
+    let mut go_dir_to_files: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut dynamic_targets: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut num_nodes = 0usize;
+
+    for ext in extractions {
+        let path = ext.file_path.as_str();
+        if file_id_of.contains_key(path) {
+            continue;
+        }
+        let id = num_nodes as u32;
+        num_nodes += 1;
+        file_id_of.insert(path, id);
+        if ext.language == "go" {
+            let directory = match path.rsplit_once('/') {
+                Some((directory, _file)) => directory,
+                None => "",
+            };
+            go_dir_to_files.entry(directory).or_default().push(id);
+        }
+        index_dynamic_forms(path, id, &mut dynamic_targets);
+    }
+
+    let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
+
+    // Add resolved cross-file wiring edges (expanding Go package imports onto
+    // every Go file in the target package directory).
     for edge in edges {
         if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
             continue;
@@ -527,40 +490,103 @@ pub(crate) fn unwired_candidates(
         if non_authoring_importers.contains(edge.source_file.as_str()) {
             continue;
         }
+        let Some(&source_id) = file_id_of.get(edge.source_file.as_str()) else {
+            continue;
+        };
         if let Some(package_node) = edge.target_file.strip_prefix("package:") {
-            // `package:<dir>/<pkg>` — the package name is the last segment and
-            // the directory is what precedes it.
             if let Some((directory, _package)) = package_node.rsplit_once('/') {
-                imported_go_packages.insert(directory);
+                if let Some(targets) = go_dir_to_files.get(directory) {
+                    for &target_id in targets {
+                        if source_id != target_id {
+                            adjacency[source_id as usize].push(target_id);
+                        }
+                    }
+                }
             }
             continue;
         }
         // A Swift `import Kit` lands on `module:Kit`. That names the module,
-        // not every file in it: a sibling production never mentions is still
-        // unwired, the same way a Python module imported only by its test is.
-        // Skipping the node here keeps `is_wiring_evidence` edges (calls,
-        // type uses) as the file-level answer.
+        // not every file in it.
         if edge.target_file.starts_with("module:") {
             continue;
         }
-        depended_on_by_production.insert(edge.target_file.as_str());
+        if let Some(&target_id) = file_id_of.get(edge.target_file.as_str()) {
+            if source_id != target_id {
+                adjacency[source_id as usize].push(target_id);
+            }
+        }
     }
 
-    // W3.3: files a *dynamic* reference reaches, which no import edge records.
-    //
-    // A lazily imported plugin, a code-split route and a worker entry point are
-    // all reachable and all invisible to the edge walk above. The Python wiring
-    // module has cleared them since it was written; the kernel did not, so it
-    // called them unwired on every build. Test files are skipped here for the
-    // same reason they are skipped for import edges: a reference from a test is
-    // not production wiring.
-    let dynamic_forms: BTreeSet<&str> = extractions
-        .iter()
-        .filter(|ext| !test_files.contains(ext.file_path.as_str()))
-        .flat_map(|ext| ext.wiring.iter())
-        .filter(|wiring| wiring.kind == WiringKind::DynamicImport)
-        .map(|wiring| wiring.target_symbol.as_str())
-        .collect();
+    // Add DynamicImport edges from authoring files (excluding tests, vendored,
+    // and generated files).
+    for ext in extractions {
+        if non_authoring_importers.contains(ext.file_path.as_str()) {
+            continue;
+        }
+        let Some(&source_id) = file_id_of.get(ext.file_path.as_str()) else {
+            continue;
+        };
+        for wiring in &ext.wiring {
+            if wiring.kind != WiringKind::DynamicImport {
+                continue;
+            }
+            if let Some(targets) = dynamic_targets.get(wiring.target_symbol.as_str()) {
+                for &target_id in targets {
+                    if source_id != target_id {
+                        adjacency[source_id as usize].push(target_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute file-level SCCs and propagate liveness forward in topological
+    // order from live file seeds (`FileLiveness::Exempt`, `FileLiveness::NotCode`,
+    // parse-failed/fallback, and import-blind files).
+    let components = devmap_analyze::dead_clusters::strongly_connected_components(&adjacency);
+    let mut component_of: Vec<u32> = vec![u32::MAX; num_nodes];
+    for (component_id, members) in components.iter().enumerate() {
+        for &member in members {
+            component_of[member as usize] = component_id as u32;
+        }
+    }
+
+    let mut scc_live = vec![false; components.len()];
+    for ext in extractions {
+        let Some(&id) = file_id_of.get(ext.file_path.as_str()) else {
+            continue;
+        };
+        let is_live_seed = !ext.file_liveness().is_candidate()
+            || ext.is_parse_failure()
+            || matches!(ext.parse_outcome, ParseOutcome::Fallback { .. })
+            || !ext.capabilities().contains(Capability::Imports);
+        if is_live_seed {
+            scc_live[component_of[id as usize] as usize] = true;
+        }
+    }
+
+    // Tarjan emits SCCs in reverse topological order; iterating in reverse
+    // visits predecessors before successors in linear time.
+    for component_id in (0..components.len()).rev() {
+        if !scc_live[component_id] {
+            continue;
+        }
+        for &member in &components[component_id] {
+            for &target in &adjacency[member as usize] {
+                scc_live[component_of[target as usize] as usize] = true;
+            }
+        }
+    }
+
+    let mut reached_by_live_file = vec![false; num_nodes];
+    for (source_id, targets) in adjacency.iter().enumerate() {
+        if !scc_live[component_of[source_id] as usize] {
+            continue;
+        }
+        for &target_id in targets {
+            reached_by_live_file[target_id as usize] = true;
+        }
+    }
 
     let mut excluded_coverage_loss = 0usize;
     let mut excluded_import_blind = 0usize;
@@ -572,29 +598,20 @@ pub(crate) fn unwired_candidates(
     let mut candidates: Vec<String> = extractions
         .iter()
         .filter(|ext| {
-            // Wiring evidence first, and uncounted: a file something depends on
-            // is not *excluded* from the finding, it simply is not one.
-            if depended_on_by_production.contains(ext.file_path.as_str())
-                || file_is_in_imported_go_package(ext, &imported_go_packages)
-                || reached_dynamically(&ext.file_path, &dynamic_forms)
-            {
+            let id = file_id_of[ext.file_path.as_str()] as usize;
+            let is_candidate = ext.file_liveness().is_candidate()
+                && !ext.is_parse_failure()
+                && !matches!(ext.parse_outcome, ParseOutcome::Fallback { .. })
+                && ext.capabilities().contains(Capability::Imports);
+            if is_candidate {
+                // Reachable from a live file root -> wired; otherwise unwired.
+                return !scc_live[component_of[id] as usize];
+            }
+            // Non-candidate file that is itself depended on by a live file is
+            // wired (uncounted), matching prior accounting.
+            if reached_by_live_file[id] {
                 return false;
             }
-            // The one predicate that decides whether a file can be named by a
-            // file-level finding at all.
-            //
-            // This replaces three separate gates that stood here — an
-            // `is_entry_root` call, a hand-written list of wiring kinds, and
-            // `!ext.grammar_read_this_file()` — of which the third was
-            // answering a question about *which engine ran*. Prose was kept out
-            // of this list only because no grammar is linked for it, and the
-            // comment that used to sit here admitted the exclusion "predates
-            // the reason given for it": link a YAML grammar and every `.yaml`
-            // in every repository becomes a delete-this suggestion again.
-            //
-            // `dead_clusters::files_wholly_inside_clusters` and
-            // `analyze_liveness` ask the same function, so the three surfaces
-            // can no longer disagree about a README.
             match ext.file_liveness() {
                 devmap_extract::model::FileLiveness::NotCode { reason } => {
                     excluded_not_code += 1;
@@ -610,32 +627,17 @@ pub(crate) fn unwired_candidates(
                 }
                 devmap_extract::model::FileLiveness::Candidate => {}
             }
-            // Counted only among files that would otherwise have been reported,
-            // so the number answers "how much did this filter remove from the
-            // finding" rather than "how many unreadable files exist" — the
-            // second is `meta.devmap_rust.parse_failed_files`, and conflating
-            // the two would let a vendored unparseable file inflate it.
             if ext.is_parse_failure() || matches!(ext.parse_outcome, ParseOutcome::Fallback { .. })
             {
                 excluded_coverage_loss += 1;
                 return false;
             }
-            // The kernel never looked for an import of this file, so its
-            // absence is not evidence of one.
-            //
-            // Gated on the file's **own** language rather than on its potential
-            // importers'. An import names a module in the importer's own
-            // language — no `.ts` file imports a `.java` — so the set of files
-            // that could ever produce an inbound `Imports` edge for this one
-            // shares its language, and that language's capability is the whole
-            // answer. Checked after the parse-failure branch so a file with
-            // both holes is charged once, to the more specific of the two.
             if !ext.capabilities().contains(Capability::Imports) {
                 excluded_import_blind += 1;
                 excluded_import_blind_paths.push(ext.file_path.clone());
                 return false;
             }
-            true
+            false
         })
         .map(|ext| ext.file_path.clone())
         .collect();
@@ -2741,6 +2743,7 @@ mod tests {
 
         let edges = vec![
             edge("test_lib.py", "lib.py", EdgeKind::Imports, Confidence::HIGH),
+            edge("main.py", "app.py", EdgeKind::Imports, Confidence::HIGH),
             edge("app.py", "used.py", EdgeKind::Imports, Confidence::HIGH),
         ];
         let value = graph(&[lib, test, main, used, app], &empty_analysis(), &edges);
@@ -2757,7 +2760,7 @@ mod tests {
         );
         assert!(
             !unwired.contains(&"used.py"),
-            "a module a production file imports is wired: {unwired:?}"
+            "a module transitively imported from an entry root is wired: {unwired:?}"
         );
         assert!(
             !unwired.contains(&"main.py"),
@@ -2768,6 +2771,92 @@ mod tests {
             "a test file having no importer is its normal state: {unwired:?}"
         );
         assert_eq!(value["entry_roots"], json!(["main.py"]));
+    }
+
+    /// File-level condensation DAG detects multi-hop dead import chains and
+    /// isolated import cycles while propagating reachability from live roots,
+    /// Go package imports, and DynamicImport targets.
+    #[test]
+    fn unwired_condensation_dag_finds_dead_chains_and_import_cycles() {
+        let mut entry = extract_file("main.py", "import live_mid\n");
+        entry.wiring.push(devmap_extract::model::WiringAnnotation {
+            kind: WiringKind::ScriptEntry,
+            target_symbol: "main.py".to_string(),
+            details: "entry".to_string(),
+        });
+        let live_mid = extract_file("live_mid.py", "import live_leaf\n");
+        let live_leaf = extract_file("live_leaf.py", "def ok(): pass\n");
+
+        // Dead 3-file import chain with no entry root.
+        let dead_a = extract_file("dead_a.py", "import dead_b\n");
+        let dead_b = extract_file("dead_b.py", "import dead_c\n");
+        let dead_c = extract_file("dead_c.py", "def c(): pass\n");
+
+        // Isolated 2-file import cycle with no entry root.
+        let cyc_1 = extract_file("cyc_1.py", "import cyc_2\n");
+        let cyc_2 = extract_file("cyc_2.py", "import cyc_1\n");
+
+        let edges = vec![
+            edge(
+                "main.py",
+                "live_mid.py",
+                EdgeKind::Imports,
+                Confidence::HIGH,
+            ),
+            edge(
+                "live_mid.py",
+                "live_leaf.py",
+                EdgeKind::Imports,
+                Confidence::HIGH,
+            ),
+            edge(
+                "dead_a.py",
+                "dead_b.py",
+                EdgeKind::Imports,
+                Confidence::HIGH,
+            ),
+            edge(
+                "dead_b.py",
+                "dead_c.py",
+                EdgeKind::Imports,
+                Confidence::HIGH,
+            ),
+            edge("cyc_1.py", "cyc_2.py", EdgeKind::Imports, Confidence::HIGH),
+            edge("cyc_2.py", "cyc_1.py", EdgeKind::Imports, Confidence::HIGH),
+        ];
+
+        let value = graph(
+            &[
+                entry, live_mid, live_leaf, dead_a, dead_b, dead_c, cyc_1, cyc_2,
+            ],
+            &empty_analysis(),
+            &edges,
+        );
+        let unwired: Vec<&str> = value["unwired_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+
+        for live in ["main.py", "live_mid.py", "live_leaf.py"] {
+            assert!(
+                !unwired.contains(&live),
+                "{live} is reachable from entry root main.py: {unwired:?}"
+            );
+        }
+        for dead in [
+            "dead_a.py",
+            "dead_b.py",
+            "dead_c.py",
+            "cyc_1.py",
+            "cyc_2.py",
+        ] {
+            assert!(
+                unwired.contains(&dead),
+                "{dead} is unreachable from any live file root and must be unwired: {unwired:?}"
+            );
+        }
     }
 
     /// The guard that stops devmap overwriting the Python graph, both ways.

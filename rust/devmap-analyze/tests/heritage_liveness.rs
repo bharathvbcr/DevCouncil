@@ -268,7 +268,7 @@ fn one_implementer_called_through_the_interface_is_not_dead() {
         "one.ts",
         "interface Greeter { hello(): string }\n\
          class English implements Greeter { hello(): string { return \"hi\" } }\n\
-         function greetAll(g: Greeter): string { return g.hello() }\n",
+         export function greetAll(g: Greeter): string { return g.hello() }\n",
     )]);
     let reports = analyze_liveness(&extractions, &resolution);
     assert!(

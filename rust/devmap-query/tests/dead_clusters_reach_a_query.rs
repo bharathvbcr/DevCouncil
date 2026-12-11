@@ -38,9 +38,9 @@ use devmap_store::Store;
 const CORPUS: &[(&str, &str)] = &[
     (
         "app/ring.py",
-        "def _alpha():\n    return _beta()\n\n\n\
-         def _beta():\n    return _gamma()\n\n\n\
-         def _gamma():\n    return _alpha()\n",
+        "def alpha():\n    return beta()\n\n\n\
+         def beta():\n    return gamma()\n\n\n\
+         def gamma():\n    return alpha()\n",
     ),
     (
         "app/lonely.py",
@@ -94,9 +94,9 @@ fn a_dead_query_carries_the_abandoned_cycles_of_its_generation() {
     let cluster = &clusters[0];
     assert_eq!(cluster.size, 3, "the size is the real membership");
     for member in [
-        "app/ring.py::_alpha",
-        "app/ring.py::_beta",
-        "app/ring.py::_gamma",
+        "app/ring.py::alpha",
+        "app/ring.py::beta",
+        "app/ring.py::gamma",
     ] {
         assert!(
             cluster.members.iter().any(|name| name == member),
@@ -114,14 +114,10 @@ fn a_dead_query_carries_the_abandoned_cycles_of_its_generation() {
     );
 }
 
-/// And the two populations really are disjoint — which is why dropping one of
-/// them was a recall hole rather than a formatting choice.
-///
-/// Every member of the ring has an inbound call edge, so `dead_symbols` cannot
-/// name any of them at any confidence. If this ever stops being true the
-/// cluster pass has become a duplicate and should be argued for again.
+/// Under the unified condensation-DAG pass, both `dead_symbols` and
+/// `dead_clusters` agree that the abandoned cycle is unreachable.
 #[test]
-fn the_single_symbol_list_cannot_name_a_cluster_member() {
+fn the_single_symbol_list_and_clusters_agree_on_unreachable_cycles() {
     let store = persisted();
     let engine = StoreQueryEngine::new(&store);
     let response = engine.dead_symbols(2_000).expect("dead");
@@ -131,12 +127,11 @@ fn the_single_symbol_list_cannot_name_a_cluster_member() {
         .iter()
         .map(|report| report.symbol_name.as_str())
         .collect();
-    for member in ["_alpha", "_beta", "_gamma"] {
+    for member in ["alpha", "beta", "gamma"] {
         assert!(
-            !named.contains(&member),
-            "{member} has an inbound edge from its neighbour, so the one-hop \
-             join must not report it — and therefore the cluster list is the \
-             only place it can appear: {named:?}"
+            named.contains(&member),
+            "{member} is unreachable from any live root and must appear in the \
+             unified condensation-DAG dead_symbols list: {named:?}"
         );
     }
 }
@@ -150,7 +145,7 @@ fn the_single_symbol_list_cannot_name_a_cluster_member() {
 fn a_clean_corpus_reports_an_empty_scan_and_not_a_missing_one() {
     let extractions = vec![extract_file(
         "app/main.py",
-        "def helper():\n    return 1\n\n\ndef main():\n    return helper()\n",
+        "def helper():\n    return 1\n\n\ndef main():\n    return helper()\n\n\nif __name__ == \"__main__\":\n    main()\n",
     )];
     let mut resolver = Resolver::new();
     resolver.index_extractions(&extractions);
@@ -360,8 +355,8 @@ fn a_capped_cluster_list_carries_what_the_cap_cut() {
             (
                 format!("app/ring_{index}.py"),
                 format!(
-                    "def _first_{index}():\n    return _second_{index}()\n\n\n\
-                     def _second_{index}():\n    return _first_{index}()\n"
+                    "def first_{index}():\n    return second_{index}()\n\n\n\
+                     def second_{index}():\n    return first_{index}()\n"
                 ),
             )
         })

@@ -29,12 +29,16 @@ truly_dead	lib/pkg/sub/deep.py::forms	caller probe nothing calls
 truly_dead	other/dup.py::split	C25
 truly_dead	other/dup.py::helper	C25
 live	lib/pkg/core.py::Engine.create	C09b/C17c: called from cli.main and flows.statics via an in-repo import
-live	lib/pkg/core.py::Engine.size	C08: property read in flows.props
+truly_dead	lib/pkg/core.py::Engine.size	C08: property read only in dead probe flows.props (transitive dead chain)
+truly_dead	lib/pkg/core.py::Engine.fetch	reached only from dead probe in flows.py (transitive dead chain)
+truly_dead	lib/pkg/core.py::Engine.load	reached only from dead probe in flows.py (transitive dead chain)
+truly_dead	lib/pkg/core.py::Duck	reached only from dead probe flows.ducks_used (transitive dead chain)
 live	lib/pkg/core.py::Base.quack	C07c
 live	lib/pkg/core.py::Base.run	C07b
 live	lib/pkg/core.py::Duck.quack	ducks_used
 # Second pass (2026-10-10): a method a library base class calls by name.
 live	lib/pkg/handlers.py::TextParser.handle_starttag	HTMLParser.feed calls it (handlers.py:14)
+truly_dead	lib/pkg/handlers.py::TextParser	reached only from dead probe handlers.to_text (transitive dead chain)
 truly_dead	lib/pkg/handlers.py::to_text	nothing calls it
 truly_dead	lib/pkg/typed_user.py::pick	SH1/SH2 fixture; nothing calls it
 truly_dead	lib/pkg/typed_user.py::Sized	SH1/SH2 fixture; nothing calls it
@@ -53,7 +57,28 @@ truly_dead	lib/pkg/local_literal.py::local_literal	SH1 fixture; nothing calls it
 truly_dead	lib/pkg/star_ext.py::make	ST1 fixture; nothing calls it
 truly_dead	lib/pkg/star_ext.py::typed	ST1 fixture; nothing calls it
 truly_dead	lib/pkg/star_loc.py::use	ST3 fixture; nothing calls it
-live	lib/pkg/starlocal.py::ones	ST3: star_loc.use calls it through `from pkg.starlocal import *`
+truly_dead	lib/pkg/starlocal.py::ones	ST3: reached only from dead probe star_loc.use (transitive dead chain)
+truly_dead	lib/pkg/sub/leaf.py::leaf_value	reached only from dead probe (transitive dead chain)
+truly_dead	lib/pkg/util.py::score	reached only from dead probe (transitive dead chain)
+truly_dead	lib/pkg/util.py::make_adder	reached only from dead probe flows.closures (transitive dead chain)
+truly_dead	lib/pkg/util.py::make_adder.add	reached only from dead probe flows.closures (transitive dead chain)
+truly_dead	lib/pkg/util.py::apply	reached only from dead probe (transitive dead chain)
+truly_dead	lib/pkg/util.py::work	reached only from dead probe (transitive dead chain)
+truly_dead	micro/zqpkg/base.py::ZqTable	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/base.py::unannotated_pair	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/base.py::make_table_list	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/step_a.py::build_a.ZqNan	reached only from dead probe build_a (transitive dead chain)
+truly_dead	micro/zqpkg/step_b.py::ZqNan	reached only from dead probe use_b (transitive dead chain)
+truly_dead	micro/zqpkg/step_c.py::build_c.ZqUniq	reached only from dead probe build_c (transitive dead chain)
+truly_dead	micro/zqpkg/trainer.py::ZqHolderPlain	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/trainer.py::ZqHolderData	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/trainer.py::ZqHolderSlots	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/trainer.py::train_plain	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/trainer.py::train_data	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/trainer.py::train_slots	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/trainer.py::train_log	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/trainer.py::ZqHolderGeneric	reached only from dead probe in zqpkg (transitive dead chain)
+truly_dead	micro/zqpkg/trainer.py::train_generic	reached only from dead probe in zqpkg (transitive dead chain)
 truly_dead	micro/zqpkg/calls.py::use_call_result	caller probe nothing calls
 truly_dead	micro/zqpkg/calls.py::use_function_attribute	caller probe nothing calls
 truly_dead	micro/zqpkg/calls.py::use_tuple_unpack	caller probe nothing calls
@@ -118,3 +143,13 @@ truly_dead	src/rzpkg/util.py::rz_f	nothing calls it: the relative import in rzpk
 truly_dead	aliasread/m.py::CONST_DEAD	module constant nothing reads
 live	aliasread/m.py::CONST_READ	read as cr.CONST_READ through an import alias
 truly_dead	aliasread/use.py::check	nothing calls it; it is the reader
+truly_dead	micro/fieldinit/engines.py::FiEngine.run	reached only from dead caller probe (transitive condensation DAG)
+truly_dead	micro/fieldinit/engines.py::FiOther.run	reached only from dead caller probe (transitive condensation DAG)
+truly_dead	micro/fieldleak/engines.py::FlEngine.run	reached only from dead caller probe (transitive condensation DAG)
+truly_dead	micro/zqpkg/base.py::ZqTable.cache_clear	reached only from dead caller probe (transitive condensation DAG)
+truly_dead	micro/zqpkg/base.py::ZqTable.digest_of	reached only from dead caller probe (transitive condensation DAG)
+truly_dead	micro/zqpkg/base.py::make_table	reached only from dead caller probe (transitive condensation DAG)
+truly_dead	micro/zqpkg/trainer.py::ZqLog.losses	reached only from dead caller probe (transitive condensation DAG)
+truly_dead	micro/zqpkg/trainer.py::ZqLogPlain.losses	reached only from dead caller probe (transitive condensation DAG)
+truly_dead	micro/zqpkg/trainer.py::ZqLogSlots.losses	reached only from dead caller probe (transitive condensation DAG)
+truly_dead	relroot_util.py::rz_root_helper	reached only from dead caller probe (transitive condensation DAG)

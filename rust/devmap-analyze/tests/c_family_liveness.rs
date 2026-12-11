@@ -231,6 +231,7 @@ fn an_out_of_line_member_is_reached_by_a_method_call() {
             "struct S { int compute(int a); };\n",
             "int S::compute(int a) { return a; }\n",
             "int driver(S s) { return s.compute(1); }\n",
+            "int main() { S s; return driver(s); }\n",
             "static int controlDead(int a){ return a; }\n",
         ),
     )]);

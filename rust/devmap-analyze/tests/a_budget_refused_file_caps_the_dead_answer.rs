@@ -27,7 +27,7 @@ use std::time::Duration;
 // symbol a refusal turns into a false "nothing calls this".
 const LIB: &str = "package lib\n\nfunc used() int { return 1 }\n\nfunc hidden() int { return 2 }\n\nfunc orphan() int { return 3 }\n";
 const CALLER: &str = "package lib\n\nfunc Main() int { return used() }\n";
-const REFUSED: &str = "package lib\n\nfunc slow() int { return hidden() }\n";
+const REFUSED: &str = "package lib\n\nfunc Slow() int { return hidden() }\n";
 
 fn corpus(refuse_one: bool) -> Vec<Extraction> {
     let mut extractions = vec![extract_file("lib.go", LIB), extract_file("app.go", CALLER)];

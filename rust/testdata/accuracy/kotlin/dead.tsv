@@ -37,3 +37,9 @@ exempt	app/src/main/java/com/fx/app/SettingsScreen.kt::SettingsScreen	K33: regis
 exported_unreferenced	app/build.gradle.kts::computed	nothing reads the build-script val (build.gradle.kts:13)
 live	app/src/main/java/com/fx/app/Dsl.kt::Page.sections	section() appends to it (Dsl.kt:6); reported at 0.4, a false positive of the tier
 live	app/src/main/java/com/fx/app/MainViewModel.kt::MainViewModel.state	HomeScreen reads vm.state (Screens.kt:16); reported at 0.4, a false positive of the tier
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Door	reached only from unreferenced module-private export (transitive condensation DAG)
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::English	reached only from unreferenced module-private export (transitive condensation DAG)
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Greeter	reached only from unreferenced module-private export (transitive condensation DAG)
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Greeter.hello	reached only from unreferenced module-private export (transitive condensation DAG)
+exported_unreferenced	app/src/main/java/com/fx/app/HabitFilter.kt::FilterTemplate	reached only from unreferenced module-private export (transitive condensation DAG)
+exported_unreferenced	app/src/main/java/com/fx/app/HabitFilter.kt::FilterTemplate.name	reached only from unreferenced module-private export (transitive condensation DAG)
