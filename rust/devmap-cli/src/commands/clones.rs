@@ -8,8 +8,8 @@ use crate::output::{emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDG
 pub(crate) struct Args {
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
-    /// Report only one kind. Both are reported by default.
-    #[arg(long, value_parser = ["exact", "structural"])]
+    /// Report only one kind. All kinds are reported by default.
+    #[arg(long, value_parser = ["exact", "structural", "near"])]
     pub(crate) kind: Option<String>,
     /// Drop groups whose smallest body is under this many parse nodes.
     /// Raises the floor for this query only; it cannot lower it below the
@@ -21,6 +21,15 @@ pub(crate) struct Args {
     /// elsewhere is shown.
     #[arg(long)]
     pub(crate) path: Option<String>,
+    /// Include symbols from test files (excluded by default).
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_tests: bool,
+    /// Report only clone groups spanning multiple files.
+    #[arg(long, default_value_t = false)]
+    pub(crate) cross_file_only: bool,
+    /// Minimum MinHash similarity for near-clone groups (0.70..=1.00, default 0.75).
+    #[arg(long)]
+    pub(crate) min_similarity: Option<f32>,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -29,16 +38,27 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         kind,
         min_nodes,
         path,
+        include_tests,
+        cross_file_only,
+        min_similarity,
     } = args;
     // `--path` is checked by the engine (`devmap_query::clone_path_scope`),
     // which also knows the indexed root an absolute path must lie under.
     let store = open_for_read(cli)?;
-    // `value_parser` has already rejected anything but the two names,
+    // `value_parser` has already rejected anything outside the supported names,
     // so a `None` here can only be "no filter requested".
     let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-    let report = store
-        .engine()
-        .clones(*budget, wanted, *min_nodes, path.as_deref())?;
+    let report = store.engine().clones_with_options(
+        *budget,
+        wanted,
+        *min_nodes,
+        path.as_deref(),
+        devmap_query::CloneOptions {
+            include_tests: *include_tests,
+            cross_file_only: *cross_file_only,
+            min_similarity: *min_similarity,
+        },
+    )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -57,13 +77,24 @@ fn emit_clones(report: &devmap_query::CloneReport) {
         let kind = match group.kind {
             devmap_analyze::CloneKind::Exact => "exact",
             devmap_analyze::CloneKind::Structural => "structural",
+            devmap_analyze::CloneKind::Near => "near",
         };
-        outln!(
-            "{kind}  {} members  {} nodes  #{:016x}",
-            group.members.len(),
-            group.min_nodes,
-            group.signature
-        );
+        if let Some(sim) = group.similarity {
+            outln!(
+                "{kind}  {} members  {} nodes  sim {:.2}  #{:016x}",
+                group.members.len(),
+                group.min_nodes,
+                sim,
+                group.signature
+            );
+        } else {
+            outln!(
+                "{kind}  {} members  {} nodes  #{:016x}",
+                group.members.len(),
+                group.min_nodes,
+                group.signature
+            );
+        }
         for member in &group.members {
             outln!(
                 "    {}:{}  {}",

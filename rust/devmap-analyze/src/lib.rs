@@ -21,7 +21,8 @@ pub use scoping::*;
 
 pub use clones::{
     candidates_from_extractions, clone_coverage, clone_signatures_under, group_clones,
-    path_is_under, CloneCandidate, CloneCoverage, CloneGroup, CloneKind, CloneMember, CloneSummary,
+    group_clones_with_threshold, path_is_under, sketch_similarity, CloneCandidate, CloneCoverage,
+    CloneGroup, CloneKind, CloneMember, CloneSummary, DEFAULT_NEAR_SIMILARITY, MIN_NEAR_SIMILARITY,
 };
 pub use clustering::{detect_communities, CommunityDetection};
 pub use dead_clusters::{

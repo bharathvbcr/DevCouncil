@@ -957,7 +957,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 isolates symbol body subtrees before hashing (`body_node_of`), replaces
+/// flat pre-order hashing with delimited Euler-tour hashing, and adds a compact
+/// 32×u32 MinHash `sketch` to `BodySignature` for Type-3 near-clone detection.
+/// A v109 payload carries declaration-inclusive hashes and no `sketch`, so
+/// reusing it would keep renamed clones invisible and leave near-clones empty.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

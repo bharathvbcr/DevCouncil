@@ -693,9 +693,9 @@ pub enum IpcCommand {
     Clones {
         #[serde(default = "default_budget")]
         budget: u32,
-        /// `exact`, `structural`, or absent for both. Rejected rather than
-        /// silently ignored when it is anything else, so a typo cannot come
-        /// back as a full report the caller reads as filtered.
+        /// `exact`, `structural`, `near`, or absent for all. Rejected rather
+        /// than silently ignored when it is anything else, so a typo cannot
+        /// come back as a full report the caller reads as filtered.
         #[serde(default)]
         kind: Option<String>,
         #[serde(default)]
@@ -704,6 +704,15 @@ pub enum IpcCommand {
         /// symbol from it. Absent for every group.
         #[serde(default)]
         path: Option<String>,
+        /// Include symbols from test files (excluded by default).
+        #[serde(default)]
+        include_tests: bool,
+        /// Restrict results to clone groups spanning multiple files.
+        #[serde(default)]
+        cross_file_only: bool,
+        /// Minimum MinHash similarity for `near` clone groups (0.70..=1.00).
+        #[serde(default)]
+        min_similarity: Option<f32>,
     },
 }
 
@@ -1169,16 +1178,28 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             ..
         } => (file.as_str(), *budget, 1, Some(*min_confidence)),
         IpcCommand::Clones {
-            budget, kind, path, ..
+            budget,
+            kind,
+            path,
+            min_similarity,
+            ..
         } => {
-            // Asks the parser rather than re-listing the names: a third kind
-            // added later must not be accepted here and then silently ignored
-            // by the filter, which is how a caller ends up reading an
-            // unfiltered report as a filtered one.
+            // Asks the parser rather than re-listing the names: a kind added
+            // later must not be accepted here and then silently ignored by the
+            // filter, which is how a caller ends up reading an unfiltered
+            // report as a filtered one.
             if let Some(kind) = kind {
                 if devmap_query::parse_clone_kind(kind).is_none() {
                     return Err(format!(
-                        "clone kind must be 'exact' or 'structural', got '{kind}'"
+                        "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                    ));
+                }
+            }
+            if let Some(sim) = *min_similarity {
+                if !sim.is_finite() || !(devmap_analyze::MIN_NEAR_SIMILARITY..=1.0).contains(&sim) {
+                    return Err(format!(
+                        "min_similarity must be between {:.2} and 1.00, got {sim}",
+                        devmap_analyze::MIN_NEAR_SIMILARITY
                     ));
                 }
             }
@@ -2063,15 +2084,23 @@ pub(crate) fn dispatch_with_stacked(
             kind,
             min_nodes,
             path,
+            include_tests,
+            cross_file_only,
+            min_similarity,
         } => {
-            // `validate` has already rejected any kind string that is neither
-            // of the two, so `None` here means "no filter requested".
+            // `validate` has already rejected any invalid kind string, so
+            // `None` here means "no filter requested".
             let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-            Ok(serde_json::to_value(engine.clones(
+            Ok(serde_json::to_value(engine.clones_with_options(
                 budget,
                 wanted,
                 min_nodes,
                 path.as_deref(),
+                devmap_query::CloneOptions {
+                    include_tests,
+                    cross_file_only,
+                    min_similarity,
+                },
             )?)?)
         }
     }

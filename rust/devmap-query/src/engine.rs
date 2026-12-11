@@ -1,8 +1,22 @@
-use devmap_analyze::clones::group_clones;
+use devmap_analyze::clones::group_clones_with_threshold;
 use devmap_analyze::traversal::{traverse_graph_indexed, TraversalLimits, TraversalStop};
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
 use devmap_store::{GenerationEdges, Store, StoredEdge, StoredSymbol};
+
+/// Optional filters for [`StoreQueryEngine::clones_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CloneOptions {
+    /// Include symbols from test files (`devmap_extract::languages::is_test_path`).
+    /// Defaults to `false` so test fixtures do not crowd production clone reports.
+    pub include_tests: bool,
+    /// Restrict results to clone groups whose members span at least two files.
+    pub cross_file_only: bool,
+    /// Minimum MinHash Jaccard similarity for Type-3 (`Near`) clone groups.
+    /// When `None`, defaults to [`devmap_analyze::DEFAULT_NEAR_SIMILARITY`].
+    /// Values below [`devmap_analyze::MIN_NEAR_SIMILARITY`] or above `1.0` are rejected.
+    pub min_similarity: Option<f32>,
+}
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -2681,7 +2695,41 @@ impl<'a> StoreQueryEngine<'a> {
         min_nodes: u32,
         under: Option<&str>,
     ) -> anyhow::Result<CloneReport> {
+        self.clones_with_options(
+            token_budget,
+            kind,
+            min_nodes,
+            under,
+            CloneOptions::default(),
+        )
+    }
+
+    pub fn clones_with_options(
+        &self,
+        token_budget: u32,
+        kind: Option<devmap_analyze::CloneKind>,
+        min_nodes: u32,
+        under: Option<&str>,
+        options: CloneOptions,
+    ) -> anyhow::Result<CloneReport> {
         self.exit(|| {
+            let threshold = match options.min_similarity {
+                None => devmap_analyze::DEFAULT_NEAR_SIMILARITY,
+                Some(sim)
+                    if sim.is_finite()
+                        && (devmap_analyze::MIN_NEAR_SIMILARITY..=1.0).contains(&sim) =>
+                {
+                    sim
+                }
+                Some(sim) => {
+                    return Err(anyhow::Error::new(InvalidParameter {
+                        message: format!(
+                            "min_similarity must be between {:.2} and 1.00, got {sim}",
+                            devmap_analyze::MIN_NEAR_SIMILARITY
+                        ),
+                    }));
+                }
+            };
             if self.store.latest_generation_id()?.is_none() {
                 return Ok(CloneReport {
                     groups: unavailable_response(ResolutionAvailability::Unavailable {
@@ -2694,7 +2742,7 @@ impl<'a> StoreQueryEngine<'a> {
             // Both the candidate read and the grouping cover every signed symbol of
             // the generation before the budget cuts anything.
             self.cancel.check()?;
-            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
+            let (mut candidates, unsigned) = if let Some(stacked) = self.stacked {
                 stacked.latest_clone_candidates()?
             } else {
                 self.store.latest_clone_candidates()?
@@ -2729,7 +2777,12 @@ impl<'a> StoreQueryEngine<'a> {
                     Some(scope)
                 }
             };
-            let summary = group_clones(&candidates, unsigned);
+            if !options.include_tests {
+                candidates.retain(|candidate| {
+                    !devmap_extract::languages::is_test_path(&candidate.file_path)
+                });
+            }
+            let summary = group_clones_with_threshold(&candidates, unsigned, threshold);
             let touched = under
                 .as_deref()
                 .map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
@@ -2738,6 +2791,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .into_iter()
                 .filter(|group| kind.is_none_or(|wanted| group.kind == wanted))
                 .filter(|group| group.min_nodes >= min_nodes)
+                .filter(|group| !options.cross_file_only || group.is_cross_file())
                 .filter(|group| {
                     touched
                         .as_ref()
@@ -2746,6 +2800,12 @@ impl<'a> StoreQueryEngine<'a> {
                             devmap_analyze::CloneKind::Structural => {
                                 structural.contains(&group.signature)
                             }
+                            devmap_analyze::CloneKind::Near => under.as_deref().is_some_and(|u| {
+                                group
+                                    .members
+                                    .iter()
+                                    .any(|m| devmap_analyze::path_is_under(&m.file_path, u))
+                            }),
                         })
                 })
                 .collect();
@@ -4218,6 +4278,7 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
     match name {
         "exact" => Some(devmap_analyze::CloneKind::Exact),
         "structural" => Some(devmap_analyze::CloneKind::Structural),
+        "near" => Some(devmap_analyze::CloneKind::Near),
         _ => None,
     }
 }
