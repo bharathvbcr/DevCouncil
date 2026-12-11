@@ -39,6 +39,8 @@ on:
       - "rust-toolchain.toml"
       - "rust/gusset-engine/**"
       - "rust/dc-sparse-encode/**"
+      # devmap-serve depends on it for MCP protocol version negotiation.
+      - "rust/mcp-negotiation/**"
       - "backend/go_orchestrator/gussetfn/**"
       - "backend/go_orchestrator/policy/**"
       - "backend/go_orchestrator/fnmatch/**"
@@ -72,6 +74,8 @@ on:
       - "rust-toolchain.toml"
       - "rust/gusset-engine/**"
       - "rust/dc-sparse-encode/**"
+      # devmap-serve depends on it for MCP protocol version negotiation.
+      - "rust/mcp-negotiation/**"
       - "backend/go_orchestrator/gussetfn/**"
       - "backend/go_orchestrator/policy/**"
       - "backend/go_orchestrator/fnmatch/**"
