@@ -2674,7 +2674,9 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
     ) -> anyhow::Result<AffectedTestsReport> {
-        self.affected_tests_inner(targets, token_budget, min_confidence, max_depth, None)
+        self.exit(|| {
+            self.affected_tests_inner(targets, token_budget, min_confidence, max_depth, None)
+        })
     }
 
     /// [`Self::affected_tests`] with a caller-preloaded set from
@@ -2688,15 +2690,20 @@ impl<'a> StoreQueryEngine<'a> {
         max_depth: usize,
         test_symbols: &std::collections::HashSet<String>,
     ) -> anyhow::Result<AffectedTestsReport> {
-        self.affected_tests_inner(
-            targets,
-            token_budget,
-            min_confidence,
-            max_depth,
-            Some(test_symbols),
-        )
+        self.exit(|| {
+            self.affected_tests_inner(
+                targets,
+                token_budget,
+                min_confidence,
+                max_depth,
+                Some(test_symbols),
+            )
+        })
     }
 
+    /// The body both public `affected_tests` answers share. It does not stamp
+    /// the store's verdict itself: each public caller wraps it in
+    /// [`Self::exit`], so the one-exit guard can see that it leaves through it.
     fn affected_tests_inner(
         &self,
         targets: &[String],
@@ -2705,105 +2712,103 @@ impl<'a> StoreQueryEngine<'a> {
         max_depth: usize,
         preloaded_test_symbols: Option<&std::collections::HashSet<String>>,
     ) -> anyhow::Result<AffectedTestsReport> {
-        self.exit(|| {
-            devmap_store::checked_min_confidence(min_confidence)?;
-            let layer_budget = token_budget / 2;
-            let list_budget = token_budget.saturating_sub(layer_budget);
-            let empty_report = |reason: String| AffectedTestsReport {
-                targets: targets.to_vec(),
-                tests: unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: reason.clone(),
-                }),
-                blast_radius: BlastRadius {
-                    seeds: Vec::new(),
-                    unmatched_targets: targets.to_vec(),
-                    layers: unavailable_response(ResolutionAvailability::Unavailable { reason }),
-                    seeds_total: 0,
-                    seeds_omitted: 0,
-                    total_impacted: 0,
-                },
-            };
-            if self.store.latest_generation_id()?.is_none() {
-                return Ok(empty_report(
-                    "no persisted generation is available".to_string(),
-                ));
-            }
-            if targets.is_empty() {
-                return Ok(empty_report(
-                    "affected_tests requires at least one target".to_string(),
-                ));
-            }
-            if targets.len() > MAX_NEIGHBOR_TARGETS {
-                anyhow::bail!(
-                    "affected accepts at most {} targets, got {}",
-                    MAX_NEIGHBOR_TARGETS,
-                    targets.len()
-                );
-            }
+        devmap_store::checked_min_confidence(min_confidence)?;
+        let layer_budget = token_budget / 2;
+        let list_budget = token_budget.saturating_sub(layer_budget);
+        let empty_report = |reason: String| AffectedTestsReport {
+            targets: targets.to_vec(),
+            tests: unavailable_response(ResolutionAvailability::Unavailable {
+                reason: reason.clone(),
+            }),
+            blast_radius: BlastRadius {
+                seeds: Vec::new(),
+                unmatched_targets: targets.to_vec(),
+                layers: unavailable_response(ResolutionAvailability::Unavailable { reason }),
+                seeds_total: 0,
+                seeds_omitted: 0,
+                total_impacted: 0,
+            },
+        };
+        if self.store.latest_generation_id()?.is_none() {
+            return Ok(empty_report(
+                "no persisted generation is available".to_string(),
+            ));
+        }
+        if targets.is_empty() {
+            return Ok(empty_report(
+                "affected_tests requires at least one target".to_string(),
+            ));
+        }
+        if targets.len() > MAX_NEIGHBOR_TARGETS {
+            anyhow::bail!(
+                "affected accepts at most {} targets, got {}",
+                MAX_NEIGHBOR_TARGETS,
+                targets.len()
+            );
+        }
 
-            let Some(index) = self.generation_edges()? else {
-                return Ok(empty_report(
-                    "no persisted generation is available".to_string(),
-                ));
-            };
-            let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
-            // A test is a symbol in a test file or one a test runner invokes, so a
-            // `#[test] fn` beside the code it tests is named too; its file is the
-            // entry's `path`, like any other test's.
-            let loaded_test_symbols;
-            let test_symbols = match preloaded_test_symbols {
-                Some(preloaded) => preloaded,
-                None => {
-                    loaded_test_symbols = self.latest_test_entry_symbols()?;
-                    &loaded_test_symbols
-                }
-            };
+        let Some(index) = self.generation_edges()? else {
+            return Ok(empty_report(
+                "no persisted generation is available".to_string(),
+            ));
+        };
+        let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
+        // A test is a symbol in a test file or one a test runner invokes, so a
+        // `#[test] fn` beside the code it tests is named too; its file is the
+        // entry's `path`, like any other test's.
+        let loaded_test_symbols;
+        let test_symbols = match preloaded_test_symbols {
+            Some(preloaded) => preloaded,
+            None => {
+                loaded_test_symbols = self.latest_test_entry_symbols()?;
+                &loaded_test_symbols
+            }
+        };
 
-            // Derived from the *complete* walk, never from the budgeted layers.
-            // Reading the presentation back would drop every test whose band the
-            // token budget trimmed, and the shortfall would be invisible: the test
-            // list's own counters would report a complete answer over a set that
-            // had already been cut. The bands are also sampled for display at
-            // `BLAST_LAYER_NODE_SAMPLE`, which would hide the 51st caller in a band
-            // for the same reason.
-            //
-            // Depth 0 is the seed band: a target that is itself in a test file
-            // counts as an affected test.
-            let mut nearest: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
-            for (symbol, file) in &walk.seeds {
-                record_test_hit(&mut nearest, test_symbols, symbol, file, 0);
+        // Derived from the *complete* walk, never from the budgeted layers.
+        // Reading the presentation back would drop every test whose band the
+        // token budget trimmed, and the shortfall would be invisible: the test
+        // list's own counters would report a complete answer over a set that
+        // had already been cut. The bands are also sampled for display at
+        // `BLAST_LAYER_NODE_SAMPLE`, which would hide the 51st caller in a band
+        // for the same reason.
+        //
+        // Depth 0 is the seed band: a target that is itself in a test file
+        // counts as an affected test.
+        let mut nearest: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+        for (symbol, file) in &walk.seeds {
+            record_test_hit(&mut nearest, test_symbols, symbol, file, 0);
+        }
+        for band in &walk.bands {
+            for (symbol, file) in &band.members {
+                record_test_hit(&mut nearest, test_symbols, symbol, file, band.depth);
             }
-            for band in &walk.bands {
-                for (symbol, file) in &band.members {
-                    record_test_hit(&mut nearest, test_symbols, symbol, file, band.depth);
-                }
-            }
+        }
 
-            let mut tests: Vec<AffectedTest> = nearest
-                .into_iter()
-                .map(|(path, (depth, symbols))| AffectedTest {
-                    path,
-                    depth,
-                    reached_symbols: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
-                    symbols: symbols.into_iter().take(AFFECTED_SYMBOL_SAMPLE).collect(),
-                })
-                .collect();
-            // Nearest first, then alphabetically — ranked before the budgeter cuts.
-            tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
-            let mut response = budget_take(tests, list_budget, affected_test_tokens);
-            if walk.unresolved_seeds {
-                response.resolution = ResolutionAvailability::Unavailable {
-                    reason: NO_TARGET_MATCHED_REASON.to_string(),
-                };
-            }
-            // A test list derived from a walk that stopped early is a lower bound,
-            // and the counters above cannot say so — they describe the budget.
-            response.walk_incomplete = walk.incomplete_reason();
-            Ok(AffectedTestsReport {
-                targets: targets.to_vec(),
-                tests: response,
-                blast_radius: walk.into_radius(layer_budget),
+        let mut tests: Vec<AffectedTest> = nearest
+            .into_iter()
+            .map(|(path, (depth, symbols))| AffectedTest {
+                path,
+                depth,
+                reached_symbols: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
+                symbols: symbols.into_iter().take(AFFECTED_SYMBOL_SAMPLE).collect(),
             })
+            .collect();
+        // Nearest first, then alphabetically — ranked before the budgeter cuts.
+        tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
+        let mut response = budget_take(tests, list_budget, affected_test_tokens);
+        if walk.unresolved_seeds {
+            response.resolution = ResolutionAvailability::Unavailable {
+                reason: NO_TARGET_MATCHED_REASON.to_string(),
+            };
+        }
+        // A test list derived from a walk that stopped early is a lower bound,
+        // and the counters above cannot say so — they describe the budget.
+        response.walk_incomplete = walk.incomplete_reason();
+        Ok(AffectedTestsReport {
+            targets: targets.to_vec(),
+            tests: response,
+            blast_radius: walk.into_radius(layer_budget),
         })
     }
 
