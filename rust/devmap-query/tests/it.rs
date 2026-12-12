@@ -150,6 +150,8 @@ mod search_zero_is_not_absence;
 #[cfg(feature = "parse")]
 mod secret_paths_are_withheld;
 #[cfg(feature = "parse")]
+mod semantic_cache_and_docstrings;
+#[cfg(feature = "parse")]
 mod skeleton_envelopes;
 #[cfg(feature = "parse")]
 mod snapshot_budget;
@@ -188,7 +190,9 @@ const ISOLATED: &[&str] = &[
     "a_cold_query_pays_for_its_answer_not_the_generation",
     "a_delete_this_list_reads_for_its_answer",
     "a_fan_out_pays_for_its_index_once_per_direction",
+    "bench_semantic_ask",
     "query_work_is_bounded_by_the_answer",
+    "semantic_warm_work_is_bounded",
     "stacked_cstyle_family_split",
 ];
 

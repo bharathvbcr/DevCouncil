@@ -39,10 +39,6 @@ name = "bench_semantic_ask"
 required-features = ["parse"]
 
 [[test]]
-name = "semantic_cache_and_docstrings"
-required-features = ["parse"]
-
-[[test]]
 name = "semantic_warm_work_is_bounded"
 required-features = ["parse"]
 
