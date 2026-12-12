@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dc_regress::blast::{blast_commit_with_options, AffectedTestFile};
 use dc_regress::change::{changes_between, changes_for_commit, ChangeRefusal, MergeMode};
-use dc_regress::{blast, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
+use dc_regress::{
+    blast, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable, WalkCompleteness,
+};
 
 struct TempDir(PathBuf);
 
@@ -67,23 +69,27 @@ impl CodeGraph for SimpleGraph {
             .unwrap_or_else(|| (Vec::new(), BlobIdentity::Unknown))
     }
 
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
 
-    fn impacted(&self, seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn impacted(&self, seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
         if seeds.is_empty() {
-            (Vec::new(), false)
+            (Vec::new(), WalkCompleteness::Complete)
         } else {
-            (self.impacted.clone(), false)
+            (self.impacted.clone(), WalkCompleteness::Complete)
         }
     }
 
-    fn affected_tests(&self, seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
+    fn affected_tests(
+        &self,
+        seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
         if seeds.is_empty() {
-            (Vec::new(), false)
+            (Vec::new(), WalkCompleteness::Complete)
         } else {
-            (self.tests.clone(), false)
+            (self.tests.clone(), WalkCompleteness::Complete)
         }
     }
 
