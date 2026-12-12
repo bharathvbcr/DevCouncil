@@ -118,6 +118,7 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closeProbe()
+	c.closeAccessProbe()
 	c.warmMu.Lock()
 	sess := c.warm
 	c.warm = nil

@@ -15,18 +15,22 @@ const (
 	BlastErrUnattributedMismatch = "blast_unattributed_mismatch"
 	BlastErrInvalidPath          = "blast_invalid_path"
 
-	BlastDegFileNotIndexed     = "blast_file_not_indexed"
-	BlastDegBasisMismatch      = "blast_basis_mismatch"
-	BlastDegContentUnavailable = "blast_content_unavailable"
-	BlastDegBeyondEndOfFile    = "blast_beyond_end_of_file"
-	BlastDegUnknownUnavailable = "blast_unknown_unavailable"
-	BlastDegUnknownUnattrib    = "blast_unknown_unattributed"
+	BlastDegFileNotIndexed       = "blast_file_not_indexed"
+	BlastDegBasisMismatch        = "blast_basis_mismatch"
+	BlastDegContentUnavailable   = "blast_content_unavailable"
+	BlastDegBeyondEndOfFile      = "blast_beyond_end_of_file"
+	BlastDegUnknownUnavailable   = "blast_unknown_unavailable"
+	BlastDegUnknownUnattrib      = "blast_unknown_unattributed"
+	BlastDegUnrecordedWriteSites = "blast_unrecorded_write_sites"
+	BlastDegAccessWalkTruncated  = "blast_access_walk_truncated"
+	BlastDegAccessQueryFailed    = "blast_access_query_failed"
 
-	BlastNoticeImpactIncomplete   = "blast_impact_incomplete"
-	BlastNoticeTestsIncomplete    = "blast_affected_tests_incomplete"
-	BlastNoticeOwnersUnavailable  = "blast_owners_unavailable"
-	BlastNoticeOutsideEverySymbol = "blast_outside_every_symbol"
-	BlastNoticeNoPostImageLines   = "blast_no_post_image_lines"
+	BlastNoticeImpactIncomplete            = "blast_impact_incomplete"
+	BlastNoticeTestsIncomplete             = "blast_affected_tests_incomplete"
+	BlastNoticeOwnersUnavailable           = "blast_owners_unavailable"
+	BlastNoticeOutsideEverySymbol          = "blast_outside_every_symbol"
+	BlastNoticeNoPostImageLines            = "blast_no_post_image_lines"
+	BlastNoticeAccessProvenanceUnavailable = "blast_access_provenance_unavailable"
 )
 
 // QualifyBlast validates a DevMap blast result against headSHA and classifies
@@ -186,6 +190,44 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 				Path:    u.Path,
 				Message: "Changed range has an unrecognized DevMap unattributed reason.",
 			})
+		}
+	}
+
+	if ap := blast.AccessProvenance; ap != nil {
+		if !ap.Supported {
+			// Older devmap binary without access-provenance support: never
+			// classify any seed as read-only; emit an explicit notice.
+			q.AccessProvenanceAvailable = false
+			q.MutatingSeedsCount = 0
+			q.ReadOnlySeedsCount = 0
+			q.UnrecordedSitesCount = 0
+			q.Notices = append(q.Notices, NoticeItem{
+				Code:    BlastNoticeAccessProvenanceUnavailable,
+				Message: "DevMap binary does not support access-provenance queries; read/write semantics are unavailable.",
+			})
+		} else {
+			q.AccessProvenanceAvailable = true
+			q.MutatingSeedsCount = ap.MutatingSeedsCount
+			q.ReadOnlySeedsCount = ap.ReadOnlySeedsCount
+			q.UnrecordedSitesCount = ap.UnrecordedSitesCount
+			if ap.QueryErr {
+				q.Degraded = append(q.Degraded, DegradedItem{
+					Code:    BlastDegAccessQueryFailed,
+					Message: "DevMap access-provenance query failed; mutation semantics are incomplete.",
+				})
+			}
+			if ap.UnrecordedSitesCount > 0 {
+				q.Degraded = append(q.Degraded, DegradedItem{
+					Code:    BlastDegUnrecordedWriteSites,
+					Message: fmt.Sprintf("DevMap reported %d unrecorded access site(s); mutation provenance is incomplete.", ap.UnrecordedSitesCount),
+				})
+			}
+			if ap.WalkTruncated {
+				q.Degraded = append(q.Degraded, DegradedItem{
+					Code:    BlastDegAccessWalkTruncated,
+					Message: "DevMap access-provenance walk was truncated or incomplete; mutation counts are a lower bound.",
+				})
+			}
 		}
 	}
 

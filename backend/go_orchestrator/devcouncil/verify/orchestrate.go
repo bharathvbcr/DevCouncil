@@ -274,7 +274,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		claimed = in.Task.AcceptanceCriterionIDs
 	}
 	commandsPassed := len(commands) > 0 && len(commandGaps) == 0
-	gaps = append(gaps, dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews)...)
+	gaps = append(gaps, dispatchCriteria(ctx, taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews, in.MutationProvenance)...)
 
 	// Stub detection, secret scanning and diff∩coverage, all of which live in
 	// dcverify. The outcome carries its own account of what ran: never

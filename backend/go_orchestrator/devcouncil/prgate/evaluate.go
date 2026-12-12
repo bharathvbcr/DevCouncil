@@ -58,6 +58,12 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case BlastDegUnrecordedWriteSites:
+		return "DevMap reported unrecorded access sites; mutation provenance is incomplete."
+	case BlastDegAccessWalkTruncated:
+		return "DevMap access-provenance walk was truncated or incomplete; mutation counts are a lower bound."
+	case BlastDegAccessQueryFailed:
+		return "DevMap access-provenance query failed; mutation semantics are incomplete."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -236,6 +242,9 @@ func Evaluate(in EvalInput) Report {
 			SensitivePaths:   len(sensitive),
 			DependencyPaths:  len(deps),
 			AffectedTests:    len(blastQ.AffectedTests),
+			MutatingSeeds:    blastQ.MutatingSeedsCount,
+			ReadOnlySeeds:    blastQ.ReadOnlySeedsCount,
+			UnrecordedSites:  blastQ.UnrecordedSitesCount,
 		},
 	}
 

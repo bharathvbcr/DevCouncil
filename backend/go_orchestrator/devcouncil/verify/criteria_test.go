@@ -74,6 +74,18 @@ func TestEveryVerificationMethodIsDischargedOrBlocks(t *testing.T) {
 				}
 				return
 			}
+			if ok && executor == "mutation_provenance" {
+				// Discharged only by complete DevMap writer provenance: a passing
+				// command alone never discharges it.
+				mpGaps := gapsOfType(gaps, "mutation_provenance_unproven")
+				if len(mpGaps) != 1 || !mpGaps[0].Blocking || len(coarse) != 0 {
+					t.Fatalf("a passing command discharged %s with no mutation provenance: %+v", method, gaps)
+				}
+				if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" {
+					t.Errorf("status = %s with no mutation provenance", status)
+				}
+				return
+			}
 			if ok {
 				// Discharged by the passing command, and labelled as the
 				// task-level proof it is.

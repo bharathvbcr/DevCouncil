@@ -17,6 +17,7 @@ import (
 var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v1.json")
 
 type contractDoc struct {
+	Optional bool                         `json:"optional"`
 	Required map[string]string            `json:"required"`
 	Nested   map[string]map[string]string `json:"nested"`
 	Absent   []string                     `json:"absent"`
@@ -229,4 +230,85 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	}
 	refusal := devmapStdout(t, bin, home, nil, "--json", "integrate", "cursor", "--project-root", root, "--check")
 	check("error_envelope", refusal)
+}
+
+// TestAccessProvenanceStdioContractReplay verifies that protocols/devmap/stdio.v1.json
+// defines additive, optional access_result and writers_result documents without
+// altering existing required entries, and enforces truncated, walk_incomplete,
+// and unrecorded_sites accounting.
+func TestAccessProvenanceStdioContractReplay(t *testing.T) {
+	contract := loadContract(t)
+
+	// Existing required documents and their required fields must remain intact and non-optional.
+	baselineRequired := map[string]map[string]string{
+		"integrate_report": {
+			"host": "string", "guides": "array", "skills_written": "array", "skills_differing": "array",
+			"global_mcp": "array", "project_mcp": "array", "hooks": "array", "servers": "array",
+			"notes": "array", "dry_run": "boolean", "check": "boolean", "check_ok": "boolean",
+		},
+		"remove_report": {
+			"host": "string", "removed": "array", "notes": "array",
+			"dry_run": "boolean", "check": "boolean", "check_ok": "boolean",
+		},
+		"build_result": {
+			"generation_id": "number", "files_indexed": "number", "symbols": "number", "edges": "number",
+			"discovery_refused_files": "number", "discovery_refusals": "object", "over_limit_files": "array",
+		},
+		"error_envelope": {
+			"error": "string",
+		},
+	}
+	for existing, wantReq := range baselineRequired {
+		doc, ok := contract[existing]
+		if !ok {
+			t.Fatalf("existing required document %q missing from stdio.v1.json", existing)
+		}
+		if doc.Optional {
+			t.Errorf("existing document %q must not be marked optional", existing)
+		}
+		for field, wantType := range wantReq {
+			if gotType, has := doc.Required[field]; !has || gotType != wantType {
+				t.Errorf("existing document %q required field %q = (%q, %t), want (%q, true)",
+					existing, field, gotType, has, wantType)
+			}
+		}
+	}
+
+	for _, name := range []string{"access_result", "writers_result"} {
+		want, ok := contract[name]
+		if !ok {
+			t.Fatalf("stdio.v1.json missing additive document %q", name)
+		}
+		if !want.Optional {
+			t.Errorf("%q must be marked optional so older devmap binaries remain compatible", name)
+		}
+
+		validDoc := map[string]any{
+			"items":            []any{},
+			"resolution":       "Available",
+			"shown":            float64(0),
+			"total":            float64(0),
+			"hidden":           float64(0),
+			"truncated":        false,
+			"tokens_used":      float64(12),
+			"walk_incomplete":  "",
+			"unrecorded_sites": float64(0),
+		}
+		if problems := conforms(validDoc, want); len(problems) > 0 {
+			t.Errorf("valid %s departed from stdio.v1.json: %v", name, problems)
+		}
+
+		// Missing any of truncated, walk_incomplete, or unrecorded_sites must fail conformance.
+		for _, field := range []string{"truncated", "walk_incomplete", "unrecorded_sites"} {
+			bad := map[string]any{}
+			for k, v := range validDoc {
+				if k != field {
+					bad[k] = v
+				}
+			}
+			if problems := conforms(bad, want); len(problems) == 0 {
+				t.Errorf("%s missing %q was not rejected by stdio.v1.json", name, field)
+			}
+		}
+	}
 }

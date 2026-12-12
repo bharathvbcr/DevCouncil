@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
@@ -45,6 +46,12 @@ const executorCommands criterionExecutor = "verification_commands"
 // reader who judged.
 const executorReview criterionExecutor = "review_record"
 
+// executorMutationProvenance discharges a criterion when DevMap's writers
+// query proves that all writers to a protected symbol/field are complete (zero
+// unrecorded sites, not truncated, walk complete) and within the allowed writer
+// policy. Passing commands never discharge it.
+const executorMutationProvenance criterionExecutor = "mutation_provenance"
+
 // criterionExecutors maps each method verify can discharge to its executor.
 //
 // manual is absent on purpose: verify cannot observe a person checking
@@ -53,10 +60,160 @@ const executorReview criterionExecutor = "review_record"
 // dc.VerificationMethods must be added here or it lands in the unsupported
 // branch; criteria_test.go walks the whole list.
 var criterionExecutors = map[dc.VerificationMethod]criterionExecutor{
-	dc.VerifyUnitTest:        executorCommands,
-	dc.VerifyIntegrationTest: executorCommands,
-	dc.VerifyStaticCheck:     executorCommands,
-	dc.VerifyLLMReview:       executorReview,
+	dc.VerifyUnitTest:           executorCommands,
+	dc.VerifyIntegrationTest:    executorCommands,
+	dc.VerifyStaticCheck:        executorCommands,
+	dc.VerifyLLMReview:          executorReview,
+	dc.VerifyMutationProvenance: executorMutationProvenance,
+}
+
+// MutationProvenancePolicy defines the bounded-writer policy for one
+// mutation_provenance acceptance criterion.
+type MutationProvenancePolicy struct {
+	// Target is the protected symbol, field, or module global checked via
+	// DevMap's writers query.
+	Target string
+	// AllowedWriters lists qualified symbol names permitted to write to Target.
+	// An empty list enforces a strict read-only invariant (zero writers).
+	AllowedWriters []string
+}
+
+// MutationProvenanceResult holds the DevMap writers check result for one
+// acceptance criterion.
+type MutationProvenanceResult struct {
+	Target         string
+	Envelope       devmap.AccessEnvelope
+	Unsupported    bool
+	Err            error
+	AllowedWriters []string
+}
+
+// MutationProvenanceEvidence is what verify reads (or queries via dc/devmap) to
+// judge mutation_provenance criteria.
+type MutationProvenanceEvidence struct {
+	// Client, when non-nil and ByCriterion lacks an entry for a criterion ID
+	// present in Policies, is queried live via QueryWriters.
+	Client *devmap.Client
+	// Policies maps acceptance criterion ID -> bounded-writer policy.
+	Policies map[string]MutationProvenancePolicy
+	// ByCriterion holds pre-evaluated DevMap writer results by criterion ID.
+	ByCriterion map[string]MutationProvenanceResult
+	// ReadErr is set when access provenance could not be initialized at all.
+	ReadErr error
+}
+
+// EvaluateMutationProvenance runs a capability-probed DevMap writers query for
+// policy and returns the structured result. Older DevMap binaries without
+// access-provenance support return Unsupported=true rather than an empty
+// read-only result.
+func EvaluateMutationProvenance(ctx context.Context, client *devmap.Client, policy MutationProvenancePolicy) MutationProvenanceResult {
+	res := MutationProvenanceResult{
+		Target:         policy.Target,
+		AllowedWriters: policy.AllowedWriters,
+	}
+	if client == nil {
+		res.Err = fmt.Errorf("devmap client is unavailable")
+		return res
+	}
+	if strings.TrimSpace(policy.Target) == "" {
+		res.Err = fmt.Errorf("mutation_provenance target is empty")
+		return res
+	}
+	supported, err := client.ProbeAccessProvenance(ctx)
+	if err != nil {
+		res.Err = fmt.Errorf("probe access provenance: %w", err)
+		return res
+	}
+	if !supported {
+		res.Unsupported = true
+		return res
+	}
+	adv, err := client.Advanced(ctx, devmap.AdvancedQuery{
+		Kind:   devmap.QueryWriters,
+		Query:  policy.Target,
+		Depth:  4,
+		Budget: 4000,
+	})
+	if err != nil {
+		res.Err = err
+		return res
+	}
+	env, err := devmap.DecodeAccessEnvelope(adv.Data)
+	if err != nil {
+		res.Err = err
+		return res
+	}
+	res.Envelope = env
+	return res
+}
+
+// judgeMutationProvenance decides whether DevMap's writer provenance discharges
+// a mutation_provenance acceptance criterion. Unrecorded sites, truncation,
+// walk incompleteness, unsupported binaries, or unexpected writers all block
+// discharge with explicit reasons.
+func judgeMutationProvenance(ctx context.Context, criterion dc.AcceptanceCriterion, ev MutationProvenanceEvidence) []string {
+	acID := criterion.ID
+	if ev.ReadErr != nil {
+		return []string{"mutation provenance could not be read: " + ev.ReadErr.Error()}
+	}
+	res, ok := ev.ByCriterion[acID]
+	if !ok {
+		if policy, hasPolicy := ev.Policies[acID]; hasPolicy && ev.Client != nil {
+			res = EvaluateMutationProvenance(ctx, ev.Client, policy)
+			ok = true
+		}
+	}
+	if !ok {
+		return []string{"no mutation-provenance evidence was collected for " + acID}
+	}
+	if res.Unsupported {
+		return []string{"devmap binary does not support access-provenance queries; writer set for " + acID + " is unverified"}
+	}
+	if res.Err != nil {
+		return []string{"devmap writers query failed: " + res.Err.Error()}
+	}
+	var reasons []string
+	if !res.Envelope.ResolutionAvailable() {
+		reasons = append(reasons, "devmap writers target resolution was not Available; writer set is unverified")
+	}
+	if res.Envelope.Truncated {
+		reasons = append(reasons, fmt.Sprintf("devmap writers result was truncated (shown %d of %d, hidden %d); writer set is incomplete",
+			res.Envelope.Shown, res.Envelope.Total, res.Envelope.Hidden))
+	}
+	if res.Envelope.WalkIncomplete != "" {
+		reasons = append(reasons, "devmap writers walk was incomplete: "+res.Envelope.WalkIncomplete)
+	}
+	if res.Envelope.UnrecordedSites > 0 {
+		reasons = append(reasons, fmt.Sprintf("devmap reported %d unrecorded write site(s); unrecorded access cannot be treated as read-only",
+			res.Envelope.UnrecordedSites))
+	}
+	allowed := make(map[string]bool, len(res.AllowedWriters))
+	for _, w := range res.AllowedWriters {
+		allowed[strings.TrimSpace(w)] = true
+	}
+	for _, item := range res.Envelope.Items {
+		if !item.AccessKind.IsMutating() && !item.AccessKind.IsVerifiedReadOnly() {
+			reasons = append(reasons, fmt.Sprintf("unrecorded or unrecognized access kind %q encountered in writers result; cannot prove bounded writers", item.AccessKind))
+			continue
+		}
+		if item.AccessKind.IsMutating() {
+			writer := strings.TrimSpace(item.SourceSymbol)
+			if writer == "" {
+				writer = strings.TrimSpace(item.SymbolName)
+			}
+			if writer == "" || !allowed[writer] {
+				if writer == "" {
+					writer = "<unnamed writer>"
+				}
+				target := res.Target
+				if target == "" {
+					target = acID
+				}
+				reasons = append(reasons, fmt.Sprintf("unexpected writer %s mutates %s (outside allowed writers)", writer, target))
+			}
+		}
+	}
+	return reasons
 }
 
 // ReviewEvidence is what verify read to judge llm_review criteria.
@@ -308,7 +465,7 @@ func CriterionExecutor(method dc.VerificationMethod) (string, bool) {
 // every one of them passed. readErr is set when the task's requirements could
 // not be read; then every claimed criterion blocks, because a criterion nobody
 // could read is not one with nothing to prove.
-func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence) []Gap {
+func dispatchCriteria(ctx context.Context, taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence, mutation MutationProvenanceEvidence) []Gap {
 	if len(claimed) == 0 {
 		return nil
 	}
@@ -408,6 +565,25 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 				})
 			} else if g := reviewFindingsGap(taskID, acID, &reqID, record); g != nil {
 				gaps = append(gaps, *g)
+			}
+		case executor == executorMutationProvenance:
+			reasons := judgeMutationProvenance(ctx, found.criterion, mutation)
+			if len(reasons) > 0 {
+				gaps = append(gaps, Gap{
+					ID:       StableGapID(taskID, "AC", "ac:"+acID),
+					Severity: "high",
+					GapType:  "mutation_provenance_unproven",
+					TaskID:   taskID,
+					Description: "Acceptance criterion " + acID + " (mutation_provenance) is not proved by " +
+						"complete DevMap writer provenance.",
+					Evidence: reasons,
+					RecommendedFix: "Ensure DevMap supports access-provenance queries, resolve any unrecorded " +
+						"write sites or truncated walks, and remove unexpected writers outside policy.",
+					Blocking:                   found.criterion.Required,
+					RequirementID:              &reqID,
+					AcceptanceCriterionID:      &acID,
+					ExpectedVerificationMethod: &method,
+				})
 			}
 		case executor == executorCommands && commandsPassed:
 			discharged = append(discharged, acID)

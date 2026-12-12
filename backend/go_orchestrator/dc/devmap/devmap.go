@@ -75,6 +75,13 @@ type Client struct {
 	// maxOutput is: tests drive it instead of waiting out seconds.
 	probeTimeout time.Duration
 
+	// accessProbeMu guards the cached access-provenance capability verdict.
+	accessProbeMu        sync.Mutex
+	accessProbeSupported bool
+	accessProbeErr       error
+	accessProbedAt       time.Time
+	accessProbing        *accessProbeRun
+
 	// warmMu guards warmEnabled, warmDisabled, and warm (`devmap mcp` stdio session).
 	warmMu       sync.Mutex
 	warmEnabled  bool

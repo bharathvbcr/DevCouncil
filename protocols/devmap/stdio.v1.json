@@ -22,6 +22,16 @@
       "command": "any devmap --json command that fails before producing a report",
       "required": {"error": "string"},
       "absent": ["check_ok"]
+    },
+    "access_result": {
+      "optional": true,
+      "command": "devmap --json access --budget N --depth D -- TARGET",
+      "required": {"items": "array", "resolution": "string", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "walk_incomplete": "string", "unrecorded_sites": "number"}
+    },
+    "writers_result": {
+      "optional": true,
+      "command": "devmap --json writers --budget N --depth D -- TARGET",
+      "required": {"items": "array", "resolution": "string", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "walk_incomplete": "string", "unrecorded_sites": "number"}
     }
   }
 }
