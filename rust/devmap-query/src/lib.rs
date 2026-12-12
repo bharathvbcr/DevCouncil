@@ -78,7 +78,7 @@ pub use code_graph::{
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{
     budget_take, clone_group_tokens, clone_path_scope, god_file_tokens, god_node_tokens,
-    graph_core_for_store, graph_core_for_store_cancellable, hotspot_tokens, import_cycle_tokens,
+    graph_core_for_stacked, graph_core_for_stacked_cancellable, graph_core_for_store, graph_core_for_store_cancellable, hotspot_tokens, import_cycle_tokens,
     is_test_path, link_candidates, oversized_symbol_tokens, parse_clone_kind,
     parse_graph_intel_kind, resolved_edge_from_stored, traversal_starts,
     traversed_resolution_edges, workspace_search, InvalidParameter, PathOutsideRepoRoot,
