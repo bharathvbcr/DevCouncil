@@ -177,14 +177,18 @@ func TestUnjudgeableWritesAreRefusedUnderABoundScope(t *testing.T) {
 // With no scope bound, the unjudgeable forms are not refused by this rung, and
 // a literal in-root non-secret target is still allowed.
 func TestUnscopedHostBehaviourIsUnchanged(t *testing.T) {
-	allowAll := func(target string) (policy.Decision, error) {
+	root := t.TempDir()
+	allowAll := func(target string, _ dc.Operation) (policy.Decision, error) {
 		return policy.Decision{Action: policy.Allow, Target: target}, nil
+	}
+	evalSibling := func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
+		return EvaluateSiblingHardRules(siblingRoot, target, op, true, nil, nil), nil
 	}
 	for _, command := range []string{
 		"rm -f build/out.o", "touch x", "xargs rm", "find . -delete", "git apply fix.diff",
 		"patch -p1 < fix.diff", "find . -exec rm {} \\;",
 	} {
-		refusal, err := EvaluateRedirects(command, "", false, allowAll)
+		refusal, err := EvaluateRedirectsOpsInRoot(command, root, "", false, allowAll, evalSibling)
 		if err != nil {
 			t.Fatal(err)
 		}

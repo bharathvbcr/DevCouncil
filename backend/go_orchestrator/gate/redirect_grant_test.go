@@ -102,6 +102,15 @@ func TestACommandGrantDoesNotClearAFileRefusal(t *testing.T) {
 				if after, aErr := g.EvaluateCommand(granted, task); aErr != nil || after.Blocked() {
 					t.Fatalf("precondition: the granted command should now pass, got %+v (err %v)", after, aErr)
 				}
+				// Agent grants are single-use (Once=true), so the precondition
+				// check above consumed it. Re-issue a live grant so the ledger
+				// actually holds an active command.not_allowed grant when
+				// attacked is evaluated below.
+				if tc.by.Authority == grants.Agent {
+					if _, gErr := g.RequestOverride(clean, *tc.by, "audit regression", task.ID); gErr != nil {
+						t.Fatalf("re-issuing live agent grant for %s: %v", clean.Rule, gErr)
+					}
+				}
 			}
 
 			d, err := g.EvaluateCommand(attacked, task)
