@@ -60,7 +60,6 @@ func TestCommonReadOnlyGitOrientationPasses(t *testing.T) {
 		"git -c core.quotepath=off status --short",
 		`git -c "core.pager=less -R" diff`,
 		"git -c color.ui=always diff --stat",
-		"git -c core.hooksPath=/dev/null log -1 --oneline",
 		"GIT_PAGER=cat git log -3",
 		"GIT_INDEX_FILE=build/rank.index git diff --cached --stat HEAD",
 		"for b in main dev; do git log --oneline -1 $b; done",
@@ -86,21 +85,63 @@ func TestCommonReadOnlyGitOrientationPasses(t *testing.T) {
 	}
 }
 
-// Skipping the repository's own hooks is the person's call (owner decision,
-// 2026-10-24): --no-verify on a commit or a push is no longer a git-safety
-// refusal, while the force push beside it still is.
-func TestNoVerifyIsNotAGitSafetyRefusal(t *testing.T) {
-	for _, command := range []string{
+// Managed git hooks enforce secret scanning at commit, push, and ref-update
+// boundaries, so every hook-bypass vector is a hard command.bypass_flag denial.
+func TestHookBypassVectorsAreBlocked(t *testing.T) {
+	blocked := []string{
 		"git commit --no-verify -m x",
 		"git push --no-verify origin feature",
 		`git commit "--no-verify" -m x`,
-	} {
-		if d := GitSafety(command); d.Action == Deny {
-			t.Errorf("GitSafety(%q) = deny %s: %s", command, d.Rule, d.Reason)
+		`git commit --no-'v'erify -m x`,
+		"git commit -n -m x",
+		"git commit -anm x",
+		"git commit -an",
+		"git -C . commit -n -m x",
+		"git -c core.hooksPath=/dev/null commit -m x",
+		"git -c core.hooksPath=/dev/null log -1 --oneline",
+		"git -c CORE.HOOKSPATH=/tmp/empty push origin feat",
+		"git --config-env=core.hooksPath=X commit -m x",
+		"git config core.hooksPath /dev/null",
+		"git config --local user.name bob",
+		"git config --unset core.hooksPath",
+		"git config --edit",
+		"git config set user.name bob",
+		"unset GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_PARAMETERS= git commit -m x",
+		"env -u GIT_CONFIG_PARAMETERS git commit -m x",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath git commit -m x",
+		"env -i git commit -m x",
+		"git update-ref HEAD HEAD~1",
+		"git -C . update-ref refs/heads/main HEAD",
+		"git send-pack origin HEAD:refs/heads/feat",
+		"git commit-tree HEAD^{tree} -m x",
+		"git fast-import",
+	}
+	for _, command := range blocked {
+		d := GitSafety(command)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandBypassFlag {
+			t.Errorf("GitSafety(%q) = %s/%s/%s (%s); want deny/hard/%s",
+				command, d.Action, d.Severity, d.Rule, d.Reason, RuleCommandBypassFlag)
 		}
 	}
-	if d := GitSafety("git push --no-verify --force origin main"); d.Action != Deny || d.Rule != RuleCommandForcePush {
-		t.Errorf("a force push with --no-verify must still refuse as a force push, got %s/%s", d.Action, d.Rule)
+
+	allowed := []string{
+		"git commit -m x",
+		"git commit -am 'nice message'",
+		"git commit -m '-n'",
+		"git log -n 5",
+		"git clean -n",
+		"git add -n .",
+		"git config --get user.name",
+		"git config --list",
+		"git config -l",
+		"git config user.name",
+		"git push origin feature",
+	}
+	for _, command := range allowed {
+		if d := GitSafety(command); d.Action == Deny {
+			t.Errorf("GitSafety(%q) = deny %s: %s; want allowed", command, d.Rule, d.Reason)
+		}
 	}
 }
 
