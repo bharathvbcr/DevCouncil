@@ -189,6 +189,31 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V30_TO_V31: `payload_nodes.docstring` and its projection in
+        // `generation_nodes`. Drop the view before dropping the column so SQLite
+        // does not reject the ALTER TABLE, then restore the v30 view.
+        31 => {
+            "DROP VIEW generation_nodes;
+             ALTER TABLE payload_nodes DROP COLUMN docstring;
+             CREATE VIEW generation_nodes AS
+             SELECT g.id AS generation_id,
+                    (n.payload_id << 24) | n.ord_in_file AS ordinal,
+                    r.file_id         AS file_id,
+                    n.name            AS name,
+                    n.qualified_name  AS qualified_name,
+                    n.kind            AS kind,
+                    n.span_start      AS span_start,
+                    n.span_end        AS span_end,
+                    n.is_exported     AS is_exported,
+                    n.body_exact      AS body_exact,
+                    n.body_structural AS body_structural,
+                    n.body_nodes      AS body_nodes
+               FROM file_rows r
+               JOIN generations g
+                 ON g.id >= r.valid_from
+                AND (r.valid_to IS NULL OR g.id < r.valid_to)
+               JOIN payload_nodes n ON n.payload_id = r.payload_id;"
+        }
         // MIGRATION_V29_TO_V30: `generations.policy_rule_set`.
         30 => v27_shape::REDUCE_V30_TO_V29,
         // MIGRATION_V28_TO_V29: `entry_wiring_json`. The frames in
