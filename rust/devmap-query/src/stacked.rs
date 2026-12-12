@@ -2924,6 +2924,149 @@ impl StackedStore {
         Ok(Some((page, Some(resolved))))
     }
 
+    /// Merged `(generation, worktree_root, indexed_files)` without loading any
+    /// symbol rows or payloads — used by scoped `ask` before querying `ask_fts`.
+    pub(crate) fn latest_merged_files(&self) -> Result<Option<ScopeInputs>> {
+        let Some((generation, _, base_files)) = self.base.latest_generation_files()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.merge_indexed_files(generation, base_files)))
+    }
+
+    /// Merge base `ask_fts` BM25 candidates with delta worktree extractions,
+    /// filtering out tombstoned/modified base files and scoring delta symbols
+    /// on the same BM25 scale.
+    pub(crate) fn ask_fts_candidates(
+        &self,
+        query_terms: &[String],
+        coverage_probe_terms: &[String],
+        limit: usize,
+        allowed_paths: Option<&HashSet<String>>,
+    ) -> Result<Option<devmap_store::AskFtsPage>> {
+        use devmap_store::ask_fts::{
+            bm25_score_columns, tokenize_for_fts, MAX_ASK_FTS_DOCSTRING_TOKENS,
+        };
+
+        let base_limit = limit.saturating_add(self.overlay.modified_files.len() * 16 + 64);
+        let Some(mut page) = self.base.ask_fts_candidates(
+            query_terms,
+            coverage_probe_terms,
+            base_limit,
+            allowed_paths,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let base_kept_before = page.candidates.len();
+        page.candidates.retain(|cand| {
+            let p = Path::new(&cand.symbol.path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self
+                    .overlay
+                    .is_symbol_tombstoned(&cand.symbol.qualified_name)
+        });
+        let removed_from_base = base_kept_before.saturating_sub(page.candidates.len()) as u32;
+
+        let mut delta_total_symbols: u32 = 0;
+        let mut delta_scoped_symbols: u32 = 0;
+        let mut delta_matches: u32 = 0;
+
+        let total_docs = f64::from(page.scoped_symbols.max(1));
+        let avg_doc_len = page.avg_doc_len.max(1.0);
+
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            let Some(ext) = self.overlay.added_extractions.get(path) else {
+                continue;
+            };
+            let sym_count = u32::try_from(ext.symbols.len()).unwrap_or(u32::MAX);
+            delta_total_symbols = delta_total_symbols.saturating_add(sym_count);
+            if allowed_paths.is_some_and(|paths| !paths.contains(path)) {
+                continue;
+            }
+            delta_scoped_symbols = delta_scoped_symbols.saturating_add(sym_count);
+
+            for sym in &ext.symbols {
+                let name_tokens = tokenize_for_fts(&sym.name, None);
+                let qualified_name_tokens = tokenize_for_fts(&sym.qualified_name, None);
+                let docstring_tokens = sym
+                    .docstring
+                    .as_deref()
+                    .map(|doc| tokenize_for_fts(doc, Some(MAX_ASK_FTS_DOCSTRING_TOKENS)))
+                    .unwrap_or_default();
+
+                // Record any coverage probe terms present in delta symbols.
+                if !coverage_probe_terms.is_empty() {
+                    let mut term_set: HashSet<&str> = HashSet::new();
+                    for col in [&name_tokens, &qualified_name_tokens, &docstring_tokens] {
+                        for tok in col.split_whitespace() {
+                            term_set.insert(tok);
+                        }
+                    }
+                    for probe in coverage_probe_terms {
+                        if term_set.contains(probe.as_str()) {
+                            page.present_terms.insert(probe.clone());
+                        }
+                    }
+                }
+
+                let score = bm25_score_columns(
+                    query_terms,
+                    &name_tokens,
+                    &qualified_name_tokens,
+                    &docstring_tokens,
+                    total_docs,
+                    avg_doc_len,
+                    &page.doc_freqs,
+                );
+                if score > 0.0 {
+                    delta_matches = delta_matches.saturating_add(1);
+                    page.candidates.push(devmap_store::AskFtsCandidate {
+                        symbol: StoredSymbol {
+                            name: sym.name.clone(),
+                            qualified_name: sym.qualified_name.clone(),
+                            kind: sym.kind.as_str().to_string(),
+                            path: path.clone(),
+                            span_start: sym.span.start_byte,
+                            span_end: sym.span.end_byte,
+                            is_exported: sym.is_exported,
+                            content_hash: ext.content_hash,
+                        },
+                        score,
+                        name_tokens,
+                        qualified_name_tokens,
+                        docstring_tokens,
+                    });
+                }
+            }
+        }
+
+        page.candidates.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.symbol.path.cmp(&b.symbol.path))
+                .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
+        });
+        if page.candidates.len() > limit {
+            page.candidates.truncate(limit);
+        }
+
+        page.total_matches = page
+            .total_matches
+            .saturating_sub(removed_from_base)
+            .saturating_add(delta_matches)
+            .max(u32::try_from(page.candidates.len()).unwrap_or(u32::MAX));
+        page.corpus_symbols = page.corpus_symbols.saturating_add(delta_total_symbols);
+        page.scoped_symbols = page.scoped_symbols.saturating_add(delta_scoped_symbols);
+        page.repo_root = Some(self.worktree_root.to_string_lossy().into_owned());
+        Ok(Some(page))
+    }
+
     pub fn latest_test_entry_symbols(&self) -> Result<HashSet<String>> {
         let mut symbols = self.base.latest_test_entry_symbols()?;
         if !self.has_delta_changes() {

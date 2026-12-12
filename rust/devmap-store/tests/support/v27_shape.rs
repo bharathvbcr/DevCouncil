@@ -14,6 +14,9 @@
 //! back -- so it is written once.
 
 /// v30's one column on `generations`.
+#[allow(dead_code)]
+pub const REDUCE_V31_TO_V30: &str = "DROP TABLE IF EXISTS ask_fts;";
+
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 
 /// v29's one column. A store this build created is reduced with [`REDUCE_V30_TO_V29`],

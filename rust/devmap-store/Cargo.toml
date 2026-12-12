@@ -213,3 +213,7 @@ required-features = ["parse"]
 [[test]]
 name = "c_header_reparse_and_statics_roundtrip"
 required-features = ["parse"]
+
+[[test]]
+name = "v31_ask_fts"
+required-features = ["parse"]
