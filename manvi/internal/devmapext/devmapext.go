@@ -480,6 +480,11 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 	}
 	if q.Kind == QueryAccess || q.Kind == QueryWriters {
 		if !SupportsSubcommand(ctx, client, args[0]) {
+			// A cancelled or expired call never learned whether the
+			// subcommand exists; report that, not "unsupported".
+			if err := ctx.Err(); err != nil {
+				return devmap.AdvancedResult{}, err
+			}
 			return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
 		}
 	}

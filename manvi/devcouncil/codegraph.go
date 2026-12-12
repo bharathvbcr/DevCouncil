@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -101,7 +102,7 @@ func (r *Registry) codeExtendedTool() tools.Tool {
 				`"route":{"type":"string","description":"HTTP route path or VERB /path (api_impact)"},`+
 				`"filter":{"type":"string","description":"optional route filter (routes)"},`+
 				`"exact":{"type":"boolean","description":"exact match flag (literals)"},`+
-				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher)"},`+
+				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher, access, writers)"},`+
 				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
 				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
 				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`+
@@ -143,6 +144,27 @@ type codeQueryArgs struct {
 	Budget        int      `json:"budget"`
 }
 
+// extendedReadTarget is the file an extended query reads, when it names one,
+// so a withheld path is refused before DevMap is asked about it. skeleton and
+// preview name the file in file. access and writers take their target in
+// query as well, as a path, a symbol, or path::symbol, and validation copies
+// file into query when query is empty; checking file alone let a withheld
+// path through whenever it arrived in query. A bare symbol matches no path
+// rule and passes.
+func extendedReadTarget(q devmapext.Query) string {
+	switch q.Kind {
+	case devmapext.QuerySkeleton, devmapext.QueryPreview:
+		return q.File
+	case devmapext.QueryAccess, devmapext.QueryWriters:
+		if q.File != "" {
+			return q.File
+		}
+		target, _, _ := strings.Cut(q.Query, "::")
+		return strings.TrimSpace(target)
+	}
+	return ""
+}
+
 func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result {
 	var args codeQueryArgs
 	if err := decode(call, &args); err != nil {
@@ -161,11 +183,10 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		if valErr != nil {
 			return tools.Errorf("%v", valErr)
 		}
-		if (q.Kind == devmapext.QuerySkeleton || q.Kind == devmapext.QueryPreview ||
-			q.Kind == devmapext.QueryAccess || q.Kind == devmapext.QueryWriters) && q.File != "" {
-			if rule := r.readRefusal(q.File); rule != "" {
+		if target := extendedReadTarget(q); target != "" {
+			if rule := r.readRefusal(target); rule != "" {
 				return tools.Result{
-					Text:    fmt.Sprintf("code graph %s refused for %s: it is withheld by %s%s", q.Kind, q.File, rule, withheldRemedy(rule)),
+					Text:    fmt.Sprintf("code graph %s refused for %s: it is withheld by %s%s", q.Kind, target, rule, withheldRemedy(rule)),
 					IsError: true,
 					Blocked: true,
 					Rule:    rule,
@@ -495,8 +516,9 @@ func (r *Registry) graphKeyContract(ctx context.Context, client *devmap.Client) 
 	if client == nil || strings.TrimSpace(client.Binary) == "" {
 		return defaultGraphKeyContract()
 	}
+	identity := graphBinaryIdentity(client.Binary)
 	r.graphKeys.mu.Lock()
-	if r.graphKeys.probed && r.graphKeys.binary == client.Binary {
+	if r.graphKeys.probed && r.graphKeys.binary == identity {
 		keys := r.graphKeys.keys
 		r.graphKeys.mu.Unlock()
 		return keys
@@ -508,11 +530,24 @@ func (r *Registry) graphKeyContract(ctx context.Context, client *devmap.Client) 
 		return defaultGraphKeyContract()
 	}
 	r.graphKeys.mu.Lock()
-	r.graphKeys.binary = client.Binary
+	r.graphKeys.binary = identity
 	r.graphKeys.keys = keys
 	r.graphKeys.probed = true
 	r.graphKeys.mu.Unlock()
 	return keys
+}
+
+// graphBinaryIdentity names the devmap executable the cached key contract was
+// read from: its path with its size and modification time. The path alone kept
+// the old key lists when the binary was replaced in place by one that
+// publishes more content-bearing keys. A binary that cannot be inspected is
+// identified by its path, as before.
+func graphBinaryIdentity(binary string) string {
+	info, err := os.Stat(binary)
+	if err != nil {
+		return binary
+	}
+	return fmt.Sprintf("%s|%d|%d", binary, info.Size(), info.ModTime().UnixNano())
 }
 
 func probeGraphKeyContract(ctx context.Context, client *devmap.Client) (graphKeyContract, bool) {

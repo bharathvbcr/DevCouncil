@@ -268,6 +268,72 @@ func TestCodeQueryPreChecksReadRefusalOnSkeletonAndPreview(t *testing.T) {
 	}
 }
 
+// A withheld path is refused before DevMap is asked, however an access or
+// writers query names it: in file, in query, or as the path half of
+// path::symbol. The stand-in binary records every skeleton, preview, access
+// and writers call, so a refusal that arrived only after the query ran would
+// leave a marker.
+func TestCodeQueryPreChecksReadRefusalBeforeDevMapIsAsked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`
+	f := newFixture(t)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "devmap")
+	marker := filepath.Join(dir, "queried")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then\n" +
+		"  printf '%s\\n' '" + statusJSON + "'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$2\" = \"--help\" ]; then echo \"Usage: devmap $1 <SYM>\"; exit 0; fi\n" +
+		"if [ \"$1\" = \"access\" ] || [ \"$1\" = \"writers\" ] || [ \"$1\" = \"skeleton\" ] || [ \"$1\" = \"preview\" ]; then\n" +
+		"  echo \"$@\" >> '" + marker + "'\n" +
+		"  printf '{\"symbol\":\"x\",\"reads\":[],\"writes\":[],\"writers\":[]}\\n'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	f.reg.deps.Map = devmap.New(bin, f.root)
+	f.reopenSession()
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"skeleton", map[string]any{"kind": "skeleton", "file": ".env"}},
+		{"preview", map[string]any{"kind": "preview", "file": ".env", "content": "TOKEN=1\n"}},
+		{"access by file", map[string]any{"kind": "access", "file": ".env"}},
+		{"access by query", map[string]any{"kind": "access", "query": ".env"}},
+		{"access by path and symbol", map[string]any{"kind": "access", "query": ".env::TOKEN"}},
+		{"writers by query", map[string]any{"kind": "writers", "query": ".env"}},
+		{"writers by path and symbol", map[string]any{"kind": "writers", "query": ".env::TOKEN"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := f.call("devcouncil_code_extended", tc.args)
+			if !res.IsError || !res.Blocked || res.Rule != "path.secret_read" {
+				t.Fatalf("expected blocked path.secret_read refusal, got %+v", res)
+			}
+		})
+	}
+	if raw, err := os.ReadFile(marker); err == nil { // #nosec G304 -- test temp file
+		t.Fatalf("DevMap was asked about a withheld path before the refusal:\n%s", raw)
+	}
+
+	// A symbol that is not a withheld path still reaches DevMap.
+	if res := f.call("devcouncil_code_extended", map[string]any{"kind": "access", "query": "pkg/a.go::Counter"}); res.Blocked {
+		t.Fatalf("an ordinary target was refused: %+v", res)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the ordinary access query never reached DevMap: %v", err)
+	}
+}
+
 func TestCodeExtendedAccessAndWritersVerbatimAndFallback(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")
