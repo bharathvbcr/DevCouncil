@@ -160,10 +160,8 @@ class Service:
     );
 }
 
-/// A plain field read stays recorded, and never in the tier that means
-/// "probable defect". The row is the evidence that the ladder ran. A field is
-/// not a symbol, so with no indexed symbol named `count` the read is
-/// `no_namesake`: nothing the index holds could be its target.
+/// A declared Python `self.count` field is now a `SymbolKind::Field` node, so
+/// `self.count` in `Service.report` resolves directly to `svc.py::Service.count`.
 #[test]
 fn a_plain_attribute_read_is_still_recorded_and_still_not_a_defect() {
     const FIELD: &str = "\
@@ -176,16 +174,14 @@ class Service:
 ";
     let result = resolve(&[("svc.py", FIELD)]);
 
-    let row = result
-        .unresolved
-        .iter()
-        .find(|row| row.source_symbol == "svc.py::Service.report" && row.callee_name == "count")
-        .expect("an attribute read the ladder could not attribute is still recorded");
-    assert_eq!(
-        row.class.label(),
-        "no_namesake",
-        "a field is not a member the ladder can name, and that is a structural \
-         limit rather than a defect"
+    assert!(
+        result.edges.iter().any(|edge| {
+            edge.source_symbol == "svc.py::Service.report"
+                && edge.target_symbol == "svc.py::Service.count"
+                && edge.edge_kind == devmap_extract::model::EdgeKind::References
+        }),
+        "self.count should resolve to Field svc.py::Service.count: {:?}",
+        result.edges
     );
 }
 

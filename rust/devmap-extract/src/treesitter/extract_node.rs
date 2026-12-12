@@ -432,7 +432,10 @@ pub(super) fn extract_node(
                 // pattern binds. Kept as a candidate whatever its own keyword
                 // says: `export { local }` may publish it further down, so the
                 // export filter runs after the walk.
-                if !binds_function && is_module_level(node) {
+                if !binds_function
+                    && is_module_level(node)
+                    && !js_declarator_loads_module(node, source)
+                {
                     if let Some(target) = node.child_by_field_name("name") {
                         let is_exported = js_symbol_is_exported(node, source);
                         // A plain `const X = <literal>` says so: nothing it holds
@@ -1849,5 +1852,6 @@ pub(super) fn extract_node(
     // takes `c_family`, so the one position that serves every grammar — and
     // keeps serving one that gains a specialised arm later — is this one.
     let _ = crate::langfields::extract_field_type(lang, node, source, file_symbol_name, references);
+    crate::langfields::extract_field_symbols(lang, node, source, file_symbol_name, symbols);
     maybe_push_name_reference(node, source, lang, file_symbol_name, references);
 }

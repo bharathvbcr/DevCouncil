@@ -957,7 +957,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 emits `SymbolKind::Field` nodes (carrying `MEMBER_FIELD_SIGNATURE`)
+/// for Rust, Go, TypeScript/TSX, and Python beside `extract_field_type`, and
+/// retains private module-level `SymbolKind::Variable` bindings in Rust, Go,
+/// and JS/TS/TSX (stopping `collect_non_symbol_locals` from shadowing reads of
+/// them). A v109 cache row lacks these field and private-global symbols and
+/// drops same-file `Name` references to private module bindings.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -78,6 +78,8 @@ mod every_site_is_counted_once;
 #[cfg(feature = "parse")]
 mod factory_return_types;
 #[cfg(feature = "parse")]
+mod field_and_private_global_resolution;
+#[cfg(feature = "parse")]
 mod function_values_and_platform_targets;
 #[cfg(feature = "parse")]
 mod glob_reexport_poison;

@@ -332,4 +332,45 @@ mod tests {
         assert!(snap.symbols.iter().any(|s| s.name == "public_fn"));
         assert!(!snap.symbols.iter().any(|s| s.name == "_private"));
     }
+
+    #[test]
+    fn private_fields_and_private_globals_stay_out_of_public_only_snapshots() {
+        let rust_ext = extract_file(
+            "src/lib.rs",
+            "pub struct S { pub open: u32, hidden: u32 }\nstatic PRIV_G: u32 = 1;\npub static PUB_G: u32 = 2;\n",
+        );
+        let rust_snap = semantic_snapshot_for_file(&rust_ext, 4000, true);
+        assert!(rust_snap.symbols.iter().any(|s| s.name == "open"));
+        assert!(rust_snap.symbols.iter().any(|s| s.name == "PUB_G"));
+        assert!(!rust_snap.symbols.iter().any(|s| s.name == "hidden"));
+        assert!(!rust_snap.symbols.iter().any(|s| s.name == "PRIV_G"));
+
+        let go_ext = extract_file(
+            "p/s.go",
+            "package p\ntype S struct { Open int; hidden int }\nvar privG = 1\nvar PubG = 2\n",
+        );
+        let go_snap = semantic_snapshot_for_file(&go_ext, 4000, true);
+        assert!(go_snap.symbols.iter().any(|s| s.name == "Open"));
+        assert!(go_snap.symbols.iter().any(|s| s.name == "PubG"));
+        assert!(!go_snap.symbols.iter().any(|s| s.name == "hidden"));
+        assert!(!go_snap.symbols.iter().any(|s| s.name == "privG"));
+
+        let ts_ext = extract_file(
+            "src/a.ts",
+            "export class C { public open = 1; private hidden = 2; }\nlet privG = 1;\nexport const PUB_G = 2;\n",
+        );
+        let ts_snap = semantic_snapshot_for_file(&ts_ext, 4000, true);
+        assert!(ts_snap.symbols.iter().any(|s| s.name == "open"));
+        assert!(ts_snap.symbols.iter().any(|s| s.name == "PUB_G"));
+        assert!(!ts_snap.symbols.iter().any(|s| s.name == "hidden"));
+        assert!(!ts_snap.symbols.iter().any(|s| s.name == "privG"));
+
+        let py_ext = extract_file(
+            "m.py",
+            "class C:\n    open_attr = 1\n    _hidden_attr = 2\n",
+        );
+        let py_snap = semantic_snapshot_for_file(&py_ext, 4000, true);
+        assert!(py_snap.symbols.iter().any(|s| s.name == "open_attr"));
+        assert!(!py_snap.symbols.iter().any(|s| s.name == "_hidden_attr"));
+    }
 }

@@ -531,6 +531,13 @@ impl Resolver {
             // receiver names. `val size` beside a call `size()` is not an edge
             // (ft-4617a335), and a Kotlin enum entry is never called bare.
             || Self::is_kotlin_member_property(family, kind)
+            // Rust, Go, JS/TS, and Python struct/class fields are accessed via
+            // receivers, never as bare call targets.
+            || (kind == SymbolKind::Field
+                && matches!(
+                    family,
+                    LangFamily::Rust | LangFamily::Go | LangFamily::JsTs | LangFamily::Python
+                ))
             || (kind == SymbolKind::Interface
                 && matches!(
                     family,
@@ -602,11 +609,18 @@ impl Resolver {
         format!("\u{1}{name}")
     }
 
-    /// The member keys a *read* of `name` consults, in order: a Swift property
-    /// first, then a method or enum case of that name used as a value
-    /// (`map(self.helper)`). A call consults only the plain key.
+    pub(super) fn is_property_member(key: &str) -> bool {
+        key.starts_with('\u{1}')
+    }
+
+    /// The member keys a *read* of `name` consults, in order: a property or
+    /// field member first, then a method or enum case of that name used as a
+    /// value (`map(self.helper)`). A call consults only the plain key.
     pub(super) fn read_members(family: LangFamily, name: &str) -> Vec<String> {
-        if family == LangFamily::Swift {
+        if matches!(
+            family,
+            LangFamily::Swift | LangFamily::Go | LangFamily::JsTs | LangFamily::Python
+        ) {
             vec![Self::property_member(name), name.to_string()]
         } else {
             vec![name.to_string()]

@@ -2560,10 +2560,20 @@ impl Resolver {
         site_file: &str,
         site_scope_id: usize,
     ) -> RustPick {
-        let (_, ty) = home;
+        let (home_file, ty) = home;
         let mut uniq_hits: Vec<&(String, String)> = hits.iter().collect();
         uniq_hits.sort();
         uniq_hits.dedup();
+        if Self::is_property_member(callee) {
+            let matching: Vec<_> = uniq_hits
+                .into_iter()
+                .filter(|(file, _)| file == home_file)
+                .collect();
+            return match matching.as_slice() {
+                [(file, sym)] => RustPick::One(((*file).clone(), (*sym).clone())),
+                _ => RustPick::None,
+            };
+        }
         if let Some(reason) = uniq_hits
             .iter()
             .find_map(|(impl_file, _)| self.rust_interim_files.get(impl_file))

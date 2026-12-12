@@ -981,6 +981,10 @@ pub const SWIFT_STORED_PROPERTY: &str = "stored property";
 pub const SWIFT_COMPUTED_PROPERTY: &str = "computed property";
 /// See [`SWIFT_STORED_PROPERTY`].
 pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
+/// The `signature` a Rust, Go, TypeScript/TSX, or Python `Field` symbol carries
+/// so the resolver indexes it under `property_member` without adding a new
+/// `SymbolKind`.
+pub const MEMBER_FIELD_SIGNATURE: &str = "field";
 
 /// The `signature` of a JS/TS module-scope `Variable` whose initializer is a
 /// literal and nothing else — a number, a string, a regular expression, or an
@@ -989,13 +993,19 @@ pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 pub const JS_LITERAL_CONSTANT: &str = "literal constant";
 
 impl ExtractedSymbol {
-    /// Whether this is a Swift member property (stored, computed or a protocol
-    /// requirement), as opposed to an enum case, which shares `Field`.
+    /// Whether this is a member property or priority-language field (Swift
+    /// stored/computed/protocol requirement or Rust/Go/TS/Python field), as
+    /// opposed to an enum case, which shares `Field`.
     pub fn is_member_property(&self) -> bool {
         self.kind == SymbolKind::Field
             && matches!(
                 self.signature.as_deref(),
-                Some(SWIFT_STORED_PROPERTY | SWIFT_COMPUTED_PROPERTY | SWIFT_PROPERTY_REQUIREMENT)
+                Some(
+                    SWIFT_STORED_PROPERTY
+                        | SWIFT_COMPUTED_PROPERTY
+                        | SWIFT_PROPERTY_REQUIREMENT
+                        | MEMBER_FIELD_SIGNATURE
+                )
             )
     }
 }

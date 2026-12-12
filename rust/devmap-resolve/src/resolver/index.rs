@@ -267,6 +267,14 @@ impl Resolver {
                 // so it keeps the plain key.
                 if sym.kind == SymbolKind::Method
                     || Self::is_swift_member_property(family, sym.kind)
+                    || (sym.is_member_property()
+                        && matches!(
+                            family,
+                            LangFamily::Rust
+                                | LangFamily::Go
+                                | LangFamily::JsTs
+                                | LangFamily::Python
+                        ))
                 {
                     if let Some(type_name) = sym
                         .parent_symbol

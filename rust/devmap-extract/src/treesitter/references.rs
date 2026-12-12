@@ -848,7 +848,6 @@ pub(super) fn is_defining_name(node: Node) -> bool {
                 | "assignment_expression"
                 | "assignment_statement"
                 | "augmented_assignment"
-                | "augmented_assignment_expression"
                 | "short_var_declaration"
                 | "range_clause"
                 | "for_statement"

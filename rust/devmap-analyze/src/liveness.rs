@@ -37,6 +37,32 @@ fn is_never_dead_candidate(kind: SymbolKind) -> bool {
     )
 }
 
+/// Whether `sym` in `language` is excluded from dead-code reporting.
+///
+/// Newly emitted Rust, Go, TypeScript/TSX, and Python `Field` symbols and
+/// unexported Rust, Go, and JS/TS/TSX module `Variable` symbols exist to carry
+/// field/state access provenance and are not dead-code candidates.
+fn is_excluded_dead_candidate(sym: &ExtractedSymbol, language: &str) -> bool {
+    if is_never_dead_candidate(sym.kind) {
+        return true;
+    }
+    if sym.kind == SymbolKind::Field
+        && matches!(language, "rust" | "go" | "typescript" | "tsx" | "python")
+    {
+        return true;
+    }
+    if sym.kind == SymbolKind::Variable
+        && !sym.is_exported
+        && matches!(
+            language,
+            "rust" | "go" | "typescript" | "tsx" | "javascript"
+        )
+    {
+        return true;
+    }
+    false
+}
+
 fn dead_symbol_identity(symbol: &ExtractedSymbol, file_path: &str) -> String {
     symbol
         .qualified_name
@@ -3472,7 +3498,7 @@ fn symbol_exemption_index(
         };
 
         for sym in &ext.symbols {
-            if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
+            if is_excluded_dead_candidate(sym, ext.code_language()) || sym.name.starts_with('_') {
                 continue;
             }
             let identity = dead_symbol_identity(sym, &ext.file_path);
@@ -3940,8 +3966,8 @@ pub fn analyze_liveness_with_coverage(
         for sym in &ext.symbols {
             // `starts_with("__")` was also tested here and is subsumed by the
             // single-underscore check — dead code that no mutant could kill.
-            if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
-                continue; // See `is_never_dead_candidate`; plus underscore-private
+            if is_excluded_dead_candidate(sym, ext.code_language()) || sym.name.starts_with('_') {
+                continue; // See `is_excluded_dead_candidate`; plus underscore-private
             }
             let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
             if identity != sym.qualified_name.as_str() {
@@ -4702,5 +4728,43 @@ mod tests {
             reason.contains("src/Cap.svelte is charged as partially parsed"),
             "{lonely:?}"
         );
+    }
+
+    /// Priority-language `Field` symbols and unexported Rust, Go, and TS/TSX
+    /// module `Variable` symbols do not flood dead-code reports.
+    #[test]
+    fn priority_fields_and_private_globals_are_excluded_from_dead_reports() {
+        let cases = [
+            (
+                "src/lib.rs",
+                "pub struct S { pub a: u32, b: u32 }\nstatic PRIV_G: u32 = 1;\n",
+                vec!["S.a", "S.b", "PRIV_G"],
+            ),
+            (
+                "pkg/s.go",
+                "package pkg\ntype S struct { A int; b int }\nvar privG = 1\n",
+                vec!["S.A", "S.b", "privG"],
+            ),
+            (
+                "src/s.ts",
+                "export class S { public a = 1; private b = 2; }\nlet privG = 1;\n",
+                vec!["S.a", "S.b", "privG"],
+            ),
+            (
+                "s.py",
+                "class S:\n    a = 1\n    def __init__(self):\n        self.b = 2\n",
+                vec!["S.a", "S.b"],
+            ),
+        ];
+        for (path, src, excluded_names) in cases {
+            let ext = devmap_extract::extract_file(path, src);
+            let rows = reports_with(ext, Vec::new());
+            for name in excluded_names {
+                assert!(
+                    !rows.iter().any(|r| r.symbol_name == name),
+                    "{path}: {name} must not appear in dead-symbol reports: {rows:?}"
+                );
+            }
+        }
     }
 }

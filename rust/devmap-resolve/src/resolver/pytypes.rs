@@ -273,6 +273,23 @@ impl Resolver {
         Ok(self.python_inherited_from(&class_file, type_key, method))
     }
 
+    /// Non-call attribute read on the class `written` names in `file`: checks
+    /// `property_member(name)` first across the class and its C3 bases, then
+    /// falls back to plain `name` (methods or `@property` descriptors).
+    pub(super) fn python_read_member_on(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        written: &str,
+        name: &str,
+    ) -> Result<Option<PythonMethod>, ()> {
+        let prop = Self::property_member(name);
+        if let Some(found) = self.python_method_on(file, scope, written, &prop)? {
+            return Ok(Some(found));
+        }
+        self.python_method_on(file, scope, written, name)
+    }
+
     /// The declarations of `method` that the class `type_key`, declared in
     /// `class_file`, writes on itself.
     fn python_own_methods(
