@@ -95,6 +95,7 @@
         "path.secret_read",
         "command.secret_read",
         "command.harness_only",
+        "command.remote_pr_mutation",
         "command.operand.unverifiable",
         "path.engine_unavailable",
         "command.engine_unavailable"
@@ -131,6 +132,7 @@
         "path.secret_read": { "const": "hard" },
         "command.secret_read": { "const": "hard" },
         "command.harness_only": { "const": "hard" },
+        "command.remote_pr_mutation": { "const": "hard" },
         "command.operand.unverifiable": { "const": "hard" },
         "path.engine_unavailable": { "const": "hard" },
         "command.engine_unavailable": { "const": "hard" }
