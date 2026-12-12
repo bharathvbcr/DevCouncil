@@ -121,6 +121,7 @@ fn extract_send(
             assigned_to: assigned_to.clone(),
             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
             receiver_expr: None,
+            access_mode: None,
         },
         None => ExtractedReference {
             name: callee_name.clone(),
@@ -130,6 +131,7 @@ fn extract_send(
             assigned_to: assigned_to.clone(),
             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
             receiver_expr: None,
+            access_mode: None,
         },
     });
     calls.push(ExtractedCall {
@@ -308,6 +310,7 @@ fn extract_bare_sends(
             enclosing_symbol: caller_symbol.clone(),
             assigned_to,
             receiver_expr: None,
+            access_mode: None,
         });
         calls.push(ExtractedCall {
             caller_symbol,

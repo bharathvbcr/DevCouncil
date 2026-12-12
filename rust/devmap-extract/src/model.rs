@@ -1259,6 +1259,19 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
 /// has the path's type and is held through the path's wrapper.
 pub const RUST_CLONE_OF: &str = ".clone()";
 
+/// How a [`ReferenceKind::Name`] reference accesses the symbol it names.
+///
+/// Populated by the post-walk access pass for priority languages (`rust`, `go`,
+/// `typescript`, `tsx`, `python`). `None` on [`ExtractedReference::access_mode`]
+/// means unrecorded or unclassified and must never be conflated with [`Self::Read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedReference {
     pub name: String,
@@ -1287,6 +1300,12 @@ pub struct ExtractedReference {
     /// import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_expr: Option<String>,
+    /// Access provenance (`read`, `write`, or `read_write`) stamped by the
+    /// post-walk access pass for priority languages. `None` for non-priority
+    /// languages, legacy payloads, and unclassified sites; distinct from
+    /// [`AccessMode::Read`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
 }
 
 impl ExtractedReference {
@@ -2418,6 +2437,12 @@ pub struct Extraction {
     /// assume the file has zero `using` directives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csharp_using_extracted: bool,
+    /// Number of priority-language access or mutation sites that the post-walk
+    /// access pass could not classify (or skipped on deadline). `None` for
+    /// non-priority languages and legacy payloads; `Some(0)` when every site
+    /// in a priority-language file was classified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecorded_access_sites: Option<u32>,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -3665,6 +3690,7 @@ mod go_interface_exemption_tests {
             enclosing_symbol: None,
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         };
 
         let mut extraction = base_extraction();
