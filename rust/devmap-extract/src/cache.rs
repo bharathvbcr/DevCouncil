@@ -957,7 +957,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+/// v110 adds dedicated per-language `SymbolKind::Field` extraction for Rust,
+/// Go, TypeScript/TSX, and Python (independent of `langfields` type-annotation
+/// filtering), retains private module-level `SymbolKind::Variable` bindings in
+/// Rust, Go, and JS/TS/TSX without file-scope local shadowing, and tags
+/// structural field metadata (`RUST_DERIVED_FIELD`, `GO_TAGGED_FIELD`,
+/// `GO_EMBEDDED_FIELD`, `PYTHON_DATACLASS_FIELD`) for liveness exemptions. A
+/// v109 row has no Rust/Go/TS/Python `Field` symbols and omits private module
+/// globals and their `Name` references.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

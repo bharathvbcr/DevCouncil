@@ -257,6 +257,8 @@ mod ts_value_uses_of_bindings;
 #[cfg(feature = "parse")]
 mod type_aliases_are_not_call_targets;
 #[cfg(feature = "parse")]
+mod type_fields_resolution;
+#[cfg(feature = "parse")]
 mod type_position_classification;
 #[cfg(feature = "parse")]
 mod typed_receivers;

@@ -1906,17 +1906,12 @@ pub(crate) fn is_module_level(node: Node) -> bool {
     true
 }
 
-/// Emit an exported module-level Rust or Go binding as a `Variable` symbol.
+/// Emit a module-level Rust or Go binding as a `Variable` symbol.
 ///
-/// The frozen Python baseline emits these too (misclassified as `function`);
-/// devmap records them with the correct kind. Without them an exported
-/// constant is invisible: it cannot be searched, nothing can reference it, and
-/// it can be neither confirmed live nor reported dead — it simply is not in
-/// the map. Only *exported* bindings are emitted here: these languages enforce
-/// visibility, so a private constant is unreachable from any other file.
-/// Python binds every module-scope name and TS/JS filters after the walk, once
-/// `export { … }` clauses have been seen; both build the same symbol through
-/// [`module_binding_symbol`].
+/// Exported and private module bindings are both emitted (with `is_exported`
+/// preserving each language's visibility rule) so access queries can link
+/// functions to private module state and liveness can audit unused private
+/// globals.
 pub(super) fn push_module_binding(
     node: Node,
     file_symbol_name: &str,
@@ -1925,7 +1920,7 @@ pub(super) fn push_module_binding(
     span: Span,
     symbols: &mut Vec<ExtractedSymbol>,
 ) {
-    if !is_exported || name.is_empty() || !is_module_level(node) {
+    if name.is_empty() || !is_module_level(node) {
         return;
     }
     symbols.push(module_binding_symbol(

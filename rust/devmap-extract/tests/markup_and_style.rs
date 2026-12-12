@@ -166,8 +166,14 @@ fn a_selector_string_is_attributed_to_the_function_it_sits_in() {
         attributed
             .iter()
             .any(|(name, owner)| name == "[data-add-repo]"
-                && owner == "src/lib/components/TaskBoard.svelte"),
-        "a use at module scope belongs to the file: {attributed:?}"
+                && owner == "src/lib/components/TaskBoard.svelte::outside"),
+        "a use inside module-level `const outside` belongs to `outside`: {attributed:?}"
+    );
+    assert!(
+        attributed
+            .iter()
+            .any(|(name, owner)| name == ".wide" && owner == "src/lib/components/TaskBoard.svelte"),
+        "a use in markup outside declarations belongs to the file: {attributed:?}"
     );
 }
 

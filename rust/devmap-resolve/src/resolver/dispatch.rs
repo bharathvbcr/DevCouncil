@@ -502,6 +502,25 @@ impl Resolver {
         type_name: &str,
         method: &str,
     ) -> Option<(String, String, String)> {
+        self.inherited_member_in_table(&self.type_methods, family, type_name, method)
+    }
+
+    pub(super) fn inherited_field(
+        &self,
+        family: LangFamily,
+        type_name: &str,
+        field: &str,
+    ) -> Option<(String, String, String)> {
+        self.inherited_member_in_table(&self.type_fields, family, type_name, field)
+    }
+
+    fn inherited_member_in_table(
+        &self,
+        table: &TypeMemberIndex,
+        family: LangFamily,
+        type_name: &str,
+        member: &str,
+    ) -> Option<(String, String, String)> {
         let mut frontier: Vec<String> = self
             .supertypes
             .get(&(family, type_name.to_string()))
@@ -521,10 +540,7 @@ impl Resolver {
                 if !self.type_name_is_identifiable(family, &name) {
                     return None;
                 }
-                if let Some(hits) =
-                    self.type_methods
-                        .get(&(family, name.clone(), method.to_string()))
-                {
+                if let Some(hits) = table.get(&(family, name.clone(), member.to_string())) {
                     let [hit] = hits.as_slice() else {
                         return None;
                     };

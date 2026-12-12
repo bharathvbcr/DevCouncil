@@ -258,7 +258,7 @@ impl Resolver {
     ) -> Result<Option<PythonMethod>, ()> {
         let (class_file, identity) = self.python_class_named(file, scope, written).ok_or(())?;
         let type_key = Self::python_type_key(&identity);
-        let own = self.python_own_methods(&class_file, type_key, method);
+        let own = self.python_own_members(&self.type_methods, &class_file, type_key, method);
         match own.as_slice() {
             [(path, symbol)] => {
                 return Ok(Some(PythonMethod {
@@ -273,20 +273,71 @@ impl Resolver {
         Ok(self.python_inherited_from(&class_file, type_key, method))
     }
 
-    /// The declarations of `method` that the class `type_key`, declared in
-    /// `class_file`, writes on itself.
-    fn python_own_methods(
+    /// The field `field` on the class `written` names in `file`: the class's
+    /// own `type_fields` declaration, else the nearest declared C3 base's.
+    pub(super) fn python_field_on(
         &self,
+        file: &str,
+        scope: Option<&str>,
+        written: &str,
+        field: &str,
+    ) -> Result<Option<PythonMethod>, ()> {
+        let (class_file, identity) = self.python_class_named(file, scope, written).ok_or(())?;
+        let type_key = Self::python_type_key(&identity);
+        let own = self.python_own_members(&self.type_fields, &class_file, type_key, field);
+        match own.as_slice() {
+            [(path, symbol)] => {
+                return Ok(Some(PythonMethod {
+                    file: path.clone(),
+                    symbol: symbol.clone(),
+                    declaring_type: type_key.to_string(),
+                }));
+            }
+            [] => {}
+            _ => return Ok(None),
+        }
+        Ok(self.python_inherited_field_from(&class_file, type_key, field))
+    }
+
+    /// The declarations of `member` in `table` that the class `type_key`,
+    /// declared in `class_file`, writes on itself.
+    fn python_own_members<'a>(
+        &'a self,
+        table: &'a TypeMemberIndex,
         class_file: &str,
         type_key: &str,
-        method: &str,
-    ) -> Vec<&(String, String)> {
-        self.type_methods
-            .get(&(LangFamily::Python, type_key.to_string(), method.to_string()))
+        member: &str,
+    ) -> Vec<&'a (String, String)> {
+        table
+            .get(&(LangFamily::Python, type_key.to_string(), member.to_string()))
             .into_iter()
             .flatten()
             .filter(|(path, _)| path == class_file)
             .collect()
+    }
+
+    fn python_inherited_field_from(
+        &self,
+        class_file: &str,
+        type_key: &str,
+        field: &str,
+    ) -> Option<PythonMethod> {
+        match self.python_mro_field(class_file, type_key, field, false) {
+            MroAnswer::Found(found) => Some(found),
+            MroAnswer::Abstain | MroAnswer::Capped(_) => None,
+            MroAnswer::NotScoped
+                if self
+                    .python_bases
+                    .get(&(class_file.to_string(), type_key.to_string()))
+                    .is_some_and(|bases| bases.iter().any(|base| base == OPAQUE_BASE)) =>
+            {
+                None
+            }
+            MroAnswer::NotScoped if !self.python_flat_heritage_is_linear(class_file, type_key) => {
+                None
+            }
+            MroAnswer::NotScoped => self.python_inherited_field(type_key, field),
+        }
     }
 
     /// `method` as the bases of the class `type_key` (declared in `class_file`)
@@ -1029,6 +1080,39 @@ impl Resolver {
         method: &str,
         sole_declarer: bool,
     ) -> MroAnswer {
+        self.python_mro_member(
+            &self.type_methods,
+            class_file,
+            type_key,
+            method,
+            sole_declarer,
+        )
+    }
+
+    pub(super) fn python_mro_field(
+        &self,
+        class_file: &str,
+        type_key: &str,
+        field: &str,
+        sole_declarer: bool,
+    ) -> MroAnswer {
+        self.python_mro_member(
+            &self.type_fields,
+            class_file,
+            type_key,
+            field,
+            sole_declarer,
+        )
+    }
+
+    fn python_mro_member(
+        &self,
+        table: &TypeMemberIndex,
+        class_file: &str,
+        type_key: &str,
+        member: &str,
+        sole_declarer: bool,
+    ) -> MroAnswer {
         let root = MroNode::Class(class_file.to_string(), type_key.to_string());
         let mut memo = BTreeMap::new();
         let mut in_progress = BTreeSet::new();
@@ -1043,16 +1127,17 @@ impl Resolver {
                 MroNode::Opaque(_) => return MroAnswer::Abstain,
                 MroNode::Class(file, identity) => {
                     let key = Self::python_type_key(identity);
-                    match self.python_own_methods(file, key, method).as_slice() {
+                    match self.python_own_members(table, file, key, member).as_slice() {
                         [] => {}
                         [(path, symbol)] => {
                             let shadowed = sole_declarer
                                 && linear[position + 1..].iter().any(|later| match later {
                                     MroNode::Class(later_file, later_identity) => !self
-                                        .python_own_methods(
+                                        .python_own_members(
+                                            table,
                                             later_file,
                                             Self::python_type_key(later_identity),
-                                            method,
+                                            member,
                                         )
                                         .is_empty(),
                                     MroNode::Opaque(_) => false,
@@ -1092,6 +1177,25 @@ impl Resolver {
             .collect();
         let (file, symbol, declaring_type) =
             self.supertype_method(LangFamily::Python, bases, method)?;
+        Some(PythonMethod {
+            file,
+            symbol,
+            declaring_type,
+        })
+    }
+
+    fn python_inherited_field(&self, type_key: &str, field: &str) -> Option<PythonMethod> {
+        if !self.type_name_is_identifiable(LangFamily::Python, type_key) {
+            return None;
+        }
+        let bases: Vec<String> = self
+            .supertypes
+            .get(&(LangFamily::Python, type_key.to_string()))?
+            .iter()
+            .cloned()
+            .collect();
+        let (file, symbol, declaring_type) =
+            self.supertype_field(LangFamily::Python, bases, field)?;
         Some(PythonMethod {
             file,
             symbol,

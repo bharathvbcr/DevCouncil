@@ -83,6 +83,8 @@ mod extract_all_bench;
 #[cfg(feature = "parse")]
 mod extract_bindings;
 #[cfg(feature = "parse")]
+mod field_symbols_and_private_globals;
+#[cfg(feature = "parse")]
 mod file_liveness_eligibility;
 #[cfg(feature = "parse")]
 mod grammar_matrix;

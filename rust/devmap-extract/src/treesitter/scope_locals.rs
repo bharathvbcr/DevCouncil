@@ -60,7 +60,7 @@ pub(super) fn enclosing_scope_node(node: Node) -> Node {
 /// node it came from must be the *binding* part of its parent — a default
 /// value or a computed key is a use. Every comparison is a direct child
 /// identity, so the check is linear in the pattern's depth.
-pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
+pub(super) fn module_binding_is_symbol(node: Node, _source: &str) -> bool {
     let is_field_child = |parent: Node, field: &str, child: Node| {
         parent
             .child_by_field_name(field)
@@ -88,22 +88,17 @@ pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
                 return is_field_child(parent, "left", current) && python_is_module_scope(parent);
             }
             "variable_declarator" => {
-                return is_field_child(parent, "name", current)
-                    && is_module_level(parent)
-                    && (js_symbol_is_exported(parent, source) || js_owns_member_symbols(parent));
+                return is_field_child(parent, "name", current) && is_module_level(parent);
             }
             "const_spec" | "var_spec" => {
                 let mut cursor = parent.walk();
                 return parent
                     .children_by_field_name("name", &mut cursor)
                     .any(|name| name.id() == node.id())
-                    && !go_name_is_unexported(&get_node_text(node, source))
                     && is_module_level(parent);
             }
             "const_item" | "static_item" => {
-                return is_field_child(parent, "name", current)
-                    && rust_item_is_pub(parent, source)
-                    && is_module_level(parent);
+                return is_field_child(parent, "name", current) && is_module_level(parent);
             }
             _ => return false,
         }
@@ -172,9 +167,13 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
             | "type_declaration"
             | "struct_item"
             | "enum_item"
+            | "union_item"
             | "trait_item"
             | "enum_declaration"
             | "alias_declaration"
+            | "field_declaration"
+            | "public_field_definition"
+            | "property_signature"
     ) && field_contains(parent, "name", node)
     {
         return true;
@@ -238,40 +237,6 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
     }
     locals.retain(|name| !module_bindings.contains(name));
     locals
-}
-
-/// Whether a module-level declarator's value is an object literal with a
-/// function-valued member, which makes the declarator the owner of those member
-/// symbols ([`js_object_member_owner`]) and therefore a symbol itself even when
-/// it is not exported: `const core = { log() {} }; export const l = { ...core }`.
-pub(super) fn js_owns_member_symbols(declarator: Node) -> bool {
-    let Some(mut value) = declarator.child_by_field_name("value") else {
-        return false;
-    };
-    while matches!(
-        value.kind(),
-        "as_expression"
-            | "satisfies_expression"
-            | "parenthesized_expression"
-            | "non_null_expression"
-    ) {
-        let Some(inner) = value.named_child(0) else {
-            return false;
-        };
-        value = inner;
-    }
-    if value.kind() != "object" || !is_module_level(declarator) {
-        return false;
-    }
-    let mut cursor = value.walk();
-    let found = value.named_children(&mut cursor).any(|member| {
-        member.kind() == "method_definition"
-            || (member.kind() == "pair"
-                && member
-                    .child_by_field_name("value")
-                    .is_some_and(|function| js_object_member_owner(function).is_some()))
-    });
-    found
 }
 
 /// Whether `name` is written in an export specifier: `f` and `g` in

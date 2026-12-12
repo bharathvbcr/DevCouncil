@@ -982,6 +982,17 @@ pub const SWIFT_COMPUTED_PROPERTY: &str = "computed property";
 /// See [`SWIFT_STORED_PROPERTY`].
 pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 
+/// Structural field markers read by `devmap-analyze` liveness exemptions so
+/// fields read by derived traits, reflection/tags, embedding, or dataclass
+/// synthesis are not flagged as dead.
+pub const RUST_DERIVED_FIELD: &str = "rust derived field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const GO_TAGGED_FIELD: &str = "go tagged field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const GO_EMBEDDED_FIELD: &str = "go embedded field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const PYTHON_DATACLASS_FIELD: &str = "python dataclass field";
+
 /// The `signature` of a JS/TS module-scope `Variable` whose initializer is a
 /// literal and nothing else — a number, a string, a regular expression, or an
 /// array or object of those. Nothing such a value holds can be called, so the

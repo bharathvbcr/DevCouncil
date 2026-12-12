@@ -203,6 +203,9 @@ impl<'a> UsePosition<'a> {
     }
 }
 
+/// Member index keyed by `(LangFamily, type_name, member_name)` -> `(file, qualified_name)`.
+pub(super) type TypeMemberIndex = BTreeMap<(LangFamily, String, String), Vec<(String, String)>>;
+
 /// Whether a file's stylesheet applies to the whole document.
 ///
 /// True for a standalone stylesheet and for a plain page; false for every
@@ -443,6 +446,7 @@ pub struct Resolver {
     /// abstaining is correct, answering with the winner of a race is not.
     poisoned_receiver_keys: BTreeSet<String>,
     type_methods: BTreeMap<(LangFamily, String, String), Vec<(String, String)>>,
+    type_fields: BTreeMap<(LangFamily, String, String), Vec<(String, String)>>,
     /// `(family, type name)` -> the type names it declares as supertypes.
     ///
     /// X42. Built from the `Heritage` / `HeritageInterface` references the
@@ -1006,6 +1010,7 @@ impl Resolver {
             scoped_receiver_types: BTreeMap::new(),
             poisoned_receiver_keys: BTreeSet::new(),
             type_methods: BTreeMap::new(),
+            type_fields: BTreeMap::new(),
             supertypes: BTreeMap::new(),
             python_bases: BTreeMap::new(),
             python_import_binds: BTreeMap::new(),
