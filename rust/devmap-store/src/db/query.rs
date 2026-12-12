@@ -16,7 +16,7 @@ use devmap_extract::model::{Extraction, SymbolKind};
 use rusqlite::types::ToSql;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter, Connection, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
@@ -799,7 +799,74 @@ impl Store {
     /// tell those apart: against an unindexed file every symbol in the buffer
     /// is an addition, which is true but worth saying out loud rather than
     /// presenting as a diff against known content.
+    pub fn latest_extraction_for_path_calls(&self) -> u64 {
+        self.latest_extraction_for_path_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// SQLite's `PRAGMA data_version` for this connection.
+    pub fn data_version(&self) -> Result<i64> {
+        let conn = lock_conn(&self.conn)?;
+        conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+    }
+
+    /// Qualified symbol names declared in the latest generation for each path
+    /// in `paths`, read directly from `file_rows` and `payload_nodes` without
+    /// decompressing or deserializing `generation_files.extraction_json`.
+    pub fn latest_qualified_names_for_paths(
+        &self,
+        paths: &[String],
+    ) -> Result<HashMap<String, BTreeSet<String>>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let unique: Vec<&str> = {
+            let mut seen = BTreeSet::new();
+            paths
+                .iter()
+                .map(String::as_str)
+                .filter(|path| seen.insert(*path))
+                .collect()
+        };
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(HashMap::new());
+        };
+        let mut by_path: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT p.path, n.qualified_name
+                 FROM paths p
+                 JOIN file_rows r
+                   ON r.file_id = p.id
+                  AND ?1 >= r.valid_from
+                  AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                 JOIN payload_nodes n ON n.payload_id = r.payload_id
+                 WHERE p.path IN ({placeholders})"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(&gen);
+            for path in chunk {
+                bound.push(path);
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(bound), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (path, qualified_name) = row?;
+                by_path.entry(path).or_default().insert(qualified_name);
+            }
+        }
+        Ok(by_path)
+    }
+
     pub fn latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>> {
+        self.latest_extraction_for_path_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
