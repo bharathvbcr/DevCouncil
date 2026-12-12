@@ -582,6 +582,7 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         ("devmap_clones", json!({})),
         ("devmap_bloat", json!({})),
         ("devmap_intel", json!({})),
+        ("devmap_diagnostics", json!({"check": "dead_symbols"})),
         (
             "devmap_preview",
             json!({"file": "core.py", "content": "def helper(rows):\n    return 0\n"}),

@@ -1546,6 +1546,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_clones", "clones"),
     ("devmap_bloat", "bloat"),
     ("devmap_intel", "intel"),
+    ("devmap_diagnostics", "diagnostics"),
     ("devmap_preview", "preview"),
     ("devmap_explore", "explore"),
     ("devmap_literals", "literals"),
@@ -1607,6 +1608,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_trace",
     "devmap_affected_tests",
+    "devmap_diagnostics",
 ];
 
 impl ToolSet {
@@ -2145,6 +2147,28 @@ under."}
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus."}
                 },
+                "additionalProperties": false
+            }),
+        ),
+        "diagnostics" => (
+            "Unified structural health facade: dead symbols (with dead clusters and exclusions), \
+filtered clones, or `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`, \
+and provenance flags). Select one check via `check`. Clone-only parameters (`kind`, `min_nodes`, \
+`path`) are accepted only when `check` is `clones` and rejected otherwise. Always pass `repo_path`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "check": {"type": "string", "enum": ["dead_symbols", "clones", "graph_health"],
+                        "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`."},
+                    "budget": budget_prop(2000),
+                    "kind": {"type": "string", "enum": ["exact", "structural"],
+                        "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`."},
+                    "min_nodes": {"type": "integer", "minimum": 1,
+                        "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`."},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`."}
+                },
+                "required": ["check"],
                 "additionalProperties": false
             }),
         ),
@@ -2709,6 +2733,47 @@ Candidate list to verify, not a delete list.",
         with this large means 'we could not look', not 'there is no duplication'."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
+            "additionalProperties": true
+        }),
+        "diagnostics" => json!({
+            "type": "object",
+            "properties": {
+                "check": {"type": "string",
+                    "description": "Which diagnostic check ran: `dead_symbols`, `clones`, or `graph_health`."},
+                "items": {"type": "array",
+                    "description": "Dead-symbol rows when `check` is `dead_symbols`."},
+                "dead_clusters": {"type": "array",
+                    "description": "Strongly connected dead clusters when `check` is `dead_symbols`."},
+                "dead_clusters_truncated": {"type": "integer"},
+                "dead_clusters_incomplete": {"type": "string"},
+                "excluded": {"type": "object"},
+                "groups": {"type": "object",
+                    "description": "Budgeted clone-group envelope when `check` is `clones`."},
+                "signed_symbols": {"type": "integer"},
+                "unsigned_symbols": {"type": "integer"},
+                "available": {"type": "boolean",
+                    "description": "Whether `code_graph.json` health panels were loaded when `check` is `graph_health`."},
+                "reason": {"type": ["string", "null"]},
+                "path": {"type": ["string", "null"]},
+                "god_nodes": {"type": "array"},
+                "god_nodes_computed": {"type": "boolean"},
+                "god_nodes_shown": {"type": "integer"},
+                "god_nodes_total": {"type": "integer"},
+                "god_nodes_truncated": {"type": "boolean"},
+                "circular_imports": {"type": "array"},
+                "circular_imports_computed": {"type": "boolean"},
+                "circular_imports_shown": {"type": "integer"},
+                "circular_imports_total": {"type": "integer"},
+                "circular_imports_truncated": {"type": "boolean"},
+                "hotspots": {"type": "array"},
+                "hotspots_computed": {"type": "boolean"},
+                "hotspots_unavailable_reason": {"type": "string"},
+                "hotspots_shown": {"type": "integer"},
+                "hotspots_total": {"type": "integer"},
+                "hotspots_truncated": {"type": "boolean"},
+                "hotspots_churn_truncated": {"type": "boolean"}
+            },
+            "required": ["check"],
             "additionalProperties": true
         }),
         "bloat" => json!({
@@ -3768,7 +3833,8 @@ devmap_ask (behavior hits) vs devmap_ask_evidence (hits+source+tests), devmap_ex
 - Impact: devmap_impact (callers), devmap_neighbors (batch callers+callees), \
 devmap_affected_tests (tests), devmap_preview (unsaved edit).\n\
 - Diff/audit: devmap_blast (diff/line impact), devmap_suspects (regression commits), \
-devmap_dead_symbols, devmap_clones, devmap_doc_drift, devmap_cypher.\n\
+devmap_dead_symbols, devmap_clones, devmap_diagnostics, devmap_bloat, devmap_intel, \
+devmap_doc_drift, devmap_cypher.\n\
 - Routes: devmap_routes, devmap_api_impact.\n\
 - Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact.\n\
 Check truncated and walk_incomplete before reading empty results as absence; if empty or \
@@ -3780,7 +3846,7 @@ absolute repo_path on every call and verify repository.root (Cursor shares one p
 tabs).\n\
 Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
 (symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
-(tests).\n\
+(tests), devmap_diagnostics (dead code, clones, graph health).\n\
 Check truncated and walk_incomplete before treating empty results as absence; if answers are \
 empty or missing, inspect devmap_status and read source files directly.";
 
