@@ -97,9 +97,27 @@ fn tree(modules: usize, revision_of: impl Fn(usize) -> usize) -> Files {
         .collect()
 }
 
+fn open_with_fts(db: &Path) -> Connection {
+    let conn = Connection::open(db).unwrap();
+    let fts = devmap_extract::paths::fts_path_for_store(db);
+    if fts.is_file() {
+        let has_main_fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'nodes_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if has_main_fts == 0 {
+            conn.execute("ATTACH DATABASE ?1 AS fts_sidecar", [fts.to_str().unwrap()])
+                .unwrap();
+        }
+    }
+    conn
+}
+
 fn count(db: &Path, sql: &str) -> i64 {
-    Connection::open(db)
-        .unwrap()
+    open_with_fts(db)
         .query_row(sql, [], |row| row.get(0))
         .unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
@@ -143,7 +161,7 @@ fn read_generation(conn: &Connection, generation: u32) -> Vec<String> {
 }
 
 fn all_generations(db: &Path) -> Vec<(u32, Vec<String>)> {
-    let conn = Connection::open(db).unwrap();
+    let conn = open_with_fts(db);
     let ids: Vec<u32> = conn
         .prepare("SELECT id FROM generations ORDER BY id")
         .unwrap()
@@ -247,6 +265,7 @@ fn a_v27_store_migrates_with_every_generation_reading_the_same_rows() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V30_TO_V29).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V29_TO_V28).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V28_TO_V27).unwrap();
@@ -347,6 +366,7 @@ fn a_migration_that_fails_part_way_leaves_the_v27_store_untouched() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V30_TO_V29).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V29_TO_V28).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V28_TO_V27).unwrap();
@@ -465,7 +485,7 @@ fn a_revert_reuses_the_payload_and_its_rows() {
         nodes_after_edit,
         "nor are its full-text entries"
     );
-    let conn = Connection::open(&db).unwrap();
+    let conn = open_with_fts(&db);
     assert_eq!(
         read_generation(&conn, g3),
         read_generation(&conn, g1),
@@ -510,7 +530,7 @@ fn two_files_with_identical_bytes_keep_their_own_rows() {
     ];
     let g1 = commit(&store, &files, &[], &[]);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM file_payloads"), 2);
-    let conn = Connection::open(&db).unwrap();
+    let conn = open_with_fts(&db);
     let rows = read_generation(&conn, g1);
     for path in ["a/one.py", "b/two.py"] {
         assert!(
@@ -584,7 +604,7 @@ fn retention_collects_a_payload_with_its_rows_and_only_then() {
     // Revision 0 was collected two prunes ago: committing it again is a new
     // payload, and the generation reads it in full.
     let again = commit(&store, &revision(0), &["pkg/mod_2.py"], &[]);
-    let conn = Connection::open(&db).unwrap();
+    let conn = open_with_fts(&db);
     let rows = read_generation(&conn, again);
     assert!(rows
         .iter()
@@ -708,7 +728,7 @@ fn a_snapshot_held_across_commits_and_prunes_keeps_reading_its_generation() {
     let revision = |n: usize| tree(6, move |index| if index == 4 { n } else { 0 });
     let first = commit(&writer, &revision(0), &[], &[]);
 
-    let mut reader = Connection::open(&db).unwrap();
+    let mut reader = open_with_fts(&db);
     let snapshot = reader.transaction().unwrap();
     let before = {
         let mut stmt = snapshot
@@ -850,7 +870,7 @@ fn an_empty_file_and_an_unsupported_file_are_members_without_symbols() {
     ];
     files.extend(tree(2, |_| 0));
     let g1 = commit(&store, &files, &[], &[]);
-    let conn = Connection::open(&db).unwrap();
+    let conn = open_with_fts(&db);
     for (path, body) in files.iter().take(2) {
         let path = path.as_str();
         let symbols = extract_file(path, body).symbols.len() as i64;
@@ -904,7 +924,7 @@ fn a_full_rewrite_closes_the_membership_of_a_file_that_is_gone() {
         .cloned()
         .collect();
     let g2 = commit(&store, &without, &[], &[]);
-    let conn = Connection::open(&db).unwrap();
+    let conn = open_with_fts(&db);
     assert!(read_generation(&conn, g1)
         .iter()
         .any(|row| row.starts_with("node|pkg/mod_3.py|")));
@@ -996,7 +1016,7 @@ struct FileRows {
 }
 
 fn file_rows(db: &Path, generation: u32, path: &str) -> FileRows {
-    let conn = Connection::open(db).unwrap();
+    let conn = open_with_fts(db);
     let collect = |sql: &str| -> Vec<String> {
         let mut rows: Vec<String> = conn
             .prepare(sql)
@@ -1190,7 +1210,7 @@ fn a_reused_payload_missing_its_rows_gets_them_back() {
     let g1 = commit_extractions(&store, std::slice::from_ref(&first), &[], &[]);
     let before = file_rows(&db, g1, &path);
     {
-        let conn = Connection::open(&db).unwrap();
+        let conn = open_with_fts(&db);
         conn.execute_batch(
             "DELETE FROM nodes_fts; DELETE FROM payload_nodes; DELETE FROM payload_literals;",
         )

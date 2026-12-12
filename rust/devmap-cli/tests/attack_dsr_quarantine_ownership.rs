@@ -162,9 +162,11 @@ fn a_worktrees_schema_27_store(label: &str) -> Schema27Store {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V30_TO_V29).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V29_TO_V28).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V28_TO_V27).unwrap();
+        let _ = std::fs::remove_file(devmap_extract::paths::fts_path_for_store(&db));
         for ext in &extractions {
             let json = serde_json::to_string(ext).unwrap();
             conn.execute(

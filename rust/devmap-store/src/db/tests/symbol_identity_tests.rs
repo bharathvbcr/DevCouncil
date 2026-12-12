@@ -10,11 +10,11 @@ use crate::schema::{MAX_NODES_PER_PAYLOAD, MIGRATION_V27_TO_V28, NODE_ORD_BITS};
 fn the_sql_that_decodes_a_rowid_uses_the_bits_the_encoder_packs() {
     assert_eq!(
         FTS_PAYLOAD_SQL,
-        format!("(nodes_fts.rowid >> {NODE_ORD_BITS})")
+        format!("(fts_hits.rowid >> {NODE_ORD_BITS})")
     );
     assert_eq!(
         FTS_ORD_SQL,
-        format!("(nodes_fts.rowid & {})", MAX_NODES_PER_PAYLOAD - 1)
+        format!("(fts_hits.rowid & {})", MAX_NODES_PER_PAYLOAD - 1)
     );
     assert_eq!(MAX_NODES_PER_PAYLOAD, 1 << NODE_ORD_BITS);
     // And the DDL: the view's ordinal, the map's rowid and the full-text rebuild

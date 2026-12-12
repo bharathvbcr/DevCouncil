@@ -271,7 +271,7 @@ impl Store {
         Ok(ReaderMemory {
             cache_kib: u32::try_from(cache_kib).unwrap_or(u32::MAX),
             mmap_bytes: mmap.max(0) as u64,
-            tolerate_full_text_damage: self.full_text_damage.is_some(),
+            tolerate_full_text_damage: self.tolerate_full_text_damage,
         })
     }
 
@@ -333,17 +333,10 @@ impl Store {
         Self::reject_triggers(&conn)?;
         Self::configure_connection(&conn)?;
         Self::set_reader_memory(&conn, memory)?;
-        // A store whose full-text index alone is damaged comes back as that
-        // typed error, so a caller can tell it from every other refusal. A
-        // reader that asked to tolerate it opens the store degraded instead:
-        // the index is the only thing wrong, so nothing else is.
-        let full_text_damage = match Self::validate_schema_naming_index_damage(&conn)? {
-            None => None,
-            Some(damage) if memory.tolerate_full_text_damage => Some(damage.to_string()),
-            Some(damage) => return Err(damage),
-        };
+        Self::validate_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            fts_conn: Mutex::new(None),
             edge_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -355,7 +348,9 @@ impl Store {
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only: true,
-            full_text_damage,
+            immutable: false,
+            tolerate_full_text_damage: memory.tolerate_full_text_damage,
+            full_text_damage: None,
             repo_root_override: None,
         })
     }
@@ -528,13 +523,20 @@ impl Store {
 
         Self::configure_connection(&conn)?;
         Self::enable_wal(&conn)?;
-        if !read_only {
-            Self::migrate(&mut conn, &store)?;
+        let fts_conn = if !read_only {
+            let needs_fts_init = Self::migrate(&mut conn, &store)?;
+            if needs_fts_init {
+                Some(Self::populate_fts_sidecar_for_path(path, &conn)?)
+            } else {
+                None
+            }
         } else {
             Self::validate_schema(&conn)?;
-        }
+            None
+        };
         Ok(Self {
             conn: Mutex::new(conn),
+            fts_conn: Mutex::new(fts_conn),
             edge_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -546,6 +548,8 @@ impl Store {
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only,
+            immutable: false,
+            tolerate_full_text_damage: false,
             full_text_damage: None,
             repo_root_override: None,
         })
@@ -615,6 +619,22 @@ impl Store {
     fn remove_foreign_sidecars(db_path: &Path) -> Result<()> {
         for suffix in crate::seed::STORE_SIDECARS {
             let sidecar = crate::seed::sidecar(db_path, suffix);
+            crate::seed::remove_file_if_present(&sidecar).map_err(|error| {
+                refusal(format!(
+                    "a new devmap store at {} would sit beside {}, which an earlier store left \
+                     and which describes that store, not this one; it could not be removed: \
+                     {error:#}",
+                    db_path.display(),
+                    sidecar.display()
+                ))
+            })?;
+        }
+        let fts_path = devmap_extract::paths::fts_path_for_store(db_path);
+        for sidecar in std::iter::once(fts_path.clone()).chain(
+            crate::seed::SQLITE_SIDECARS
+                .into_iter()
+                .map(|suffix| crate::seed::sidecar(&fts_path, suffix)),
+        ) {
             crate::seed::remove_file_if_present(&sidecar).map_err(|error| {
                 refusal(format!(
                     "a new devmap store at {} would sit beside {}, which an earlier store left \
@@ -1439,6 +1459,7 @@ impl Store {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            fts_conn: Mutex::new(None),
             edge_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -1450,6 +1471,8 @@ impl Store {
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only: true,
+            immutable: true,
+            tolerate_full_text_damage: false,
             full_text_damage: None,
             repo_root_override,
         })
@@ -1459,9 +1482,12 @@ impl Store {
         let mut conn = Connection::open_in_memory()?;
         Self::harden_connection(&conn)?;
         Self::configure_connection(&conn)?;
-        Self::migrate(&mut conn, ":memory:")?;
+        let _ = Self::migrate(&mut conn, ":memory:")?;
+        let (store_epoch, latest_gen) = super::fts::primary_watermark(&conn)?;
+        let fts_conn = Self::create_in_memory_fts(&store_epoch, latest_gen)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            fts_conn: Mutex::new(Some(fts_conn)),
             edge_index: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -1473,6 +1499,8 @@ impl Store {
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: None,
             read_only: false,
+            immutable: false,
+            tolerate_full_text_damage: false,
             full_text_damage: None,
             repo_root_override: None,
         })

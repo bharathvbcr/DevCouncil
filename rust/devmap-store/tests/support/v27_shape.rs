@@ -13,6 +13,18 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v31 moved `nodes_fts` out of `devmap.sqlite` into `devmap.fts.sqlite`.
+/// Reducing v31 back to v30 recreates `nodes_fts` inside `devmap.sqlite` and
+/// repopulates it from `payload_nodes` so older migration rungs see the v30 shape.
+pub const REDUCE_V31_TO_V30: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+         name, qualified_name, path, tokenize='unicode61'
+     );
+     INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+     SELECT ((n.payload_id << 24) | n.ord_in_file), n.name, n.qualified_name, p.path
+       FROM payload_nodes n
+       JOIN file_payloads fp ON fp.payload_id = n.payload_id
+       JOIN paths p ON p.id = fp.file_id;";
+
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 

@@ -777,10 +777,23 @@ with an absolute repository path."
             .unwrap_or_else(|_| store_path.to_path_buf())
     }
 
-    /// The state of the file at `store_path` now, to be taken BEFORE the
-    /// attempt whose failure may be remembered.
+    fn stamp_path(key: &Path, kind: DamageKind) -> PathBuf {
+        match kind {
+            DamageKind::File => key.to_path_buf(),
+            DamageKind::FullText => devmap_extract::paths::fts_path_for_store(key),
+        }
+    }
+
+    /// The state of the file at `store_path` (or its sibling FTS sidecar for
+    /// [`DamageKind::FullText`]) now, to be taken BEFORE the attempt whose
+    /// failure may be remembered.
     fn damage_stamp(store_path: &Path) -> Option<DamageStamp> {
-        DamageStamp::of(&Self::damage_key(store_path))
+        Self::damage_stamp_for(store_path, DamageKind::File)
+    }
+
+    fn damage_stamp_for(store_path: &Path, kind: DamageKind) -> Option<DamageStamp> {
+        let key = Self::damage_key(store_path);
+        DamageStamp::of(&Self::stamp_path(&key, kind))
     }
 
     /// Record that the file at `store_path` was found damaged, with `cause`.
@@ -805,7 +818,8 @@ with an absolute repository path."
             return;
         }
         let key = Self::damage_key(store_path);
-        let now = DamageStamp::of(&key);
+        let stamp_path = Self::stamp_path(&key, kind);
+        let now = DamageStamp::of(&stamp_path);
         if stamp_before.is_some() && stamp_before == now {
             if let Some(stamp) = now {
                 crate::lock_recover(&self.damaged).remember(key, kind, stamp, cause.to_string());
@@ -822,7 +836,8 @@ with an absolute repository path."
         }
         // Stat the file before taking the lock: the lock guards a small table,
         // and two `stat`s must not be held under it on every call.
-        let current = self.probe_damage_stamp(key);
+        let stamp_path = Self::stamp_path(key, kind);
+        let current = self.probe_damage_stamp(&stamp_path);
         crate::lock_recover(&self.damaged).recall(key, kind, current)
     }
 
@@ -3803,6 +3818,7 @@ async fn recover_from_damage(
     }
     let stamp_before = StoreSlot::damage_stamp(db_path);
     if Store::is_full_text_damage(&first) {
+        let fts_stamp_before = StoreSlot::damage_stamp_for(db_path, DamageKind::FullText);
         return recover_from_full_text_damage(
             slot,
             first,
@@ -3812,6 +3828,7 @@ async fn recover_from_damage(
             cancel,
             started,
             stamp_before,
+            fts_stamp_before,
         )
         .await;
     }
@@ -3955,7 +3972,8 @@ async fn recover_from_full_text_damage(
     (tool, arguments): (&str, Option<&Value>),
     cancel: &devmap_query::Cancel,
     started: Instant,
-    stamp_before: Option<DamageStamp>,
+    file_stamp_before: Option<DamageStamp>,
+    fts_stamp_before: Option<DamageStamp>,
 ) -> DispatchOutcome {
     let report = |message: String| -> DispatchOutcome { Ok(Ok(Err(anyhow::anyhow!(message)))) };
     let key = StoreSlot::damage_key(db_path);
@@ -3967,7 +3985,7 @@ async fn recover_from_full_text_damage(
         return report(full_text_damage_message(db_path, &cause));
     }
     let remember = |cause: &str| {
-        slot.remember_damage(db_path, DamageKind::FullText, stamp_before, cause);
+        slot.remember_damage(db_path, DamageKind::FullText, fts_stamp_before, cause);
     };
     let candidate = match slot.open_candidate(db_path) {
         Ok(candidate) => candidate,
@@ -3975,7 +3993,7 @@ async fn recover_from_full_text_damage(
         // index does not account for, so this is damage to the file.
         Err(failure) if failure.corrupt => {
             slot.evict_cached(db_path);
-            slot.remember_damage(db_path, DamageKind::File, stamp_before, &failure.raw);
+            slot.remember_damage(db_path, DamageKind::File, file_stamp_before, &failure.raw);
             return report(with_first_failure(failure.message, &first));
         }
         Err(failure) => return report(with_first_failure(failure.message, &first)),
@@ -4013,7 +4031,7 @@ async fn recover_from_full_text_damage(
         Ok(Ok(Err(second))) if Store::is_database_corrupt(&second) => {
             slot.evict_cached(db_path);
             let cause = format!("{second:#}");
-            slot.remember_damage(db_path, DamageKind::File, stamp_before, &cause);
+            slot.remember_damage(db_path, DamageKind::File, file_stamp_before, &cause);
             report(with_first_failure(
                 corrupt_store_message(db_path, &cause, CorruptContext::Reopened),
                 &first,

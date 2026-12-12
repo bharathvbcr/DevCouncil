@@ -15,6 +15,7 @@
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use devmap_extract::paths::fts_path_for_store;
 use devmap_store::{ReaderMemory, Store};
 
 fn indexed_store(tag: &str) -> PathBuf {
@@ -104,12 +105,16 @@ fn cleanup(db: &Path) {
 #[test]
 fn the_strict_open_of_a_damaged_index_is_typed_as_full_text_damage_with_its_repair() {
     let db = indexed_store("strict");
-    damage(&db, "name LIKE 'nodes_fts%'");
+    let fts_db = fts_path_for_store(&db);
+    damage(&fts_db, "name LIKE 'nodes_fts%'");
 
-    let error = refused(
-        Store::open_read_only(&db),
-        "the strict open refuses a damaged index",
-    );
+    // With FTS5 isolated in the sibling sidecar, opening devmap.sqlite succeeds
+    // without touching devmap.fts.sqlite; search fails with typed FtsDamage.
+    let store = Store::open_read_only(&db)
+        .expect("opening devmap.sqlite must not fail when only devmap.fts.sqlite is damaged");
+    let error = store
+        .search_fts("alpha", 5)
+        .expect_err("search over a damaged FTS sidecar must fail");
     assert!(
         Store::sqlite_error_is_full_text_damage(&error),
         "must be typed as full-text damage: {error:?}"
@@ -118,18 +123,19 @@ fn the_strict_open_of_a_damaged_index_is_typed_as_full_text_damage_with_its_repa
         error.to_string().contains("devmap repair --fts"),
         "must name the repair: {error}"
     );
+    drop(store);
     cleanup(&db);
 }
 
 #[test]
 fn a_reader_that_tolerates_it_opens_a_store_with_a_damaged_index_and_search_alone_refuses() {
     let db = indexed_store("degraded");
-    damage(&db, "name LIKE 'nodes_fts%'");
+    let fts_db = fts_path_for_store(&db);
+    damage(&fts_db, "name LIKE 'nodes_fts%'");
 
     let store =
         Store::open_read_only_with(&db, ReaderMemory::CURRENT.tolerating_full_text_damage())
-            .expect("a store whose only damage is its index opens degraded");
-    assert!(store.full_text_damage().is_some());
+            .expect("a store whose only damage is its index opens cleanly");
     assert!(
         store.memory_settings().unwrap().tolerate_full_text_damage,
         "the setting in effect is read back"
@@ -196,7 +202,8 @@ fn damage_outside_the_index_is_not_called_index_damage() {
 #[test]
 fn damage_wider_than_the_index_is_refused_even_by_a_tolerant_open() {
     let db = indexed_store("wide");
-    damage(&db, "name LIKE 'nodes_fts%' OR name = 'pending_state'");
+    damage(&fts_path_for_store(&db), "name LIKE 'nodes_fts%'");
+    damage(&db, "name = 'pending_state'");
 
     for memory in [
         ReaderMemory::CURRENT,

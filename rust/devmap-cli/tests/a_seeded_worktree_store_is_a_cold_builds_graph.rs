@@ -697,8 +697,9 @@ fn standalone_seed_builds_lane_edits_and_stamps_lane_head_before_atomic_placemen
     // Simulated build failure on staged store (`DROP TABLE nodes_fts_data` in donor + diverged
     // `sibling` tree) must fail before placement and leave zero store or staged files in `sibling`.
     let donor_db = fx.main().join(".devmap/codeintel/devmap.sqlite");
+    let donor_fts = devmap_extract::paths::fts_path_for_store(&donor_db);
     {
-        let conn = Connection::open(&donor_db).unwrap();
+        let conn = Connection::open(&donor_fts).unwrap();
         conn.execute_batch("DROP TABLE nodes_fts_data;").unwrap();
     }
     let sibling = fx.at("sibling");

@@ -12,6 +12,7 @@ use rusqlite::types::ToSql;
 use rusqlite::{params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod fts;
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
@@ -140,27 +141,32 @@ fn fts_failure(error: rusqlite::Error) -> rusqlite::Error {
     if error.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseCorrupt) {
         return error;
     }
-    let message = fts_damage_reason(&format!(
-        "the full-text index (`nodes_fts`) could not be read: {error}"
-    ));
-    rusqlite::Error::ToSqlConversionFailure(Box::new(FtsDamage {
-        message,
-        source: error,
-    }))
+    fts_damage_error(
+        format!("the full-text index (`nodes_fts`) could not be read: {error}"),
+        Some(error),
+    )
 }
 
-/// A corrupt read of the full-text index, worded for the reader and still
-/// carrying the SQLite error that caused it.
+/// Construct a typed [`FtsDamage`] error for any FTS sidecar fault (corruption,
+/// missing file, schema mismatch, epoch mismatch, or generation drift).
+pub(crate) fn fts_damage_error(
+    what: impl AsRef<str>,
+    source: Option<rusqlite::Error>,
+) -> rusqlite::Error {
+    let message = fts_damage_reason(what.as_ref());
+    rusqlite::Error::ToSqlConversionFailure(Box::new(FtsDamage { message, source }))
+}
+
+/// A corrupt or out-of-sync read of the full-text index sidecar, worded for
+/// the reader and optionally carrying the SQLite error that caused it.
 ///
-/// This used to be a bare [`StoreRefusal`], whose text no caller could tell
-/// from any other refusal: a server holding a stale handle saw the repair text
-/// and had no way to know the connection, not the index, was at fault.
-/// [`Store::sqlite_error_is_corrupt`] recognises it, so one predicate answers
-/// for every read.
+/// [`Store::sqlite_error_is_corrupt`] and [`Store::sqlite_error_is_full_text_damage`]
+/// recognise it, so every FTS sidecar fault routes directly to
+/// `DamageKind::FullText` without probing or locking out the primary store.
 #[derive(Debug)]
 pub(crate) struct FtsDamage {
     message: String,
-    source: rusqlite::Error,
+    source: Option<rusqlite::Error>,
 }
 
 impl std::fmt::Display for FtsDamage {
@@ -171,7 +177,9 @@ impl std::fmt::Display for FtsDamage {
 
 impl std::error::Error for FtsDamage {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
+        self.source
+            .as_ref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
     }
 }
 
@@ -739,6 +747,9 @@ impl ReaderMemory {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Sibling FTS5 sidecar database (`devmap.fts.sqlite`), opened lazily for
+    /// readers and synchronized under the writer lock for writers.
+    fts_conn: Mutex<Option<fts::FtsConn>>,
     /// The file this store was opened from, when it has one.
     ///
     /// Remembered solely so [`Store::lock_writer`] can find the sibling
@@ -757,6 +768,11 @@ pub struct Store {
     /// refused by name ([`Store::refuse_if_read_only`]) instead of by SQLite
     /// error code.
     read_only: bool,
+    /// Whether this store was opened as an immutable snapshot (`?immutable=1`),
+    /// so its sibling FTS sidecar (`base.fts.sqlite`) is also opened immutable.
+    immutable: bool,
+    /// Whether `ReaderMemory::tolerate_full_text_damage` was requested at open.
+    tolerate_full_text_damage: bool,
     /// Why the full-text index was found damaged when this store was opened
     /// degraded (see [`ReaderMemory::tolerate_full_text_damage`]); `None` for
     /// every store that opened strictly.
@@ -2484,11 +2500,11 @@ pub(crate) const LITERAL_SITES: &str = "payload_literals l
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
 
-pub(crate) const FTS_PAYLOAD_SQL: &str = "(nodes_fts.rowid >> 24)";
+pub(crate) const FTS_PAYLOAD_SQL: &str = "(fts_hits.rowid >> 24)";
 
 /// The symbol's place in its payload, as SQL: the other half of
 /// [`FTS_PAYLOAD_SQL`].
-pub(crate) const FTS_ORD_SQL: &str = "(nodes_fts.rowid & 16777215)";
+pub(crate) const FTS_ORD_SQL: &str = "(fts_hits.rowid & 16777215)";
 
 fn distinct_kinds(
     conn: &Connection,
@@ -3013,7 +3029,6 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "pending_state",
         &["singleton", "epoch", "revision", "repo_root"],
     ),
-    ("nodes_fts", &["name", "qualified_name", "path"]),
     ("nodes_fts_map", &["rowid_ref", "generation_id"]),
     (
         "build_history",

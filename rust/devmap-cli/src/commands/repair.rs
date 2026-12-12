@@ -58,10 +58,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     // worktree has not shown it owns.
     let root = cli.root_hint();
     Store::refuse_a_live_foreign_owner_before_open(&db, &root)?;
-    let _writer = Store::lock_writer_at(&db, Store::WRITER_LOCK_WAIT)?;
+    let mut writer = Some(Store::lock_writer_at(&db, Store::WRITER_LOCK_WAIT)?);
     let before = Store::stored_schema_version(&db)?;
-    let store = Store::open(&db)?;
-    drop(_writer); // Page-size conversion acquires its own writer guard.
+    let fts_only_current_schema = *fts
+        && !*schema
+        && !*pending
+        && !*page_size
+        && before == Some(devmap_store::CURRENT_SCHEMA_VERSION);
+    let store = if fts_only_current_schema {
+        // Keep `devmap.sqlite` strictly read-only when repairing only the FTS
+        // sidecar on a current-schema store so `devmap.sqlite` is never touched.
+        Store::open_read_only(&db)?
+    } else {
+        Store::open(&db)?
+    };
     if cli.db.is_none() {
         store.validate_repo_root(&cli.root_hint())?;
     }
@@ -85,6 +95,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         }
     }
     if *page_size {
+        // Page-size conversion acquires its own writer guard.
+        writer.take();
         let outcome = store.convert_page_size().with_context(|| {
             format!(
                 "page-size repair failed; completed results: {}",
@@ -107,6 +119,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         }
     }
     if *fts {
+        let _fts_writer = if writer.is_none() {
+            Some(Store::lock_writer_at(&db, Store::WRITER_LOCK_WAIT)?)
+        } else {
+            None
+        };
         store.repair_fts().with_context(|| {
             format!(
                 "FTS repair failed; completed results: {}. If this says the database \

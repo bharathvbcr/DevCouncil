@@ -162,9 +162,11 @@ fn damage_roots(db: &Path, filter: &str) -> Vec<u8> {
     original
 }
 
-/// The full-text index's tables.
-fn damage_full_text_index(db: &Path) -> Vec<u8> {
-    damage_roots(db, "name LIKE 'nodes_fts%'")
+/// The full-text index's tables in the sibling FTS sidecar.
+fn damage_full_text_index(db: &Path) -> (PathBuf, Vec<u8>) {
+    let fts = devmap_extract::paths::fts_path_for_store(db);
+    let original = damage_roots(&fts, "name LIKE 'nodes_fts%'");
+    (fts, original)
 }
 
 /// The literal sites, which no search reads through the full-text index.
@@ -252,7 +254,7 @@ async fn damage_met_only_in_the_full_text_index_refuses_search_and_nothing_else(
     let db = plant_indexed_store(&root);
     let slot = Arc::new(StoreSlot::new(&db));
     let cached = slot.get().expect("opens and caches the store");
-    let original = damage_full_text_index(&db);
+    let (fts, original) = damage_full_text_index(&db);
 
     let text = error_text(&call(&slot, "devmap_search", json!({"query": "helper"})).await);
     assert!(
@@ -289,7 +291,7 @@ async fn damage_met_only_in_the_full_text_index_refuses_search_and_nothing_else(
     );
 
     // Repair clears it.
-    restore_in_place(&db, &original);
+    restore_in_place(&fts, &original);
     let healed = call(&slot, "devmap_search", json!({"query": "helper"})).await;
     assert_eq!(healed["result"]["isError"], json!(false), "{healed}");
     // Windows cannot delete a store file while a connection holds it open.
@@ -307,7 +309,7 @@ async fn damage_met_only_in_the_full_text_index_refuses_search_and_nothing_else(
 async fn a_store_first_opened_with_a_damaged_full_text_index_answers_everything_but_search() {
     let root = scratch("fts-fresh");
     let db = plant_indexed_store(&root);
-    let original = damage_full_text_index(&db);
+    let (fts, original) = damage_full_text_index(&db);
     let slot = Arc::new(StoreSlot::new(&db)); // no prior get()
 
     let status = call(&slot, "devmap_status", json!({})).await;
@@ -335,7 +337,7 @@ async fn a_store_first_opened_with_a_damaged_full_text_index_answers_everything_
         "a refused search must keep the handle"
     );
 
-    restore_in_place(&db, &original);
+    restore_in_place(&fts, &original);
     let healed = call(&slot, "devmap_search", json!({"query": "helper"})).await;
     assert_eq!(healed["result"]["isError"], json!(false), "{healed}");
     // Windows cannot delete a store file while a connection holds it open.

@@ -237,7 +237,8 @@ fn db_path(root: &std::path::Path) -> std::path::PathBuf {
 /// disk, same content hashes, rows produced by an extractor that no longer
 /// exists.
 fn age_stored_payloads(root: &std::path::Path, analyzer: Option<&str>) {
-    let conn = rusqlite::Connection::open(db_path(root)).unwrap();
+    let db = db_path(root);
+    let conn = rusqlite::Connection::open(&db).unwrap();
     // `generation_files` is a view since schema v17 and is not updatable; the
     // identity lives on `file_payloads`, and it is unique per
     // (file, content, language, grammar, analyzer).
@@ -248,7 +249,7 @@ fn age_stored_payloads(root: &std::path::Path, analyzer: Option<&str>) {
     // means is "every stored payload now looks like an older kernel wrote it",
     // and the honest way to say that is: age what can be aged, repoint anything
     // whose aged twin already exists, then drop what nothing points at.
-    let changed = age_payloads(&conn, analyzer);
+    let changed = age_payloads(&conn, &db, analyzer);
     assert!(
         changed > 0,
         "fixture precondition: a generation exists to age"
@@ -256,7 +257,11 @@ fn age_stored_payloads(root: &std::path::Path, analyzer: Option<&str>) {
 }
 
 /// Re-stamp every stored payload with `analyzer`, merging duplicates.
-fn age_payloads(conn: &rusqlite::Connection, analyzer: Option<&str>) -> usize {
+fn age_payloads(
+    conn: &rusqlite::Connection,
+    db: &std::path::Path,
+    analyzer: Option<&str>,
+) -> usize {
     // The twin of a payload: same file and content, differing only in the
     // analyzer identity, already carrying the value we are aging towards.
     const TWIN: &str = "SELECT o.payload_id FROM file_payloads o
@@ -297,11 +302,33 @@ fn age_payloads(conn: &rusqlite::Connection, analyzer: Option<&str>) -> usize {
     // What nothing points at goes, with the rows derived from it: since v28 a
     // payload owns its symbols, literals and full-text entries.
     const ORPHAN: &str = "payload_id NOT IN (SELECT payload_id FROM file_rows)";
-    conn.execute(
-        &format!("DELETE FROM nodes_fts WHERE (rowid >> 24) IN (SELECT payload_id FROM file_payloads WHERE {ORPHAN})"),
-        [],
-    )
-    .unwrap();
+    let orphan_ids: Vec<i64> = {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT payload_id FROM file_payloads WHERE {ORPHAN}"
+            ))
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    if !orphan_ids.is_empty() {
+        let fts_db = devmap_extract::paths::fts_path_for_store(db);
+        if fts_db.is_file() {
+            let fts_conn = rusqlite::Connection::open(&fts_db).unwrap();
+            for pid in orphan_ids {
+                let low = pid << 24;
+                let high = low + (1i64 << 24);
+                fts_conn
+                    .execute(
+                        "DELETE FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2",
+                        rusqlite::params![low, high],
+                    )
+                    .unwrap();
+            }
+        }
+    }
     for table in ["payload_nodes", "payload_literals", "file_payloads"] {
         conn.execute(&format!("DELETE FROM {table} WHERE {ORPHAN}"), [])
             .unwrap();
@@ -1512,8 +1539,9 @@ fn atk_a_v99_generation_with_an_unreadable_insert_is_not_served_at_v100() {
     let fresh = graph(&root);
     let v99 = format!("{}:extract-v99", devmap_extract::cache::ANALYZER_VERSION);
     {
-        let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
-        assert!(age_payloads(&conn, Some(&v99)) > 0);
+        let db = db_path(&root);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert!(age_payloads(&conn, &db, Some(&v99)) > 0);
     }
     let store = devmap_store::Store::open(db_path(&root)).unwrap();
     assert!(!store.latest_generation_payload_is_current().unwrap());

@@ -91,6 +91,7 @@ mod every_test_target_declares_its_grammar_need;
 mod export_write_security;
 mod failure_class_gates;
 mod file_liveness_reaches_every_artifact;
+mod fts_sidecar_isolation;
 mod guide_blocks_through_the_binary;
 mod head_stamp_skip;
 mod hook_conformance;

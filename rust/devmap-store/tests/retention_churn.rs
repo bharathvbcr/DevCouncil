@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 struct Fixture {
     store: Store,
     inspect: Connection,
-    // Fields drop in declaration order: close both connections before
+    fts_inspect: Connection,
+    // Fields drop in declaration order: close all connections before
     // removing the directory, including on platforms that lock open files.
     _scratch: Scratch,
 }
@@ -44,9 +45,11 @@ impl Fixture {
         ));
         fs::create_dir(&root).unwrap();
         let database = root.join("store.sqlite");
+        let fts_database = devmap_extract::paths::fts_path_for_store(&database);
         Self {
             store: Store::open(&database).unwrap(),
             inspect: Connection::open(&database).unwrap(),
+            fts_inspect: Connection::open(&fts_database).unwrap(),
             _scratch: Scratch(root),
         }
     }
@@ -157,17 +160,26 @@ fn path_retirement_failure_rolls_back_the_entire_generation_prune() {
     for path in ["old.py", "middle.py", "current.py"] {
         fixture.commit(&[(path, "def same(): return 1\n")]);
     }
-    let before: (i64, i64, i64, i64) = fixture
+    let before_primary: (i64, i64, i64) = fixture
         .inspect
         .query_row(
             "SELECT (SELECT count(*) FROM generations),
                 (SELECT count(*) FROM generation_nodes),
-                (SELECT count(*) FROM file_payloads),
-                (SELECT count(*) FROM nodes_fts)",
+                (SELECT count(*) FROM file_payloads)",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
+    let before_fts: i64 = fixture
+        .fts_inspect
+        .query_row("SELECT count(*) FROM nodes_fts", [], |row| row.get(0))
+        .unwrap();
+    let before = (
+        before_primary.0,
+        before_primary.1,
+        before_primary.2,
+        before_fts,
+    );
     assert_eq!(before.0, 3);
     assert!(before.1 > 0 && before.2 > 0 && before.3 > 0);
     fixture
@@ -184,17 +196,26 @@ fn path_retirement_failure_rolls_back_the_entire_generation_prune() {
     assert!(error
         .to_string()
         .contains("injected path retirement failure"));
-    let counts: (i64, i64, i64, i64) = fixture
+    let counts_primary: (i64, i64, i64) = fixture
         .inspect
         .query_row(
             "SELECT (SELECT count(*) FROM generations),
                 (SELECT count(*) FROM generation_nodes),
-                (SELECT count(*) FROM file_payloads),
-                (SELECT count(*) FROM nodes_fts)",
+                (SELECT count(*) FROM file_payloads)",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
+    let counts_fts: i64 = fixture
+        .fts_inspect
+        .query_row("SELECT count(*) FROM nodes_fts", [], |row| row.get(0))
+        .unwrap();
+    let counts = (
+        counts_primary.0,
+        counts_primary.1,
+        counts_primary.2,
+        counts_fts,
+    );
     assert_eq!(counts, before);
     assert_eq!(fixture.paths(), ["current.py", "middle.py", "old.py"]);
     fixture

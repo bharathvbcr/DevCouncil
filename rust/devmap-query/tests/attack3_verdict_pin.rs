@@ -145,7 +145,10 @@ fn a_reused_generation_id_does_not_keep_a_verified_verdict() {
                 }
             }
         }
-        raw.execute("DELETE FROM nodes_fts", []).unwrap();
+        let fts_raw =
+            rusqlite::Connection::open(devmap_extract::paths::fts_path_for_store(&db)).unwrap();
+        fts_raw.execute("DELETE FROM nodes_fts", []).unwrap();
+        drop(fts_raw);
         raw.execute("DELETE FROM sqlite_sequence WHERE name = 'generations'", [])
             .unwrap();
         land_generation(&fx.root, &writer, 5);

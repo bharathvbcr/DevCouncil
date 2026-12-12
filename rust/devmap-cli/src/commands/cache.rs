@@ -1653,6 +1653,19 @@ fn unpack_bytes_into_store_inner(
     }
     seed::rebind_staged(&staged_db, root)
         .context("failed to rebind unpacked cache store to local repository root")?;
+    // Materialize the sibling FTS5 sidecar from the unpacked (and scrubbed)
+    // `payload_nodes` while still in the private staging directory, then
+    // settle its WAL before atomic placement.
+    {
+        let staged_store = Store::open_read_only(&staged_db)
+            .context("failed to open rebound cache store for FTS rebuild")?;
+        staged_store
+            .repair_fts()
+            .context("failed to rebuild FTS sidecar for unpacked cache store")?;
+    }
+    seed::settle_staged(&staged_db)
+        .context("failed to settle unpacked cache store and FTS sidecar")?;
+    let staged_fts = devmap_extract::paths::fts_path_for_store(&staged_db);
 
     // Optional CSR & artifacts staged beside DB.
     let staged_csr = if let Some(csr_bytes) = verified_payloads.remove(CSR_ENTRY_NAME) {
@@ -1675,6 +1688,17 @@ fn unpack_bytes_into_store_inner(
     for suffix in SQLITE_SIDECARS {
         let sc = seed::sidecar(db_path, suffix);
         let _ = std::fs::remove_file(sc);
+    }
+    let target_fts = devmap_extract::paths::fts_path_for_store(db_path);
+    for suffix in SQLITE_SIDECARS {
+        let sc = seed::sidecar(&target_fts, suffix);
+        let _ = std::fs::remove_file(sc);
+    }
+    if staged_fts.is_file() {
+        std::fs::rename(&staged_fts, &target_fts)
+            .with_context(|| format!("failed to atomically replace {}", target_fts.display()))?;
+    } else {
+        let _ = std::fs::remove_file(&target_fts);
     }
 
     std::fs::rename(&staged_db, db_path)

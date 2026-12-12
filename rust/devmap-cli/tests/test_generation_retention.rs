@@ -127,7 +127,10 @@ fn pruned_generations_leave_no_rows_behind_in_any_table() {
     // The FTS index is deleted by rowid through nodes_fts_map. If the map were
     // dropped before the index, the FTS rows would be orphaned permanently and
     // unreachable — invisible to the per-table check above.
-    let fts_rows = scalar(&db, "SELECT COUNT(*) FROM nodes_fts");
+    let fts_rows = scalar(
+        &devmap_extract::paths::fts_path_for_store(&db),
+        "SELECT COUNT(*) FROM nodes_fts",
+    );
     let mapped_rows = scalar(&db, "SELECT COUNT(*) FROM nodes_fts_map");
     assert_eq!(
         fts_rows, mapped_rows,
