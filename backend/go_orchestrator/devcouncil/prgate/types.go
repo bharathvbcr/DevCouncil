@@ -80,6 +80,10 @@ type EvalInput struct {
 	RepoMap        *repomap.Map
 	Diagnostics    *devmap.Diagnostics
 	DiagnosticsErr error
+	// StructuralGaps and Structural carry optional advisory DevMap structural
+	// diagnostics from the Go multi-query adapter.
+	StructuralGaps []verify.Gap
+	Structural     *verify.StructuralReport
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }
@@ -122,6 +126,20 @@ type SubsystemBlast struct {
 	ChangedFiles int    `json:"changed_files"`
 	Seeds        int    `json:"seeds"`
 	Impacted     int    `json:"impacted"`
+}
+
+// StructuralSummary is the privacy-safe JSON sidecar summary block for DevMap
+// structural diagnostics in `devcouncil.pr_gate/v1`.
+type StructuralSummary struct {
+	Available        bool     `json:"available"`
+	Degraded         bool     `json:"degraded"`
+	GenerationID     int      `json:"generation_id,omitempty"`
+	UnwiredFiles     int      `json:"unwired_files"`
+	DeadSymbols      int      `json:"dead_symbols"`
+	StrandedClusters int      `json:"stranded_clusters"`
+	DuplicateGroups  int      `json:"duplicate_groups"`
+	StructuralBloat  int      `json:"structural_bloat"`
+	DegradedCodes    []string `json:"degraded_codes,omitempty"`
 }
 
 // BlastQualification is the qualified blast summary and its completeness signals.
@@ -220,6 +238,7 @@ type Report struct {
 	Blast             BlastQualification      `json:"blast"`
 	Breaking          *BreakingQualification  `json:"breaking,omitempty"`
 	DiffCheck         *DiffCheckQualification `json:"diff_check,omitempty"`
+	Structural        *StructuralSummary      `json:"structural,omitempty"`
 	Findings          []FindingItem           `json:"findings"`
 	StubAllowed       []StubAllowedItem       `json:"stub_allowed"`
 	Degraded          []DegradedItem          `json:"degraded"`

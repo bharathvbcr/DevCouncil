@@ -309,10 +309,21 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
         .collect();
     core.sort();
     assert_eq!(listed, core, "the core server lists exactly the core tools");
-    assert_eq!(listed.len(), 9, "core tool set should have 9 tools");
+    assert_eq!(listed.len(), 11, "ToolSet::Core is bounded to 11 tools");
+    for required in [
+        "devmap_architecture",
+        "devmap_diagnostics",
+        "devmap_dead_symbols",
+        "devmap_clones",
+    ] {
+        assert!(
+            listed.iter().any(|name| name == required),
+            "core server must list {required}: {listed:?}"
+        );
+    }
     assert!(
-        listed.contains(&"devmap_diagnostics".to_string()),
-        "core tool set must include devmap_diagnostics"
+        !listed.iter().any(|name| name == "devmap_cypher"),
+        "devmap_cypher must stay outside the core set: {listed:?}"
     );
 
     // A tool the full server has and this one did not list returns an in-band
@@ -321,8 +332,8 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
     let reply = server.request(
         json!(3),
         "tools/call",
-        json!({"name": "devmap_dead_symbols", "arguments": {}}),
-        "tools/call devmap_dead_symbols",
+        json!({"name": "devmap_cypher", "arguments": {"query": "MATCH (n) RETURN n"}}),
+        "tools/call devmap_cypher",
     );
     assert!(
         reply.get("error").is_none(),
@@ -332,7 +343,7 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
     let message = reply["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_else(|| panic!("expected tool error text: {reply}"));
-    assert!(message.contains("devmap dead"), "{message}");
+    assert!(message.contains("devmap cypher"), "{message}");
     assert!(message.contains("DEVMAP_MCP_TOOLS=core"), "{message}");
 
     // A truly unknown tool name still returns JSON-RPC -32602.
@@ -344,17 +355,23 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
     );
     assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
 
-    // A listed tool still answers.
-    let reply = server.request(
-        json!(5),
-        "tools/call",
-        json!({"name": "devmap_status", "arguments": {}}),
-        "tools/call devmap_status",
-    );
-    assert!(
-        reply.get("error").is_none(),
-        "a core tool is served: {reply}"
-    );
+    // Listed core tools — including the diagnostic tools — answer without INVALID_PARAMS.
+    for (id, tool_name) in [
+        (5, "devmap_status"),
+        (6, "devmap_dead_symbols"),
+        (7, "devmap_clones"),
+    ] {
+        let reply = server.request(
+            json!(id),
+            "tools/call",
+            json!({"name": tool_name, "arguments": {}}),
+            &format!("tools/call {tool_name}"),
+        );
+        assert!(
+            reply.get("error").is_none(),
+            "core tool {tool_name} must be served without RPC error: {reply}"
+        );
+    }
 
     server.shutdown();
 }

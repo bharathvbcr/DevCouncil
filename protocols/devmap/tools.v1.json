@@ -3,7 +3,7 @@
   "description": "Canonical manifest of every devmap_* MCP tool, its IPC command tag, its CLI fallback command, its server profile tags (all, core, waylode), and its key input parameters. Owned by DevCouncil; vendored byte-for-byte into GitPulse (protocols/devmap/tools.v1.json) and validated by DevCouncil Rust tests and GitPulse scripts/check-schema-parity.mjs.",
   "profiles": {
     "all": "Standalone `devmap mcp` server (default `DEVMAP_MCP_TOOLS=all`). Serves all 29 `devmap_*` tools.",
-    "core": "DevMap Claude/Agent plugin (`DEVMAP_MCP_TOOLS=core`). Serves the 9 core tools (7 navigation tools plus `devmap_architecture` and `devmap_diagnostics`); the `devmap` CLI answers the rest.",
+    "core": "DevMap Claude/Agent plugin (`DEVMAP_MCP_TOOLS=core`). Serves the 11 core tools (7 navigation tools plus `devmap_architecture`, `devmap_dead_symbols`, `devmap_clones` and `devmap_diagnostics`); the `devmap` CLI answers the rest.",
     "waylode": "Embedded `waylode-mcp` server in Waylode/GitPulse. Serves the in-process codeintel parity subset; the `devmap` CLI or standalone `devmap mcp` answers the rest."
   },
   "guide_recommended": [
@@ -79,7 +79,7 @@
       "name": "devmap_dead_symbols",
       "ipc_cmd": "dead",
       "cli": "devmap dead",
-      "profiles": ["all", "waylode"],
+      "profiles": ["all", "core", "waylode"],
       "key_params": ["budget"]
     },
     {
@@ -93,7 +93,7 @@
       "name": "devmap_clones",
       "ipc_cmd": "clones",
       "cli": "devmap clones",
-      "profiles": ["all", "waylode"],
+      "profiles": ["all", "core", "waylode"],
       "key_params": ["budget"]
     },
     {

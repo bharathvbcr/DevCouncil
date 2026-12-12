@@ -1482,5 +1482,53 @@ mod tests {
             drop(stacked);
             let _ = remove_readonly_tree(&root);
         }
+
+        #[test]
+        fn stacked_store_resolves_worktree_head_not_donor_base_head() {
+            let (root, _anchor, lane, c1, c2, _base_store) = setup_stacked_fixture("worktree-head");
+
+            // Advance the stacked worktree's HEAD with a new commit beyond the donor base c2.
+            fs::write(
+                lane.join("src/lane_caller.rs"),
+                "use crate::lib::target_fn;\npub fn lane_caller() -> i32 {\n    target_fn(9)\n}\n",
+            )
+            .unwrap();
+            git(&lane, &["add", "src/lane_caller.rs"]);
+            git(&lane, &["commit", "-m", "add lane caller"]);
+            let c3 = git(&lane, &["rev-parse", "HEAD"]);
+            assert_ne!(c3, c2, "worktree HEAD must advance past donor base head");
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+
+            let graph = StoreGraph::from_stacked(&stacked).unwrap();
+            assert_eq!(
+                graph.indexed_head(),
+                Some(c3.as_str()),
+                "StoreGraph::from_stacked must resolve worktree HEAD, not donor base head"
+            );
+
+            let until = graph.indexed_head().unwrap().to_string();
+            let suspect_report = dc_regress::suspects(&lane, &graph, "lane_caller", &c1, &until, 3);
+            assert!(
+                suspect_report.suspects.iter().any(|s| s.commit == c2),
+                "suspects at worktree HEAD should find c2 via delta edge: {:?}",
+                suspect_report
+            );
+
+            let blast_report = dc_regress::blast(&lane, &graph, &c1, &until, 3);
+            assert!(
+                blast_report
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/lane_caller.rs::lane_caller"),
+                "blast at worktree HEAD should include lane_caller: {:?}",
+                blast_report.impacted
+            );
+
+            drop(graph);
+            drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
     }
 }

@@ -2748,7 +2748,7 @@ mod tests {
             .iter()
             .filter(|t| t.profiles.iter().any(|p| p == "core"))
             .count();
-        assert_eq!(core_count, 9, "core profile must stay at 9 tools");
+        assert_eq!(core_count, 11, "core profile must stay at 11 tools");
 
         let impact = manifest
             .tools

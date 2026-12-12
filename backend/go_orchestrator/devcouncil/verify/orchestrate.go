@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -49,6 +48,7 @@ func AllowedNextToolsForVerify() []string {
 		"devcouncil_verify_task",
 		"devcouncil_get_gaps",
 		"devcouncil_policy_check_write",
+		"devcouncil_policy_check_command",
 	}
 }
 
@@ -275,24 +275,37 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
 	}
 
-	// Unified, diff-scoped DevMap structural diagnostics: evaluates dead
-	// symbols, abandoned clusters, unwired files, clones, and graph_intel over
-	// changed/planned files without ever deleting code.
-	if in.DevMapDiagnostics != nil || in.DevMapDiagnosticsErr != nil || in.DevMap != nil {
+	// Unified, diff-scoped DevMap structural diagnostics: evaluates a
+	// pre-fetched `devmap diagnostics` envelope (dead symbols, abandoned
+	// clusters, unwired files, clones, graph_intel) over changed/planned files
+	// without ever deleting code. A live DevMap client is evaluated by the
+	// multi-query structural pass below instead, so one run never reports the
+	// same structural finding from both evaluators.
+	if in.DevMapDiagnostics != nil || in.DevMapDiagnosticsErr != nil {
 		scopePaths := in.ChangedFiles
 		if len(scopePaths) == 0 {
 			scopePaths = plannedExpectingChange(planned)
 		}
-		diag := in.DevMapDiagnostics
-		diagErr := in.DevMapDiagnosticsErr
-		if diag == nil && diagErr == nil && in.DevMap != nil {
-			diag, diagErr = in.DevMap.Diagnostics(ctx, devmap.DiagnosticsOptions{
-				Paths: scopePaths,
-			})
-		}
-		structEval := EvaluateStructuralDiagnostics(taskID, diag, diagErr, scopePaths, meta.GateMode)
+		structEval := EvaluateStructuralDiagnostics(taskID, in.DevMapDiagnostics, in.DevMapDiagnosticsErr, scopePaths, meta.GateMode)
 		gaps = append(gaps, structEval.Gaps...)
 		meta.DegradedReasons = append(meta.DegradedReasons, structEval.DegradedReasons...)
+	}
+
+	if in.DevMap != nil {
+		scopedFiles := in.ChangedFiles
+		if len(scopedFiles) == 0 {
+			scopedFiles = plannedExpectingChange(planned)
+		}
+		if len(scopedFiles) > 0 {
+			structGaps, structReport := EvaluateStructural(ctx, in.DevMap, taskID, scopedFiles, StructuralOptions{
+				Advisory: in.StructuralAdvisory,
+			})
+			gaps = append(gaps, structGaps...)
+			meta.Structural = &structReport
+			if structReport.Degraded && len(structReport.DegradedReasons) > 0 {
+				meta.DegradedReasons = append(meta.DegradedReasons, structReport.DegradedReasons...)
+			}
+		}
 	}
 
 	// Each claimed acceptance criterion, dispatched on its verification
@@ -376,6 +389,8 @@ type runMeta struct {
 	// DegradedReasons are checks that could not run and did not become a
 	// blocking gap. A run with any is "degraded": never passed.
 	DegradedReasons []string
+	// Structural holds optional DevMap structural diagnostics summary metadata.
+	Structural *StructuralReport
 	// Commands is what each verification command did, for the stored run.
 	Commands   []CommandRecord
 	StartedAt  time.Time
@@ -544,6 +559,7 @@ func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
+		Structural:            meta.Structural,
 		BlockingGaps:          blockingGaps,
 		NextActions:           blocking,
 		AdvisoryActions:       advisory,
@@ -586,6 +602,7 @@ func ToCLITask(taskID string, gaps []Gap, meta runMeta) TaskCLIResult {
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
+		Structural:            meta.Structural,
 		GapCount:              len(gaps),
 		BlockingGapCount:      blockingCount,
 		Gaps:                  gaps,
@@ -1109,6 +1126,7 @@ func Persist(ctx context.Context, client *store.Client, taskID string, gaps []Ga
 		// what ToMCP reports. Storing only meta.DegradedReasons left the
 		// record without the reason the caller was shown.
 		"degraded_reasons":   verdictReasons(gaps, meta),
+		"structural":         meta.Structural,
 		"gap_count":          len(stored),
 		"blocking_gap_count": blocking,
 	})

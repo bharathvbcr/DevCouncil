@@ -1592,7 +1592,8 @@ pub enum ToolSet {
 }
 
 /// The tools [`ToolSet::Core`] serves. Every one is in [`TOOL_NAMES`]; a test
-/// holds that.
+/// holds that. Bounded to 11 tools (navigation, status, architecture, and
+/// structural diagnostics) to respect the per-session prompt token budget.
 pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_status",
     "devmap_search",
@@ -1603,6 +1604,8 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_affected_tests",
     "devmap_architecture",
     "devmap_diagnostics",
+    "devmap_dead_symbols",
+    "devmap_clones",
 ];
 
 /// Shared DevMap tool catalog manifest (`protocols/devmap/tools.v1.json`).
@@ -3990,8 +3993,8 @@ absolute repo_path on every call and verify repository.root (Cursor shares one p
 tabs).\n\
 Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
 (symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
-(tests), devmap_architecture (layers, subsystems), devmap_diagnostics (dead code, clones, graph \
-health).\n\
+(tests), devmap_architecture (layers, subsystems), devmap_dead_symbols (unused code), \
+devmap_clones (duplicate bodies), devmap_diagnostics (dead code, clones, graph health).\n\
 Check truncated and walk_incomplete before treating empty results as absence; if answers are \
 empty or missing, inspect devmap_status and read source files directly.";
 
@@ -7552,7 +7555,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 20, "expected 20 non-core tools");
+        assert_eq!(non_core.len(), 18, "expected 18 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
@@ -8018,8 +8021,8 @@ pub fn entry() -> i32 {
         );
         assert_eq!(
             super::CORE_TOOL_NAMES.len(),
-            9,
-            "ToolSet::Core must stay at 9 tools"
+            11,
+            "ToolSet::Core must stay at 11 tools"
         );
 
         let specs = super::tool_specs();
@@ -8063,7 +8066,7 @@ pub fn entry() -> i32 {
             "jsonrpc": "2.0",
             "id": 10,
             "method": "tools/call",
-            "params": {"name": "devmap_dead_symbols", "arguments": {}}
+            "params": {"name": "devmap_cypher", "arguments": {"query": "MATCH (n) RETURN n"}}
         })
         .to_string();
         let reply = handle_line(&slot, &unlisted_frame)
@@ -8078,7 +8081,7 @@ pub fn entry() -> i32 {
             .as_str()
             .expect("text content");
         assert!(
-            text.contains("devmap dead"),
+            text.contains("devmap cypher"),
             "fallback must include manifest CLI command: {text}"
         );
 

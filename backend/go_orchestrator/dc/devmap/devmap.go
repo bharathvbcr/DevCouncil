@@ -400,6 +400,20 @@ type ExcludedPopulation struct {
 	Languages   []ExcludedLanguage `json:"languages"`
 }
 
+// DeadResult extends Result[DeadSymbol] with the dead-cluster scan and
+// excluded-population disclosure emitted by `devmap --json dead`.
+type DeadResult struct {
+	Result[DeadSymbol]
+	// DeadClusters is nil when the cluster pass did not run or refused;
+	// a non-nil empty slice means the pass ran and found zero clusters.
+	DeadClusters           []DeadCluster
+	DeadClustersTruncated  int
+	DeadClustersIncomplete string
+	Excluded               *ExcludedPopulation
+	// Index is the post-query Status observed when qualifying this answer.
+	Index *Status
+}
+
 // Edge is one relation between two symbols, as `deps` reports it.
 //
 // This type exists because of a defect worth recording. The dependency queries
@@ -448,24 +462,14 @@ type (
 	searchResult = page[Symbol]
 )
 
-// deadResult is the full wire shape of `devmap dead`, preserving abandoned
-// clusters, cluster truncation/incompleteness, and excluded population counts.
+// deadResult is the wire shape of `devmap --json dead`, preserving cluster and
+// excluded-population fields emitted by rust/devmap-query/src/model.rs.
 type deadResult struct {
 	page[DeadSymbol]
 	DeadClusters           []DeadCluster       `json:"dead_clusters"`
 	DeadClustersTruncated  int                 `json:"dead_clusters_truncated"`
-	DeadClustersIncomplete string              `json:"dead_clusters_incomplete"`
+	DeadClustersIncomplete *string             `json:"dead_clusters_incomplete"`
 	Excluded               *ExcludedPopulation `json:"excluded"`
-}
-
-// deadAnnotated is implemented by deadResult so runQuery can carry cluster and
-// exclusion metadata onto Result[T] without dropping it.
-type deadAnnotated interface {
-	deadMetadata() (clusters []DeadCluster, truncated int, incomplete string, excluded *ExcludedPopulation)
-}
-
-func (d deadResult) deadMetadata() ([]DeadCluster, int, string, *ExcludedPopulation) {
-	return d.DeadClusters, d.DeadClustersTruncated, d.DeadClustersIncomplete, d.Excluded
 }
 
 // identified reports whether the symbol carries anything usable.
@@ -505,14 +509,6 @@ type Result[T any] struct {
 	Stale bool
 	// Degraded names why an answer is less than it appears.
 	Degraded []string
-	// DeadClusters carries abandoned symbol cycles returned by `devmap dead`.
-	DeadClusters []DeadCluster
-	// DeadClustersTruncated is the number of clusters omitted by the producer cap.
-	DeadClustersTruncated int
-	// DeadClustersIncomplete explains why dead_clusters could not be computed.
-	DeadClustersIncomplete string
-	// Excluded summarizes uncalled symbols spared by visibility or exemption.
-	Excluded *ExcludedPopulation
 }
 
 // Clean reports whether the answer is complete and current.
@@ -959,12 +955,63 @@ func (c *Client) Search(ctx context.Context, query string) (Result[Symbol], erro
 	return queryPage[Symbol](ctx, c, "search", "--", query)
 }
 
-// Dead lists symbols with no discovered callers, preserving abandoned cycles
-// (`DeadClusters`), truncation/incompleteness flags, and `Excluded` counts.
-func (c *Client) Dead(ctx context.Context) (Result[DeadSymbol], error) {
-	return runQuery[DeadSymbol, deadResult](ctx, c,
-		func(r deadResult) ([]DeadSymbol, int) { return r.Items, r.Hidden },
-		"dead", "--budget", strconv.Itoa(c.Budget))
+// Dead lists symbols with no discovered callers, preserving dead_clusters,
+// dead_clusters_truncated, dead_clusters_incomplete, and excluded fields.
+func (c *Client) Dead(ctx context.Context) (DeadResult, error) {
+	args := []string{"dead", "--budget", strconv.Itoa(c.Budget)}
+	var wire deadResult
+	if _, err := c.decode(ctx, &wire, c.Timeout, args...); err != nil {
+		return DeadResult{}, err
+	}
+	if err := assertShape(args[0], wire.Items); err != nil {
+		return DeadResult{}, err
+	}
+	res := DeadResult{
+		Result: Result[DeadSymbol]{
+			Items:  wire.Items,
+			Hidden: wire.Hidden,
+			Note:   wire.Note,
+		},
+		DeadClusters:          wire.DeadClusters,
+		DeadClustersTruncated: wire.DeadClustersTruncated,
+		Excluded:              wire.Excluded,
+	}
+	if wire.WalkIncomplete != "" {
+		res.Degraded = append(res.Degraded, "devmap says the answer is partial: "+wire.WalkIncomplete)
+	}
+	if wire.DeadClustersIncomplete != nil && *wire.DeadClustersIncomplete != "" {
+		res.DeadClustersIncomplete = *wire.DeadClustersIncomplete
+		res.Degraded = append(res.Degraded, "dead cluster scan incomplete: "+res.DeadClustersIncomplete)
+	}
+	if wire.DeadClustersTruncated > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d dead cluster(s) were omitted by the cluster cap", wire.DeadClustersTruncated))
+	}
+
+	status, err := c.Status(ctx)
+	if err != nil {
+		res.Degraded = append(res.Degraded, fmt.Sprintf("index freshness unknown: %v", err))
+		return res, nil
+	}
+	res.Index = status
+	if !status.IsFresh {
+		res.Stale = true
+		res.Degraded = append(res.Degraded,
+			"the index is older than the working tree; these answers describe code as it was at the last build")
+	}
+	if status.PendingCount > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are pending indexing", status.PendingCount))
+	}
+	if status.Quarantined > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are quarantined and are not represented", status.Quarantined))
+	}
+	if wire.Hidden > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d result(s) were suppressed by the budget; this is a sample, not the whole answer", wire.Hidden))
+	}
+	return res, nil
 }
 
 // DiagnosticsOptions configures a diff-scoped `devmap diagnostics` query.
@@ -1002,23 +1049,8 @@ type DiagnosticsUnwired struct {
 	IncompleteReason     string   `json:"incomplete_reason,omitempty"`
 }
 
-// CloneMember is one symbol belonging to a duplicate-body CloneGroup.
-type CloneMember struct {
-	FilePath      string `json:"file_path"`
-	SymbolName    string `json:"symbol_name"`
-	QualifiedName string `json:"qualified_name"`
-	SpanStart     int    `json:"span_start"`
-	SpanEnd       int    `json:"span_end"`
-}
-
-// CloneGroup is one exact or structural duplicate-body group.
-type CloneGroup struct {
-	Kind           string        `json:"kind"`
-	Signature      uint64        `json:"signature"`
-	MinNodes       uint32        `json:"min_nodes"`
-	Members        []CloneMember `json:"members"`
-	MembersOmitted int           `json:"members_omitted,omitempty"`
-}
+// CloneMember and CloneGroup are declared in structural.go and shared with
+// the multi-query Clones adapter.
 
 // DiagnosticsCloneGroups is the budgeted Response<CloneGroup> inside DiagnosticsClones.
 type DiagnosticsCloneGroups struct {
@@ -1039,29 +1071,8 @@ type DiagnosticsClones struct {
 	UnsignedSymbols int                    `json:"unsigned_symbols"`
 }
 
-// GodNode is a heavily-connected hub in the symbol graph.
-type GodNode struct {
-	ID     string `json:"id"`
-	Path   string `json:"path"`
-	Name   string `json:"name"`
-	Degree uint32 `json:"degree"`
-	FanIn  uint32 `json:"fan_in"`
-	FanOut uint32 `json:"fan_out"`
-}
-
-// ImportCycle is one strongly-connected component of the file import graph.
-type ImportCycle struct {
-	Nodes  []string `json:"nodes"`
-	Length int      `json:"length"`
-}
-
-// Hotspot is a churn x coupling hotspot file.
-type Hotspot struct {
-	Path  string  `json:"path"`
-	Churn uint32  `json:"churn"`
-	FanIn uint32  `json:"fan_in"`
-	Score float64 `json:"score"`
-}
+// GodNode, ImportCycle and Hotspot are declared in structural.go and shared
+// with the manifest graph_intel adapter.
 
 // DiagnosticsGraphIntel is the graph_intel section of the unified Diagnostics envelope.
 type DiagnosticsGraphIntel struct {
@@ -1340,21 +1351,6 @@ func runQuery[T any, W any](ctx context.Context, c *Client,
 		if incomplete != "" {
 			result.Degraded = append(result.Degraded,
 				"devmap says the answer is partial: "+incomplete)
-		}
-	}
-	if d, ok := any(wire).(deadAnnotated); ok {
-		clusters, truncated, incomplete, excluded := d.deadMetadata()
-		result.DeadClusters = clusters
-		result.DeadClustersTruncated = truncated
-		result.DeadClustersIncomplete = incomplete
-		result.Excluded = excluded
-		if incomplete != "" {
-			result.Degraded = append(result.Degraded,
-				"devmap says dead clusters are incomplete: "+incomplete)
-		}
-		if truncated > 0 {
-			result.Degraded = append(result.Degraded,
-				fmt.Sprintf("%d dead cluster(s) were truncated by the producer cap", truncated))
 		}
 	}
 

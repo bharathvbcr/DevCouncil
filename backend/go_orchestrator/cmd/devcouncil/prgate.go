@@ -265,17 +265,20 @@ Exit codes:
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast + breaking-check + diff-check + preview + shape-check on mergeBase..headSHA.
+	// Run DevMap build (if requested) + blast + breaking-check + diff-check + preview + shape-check on mergeBase..headSHA,
+	// plus advisory multi-query structural diagnostics scoped to changed files.
 	var (
-		blast         *devmap.Blast
-		blastErr      error
-		diffCheck     *devmap.DiffCheck
-		diffCheckErr  error
-		previews      []prgate.PreviewCheckResult
-		shapeCheck    *devmap.ShapeCheckReport
-		shapeCheckErr error
-		breaking      *devmap.BreakingCheckReport
-		breakingErr   error
+		blast            *devmap.Blast
+		blastErr         error
+		diffCheck        *devmap.DiffCheck
+		diffCheckErr     error
+		previews         []prgate.PreviewCheckResult
+		shapeCheck       *devmap.ShapeCheckReport
+		shapeCheckErr    error
+		breaking         *devmap.BreakingCheckReport
+		breakingErr      error
+		structuralGaps   []verify.Gap
+		structuralReport *verify.StructuralReport
 	)
 	var (
 		diag    *devmap.Diagnostics
@@ -316,6 +319,13 @@ Exit codes:
 				previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
 				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
 			}
+			if blastErr == nil && len(rangeRes.ChangedFiles) > 0 {
+				gaps, srep := verify.EvaluateStructural(ctx, dm, "", rangeRes.ChangedFiles, verify.StructuralOptions{
+					Advisory: true,
+				})
+				structuralGaps = gaps
+				structuralReport = &srep
+			}
 		}
 	}
 
@@ -339,6 +349,8 @@ Exit codes:
 		DiagnosticsErr: diagErr,
 		Breaking:       breaking,
 		BreakingErr:    breakingErr,
+		StructuralGaps: structuralGaps,
+		Structural:     structuralReport,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
