@@ -56,6 +56,9 @@ type EvalInput struct {
 	Range        verify.RangeResult
 	Blast        *devmap.Blast
 	BlastErr     error
+	// AccessProvenance holds optional advisory access-provenance counts from
+	// the isolated CLI adapter. Nil when not collected.
+	AccessProvenance *AccessProvenanceSummary
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }
@@ -128,6 +131,9 @@ type SummaryCounts struct {
 	SensitivePaths   int `json:"sensitive_paths"`
 	DependencyPaths  int `json:"dependency_paths"`
 	AffectedTests    int `json:"affected_tests"`
+	MutatingSeeds    int `json:"mutating_seeds,omitempty"`
+	ReadOnlySeeds    int `json:"readonly_seeds,omitempty"`
+	UnrecordedSites  int `json:"unrecorded_sites,omitempty"`
 }
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.

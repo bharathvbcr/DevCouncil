@@ -130,6 +130,12 @@ func RenderMarkdown(r Report) string {
 	fmt.Fprintf(&b, "| Degraded checks | %d |\n", r.Summary.Degraded)
 	fmt.Fprintf(&b, "| Sensitive config/workflow paths | %d |\n", r.Summary.SensitivePaths)
 	fmt.Fprintf(&b, "| Affected test files (DevMap) | %d |\n", r.Summary.AffectedTests)
+	if r.Summary.MutatingSeeds > 0 {
+		fmt.Fprintf(&b, "| Mutating seeds (advisory) | %d |\n", r.Summary.MutatingSeeds)
+	}
+	if r.Summary.UnrecordedSites > 0 {
+		fmt.Fprintf(&b, "| Unrecorded access sites (advisory) | %d |\n", r.Summary.UnrecordedSites)
+	}
 
 	if len(r.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")
