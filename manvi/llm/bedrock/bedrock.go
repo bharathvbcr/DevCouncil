@@ -291,6 +291,17 @@ func (a *Adapter) PriceOf(model string) (budget.Prices, bool) {
 // including retries, passes through transport.Client's admission gate.
 func (*Adapter) AttemptGateSupported() bool { return true }
 
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. 500 and 504
+// are excluded because they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 429, 503:
+		return true
+	}
+	return false
+}
+
 // AppliedMaxTokens answers budget.MaxTokensReporter with the exact max_tokens
 // bound Stream sends for req.
 func (a *Adapter) AppliedMaxTokens(req llm.Request) int {
@@ -603,6 +614,7 @@ type eventStream struct {
 	toolCalls    map[int]*pendingToolCall
 	toolOrder    []int
 	usage        llm.Usage
+	promptSeen   bool
 	stopReason   llm.StopReason
 	done         bool
 	err          error
@@ -699,6 +711,7 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 		if ev.Message.Usage.CacheCreationInputTokens > 0 {
 			s.usage.CacheWriteTokens = ev.Message.Usage.CacheCreationInputTokens
 		}
+		s.promptSeen = s.usage.InputTokens+s.usage.CacheReadTokens+s.usage.CacheWriteTokens > 0
 	case "content_block_start":
 		if ev.ContentBlock.Type == "tool_use" {
 			tc := &pendingToolCall{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
@@ -799,10 +812,6 @@ func (s *eventStream) Response() (llm.Response, error) {
 			reason = llm.StopEndTurn
 		}
 	}
-	// Anthropic's wire input_tokens counts only uncached input tokens, while
-	// llm.Usage.InputTokens is the whole prompt (matching anthropic.wholePrompt).
-	usage := s.usage
-	usage.InputTokens += usage.CacheReadTokens + usage.CacheWriteTokens
 	return llm.Response{
 		Message: llm.Message{
 			Role:    llm.RoleAssistant,
@@ -813,9 +822,25 @@ func (s *eventStream) Response() (llm.Response, error) {
 			},
 		},
 		StopReason:       reason,
-		Usage:            usage,
+		Usage:            wholePrompt(s.usage),
 		MaxTokensApplied: s.maxTokensApplied,
 	}, nil
+}
+
+// UsageSoFar reports the usage seen so far, answering budget.UsageReporter.
+// The prompt counts are final once message_start has arrived; the output
+// count is whatever the stream reached, and a caller bounding a cut-short
+// attempt must not treat it as final.
+func (s *eventStream) UsageSoFar() (llm.Usage, bool) {
+	return wholePrompt(s.usage), s.promptSeen
+}
+
+// wholePrompt restates usage in llm.Usage's terms. Anthropic's wire
+// input_tokens counts only uncached input tokens, while llm.Usage.InputTokens
+// is the whole prompt (matching anthropic.wholePrompt).
+func wholePrompt(u llm.Usage) llm.Usage {
+	u.InputTokens += u.CacheReadTokens + u.CacheWriteTokens
+	return u
 }
 
 func (s *eventStream) Close() error {

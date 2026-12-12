@@ -303,9 +303,10 @@ func toWireTokenUsage(provider string, u llm.Usage) wireTokenUsage {
 		uncached = 0
 	}
 	out := u.OutputTokens
-	// Anthropic's output_tokens already includes reasoning tokens; other
-	// providers report reasoning separately.
-	if !strings.EqualFold(provider, "anthropic") && u.ReasoningTokens > 0 {
+	// Anthropic, Bedrock, and Labs VM report output_tokens with reasoning
+	// tokens already included (ReasoningInOutput: true); other providers
+	// report reasoning separately.
+	if !reasoningIncludedInOutput(provider) && u.ReasoningTokens > 0 {
 		out += u.ReasoningTokens
 	}
 	return wireTokenUsage{
@@ -315,6 +316,15 @@ func toWireTokenUsage(provider string, u llm.Usage) wireTokenUsage {
 		CacheCreation:     int64(u.CacheWriteTokens),
 		Reasoning:         int64(u.ReasoningTokens),
 		WebSearchRequests: int64(u.WebSearchRequests),
+	}
+}
+
+func reasoningIncludedInOutput(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "anthropic", "bedrock", "labs-vm":
+		return true
+	default:
+		return false
 	}
 }
 
