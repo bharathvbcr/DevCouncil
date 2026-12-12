@@ -790,3 +790,50 @@ func TestAGoSelectionThatIsEveryTestedPackageCollapsesToEverything(t *testing.T)
 	}}
 	wantCollapsed(t, BuildPlan(in), "go")
 }
+
+func TestPlanNoticesSurfaceStructuredWalkIncompletenessReasons(t *testing.T) {
+	depth, reached, found := 3, 25, 2
+	in := inputs(
+		withChanged("rust/ca/src/lib.rs"),
+		withSeed("rust/ca/src/lib.rs", "price"),
+		withTests("rust/ca/src/lib.rs"),
+		func(b *devmap.Blast) {
+			b.Unavailable = append(b.Unavailable,
+				devmap.BlastUnavailable{
+					Kind:    "impact_incomplete",
+					Depth:   &depth,
+					Reached: &reached,
+					Reasons: []string{"depth_capped", "coverage_gap"},
+					Raw:     []byte(`{"kind":"impact_incomplete","depth":3,"reached":25,"reasons":["depth_capped","coverage_gap"]}`),
+				},
+				devmap.BlastUnavailable{
+					Kind:    "affected_tests_incomplete",
+					Found:   &found,
+					Reasons: []string{"unmatched_targets"},
+					Raw:     []byte(`{"kind":"affected_tests_incomplete","found":2,"reasons":["unmatched_targets"]}`),
+				},
+			)
+		},
+	)
+	p := BuildPlan(in)
+	joined := strings.Join(p.Notices, "\n")
+	for _, want := range []string{
+		"blast impact_incomplete (reasons=depth_capped,coverage_gap depth=3 reached=25)",
+		"blast affected_tests_incomplete (reasons=unmatched_targets found=2)",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("notices %q do not contain %q", joined, want)
+		}
+	}
+}
+
+func TestPlanRefusesNegativeBlastDepth(t *testing.T) {
+	var out, errs bytes.Buffer
+	code := run(context.Background(), []string{"plan", "--blast-depth", "-1", "--out", filepath.Join(t.TempDir(), "plan.json")}, &out, &errs)
+	if code != 2 {
+		t.Errorf("exit %d, want 2 (stderr=%q)", code, errs.String())
+	}
+	if !strings.Contains(errs.String(), "--blast-depth") {
+		t.Errorf("stderr %q does not mention --blast-depth", errs.String())
+	}
+}

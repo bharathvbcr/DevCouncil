@@ -187,3 +187,51 @@ func TestClientBlastFailsRatherThanReturningAnEmptyAnswer(t *testing.T) {
 		t.Error("unparseable output was accepted")
 	}
 }
+
+func TestBlastDecodesEnrichedAndLegacyIncompleteReasons(t *testing.T) {
+	enriched := `[
+		{"kind": "impact_incomplete", "depth": 3, "reached": 42, "reasons": ["depth_capped", "coverage_gap"], "details": ["stopped at depth 3"]},
+		{"kind": "affected_tests_incomplete", "found": 2, "reasons": ["depth_capped"]}
+	]`
+	b, err := DecodeBlast([]byte(blastDoc(enriched, "[]")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Unavailable) != 2 {
+		t.Fatalf("unavailable = %+v", b.Unavailable)
+	}
+	imp := b.Unavailable[0]
+	if imp.Kind != "impact_incomplete" || *imp.Depth != 3 || *imp.Reached != 42 ||
+		len(imp.Reasons) != 2 || imp.Reasons[0] != "depth_capped" || imp.Reasons[1] != "coverage_gap" ||
+		len(imp.Details) != 1 || imp.Details[0] != "stopped at depth 3" {
+		t.Errorf("impact_incomplete = %+v", imp)
+	}
+	tests := b.Unavailable[1]
+	if tests.Kind != "affected_tests_incomplete" || tests.Found == nil || *tests.Found != 2 ||
+		len(tests.Reasons) != 1 || tests.Reasons[0] != "depth_capped" {
+		t.Errorf("affected_tests_incomplete = %+v", tests)
+	}
+
+	// Legacy JSON without reasons/details still decodes cleanly.
+	legacy, err := DecodeBlast([]byte(blastDoc(`[{"kind": "impact_incomplete", "depth": 3, "reached": 10}, {"kind": "affected_tests_incomplete", "found": 1}]`, "[]")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legacy.Unavailable[0].Reasons) != 0 || len(legacy.Unavailable[1].Reasons) != 0 {
+		t.Errorf("legacy unavailable should have empty reasons: %+v", legacy.Unavailable)
+	}
+}
+
+func TestClientBlastWithDepthValidatesAndPassesDepth(t *testing.T) {
+	c := fake(t, map[string]string{"blast": blastDoc(limitIncomplete, "[]")})
+	if _, err := c.BlastWithDepth(context.Background(), "HEAD~1", -1); err == nil {
+		t.Error("BlastWithDepth with negative depth should fail")
+	}
+	b, err := c.BlastWithDepth(context.Background(), "HEAD~1", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Unavailable[0].Kind != "impact_incomplete" {
+		t.Errorf("blast = %+v", b)
+	}
+}

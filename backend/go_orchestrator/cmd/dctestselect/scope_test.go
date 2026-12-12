@@ -90,3 +90,40 @@ func TestScopeRefusesStrayArgumentsWithExitTwo(t *testing.T) {
 		t.Errorf("exit %d, want 2", code)
 	}
 }
+
+func TestScopeFailsClosedAndNamesEveryStructuredIncompletenessReason(t *testing.T) {
+	dir := t.TempDir()
+	sel := Selected{Command: helper("ok"), Units: []Unit{{Kind: "go", Pkg: "p"}}}
+	reasons := []string{
+		"depth_capped",
+		"node_capped",
+		"token_budget",
+		"unmatched_targets",
+		"coverage_gap",
+		"resolution_unavailable",
+	}
+	for _, kind := range []string{"impact_incomplete", "affected_tests_incomplete"} {
+		for _, reason := range reasons {
+			name := kind + "-" + reason
+			raw := json.RawMessage(`{"kind":"` + kind + `","depth":3,"reached":10,"found":1,"reasons":["` + reason + `"]}`)
+			p := Plan{
+				Schema:   planSchema,
+				Blast:    &BlastSummary{Complete: false, Unavailable: []json.RawMessage{raw}},
+				Selected: []Selected{sel},
+				Full:     []Command{helper("ok")},
+			}
+			planPath := filepath.Join(dir, name+".json")
+			if err := writeAtomic(planPath, p); err != nil {
+				t.Fatal(err)
+			}
+			var out, errs bytes.Buffer
+			code := run(context.Background(), []string{"scope", "--plan", planPath}, &out, &errs)
+			if code != 1 {
+				t.Errorf("%s: exit %d, want 1 (stdout=%q stderr=%q)", name, code, out.String(), errs.String())
+			}
+			if !strings.Contains(out.String(), kind) || !strings.Contains(out.String(), reason) {
+				t.Errorf("%s: stdout %q must name both %q and %q", name, out.String(), kind, reason)
+			}
+		}
+	}
+}

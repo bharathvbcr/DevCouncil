@@ -468,11 +468,17 @@ func hasKind(us []devmap.BlastUnavailable, kind string) bool {
 
 func describeLimit(u devmap.BlastUnavailable) string {
 	var parts []string
+	if len(u.Reasons) > 0 {
+		parts = append(parts, "reasons="+strings.Join(u.Reasons, ","))
+	}
 	if u.Depth != nil {
 		parts = append(parts, fmt.Sprintf("depth=%d", *u.Depth))
 	}
 	if u.Reached != nil {
 		parts = append(parts, fmt.Sprintf("reached=%d", *u.Reached))
+	}
+	if u.Found != nil {
+		parts = append(parts, fmt.Sprintf("found=%d", *u.Found))
 	}
 	if len(parts) == 0 {
 		return string(u.Raw)

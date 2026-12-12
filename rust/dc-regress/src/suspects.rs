@@ -136,10 +136,10 @@ pub fn suspects_bounded<G: CodeGraph>(
     //    qualified name, keeping the *shortest* distance — a symbol reachable
     //    from two targets is as close as its closest route.
     let mut cone: BTreeMap<String, (String, u32)> = BTreeMap::new();
-    let mut cone_incomplete = false;
+    let mut cone_status = crate::WalkStatus::complete();
     for target in &targets {
-        let (entries, incomplete) = graph.cone(target, depth);
-        cone_incomplete |= incomplete;
+        let (entries, status) = graph.cone(target, depth);
+        cone_status.merge(status);
         for entry in entries {
             cone.entry(entry.qualified_name)
                 .and_modify(|held| {
@@ -163,10 +163,12 @@ pub fn suspects_bounded<G: CodeGraph>(
             }],
         );
     }
-    if cone_incomplete {
+    if cone_status.is_incomplete() {
         unavailable.push(Unavailable::ConeIncomplete {
             depth,
             reached: cone.len(),
+            reasons: cone_status.reasons,
+            details: cone_status.details,
         });
     }
     let cone_size = cone.len();

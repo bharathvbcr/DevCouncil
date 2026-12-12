@@ -124,6 +124,8 @@ type Options struct {
 	Excludes []string
 	RustDir  string
 	GoDir    string
+	// BlastDepth is passed to `devmap blast --depth` when > 0 (0 uses devmap's default).
+	BlastDepth int
 	// Timeout bounds each question the plan asks, the devmap blast included.
 	Timeout time.Duration
 }
@@ -486,7 +488,7 @@ func gather(ctx context.Context, run Runner, o Options, readFile func(string) ([
 		in.GitChanged, in.GitErr = gitChanged(ctx, run, o.Repo, in.Base, in.Head)
 		client := devmap.New(o.Devmap, o.Repo)
 		client.Timeout = o.Timeout
-		in.Blast, in.BlastErr = client.Blast(ctx, in.Base)
+		in.Blast, in.BlastErr = client.BlastWithDepth(ctx, in.Base, o.BlastDepth)
 	}
 	in.Rust, in.RustErr = loadRust(ctx, run, o.Repo, o.RustDir)
 	in.Go, in.GoErr = loadGo(ctx, run, o.Repo, o.GoDir)

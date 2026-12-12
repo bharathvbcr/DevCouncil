@@ -100,6 +100,14 @@ type BlastUnavailable struct {
 	// stopped at and the symbols it had reached.
 	Depth   *int
 	Reached *int
+	// Found is set for affected_tests_incomplete: how many test files were found.
+	Found *int
+	// Reasons are the structured walk incompleteness causes (e.g. depth_capped,
+	// node_capped, token_budget, unmatched_targets, coverage_gap,
+	// resolution_unavailable), omitted by older devmap binaries.
+	Reasons []string
+	// Details are optional human-readable diagnostics from the graph walk.
+	Details []string
 	// Lines and Ranges are set for change_unattributed.
 	Lines  *uint64
 	Ranges *int
@@ -193,17 +201,21 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 	}
 	for i, entry := range *w.Unavailable {
 		var u struct {
-			Kind    string  `json:"kind"`
-			Depth   *int    `json:"depth"`
-			Reached *int    `json:"reached"`
-			Lines   *uint64 `json:"lines"`
-			Ranges  *int    `json:"ranges"`
+			Kind    string   `json:"kind"`
+			Depth   *int     `json:"depth"`
+			Reached *int     `json:"reached"`
+			Found   *int     `json:"found"`
+			Reasons []string `json:"reasons"`
+			Details []string `json:"details"`
+			Lines   *uint64  `json:"lines"`
+			Ranges  *int     `json:"ranges"`
 		}
 		if err := json.Unmarshal(entry, &u); err != nil || u.Kind == "" {
 			return nil, fmt.Errorf("devmap blast unavailable[%d] carries no kind: %s", i, entry)
 		}
 		b.Unavailable = append(b.Unavailable, BlastUnavailable{
-			Kind: u.Kind, Depth: u.Depth, Reached: u.Reached, Lines: u.Lines, Ranges: u.Ranges, Raw: entry,
+			Kind: u.Kind, Depth: u.Depth, Reached: u.Reached, Found: u.Found,
+			Reasons: u.Reasons, Details: u.Details, Lines: u.Lines, Ranges: u.Ranges, Raw: entry,
 		})
 	}
 	return b, nil
@@ -254,10 +266,23 @@ func (b *Blast) Head() string {
 // flag, because it arrives from CI context and a value of `-x` would otherwise
 // be parsed by clap as an option and answer for a different question.
 func (c *Client) Blast(ctx context.Context, since string) (*Blast, error) {
+	return c.BlastWithDepth(ctx, since, 0)
+}
+
+// BlastWithDepth runs `devmap blast --since <since>` with an optional explicit
+// inbound walk depth (`--depth=<depth>` when depth > 0; 0 uses devmap's default).
+func (c *Client) BlastWithDepth(ctx context.Context, since string, depth int) (*Blast, error) {
 	if since == "" || strings.HasPrefix(since, "-") || strings.ContainsAny(since, "\x00\r\n") {
 		return nil, fmt.Errorf("blast --since needs a revision, got %q", since)
 	}
-	out, err := c.invoke(ctx, c.Timeout, nil, "blast", "--since="+since)
+	if depth < 0 {
+		return nil, fmt.Errorf("blast --depth must be non-negative, got %d", depth)
+	}
+	args := []string{"blast", "--since=" + since}
+	if depth > 0 {
+		args = append(args, fmt.Sprintf("--depth=%d", depth))
+	}
+	out, err := c.invoke(ctx, c.Timeout, nil, args...)
 	if err != nil {
 		return nil, err
 	}

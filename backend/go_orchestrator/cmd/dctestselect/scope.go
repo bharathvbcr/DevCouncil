@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // scopeCmd answers one question for a run that may leave the full suite out (a
@@ -49,13 +50,17 @@ func scopeCmd(args []string, stdout io.Writer) (int, error) {
 	}
 	for _, raw := range plan.Blast.Unavailable {
 		var u struct {
-			Kind string `json:"kind"`
+			Kind    string   `json:"kind"`
+			Reasons []string `json:"reasons"`
 		}
 		if err := jsonv2.Unmarshal(raw, &u); err != nil {
 			return full("a blast limit could not be read (" + err.Error() + ")")
 		}
 		switch u.Kind {
 		case "impact_incomplete", "affected_tests_incomplete":
+			if len(u.Reasons) > 0 {
+				return full(fmt.Sprintf("the blast walk was incomplete (%s: %s), so the selection is a lower bound", u.Kind, strings.Join(u.Reasons, ", ")))
+			}
 			return full("the blast stopped at its cap (" + u.Kind + "), so the selection is a lower bound")
 		}
 	}

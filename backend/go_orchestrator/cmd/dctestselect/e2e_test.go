@@ -631,3 +631,118 @@ func TestE2ETheDriverClosureFromRealCargoMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestE2EBlastDepthTurnsDepthCappedFallbackIntoCompleteSelection(t *testing.T) {
+	bin := devmapBin(t)
+	root := e2eRepo(t)
+	// Build a 4-hop chain: ca::hop0 <- ca::hop1 <- ca::hop2 <- ca::hop3 <- cb::total <- cb/tests/totals.rs.
+	put(t, root, "rust/ca/src/lib.rs", `pub fn hop0(x: i32) -> i32 {
+    x + 1
+}
+pub fn hop1(x: i32) -> i32 {
+    hop0(x)
+}
+pub fn hop2(x: i32) -> i32 {
+    hop1(x)
+}
+pub fn hop3(x: i32) -> i32 {
+    hop2(x)
+}
+pub fn price(x: i32) -> i32 {
+    hop3(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prices() {
+        assert!(price(1) > 0);
+    }
+}
+`)
+	commit(t, root, "add 4-hop chain")
+	base := sh(t, root, "git", "rev-parse", "HEAD")
+
+	// Edit only hop0 so the inbound walk must traverse > 3 hops to reach cb's test.
+	put(t, root, "rust/ca/src/lib.rs", `pub fn hop0(x: i32) -> i32 {
+    x + 2
+}
+pub fn hop1(x: i32) -> i32 {
+    hop0(x)
+}
+pub fn hop2(x: i32) -> i32 {
+    hop1(x)
+}
+pub fn hop3(x: i32) -> i32 {
+    hop2(x)
+}
+pub fn price(x: i32) -> i32 {
+    hop3(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prices() {
+        assert!(price(1) > 0);
+    }
+}
+`)
+	commit(t, root, "edit hop0")
+
+	if _, err := devmap.New(bin, root).Build(context.Background(), 5*time.Minute); err != nil {
+		t.Fatalf("devmap build: %v", err)
+	}
+
+	// Default depth (3) stops at depth_capped -> scope exits 1 and names depth_capped.
+	cappedPath := filepath.Join(t.TempDir(), "capped.json")
+	var planOut, planErr bytes.Buffer
+	if code := run(context.Background(), []string{
+		"plan", "--repo", root, "--devmap", bin, "--base", base, "--out", cappedPath,
+	}, &planOut, &planErr); code != 0 {
+		t.Fatalf("plan (default depth) exit=%d stderr=%q", code, planErr.String())
+	}
+	cappedPlan, _, err := loadPlan(cappedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cappedPlan.Blast == nil || cappedPlan.Blast.Complete {
+		t.Fatalf("default depth blast should be incomplete: %+v", cappedPlan.Blast)
+	}
+	if !strings.Contains(strings.Join(cappedPlan.Notices, "\n"), "depth_capped") {
+		t.Errorf("default depth plan notices should mention depth_capped: %v", cappedPlan.Notices)
+	}
+	var scopeOut, scopeErr bytes.Buffer
+	if code := run(context.Background(), []string{"scope", "--plan", cappedPath}, &scopeOut, &scopeErr); code != 1 {
+		t.Fatalf("scope (default depth) exit=%d, want 1 (stdout=%q stderr=%q)", code, scopeOut.String(), scopeErr.String())
+	}
+	if !strings.Contains(scopeOut.String(), "depth_capped") {
+		t.Errorf("scope stdout %q should name depth_capped", scopeOut.String())
+	}
+
+	// Raising --blast-depth to 8 lets the walk complete -> scope exits 0.
+	deepPath := filepath.Join(t.TempDir(), "deep.json")
+	planOut.Reset()
+	planErr.Reset()
+	if code := run(context.Background(), []string{
+		"plan", "--repo", root, "--devmap", bin, "--base", base, "--blast-depth", "8", "--out", deepPath,
+	}, &planOut, &planErr); code != 0 {
+		t.Fatalf("plan (--blast-depth 8) exit=%d stderr=%q", code, planErr.String())
+	}
+	deepPlan, _, err := loadPlan(deepPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deepPlan.Blast == nil || !deepPlan.Blast.Complete {
+		t.Fatalf("--blast-depth 8 blast should be complete: %+v (notices=%v)", deepPlan.Blast, deepPlan.Notices)
+	}
+	scopeOut.Reset()
+	scopeErr.Reset()
+	if code := run(context.Background(), []string{"scope", "--plan", deepPath}, &scopeOut, &scopeErr); code != 0 {
+		t.Fatalf("scope (--blast-depth 8) exit=%d, want 0 (stdout=%q stderr=%q)", code, scopeOut.String(), scopeErr.String())
+	}
+}

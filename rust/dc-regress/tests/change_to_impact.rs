@@ -113,15 +113,24 @@ impl CodeGraph for FakeGraph {
             self.basis.clone().unwrap_or(BlobIdentity::Unknown),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkStatus) {
+        (Vec::new(), dc_regress::WalkStatus::complete())
     }
-    fn impacted(&self, seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn impacted(&self, seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkStatus) {
         self.seen_seeds.borrow_mut().extend(seeds.iter().cloned());
-        (self.inbound.clone(), self.inbound_incomplete)
+        let status = if self.inbound_incomplete {
+            dc_regress::WalkStatus::incomplete(dc_regress::WalkIncompleteReason::DepthCapped)
+        } else {
+            dc_regress::WalkStatus::complete()
+        };
+        (self.inbound.clone(), status)
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (self.tests.clone(), false)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, dc_regress::WalkStatus) {
+        (self.tests.clone(), dc_regress::WalkStatus::complete())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()

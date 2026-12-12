@@ -100,6 +100,7 @@ func planCmd(ctx context.Context, args []string, stdout io.Writer) (int, error) 
 	fs.StringVar(&o.RustDir, "rust-dir", defaultRustDir, "cargo workspace, relative to the repository")
 	fs.StringVar(&o.GoDir, "go-dir", defaultGoDir, "Go module, relative to the repository")
 	fs.Var(&excludes, "exclude", "cargo package the full suite leaves out (repeatable; default: rust.yml's list)")
+	fs.IntVar(&o.BlastDepth, "blast-depth", 0, "inbound walk depth passed to devmap blast --depth (0 uses devmap's default)")
 	fs.DurationVar(&o.Timeout, "timeout", 5*time.Minute, "bound for each question the plan asks, the devmap blast included")
 	if err := fs.Parse(args); err != nil {
 		return 2, nil
@@ -114,6 +115,9 @@ func planCmd(ctx context.Context, args []string, stdout io.Writer) (int, error) 
 	o.Repo = root
 	if !gitrev.IsRefToken(o.BaseRef) {
 		return 2, fmt.Errorf("--base-ref %q is not a branch name", o.BaseRef)
+	}
+	if o.BlastDepth < 0 {
+		return 2, fmt.Errorf("--blast-depth must be non-negative, got %d", o.BlastDepth)
 	}
 	if o.Trigger == "" {
 		o.Trigger = o.Event
