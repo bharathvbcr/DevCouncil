@@ -37,12 +37,27 @@ fn is_never_dead_candidate(kind: SymbolKind) -> bool {
     )
 }
 
+/// Qualified names of symbols in `ext` that own child member symbols (e.g.
+/// JS/TS object-literal constants like `const UNREAD = { member() {} }`).
+fn member_owner_identities(ext: &Extraction) -> HashSet<&str> {
+    ext.symbols
+        .iter()
+        .filter_map(|sym| sym.parent_symbol.as_deref())
+        .collect()
+}
+
 /// Whether `sym` in `language` is excluded from dead-code reporting.
 ///
 /// Newly emitted Rust, Go, TypeScript/TSX, and Python `Field` symbols and
-/// unexported Rust, Go, and JS/TS/TSX module `Variable` symbols exist to carry
-/// field/state access provenance and are not dead-code candidates.
-fn is_excluded_dead_candidate(sym: &ExtractedSymbol, language: &str) -> bool {
+/// unexported Rust, Go, and plain JS/TS/TSX module `Variable` symbols exist to
+/// carry field/state access provenance and are not dead-code candidates.
+/// Unexported JS/TS/TSX object-literal constants that own member symbols were
+/// already extracted as `Variable` symbols and remain dead-code candidates.
+fn is_excluded_dead_candidate(
+    sym: &ExtractedSymbol,
+    language: &str,
+    member_owners: &HashSet<&str>,
+) -> bool {
     if is_never_dead_candidate(sym.kind) {
         return true;
     }
@@ -58,6 +73,11 @@ fn is_excluded_dead_candidate(sym: &ExtractedSymbol, language: &str) -> bool {
             "rust" | "go" | "typescript" | "tsx" | "javascript"
         )
     {
+        if matches!(language, "typescript" | "tsx" | "javascript")
+            && member_owners.contains(sym.qualified_name.as_str())
+        {
+            return false;
+        }
         return true;
     }
     false
@@ -3497,8 +3517,11 @@ fn symbol_exemption_index(
             HashSet::new()
         };
 
+        let member_owners = member_owner_identities(ext);
         for sym in &ext.symbols {
-            if is_excluded_dead_candidate(sym, ext.code_language()) || sym.name.starts_with('_') {
+            if is_excluded_dead_candidate(sym, ext.code_language(), &member_owners)
+                || sym.name.starts_with('_')
+            {
                 continue;
             }
             let identity = dead_symbol_identity(sym, &ext.file_path);
@@ -3961,12 +3984,15 @@ pub fn analyze_liveness_with_coverage(
             let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
             *overlaps_by_identity.entry(identity).or_default() |= overlaps;
         }
+        let member_owners = member_owner_identities(ext);
         let mut reported: HashSet<&str> = HashSet::new();
 
         for sym in &ext.symbols {
             // `starts_with("__")` was also tested here and is subsumed by the
             // single-underscore check — dead code that no mutant could kill.
-            if is_excluded_dead_candidate(sym, ext.code_language()) || sym.name.starts_with('_') {
+            if is_excluded_dead_candidate(sym, ext.code_language(), &member_owners)
+                || sym.name.starts_with('_')
+            {
                 continue; // See `is_excluded_dead_candidate`; plus underscore-private
             }
             let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);

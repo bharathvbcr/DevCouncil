@@ -121,11 +121,12 @@ fn each_filter_selects_exactly_the_namesakes_that_pass_it() {
         ("left/a.py".to_string(), "Function:record".to_string()),
         ("right/b.py".to_string(), "Function:record".to_string()),
         ("left/a.go".to_string(), "Function:record".to_string()),
+        ("right/b.go".to_string(), "Field:n".to_string()),
         ("right/b.go".to_string(), "Function:record".to_string()),
         ("right/b.go".to_string(), "Struct:record".to_string()),
     ]);
     assert_eq!(all, expect_all, "unfiltered namesakes");
-    assert_eq!(all_total, 5);
+    assert_eq!(all_total, 6);
 
     let left = filter(&["left"], &[], &[]);
     let (left_total, left_found) = names(&engine, "record", Some(&left));
