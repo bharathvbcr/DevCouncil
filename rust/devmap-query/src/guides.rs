@@ -240,10 +240,10 @@ fn subsystems(map: &Value) -> impl Iterator<Item = &Value> {
 /// Step 5, told against what this map actually holds.
 fn role_buckets_step(map: &Value) -> String {
     if role_files_established(map) {
-        "5. Use `role_files` in `subsystems` for subsystem role buckets (tests, entry, api, \
-models, services, config, docs, other). Each bucket is a capped **sample** for orientation, not \
-an inventory — `role_file_counts` carries the real per-role total, and `files` is the complete \
-list."
+        "5. Use `role_files` in `subsystems` for subsystem role buckets (tests, migrations, \
+entry, api, ui, models, services, core, config, docs, scripts, database, other). Each bucket is \
+a capped **sample** for orientation, not an inventory — `role_file_counts` carries the real \
+per-role total, and `files` is the complete list."
             .to_string()
     } else {
         "5. `role_files` in `subsystems` was NOT computed by the writer that produced this map \
