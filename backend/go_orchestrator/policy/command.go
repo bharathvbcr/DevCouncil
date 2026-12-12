@@ -1155,24 +1155,24 @@ func liveSubstitutionsAt(runes []rune, depth int) ([]string, error) {
 func scanParenSpan(runes []rune, open int) (string, int, error) {
 	depth := 0
 	quote := rune(0)
-	for j := open; j < len(runes); j++ {
-		r := runes[j]
-		switch {
-		case quote == '\'' && r == '\'':
-			quote = 0
-		case quote == '"' && r == '"':
-			quote = 0
-		case quote != 0:
-		case r == '\'' || r == '"':
-			quote = r
-		case r == '(':
-			depth++
-		case r == ')':
-			depth--
-			if depth == 0 {
-				return string(runes[open+1 : j]), j + 1, nil
+	for j := open; j < len(runes); {
+		if next, nq, handled := shellQuoteStep(runes, j, quote); handled {
+			quote = nq
+			j = next
+			continue
+		}
+		if quote == 0 {
+			switch runes[j] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					return string(runes[open+1 : j]), j + 1, nil
+				}
 			}
 		}
+		j++
 	}
 	return "", 0, fmt.Errorf("unterminated $( substitution")
 }
@@ -1222,29 +1222,29 @@ func scanBacktickSpan(runes []rune, open int) (string, int, error) {
 func scanArithmetic(runes []rune, start int) (string, int, bool) {
 	depth := 0
 	quote := rune(0)
-	for j := start; j < len(runes); j++ {
-		r := runes[j]
-		switch {
-		case quote == '\'' && r == '\'':
-			quote = 0
-		case quote == '"' && r == '"':
-			quote = 0
-		case quote != 0:
-		case r == '\'' || r == '"':
-			quote = r
-		case r == '(':
-			depth++
-		case r == ')':
-			depth--
-			if depth == 0 {
-				// start+3 steps over `$((`; j-1 is the first of the two
-				// closing parentheses. `$(())` has no inner text at all.
-				if j-1 <= start+3 {
-					return "", j + 1, true
+	for j := start; j < len(runes); {
+		if next, nq, handled := shellQuoteStep(runes, j, quote); handled {
+			quote = nq
+			j = next
+			continue
+		}
+		if quote == 0 {
+			switch runes[j] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					// start+3 steps over `$((`; j-1 is the first of the two
+					// closing parentheses. `$(())` has no inner text at all.
+					if j-1 <= start+3 {
+						return "", j + 1, true
+					}
+					return string(runes[start+3 : j-1]), j + 1, true
 				}
-				return string(runes[start+3 : j-1]), j + 1, true
 			}
 		}
+		j++
 	}
 	return "", 0, false
 }
@@ -1443,7 +1443,7 @@ func scanShellWords(command string) []shellWordSpan {
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
 		switch {
-		case quote != '\'' && r == '\\' && i+1 < len(runes) && runes[i+1] == '\n':
+		case quote != '\'' && quote != ansiCQuote && r == '\\' && i+1 < len(runes) && runes[i+1] == '\n':
 			// Line continuation: both characters vanish.
 			i++
 		case quote == 0 && r == '\\' && i+1 < len(runes):
@@ -1454,15 +1454,36 @@ func scanShellWords(command string) []shellWordSpan {
 			cur.WriteRune(runes[i+1])
 			i++
 			started = true
-		case quote == 0 && (r == '\'' || r == '"'):
-			if i > 0 && runes[i-1] == '$' && started {
-				ansiC = true
+		case quote == 0 && r == '$' && i+1 < len(runes) && (runes[i+1] == '\'' || runes[i+1] == '"'):
+			expands = true
+			bareExpands = true
+			ansiC = true
+			anyQuoted = true
+			raw.WriteRune(r)
+			raw.WriteRune(runes[i+1])
+			cur.WriteRune(r)
+			if runes[i+1] == '\'' {
+				quote = ansiCQuote
+			} else {
+				quote = '"'
 			}
+			started = true
+			i++
+		case quote == 0 && (r == '\'' || r == '"'):
 			quotedHead = quotedHead || !started
 			anyQuoted = true
 			raw.WriteRune(r)
 			quote = r
 			started = true
+		case quote == ansiCQuote && r == '\\' && i+1 < len(runes):
+			raw.WriteRune(r)
+			raw.WriteRune(runes[i+1])
+			cur.WriteRune(r)
+			cur.WriteRune(runes[i+1])
+			i++
+		case quote == ansiCQuote && r == '\'':
+			raw.WriteRune(r)
+			quote = 0
 		case quote != 0 && r == quote:
 			raw.WriteRune(r)
 			quote = 0
@@ -1544,6 +1565,27 @@ func shellDequote(s string) string {
 				b.WriteRune(runes[i+1])
 				i++
 			}
+		case '$':
+			if i+1 < len(runes) && runes[i+1] == '\'' {
+				j := i + 2
+				for ; j < len(runes); j++ {
+					if runes[j] == '\\' && j+1 < len(runes) {
+						b.WriteRune(runes[j+1])
+						j++
+						continue
+					}
+					if runes[j] == '\'' {
+						break
+					}
+					b.WriteRune(runes[j])
+				}
+				if j >= len(runes) {
+					return b.String()
+				}
+				i = j
+				continue
+			}
+			b.WriteRune(r)
 		case '\'':
 			// Scan for the closing quote in rune space. IndexRune on a
 			// re-encoded substring returns a BYTE offset, and mixing the two
