@@ -37,6 +37,7 @@ pub mod model;
 pub mod overlay;
 mod page;
 pub mod params;
+pub mod path_norm;
 pub mod query_match;
 pub mod recovery;
 pub mod rung;
@@ -81,12 +82,15 @@ pub use code_graph::{
 };
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{
-    budget_take, clone_group_tokens, clone_path_scope, graph_core_for_store,
-    graph_core_for_store_cancellable, is_test_path, link_candidates, parse_clone_granularity,
-    parse_clone_kind, resolved_edge_from_stored, traversal_starts, traversed_resolution_edges,
-    workspace_search, CloneQueryOptions, InvalidParameter, PathOutsideRepoRoot, QueryEngine,
-    StoreQueryEngine, BYTES_PER_TOKEN, EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH,
-    MAX_NEIGHBOR_TARGETS, MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
+    budget_take, clone_group_tokens, clone_path_scope, god_file_tokens, god_node_tokens,
+    graph_core_for_stacked, graph_core_for_stacked_cancellable, graph_core_for_store,
+    graph_core_for_store_cancellable, hotspot_tokens, import_cycle_tokens, is_test_path,
+    link_candidates, oversized_symbol_tokens, parse_clone_granularity, parse_clone_kind,
+    parse_graph_intel_kind, resolved_edge_from_stored, traversal_starts,
+    traversed_resolution_edges, workspace_search, CloneQueryOptions, InvalidParameter,
+    PathOutsideRepoRoot, QueryEngine, StoreQueryEngine, BYTES_PER_TOKEN,
+    EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_NEIGHBOR_TARGETS, MAX_TOKEN_BUDGET,
+    MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
@@ -119,9 +123,10 @@ pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnap
 pub use stacked::{
     base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
     legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,
-    refuse_legacy_base_store_ref, seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest,
-    FileRecord, GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport,
-    SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+    query_semantic_conflicts, refuse_legacy_base_store_ref,
+    seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest, FileRecord, GcBasesReport,
+    StackLease, StackedStatus, StackedStore, StackedSyncReport, SyncTarget,
+    DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
 };
 pub use workspace_index::{
     sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
@@ -129,7 +134,12 @@ pub use workspace_index::{
 };
 
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
-pub use overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
+pub use overlay::{
+    compare_dirty_bitmaps_with_csr, parse_old_side_ranges, resolve_hunk_touched_symbols,
+    CsrDigestLookup, OldLineRange, OldSideHunk, OverlayEdge, RoaringBitmap,
+    SemanticConflictsReport, SemanticSymbolLink, SemanticSymbolRef, WorktreeOverlay,
+    DEFAULT_SEMANTIC_CONFLICTS_LIMIT, MAX_SEMANTIC_CONFLICTS_LIMIT,
+};
 pub use params::{
     DEFAULT_EXPLORE_LIMIT, DEFAULT_MIN_CONFIDENCE, DEFAULT_TOKEN_BUDGET, DEFAULT_WALK_DEPTH,
     MAX_EXPLORE_LIMIT, MAX_LISTED_ALTERNATIVES, NEIGHBOR_FAN_OUT_MULTIPLIER, RUNG_LABELS,

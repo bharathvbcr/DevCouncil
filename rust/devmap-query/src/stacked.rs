@@ -3622,6 +3622,38 @@ impl StackedStore {
         Ok(candidates)
     }
 
+    pub fn latest_symbol_sizes(&self) -> Result<(Vec<devmap_analyze::SymbolSizeRecord>, usize)> {
+        let (mut records, unrecognized) = self.base.latest_symbol_sizes()?;
+        if !self.has_delta_changes() {
+            return Ok((records, unrecognized));
+        }
+        records.retain(|rec| {
+            let p = Path::new(&rec.file_path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self.overlay.is_symbol_tombstoned(&rec.qualified_name)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            if let Some(ext) = self.overlay.added_extractions.get(path) {
+                for sym in &ext.symbols {
+                    records.push(devmap_analyze::SymbolSizeRecord {
+                        file_path: path.clone(),
+                        symbol_name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        kind: sym.kind,
+                        span_start: sym.span.start_byte,
+                        span_end: sym.span.end_byte,
+                        is_exported: sym.is_exported,
+                        body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                    });
+                }
+            }
+        }
+        Ok((records, unrecognized))
+    }
+
     pub fn search_literals(
         &self,
         query: &str,
@@ -5972,6 +6004,347 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
 fn sha256_str_hex(text: &str) -> String {
     use sha2::{Digest, Sha256};
     crate::digest::hex(&Sha256::digest(text.as_bytes()))
+}
+
+const MAX_CONFLICT_DELTA_FILES: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictDeltaKind {
+    Modified,
+    Deleted,
+}
+
+fn run_git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to spawn git {args:?} in {}", dir.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "git {:?} failed (status {}): {}",
+            args,
+            output.status,
+            stderr.trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+fn parse_nul_name_status(stdout: &[u8]) -> Vec<(String, ConflictDeltaKind)> {
+    let mut out = Vec::new();
+    let mut iter = stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(status_raw) = iter.next() {
+        let Ok(status) = std::str::from_utf8(status_raw) else {
+            continue;
+        };
+        let code = status.as_bytes().first().copied().unwrap_or(b'M');
+        if code == b'R' || code == b'C' {
+            let Some(old_raw) = iter.next() else { break };
+            let Some(new_raw) = iter.next() else { break };
+            if code == b'R' {
+                if let Ok(old_path) = std::str::from_utf8(old_raw) {
+                    out.push((old_path.to_string(), ConflictDeltaKind::Deleted));
+                }
+            }
+            if let Ok(new_path) = std::str::from_utf8(new_raw) {
+                out.push((new_path.to_string(), ConflictDeltaKind::Modified));
+            }
+        } else {
+            let Some(path_raw) = iter.next() else { break };
+            if let Ok(path) = std::str::from_utf8(path_raw) {
+                let kind = if code == b'D' {
+                    ConflictDeltaKind::Deleted
+                } else {
+                    ConflictDeltaKind::Modified
+                };
+                out.push((path.to_string(), kind));
+            }
+        }
+    }
+    out
+}
+
+fn candidate_names_for_stored_symbol(rel_path: &str, row: &StoredSymbol) -> Vec<String> {
+    let mut names = Vec::with_capacity(3);
+    if !row.qualified_name.is_empty() {
+        names.push(row.qualified_name.clone());
+    }
+    if row.name != row.qualified_name && !row.name.is_empty() {
+        names.push(row.name.clone());
+    }
+    let prefix = format!("{rel_path}::");
+    let scoped = if row.name.starts_with(&prefix) {
+        row.name.clone()
+    } else {
+        format!("{rel_path}::{}", row.name)
+    };
+    if !names.contains(&scoped) {
+        names.push(scoped);
+    }
+    names
+}
+
+fn insert_file_wide_nodes(
+    lookup: &crate::overlay::CsrDigestLookup,
+    rel_path: &str,
+    rows: &[StoredSymbol],
+    dirty: &mut RoaringBitmap,
+    node_symbols: &mut HashMap<u32, crate::overlay::SemanticSymbolRef>,
+) {
+    let mut all_names = Vec::with_capacity(rows.len() * 3);
+    for row in rows {
+        if row.kind.eq_ignore_ascii_case("file") {
+            continue;
+        }
+        let candidates = candidate_names_for_stored_symbol(rel_path, row);
+        let sym_ref = crate::overlay::SemanticSymbolRef {
+            file_path: rel_path.to_string(),
+            qualified_name: if row.qualified_name.is_empty() {
+                row.name.clone()
+            } else {
+                row.qualified_name.clone()
+            },
+        };
+        for nid in lookup.matching_nodes(rel_path, &candidates) {
+            node_symbols.entry(nid).or_insert_with(|| sym_ref.clone());
+        }
+        all_names.extend(candidates);
+    }
+    for nid in lookup.matching_nodes_file_wide(rel_path, &all_names) {
+        dirty.insert(nid);
+        node_symbols
+            .entry(nid)
+            .or_insert_with(|| crate::overlay::SemanticSymbolRef {
+                file_path: rel_path.to_string(),
+                qualified_name: rel_path.to_string(),
+            });
+    }
+}
+
+fn collect_target_dirty_nodes(
+    repo_root: &Path,
+    store: &Store,
+    lookup: &crate::overlay::CsrDigestLookup,
+    base_ref: &str,
+    target: &str,
+) -> Result<(
+    RoaringBitmap,
+    HashMap<u32, crate::overlay::SemanticSymbolRef>,
+    bool,
+)> {
+    let target_path = Path::new(target);
+    let is_worktree = target_path.is_dir();
+    let git_dir = if is_worktree { target_path } else { repo_root };
+
+    let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
+    if is_worktree {
+        let diff_out = run_git_bytes(git_dir, &["diff", "--name-status", "-z", base_ref, "--"])?;
+        for (p, k) in parse_nul_name_status(&diff_out) {
+            delta_map.insert(p, k);
+        }
+        if let Ok(untracked) = run_git_bytes(
+            git_dir,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        ) {
+            for raw in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                if let Ok(p) = std::str::from_utf8(raw) {
+                    delta_map.insert(p.to_string(), ConflictDeltaKind::Modified);
+                }
+            }
+        }
+    } else {
+        // Verify branch/rev exists before diffing.
+        let verify_spec = format!("{target}^{{commit}}");
+        run_git_bytes(repo_root, &["rev-parse", "--verify", &verify_spec])
+            .with_context(|| format!("target revision or worktree not found: {target}"))?;
+        let diff_out = run_git_bytes(
+            repo_root,
+            &["diff", "--name-status", "-z", base_ref, target, "--"],
+        )?;
+        for (p, k) in parse_nul_name_status(&diff_out) {
+            delta_map.insert(p, k);
+        }
+    }
+
+    delta_map.retain(|path, _| {
+        !devmap_extract::paths::STATE_DIR_NAMES
+            .iter()
+            .any(|dir| path == *dir || path.starts_with(&format!("{dir}/")))
+            && path != ".gitpulse"
+            && !path.starts_with(".gitpulse/")
+    });
+
+    let mut deltas: Vec<(String, ConflictDeltaKind)> = delta_map.into_iter().collect();
+    deltas.sort_by(|a, b| a.0.cmp(&b.0));
+    let truncated = deltas.len() > MAX_CONFLICT_DELTA_FILES;
+    if truncated {
+        deltas.truncate(MAX_CONFLICT_DELTA_FILES);
+    }
+
+    let mut dirty = RoaringBitmap::new();
+    let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
+
+    for (rel_path, kind) in deltas {
+        let rows = store
+            .latest_symbols_for_file(&rel_path)
+            .ok()
+            .flatten()
+            .map(|page| page.rows)
+            .unwrap_or_default();
+        if kind == ConflictDeltaKind::Deleted || rows.is_empty() {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        }
+
+        let spec = format!("{base_ref}:{rel_path}");
+        let Ok(blob_bytes) = run_git_bytes(git_dir, &["show", &spec]) else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+        let Ok(base_source) = std::str::from_utf8(&blob_bytes) else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+
+        let diff_bytes = if is_worktree {
+            run_git_bytes(
+                git_dir,
+                &[
+                    "diff",
+                    "--unified=0",
+                    "--no-color",
+                    base_ref,
+                    "--",
+                    &rel_path,
+                ],
+            )
+        } else {
+            run_git_bytes(
+                repo_root,
+                &[
+                    "diff",
+                    "--unified=0",
+                    "--no-color",
+                    base_ref,
+                    target,
+                    "--",
+                    &rel_path,
+                ],
+            )
+        };
+        let Ok(diff_bytes) = diff_bytes else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+        let Ok(diff_text) = std::str::from_utf8(&diff_bytes) else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+
+        let hunks = crate::overlay::parse_old_side_ranges(diff_text);
+        if hunks.is_empty() {
+            continue;
+        }
+
+        let Some(touched) =
+            crate::overlay::resolve_hunk_touched_symbols(base_source, &rows, &hunks)
+        else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+
+        for row in touched {
+            let candidates = candidate_names_for_stored_symbol(&rel_path, row);
+            let sym_ref = crate::overlay::SemanticSymbolRef {
+                file_path: rel_path.clone(),
+                qualified_name: if row.qualified_name.is_empty() {
+                    row.name.clone()
+                } else {
+                    row.qualified_name.clone()
+                },
+            };
+            for nid in lookup.matching_nodes(&rel_path, &candidates) {
+                dirty.insert(nid);
+                node_symbols.entry(nid).or_insert_with(|| sym_ref.clone());
+            }
+        }
+    }
+
+    Ok((dirty, node_symbols, truncated))
+}
+
+/// Cross-branch and multi-worktree semantic conflict query against the shared base CSR graph.
+///
+/// Each target (`target_a`, `target_b`) may be either a git branch/revision name or a
+/// worktree directory path. Diffs each target against the base snapshot's `head_sha`
+/// (or explicit `base_ref`), intersects `--unified=0` diff hunks with innermost indexed
+/// symbol spans (falling back to file-wide marking only for deleted files or hunks outside
+/// indexed symbols), and checks direct overlap plus 1-hop CSR caller/callee adjacency.
+pub fn query_semantic_conflicts(
+    repo_root: &Path,
+    store: &Store,
+    target_a: &str,
+    target_b: &str,
+    base_ref: Option<&str>,
+    limit: usize,
+) -> Result<crate::overlay::SemanticConflictsReport> {
+    let resolved_base = base_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            store
+                .latest_generation_head_sha()
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            run_git_bytes(repo_root, &["rev-parse", "HEAD"])
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
+        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            resolved_base,
+            "CSR graph sidecar unavailable; rebuild index with `devmap build` to enable semantic conflict detection",
+        ));
+    };
+
+    let Some(base_sha) = resolved_base else {
+        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            None,
+            "base revision could not be resolved for semantic conflict comparison",
+        ));
+    };
+
+    let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
+    let (bits_a, syms_a, trunc_a) =
+        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
+    let (bits_b, syms_b, trunc_b) =
+        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
+
+    Ok(crate::overlay::compare_dirty_bitmaps_with_csr(
+        target_a,
+        target_b,
+        Some(base_sha),
+        &bits_a,
+        &syms_a,
+        &bits_b,
+        &syms_b,
+        &csr_reader,
+        limit,
+        trunc_a || trunc_b,
+    ))
 }
 
 #[cfg(test)]
@@ -12783,6 +13156,331 @@ mod tests {
             "tombstoned `api` subsystem should be absent: {after_delete:?}"
         );
 
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_disjoint_functions_in_same_file_have_zero_conflicts() {
+        let root = temp_repo_dir("sem-disjoint");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        // Branch A edits only alpha
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 10;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha"]);
+
+        // Branch B edits only beta
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("let y = 2;", "let y = 20;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit beta"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(&store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available, "CSR sidecar should be loaded");
+        assert_eq!(
+            report.direct_dirty_node_overlap, 0,
+            "disjoint functions in one file must not collide: {report:?}"
+        );
+        assert_eq!(
+            report.caller_callee_linked_nodes, 0,
+            "disjoint functions without call edges must not link: {report:?}"
+        );
+        assert!(report.direct_symbols.is_empty());
+        assert!(report.caller_callee_links.is_empty());
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_unplaced_import_hunk_falls_back_to_file_wide() {
+        let root = temp_repo_dir("sem-fallback");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha() -> i32 {
+    let _ = fmt::Error;
+    1
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        // Branch A edits the top-level import (outside any function symbol span)
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("use std::fmt;", "use std::fmt;\nuse std::io;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit import"]);
+
+        // Branch B edits alpha()
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("1\n}", "42\n}"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(&store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert!(
+            report.direct_dirty_node_overlap >= 1,
+            "unplaced top-level import hunk must fall back to file-wide marking: {report:?}"
+        );
+        assert!(
+            report
+                .direct_symbols
+                .iter()
+                .any(|s| s.qualified_name.ends_with("alpha")),
+            "fallback overlap should include alpha: {report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_cross_file_caller_callee_branches_and_worktrees() {
+        let root = temp_repo_dir("sem-caller-callee");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let callee_src = "\
+pub fn helper() -> i32 {
+    1
+}
+
+pub fn unrelated() -> i32 {
+    99
+}
+";
+        let caller_src = "\
+use crate::callee::helper;
+
+pub fn entry() -> i32 {
+    helper() + 1
+}
+";
+        fs::write(anchor.join("src/callee.rs"), callee_src).unwrap();
+        fs::write(anchor.join("src/caller.rs"), caller_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/callee.rs", "src/caller.rs"]);
+
+        // 1. Branch pair: branch-a edits helper(), branch-b edits entry()
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/callee.rs"),
+            callee_src.replace("1\n}", "10\n}"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit helper"]);
+
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/caller.rs"),
+            caller_src.replace("helper() + 1", "helper() + 2"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit entry"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(&store_path(&anchor)).unwrap();
+        let branch_report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(branch_report.csr_graph_available);
+        assert_eq!(branch_report.direct_dirty_node_overlap, 0);
+        assert!(
+            branch_report.caller_callee_linked_nodes >= 1,
+            "cross-file caller/callee edit must report 1-hop link: {branch_report:?}"
+        );
+        assert!(
+            branch_report.caller_callee_links.iter().any(|l| {
+                l.caller_symbol.ends_with("entry") && l.callee_symbol.ends_with("helper")
+            }),
+            "expected entry -> helper link, got: {branch_report:?}"
+        );
+        assert!(
+            !branch_report.caller_callee_links.iter().any(|l| {
+                l.caller_symbol.ends_with("unrelated") || l.callee_symbol.ends_with("unrelated")
+            }),
+            "unrelated symbol must not appear in diagnostics: {branch_report:?}"
+        );
+
+        // 2. Worktree pair: lane-a has uncommitted edit to helper(), lane-b to entry()
+        let lane_a = add_lane(&anchor, &root, "lane-a");
+        let lane_b = add_lane(&anchor, &root, "lane-b");
+        fs::write(
+            lane_a.join("src/callee.rs"),
+            callee_src.replace("1\n}", "100\n}"),
+        )
+        .unwrap();
+        fs::write(
+            lane_b.join("src/caller.rs"),
+            caller_src.replace("helper() + 1", "helper() + 200"),
+        )
+        .unwrap();
+
+        let wt_report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            lane_a.to_str().unwrap(),
+            lane_b.to_str().unwrap(),
+            None,
+            16,
+        )
+        .unwrap();
+
+        assert!(wt_report.csr_graph_available);
+        assert!(
+            wt_report.caller_callee_linked_nodes >= 1,
+            "worktree-pair cross-file caller/callee edit must report 1-hop link: {wt_report:?}"
+        );
+        assert!(
+            wt_report.caller_callee_links.iter().any(|l| {
+                l.caller_symbol.ends_with("entry") && l.callee_symbol.ends_with("helper")
+            }),
+            "expected entry -> helper link for worktrees, got: {wt_report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn graph_core_for_stacked_merges_route_additions_edits_tombstones_and_honors_cancel() {
+        let (root, _anchor, lane) = lane_over(
+            "graph-core-stacked",
+            &[
+                (
+                    "base_api.py",
+                    "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/base')\ndef get_base():\n    return {'ok': True}\n",
+                ),
+                (
+                    "removed_api.py",
+                    "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/gone')\ndef get_gone():\n    return {'gone': True}\n",
+                ),
+            ],
+        );
+
+        // Edit base_api.py, add delta_api.py, and delete removed_api.py in the lane.
+        fs::write(
+            lane.join("base_api.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/base-v2')\ndef get_base_v2():\n    return {'v': 2}\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("delta_api.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\n@app.post('/delta')\ndef post_delta():\n    return {'delta': True}\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("removed_api.py")).unwrap();
+        fs::write(
+            lane.join("client.ts"),
+            "export async function run() {\n  await fetch('/delta', { method: 'POST' });\n}\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let graph = crate::graph_core_for_stacked(&stacked).unwrap();
+        let mapped = crate::api_routes::route_map(
+            stacked.worktree_root(),
+            &graph,
+            &crate::api_routes::ScanBudget::default(),
+        );
+        let paths: Vec<&str> = mapped["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"/base-v2"),
+            "edited route missing: {mapped}"
+        );
+        assert!(paths.contains(&"/delta"), "added route missing: {mapped}");
+        assert!(
+            !paths.contains(&"/base"),
+            "replaced base route should not remain: {mapped}"
+        );
+        assert!(
+            !paths.contains(&"/gone"),
+            "tombstoned route should not remain: {mapped}"
+        );
+
+        let delta_route = mapped["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == "/delta")
+            .unwrap();
+        assert_eq!(
+            delta_route["consumers"].as_array().map(Vec::len),
+            Some(1),
+            "worktree client scan should find fetch('/delta'): {delta_route}"
+        );
+
+        // Pre-tripped Cancel must fail with QueryCancelled.
+        let cancel = crate::Cancel::new();
+        cancel.cancel();
+        let err = crate::graph_core_for_stacked_cancellable(&stacked, &cancel)
+            .expect_err("cancelled stacked graph core must fail");
+        assert!(
+            err.downcast_ref::<crate::QueryCancelled>().is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+
+        drop(stacked);
         let _ = remove_readonly_tree(&root);
     }
 }

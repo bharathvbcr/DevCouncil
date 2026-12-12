@@ -580,6 +580,10 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         ("devmap_dead_symbols", json!({})),
         ("devmap_skeleton", json!({"file": "core.py"})),
         ("devmap_clones", json!({})),
+        ("devmap_bloat", json!({})),
+        ("devmap_intel", json!({})),
+        ("devmap_diagnostics", json!({"check": "dead_symbols"})),
+        ("devmap_architecture", json!({})),
         (
             "devmap_preview",
             json!({"file": "core.py", "content": "def helper(rows):\n    return 0\n"}),
@@ -615,6 +619,10 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
             ("devmap_blast", json!({"since": base})),
             ("devmap_routes", json!({})),
             ("devmap_api_impact", json!({"route": "/api/items"})),
+            (
+                "devmap_semantic_conflicts",
+                json!({"target_a": base, "target_b": "HEAD"}),
+            ),
         ],
         None => Vec::new(),
     };
@@ -639,7 +647,11 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
             Some(git_store)
                 if matches!(
                     *tool,
-                    "devmap_suspects" | "devmap_blast" | "devmap_routes" | "devmap_api_impact"
+                    "devmap_suspects"
+                        | "devmap_blast"
+                        | "devmap_routes"
+                        | "devmap_api_impact"
+                        | "devmap_semantic_conflicts"
                 ) =>
             {
                 git_store

@@ -1,3 +1,4 @@
+pub mod bloat;
 pub mod clones;
 pub mod clustering;
 pub mod dead_clusters;
@@ -20,6 +21,12 @@ pub mod unwired;
 
 pub use scoping::*;
 
+pub use bloat::{
+    analyze_bloat, symbol_sizes_from_extractions, BloatSummary, BloatThresholds, GodFile,
+    OversizedSymbol, SymbolSizeRecord, DEFAULT_MIN_BODY_NODES, DEFAULT_MIN_EXPORTED_SYMBOLS,
+    DEFAULT_MIN_FILE_BODY_NODES, DEFAULT_MIN_FILE_BYTES, DEFAULT_MIN_FILE_SYMBOLS,
+    DEFAULT_MIN_SYMBOL_BYTES,
+};
 pub use clones::{
     block_candidates_from_extractions, candidates_from_extractions, clone_coverage,
     clone_signatures_under, group_clones, group_clones_with_options, path_is_under, CloneCandidate,
@@ -32,8 +39,8 @@ pub use dead_clusters::{
     DEAD_CLUSTER_MEMBER_CAP, DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
 };
 pub use graph_intel::{
-    graph_intel, FileChurn, GodNode, GraphIntel, Hotspot, ImportCycle, GOD_NODE_CAP, HOTSPOT_CAP,
-    IMPORT_CYCLE_CAP,
+    graph_intel, graph_intel_with_options, graph_intel_with_sizes, FileChurn, GodNode, GraphIntel,
+    GraphIntelCaps, Hotspot, ImportCycle, GOD_NODE_CAP, HOTSPOT_CAP, IMPORT_CYCLE_CAP,
 };
 pub use liveness::{
     analyze_liveness, analyze_liveness_with_coverage, confident_tier_eligible,
