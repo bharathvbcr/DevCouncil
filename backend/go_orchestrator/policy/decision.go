@@ -62,6 +62,7 @@ const (
 	RuleCommandNotAllowed     RuleID = "command.not_allowed"
 	RuleCommandBypassFlag     RuleID = "command.bypass_flag" // --no-gpg-sign only; --no-verify is allowed
 	RuleCommandForcePush      RuleID = "command.force_push"
+	RuleCommandRemotePush     RuleID = "command.remote_push"
 	RuleCommandProtectedReset RuleID = "command.protected_reset"
 	RuleCommandProtectedPush  RuleID = "command.protected_branch_push"
 	// Substitution and heredoc refusals are structural, not behavioural: the
@@ -204,6 +205,7 @@ var severities = map[RuleID]Severity{
 	RuleCommandEmpty:               Hard,
 	RuleCommandBypassFlag:          Hard,
 	RuleCommandForcePush:           Hard,
+	RuleCommandRemotePush:          Soft,
 	RuleCommandProtectedReset:      Hard,
 	RuleCommandProtectedPush:       WarnSeverity,
 	RuleCommandNoLease:             Soft,
@@ -266,6 +268,7 @@ var subjects = map[RuleID]Subject{
 	RuleCommandNotAllowed:          SubjectCommand,
 	RuleCommandBypassFlag:          SubjectCommand,
 	RuleCommandForcePush:           SubjectCommand,
+	RuleCommandRemotePush:          SubjectCommand,
 	RuleCommandProtectedReset:      SubjectCommand,
 	RuleCommandProtectedPush:       SubjectCommand,
 	RuleCommandSubstitution:        SubjectCommand,
