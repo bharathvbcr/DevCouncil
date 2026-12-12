@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,10 +49,11 @@ type VerifyReport struct {
 // RunOutcome bundles the PR Gate report with patch-ID / changed-file metadata
 // for the collision index and the optional Manvi verification verdict.
 type RunOutcome struct {
-	Report       prgate.Report
-	PatchIDs     []string
-	ChangedFiles []string
-	Verify       *VerifyReport
+	Report          prgate.Report
+	PatchIDs        []string
+	PatchIDDegraded bool
+	ChangedFiles    []string
+	Verify          *VerifyReport
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -231,7 +233,7 @@ func (r *CLIRunner) RunDetailed(ctx context.Context, req RunRequest) (RunOutcome
 	// Extract canonical `git patch-id --stable` and changed file list from the
 	// credential-purged checkout for the PR collision index.
 	changedFiles := extractChangedFiles(gitRun, noAuthGitEnv, req.BaseSHA, req.HeadSHA)
-	patchIDs := extractStablePatchIDs(runCtx, repoDir, noAuthGitEnv, req.BaseSHA, req.HeadSHA)
+	patchIDs, patchIDErr := extractStablePatchIDs(runCtx, repoDir, noAuthGitEnv, req.BaseSHA, req.HeadSHA)
 
 	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
 	for _, bin := range []string{r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin, r.ManviBin} {
@@ -301,11 +303,40 @@ func (r *CLIRunner) RunDetailed(ctx context.Context, req RunRequest) (RunOutcome
 	}
 
 	return RunOutcome{
-		Report:       report,
-		PatchIDs:     patchIDs,
-		ChangedFiles: changedFiles,
-		Verify:       verifyRes,
+		Report:          report,
+		PatchIDs:        patchIDs,
+		PatchIDDegraded: patchIDErr != nil,
+		ChangedFiles:    changedFiles,
+		Verify:          verifyRes,
 	}, nil
+}
+
+const (
+	maxPatchDiffBytes    = 32 << 20 // 32 MiB streaming cap for git patch-id
+	maxVerifyOutputBytes = 1 << 20  // 1 MiB cap for manvi verify stdout/stderr
+)
+
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.limit <= 0 {
+		return len(p), nil
+	}
+	remaining := c.limit - c.buf.Len()
+	if remaining <= 0 {
+		c.overflow = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = c.buf.Write(p[:remaining])
+		c.overflow = true
+		return len(p), nil
+	}
+	return c.buf.Write(p)
 }
 
 func extractChangedFiles(gitRun func([]string, ...string) (string, error), env []string, baseSHA, headSHA string) []string {
@@ -322,7 +353,10 @@ func extractChangedFiles(gitRun func([]string, ...string) (string, error), env [
 	return sanitizeIndexPaths(paths)
 }
 
-func extractStablePatchIDs(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) []string {
+func extractStablePatchIDs(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) ([]string, error) {
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
+		return nil, errors.New("invalid base or head commit SHA")
+	}
 	diffCmd := exec.CommandContext(ctx, "git",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
@@ -334,10 +368,9 @@ func extractStablePatchIDs(ctx context.Context, repoDir string, env []string, ba
 	diffCmd.WaitDelay = subprocessWaitDelay
 	diffCmd.Dir = repoDir
 	diffCmd.Env = env
-	var diffOut bytes.Buffer
-	diffCmd.Stdout = &diffOut
-	if err, timedOut := proc.RunBounded(ctx, diffCmd.Run); err != nil || timedOut || diffOut.Len() == 0 {
-		return nil
+	diffPipe, err := diffCmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("open git diff pipe: %w", err)
 	}
 
 	pidCmd := exec.CommandContext(ctx, "git",
@@ -349,38 +382,116 @@ func extractStablePatchIDs(ctx context.Context, repoDir string, env []string, ba
 	pidCmd.WaitDelay = subprocessWaitDelay
 	pidCmd.Dir = repoDir
 	pidCmd.Env = env
-	pidCmd.Stdin = bytes.NewReader(diffOut.Bytes())
-	var pidOut bytes.Buffer
-	pidCmd.Stdout = &pidOut
-	if err, timedOut := proc.RunBounded(ctx, pidCmd.Run); err != nil || timedOut {
-		return nil
+	limitedReader := &io.LimitedReader{R: diffPipe, N: maxPatchDiffBytes + 1}
+	pidCmd.Stdin = limitedReader
+	pidOut := &cappedBuffer{limit: maxVerifyOutputBytes}
+	pidCmd.Stdout = pidOut
+
+	if err := diffCmd.Start(); err != nil {
+		return nil, fmt.Errorf("start git diff: %w", err)
 	}
+	if err := pidCmd.Start(); err != nil {
+		_ = diffCmd.Process.Kill()
+		_, _ = proc.RunBounded(ctx, diffCmd.Wait)
+		return nil, fmt.Errorf("start git patch-id: %w", err)
+	}
+
+	pidErr, pidTimedOut := proc.RunBounded(ctx, pidCmd.Wait)
+	// Drain/close diff pipe if limitedReader stopped early so diffCmd can exit.
+	if limitedReader.N == 0 {
+		_ = diffPipe.Close()
+	}
+	diffErr, diffTimedOut := proc.RunBounded(ctx, diffCmd.Wait)
+	if limitedReader.N == 0 {
+		return nil, errors.New("git diff exceeded maximum patch-id streaming size")
+	}
+	if diffTimedOut || pidTimedOut {
+		return nil, errors.New("git patch-id extraction timed out")
+	}
+	if diffErr != nil {
+		return nil, fmt.Errorf("git diff failed: %w", diffErr)
+	}
+	if pidErr != nil {
+		return nil, fmt.Errorf("git patch-id failed: %w", pidErr)
+	}
+
 	var ids []string
-	for _, line := range strings.Split(strings.TrimSpace(pidOut.String()), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(pidOut.buf.String()), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) > 0 && fields[0] != "" {
 			ids = append(ids, fields[0])
 		}
 	}
-	return sanitizeHexHashes(ids)
+	return sanitizeHexHashes(ids), nil
+}
+
+func resolvePinnedBinary(repoDir, bin string) (string, error) {
+	trimmed := strings.TrimSpace(bin)
+	if trimmed == "" || hasControlChar(trimmed) {
+		return "", errors.New("binary path is empty or contains control characters")
+	}
+	resolved := trimmed
+	if !filepath.IsAbs(resolved) {
+		found, err := exec.LookPath(resolved)
+		if err != nil {
+			return "", fmt.Errorf("locate binary %q: %w", trimmed, err)
+		}
+		resolved = found
+	}
+	absPath, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", fmt.Errorf("resolve binary path %q: %w", trimmed, err)
+	}
+	if evalPath, err := filepath.EvalSymlinks(absPath); err == nil {
+		absPath = evalPath
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return "", fmt.Errorf("stat binary %q: %w", trimmed, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("binary %q is not a regular file", trimmed)
+	}
+	if err := ensurePathOutside(repoDir, absPath); err != nil {
+		return "", err
+	}
+	return absPath, nil
 }
 
 func runManviVerify(ctx context.Context, manviBin, repoDir, workDir string, baseEnv []string, baseSHA, headSHA string, timeout time.Duration) VerifyReport {
-	args := []string{
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
+		return VerifyReport{
+			Passed:    false,
+			Degraded:  true,
+			ErrorCode: "manvi_verify_invalid_sha",
+			Summary:   "Manvi verification rejected invalid commit SHA; failing closed.",
+		}
+	}
+	resolvedBin, err := resolvePinnedBinary(repoDir, manviBin)
+	if err != nil {
+		return VerifyReport{
+			Passed:    false,
+			Degraded:  true,
+			ErrorCode: "manvi_verify_invalid_binary",
+			Summary:   "Manvi verification binary failed validation; failing closed.",
+		}
+	}
+	// #nosec G204 -- resolvedBin is verified via resolvePinnedBinary as an existing regular file strictly outside repoDir; baseSHA/headSHA are validated 40-hex SHAs.
+	cmd := exec.CommandContext(ctx, resolvedBin,
 		"verify",
 		"--repo", repoDir,
 		"--base", baseSHA,
 		"--head", headSHA,
 		"--json",
-	}
-	cmd := exec.CommandContext(ctx, manviBin, args...)
+	)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = workDir
 	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &cappedBuffer{limit: maxVerifyOutputBytes}
+	stderr := &cappedBuffer{limit: maxVerifyOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	runErr, timedOut := proc.RunBounded(ctx, cmd.Run)
 	if timedOut {
 		return VerifyReport{
@@ -390,6 +501,14 @@ func runManviVerify(ctx context.Context, manviBin, repoDir, workDir string, base
 			Summary:   fmt.Sprintf("Manvi verification did not finish within %s; failing closed.", timeout),
 		}
 	}
+	if stdout.overflow {
+		return VerifyReport{
+			Passed:    false,
+			Degraded:  true,
+			ErrorCode: "manvi_verify_output_overflow",
+			Summary:   "Manvi verification output exceeded maximum allowed size; failing closed.",
+		}
+	}
 	var parsed struct {
 		Passed    *bool  `json:"passed"`
 		Degraded  bool   `json:"degraded"`
@@ -397,7 +516,8 @@ func runManviVerify(ctx context.Context, manviBin, repoDir, workDir string, base
 		ErrorCode string `json:"error_code"`
 		Summary   string `json:"summary"`
 	}
-	if len(bytes.TrimSpace(stdout.Bytes())) > 0 && json.Unmarshal(stdout.Bytes(), &parsed) == nil && (parsed.Passed != nil || parsed.Status != "") {
+	rawOut := bytes.TrimSpace(stdout.buf.Bytes())
+	if len(rawOut) > 0 && json.Unmarshal(rawOut, &parsed) == nil && (parsed.Passed != nil || parsed.Status != "") {
 		passed := false
 		if parsed.Passed != nil {
 			passed = *parsed.Passed
@@ -434,8 +554,10 @@ func runManviVerify(ctx context.Context, manviBin, repoDir, workDir string, base
 		}
 	}
 	return VerifyReport{
-		Passed:  true,
-		Summary: "Manvi verification passed.",
+		Passed:    false,
+		Degraded:  true,
+		ErrorCode: "manvi_verify_invalid_output",
+		Summary:   "Manvi verification produced missing or invalid JSON output; failing closed.",
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -473,7 +474,10 @@ func TestOutOfOrderWebhookReconciliationAndBoundedFanout(t *testing.T) {
 
 	// 1. Stale delivery for PR #99 (HeadSHA != authoritative newSHA) must NOT mutate the index.
 	staleBody := makeNumberedPRPayload(t, "synchronize", 99, "main", staleSHA, 42, 777)
-	_ = postWebhook(srv.Handler(), staleBody, ComputeWebhookSignature(testSecret, staleBody), "deliv-stale-99", "pull_request")
+	staleRec := postWebhook(srv.Handler(), staleBody, ComputeWebhookSignature(testSecret, staleBody), "deliv-stale-99", "pull_request")
+	if staleRec.Code != http.StatusAccepted {
+		t.Fatalf("stale delivery expected 202, got %d (%s)", staleRec.Code, staleRec.Body.String())
+	}
 	waitIdle(t, srv)
 
 	if _, found, _ := store.GetPR(context.Background(), tenant, "main", 99); found {
@@ -482,7 +486,10 @@ func TestOutOfOrderWebhookReconciliationAndBoundedFanout(t *testing.T) {
 
 	// 2. Authoritative delivery for PR #99 -> inserts PR #99 and caps sibling fanout at 10 (1 target + 10 siblings = 11 dedup check runs).
 	freshBody := makeNumberedPRPayload(t, "synchronize", 99, "main", newSHA, 42, 777)
-	_ = postWebhook(srv.Handler(), freshBody, ComputeWebhookSignature(testSecret, freshBody), "deliv-fresh-99", "pull_request")
+	freshRec := postWebhook(srv.Handler(), freshBody, ComputeWebhookSignature(testSecret, freshBody), "deliv-fresh-99", "pull_request")
+	if freshRec.Code != http.StatusAccepted {
+		t.Fatalf("fresh delivery expected 202, got %d (%s)", freshRec.Code, freshRec.Body.String())
+	}
 	waitIdle(t, srv)
 
 	dedupCount := 0
@@ -564,5 +571,179 @@ func TestSQLiteWALCollisionStoreTenantIsolation(t *testing.T) {
 	listB, err = store.ListOpenPRs(context.Background(), tenantB, "main")
 	if err != nil || len(listB) != 1 {
 		t.Fatalf("tenantB unexpectedly modified after tenantA delete: err=%v list=%+v", err, listB)
+	}
+}
+
+func TestSQLiteCollisionStoreSecurityHardening(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 binary not available")
+	}
+	dbPath := filepath.Join(t.TempDir(), "hardened.sqlite")
+
+	// Reject arbitrary sqlite binary override.
+	if _, err := NewSQLiteCollisionStore(context.Background(), dbPath, "/bin/sh"); err == nil {
+		t.Fatalf("expected non-sqlite3 binary override to be rejected")
+	}
+
+	store, err := NewSQLiteCollisionStore(context.Background(), dbPath, "")
+	if err != nil {
+		t.Fatalf("NewSQLiteCollisionStore: %v", err)
+	}
+	defer store.Close()
+
+	tenant := TenantKey{InstallationID: 10, RepositoryID: 20}
+
+	// Reject base_ref with newline / sqlite3 dot-command injection attempt.
+	if err := store.UpsertPR(context.Background(), PRIndexRecord{
+		Tenant:   tenant,
+		BaseRef:  "main\n.shell echo pwned",
+		PRNumber: 1,
+		HeadSHA:  strings.Repeat("a", 40),
+	}); err == nil {
+		t.Fatalf("expected base_ref with control characters to be rejected")
+	}
+
+	// Safely round-trip SQL metacharacters via hex-encoded SQL literals.
+	trickyRef := "release/v1'; DROP TABLE pr_collision_index; --"
+	if err := store.UpsertPR(context.Background(), PRIndexRecord{
+		Tenant:       tenant,
+		BaseRef:      trickyRef,
+		PRNumber:     2,
+		BaseSHA:      testBaseSHA,
+		HeadSHA:      strings.Repeat("b", 40),
+		ChangedFiles: []string{"pkg/safe.go"},
+	}); err != nil {
+		t.Fatalf("UpsertPR with SQL metacharacters failed: %v", err)
+	}
+	got, found, err := store.GetPR(context.Background(), tenant, trickyRef, 2)
+	if err != nil || !found || got == nil || got.BaseRef != trickyRef {
+		t.Fatalf("GetPR round-trip failed: err=%v found=%v got=%+v", err, found, got)
+	}
+}
+
+func TestRunManviVerifySecurityAndFailClosed(t *testing.T) {
+	workDir := t.TempDir()
+	repoDir := filepath.Join(workDir, "repo")
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	baseEnv := allowlistedSubprocessEnv(workDir, workDir)
+
+	// 1. Binary inside untrusted repo checkout MUST be rejected.
+	inRepoBin := filepath.Join(repoDir, "manvi")
+	// #nosec G306 -- test executable stand-in.
+	if err := os.WriteFile(inRepoBin, []byte("#!/bin/sh\necho '{\"passed\":true}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rep := runManviVerify(context.Background(), inRepoBin, repoDir, workDir, baseEnv, testBaseSHA, testHeadSHA, 10*time.Second)
+	if rep.Passed || !rep.Degraded || rep.ErrorCode != "manvi_verify_invalid_binary" {
+		t.Fatalf("expected in-repo binary to be rejected, got %+v", rep)
+	}
+
+	// 2. Invalid commit SHA MUST be rejected.
+	outBin := filepath.Join(workDir, "manvi-ok.sh")
+	// #nosec G306 -- test executable stand-in.
+	if err := os.WriteFile(outBin, []byte("#!/bin/sh\necho '{\"passed\":true,\"summary\":\"verified ok\"}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rep = runManviVerify(context.Background(), outBin, repoDir, workDir, baseEnv, "--malicious", testHeadSHA, 10*time.Second)
+	if rep.Passed || !rep.Degraded || rep.ErrorCode != "manvi_verify_invalid_sha" {
+		t.Fatalf("expected invalid SHA to be rejected, got %+v", rep)
+	}
+
+	// 3. Exit 0 with empty/malformed JSON MUST fail closed (never report Passed: true).
+	emptyBin := filepath.Join(workDir, "manvi-empty.sh")
+	// #nosec G306 -- test executable stand-in.
+	if err := os.WriteFile(emptyBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rep = runManviVerify(context.Background(), emptyBin, repoDir, workDir, baseEnv, testBaseSHA, testHeadSHA, 10*time.Second)
+	if rep.Passed || !rep.Degraded || rep.ErrorCode != "manvi_verify_invalid_output" {
+		t.Fatalf("expected empty JSON output to fail closed, got %+v", rep)
+	}
+
+	// 4. Valid pinned binary outside repoDir with valid JSON verdict succeeds.
+	rep = runManviVerify(context.Background(), outBin, repoDir, workDir, baseEnv, testBaseSHA, testHeadSHA, 10*time.Second)
+	if !rep.Passed || rep.Degraded || rep.Summary != "verified ok" {
+		t.Fatalf("expected valid manvi verify verdict to pass, got %+v", rep)
+	}
+}
+
+func TestFailedRunnerPreservesCollisionEvidenceAndFailsClosed(t *testing.T) {
+	store, err := NewFileCollisionStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenant := TenantKey{InstallationID: 777, RepositoryID: 42}
+	origSHA := strings.Repeat("a", 40)
+	if err := store.UpsertPR(context.Background(), PRIndexRecord{
+		Tenant:       tenant,
+		BaseRef:      "main",
+		PRNumber:     1,
+		HeadSHA:      origSHA,
+		ChangedFiles: []string{"pkg/important.go"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	failSHA := strings.Repeat("b", 40)
+	gh := &fakeGitHub{}
+	runner := &fakeDetailedRunner{
+		errs: map[string]error{failSHA: errors.New("runner crashed")},
+	}
+	srv := NewServer(ServerConfig{
+		WebhookSecret:  testSecret,
+		GitHub:         gh,
+		Runner:         runner,
+		CollisionStore: store,
+	})
+	defer srv.Shutdown(context.Background())
+
+	body := makeNumberedPRPayload(t, "synchronize", 1, "main", failSHA, 42, 777)
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "deliv-fail-1", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	// Existing collision record MUST still be intact.
+	got, found, err := store.GetPR(context.Background(), tenant, "main", 1)
+	if err != nil || !found || got == nil || len(got.ChangedFiles) != 1 || got.ChangedFiles[0] != "pkg/important.go" {
+		t.Fatalf("failed runner erased prior collision evidence: err=%v found=%v got=%+v", err, found, got)
+	}
+	// Dedup check run MUST fail closed.
+	var dedup *CheckRunRequest
+	gh.mu.Lock()
+	for i := range gh.createCalls {
+		if gh.createCalls[i].Name == DedupCheckRunName {
+			c := gh.createCalls[i]
+			dedup = &c
+		}
+	}
+	gh.mu.Unlock()
+	if dedup == nil || dedup.Conclusion != "failure" {
+		t.Fatalf("expected degraded failure dedup check run on runner error, got %+v", dedup)
+	}
+}
+
+func TestFileCollisionStoreRollbackOnPersistError(t *testing.T) {
+	// Point path at an existing directory so os.Rename fails deterministically.
+	badPath := t.TempDir()
+	store := &FileCollisionStore{
+		path:    badPath,
+		records: make(map[indexCompositeKey]PRIndexRecord),
+	}
+	tenant := TenantKey{InstallationID: 1, RepositoryID: 2}
+	err := store.UpsertPR(context.Background(), PRIndexRecord{
+		Tenant:   tenant,
+		BaseRef:  "main",
+		PRNumber: 5,
+		HeadSHA:  strings.Repeat("a", 40),
+	})
+	if err == nil {
+		t.Fatalf("expected persist error when path is a directory")
+	}
+	if _, found, _ := store.GetPR(context.Background(), tenant, "main", 5); found {
+		t.Fatalf("in-memory state was not rolled back after failed UpsertPR persist")
 	}
 }

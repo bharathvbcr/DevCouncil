@@ -91,6 +91,13 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
 	}
 
+	if bin := strings.TrimSpace(cfg.manviBin); bin != "" {
+		info, err := os.Stat(bin)
+		if err != nil || info.IsDir() {
+			return nil, fmt.Errorf("resolve --manvi-bin %q: executable not found", bin)
+		}
+	}
+
 	runner := &prgateapp.CLIRunner{
 		DevCouncilBin: cfg.devcouncilBin,
 		DevMapBin:     cfg.devmapBin,

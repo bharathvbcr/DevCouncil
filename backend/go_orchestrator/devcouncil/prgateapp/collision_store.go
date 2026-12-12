@@ -80,9 +80,13 @@ func sanitizePRIndexRecord(in PRIndexRecord) (PRIndexRecord, error) {
 	if !gitrev.IsSHA40(in.HeadSHA) {
 		return PRIndexRecord{}, fmt.Errorf("invalid head_sha: %q", in.HeadSHA)
 	}
+	baseRef := NormalizeBaseRef(in.BaseRef)
+	if len(baseRef) > 255 || hasControlChar(baseRef) {
+		return PRIndexRecord{}, fmt.Errorf("invalid base_ref: %q", in.BaseRef)
+	}
 	out := PRIndexRecord{
 		Tenant:            in.Tenant,
-		BaseRef:           NormalizeBaseRef(in.BaseRef),
+		BaseRef:           baseRef,
 		PRNumber:          in.PRNumber,
 		BaseSHA:           strings.TrimSpace(in.BaseSHA),
 		HeadSHA:           in.HeadSHA,
@@ -555,6 +559,15 @@ func (s *FileCollisionStore) persistLocked() error {
 	return nil
 }
 
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func makeCompositeKey(t TenantKey, baseRef string, prNumber int) indexCompositeKey {
 	return indexCompositeKey{
 		InstallationID: t.InstallationID,
@@ -571,8 +584,18 @@ func (s *FileCollisionStore) UpsertPR(_ context.Context, rec PRIndexRecord) erro
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.records[makeCompositeKey(clean.Tenant, clean.BaseRef, clean.PRNumber)] = clean
-	return s.persistLocked()
+	key := makeCompositeKey(clean.Tenant, clean.BaseRef, clean.PRNumber)
+	prev, hadPrev := s.records[key]
+	s.records[key] = clean
+	if err := s.persistLocked(); err != nil {
+		if hadPrev {
+			s.records[key] = prev
+		} else {
+			delete(s.records, key)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *FileCollisionStore) DeletePR(_ context.Context, tenant TenantKey, baseRef string, prNumber int) (*PRIndexRecord, error) {
@@ -591,6 +614,7 @@ func (s *FileCollisionStore) DeletePR(_ context.Context, tenant TenantKey, baseR
 	}
 	delete(s.records, key)
 	if err := s.persistLocked(); err != nil {
+		s.records[key] = existing
 		return nil, err
 	}
 	copyRec := existing
@@ -653,31 +677,36 @@ func (s *FileCollisionStore) Close() error { return nil }
 // SQLiteCollisionStore persists the PR collision index in a SQLite WAL database
 // keyed by `(installation_id, repository_id, base_ref, pr_number)`.
 type SQLiteCollisionStore struct {
-	mu        sync.Mutex
-	dbPath    string
-	sqliteBin string
+	mu     sync.Mutex
+	dbPath string
 }
 
 // NewSQLiteCollisionStore initializes a SQLite WAL database at dbPath using
-// the system `sqlite3` binary (or explicit sqliteBin).
+// the system `sqlite3` binary in `-safe` mode. The sqliteBin parameter is
+// retained for call-site compatibility and must be empty or `"sqlite3"`.
 func NewSQLiteCollisionStore(ctx context.Context, dbPath, sqliteBin string) (*SQLiteCollisionStore, error) {
 	dbPath = strings.TrimSpace(dbPath)
-	if dbPath == "" {
-		return nil, errors.New("sqlite db path is empty")
+	if dbPath == "" || hasControlChar(dbPath) {
+		return nil, errors.New("sqlite db path is empty or invalid")
 	}
-	if strings.TrimSpace(sqliteBin) == "" {
-		bin, err := exec.LookPath("sqlite3")
-		if err != nil {
-			return nil, fmt.Errorf("locate sqlite3 binary: %w", err)
-		}
-		sqliteBin = bin
+	absDBPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve sqlite db path: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+	if strings.HasPrefix(absDBPath, "-") {
+		return nil, fmt.Errorf("invalid sqlite db path: %q", absDBPath)
+	}
+	if trimmedBin := strings.TrimSpace(sqliteBin); trimmedBin != "" && trimmedBin != "sqlite3" {
+		return nil, fmt.Errorf("unsupported sqlite binary override %q: only system sqlite3 is allowed", trimmedBin)
+	}
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		return nil, fmt.Errorf("locate sqlite3 binary: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absDBPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create sqlite directory: %w", err)
 	}
 	s := &SQLiteCollisionStore{
-		dbPath:    dbPath,
-		sqliteBin: sqliteBin,
+		dbPath: absDBPath,
 	}
 	const schemaSQL = `
 PRAGMA journal_mode=WAL;
@@ -707,19 +736,19 @@ CREATE INDEX IF NOT EXISTS idx_pr_collision_tenant_base
 }
 
 func (s *SQLiteCollisionStore) execSQL(ctx context.Context, query string, jsonMode bool) ([]byte, error) {
-	args := []string{"-batch", "-cmd", ".timeout 5000"}
-	if jsonMode {
-		args = append(args, "-json")
-	}
-	args = append(args, s.dbPath)
-
 	runCtx := ctx
 	if runCtx == nil {
 		runCtx = context.Background()
 	}
-	cmd := exec.CommandContext(runCtx, s.sqliteBin, args...)
+	var cmd *exec.Cmd
+	if jsonMode {
+		cmd = exec.CommandContext(runCtx, "sqlite3", "-safe", "-batch", "-cmd", ".timeout 5000", "-json", s.dbPath)
+	} else {
+		cmd = exec.CommandContext(runCtx, "sqlite3", "-safe", "-batch", "-cmd", ".timeout 5000", s.dbPath)
+	}
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Env = sqliteSubprocessEnv()
 	cmd.Stdin = strings.NewReader(query)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -734,8 +763,23 @@ func (s *SQLiteCollisionStore) execSQL(ctx context.Context, query string, jsonMo
 	return stdout.Bytes(), nil
 }
 
+func sqliteSubprocessEnv() []string {
+	var env []string
+	for _, key := range []string{"PATH", "TZ", "TMPDIR"} {
+		if v := os.Getenv(key); v != "" {
+			env = append(env, key+"="+v)
+		}
+	}
+	return env
+}
+
+// sqlQuote encodes v as a hex-blob SQL literal cast to TEXT so no quotes,
+// newlines, or sqlite3 dot-commands can ever appear in generated SQL.
 func sqlQuote(v string) string {
-	return "'" + strings.ReplaceAll(v, "'", "''") + "'"
+	if v == "" {
+		return "''"
+	}
+	return "CAST(X'" + hex.EncodeToString([]byte(v)) + "' AS TEXT)"
 }
 
 func (s *SQLiteCollisionStore) UpsertPR(ctx context.Context, rec PRIndexRecord) error {

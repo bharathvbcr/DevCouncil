@@ -493,13 +493,13 @@ func (s *Server) processPullRequestJob(ctx context.Context, job prGateJob) {
 
 	// Publish `devcouncil/verify` Check Run if Manvi verification ran or VerifyRunner is configured.
 	if hasOutcome && runOutcome.Verify != nil {
-		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildVerifyCheckRun(ev.PullRequest.Head.SHA, *runOutcome.Verify))
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, s.buildVerifyCheckRun(ctx, ev.PullRequest.Head.SHA, *runOutcome.Verify))
 	} else if s.cfg.VerifyRunner != nil {
 		vr, vErr := s.cfg.VerifyRunner.Verify(ctx, runReq)
 		if vErr != nil {
 			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildDegradedVerifyCheckRun(ev.PullRequest.Head.SHA, "Manvi verification failed to complete cleanly; failing closed."))
 		} else {
-			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildVerifyCheckRun(ev.PullRequest.Head.SHA, vr))
+			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, s.buildVerifyCheckRun(ctx, ev.PullRequest.Head.SHA, vr))
 		}
 	}
 
@@ -606,6 +606,19 @@ func (s *Server) indexAndPublishPRCollisions(
 		if summary.BaseRef != "" {
 			baseRef = NormalizeBaseRef(summary.BaseRef)
 		}
+	}
+
+	// Never erase previously indexed collision evidence when the PR Gate run
+	// failed or patch-ID extraction was degraded; fail closed instead.
+	if !hasOutcome {
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+			BuildDegradedDedupCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation did not complete cleanly; collision check failing closed."))
+		return
+	}
+	if outcome.PatchIDDegraded {
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+			BuildDegradedDedupCheckRun(ev.PullRequest.Head.SHA, "Canonical patch-ID extraction did not complete cleanly; collision check failing closed."))
+		return
 	}
 
 	peersBefore, listBeforeErr := s.cfg.CollisionStore.ListOpenPRs(ctx, tenant, baseRef)
@@ -783,13 +796,13 @@ func (s *Server) processMergeGroupJob(ctx context.Context, job prGateJob) {
 	// 3. Run Manvi verification -> `devcouncil/verify` (required on merge_group; fail-closed).
 	var verifyCheck CheckRunRequest
 	if hasOutcome && runOutcome.Verify != nil {
-		verifyCheck = buildVerifyCheckRun(headSHA, *runOutcome.Verify)
+		verifyCheck = s.buildVerifyCheckRun(ctx, headSHA, *runOutcome.Verify)
 	} else if s.cfg.VerifyRunner != nil {
 		vr, vErr := s.cfg.VerifyRunner.Verify(ctx, runReq)
 		if vErr != nil {
 			verifyCheck = buildDegradedVerifyCheckRun(headSHA, "Manvi verification failed to complete cleanly; failing closed.")
 		} else {
-			verifyCheck = buildVerifyCheckRun(headSHA, vr)
+			verifyCheck = s.buildVerifyCheckRun(ctx, headSHA, vr)
 		}
 	} else {
 		verifyCheck = buildDegradedVerifyCheckRun(headSHA, "Manvi verification runner is not configured; failing closed.")
@@ -797,7 +810,7 @@ func (s *Server) processMergeGroupJob(ctx context.Context, job prGateJob) {
 	_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, verifyCheck)
 }
 
-func buildVerifyCheckRun(headSHA string, report VerifyReport) CheckRunRequest {
+func (s *Server) buildVerifyCheckRun(ctx context.Context, headSHA string, report VerifyReport) CheckRunRequest {
 	// CRITICAL INVARIANT: Degraded NEVER maps to `neutral` or `success`.
 	conclusion := "failure"
 	title := "DevCouncil Verify: verification failed"
@@ -815,6 +828,16 @@ func buildVerifyCheckRun(headSHA string, report VerifyReport) CheckRunRequest {
 			summary = "Manvi verification degraded; failing closed."
 		} else {
 			summary = "Manvi verification reported blocking findings."
+		}
+	}
+	if s.cfg.Scrubber != nil {
+		scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
+		if err != nil {
+			conclusion = "failure"
+			title = "DevCouncil Verify: egress scrubbing failed (failing closed)"
+			summary = "Egress redaction failed while rendering the verification summary; failing closed."
+		} else {
+			summary = scrubbed
 		}
 	}
 	if code := sanitizeCode(report.ErrorCode); code != "" {
