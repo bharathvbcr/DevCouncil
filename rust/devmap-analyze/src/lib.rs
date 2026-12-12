@@ -16,12 +16,15 @@ pub mod record_identity;
 pub mod resolution_rate;
 pub mod scoping;
 pub mod traversal;
+pub mod unwired;
 
 pub use scoping::*;
 
 pub use clones::{
-    candidates_from_extractions, clone_coverage, clone_signatures_under, group_clones,
-    path_is_under, CloneCandidate, CloneCoverage, CloneGroup, CloneKind, CloneMember, CloneSummary,
+    block_candidates_from_extractions, candidates_from_extractions, clone_coverage,
+    clone_signatures_under, group_clones, group_clones_with_options, path_is_under, CloneCandidate,
+    CloneCoverage, CloneGranularity, CloneGroup, CloneGroupOptions, CloneKind, CloneMember,
+    CloneSummary, DEFAULT_NEAR_MIN_SIMILARITY,
 };
 pub use clustering::{detect_communities, CommunityDetection};
 pub use dead_clusters::{
@@ -49,6 +52,7 @@ pub use model::*;
 pub use pdg::*;
 pub use resolution_rate::{resolution_rate, LanguageResolution, Permille, ResolutionRate};
 pub use traversal::*;
+pub use unwired::{unwired_candidates, UnwiredExcluded, UnwiredScan};
 
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
@@ -189,6 +193,10 @@ pub fn analyze_with_discovery(
             }
             scan
         },
+        unwired: Some(crate::unwired::unwired_candidates(
+            extractions,
+            &resolution.edges,
+        )),
     }
 }
 

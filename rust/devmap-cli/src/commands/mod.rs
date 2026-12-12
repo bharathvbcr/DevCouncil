@@ -7,9 +7,11 @@ use crate::reporter::ProgressReporter;
 pub(crate) mod affected;
 pub(crate) mod agents;
 pub(crate) mod api_impact;
+pub(crate) mod architecture;
 pub(crate) mod ask;
 pub(crate) mod ast;
 pub(crate) mod blast;
+pub(crate) mod breaking_check;
 pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod claude;
@@ -120,6 +122,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Federate(args) => federate::run(cli, args),
         Commands::Savings(args) => savings::run(cli, args),
         Commands::Clones(args) => clones::run(cli, args),
+        Commands::Architecture(args) => architecture::run(cli, args),
         Commands::Manifest(args) => manifest::run(cli, args),
         Commands::MapHtml(args) => map_html::run(cli, args),
         Commands::Freshness(args) => freshness::run(cli, args),
@@ -141,6 +144,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::ShapeCheck(args) => shape_check::run(cli, args),
         Commands::LeanTcb(args) => lean_tcb::run(cli, args),
         Commands::ApiImpact(args) => api_impact::run(cli, args),
+        Commands::BreakingCheck(args) => breaking_check::run(cli, args),
         Commands::Html(args) => html::run(cli, args),
         Commands::Hook(args) => hook::run(cli, args),
         Commands::Logs(args) => logs::run(cli, args),

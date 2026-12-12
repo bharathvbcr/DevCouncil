@@ -6,6 +6,7 @@
 #![recursion_limit = "512"]
 
 pub mod api_routes;
+pub mod architecture;
 pub mod artifacts;
 pub mod ast;
 pub mod block_layout;
@@ -59,6 +60,10 @@ pub use devmap_analyze;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
+pub use architecture::{
+    build_architecture_report, merge_architecture_with_delta, ArchitectureEdge, ArchitectureLayer,
+    ArchitectureQuery, ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
+};
 pub use artifacts::{
     should_regenerate, write_atomic, write_atomic_streaming, writer_identity, ArtifactCurrency,
     ArtifactFingerprint, ArtifactRecord, ArtifactStamp,
@@ -77,11 +82,11 @@ pub use code_graph::{
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{
     budget_take, clone_group_tokens, clone_path_scope, graph_core_for_store,
-    graph_core_for_store_cancellable, is_test_path, link_candidates, parse_clone_kind,
-    resolved_edge_from_stored, traversal_starts, traversed_resolution_edges, workspace_search,
-    InvalidParameter, PathOutsideRepoRoot, QueryEngine, StoreQueryEngine, BYTES_PER_TOKEN,
-    EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_NEIGHBOR_TARGETS, MAX_TOKEN_BUDGET,
-    MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
+    graph_core_for_store_cancellable, is_test_path, link_candidates, parse_clone_granularity,
+    parse_clone_kind, resolved_edge_from_stored, traversal_starts, traversed_resolution_edges,
+    workspace_search, CloneQueryOptions, InvalidParameter, PathOutsideRepoRoot, QueryEngine,
+    StoreQueryEngine, BYTES_PER_TOKEN, EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH,
+    MAX_NEIGHBOR_TARGETS, MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};

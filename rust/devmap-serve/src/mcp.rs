@@ -1557,6 +1557,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_workspace_search", "workspace_search"),
     ("devmap_workspace_links", "workspace_links"),
     ("devmap_federate_impact", "federate_impact"),
+    ("devmap_architecture", "architecture"),
 ];
 
 /// The declared tool names, in published order.
@@ -1605,6 +1606,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_trace",
     "devmap_affected_tests",
+    "devmap_architecture",
 ];
 
 impl ToolSet {
@@ -2058,10 +2060,28 @@ cannot see a subsystem whose functions only call each other; `dead_clusters` is 
 pass that can — groups of symbols reached by nothing outside the group. An empty \
 `dead_clusters` is a finding (the pass ran and found none); an absent one means it was not \
 measured, and `dead_clusters_incomplete` says why when the pass refused. \
-`dead_clusters_truncated` counts clusters the producer's cap left out. Always pass `repo_path`.",
+`dead_clusters_truncated` counts clusters the producer's cap left out. `unreachable_files` lists \
+files wholly inside abandoned cycles (present alongside `dead_clusters`, absent when refused or \
+not measured). `unwired_candidates` lists production code files with no inbound production wiring, \
+with `unwired_excluded` reporting how many files each gate excluded and `unwired_incomplete` \
+explaining when the unwired scan is absent or dropped on a dirty stacked worktree. Pass `path`, \
+`language`, `kind` (or `paths`, `languages`, `kinds`) and `min_confidence` to filter results. \
+Always pass `repo_path`.",
             json!({
                 "type": "object",
-                "properties": {"budget": budget_prop(2000)},
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
+                    "paths": scope_paths_prop("the dead-code query"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("the dead-code query"),
+                    "kind": singular_filter_prop(
+                        "One symbol kind, ignoring case. Same as a single entry of kinds."),
+                    "kinds": scope_kinds_prop(),
+                    "min_confidence": confidence_prop()
+                },
                 "additionalProperties": false
             }),
         ),
@@ -2082,13 +2102,13 @@ and a path the index does not contain are different envelopes (`presence`: `inde
             }),
         ),
         "clones" => (
-            "Duplicate and structurally similar code groups.",
+            "Duplicate, structurally similar, and near-duplicate code groups across symbols and sub-function AST blocks.",
             json!({
                 "type": "object",
                 "properties": {
                     "budget": budget_prop(2000),
-                    "kind": {"type": "string", "enum": ["exact", "structural"],
-                        "description": "Restrict to one clone kind. Omit for both."},
+                    "kind": {"type": "string", "enum": ["exact", "structural", "near"],
+                        "description": "Restrict to one clone kind. Omit for all."},
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Ignore groups whose members are smaller than this AST node count."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
@@ -2096,7 +2116,34 @@ and a path the index does not contain are different envelopes (`presence`: `inde
 indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each \
 with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
 whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
-under."}
+under."},
+                    "include_tests": {"type": "boolean", "default": false,
+                        "description": "Include test files and test fixtures (excluded by default)."},
+                    "cross_file_only": {"type": "boolean", "default": false,
+                        "description": "Return only clone groups whose members span at least two distinct files."},
+                    "min_similarity": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0,
+                        "default": devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+                        "description": "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for Type-3 `near` clone groups."},
+                    "granularity": {"type": "string", "enum": ["symbols", "blocks", "all"], "default": "symbols",
+                        "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`)."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "architecture" => (
+            "Architectural layers, subsystem boundaries, entry points, and cross-subsystem \
+dependency edges from normalized store tables (merged with live worktree delta overlays). \
+Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subsystem": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Restrict to one subsystem id or directory prefix (e.g. 'rust/devmap-store')."},
+                    "layer": {"type": "string", "minLength": 1, "maxLength": 128,
+                        "description": "Restrict to one architectural layer (e.g. 'ui', 'cli', 'api', 'service', 'core', 'data', 'infra', 'tests')."},
+                    "depth": {"type": "integer", "minimum": 0, "maximum": 64,
+                        "description": "Maximum directory hierarchy depth to include (0 = top-level areas)."},
+                    "budget": budget_prop(2000)
                 },
                 "additionalProperties": false
             }),
@@ -2637,6 +2684,31 @@ Candidate list to verify, not a delete list.",
         with this large means 'we could not look', not 'there is no duplication'."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
+            "additionalProperties": true
+        }),
+        "architecture" => json!({
+            "type": "object",
+            "properties": {
+                "generation_id": {"type": "integer"},
+                "layers": {"type": "array",
+                    "description": "Architectural layers ordered by rank with subsystem and file counts."},
+                "subsystems": {"type": "array",
+                    "description": "Budgeted list of subsystems with layer, hierarchy depth, entry points, and edge counts."},
+                "edges": {"type": "array",
+                    "description": "Cross-subsystem dependency edges with edge counts and sample file handoffs."},
+                "shown": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "total_layers": {"type": "integer"},
+                "edges_shown": {"type": "integer"},
+                "edges_hidden": {"type": "integer"},
+                "edges_total": {"type": "integer"},
+                "edges_truncated": {"type": "boolean"},
+                "resolution": {"type": ["string", "object"]},
+                "source_freshness": {"type": "object"}
+            },
+            "required": ["layers", "subsystems", "edges", "shown", "hidden", "total", "truncated", "source_freshness"],
             "additionalProperties": true
         }),
         "preview" => devmap_query::contract::preview_output_schema(false),
@@ -3306,7 +3378,7 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
 
     // Singular aliases fold after the schema check, which has to see them as
     // declared properties, and before serde, which only knows the plural lists.
-    if matches!(cmd, "search" | "explore") {
+    if matches!(cmd, "search" | "explore" | "dead") {
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
@@ -7309,5 +7381,110 @@ mod cache_open_stat_and_poison_tests {
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
         assert_eq!(contract_keys.len(), 28);
+    }
+
+    #[tokio::test]
+    async fn devmap_architecture_is_core_tool_and_returns_budgeted_architecture() {
+        assert!(super::TOOLS
+            .iter()
+            .any(|(name, _)| *name == "devmap_architecture"));
+        assert!(super::CORE_TOOL_NAMES.contains(&"devmap_architecture"));
+
+        let root = std::env::temp_dir().join(format!(
+            "devmap-mcp-arch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("api")).unwrap();
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        std::fs::write(
+            root.join("store/db.ts"),
+            "export function fetchRow() { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("api/handler.ts"),
+            "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+        )
+        .unwrap();
+
+        let db = root.join(".devmap/codeintel/devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let extractions = vec![
+            devmap_extract::extract_file(
+                "store/db.ts",
+                "export function fetchRow() { return 1; }\n",
+            ),
+            devmap_extract::extract_file(
+                "api/handler.ts",
+                "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+            ),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = Store::open(&db).expect("create store");
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("save generation");
+        drop(store);
+
+        let slot = Arc::new(StoreSlot::new(&db));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_architecture",
+                "arguments": {
+                    "repo_path": root.to_string_lossy(),
+                    "budget": 2000
+                }
+            }
+        });
+        let reply = super::handle_line(&slot, &request.to_string())
+            .await
+            .expect("architecture reply");
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        let sc = &reply["result"]["structuredContent"];
+        assert!(sc["layers"].is_array(), "{sc}");
+        assert!(sc["subsystems"].is_array(), "{sc}");
+        assert_eq!(sc["edges"].as_array().map(|a| a.len()), Some(1), "{sc}");
+        assert_eq!(sc["total"], json!(2), "{sc}");
+        assert_eq!(sc["truncated"], json!(false), "{sc}");
+        assert!(sc["source_freshness"].is_object(), "{sc}");
+
+        // Verify layer filter works over MCP.
+        let filtered_req = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_architecture",
+                "arguments": {
+                    "repo_path": root.to_string_lossy(),
+                    "layer": "api",
+                    "depth": 0,
+                    "budget": 2000
+                }
+            }
+        });
+        let filtered_reply = super::handle_line(&slot, &filtered_req.to_string())
+            .await
+            .expect("filtered architecture reply");
+        assert_eq!(
+            filtered_reply["result"]["isError"],
+            json!(false),
+            "{filtered_reply}"
+        );
+        let fsc = &filtered_reply["result"]["structuredContent"];
+        assert_eq!(fsc["total"], json!(1), "{fsc}");
+        assert_eq!(fsc["subsystems"][0]["subsystem_id"], json!("api"), "{fsc}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

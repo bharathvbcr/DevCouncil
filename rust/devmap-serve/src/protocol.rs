@@ -686,6 +686,14 @@ pub enum IpcCommand {
     Dead {
         #[serde(default = "default_budget")]
         budget: u32,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        languages: Vec<String>,
+        #[serde(default)]
+        kinds: Vec<String>,
+        #[serde(default)]
+        min_confidence: f32,
     },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
@@ -855,9 +863,9 @@ pub enum IpcCommand {
     Clones {
         #[serde(default = "default_budget")]
         budget: u32,
-        /// `exact`, `structural`, or absent for both. Rejected rather than
-        /// silently ignored when it is anything else, so a typo cannot come
-        /// back as a full report the caller reads as filtered.
+        /// `exact`, `structural`, `near`, or absent for all. Rejected rather
+        /// than silently ignored when it is anything else, so a typo cannot
+        /// come back as a full report the caller reads as filtered.
         #[serde(default)]
         kind: Option<String>,
         #[serde(default)]
@@ -866,6 +874,14 @@ pub enum IpcCommand {
         /// symbol from it. Absent for every group.
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        include_tests: bool,
+        #[serde(default)]
+        cross_file_only: bool,
+        #[serde(default)]
+        min_similarity: Option<f32>,
+        #[serde(default)]
+        granularity: Option<String>,
     },
     /// Ephemeral credential handoff from Waylode's AccountService over the
     /// local domain socket. Secrets are held strictly in memory inside
@@ -881,6 +897,19 @@ pub enum IpcCommand {
         crypto_preview: bool,
         #[serde(default)]
         pull_on_attach: bool,
+    },
+    /// Architectural layers, subsystem boundaries, entry points, and
+    /// cross-subsystem edges from normalized store tables (merged with live
+    /// worktree delta overlays).
+    Architecture {
+        #[serde(default)]
+        subsystem: Option<String>,
+        #[serde(default)]
+        layer: Option<String>,
+        #[serde(default)]
+        depth: Option<u32>,
+        #[serde(default = "default_budget")]
+        budget: u32,
     },
 }
 
@@ -1289,7 +1318,11 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", *budget, *depth, Some(*min_confidence))
         }
-        IpcCommand::Dead { budget } => ("", *budget, 1, None),
+        IpcCommand::Dead {
+            budget,
+            min_confidence,
+            ..
+        } => ("", *budget, 1, Some(*min_confidence)),
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
         IpcCommand::Explore {
             query,
@@ -1372,16 +1405,35 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             ..
         } => (file.as_str(), *budget, 1, Some(*min_confidence)),
         IpcCommand::Clones {
-            budget, kind, path, ..
+            budget,
+            kind,
+            path,
+            min_similarity,
+            granularity,
+            ..
         } => {
-            // Asks the parser rather than re-listing the names: a third kind
+            // Asks the parser rather than re-listing the names: a new kind
             // added later must not be accepted here and then silently ignored
             // by the filter, which is how a caller ends up reading an
             // unfiltered report as a filtered one.
             if let Some(kind) = kind {
                 if devmap_query::parse_clone_kind(kind).is_none() {
                     return Err(format!(
-                        "clone kind must be 'exact' or 'structural', got '{kind}'"
+                        "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                    ));
+                }
+            }
+            if let Some(gran) = granularity {
+                if devmap_query::parse_clone_granularity(gran).is_none() {
+                    return Err(format!(
+                        "clone granularity must be 'symbols', 'blocks', or 'all', got '{gran}'"
+                    ));
+                }
+            }
+            if let Some(sim) = min_similarity {
+                if !sim.is_finite() || *sim <= 0.0 || *sim > 1.0 {
+                    return Err(format!(
+                        "clone min_similarity must be a finite number in (0.0, 1.0], got '{sim}'"
                     ));
                 }
             }
@@ -1394,6 +1446,34 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 }
             }
             (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            depth,
+            budget,
+        } => {
+            if let Some(sub) = subsystem.as_deref() {
+                if sub.len() > MAX_QUERY_BYTES {
+                    return Err(format!("subsystem filter exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+            }
+            if let Some(l) = layer.as_deref() {
+                if l.len() > MAX_QUERY_BYTES {
+                    return Err(format!("layer filter exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+            }
+            if let Some(d) = depth {
+                if *d as usize > MAX_TRAVERSAL_DEPTH {
+                    return Err(format!("depth exceeds {MAX_TRAVERSAL_DEPTH}"));
+                }
+            }
+            (
+                subsystem.as_deref().or(layer.as_deref()).unwrap_or(""),
+                *budget,
+                1,
+                None,
+            )
         }
     };
     if text.len() > MAX_QUERY_BYTES {
@@ -2105,7 +2185,21 @@ pub(crate) fn dispatch_with_stacked(
                 parsed_min_rung(&min_rung),
             )?,
         })),
-        IpcCommand::Dead { budget } => Ok(serde_json::to_value(engine.dead_symbols(budget)?)?),
+        IpcCommand::Dead {
+            budget,
+            paths,
+            languages,
+            kinds,
+            min_confidence,
+        } => {
+            let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
+                .map_err(anyhow::Error::msg)?;
+            Ok(serde_json::to_value(engine.dead_symbols_filtered(
+                budget,
+                filter.as_ref(),
+                min_confidence,
+            )?)?)
+        }
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
         }
@@ -2293,21 +2387,48 @@ pub(crate) fn dispatch_with_stacked(
             kind,
             min_nodes,
             path,
+            include_tests,
+            cross_file_only,
+            min_similarity,
+            granularity,
         } => {
-            // `validate` has already rejected any kind string that is neither
-            // of the two, so `None` here means "no filter requested".
             let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-            Ok(serde_json::to_value(engine.clones(
-                budget,
-                wanted,
+            let gran = granularity
+                .as_deref()
+                .and_then(devmap_query::parse_clone_granularity)
+                .unwrap_or(devmap_analyze::CloneGranularity::Symbols);
+            let options = devmap_query::CloneQueryOptions {
+                kind: wanted,
                 min_nodes,
-                path.as_deref(),
-            )?)?)
+                under: path.as_deref(),
+                include_tests,
+                cross_file_only,
+                min_similarity: min_similarity
+                    .unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
+                granularity: gran,
+            };
+            Ok(serde_json::to_value(
+                engine.clones_with_options(budget, &options)?,
+            )?)
         }
         IpcCommand::CacheSyncConfig { .. } => {
             anyhow::bail!(
                 "cache_sync_config is handled by the daemon transport, not store dispatch"
             )
+        }
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            depth,
+            budget,
+        } => {
+            let query = devmap_query::ArchitectureQuery {
+                subsystem,
+                layer,
+                depth,
+                budget,
+            };
+            Ok(serde_json::to_value(engine.architecture(&query)?)?)
         }
     }
 }

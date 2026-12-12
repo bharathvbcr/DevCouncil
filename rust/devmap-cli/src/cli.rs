@@ -265,6 +265,7 @@ impl Cli {
             | Commands::Routes(commands::routes::Args { path, .. })
             | Commands::ShapeCheck(commands::shape_check::Args { path, .. })
             | Commands::ApiImpact(commands::api_impact::Args { path, .. })
+            | Commands::BreakingCheck(commands::breaking_check::Args { path, .. })
             | Commands::Paths(commands::paths::Args { path }) => path.clone(),
             // The positional is optional here so `run` can tell a spelled path
             // from the default and refuse one that names another repository
@@ -648,6 +649,10 @@ pub(crate) enum Commands {
     /// `structural` groups are the same shape under renaming, and are limited
     /// to callables.
     Clones(commands::clones::Args),
+    /// Query architectural layers, subsystem boundaries, entry points, and
+    /// cross-subsystem edges from normalized store tables (merged with live
+    /// worktree delta overlays).
+    Architecture(commands::architecture::Args),
     /// Write the consumer artifacts: `repo_map.json` and its symbol-level
     /// companion `code_graph.json`.
     ///
@@ -803,6 +808,10 @@ pub(crate) enum Commands {
     #[command(name = "api-impact")]
     ApiImpact(commands::api_impact::Args),
 
+    /// Evaluate breaking changes (symbol deltas, transitive callers, route contracts) over a git range.
+    #[command(name = "breaking-check")]
+    BreakingCheck(commands::breaking_check::Args),
+
     /// Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes.
     #[command(name = "lean-tcb")]
     LeanTcb(commands::lean_tcb::Args),
@@ -951,7 +960,14 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
-        Commands::Dead(commands::dead::Args { budget }) => check_budget(*budget),
+        Commands::Dead(commands::dead::Args {
+            budget,
+            min_confidence,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            check_confidence(*min_confidence)
+        }
         Commands::Skeleton(commands::skeleton::Args { budget, .. }) => check_budget(*budget),
         Commands::Suspects(commands::suspects::Args { since, depth, .. }) => {
             // A blank revision would make the window `..HEAD`, which git reads
@@ -1104,6 +1120,15 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_confidence(*min_confidence)
         }
         Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
+        Commands::Architecture(commands::architecture::Args { budget, depth, .. }) => {
+            check_budget(*budget)?;
+            if let Some(d) = depth {
+                if *d as usize > MAX_TRAVERSAL_DEPTH {
+                    return Err(format!("--depth must be at most {MAX_TRAVERSAL_DEPTH}"));
+                }
+            }
+            Ok(())
+        }
         Commands::History(commands::history::Args { last }) => {
             if *last == 0 {
                 return Err("--last must be at least 1".to_string());
@@ -1145,6 +1170,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Routes(_)
         | Commands::ShapeCheck(_)
         | Commands::ApiImpact(_)
+        | Commands::BreakingCheck(_)
         | Commands::Claude(_)
         | Commands::Skills(_)
         | Commands::Agents(_)
@@ -1205,6 +1231,7 @@ impl Commands {
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
             Commands::Clones(_) => "clones",
+            Commands::Architecture(_) => "architecture",
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
@@ -1325,6 +1352,11 @@ mod tests {
                 "devmap_preview",
             ),
             (&["devmap", "clones"], "clones", "devmap_clones"),
+            (
+                &["devmap", "architecture"],
+                "architecture",
+                "devmap_architecture",
+            ),
             (
                 &["devmap", "cypher", "MATCH (a)-[r]->(b) RETURN a, b LIMIT 1"],
                 "cypher",
