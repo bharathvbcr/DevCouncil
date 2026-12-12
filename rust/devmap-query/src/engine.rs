@@ -4557,6 +4557,10 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
         resolution: None,
         evidence: Some(evidence),
         details: None,
+        access_mode: edge
+            .access_mode
+            .as_deref()
+            .and_then(devmap_extract::model::AccessMode::from_stored),
     })
 }
 

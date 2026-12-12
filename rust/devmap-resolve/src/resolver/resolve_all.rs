@@ -2648,7 +2648,10 @@ impl Resolver {
                         edges.extend(self.resolve_entry_name_reference(ext, reference));
                         continue;
                     }
-                    if let Some(edge) = self.resolve_name_reference(ext, family, reference) {
+                    if let Some(mut edge) = self.resolve_name_reference(ext, family, reference) {
+                        if edge.access_mode.is_none() {
+                            edge.access_mode = reference.access_mode;
+                        }
                         edges.push(edge);
                         continue;
                     }
@@ -3113,6 +3116,7 @@ impl Resolver {
                 && left.confidence == right.confidence
                 && left.resolution == right.resolution
                 && left.details == right.details
+                && left.access_mode == right.access_mode
         });
 
         // R4: emission order must not depend on input iteration order.
@@ -3181,6 +3185,7 @@ pub(super) fn edge_order(left: &ResolvedEdge, right: &ResolvedEdge) -> std::cmp:
         })
         .then_with(|| format!("{:?}", left.resolution).cmp(&format!("{:?}", right.resolution)))
         .then_with(|| left.details.cmp(&right.details))
+        .then_with(|| left.access_mode.cmp(&right.access_mode))
 }
 
 /// The emission order of `resolve_pass`'s unresolved ledger (R4).

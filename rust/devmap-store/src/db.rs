@@ -1564,6 +1564,35 @@ pub struct StoredEdge {
     /// column existed. Decoded by `edge_resolution`, which labels the `None`
     /// case as a reconstruction rather than a reading.
     pub resolution: Option<String>,
+    /// `generation_edges.access_mode` as stored (`"read"`, `"write"`,
+    /// `"read_write"`), or `None` when unrecorded. `None` is strictly distinct
+    /// from `Some("read")`.
+    pub access_mode: Option<String>,
+}
+
+/// Exact counts of edge access semantics, keeping `unrecorded` (`NULL`/`None`)
+/// strictly distinct from `read`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccessModeCounts {
+    pub read: usize,
+    pub write: usize,
+    pub read_write: usize,
+    pub unrecorded: usize,
+}
+
+impl AccessModeCounts {
+    pub fn record(&mut self, access_mode: Option<&str>) {
+        match access_mode {
+            Some("read") => self.read += 1,
+            Some("write") => self.write += 1,
+            Some("read_write") => self.read_write += 1,
+            _ => self.unrecorded += 1,
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.read + self.write + self.read_write + self.unrecorded
+    }
 }
 
 /// One generation's `paths` rows, ordered once so a path comparison is a `u32`
@@ -1659,6 +1688,7 @@ struct EdgeTuple<'a> {
     confidence: u64,
     resolution: Option<std::borrow::Cow<'a, str>>,
     candidate_total: Option<i64>,
+    access_mode: Option<std::borrow::Cow<'a, str>>,
 }
 
 /// The end of a bucket chain. `u32::MAX` rather than `Option<u32>` so the array
@@ -1931,6 +1961,9 @@ fn edge_tuple<'a>(
         // target has no candidate list, and writing 1 there would make a certain
         // edge look like a one-candidate ambiguity.
         candidate_total: crate::edge_index::ambiguous_candidate_total(edge.resolution.as_deref()),
+        access_mode: edge
+            .access_mode
+            .map(|mode| std::borrow::Cow::Borrowed(mode.as_str())),
     }
 }
 
@@ -2803,6 +2836,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "confidence",
             "resolution",
             "candidate_total",
+            "access_mode",
         ],
     ),
     // The v17 payload split's two base tables. They were validated only
@@ -2850,6 +2884,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "candidate_total",
             "valid_from",
             "valid_to",
+            "access_mode",
         ],
     ),
     (

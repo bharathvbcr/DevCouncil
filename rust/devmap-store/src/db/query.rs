@@ -976,7 +976,7 @@ impl Store {
                 .join(",");
             let sql = format!(
                 "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                        e.edge_kind, e.confidence, e.resolution
+                        e.edge_kind, e.confidence, e.resolution, e.access_mode
                  FROM generation_edges e
                  JOIN paths sp ON sp.id = e.source_file_id
                  JOIN paths tp ON tp.id = e.target_file_id
@@ -1003,6 +1003,7 @@ impl Store {
                     edge_kind: row.get(4)?,
                     confidence: row.get(5)?,
                     resolution: row.get(6)?,
+                    access_mode: row.get(7)?,
                 })
             })?;
             for row in rows {
@@ -1104,7 +1105,7 @@ impl Store {
     ) -> Result<Vec<StoredEdge>> {
         let mut stmt = snapshot.prepare(
             "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                    e.edge_kind, e.confidence, e.resolution
+                    e.edge_kind, e.confidence, e.resolution, e.access_mode
              FROM generation_edges e
              JOIN paths sp ON sp.id = e.source_file_id
              JOIN paths tp ON tp.id = e.target_file_id
@@ -1125,10 +1126,85 @@ impl Store {
                     edge_kind: row.get(4)?,
                     confidence: row.get(5)?,
                     resolution: row.get(6)?,
+                    access_mode: row.get(7)?,
                 })
             },
         )?;
         rows.collect()
+    }
+
+    /// Return edges referencing `symbol` (as target or source) directly from
+    /// SQLite's `generation_edges` view, optionally filtered by `access_mode`.
+    ///
+    /// Does not decompress `file_payloads` or touch the CSR sidecar.
+    /// `filter = Some(Some("write"))` matches only `"write"`; `filter = Some(None)`
+    /// matches only `NULL` (`unrecorded`); `filter = None` returns all edges.
+    pub fn edges_for_symbol_by_access_mode(
+        &self,
+        symbol: &str,
+        filter: Option<Option<&str>>,
+        min_confidence: f32,
+    ) -> Result<Vec<StoredEdge>> {
+        let min_confidence = checked_min_confidence(min_confidence)?;
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let (mode_clause, mode_param): (&str, Option<&str>) = match filter {
+            None => ("", None),
+            Some(None) => ("AND e.access_mode IS NULL", None),
+            Some(Some(mode)) => ("AND e.access_mode = ?4", Some(mode)),
+        };
+        let sql = format!(
+            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
+                    e.edge_kind, e.confidence, e.resolution, e.access_mode
+             FROM generation_edges e
+             JOIN paths sp ON sp.id = e.source_file_id
+             JOIN paths tp ON tp.id = e.target_file_id
+             WHERE e.generation_id = ?1
+               AND (e.target_symbol = ?2 OR e.source_symbol = ?2)
+               AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)
+               {mode_clause}
+             ORDER BY e.confidence DESC, sp.path, tp.path,
+                      e.source_symbol, e.target_symbol, e.edge_kind, e.access_mode"
+        );
+        let mut stmt = snapshot.prepare(&sql)?;
+        let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(4);
+        bound.push(&gen);
+        bound.push(&symbol);
+        bound.push(&min_confidence);
+        if let Some(ref mode) = mode_param {
+            bound.push(mode);
+        }
+        let rows = stmt.query_map(bound.as_slice(), |row| {
+            Ok(StoredEdge {
+                source_file: row.get(0)?,
+                target_file: row.get(1)?,
+                source_symbol: row.get(2)?,
+                target_symbol: row.get(3)?,
+                edge_kind: row.get(4)?,
+                confidence: row.get(5)?,
+                resolution: row.get(6)?,
+                access_mode: row.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Exact `read`, `write`, `read_write`, and `unrecorded` counts for edges
+    /// touching `symbol` in the latest generation, read directly from SQLite's
+    /// `generation_edges` view without decompressing payload blobs or reading CSR.
+    pub fn access_mode_counts_for_symbol(
+        &self,
+        symbol: &str,
+        min_confidence: f32,
+    ) -> Result<super::AccessModeCounts> {
+        let edges = self.edges_for_symbol_by_access_mode(symbol, None, min_confidence)?;
+        let mut counts = super::AccessModeCounts::default();
+        for edge in &edges {
+            counts.record(edge.access_mode.as_deref());
+        }
+        Ok(counts)
     }
 
     /// Every edge in the latest generation at or above `min_confidence`.
@@ -1389,7 +1465,7 @@ impl Store {
             .collect();
         let mut stmt = snapshot.prepare(
             "SELECT e.source_file_id, e.target_file_id, e.source_symbol,
-                    e.target_symbol, e.edge_kind, e.confidence, e.resolution
+                    e.target_symbol, e.edge_kind, e.confidence, e.resolution, e.access_mode
              FROM generation_edges e
              WHERE e.generation_id = ?1",
         )?;
@@ -1410,6 +1486,7 @@ impl Store {
                     row.get_ref(4)?.as_str()?,
                     row.get(5)?,
                     row.get_ref(6)?.as_str_or_null()?,
+                    row.get_ref(7)?.as_str_or_null()?,
                 )
                 .map_err(|error| refusal(error.to_string()))?;
         }

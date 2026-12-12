@@ -580,6 +580,10 @@ pub struct ResolvedEdge {
     #[serde(default)]
     pub evidence: Option<Evidence>,
     pub details: Option<String>,
+    /// Verified read/write access semantics when recorded for this edge; `None`
+    /// means unrecorded and is strictly distinct from `Some(AccessMode::Read)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
 }
 
 impl ResolvedEdge {
@@ -617,7 +621,13 @@ impl ResolvedEdge {
             }),
             resolution: Some(resolution),
             details,
+            access_mode: None,
         }
+    }
+
+    pub fn with_access_mode(mut self, access_mode: Option<AccessMode>) -> Self {
+        self.access_mode = access_mode;
+        self
     }
 }
 

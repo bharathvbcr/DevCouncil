@@ -1777,7 +1777,55 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// Recreate the `generation_edges` view with `edge_rows.access_mode` exposed.
+pub const MIGRATION_V30_TO_V31_VIEW: &str = r#"
+DROP VIEW IF EXISTS generation_edges;
+CREATE VIEW generation_edges AS
+SELECT g.id            AS generation_id,
+       e.edge_id       AS ordinal,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       e.source_symbol   AS source_symbol,
+       e.target_symbol   AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total,
+       e.access_mode     AS access_mode
+  FROM edge_rows e
+  JOIN generations g
+    ON g.id >= e.valid_from
+   AND (e.valid_to IS NULL OR g.id < e.valid_to);
+"#;
+
+/// v31: add nullable `access_mode` (`read`, `write`, `read_write`, or `NULL`
+/// for unrecorded) to `edge_rows` and expose it in `generation_edges`.
+///
+/// Additive like v27: `MIN_READER_SCHEMA_VERSION` stays at 30 because existing
+/// columns and `EdgeKind` values are unchanged, and `NULL` is never backfilled
+/// as `read`. No new secondary indexes are added on `edge_rows`.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+ALTER TABLE edge_rows ADD COLUMN access_mode TEXT;
+DROP VIEW IF EXISTS generation_edges;
+CREATE VIEW generation_edges AS
+SELECT g.id            AS generation_id,
+       e.edge_id       AS ordinal,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       e.source_symbol   AS source_symbol,
+       e.target_symbol   AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total,
+       e.access_mode     AS access_mode
+  FROM edge_rows e
+  JOIN generations g
+    ON g.id >= e.valid_from
+   AND (e.valid_to IS NULL OR g.id < e.valid_to);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1815,7 +1863,8 @@ pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 30)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1943,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 adds nullable `access_mode` on `edge_rows` and exposes it in `generation_edges`.
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

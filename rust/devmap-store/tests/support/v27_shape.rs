@@ -13,6 +13,28 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v31's one column on `edge_rows` and the updated `generation_edges` view.
+/// The view must be restored to its v30 10-column shape before dropping the
+/// column, because SQLite refuses `DROP COLUMN` while a view references it.
+#[allow(dead_code)]
+pub const REDUCE_V31_TO_V30: &str = "DROP VIEW generation_edges;
+     CREATE VIEW generation_edges AS
+     SELECT g.id            AS generation_id,
+            e.edge_id       AS ordinal,
+            e.source_file_id  AS source_file_id,
+            e.target_file_id  AS target_file_id,
+            e.source_symbol   AS source_symbol,
+            e.target_symbol   AS target_symbol,
+            e.edge_kind       AS edge_kind,
+            e.confidence      AS confidence,
+            e.resolution      AS resolution,
+            e.candidate_total AS candidate_total
+       FROM edge_rows e
+       JOIN generations g
+         ON g.id >= e.valid_from
+        AND (e.valid_to IS NULL OR g.id < e.valid_to);
+     ALTER TABLE edge_rows DROP COLUMN access_mode;";
+
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 

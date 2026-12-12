@@ -20,6 +20,7 @@ fn edge(confidence: f32, index: usize) -> ResolvedEdge {
         resolution: None,
         evidence: None,
         details: None,
+        access_mode: None,
     }
 }
 

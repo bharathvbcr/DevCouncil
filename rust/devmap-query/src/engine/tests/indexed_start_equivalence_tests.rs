@@ -19,6 +19,7 @@ fn stored(
         edge_kind: edge_kind_name(kind).to_string(),
         confidence,
         resolution: None,
+        access_mode: None,
     }
 }
 

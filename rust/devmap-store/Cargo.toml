@@ -213,3 +213,8 @@ required-features = ["parse"]
 [[test]]
 name = "c_header_reparse_and_statics_roundtrip"
 required-features = ["parse"]
+
+# v31 edge_rows.access_mode persistence, v30 reader compatibility, and delta fallback.
+[[test]]
+name = "v31_edge_access_mode"
+required-features = ["parse"]

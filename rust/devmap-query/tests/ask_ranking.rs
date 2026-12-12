@@ -380,6 +380,7 @@ fn call_adjacency_excludes_edges_below_the_floor() {
             edge_kind: "Calls".into(),
             confidence: Confidence::SPECULATIVE.0,
             resolution: Some("AmbiguousGlobal".into()),
+            access_mode: None,
         }]),
         None,
     )

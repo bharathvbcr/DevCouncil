@@ -128,6 +128,7 @@ pub(super) fn maybe_push_name_reference(
                 ),
                 assigned_to: None,
                 receiver_expr: Some(receiver),
+                access_mode: None,
             });
             return;
         }
@@ -163,6 +164,7 @@ pub(super) fn maybe_push_name_reference(
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
         receiver_expr: member_access_receiver(node, source),
+        access_mode: None,
     });
 }
 
@@ -220,6 +222,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol: enclosing_symbol.clone(),
         assigned_to: Some(binding.clone()),
         receiver_expr: None,
+        access_mode: None,
     });
     references.push(ExtractedReference {
         name,
@@ -228,6 +231,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol,
         assigned_to: Some(binding),
         receiver_expr: None,
+        access_mode: None,
     });
     true
 }
