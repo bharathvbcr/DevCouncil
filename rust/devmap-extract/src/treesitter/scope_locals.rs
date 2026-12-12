@@ -200,8 +200,11 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str, lang: &str) -
     let mut module_bindings = HashSet::new();
     // Names declared `global` or `nonlocal` inside a Python callable scope.
     // Assignments to these mutate outer bindings and must never shadow reads
-    // or writes in this scope.
+    // or writes in this scope, while pure declarations (such as a local import
+    // alias in the same scope) remain local bindings so conflicting forms like
+    // `from . import m as cr; global cr` still abstain during resolution.
     let mut python_nonlocals = HashSet::new();
+    let mut python_assignment_locals = HashSet::new();
     let priority = is_priority_access_lang(lang);
     let mut worklist = Vec::new();
     push_children(scope, &mut worklist);
@@ -232,7 +235,7 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str, lang: &str) -
             }
             continue;
         }
-        let is_local_binding = if matches!(
+        let (is_pure_binding, is_py_assign_binding) = if matches!(
             node.kind(),
             "identifier"
                 | "simple_identifier"
@@ -240,15 +243,17 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str, lang: &str) -
                 | "shorthand_property_identifier_pattern"
         ) {
             if priority {
-                is_pure_declaration_name(node, lang, source)
-                    || (lang == "python" && is_python_local_assignment_target(node))
+                let pure = is_pure_declaration_name(node, lang, source);
+                let py_assign =
+                    !pure && lang == "python" && is_python_local_assignment_target(node);
+                (pure, py_assign)
             } else {
-                is_defining_name(node)
+                (is_defining_name(node), false)
             }
         } else {
-            false
+            (false, false)
         };
-        if is_local_binding
+        if (is_pure_binding || is_py_assign_binding)
             && !js_names_a_loaded_module(node, source)
             && !is_js_export_specifier_name(node)
         {
@@ -257,13 +262,22 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str, lang: &str) -
                 if module_binding_is_symbol(node, source) {
                     module_bindings.insert(name);
                 } else if !is_symbol_binding(node, source) {
-                    locals.insert(name);
+                    if is_py_assign_binding {
+                        python_assignment_locals.insert(name);
+                    } else {
+                        locals.insert(name);
+                    }
                 }
             }
         }
         push_children_reversed(node, &mut worklist);
     }
-    locals.retain(|name| !module_bindings.contains(name) && !python_nonlocals.contains(name));
+    for name in python_assignment_locals {
+        if !python_nonlocals.contains(&name) {
+            locals.insert(name);
+        }
+    }
+    locals.retain(|name| !module_bindings.contains(name));
     locals
 }
 
