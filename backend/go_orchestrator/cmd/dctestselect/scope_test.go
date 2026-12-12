@@ -27,10 +27,13 @@ func TestScopeSkipsTheFullSuiteOnlyForAUsableNarrowSelection(t *testing.T) {
 	narrow := func(b *BlastSummary) Plan {
 		return Plan{Schema: planSchema, Blast: b, Selected: []Selected{sel}, Full: []Command{helper("ok")}}
 	}
+	deferred := narrow(blast())
+	deferred.DeferredFull = []string{"go"}
 	plans := map[string]any{
 		"narrow": narrow(blast()),
 		// A change outside any symbol is widened to its owner, not a lower bound.
 		"unattributed":  narrow(blast("change_unattributed", "owners_unavailable")),
+		"deferred-full": deferred,
 		"impact-capped": narrow(blast("change_unattributed", "impact_incomplete")),
 		"tests-capped":  narrow(blast("affected_tests_incomplete")),
 		"no-blast":      narrow(nil),
@@ -56,6 +59,7 @@ func TestScopeSkipsTheFullSuiteOnlyForAUsableNarrowSelection(t *testing.T) {
 	}{
 		{"narrow", 0, "stands in for the full suite"},
 		{"unattributed", 0, "stands in for the full suite"},
+		{"deferred-full", 1, "deferred full suite(s) (go)"},
 		{"impact-capped", 1, "impact_incomplete"},
 		{"tests-capped", 1, "affected_tests_incomplete"},
 		{"no-blast", 1, "no blast summary"},
@@ -77,6 +81,99 @@ func TestScopeSkipsTheFullSuiteOnlyForAUsableNarrowSelection(t *testing.T) {
 		if !strings.Contains(out.String(), c.says) {
 			t.Errorf("%s: stdout %q does not say %q", c.plan, out.String(), c.says)
 		}
+	}
+}
+
+// End-to-end BuildPlan -> plan.json -> scope: when BuildPlan drops a full Go
+// command beside a Rust subset (either from a mixed Rust+Go change or from
+// crossProcess widening), scope must exit 1 so pull requests do not skip the
+// full suite and run zero Go tests. A narrow mixed subset still exits 0.
+func TestScopeForcesFullSuiteWhenBuildPlanDefersFullGoBesideARustSubset(t *testing.T) {
+	dir := t.TempDir()
+
+	mixedFullGo := inputs(
+		withChanged("rust/ca/src/engine.rs", "go/lib/l.go"),
+		withSeed("rust/ca/src/engine.rs", "run"),
+		withSeed("go/lib/l.go", "L"),
+	)
+	mixedFullGo.Go = &GoWorkspace{Module: module, Packages: []GoPackage{
+		{ImportPath: module + "/lib", Dir: "go/lib", GoFiles: []string{"go/lib/l.go"}, TestFiles: []string{"go/lib/l_test.go"}},
+		{ImportPath: module + "/top", Dir: "go/top", TestFiles: []string{"go/top/t_test.go"}, Imports: []string{module + "/lib", "testing"}},
+	}}
+
+	crossProcessFullGo := inputs(
+		withChanged("rust/devmap-cli/src/main.rs"),
+		withSeed("rust/devmap-cli/src/main.rs", "main"),
+	)
+	crossProcessFullGo.Go = &GoWorkspace{Module: module, Packages: []GoPackage{
+		{ImportPath: module + "/drv", Dir: "go/drv", TestFiles: []string{"go/drv/d_test.go"}, Imports: []string{module + "/testsupport", "testing"}},
+		{ImportPath: module + "/viadevmap", Dir: "go/viadevmap", TestFiles: []string{"go/viadevmap/v_test.go"}, Imports: []string{module + "/dc/devmap"}},
+		{ImportPath: module + "/testsupport", Dir: "go/testsupport", GoFiles: []string{"go/testsupport/t.go"}},
+	}}
+
+	narrowMixed := inputs(
+		withChanged("rust/ca/src/engine.rs", "go/pkga/a.go"),
+		withSeed("rust/ca/src/engine.rs", "run"),
+		withSeed("go/pkga/a.go", "A"),
+	)
+
+	cases := []struct {
+		name         string
+		in           Inputs
+		wantDeferred []string
+		wantCode     int
+		wantSays     string
+	}{
+		{
+			name:         "mixed-rust-and-full-go",
+			in:           mixedFullGo,
+			wantDeferred: []string{"go"},
+			wantCode:     1,
+			wantSays:     "deferred full suite(s) (go)",
+		},
+		{
+			name:         "cross-process-full-go",
+			in:           crossProcessFullGo,
+			wantDeferred: []string{"go"},
+			wantCode:     1,
+			wantSays:     "deferred full suite(s) (go)",
+		},
+		{
+			name:         "narrow-mixed-subset",
+			in:           narrowMixed,
+			wantDeferred: nil,
+			wantCode:     0,
+			wantSays:     "stands in for the full suite",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := BuildPlan(tc.in)
+			if p.Everything {
+				t.Fatalf("expected non-everything plan, got Everything=true (widened=%v)", p.Widened)
+			}
+			if len(p.DeferredFull) != len(tc.wantDeferred) {
+				t.Fatalf("DeferredFull = %v, want %v", p.DeferredFull, tc.wantDeferred)
+			}
+			for i := range tc.wantDeferred {
+				if p.DeferredFull[i] != tc.wantDeferred[i] {
+					t.Fatalf("DeferredFull = %v, want %v", p.DeferredFull, tc.wantDeferred)
+				}
+			}
+			planPath := filepath.Join(dir, tc.name+".json")
+			if err := writeAtomic(planPath, p); err != nil {
+				t.Fatal(err)
+			}
+			var out, errs bytes.Buffer
+			code := run(context.Background(), []string{"scope", "--plan", planPath}, &out, &errs)
+			if code != tc.wantCode {
+				t.Fatalf("scope exit %d, want %d (stdout %q, stderr %q)", code, tc.wantCode, out.String(), errs.String())
+			}
+			if !strings.Contains(out.String(), tc.wantSays) {
+				t.Errorf("scope stdout %q does not contain %q", out.String(), tc.wantSays)
+			}
+		})
 	}
 }
 
