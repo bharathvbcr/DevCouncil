@@ -2755,12 +2755,41 @@ fn repository_output_schema() -> Value {
     })
 }
 
+fn snapshot_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Atomic index snapshot identity and freshness captured on the same store \
+    handle that answered this tool call (host contract v2).",
+        "properties": {
+            "host_contract_version": {"type": "integer"},
+            "db_path": {"type": "string"},
+            "generation_id": {"type": ["integer", "null"]},
+            "is_fresh": {"type": "boolean"},
+            "schema_version": {"type": "integer"},
+            "expected_schema_version": {"type": "integer"},
+            "schema_relation": {"type": "string"},
+            "reader_ready": {"type": "boolean"},
+            "query_ready": {"type": "boolean"},
+            "source_freshness": {"type": "object"}
+        }
+    })
+}
+
 fn with_repository_output(mut schema: Value) -> Value {
     let Some(object) = schema.as_object_mut() else {
         return schema;
     };
     if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
         properties.insert("repository".into(), repository_output_schema());
+        properties.insert("snapshot".into(), snapshot_output_schema());
+        properties.insert(
+            "shared_envelope".into(),
+            json!({
+                "type": "object",
+                "description": "Envelope fields (`source_freshness`, `walk_incomplete`, \
+            `completeness`) hoisted once at top level when identical across every sub-envelope."
+            }),
+        );
     }
     match object.get_mut("required") {
         Some(Value::Array(required)) => {
@@ -3600,6 +3629,7 @@ async fn call_tool(
     let mut outcome = run_dispatch(
         engine,
         attr_root.clone(),
+        db_path.clone(),
         request,
         &cancel,
         CALL_TIMEOUT.saturating_sub(started.elapsed()),
@@ -3842,6 +3872,7 @@ async fn recover_from_damage(
     let again = run_dispatch(
         engine,
         attr_root,
+        db_path.to_path_buf(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -3908,6 +3939,7 @@ async fn recover_from_poison(
     run_dispatch(
         engine,
         attr_root,
+        db_path.to_path_buf(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -3987,6 +4019,7 @@ async fn recover_from_full_text_damage(
     let again = run_dispatch(
         Arc::clone(&candidate.store),
         attr_root,
+        db_path.to_path_buf(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -4034,6 +4067,7 @@ type DispatchOutcome =
 async fn run_dispatch(
     engine: Arc<Store>,
     attr_root: PathBuf,
+    db_path: PathBuf,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     budget: Duration,
@@ -4041,14 +4075,42 @@ async fn run_dispatch(
     let worker_cancel = cancel.clone();
     let unapplied = crate::protocol::UnappliedEdits::default();
     let handle = tokio::task::spawn_blocking(move || {
-        dispatch_with_stacked_overlay(&engine, &attr_root, request, &worker_cancel, &unapplied)
+        dispatch_with_stacked_overlay(
+            &engine,
+            &attr_root,
+            &db_path,
+            request,
+            &worker_cancel,
+            &unapplied,
+        )
     });
     tokio::time::timeout(budget, handle).await
+}
+
+fn atomic_snapshot_json(engine: &Store, db_path: &Path) -> Value {
+    let generation_id = engine.latest_generation_id().ok().flatten();
+    let source_freshness =
+        devmap_query::model::SourceFreshness::from_store(engine.query_source_freshness());
+    let is_fresh = source_freshness.fresh.unwrap_or(false);
+    let query_ready = generation_id.is_some();
+    json!({
+        "host_contract_version": devmap_query::model::HOST_CONTRACT_VERSION,
+        "db_path": db_path.display().to_string(),
+        "generation_id": generation_id,
+        "is_fresh": is_fresh,
+        "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+        "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+        "schema_relation": "current",
+        "reader_ready": true,
+        "query_ready": query_ready,
+        "source_freshness": source_freshness,
+    })
 }
 
 fn dispatch_with_stacked_overlay(
     engine: &Store,
     attr_root: &Path,
+    db_path: &Path,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
@@ -4061,13 +4123,17 @@ fn dispatch_with_stacked_overlay(
     if crate::workspace_tools::is_workspace_command(&request.command) {
         return crate::workspace_tools::answer(attr_root, &request.command, cancel);
     }
-    let stacked = match crate::repo_scope::open_lane_for_call(attr_root) {
-        Ok(Some(stacked)) => stacked,
-        Ok(None) => return dispatch(engine, request, cancel, unapplied),
+    let mut value = match crate::repo_scope::open_lane_for_call(attr_root) {
+        Ok(Some(stacked)) => lane_answer(&stacked, request, cancel, unapplied)
+            .map_err(|error| name_lane_damage(attr_root, error))?,
+        Ok(None) => dispatch(engine, request, cancel, unapplied)?,
         Err(error) => return Err(name_lane_damage(attr_root, error)),
     };
-    lane_answer(&stacked, request, cancel, unapplied)
-        .map_err(|error| name_lane_damage(attr_root, error))
+    let snapshot = atomic_snapshot_json(engine, db_path);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("snapshot".into(), snapshot);
+    }
+    Ok(value)
 }
 
 fn lane_answer(
@@ -4124,9 +4190,14 @@ fn tool_success(
     candidates: &[PathBuf],
     repo_path_provided: bool,
 ) -> Value {
+    devmap_query::model::deduplicate_shared_envelope(&mut value);
     if let Some(object) = value.as_object_mut() {
         object.insert("repository".into(), attribution.to_json());
         if name == "devmap_status" {
+            object.insert(
+                "db_path".into(),
+                json!(attribution.store.display().to_string()),
+            );
             object.insert(
                 "candidate_roots".into(),
                 json!(candidates

@@ -1409,6 +1409,17 @@ impl<'a> StoreQueryEngine<'a> {
             self.store.latest_parse_failures()?
         };
         let note = failed_parse_note(total, &paths);
+        if total > 0 {
+            response.completeness.push(CompletenessRecord {
+                code: CompletenessCode::ParseFailures,
+                count: Some(total),
+                total: None,
+                lower_bound: false,
+                sample: paths,
+                generation_id: None,
+                detail: note.clone(),
+            });
+        }
         response.walk_incomplete =
             devmap_analyze::combine_reasons(response.walk_incomplete.take(), note.clone());
         Ok(note)
@@ -1452,6 +1463,15 @@ impl<'a> StoreQueryEngine<'a> {
                      these edges came from (it was pruned mid-query); callers the resolver could \
                      not bind are not listed — ask again"
                 );
+                response.completeness.push(CompletenessRecord {
+                    code: CompletenessCode::LedgerGenerationPruned,
+                    count: None,
+                    total: None,
+                    lower_bound: false,
+                    sample: Vec::new(),
+                    generation_id: Some(generation),
+                    detail: Some(note.clone()),
+                });
                 response.walk_incomplete = devmap_analyze::combine_reasons(
                     response.walk_incomplete.take(),
                     Some(note.clone()),
@@ -1462,30 +1482,44 @@ impl<'a> StoreQueryEngine<'a> {
         };
         let mut added = None;
         if !namesakes.sites.is_empty() || namesakes.truncated {
-            added = devmap_analyze::combine_reasons(
-                added,
-                Some(format!(
-                    "{}{} unresolved call site(s) name {} and are not edges — an untyped \
-                     receiver, a module loaded by path; they are listed in \
-                     `unresolved_namesakes` as candidates to verify, not as callers",
-                    if namesakes.truncated { "at least " } else { "" },
-                    namesakes.sites.len(),
-                    namesakes.names.join(", "),
-                )),
+            let detail = format!(
+                "{}{} unresolved call site(s) name {} and are not edges — an untyped \
+                 receiver, a module loaded by path; they are listed in \
+                 `unresolved_namesakes` as candidates to verify, not as callers",
+                if namesakes.truncated { "at least " } else { "" },
+                namesakes.sites.len(),
+                namesakes.names.join(", "),
             );
+            response.completeness.push(CompletenessRecord {
+                code: CompletenessCode::UnresolvedNamesakes,
+                count: Some(namesakes.sites.len()),
+                total: None,
+                lower_bound: namesakes.truncated,
+                sample: namesakes.names.clone(),
+                generation_id: Some(namesakes.generation_id),
+                detail: Some(detail.clone()),
+            });
+            added = devmap_analyze::combine_reasons(added, Some(detail));
         }
         // A capped check must not read as a clean one: an empty `sites` with
         // names left unchecked is "not looked", not "none there".
         if namesakes.names_not_checked > 0 {
-            added = devmap_analyze::combine_reasons(
-                added,
-                Some(format!(
-                    "the unresolved ledger was checked for {} name(s) only; {} more were not \
-                     looked up (`unresolved_namesakes.names_not_checked`)",
-                    namesakes.names.len(),
-                    namesakes.names_not_checked,
-                )),
+            let detail = format!(
+                "the unresolved ledger was checked for {} name(s) only; {} more were not \
+                 looked up (`unresolved_namesakes.names_not_checked`)",
+                namesakes.names.len(),
+                namesakes.names_not_checked,
             );
+            response.completeness.push(CompletenessRecord {
+                code: CompletenessCode::NamesakeNamesCapped,
+                count: Some(namesakes.names.len()),
+                total: Some(namesakes.names.len() + namesakes.names_not_checked),
+                lower_bound: false,
+                sample: Vec::new(),
+                generation_id: Some(namesakes.generation_id),
+                detail: Some(detail.clone()),
+            });
+            added = devmap_analyze::combine_reasons(added, Some(detail));
         }
         let site_budget = token_budget / 4;
         let full_len = namesakes.sites.len();
@@ -3890,6 +3924,7 @@ impl<'a> StoreQueryEngine<'a> {
                 tokens_used: 0,
                 resolution: ResolutionAvailability::Available,
                 walk_incomplete: None,
+                completeness: Vec::new(),
                 rungs: None,
                 dead_clusters: None,
                 dead_clusters_truncated: 0,

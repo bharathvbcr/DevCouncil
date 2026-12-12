@@ -627,13 +627,29 @@ fn status_exposes_a_versioned_reader_contract_and_distinguishes_schema_direction
     let root = fixture("host-reader-contract");
 
     let missing = one_json_line(&run(&root, &["--json", "status"]), "missing status");
-    assert_eq!(missing["host_contract_version"], 1, "{missing}");
+    assert_eq!(missing["host_contract_version"], 2, "{missing}");
     assert_eq!(missing["schema_relation"], "missing", "{missing}");
     assert_eq!(missing["reader_ready"], false, "{missing}");
     assert_eq!(missing["query_ready"], false, "{missing}");
     assert!(missing["binary_version"].as_str().is_some(), "{missing}");
     for capability in [
-        "status", "search", "explore", "impact", "trace", "affected", "html",
+        "status",
+        "search",
+        "explore",
+        "impact",
+        "trace",
+        "affected",
+        "ask_evidence",
+        "blast",
+        "suspects",
+        "skeleton",
+        "literals",
+        "doc_drift",
+        "routes",
+        "api_impact",
+        "cypher",
+        "preview",
+        "html",
     ] {
         assert_eq!(
             missing["capabilities"][capability], true,

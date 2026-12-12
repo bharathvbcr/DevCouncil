@@ -156,6 +156,22 @@ pub(super) fn query_file(query: &str) -> Option<&str> {
 }
 
 pub(super) fn qualify_response<T>(response: &mut Response<T>, reason: &str) {
+    let code = if reason.contains("no call extractor") {
+        crate::model::CompletenessCode::NoCallExtractor
+    } else {
+        crate::model::CompletenessCode::CoverageGap
+    };
+    response
+        .completeness
+        .push(crate::model::CompletenessRecord {
+            code,
+            count: None,
+            total: None,
+            lower_bound: false,
+            sample: Vec::new(),
+            generation_id: None,
+            detail: Some(reason.to_string()),
+        });
     response.walk_incomplete =
         devmap_analyze::combine_reasons(response.walk_incomplete.take(), Some(reason.to_string()));
 }
@@ -1276,8 +1292,20 @@ pub(super) fn radius_note(
     side: RadiusSide,
     keys: &[(String, BTreeSet<LangFamily>)],
     keys_not_checked: usize,
-    mut found: BTreeMap<String, (Vec<RadiusSite>, bool)>,
+    found: BTreeMap<String, (Vec<RadiusSite>, bool)>,
 ) -> Option<String> {
+    radius_completeness(side, keys, keys_not_checked, found).0
+}
+
+/// Structured completeness records and pre-sanitized summary for one radius
+/// check. Never includes raw receiver text — only counts, typed reason codes,
+/// and bounded callee name metadata.
+pub(super) fn radius_completeness(
+    side: RadiusSide,
+    keys: &[(String, BTreeSet<LangFamily>)],
+    keys_not_checked: usize,
+    mut found: BTreeMap<String, (Vec<RadiusSite>, bool)>,
+) -> (Option<String>, Vec<crate::model::CompletenessRecord>) {
     let mut sites = 0usize;
     let mut more = false;
     let mut labels: BTreeSet<String> = BTreeSet::new();
@@ -1299,9 +1327,10 @@ pub(super) fn radius_note(
                 }
             }
             // The receiver is text copied out of the file: it decides which
-            // reason applies, but is never written into the prose. A host that
-            // gates reads on `CONTENT_BEARING_KEYS` treats every other string
-            // as metadata, and a secret path's text is withheld outright.
+            // reason applies, but is never written into the prose or structured
+            // sample. A host that gates reads on `CONTENT_BEARING_KEYS` treats
+            // every other string as metadata, and a secret path's text is
+            // withheld outright.
             if row.receiver.as_deref().is_some_and(|r| r.contains("::")) {
                 path_sites += 1;
                 path_labels.insert(row.callee_name);
@@ -1312,18 +1341,16 @@ pub(super) fn radius_note(
         }
     }
     let mut notes = Vec::new();
+    let mut records = Vec::new();
     if sites > 0 {
         let count = if more {
             format!("at least {sites}")
         } else {
             sites.to_string()
         };
-        let sample = labels
-            .into_iter()
-            .take(RADIUS_NOTE_SAMPLE)
-            .collect::<Vec<_>>()
-            .join(", ");
-        notes.push(match side {
+        let sample_vec: Vec<String> = labels.into_iter().take(RADIUS_NOTE_SAMPLE).collect();
+        let sample = sample_vec.join(", ");
+        let detail = match side {
             RadiusSide::Callers => format!(
                 "{count} call site(s) the resolver could not bind name a symbol this answer \
                  reached ({sample}) — an untyped receiver, a local binding — so callers through \
@@ -1333,7 +1360,17 @@ pub(super) fn radius_note(
                 "{count} call site(s) inside what this answer walked could not be bound \
                  ({sample}), so what they call is not in it"
             ),
+        };
+        records.push(crate::model::CompletenessRecord {
+            code: crate::model::CompletenessCode::UnresolvedCallSites,
+            count: Some(sites),
+            total: None,
+            lower_bound: more,
+            sample: sample_vec,
+            generation_id: None,
+            detail: Some(detail.clone()),
         });
+        notes.push(detail);
     }
     if path_sites > 0 {
         let count = if more {
@@ -1341,12 +1378,9 @@ pub(super) fn radius_note(
         } else {
             path_sites.to_string()
         };
-        let sample = path_labels
-            .into_iter()
-            .take(RADIUS_NOTE_SAMPLE)
-            .collect::<Vec<_>>()
-            .join(", ");
-        notes.push(match side {
+        let sample_vec: Vec<String> = path_labels.into_iter().take(RADIUS_NOTE_SAMPLE).collect();
+        let sample = sample_vec.join(", ");
+        let detail = match side {
             RadiusSide::Callers => format!(
                 "{count} call site(s) written as a qualified path name a symbol this answer \
                  reached ({sample}) — the crate or module the path starts with is not mapped \
@@ -1358,17 +1392,38 @@ pub(super) fn radius_note(
                  walked could not be bound ({sample}) — the crate or module the path starts \
                  with is not mapped to an indexed root — so what they call is not in it"
             ),
+        };
+        records.push(crate::model::CompletenessRecord {
+            code: crate::model::CompletenessCode::QualifiedPathCallSites,
+            count: Some(path_sites),
+            total: None,
+            lower_bound: more,
+            sample: sample_vec,
+            generation_id: None,
+            detail: Some(detail.clone()),
         });
+        notes.push(detail);
     }
     // A capped check must not read as a clean one.
     if keys_not_checked > 0 {
-        notes.push(format!(
+        let total = keys.len() + keys_not_checked;
+        let detail = format!(
             "only {} of {} reached key(s) were checked against the unresolved ledger",
             keys.len(),
-            keys.len() + keys_not_checked
-        ));
+            total
+        );
+        records.push(crate::model::CompletenessRecord {
+            code: crate::model::CompletenessCode::RadiusKeysCapped,
+            count: Some(keys.len()),
+            total: Some(total),
+            lower_bound: false,
+            sample: Vec::new(),
+            generation_id: None,
+            detail: Some(detail.clone()),
+        });
+        notes.push(detail);
     }
-    (!notes.is_empty()).then(|| notes.join("; "))
+    ((!notes.is_empty()).then(|| notes.join("; ")), records)
 }
 
 impl<'a> QueryEngine<'a> {

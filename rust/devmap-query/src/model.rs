@@ -1,6 +1,60 @@
 use devmap_resolve::model::ResolvedEdge;
 use serde::{Deserialize, Serialize};
 
+/// Versioned host integration contract shared between DevMap (`devmap-cli`,
+/// `devmap-serve`) and embedding hosts (`dc/devmap`, Manvi).
+///
+/// v2 guarantees:
+/// - Structured `completeness` records on `Response<T>` alongside pre-sanitized
+///   `walk_incomplete` prose (never quoting raw receiver text).
+/// - Top-level `shared_envelope` deduplication on composite MCP responses.
+/// - Atomic `snapshot` metadata (`host_contract_version`, `db_path`,
+///   `generation_id`, `is_fresh`, schema readiness) on every MCP tool response.
+/// - All 14 query kinds exposed over warm MCP.
+pub const HOST_CONTRACT_VERSION: u32 = 2;
+
+/// Typed reason code for a [`CompletenessRecord`] attached to a query answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletenessCode {
+    UnresolvedCallSites,
+    QualifiedPathCallSites,
+    RadiusKeysCapped,
+    UnresolvedNamesakes,
+    NamesakeNamesCapped,
+    LedgerGenerationPruned,
+    ParseFailures,
+    NoCallExtractor,
+    WalkCapped,
+    CoverageGap,
+}
+
+/// Structured completeness diagnostic emitted alongside `walk_incomplete`.
+///
+/// Carries typed reason codes, counts, and bounded non-source metadata (symbol
+/// names, paths, or language labels — never raw source text or receiver
+/// expressions) so hosts can inspect or forward completeness without regex
+/// parsing English prose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletenessRecord {
+    pub code: CompletenessCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lower_bound: bool,
+    /// Bounded non-source metadata (callee names, paths, or language names —
+    /// never raw source text or receiver expressions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+    /// Pre-sanitized human-readable summary containing no raw source text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 pub struct Budget;
 
 impl Budget {
@@ -195,6 +249,12 @@ pub struct Response<T> {
     /// form, so nothing changes for a query that ran to completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// Structured completeness records corresponding to `walk_incomplete`.
+    ///
+    /// Carries typed reason codes, counts, and bounded non-source metadata so
+    /// hosts never have to regex-parse `walk_incomplete` prose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completeness: Vec<CompletenessRecord>,
     /// Something a reader of a *complete* answer should know, as distinct from
     /// `walk_incomplete`, which says the answer is partial.
     ///
@@ -391,6 +451,113 @@ pub fn is_content_bearing_path(path: &str) -> bool {
     }
     let key = path.rsplit('.').next().unwrap_or(path);
     CONTENT_BEARING_KEYS.contains(&key)
+}
+
+/// Fields repeated identically across every sub-envelope of a composite answer
+/// (`explore`, `affected`, `neighbors`, layered `impact`).
+const SHARED_ENVELOPE_FIELDS: &[&str] = &["source_freshness", "walk_incomplete", "completeness"];
+
+/// Hoist identical envelope fields from composite sub-envelopes into a single
+/// top-level `shared_envelope` object, removing the duplicated copies from
+/// each sub-envelope.
+///
+/// A field is hoisted only when it can be restored without loss: the answer
+/// holds at least two sub-envelopes (objects carrying `"truncated"`), every
+/// sub-envelope carries the field, and every occurrence is identical. When
+/// nothing qualifies, `value` is left untouched.
+pub fn deduplicate_shared_envelope(value: &mut serde_json::Value) {
+    if !value.is_object() {
+        return;
+    }
+    let mut envelope_count = 0usize;
+    let mut first_values: Vec<(&str, Option<serde_json::Value>, bool)> = SHARED_ENVELOPE_FIELDS
+        .iter()
+        .map(|&field| (field, None, true))
+        .collect();
+
+    fn inspect(
+        node: &serde_json::Value,
+        envelope_count: &mut usize,
+        first_values: &mut [(&str, Option<serde_json::Value>, bool)],
+    ) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if map.contains_key("truncated") {
+                    *envelope_count += 1;
+                    for (field, first, identical) in first_values.iter_mut() {
+                        if !*identical {
+                            continue;
+                        }
+                        match map.get(*field) {
+                            None => *identical = false,
+                            Some(val) => match first {
+                                None => *first = Some(val.clone()),
+                                Some(prev) if prev != val => *identical = false,
+                                Some(_) => {}
+                            },
+                        }
+                    }
+                }
+                for child in map.values() {
+                    inspect(child, envelope_count, first_values);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    inspect(child, envelope_count, first_values);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    inspect(value, &mut envelope_count, &mut first_values);
+    if envelope_count < 2 {
+        return;
+    }
+
+    let mut shared = serde_json::Map::new();
+    let mut hoisted: Vec<&str> = Vec::new();
+    for (field, first, identical) in first_values {
+        if identical {
+            if let Some(val) = first {
+                shared.insert(field.to_string(), val);
+                hoisted.push(field);
+            }
+        }
+    }
+    if hoisted.is_empty() {
+        return;
+    }
+
+    fn strip(node: &mut serde_json::Value, hoisted: &[&str]) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if map.contains_key("truncated") {
+                    for field in hoisted {
+                        map.remove(*field);
+                    }
+                }
+                for child in map.values_mut() {
+                    strip(child, hoisted);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    strip(child, hoisted);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    strip(value, &hoisted);
+    if let Some(root) = value.as_object_mut() {
+        root.insert(
+            "shared_envelope".to_string(),
+            serde_json::Value::Object(shared),
+        );
+    }
 }
 
 /// Distinct target names an `impact` answer looks up in the ledger.
@@ -989,4 +1156,78 @@ pub struct SkeletonReport {
     pub truncated: bool,
     pub source_freshness: SourceFreshness,
     pub resolution: ResolutionAvailability,
+}
+
+#[cfg(test)]
+mod host_contract_v2_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn deduplicate_shared_envelope_hoists_identical_fields_and_keeps_distinct_ones() {
+        let mut payload = json!({
+            "definitions": {
+                "truncated": false,
+                "source_freshness": {"fresh": true, "generation_id": 7},
+                "walk_incomplete": "1 file(s) failed to parse",
+                "completeness": [{"code": "parse_failures", "count": 1}]
+            },
+            "blast_radius": {
+                "layers": {
+                    "truncated": false,
+                    "source_freshness": {"fresh": true, "generation_id": 7},
+                    "walk_incomplete": "1 file(s) failed to parse",
+                    "completeness": [{"code": "parse_failures", "count": 1}]
+                }
+            }
+        });
+        deduplicate_shared_envelope(&mut payload);
+
+        assert!(payload["definitions"].get("source_freshness").is_none());
+        assert!(payload["definitions"].get("walk_incomplete").is_none());
+        assert!(payload["definitions"].get("completeness").is_none());
+        assert!(payload["blast_radius"]["layers"]
+            .get("source_freshness")
+            .is_none());
+        assert_eq!(
+            payload["shared_envelope"]["source_freshness"]["generation_id"],
+            7
+        );
+        assert_eq!(
+            payload["shared_envelope"]["walk_incomplete"],
+            "1 file(s) failed to parse"
+        );
+        assert_eq!(
+            payload["shared_envelope"]["completeness"][0]["code"],
+            "parse_failures"
+        );
+    }
+
+    #[test]
+    fn deduplicate_shared_envelope_leaves_differing_sub_envelopes_untouched() {
+        let mut payload = json!({
+            "definitions": {
+                "truncated": false,
+                "source_freshness": {"fresh": true, "generation_id": 7},
+                "walk_incomplete": "a"
+            },
+            "blast_radius": {
+                "layers": {
+                    "truncated": false,
+                    "source_freshness": {"fresh": true, "generation_id": 7}
+                }
+            }
+        });
+        deduplicate_shared_envelope(&mut payload);
+
+        // source_freshness is identical in both -> hoisted
+        assert!(payload["definitions"].get("source_freshness").is_none());
+        assert_eq!(
+            payload["shared_envelope"]["source_freshness"]["generation_id"],
+            7
+        );
+        // walk_incomplete is only in definitions -> stays in place
+        assert_eq!(payload["definitions"]["walk_incomplete"], "a");
+        assert!(payload["shared_envelope"].get("walk_incomplete").is_none());
+    }
 }

@@ -1042,3 +1042,297 @@ func (c *Client) callWarmTool(
 	}
 	return false, nil
 }
+
+type mcpSnapshotMeta struct {
+	HostContractVersion   int    `json:"host_contract_version"`
+	DBPath                string `json:"db_path"`
+	GenerationID          *int   `json:"generation_id"`
+	IsFresh               bool   `json:"is_fresh"`
+	SchemaVersion         int    `json:"schema_version"`
+	ExpectedSchemaVersion int    `json:"expected_schema_version"`
+	SchemaRelation        string `json:"schema_relation"`
+	ReaderReady           bool   `json:"reader_ready"`
+	QueryReady            bool   `json:"query_ready"`
+}
+
+// advancedWarmMCP executes any of the 14 AdvancedQuery kinds in a single warm
+// MCP round-trip, extracting the atomic snapshot metadata embedded by host
+// contract v2 without issuing separate before/after status calls.
+func (c *Client) advancedWarmMCP(ctx context.Context, q AdvancedQuery, budget int) (AdvancedResult, bool, error) {
+	if c.warmShared && c.probeParent != nil {
+		return c.probeParent.advancedWarmMCP(ctx, q, budget)
+	}
+
+	c.warmMu.Lock()
+	enabled := c.warmEnabled && !c.warmDisabled
+	ownerGone := c.ownerCtx != nil && c.ownerCtx.Err() != nil
+	c.warmMu.Unlock()
+	if !enabled || ownerGone {
+		return AdvancedResult{}, false, nil
+	}
+
+	toolName, toolArgs, ok := c.mapAdvancedWarmTool(q, budget)
+	if !ok {
+		return AdvancedResult{}, false, nil
+	}
+
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	for attempt := range 2 {
+		sess, err := c.getOrStartWarmSession(callCtx)
+		if err != nil {
+			if errors.Is(err, errWarmUnsupported) {
+				c.warmMu.Lock()
+				c.warmDisabled = true
+				c.warmMu.Unlock()
+				return AdvancedResult{}, false, nil
+			}
+			return AdvancedResult{}, true, err
+		}
+
+		var rawData json.RawMessage
+		retry, callErr := c.callWarmTool(callCtx, sess, string(q.Kind), toolName, toolArgs, &rawData)
+		if callErr != nil {
+			if errors.Is(callErr, errWarmFallbackCLI) {
+				return AdvancedResult{}, false, nil
+			}
+			if retry && attempt == 0 {
+				c.dropWarmSession(sess)
+				continue
+			}
+			if ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+				c.dropWarmSession(sess)
+				if tail := sess.stderrTail(); tail != "" {
+					callErr = fmt.Errorf("%w (stderr: %s)", callErr, tail)
+				}
+			}
+			return AdvancedResult{}, true, callErr
+		}
+
+		status, err := extractAtomicSnapshot(rawData, q.Kind)
+		if err != nil {
+			return AdvancedResult{}, true, err
+		}
+		return AdvancedResult{Data: rawData, Index: status}, true, nil
+	}
+	return AdvancedResult{}, false, nil
+}
+
+func extractAtomicSnapshot(rawData json.RawMessage, kind QueryKind) (*Status, error) {
+	var envelope struct {
+		Snapshot *mcpSnapshotMeta `json:"snapshot"`
+	}
+	if err := json.Unmarshal(rawData, &envelope); err != nil {
+		return nil, fmt.Errorf("devmap %s returned unparseable snapshot metadata: %w", kind, err)
+	}
+	if envelope.Snapshot == nil {
+		return nil, fmt.Errorf("devmap %s response lacks atomic snapshot metadata; this build requires host contract %d (upgrade the devmap binary)",
+			kind, HostContractVersion)
+	}
+	snap := envelope.Snapshot
+	genID := 0
+	if snap.GenerationID != nil {
+		genID = *snap.GenerationID
+	}
+	status := &Status{
+		DBPath:                snap.DBPath,
+		GenerationID:          genID,
+		IsFresh:               snap.IsFresh,
+		SchemaVersion:         snap.SchemaVersion,
+		ExpectedSchemaVersion: snap.ExpectedSchemaVersion,
+		HostContractVersion:   snap.HostContractVersion,
+		SchemaRelation:        snap.SchemaRelation,
+		ReaderReady:           snap.ReaderReady,
+		QueryReady:            snap.QueryReady,
+		Capabilities:          map[string]any{string(kind): true},
+	}
+	if err := validateAdvancedStatus(status, kind); err != nil {
+		return nil, err
+	}
+	return status, nil
+}
+
+func (c *Client) mapAdvancedWarmTool(q AdvancedQuery, budget int) (string, map[string]any, bool) {
+	if budget < 1 || budget > mcpMaxBudget {
+		return "", nil, false
+	}
+	switch q.Kind {
+	case QueryExplore:
+		if q.Depth < 1 || q.Depth > mcpMaxTraversalDepth || q.Query == "" || len(q.Query) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		return "devmap_explore", map[string]any{
+			"repo_path":      c.Root,
+			"query":          q.Query,
+			"budget":         budget,
+			"depth":          q.Depth,
+			"min_confidence": q.MinConfidence,
+		}, true
+
+	case QueryImpact:
+		if q.Depth < 1 || q.Depth > mcpMaxTraversalDepth || q.Query == "" || len(q.Query) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		args := map[string]any{
+			"repo_path": c.Root,
+			"target":    q.Query,
+			"budget":    budget,
+			"depth":     q.Depth,
+		}
+		if q.MinRung != "" {
+			args["min_rung"] = q.MinRung
+		}
+		return "devmap_impact", args, true
+
+	case QueryTrace:
+		if q.Depth < 1 || q.Depth > mcpMaxTraversalDepth || q.Query == "" || q.To == "" ||
+			len(q.Query) > mcpMaxTargetBytes || len(q.To) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		args := map[string]any{
+			"repo_path": c.Root,
+			"from":      q.Query,
+			"to":        q.To,
+			"budget":    budget,
+			"depth":     q.Depth,
+		}
+		if q.MinRung != "" {
+			args["min_rung"] = q.MinRung
+		}
+		return "devmap_trace", args, true
+
+	case QueryAffected:
+		if q.Depth < 1 || q.Depth > mcpMaxTraversalDepth || !validWarmTargets(q.Targets) {
+			return "", nil, false
+		}
+		return "devmap_affected_tests", map[string]any{
+			"repo_path":      c.Root,
+			"targets":        q.Targets,
+			"budget":         budget,
+			"depth":          q.Depth,
+			"min_confidence": q.MinConfidence,
+		}, true
+
+	case QueryAskEvidence:
+		query := strings.TrimSpace(q.Query)
+		if query == "" || len(query) > mcpMaxTargetBytes {
+			return "", nil, false
+		}
+		args := map[string]any{
+			"repo_path": c.Root,
+			"query":     query,
+			"budget":    budget,
+		}
+		if q.MinConfidence > 0 {
+			args["min_confidence"] = q.MinConfidence
+		}
+		return "devmap_ask_evidence", args, true
+
+	case QueryBlast:
+		args := map[string]any{"repo_path": c.Root}
+		if since := strings.TrimSpace(q.Since); since != "" {
+			args["since"] = since
+		}
+		if at := strings.TrimSpace(q.At); at != "" {
+			args["at"] = at
+		}
+		if q.Depth > 0 {
+			args["depth"] = q.Depth
+		}
+		return "devmap_blast", args, true
+
+	case QuerySuspects:
+		args := map[string]any{
+			"repo_path": c.Root,
+			"symptom":   strings.TrimSpace(q.Query),
+			"since":     strings.TrimSpace(q.Since),
+		}
+		if q.Depth > 0 {
+			args["depth"] = q.Depth
+		}
+		return "devmap_suspects", args, true
+
+	case QuerySkeleton:
+		file := strings.TrimSpace(q.File)
+		if file == "" {
+			file = strings.TrimSpace(q.Query)
+		}
+		return "devmap_skeleton", map[string]any{
+			"repo_path": c.Root,
+			"file":      file,
+			"budget":    budget,
+		}, true
+
+	case QueryLiterals:
+		return "devmap_literals", map[string]any{
+			"repo_path": c.Root,
+			"query":     strings.TrimSpace(q.Query),
+			"exact":     q.Exact,
+			"budget":    budget,
+		}, true
+
+	case QueryDocDrift:
+		args := map[string]any{
+			"repo_path": c.Root,
+			"budget":    budget,
+		}
+		if len(q.Targets) > 0 {
+			args["paths"] = q.Targets
+		}
+		return "devmap_doc_drift", args, true
+
+	case QueryRoutes:
+		filter := strings.TrimSpace(q.Filter)
+		if filter == "" {
+			filter = strings.TrimSpace(q.Query)
+		}
+		args := map[string]any{
+			"repo_path": c.Root,
+			"budget":    budget,
+		}
+		if filter != "" {
+			args["filter"] = filter
+		}
+		return "devmap_routes", args, true
+
+	case QueryAPIImpact:
+		route := strings.TrimSpace(q.Route)
+		if route == "" {
+			route = strings.TrimSpace(q.Query)
+		}
+		return "devmap_api_impact", map[string]any{
+			"repo_path": c.Root,
+			"route":     route,
+		}, true
+
+	case QueryCypher:
+		args := map[string]any{
+			"repo_path": c.Root,
+			"query":     strings.TrimSpace(q.Query),
+		}
+		if q.Limit > 0 {
+			args["limit"] = q.Limit
+		}
+		return "devmap_cypher", args, true
+
+	case QueryPreview:
+		args := map[string]any{
+			"repo_path": c.Root,
+			"file":      strings.TrimSpace(q.File),
+			"content":   q.Content,
+			"budget":    budget,
+		}
+		if q.MinConfidence > 0 {
+			args["min_confidence"] = q.MinConfidence
+		}
+		return "devmap_preview", args, true
+
+	default:
+		return "", nil, false
+	}
+}
