@@ -255,6 +255,11 @@ type Input struct {
 	// Left zero by a caller whose task claims none; a claimed llm_review
 	// criterion with zero evidence blocks, it is never discharged.
 	Reviews ReviewEvidence
+	// MutationProvenance is what verify read (or queries via dc/devmap) to
+	// judge the task's mutation_provenance criteria. Left zero by a caller
+	// whose task claims none; a claimed mutation_provenance criterion with
+	// zero evidence blocks rather than discharging.
+	MutationProvenance MutationProvenanceEvidence
 
 	// Rigor runs the stub, secret and diff∩coverage gates by spawning
 	// dcverify. Nil means they do not run, which is reported as

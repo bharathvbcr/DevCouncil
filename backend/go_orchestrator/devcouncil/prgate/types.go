@@ -62,18 +62,22 @@ type EvalInput struct {
 
 // BlastQualification is the qualified blast summary and its completeness signals.
 type BlastQualification struct {
-	Available         bool           `json:"available"`
-	Complete          bool           `json:"complete"`
-	HeadSHA           string         `json:"head_sha,omitempty"`
-	Error             bool           `json:"error,omitempty"`
-	ErrorCode         string         `json:"error_code,omitempty"`
-	ChangedFilesCount int            `json:"changed_files_count"`
-	SeedsCount        int            `json:"seeds_count"`
-	ImpactedCount     int            `json:"impacted_count"`
-	AffectedTests     []string       `json:"affected_tests"`
-	UnattributedCount int            `json:"unattributed_count"`
-	Degraded          []DegradedItem `json:"degraded"`
-	Notices           []NoticeItem   `json:"notices"`
+	Available                 bool           `json:"available"`
+	Complete                  bool           `json:"complete"`
+	HeadSHA                   string         `json:"head_sha,omitempty"`
+	Error                     bool           `json:"error,omitempty"`
+	ErrorCode                 string         `json:"error_code,omitempty"`
+	ChangedFilesCount         int            `json:"changed_files_count"`
+	SeedsCount                int            `json:"seeds_count"`
+	ImpactedCount             int            `json:"impacted_count"`
+	AffectedTests             []string       `json:"affected_tests"`
+	UnattributedCount         int            `json:"unattributed_count"`
+	AccessProvenanceAvailable bool           `json:"access_provenance_available,omitempty"`
+	MutatingSeedsCount        int            `json:"mutating_seeds_count"`
+	ReadOnlySeedsCount        int            `json:"read_only_seeds_count"`
+	UnrecordedSitesCount      int            `json:"unrecorded_sites_count"`
+	Degraded                  []DegradedItem `json:"degraded"`
+	Notices                   []NoticeItem   `json:"notices"`
 }
 
 // FindingItem is one privacy-safe finding in the PR Gate report.
@@ -128,6 +132,9 @@ type SummaryCounts struct {
 	SensitivePaths   int `json:"sensitive_paths"`
 	DependencyPaths  int `json:"dependency_paths"`
 	AffectedTests    int `json:"affected_tests"`
+	MutatingSeeds    int `json:"mutating_seeds,omitempty"`
+	ReadOnlySeeds    int `json:"read_only_seeds,omitempty"`
+	UnrecordedSites  int `json:"unrecorded_sites,omitempty"`
 }
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.

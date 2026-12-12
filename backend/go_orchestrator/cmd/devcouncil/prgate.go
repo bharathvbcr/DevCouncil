@@ -283,6 +283,9 @@ Exit codes:
 			if blastErr == nil {
 				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
 			}
+			if blastErr == nil && blast != nil {
+				blast.AccessProvenance = collectBlastAccessProvenance(ctx, dm, blast)
+			}
 		}
 	}
 
@@ -462,4 +465,65 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+const maxPRGateAccessSeeds = 64
+
+// collectBlastAccessProvenance probes whether dm supports access-provenance
+// queries and classifies each blast seed into mutating, read-only, or
+// unrecorded-site coverage gaps. On older devmap binaries without access
+// support it returns Supported=false and leaves all counts at zero so no seed
+// is ever misclassified as read-only.
+func collectBlastAccessProvenance(ctx context.Context, dm *devmap.Client, blast *devmap.Blast) *devmap.BlastAccessProvenance {
+	if dm == nil || blast == nil {
+		return nil
+	}
+	supported, err := dm.ProbeAccessProvenance(ctx)
+	if err != nil || !supported {
+		return &devmap.BlastAccessProvenance{Supported: false}
+	}
+	ap := &devmap.BlastAccessProvenance{Supported: true}
+	limit := len(blast.Seeds)
+	if limit > maxPRGateAccessSeeds {
+		limit = maxPRGateAccessSeeds
+		ap.WalkTruncated = true
+	}
+	for i := 0; i < limit; i++ {
+		seed := blast.Seeds[i]
+		res, qErr := dm.Advanced(ctx, devmap.AdvancedQuery{
+			Kind:   devmap.QueryAccess,
+			Query:  seed.QualifiedName,
+			Depth:  2,
+			Budget: 2000,
+		})
+		if qErr != nil {
+			ap.QueryErr = true
+			continue
+		}
+		env, decErr := devmap.DecodeAccessEnvelope(res.Data)
+		if decErr != nil {
+			ap.QueryErr = true
+			continue
+		}
+		ap.UnrecordedSitesCount += env.UnrecordedSites
+		if env.Truncated || env.WalkIncomplete != "" {
+			ap.WalkTruncated = true
+		}
+		mutating := false
+		unrecorded := env.UnrecordedSites > 0
+		for _, item := range env.Items {
+			if item.AccessKind.IsMutating() {
+				mutating = true
+			} else if !item.AccessKind.IsVerifiedReadOnly() {
+				unrecorded = true
+			}
+		}
+		switch {
+		case mutating:
+			ap.MutatingSeedsCount++
+		case !unrecorded && !env.Truncated && env.WalkIncomplete == "":
+			ap.ReadOnlySeedsCount++
+		}
+	}
+	return ap
 }

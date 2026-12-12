@@ -23,6 +23,12 @@ const (
 	// source, the call edges between the hits and the tests that reach them.
 	// It walks no fixed depth, so Depth must be zero for it.
 	QueryAskEvidence QueryKind = "ask_evidence"
+	// QueryAccess queries forward state-access provenance for a symbol or file
+	// (read-only vs write/read_write vs unrecorded sites).
+	QueryAccess QueryKind = "access"
+	// QueryWriters queries reverse state-mutation provenance: which symbols
+	// write to a target symbol, field, or module global, plus unrecorded sites.
+	QueryWriters QueryKind = "writers"
 )
 
 // AdvancedQuery is the bounded, typed subset of devmap's graph API exposed to
@@ -91,6 +97,14 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 		if strings.TrimSpace(q.Query) == "" {
 			return fmt.Errorf("ask_evidence question is empty")
 		}
+	case QueryAccess:
+		if strings.TrimSpace(q.Query) == "" {
+			return fmt.Errorf("access target is empty")
+		}
+	case QueryWriters:
+		if strings.TrimSpace(q.Query) == "" {
+			return fmt.Errorf("writers target is empty")
+		}
 	case QueryAffected:
 		if len(q.Targets) == 0 || len(q.Targets) > 128 {
 			return fmt.Errorf("affected requires 1..128 targets, got %d", len(q.Targets))
@@ -147,6 +161,14 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 	case QueryAskEvidence:
 		// MinConfidence zero means the producer's default (the deterministic
 		// rung), not "every speculative edge": an unset float is not a choice.
+		if q.MinConfidence > 0 {
+			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
+		}
+		args = append(args, "--", q.Query)
+	case QueryAccess, QueryWriters:
+		if q.MinRung != "" {
+			args = append(args, "--min-rung", q.MinRung)
+		}
 		if q.MinConfidence > 0 {
 			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
 		}
@@ -218,6 +240,8 @@ func validateAdvancedEnvelope(kind QueryKind, data json.RawMessage) error {
 		}
 	case QueryImpact, QueryTrace:
 		envelope = trimmed
+	case QueryAccess, QueryWriters:
+		return validateAccessEnvelope(kind, trimmed)
 	case QueryAskEvidence:
 		// The pack's ranked hits are under files, not items, and its counts
 		// are of units (see validateAskPack). related_tests is a counted

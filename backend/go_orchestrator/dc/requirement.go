@@ -33,11 +33,12 @@ type VerificationMethod string
 // (devcouncil/verify/criteria.go): a ReviewRecord in the store, made by the
 // harness that ran the reviewers, for exactly the content verify is looking at.
 const (
-	VerifyUnitTest        VerificationMethod = "unit_test"
-	VerifyIntegrationTest VerificationMethod = "integration_test"
-	VerifyManual          VerificationMethod = "manual"
-	VerifyStaticCheck     VerificationMethod = "static_check"
-	VerifyLLMReview       VerificationMethod = "llm_review"
+	VerifyUnitTest           VerificationMethod = "unit_test"
+	VerifyIntegrationTest    VerificationMethod = "integration_test"
+	VerifyManual             VerificationMethod = "manual"
+	VerifyStaticCheck        VerificationMethod = "static_check"
+	VerifyLLMReview          VerificationMethod = "llm_review"
+	VerifyMutationProvenance VerificationMethod = "mutation_provenance"
 )
 
 // VerificationMethods is every method a criterion may carry. The verifier's
@@ -45,7 +46,7 @@ const (
 // an executor or an explicit unsupported gap fails a test rather than passing
 // silently.
 func VerificationMethods() []VerificationMethod {
-	return []VerificationMethod{VerifyUnitTest, VerifyIntegrationTest, VerifyManual, VerifyStaticCheck, VerifyLLMReview}
+	return []VerificationMethod{VerifyUnitTest, VerifyIntegrationTest, VerifyManual, VerifyStaticCheck, VerifyLLMReview, VerifyMutationProvenance}
 }
 
 func (m VerificationMethod) valid() bool {

@@ -46,6 +46,10 @@ type Blast struct {
 	Unattributed []BlastUnattributed
 	// Unavailable names every way the answer is a lower bound.
 	Unavailable []BlastUnavailable
+	// AccessProvenance carries optional, additive access-provenance summary
+	// counts collected for the blast seeds. Nil when not collected; never
+	// required by DecodeBlast.
+	AccessProvenance *BlastAccessProvenance
 }
 
 // BlastChangedFile is one file of the diff. Status is the producer's kind:
