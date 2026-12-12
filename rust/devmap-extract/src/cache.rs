@@ -1040,7 +1040,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// languages lacks those calls (and for `.proto`/`.ps1` came from regex
 /// fallback rather than tree-sitter). (Its branch stamped 110; the merge takes
 /// 119.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "119";
+///
+/// v120 isolates declaration bodies when computing `body_signature`, switches
+/// to delimited structure-preserving AST hashing with compact shingle MinHash
+/// sketches, and extracts compound sub-function `clone_blocks`. A v119 payload
+/// hashed full declaration nodes (leaking symbol names into `exact`) and
+/// carries neither shingle sketches nor sub-function clone blocks. (Its branch
+/// stamped 110; the merge takes 120.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "120";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

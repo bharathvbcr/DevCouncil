@@ -1351,6 +1351,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 // branches; hashing in each is thirty chances to add a grammar
                 // later and silently omit its signatures.
                 crate::clonesig::stamp_signatures(&mut symbols, root, source);
+                let clone_blocks = crate::clonesig::extract_clone_blocks(&symbols, root, source);
                 crate::clonesig::stamp_declaration_hashes(&mut symbols, root, source);
                 crate::returns::stamp_return_types(&mut symbols, root, source);
 
@@ -1526,6 +1527,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_project_root: None,
                     php_uses: php_using_extraction.usings,
                     php_namespace_scopes: php_using_extraction.namespace_scopes,
+                    clone_blocks,
                 };
                 if !php_using_extraction.diagnostics.is_empty() {
                     extraction

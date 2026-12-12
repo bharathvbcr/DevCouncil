@@ -81,6 +81,7 @@ pub(super) fn unparsed_extraction(
         csharp_project_root: None,
         php_uses: Vec::new(),
         php_namespace_scopes: Vec::new(),
+        clone_blocks: Vec::new(),
     }
 }
 
@@ -352,6 +353,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         csharp_project_root: None,
         php_uses: Vec::new(),
         php_namespace_scopes: Vec::new(),
+        clone_blocks: Vec::new(),
     }
 }
 
