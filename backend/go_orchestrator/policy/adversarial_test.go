@@ -189,3 +189,44 @@ func TestDegradedIsNeverEmptyWhenTheMapIsMissing(t *testing.T) {
 		t.Fatalf("degraded = %v, want the missing repo map named", d.Degraded)
 	}
 }
+
+// TestColonAndNTFSStreamPathsAreRefused checks that colon-bearing path
+// components (NTFS Alternate Data Streams, drive-relative paths, bare drives)
+// are rejected by malformedPath, write/read gates, and NormalizeRepoPath, while
+// valid Windows absolute drive paths stay accepted by malformedPath.
+func TestColonAndNTFSStreamPathsAreRefused(t *testing.T) {
+	g, root := gateFor(t)
+	task := plannedTask("**")
+	for _, path := range []string{
+		".env::$DATA",
+		"server.key::$DATA",
+		".git::$DATA",
+		".env:ads",
+		"dir:stream/.env",
+		"C:/repo/.env::$DATA",
+		"C:foo",
+		"C:",
+	} {
+		if _, bad := malformedPath(path); !bad {
+			t.Errorf("malformedPath(%q) = ok, want malformed", path)
+		}
+		if d := g.EvaluateFileChange(path, task, dc.OpWrite, false); d.Rule != RuleMalformedPath {
+			t.Errorf("write %q: rule = %q action = %q, want %s", path, d.Rule, d.Action, RuleMalformedPath)
+		}
+		if d := g.EvaluateRead(path, task); d.Rule != RuleMalformedPath {
+			t.Errorf("read %q: rule = %q action = %q, want %s", path, d.Rule, d.Action, RuleMalformedPath)
+		}
+		if _, outside := NormalizeRepoPath(root, path); !outside {
+			t.Errorf("NormalizeRepoPath(root, %q) = inside, want outside", path)
+		}
+	}
+	for _, valid := range []string{
+		"C:/repo/src/a.go",
+		`C:\repo\src\a.go`,
+		"d:/work/file.txt",
+	} {
+		if reason, bad := malformedPath(valid); bad {
+			t.Errorf("malformedPath(%q) = bad (%s), want accepted Windows absolute path", valid, reason)
+		}
+	}
+}

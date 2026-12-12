@@ -15,13 +15,20 @@ package verify
 // pairing below is the fix — a run either names the gates it applied or names
 // the reason it applied none, never neither and never both.
 //
-// Scope classification is deliberately *not* consumed here. dcverify also
-// splits the diff into in-scope and orphan files, but DetectOrphanDiffGaps
-// already owns that question on this side and its gap ids are pinned by the
-// goldens. Two producers of one finding is how the two answers come to
-// disagree, so the planned list is still sent — a reply whose scope arrays were
-// computed against nothing would be actively wrong — and only the findings and
-// the coverage answer are read back.
+// Scope classification stays owned by Go's DetectOrphanDiffGapsWith and
+// DetectDependencyRiskGapsWith (backed by policy.ScopeJudge), whose gap IDs
+// are pinned by the goldens. However, runDiffRigorGates performs a bounded
+// reconciliation check against dcverify's `result.Orphans` as defense in depth
+// against diff-parsing drift: any normalized orphan path that is not tool
+// state (policy.IsToolState) and is not already covered by `in.ChangedFiles`
+// (accounting for path normalization and dirty-submodule prefixes) is returned
+// in `rigorOutcome.orphans` so `verify.Run` can pass it through Go's
+// `DetectOrphanDiffGapsWith` and `DetectDependencyRiskGapsWith` with the
+// shared `ScopeJudge`. Deduplication invariant: paths already present in
+// `in.ChangedFiles` are filtered out before re-evaluation so Go and dcverify
+// never emit duplicate gap IDs, while routing unseen paths through Go's
+// detectors preserves `read_only`, `policy.IsToolState`, and
+// `IsAdvisoryNewTestPath` rules without inventing a second gap vocabulary.
 
 import (
 	"context"
@@ -96,6 +103,10 @@ type rigorOutcome struct {
 	// (stub detection on a file the syntax tree could not read). They do not
 	// block; they keep the run from being called verified.
 	degradedReasons []string
+	// orphans holds normalized paths reported in dcverify's result.Orphans that
+	// were not tool state and not already covered by Input.ChangedFiles.
+	// verify.Run routes them through Go's shared ScopeJudge detectors.
+	orphans []string
 }
 
 // rigorSkipped builds the outcome for a pass that did not happen.
@@ -173,10 +184,16 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		return rigorSkipped("no diff to check", coverageReason)
 	}
 
+	coveragePath := in.CoveragePath
+	if !in.VerificationConfig.DiffCoverage.ShouldMeasure() {
+		coveragePath = ""
+		coverageReason = "disabled by verification.diff_coverage.measure: false"
+	}
+
 	result, err := in.Rigor.Check(ctx, dcverify.Request{
 		Diff:         in.DiffContent,
 		Planned:      planned,
-		CoveragePath: in.CoveragePath,
+		CoveragePath: coveragePath,
 	})
 	if err != nil {
 		// A configured verifier that could not answer. Reported as a blocking
@@ -205,29 +222,36 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		}
 	}
 
+	waivers, waiversErr, signers, signersErr := resolveStubWaiverContext(in)
 	out := rigorOutcome{
-		gaps:             gapsFromFindings(taskID, result.Findings),
+		gaps:             gapsFromFindingsWithWaivers(taskID, result.Findings, in.GateMode, waivers, waiversErr, signers, signersErr),
 		applied:          result.GatesRun(),
 		coverageMeasured: result.Coverage().Measured,
+		orphans:          unseenOrphanPaths(in.ChangedFiles, result.Orphans),
 	}
-	stubDegraded, binaryScanDegraded := dcverify.SplitDegraded(result.StubASTDegraded)
+	stubDegraded := result.StubASTDegraded
 	if len(stubDegraded) > 0 {
 		out.degradedReasons = append(out.degradedReasons, "stub detection read "+itoa(len(stubDegraded))+
 			" file(s) with the weaker line checks because the syntax tree could not analyse them: "+
 			strings.Join(stubDegraded, "; "))
 	}
-	if len(binaryScanDegraded) > 0 {
+	if len(result.BinaryScanDegraded) > 0 {
 		// A different check from the stub fallback above, named as itself: these
 		// binary files carry no bytes in the diff, and the secret scan could not
 		// read them from the working tree. They have not been scanned for
 		// credentials.
-		out.degradedReasons = append(out.degradedReasons, "secret scan did not read "+itoa(len(binaryScanDegraded))+
+		formatted := formatBinaryScanDegraded(result.BinaryScanDegraded)
+		out.degradedReasons = append(out.degradedReasons, "secret scan did not read "+itoa(len(formatted))+
 			" binary file(s), so they have not been scanned for credentials: "+
-			strings.Join(binaryScanDegraded, "; "))
+			strings.Join(formatted, "; "))
 	}
 	if out.coverageMeasured {
 		cov := result.Coverage()
-		out.gaps = append(out.gaps, gapsFromCoverage(taskID, cov)...)
+		difficulty := in.Difficulty
+		if difficulty == "" && in.Task != nil {
+			difficulty = in.Task.Difficulty
+		}
+		out.gaps = append(out.gaps, gapsFromCoverage(taskID, cov, in.VerificationConfig.DiffCoverage, in.VerificationConfig.Rigor, difficulty)...)
 		if len(cov.Unmeasured) > 0 {
 			// A profile that says nothing about a changed executable file has
 			// not measured the change. Reported as unmeasured, with the files
@@ -244,6 +268,63 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		out.gaps = append(out.gaps, gap)
 	}
 	return out
+}
+
+// unseenOrphanPaths returns normalized paths from dcverify's result.Orphans
+// that are neither tool-owned state nor already covered by changedFiles.
+//
+// Matching uses dc.NormalizePlanPath so leading `./` and backslash differences
+// between Go's ChangedFiles and Rust's normalize_candidate do not emit
+// duplicate gaps. A path nested under a changed directory entry (e.g. a dirty
+// submodule whose inner files were synthesized into the diff by
+// attachMissingDiffBytes) is also treated as already covered.
+func unseenOrphanPaths(changedFiles, orphans []string) []string {
+	if len(orphans) == 0 {
+		return nil
+	}
+	seenChanged := make(map[string]struct{}, len(changedFiles))
+	changedDirs := make([]string, 0, len(changedFiles))
+	for _, cf := range changedFiles {
+		norm := strings.TrimSuffix(dc.NormalizePlanPath(cf), "/")
+		if norm == "" {
+			continue
+		}
+		if _, dup := seenChanged[norm]; !dup {
+			seenChanged[norm] = struct{}{}
+			changedDirs = append(changedDirs, norm)
+		}
+	}
+	seenOrphan := make(map[string]struct{}, len(orphans))
+	var unseen []string
+	for _, raw := range orphans {
+		norm := dc.NormalizePlanPath(raw)
+		if norm == "" || policy.IsToolState(norm) {
+			continue
+		}
+		trimmed := strings.TrimSuffix(norm, "/")
+		if _, ok := seenChanged[norm]; ok {
+			continue
+		}
+		if _, ok := seenChanged[trimmed]; ok {
+			continue
+		}
+		coveredByDir := false
+		for _, dir := range changedDirs {
+			if strings.HasPrefix(norm, dir+"/") {
+				coveredByDir = true
+				break
+			}
+		}
+		if coveredByDir {
+			continue
+		}
+		if _, dup := seenOrphan[norm]; dup {
+			continue
+		}
+		seenOrphan[norm] = struct{}{}
+		unseen = append(unseen, norm)
+	}
+	return unseen
 }
 
 // addToolStateSecretScan runs dcverify again, over the tool-owned state the diff
@@ -298,9 +379,10 @@ func addToolStateSecretScan(ctx context.Context, in Input, taskID string, out ri
 		ran = true
 		// A binary file dcverify was told about but could not read (too large, a
 		// link, gone) was not scanned, and is not the stub fallback.
-		if _, unread := dcverify.SplitDegraded(result.StubASTDegraded); len(unread) > 0 {
-			out.degradedReasons = append(out.degradedReasons, "tool state: secret scan did not read "+itoa(len(unread))+
-				" binary file(s): "+strings.Join(unread, "; "))
+		if len(result.BinaryScanDegraded) > 0 {
+			formatted := formatBinaryScanDegraded(result.BinaryScanDegraded)
+			out.degradedReasons = append(out.degradedReasons, "tool state: secret scan did not read "+itoa(len(formatted))+
+				" binary file(s): "+strings.Join(formatted, "; "))
 		}
 		var secrets []dcverify.Finding
 		for _, f := range result.Findings {
@@ -336,6 +418,14 @@ func addToolStateSecretScan(ctx context.Context, in Input, taskID string, out ri
 // and one too small to judge. Those are different facts, but neither is a gap,
 // and inventing a gap for "too small to measure" would put a row in the report
 // for almost every small change.
+func formatBinaryScanDegraded(entries []dcverify.BinaryScanDegradedEntry) []string {
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.Path+": "+e.Reason)
+	}
+	return out
+}
+
 func gapFromSubstance(taskID string, s dcverify.Substance) (Gap, bool) {
 	if !s.Judged || !s.Low {
 		return Gap{}, false
@@ -364,16 +454,47 @@ func gapFromSubstance(taskID string, s dcverify.Substance) (Gap, bool) {
 	}, true
 }
 
+func resolveStubWaiverContext(in Input) (dc.StubWaiverSet, error, dc.ReviewSigners, error) {
+	waivers, waiversErr := in.StubWaivers, in.StubWaiversErr
+	signers, signersErr := in.StubSigners, in.StubSignersErr
+	if signers.Count() == 0 && signersErr == nil && in.Reviews.Signers.Count() > 0 {
+		signers = in.Reviews.Signers
+	}
+	if in.Root != "" {
+		if len(waivers.Waivers) == 0 && waiversErr == nil {
+			waivers, waiversErr = dc.LoadStubWaivers(in.Root)
+		}
+		if signers.Count() == 0 && signersErr == nil {
+			signers, signersErr = dc.LoadReviewSigners(in.Root)
+		}
+	}
+	return waivers, waiversErr, signers, signersErr
+}
+
 // gapsFromFindings translates dcverify's findings into the gap vocabulary.
 //
 // The severity a gate assigned decides whether the gap blocks. That mapping is
 // the verifier's to make — it is the thing that knows a credential is worse
 // than a TODO comment — so it is carried across rather than re-decided here.
 func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
+	return gapsFromFindingsWithWaivers(taskID, findings, "advisory", dc.StubWaiverSet{}, nil, dc.ReviewSigners{}, nil)
+}
+
+func gapsFromFindingsWithWaivers(
+	taskID string,
+	findings []dcverify.Finding,
+	gateMode string,
+	waivers dc.StubWaiverSet,
+	waiversErr error,
+	signers dc.ReviewSigners,
+	signersErr error,
+) []Gap {
+	enforcing := modeEnforces(gateMode)
 	gaps := make([]Gap, 0, len(findings))
 	for _, f := range findings {
 		gapType := dc.GapTypeForRigorGate(f.Gate)
 		severity, fix := "", ""
+		blocking := f.Blocking()
 		switch f.Gate {
 		case dcverify.GateSecretScan:
 			// Critical regardless of anything else in the run: a credential in
@@ -394,10 +515,26 @@ func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
 			}
 		case dcverify.GateStubAllowed:
 			// A stub an `allow-stub: <reason>` marker declared intentional.
-			// Recorded rather than dropped, carrying the reason in the
-			// description, so a reviewer can see what was waved through.
-			severity = "low"
-			fix = "Review the declared stub and its reason; replace it before the work is called done."
+			// In enforce mode, self-authored inline comments cannot waive a
+			// stub without an out-of-band signed waiver from ReviewSigners.
+			if enforcing {
+				authorized := waiversErr == nil && signersErr == nil &&
+					waivers.Authorizes(taskID, f.Path, f.Message, signers)
+				if authorized {
+					severity = "low"
+					blocking = false
+					fix = "Review the declared stub and its signed waiver; replace it before the work is called done."
+				} else {
+					severity = "high"
+					blocking = true
+					fix = "Remove the stub or add an out-of-band signed stub waiver in " +
+						dc.StubWaiversRel + " signed by a trusted key in " + dc.ReviewSignersRel + "."
+				}
+			} else {
+				severity = "low"
+				blocking = false
+				fix = "Review the declared stub and its reason; replace it before the work is called done."
+			}
 		case dcverify.GateAssertFreeTest, dcverify.GateSkippedTest:
 			severity = "medium"
 			fix = dc.RigorActionText(f.Gate, f.Path, f.Line, "")
@@ -439,7 +576,7 @@ func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
 			Description:    f.Message,
 			Evidence:       []string{f.Path + ":" + itoa(line) + ": " + evidence},
 			RecommendedFix: fix,
-			Blocking:       f.Blocking(),
+			Blocking:       blocking,
 			File:           filePtr(f.Path),
 			Line:           &line,
 		})
@@ -449,17 +586,18 @@ func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
 
 // gapsFromCoverage reports changed files whose added lines were not executed.
 //
-// Non-blocking, which is the documented default: the gate is signal-first, so
-// an unexercised diff is surfaced in gaps and next_actions without failing the
-// task. Promoting it under `verification.diff_coverage.enforce` is not wired
-// into this host, and this file does not pretend otherwise — a gap that claims
-// to be enforcing when nothing reads the flag would be worse than one that
-// says plainly what it is.
+// By default (when diff_coverage.enforce is false and enforce_coverage_on_hard
+// does not apply) the gate is signal-first and emits non-blocking gaps. When
+// enforcement is enabled via `verification.diff_coverage.enforce: true` or via
+// `verification.rigor.enforce_coverage_on_hard: true` on a hard task, a file
+// whose added-line coverage ratio falls below `min_ratio` (or below 100% when
+// `min_ratio == 0`) emits a blocking `diff_not_exercised` gap.
 //
 // Only called when a profile was supplied. Without one the verifier reports no
 // gaps at all, and emitting nothing from that would be reporting a fully
 // exercised diff for a run that measured nothing.
-func gapsFromCoverage(taskID string, coverage dcverify.Coverage) []Gap {
+func gapsFromCoverage(taskID string, coverage dcverify.Coverage, cfg DiffCoverageConfig, rigor RigorConfig, difficulty string) []Gap {
+	enforcing := cfg.Enforce || (rigor.EnforceCoverageOnHard && strings.EqualFold(strings.TrimSpace(difficulty), "hard"))
 	gaps := make([]Gap, 0, len(coverage.Gaps))
 	for _, gap := range coverage.Gaps {
 		lines := make([]string, 0, len(gap.UncoveredLines))
@@ -467,6 +605,26 @@ func gapsFromCoverage(taskID string, coverage dcverify.Coverage) []Gap {
 			lines = append(lines, itoa(line))
 		}
 		first := gap.UncoveredLines[0]
+		covered := gap.AddedLines - len(gap.UncoveredLines)
+		if covered < 0 {
+			covered = 0
+		}
+		ratio := 1.0
+		if gap.AddedLines > 0 {
+			ratio = float64(covered) / float64(gap.AddedLines)
+		}
+		blocking := false
+		if enforcing {
+			if cfg.MinRatio > 0 {
+				blocking = ratio < cfg.MinRatio
+			} else {
+				blocking = len(gap.UncoveredLines) > 0
+			}
+		}
+		evidence := []string{gap.Path + " uncovered lines: " + strings.Join(lines, ", ")}
+		if enforcing {
+			evidence = append(evidence, fmt.Sprintf("diff coverage ratio: %.2f (min_ratio: %.2f)", ratio, cfg.MinRatio))
+		}
 		gaps = append(gaps, Gap{
 			ID:       StableGapID(taskID, "COVERAGE", "coverage:"+gap.Path),
 			Severity: "medium",
@@ -474,10 +632,10 @@ func gapsFromCoverage(taskID string, coverage dcverify.Coverage) []Gap {
 			TaskID:   taskID,
 			Description: gap.Path + ": " + itoa(len(gap.UncoveredLines)) + " of " +
 				itoa(gap.AddedLines) + " added lines were not executed by the verification run.",
-			Evidence: []string{gap.Path + " uncovered lines: " + strings.Join(lines, ", ")},
+			Evidence: evidence,
 			RecommendedFix: "Add or extend a test that executes the changed lines in " +
 				gap.Path + ", then re-verify.",
-			Blocking: false,
+			Blocking: blocking,
 			File:     filePtr(gap.Path),
 			Line:     &first,
 		})

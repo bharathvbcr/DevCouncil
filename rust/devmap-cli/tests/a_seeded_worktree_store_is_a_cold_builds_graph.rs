@@ -1185,14 +1185,26 @@ fn stacked_cli_read_commands_merge_delta_without_writing_a_single_byte_and_refus
     json_of(&fx.devmap(&lane, &["--json", "deps", "--", "src/a.py"]));
 
     let after = state_snapshot(&state);
+    // Query telemetry (`sessions/live.jsonl`, `sessions/queried/`,
+    // `sessions/unattributed.last`) is recorded beside a stacked lane's
+    // `stack_lease.json` on purpose, as it is beside any store (PR #157). It
+    // is the one write a read verb makes; the store, the delta and the lease
+    // stay byte-for-byte unchanged.
+    let telemetry = Path::new("sessions");
     let changed: Vec<&PathBuf> = before
         .keys()
         .chain(after.keys())
+        .filter(|path| !path.starts_with(telemetry))
         .filter(|path| before.get(*path) != after.get(*path))
         .collect();
     assert!(
         changed.is_empty(),
         "CLI read commands changed a byte or an mtime under the lane's state dir: {changed:?}"
+    );
+    assert!(
+        after.contains_key(&telemetry.join("live.jsonl")),
+        "the stacked lane's reads must be on the session record: {:?}",
+        after.keys().collect::<Vec<_>>()
     );
     assert!(!state.join("delta.sqlite-wal").exists());
     assert!(!state.join("delta.sqlite-shm").exists());
@@ -1989,13 +2001,15 @@ fn build_text(fx: &Fixture, root: &Path) -> String {
     text_of(&out)
 }
 
-/// Edits only `b.py`, whose definitions nothing mentions, so the affected
-/// closure of one edit is that one file. Each revision adds another definition.
+/// Edits only the body of `gamma` in `b.py`, leaving all non-body declarations
+/// and imports unchanged so the affected closure is that one file and the
+/// seeded reuse cache applies.
 fn edit_b(root: &Path, rev: u32) {
-    let b = root.join("src/b.py");
-    let mut text = fs::read_to_string(&b).unwrap();
-    text.push_str(&format!("\n\ndef epsilon_{rev}():\n    return {rev}\n"));
-    fs::write(b, text).unwrap();
+    fs::write(
+        root.join("src/b.py"),
+        format!("from a import alpha\n\n\ndef gamma():\n    return alpha() + {rev}\n"),
+    )
+    .unwrap();
 }
 
 /// The seeded lane and a cold lane carry the same edits (`revs` of `b.py`);
@@ -2068,19 +2082,35 @@ fn a_matching_devmap_seed_copies_a_binding_that_is_still_valid() {
     assert_lane_equals_cold(&fx, &lane, &[1, 2]);
 }
 
-/// A drain after seeding is still refused: the copied binding names the donor's
-/// generation, the drain commits a newer one.
+/// A drain after seeding does not leave the copied binding in charge: the
+/// copied binding names the donor's generation, the drain commits a newer one
+/// and, since the daemon shares the reuse cache (PR #124), rebinds the cache to
+/// the generation it committed. The next edit then reuses what the drain
+/// resolved, and the graph is still a cold build's: `c.py`, unchanged since
+/// the seed, binds the `late` the drain added.
 #[test]
 fn a_drain_after_seeding_unbinds_the_copied_cache() {
+    const USER: &str = "from a import late\n\n\ndef user():\n    return late()\n";
     let fx = Fixture::new();
     add_fillers(&fx);
     let lane = fx.at("lane");
     for root in [fx.main(), lane.clone()] {
-        fs::write(root.join("src/c.py"), "def user():\n    return late()\n").unwrap();
+        fs::write(root.join("src/c.py"), USER).unwrap();
     }
     fx.build_main();
     let out = fx.devmap(&lane, &["--json", "seed"]);
     assert!(out.status.success(), "{}", stderr(&out));
+    let binding = devmap_extract::paths::state_dir(&lane)
+        .join(devmap_resolve::resolver::resolution_reuse_dir_name())
+        .join("generation.json");
+    let bound_generation = |what: &str| -> u64 {
+        let text = fs::read_to_string(&binding)
+            .unwrap_or_else(|error| panic!("{what}: {}: {error}", binding.display()));
+        serde_json::from_str::<Value>(&text).unwrap()["generation_id"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{what}: the binding names no generation: {text}"))
+    };
+    let copied = bound_generation("the seed copies the donor's binding");
 
     let a = lane.join("src/a.py");
     let mut text = fs::read_to_string(&a).unwrap();
@@ -2093,15 +2123,37 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     let daemon = devmap_serve::Daemon::new(lane_store, lane.clone());
     assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
     drop(daemon);
+    let drained: i64 = scalar(&lane, "SELECT MAX(id) FROM generations");
+    let rebound = bound_generation("the drain rebinds the shared cache");
+    assert_ne!(
+        rebound, copied,
+        "the copied binding still names the donor's generation after a drain"
+    );
+    assert_eq!(
+        Some(rebound),
+        u64::try_from(drained).ok(),
+        "the drain binds the cache to the generation it committed"
+    );
 
     edit_b(&lane, 1);
     let next = build_text(&fx, &lane);
     assert!(
-        next.contains("Resolved 23 of 23 files"),
-        "a cache bound to a pre-drain generation resolves every file; output was:\n{next}"
+        next.contains("Resolved 1 of 23 files"),
+        "the edit after a drain reuses the cache the drain bound; output was:\n{next}"
+    );
+    let user_binds_late: i64 = scalar(
+        &lane,
+        "SELECT COUNT(*) FROM edge_rows
+          WHERE valid_to IS NULL
+            AND source_symbol LIKE 'src/c.py%'
+            AND target_symbol LIKE '%::late'",
+    );
+    assert!(
+        user_binds_late > 0,
+        "the unchanged c.py binds the definition the drain added; output was:\n{next}"
     );
     let cold = fx.at("cold");
-    fs::write(cold.join("src/c.py"), "def user():\n    return late()\n").unwrap();
+    fs::write(cold.join("src/c.py"), USER).unwrap();
     fs::write(cold.join("src/a.py"), fs::read_to_string(&a).unwrap()).unwrap();
     edit_b(&cold, 1);
     let out = fx.devmap(&cold, &["build", "--manifest"]);

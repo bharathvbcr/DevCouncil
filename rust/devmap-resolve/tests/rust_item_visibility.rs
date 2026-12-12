@@ -399,7 +399,7 @@ fn one_shared_candidate_set_serves_every_caller_and_visibility_is_checked_per_cr
             .filter(|row| row.source_file == *caller && row.callee_name == "helper")
             .collect();
         assert_eq!(rows.len(), 1, "{caller}: one ledger row for the call");
-        match &rows[0].resolution {
+        match rows[0].resolution.as_ref() {
             Resolution::Unresolved { reason } => assert!(
                 reason.contains("pub(crate)") && reason.contains("not visible from"),
                 "{caller}: the row names the visibility: {reason}"

@@ -1,0 +1,202 @@
+{
+  "contract": "dcstore-stdio/v1",
+  "schema_version": 11,
+  "about": "What `dcstore` writes on stdout for one-shot CLI invocations and persistent `dcstore serve` sessions. Every reply is a single JSON object carrying `ok`. Fatal errors exit 2 with `{\"ok\":false,\"error\":\"...\"}` (one-shot) or reply with framed status `err` (`serve`); expected domain outcomes such as lease contention (`lease_held_by_other`) or expired renewal (`lease_expired`) exit 0 (or framed status `ok`) with `ok: false` and a machine-readable `code`. Additive-only within v1: a producer may add optional fields, never remove or retype required ones.",
+  "serve_framing": {
+    "command": "dcstore --db PATH serve",
+    "protocol_header": "dcstore-serve/v1",
+    "handshake": "On session start, a v1 client writes `dcstore-serve/v1\\n` on stdin before the first request. A v1 server echoes `dcstore-serve/v1\\n` on stdout and proceeds to the request loop. An unsupported version header (`dcstore-serve/v<N>` where N != 1) causes the server to reply with a framed `err` document carrying `{\"ok\":false,\"code\":\"unsupported_protocol_version\",\"error\":\"...\"}` and exit 2. Backward compatibility: if the first line from a client does not start with `dcstore-serve/v`, the server treats it as an unhandshaked argument count header; if a client peeks `{` as the first stdout byte, it recognizes a pre-`serve` binary and falls back to one-shot; if an older pre-handshake `serve` binary rejects `dcstore-serve/v1` as a non-numeric argument count, the client retries without the handshake header.",
+    "request_frame": "<argc>\\n(<arg_byte_len>\\n<arg_utf8_bytes>){argc}",
+    "reply_frame": "<status: ok|err>\\n<body_byte_len>\\n<json_body_bytes>"
+  },
+  "documents": {
+    "version": {
+      "command": "dcstore --version",
+      "stdin": "none",
+      "required": {"ok": "boolean", "id": "string", "component": "string", "version": "string", "workbench_schema": "number"},
+      "exit": "0"
+    },
+    "health": {
+      "command": "dcstore --db PATH health",
+      "stdin": "none",
+      "required": {"ok": "boolean", "degraded": "boolean", "unreadable_leases": "array", "id": "string", "component": "string", "store": "string", "version": "string", "schema_version": "number", "exclusion_index": "string", "active_leases": "number"},
+      "exit": "0 when healthy; 2 with error_envelope when database is missing or invalid"
+    },
+    "ready": {
+      "command": "dcstore --db PATH ready [--mode enforce|advisory|off]",
+      "stdin": "none",
+      "required": {"ok": "boolean", "mode": "string", "tasks": "array", "ready": "array", "unreadable_leases": "array"},
+      "exit": "0 when the store exists; 2 with error_envelope when the database is missing (a read-only probe: it never creates the store)"
+    },
+    "local_repository": {
+      "command": "dcstore --db PATH local-repository",
+      "stdin": "none",
+      "required": {"ok": "boolean", "repository_id": "string"},
+      "exit": "0"
+    },
+    "list": {
+      "command": "dcstore --db PATH list",
+      "stdin": "none",
+      "required": {"ok": "boolean", "leases": "array", "unreadable_leases": "array"},
+      "exit": "0"
+    },
+    "task": {
+      "command": "dcstore --db PATH task --task TASK_ID",
+      "stdin": "none",
+      "required": {"ok": "boolean"},
+      "exit": "0 (task is object when found, null when absent)"
+    },
+    "active": {
+      "command": "dcstore --db PATH active --task TASK_ID",
+      "stdin": "none",
+      "required": {"ok": "boolean"},
+      "exit": "0 (lease is object when active, null when none)"
+    },
+    "acquire": {
+      "command": "dcstore --db PATH acquire --task TASK_ID --owner OWNER [--ttl-seconds N] [--force true|false]",
+      "stdin": "none",
+      "required": {"ok": "boolean", "lease": "object"},
+      "nested": {"lease": {"id": "string", "task_id": "string", "owner": "string", "token": "string", "status": "string", "created_at": "string"}},
+      "exit": "0 on acquisition"
+    },
+    "acquire_conflict": {
+      "command": "dcstore --db PATH acquire --task TASK_ID --owner OTHER_OWNER (when held)",
+      "stdin": "none",
+      "required": {"ok": "boolean", "code": "string", "task_id": "string", "holder": "string", "error": "string"},
+      "exit": "0 (contention is a domain outcome, not a store fault)"
+    },
+    "diagnose": {
+      "command": "dcstore --db PATH diagnose --task TASK_ID --token TOKEN",
+      "stdin": "none",
+      "required": {"ok": "boolean", "code": "string"},
+      "exit": "0"
+    },
+    "release": {
+      "command": "dcstore --db PATH release --task TASK_ID --token TOKEN",
+      "stdin": "none",
+      "required": {"ok": "boolean", "released": "boolean"},
+      "exit": "0"
+    },
+    "renew": {
+      "command": "dcstore --db PATH renew --task TASK_ID --token TOKEN --ttl-seconds N",
+      "stdin": "none",
+      "required": {"ok": "boolean", "lease": "object"},
+      "nested": {"lease": {"id": "string", "task_id": "string", "owner": "string", "token": "string", "status": "string"}},
+      "exit": "0 on renewal"
+    },
+    "renew_expired": {
+      "command": "dcstore --db PATH renew --task TASK_ID --token TOKEN --ttl-seconds N (when no active matching lease)",
+      "stdin": "none",
+      "required": {"ok": "boolean", "code": "string", "suggested_action": "string"},
+      "exit": "0"
+    },
+    "scope_append": {
+      "command": "dcstore --db PATH scope-append --task TASK_ID --token TOKEN --expected JSON_ARRAY --appended JSON_ARRAY",
+      "stdin": "none",
+      "required": {"ok": "boolean", "written": "boolean"},
+      "exit": "0"
+    },
+    "evidence_append": {
+      "command": "dcstore --db PATH evidence-append --type KIND --data JSON [--task TASK_ID]",
+      "stdin": "none",
+      "required": {"ok": "boolean", "id": "number"},
+      "exit": "0"
+    },
+    "evidence_list": {
+      "command": "dcstore --db PATH evidence-list [--task TASK_ID]",
+      "stdin": "none",
+      "required": {"ok": "boolean", "evidence": "array", "truncated": "boolean", "shown": "number"},
+      "exit": "0"
+    },
+    "review_append": {
+      "command": "dcstore --db PATH review-append --task TASK_ID --acceptance-criterion-id AC_ID --subject-hash HASH --record JSON",
+      "stdin": "none",
+      "required": {"ok": "boolean", "review_id": "number"},
+      "exit": "0"
+    },
+    "reviews": {
+      "command": "dcstore --db PATH reviews --task TASK_ID [--acceptance-criterion-id AC_ID]",
+      "stdin": "none",
+      "required": {"ok": "boolean", "reviews": "array", "truncated": "boolean", "shown": "number"},
+      "exit": "0"
+    },
+    "requirements": {
+      "command": "dcstore --db PATH requirements --task TASK_ID",
+      "stdin": "none",
+      "required": {"ok": "boolean", "task_found": "boolean", "requirements": "array", "missing": "array", "truncated": "boolean"},
+      "exit": "0"
+    },
+    "gaps": {
+      "command": "dcstore --db PATH gaps [--task TASK_ID]",
+      "stdin": "none",
+      "required": {"ok": "boolean", "gaps": "array", "truncated": "boolean", "shown": "number"},
+      "exit": "0"
+    },
+    "gap_history": {
+      "command": "dcstore --db PATH gap-history [--task TASK_ID]",
+      "stdin": "none",
+      "required": {"ok": "boolean", "history": "array", "truncated": "boolean", "shown": "number"},
+      "exit": "0"
+    },
+    "gaps_clear": {
+      "command": "dcstore --db PATH gaps-clear --task TASK_ID",
+      "stdin": "none",
+      "required": {"ok": "boolean", "task_id": "string", "count": "number"},
+      "exit": "0"
+    },
+    "gaps_replace": {
+      "command": "dcstore --db PATH gaps-replace --task TASK_ID --wire JSON",
+      "stdin": "none",
+      "required": {"ok": "boolean", "task_id": "string", "count": "number"},
+      "exit": "0"
+    },
+    "gap_upsert": {
+      "command": "dcstore --db PATH gap-upsert --id GAP_ID --gap-type TYPE --description TEXT [--task TASK_ID]",
+      "stdin": "none",
+      "required": {"ok": "boolean", "gap_id": "string"},
+      "exit": "0"
+    },
+    "run_record": {
+      "command": "dcstore --db PATH run-record --id RUN_ID --task TASK_ID --sandbox NAME --status STATUS --started-at ISO8601",
+      "stdin": "none",
+      "required": {"ok": "boolean", "id": "string"},
+      "exit": "0"
+    },
+    "runs": {
+      "command": "dcstore --db PATH runs [--task TASK_ID]",
+      "stdin": "none",
+      "required": {"ok": "boolean", "runs": "array", "shown": "number", "truncated": "boolean"},
+      "exit": "0"
+    },
+    "run_get": {
+      "command": "dcstore --db PATH run-get --id RUN_ID",
+      "stdin": "none",
+      "required": {"ok": "boolean", "found": "boolean"},
+      "exit": "0 (run is object when found, null when absent)"
+    },
+    "handoff": {
+      "command": "dcstore --db PATH handoff --id ID --task TASK_ID --from-agent A --to-agent B --run-id RUN_ID --manifest-path PATH --status STATUS --created-at ISO8601",
+      "stdin": "none",
+      "required": {"ok": "boolean", "id": "string"},
+      "exit": "0"
+    },
+    "handoff_get": {
+      "command": "dcstore --db PATH handoff-get --id ID",
+      "stdin": "none",
+      "required": {"ok": "boolean", "found": "boolean"},
+      "exit": "0 (handoff is object when found, null when absent)"
+    },
+    "work": {
+      "command": "dcstore --db PATH work --method METHOD --input JSON",
+      "stdin": "none",
+      "required": {"ok": "boolean"},
+      "exit": "0"
+    },
+    "error_envelope": {
+      "command": "any dcstore command that fails with a fatal or usage error",
+      "stdin": "none",
+      "required": {"ok": "boolean", "error": "string"},
+      "exit": "2 (one-shot) or framed status `err` (serve), with ok === false and non-empty error"
+    }
+  }
+}

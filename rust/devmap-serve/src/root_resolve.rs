@@ -593,6 +593,9 @@ pub fn rebuild_required_reason(
     if reason.contains("stored extraction payload is obsolete") {
         return Some("payload-obsolete");
     }
+    if reason.contains("recreate missing indexes") {
+        return Some("missing-indexes");
+    }
     if reason.contains("run `devmap build` to migrate")
         || (reason.contains("store schema is") && reason.contains("this binary speaks"))
     {
@@ -845,6 +848,16 @@ mod tests {
             None
         );
         assert_eq!(rebuild_required_reason(None, true), Some("schema-behind"));
+        assert_eq!(
+            rebuild_required_reason(
+                Some(
+                    "required index idx_unresolved_rows_callee is missing; the store would answer \
+                     correctly and scan for every answer — run `devmap build` to recreate missing indexes"
+                ),
+                false
+            ),
+            Some("missing-indexes")
+        );
     }
 
     #[test]

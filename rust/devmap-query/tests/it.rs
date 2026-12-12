@@ -76,6 +76,8 @@ mod dependencies_are_outbound;
 mod dependencies_attack;
 #[cfg(feature = "parse")]
 mod dependencies_close_attack;
+#[cfg(feature = "parse")]
+mod direct_store_queries_match_legacy;
 mod documentation_visibility;
 #[cfg(feature = "parse")]
 mod dynamic_references_clear_unwired;
@@ -101,9 +103,13 @@ mod impact_names_its_unresolved_callers;
 #[cfg(feature = "parse")]
 mod incomplete_answers_say_so;
 #[cfg(feature = "parse")]
+mod index_state_envelope;
+#[cfg(feature = "parse")]
 mod literal_sites;
 #[cfg(feature = "parse")]
 mod manifest_truncation_counts;
+#[cfg(feature = "parse")]
+mod miss_prose_and_recovery_hints;
 #[cfg(feature = "parse")]
 mod name_query_filters;
 #[cfg(feature = "parse")]
@@ -122,6 +128,8 @@ mod preview_unreadable_file;
 mod qualified_symbol_queries;
 #[cfg(feature = "parse")]
 mod query_cancellation;
+#[cfg(feature = "parse")]
+mod recovery_hints;
 #[cfg(feature = "parse")]
 mod refusal_cost_probe;
 #[cfg(feature = "parse")]
@@ -178,6 +186,8 @@ mod unwired_is_not_import_blind;
 #[cfg(feature = "parse")]
 mod unwired_never_names_a_non_code_file;
 mod viz_projection;
+#[cfg(feature = "parse")]
+mod workspace_index_cache;
 mod workspace_registry_concurrency;
 #[cfg(feature = "parse")]
 mod workspace_search_totals;

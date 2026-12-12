@@ -18,8 +18,9 @@ use std::process::Command;
 #[test]
 fn version_flag_reports_this_build() {
     let want = format!(
-        "{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"{}\",\"workbench_schema\":{}}}",
+        "{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"{}\",\"schema_version\":{},\"workbench_schema\":{}}}",
         env!("CARGO_PKG_VERSION"),
+        dc_store::SCHEMA_VERSION,
         dc_store::workbench::WORKBENCH_SCHEMA
     );
     for flag in ["--version", "-V", "-v", "version"] {
@@ -92,11 +93,11 @@ fn health_reports_version_and_id() {
     let _ = std::fs::create_dir_all(&dir);
     let db = dir.join("state.sqlite");
 
-    let ready = Command::new(env!("CARGO_BIN_EXE_dcstore"))
-        .args(["--db", db.to_str().unwrap(), "ready"])
+    let init = Command::new(env!("CARGO_BIN_EXE_dcstore"))
+        .args(["--db", db.to_str().unwrap(), "local-repository"])
         .output()
-        .expect("ready must run");
-    assert!(ready.status.success());
+        .expect("local-repository must run");
+    assert!(init.status.success());
 
     let output = Command::new(env!("CARGO_BIN_EXE_dcstore"))
         .args(["--db", db.to_str().unwrap(), "health"])

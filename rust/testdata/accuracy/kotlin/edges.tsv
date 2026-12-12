@@ -53,6 +53,7 @@ kt.K11b	K11	app/src/main/java/com/fx/app/MainActivity.kt::MainActivity.onCreate	
 kt.K12	K12	app/src/main/java/com/fx/app/MainActivity.kt::MainActivity.onCreate	app/src/main/java/com/fx/app/Dsl.kt::buildPage	edge	must		
 kt.K12b	K12	app/src/main/java/com/fx/app/MainActivity.kt::MainActivity.onCreate	app/src/main/java/com/fx/app/Dsl.kt::Page.section	edge	must		
 kt.K23	K23	app/src/main/java/com/fx/app/MainActivity.kt::MainActivity.onCreate	app/src/main/java/com/fx/legacy/LegacyMath.java::LegacyMath.twice	edge	must		
+kt.K23.import	K23	app/src/main/java/com/fx/app/MainActivity.kt	app/src/main/java/com/fx/legacy/LegacyMath.java	import	must		Kotlin importing Java class
 kt.K12c	K12	app/src/main/java/com/fx/app/Dsl.kt::buildPage	app/src/main/java/com/fx/app/Dsl.kt::Page	edge	must		
 kt.K03	K03	app/src/main/java/com/fx/app/Di.kt::RepoModule.provideRepo	core/src/main/java/com/fx/core/data/TaskRepository.kt::TaskRepositoryImpl	edge	must		
 kt.K03b	K03	app/src/main/java/com/fx/app/Di.kt::RepoModule.provideApi	core/src/main/java/com/fx/core/data/TaskApi.kt::buildApi	edge	must		

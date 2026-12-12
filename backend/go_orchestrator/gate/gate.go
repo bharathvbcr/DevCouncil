@@ -8,6 +8,8 @@ package gate
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -57,15 +59,73 @@ type Gate struct {
 	next       int
 	tally      tally
 	grantsUsed map[string]bool
+
+	// Hierarchy fields for child gates created via NewChild.
+	// parent and label are immutable after NewChild returns.
+	parent   *Gate
+	label    string
+	children map[childKey]*childRecorder
 }
 
 // maxRecordedDecisions is how many decisions the gate keeps for Decisions and
 // for the grant lines in Report. Older ones are counted, not kept.
 const maxRecordedDecisions = 4096
 
+// maxChildDecisions bounds per-child retained decisions so GrantLines and
+// DenialLines in ChildReport stay bounded while counts remain exact.
+const maxChildDecisions = 256
+
+// childKey attributes child decisions by agent label and worktree root.
+type childKey struct {
+	label string
+	root  string
+}
+
+// childRecorder aggregates decisions forwarded from one (label, root) child.
+type childRecorder struct {
+	decided []policy.Decision
+	next    int
+	tally   tally
+}
+
+func (c *childRecorder) record(decision policy.Decision) {
+	if len(c.decided) < maxChildDecisions {
+		c.decided = append(c.decided, decision)
+	} else {
+		c.decided[c.next] = decision
+		c.next = (c.next + 1) % maxChildDecisions
+	}
+	c.tally.add(decision)
+}
+
+func (c *childRecorder) decisions() []policy.Decision {
+	out := make([]policy.Decision, 0, len(c.decided))
+	out = append(out, c.decided[c.next:]...)
+	return append(out, c.decided[:c.next]...)
+}
+
 // tally is the exact per-outcome count of every decision the gate recorded.
 type tally struct {
 	total, clean, granted, demoted, widened, denied, degraded int
+}
+
+func (t *tally) add(decision policy.Decision) {
+	t.total++
+	switch {
+	case decision.Blocked():
+		t.denied++
+	case decision.GrantID != "":
+		t.granted++
+	case decision.Demoted != "":
+		t.demoted++
+	case decision.Widened != "":
+		t.widened++
+	case decision.Clean():
+		t.clean++
+	}
+	if len(decision.Degraded) > 0 {
+		t.degraded++
+	}
 }
 
 // New builds a gate from a flag registry.
@@ -91,6 +151,29 @@ func New(reg *flags.Registry, root string, subsystems policy.SubsystemMap) (*Gat
 		}
 	})
 	return g, nil
+}
+
+// NewChild creates a child gate rooted at wtRoot with the given agent label.
+// The child shares the parent's Flags, Ledger, Subsystems, Matcher, and ledger
+// callbacks (with its own copy of GlobalAllowedCommands) and forwards every
+// recorded decision to the parent so parent.Report() aggregates all child
+// decisions with per-child attribution and reflects them in Report.Strict().
+func (g *Gate) NewChild(wtRoot, label string) *Gate {
+	if g == nil {
+		return nil
+	}
+	return &Gate{
+		Flags:                 g.Flags,
+		Ledger:                g.Ledger,
+		Root:                  wtRoot,
+		Subsystems:            g.Subsystems,
+		GlobalAllowedCommands: append([]string(nil), g.GlobalAllowedCommands...),
+		Matcher:               g.Matcher,
+		OnIssue:               g.OnIssue,
+		OnChange:              g.OnChange,
+		parent:                g,
+		label:                 label,
+	}
 }
 
 // ReloadPolicy recomputes the grant policy from the registry and installs it.
@@ -298,6 +381,30 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
 }
 
+// EvaluateMCP runs the structured MCP policy gate through the same three seams
+// as EvaluateCommand (policy ladder, grant ledger, and gate mode), evaluating
+// operation kind, server name, tool name, and raw resource URI directly against
+// allowlists without shell command-chain splitting or redirect parsing.
+func (g *Gate) EvaluateMCP(req policy.MCPRequest, task *dc.Task) (policy.Decision, error) {
+	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyCommandMode)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	hardRules, _, err := flags.EffectiveHardRules(g.Flags)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+
+	decision := policy.CommandGate{
+		GlobalAllowedCommands: g.GlobalAllowedCommands,
+		HardRules:             hardRules,
+		Matcher:               g.Matcher,
+		Root:                  g.Root,
+	}.EvaluateMCP(req, task)
+
+	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
+}
+
 // WriteEvaluator judges one file the command would write — a redirection
 // target or a file a command writes through its arguments — as the write it
 // actually is. Every such file is judged as a write (dc.OpWrite in the gate's
@@ -455,6 +562,16 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 			deleted[target] = true
 		}
 		for _, target := range paths {
+			// A target that is an unjudgeable word, or is built from one (cp's
+			// DIR/basename), is refused by unjudgeableRefusal and not judged by
+			// its text: resolving that text lexically is the error, and a hard
+			// verdict on the unexpanded spelling (path.malformed for the colon
+			// in ${zz:-.}) would otherwise outrank the refusal that names what
+			// is wrong. Redirection targets never reach here; argument writes
+			// are kept in Targets for the operand rung and are skipped here.
+			if builtFromUnjudgeable(target, set.Unjudgeable) {
+				continue
+			}
 			op := dc.OpWrite
 			if deleted[target] {
 				op = dc.OpDelete
@@ -553,6 +670,19 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 	return RedirectRefusal{}, nil
 }
 
+// builtFromUnjudgeable reports whether target is one of the unjudgeable words
+// or is built from one (the DIR/basename of cp, the backup name of sed -i), by
+// the same rule policy uses to tie an unjudgeable word to the targets it names.
+func builtFromUnjudgeable(target string, unjudgeable []string) bool {
+	for _, word := range unjudgeable {
+		dir := strings.TrimRight(word, "/") + "/"
+		if target == word || strings.HasPrefix(target, word) || strings.HasPrefix(target, dir) {
+			return true
+		}
+	}
+	return false
+}
+
 func taskIDOf(task *dc.Task) string {
 	if task == nil {
 		return ""
@@ -597,37 +727,54 @@ func (g *Gate) settle(decision policy.Decision, mode string, modeOrigin flags.Or
 // how a denial comes to be made and never counted.
 func (g *Gate) record(decision policy.Decision) policy.Decision {
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.recordLocked(decision)
+	parent := g.parent
+	label := g.label
+	root := g.Root
+	g.mu.Unlock()
+	if parent != nil {
+		parent.recordChild(label, root, decision)
+	}
+	return decision
+}
+
+func (g *Gate) recordLocked(decision policy.Decision) {
 	if len(g.decided) < maxRecordedDecisions {
 		g.decided = append(g.decided, decision)
 	} else {
 		g.decided[g.next] = decision
 		g.next = (g.next + 1) % maxRecordedDecisions
 	}
-	t := &g.tally
-	t.total++
-	switch {
-	case decision.Blocked():
-		t.denied++
-	case decision.GrantID != "":
-		t.granted++
-	case decision.Demoted != "":
-		t.demoted++
-	case decision.Widened != "":
-		t.widened++
-	case decision.Clean():
-		t.clean++
-	}
-	if len(decision.Degraded) > 0 {
-		t.degraded++
-	}
+	g.tally.add(decision)
 	if decision.GrantID != "" {
 		if g.grantsUsed == nil {
 			g.grantsUsed = map[string]bool{}
 		}
 		g.grantsUsed[decision.GrantID] = true
 	}
-	return decision
+}
+
+// recordChild folds a child gate's decision into this gate's aggregate counts,
+// decision ring, and per-child attributed recorder, then propagates upward if
+// this gate itself has a parent.
+func (g *Gate) recordChild(label, root string, decision policy.Decision) {
+	g.mu.Lock()
+	g.recordLocked(decision)
+	if g.children == nil {
+		g.children = map[childKey]*childRecorder{}
+	}
+	key := childKey{label: label, root: root}
+	cr := g.children[key]
+	if cr == nil {
+		cr = &childRecorder{}
+		g.children[key] = cr
+	}
+	cr.record(decision)
+	parent := g.parent
+	g.mu.Unlock()
+	if parent != nil {
+		parent.recordChild(label, root, decision)
+	}
 }
 
 // RequestOverride issues a grant that would clear a decision, on the given
@@ -710,6 +857,27 @@ type Report struct {
 	// written, so this is where the reason for a widening is recorded.
 	IssuedGrantLines []string `json:"issued_grants,omitempty"`
 	WeakenedFlags    []string `json:"weakened_flags,omitempty"`
+	// Children breaks down policy decisions forwarded from child gates created
+	// via Gate.NewChild, attributed by agent label and worktree root. Their
+	// counts are already included in the top-level totals above so Strict()
+	// remains a single conservative predicate for the whole run.
+	Children []ChildReport `json:"children,omitempty"`
+}
+
+// ChildReport summarises the policy decisions forwarded by one child gate
+// (created via Gate.NewChild), attributed to its agent label and worktree root.
+type ChildReport struct {
+	Label       string   `json:"label"`
+	Root        string   `json:"root"`
+	Total       int      `json:"total"`
+	Clean       int      `json:"clean"`
+	Granted     int      `json:"granted"`
+	Demoted     int      `json:"demoted"`
+	Denied      int      `json:"denied"`
+	Widened     int      `json:"widened"`
+	Degraded    int      `json:"degraded"`
+	GrantLines  []string `json:"grants,omitempty"`
+	DenialLines []string `json:"denials,omitempty"`
 }
 
 // Strict reports whether the run both enforced the rules and passed them.
@@ -739,6 +907,22 @@ func (g *Gate) Report() Report {
 	for id := range g.grantsUsed {
 		used[id] = true
 	}
+	type childSnap struct {
+		key       childKey
+		t         tally
+		decisions []policy.Decision
+	}
+	var snaps []childSnap
+	if len(g.children) > 0 {
+		snaps = make([]childSnap, 0, len(g.children))
+		for k, cr := range g.children {
+			snaps = append(snaps, childSnap{
+				key:       k,
+				t:         cr.tally,
+				decisions: cr.decisions(),
+			})
+		}
+	}
 	g.mu.Unlock()
 
 	rep := Report{
@@ -757,6 +941,37 @@ func (g *Gate) Report() Report {
 	rep.IssuedGrantLines = grants.IssuedSummary(g.Ledger.Issued(), used)
 	for _, v := range g.Flags.Weakened() {
 		rep.WeakenedFlags = append(rep.WeakenedFlags, fmt.Sprintf("%s=%s (%s)", v.Key, v.Raw, v.Origin))
+	}
+	if len(snaps) > 0 {
+		sort.Slice(snaps, func(i, j int) bool {
+			if snaps[i].key.label != snaps[j].key.label {
+				return snaps[i].key.label < snaps[j].key.label
+			}
+			return snaps[i].key.root < snaps[j].key.root
+		})
+		rep.Children = make([]ChildReport, 0, len(snaps))
+		for _, s := range snaps {
+			var denials []string
+			for _, d := range s.decisions {
+				if d.Blocked() {
+					denials = append(denials, fmt.Sprintf("%s on %s (%s)", d.Rule, d.Target, d.Severity))
+				}
+			}
+			sort.Strings(denials)
+			rep.Children = append(rep.Children, ChildReport{
+				Label:       s.key.label,
+				Root:        s.key.root,
+				Total:       s.t.total,
+				Clean:       s.t.clean,
+				Granted:     s.t.granted,
+				Demoted:     s.t.demoted,
+				Denied:      s.t.denied,
+				Widened:     s.t.widened,
+				Degraded:    s.t.degraded,
+				GrantLines:  grants.Summary(s.decisions),
+				DenialLines: denials,
+			})
+		}
 	}
 	return rep
 }

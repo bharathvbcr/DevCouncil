@@ -22,6 +22,11 @@ pub mod json_stdout;
 pub mod rigor;
 pub mod stub_ast;
 pub mod substance;
+pub mod wire_gen;
+
+/// The wire schema version spoken by `dcverify`. Taken from the generated
+/// bindings so the crate constant, `--version`, and the v2 wire schema agree.
+pub const SCHEMA_VERSION: u32 = wire_gen::SCHEMA_VERSION;
 
 use std::fmt;
 

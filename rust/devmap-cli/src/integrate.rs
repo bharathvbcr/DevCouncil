@@ -108,6 +108,11 @@ impl Host {
         }
     }
 
+    /// Every supported host in canonical declaration order.
+    pub(crate) fn all() -> &'static [Self] {
+        <Self as clap::ValueEnum>::value_variants()
+    }
+
     fn skill_destinations(self) -> &'static [&'static str] {
         match self {
             Self::Cursor => &[".cursor/skills"],
@@ -158,6 +163,12 @@ pub struct IntegrateReport {
     pub guides: Vec<devmap_query::guides::GuideOutcome>,
     pub skills_written: Vec<PathBuf>,
     pub skills_differing: Vec<PathBuf>,
+    /// Duplicate project skill copies removed by `--retire-duplicates`.
+    pub skills_retired: Vec<PathBuf>,
+    /// Duplicate project skill copies left on disk beside an enabled plugin
+    /// (either because `--retire-duplicates` was not passed, or because they
+    /// are locally modified or unowned).
+    pub skills_duplicate: Vec<PathBuf>,
     /// The enabled plugin's skills directory, when its skills stood in for the
     /// project copy and nothing was installed or checked here.
     pub skills_withheld: Option<PathBuf>,
@@ -203,6 +214,7 @@ pub struct McpMergeOutcome {
     pub path: PathBuf,
     pub changed: bool,
     pub removed_stale_db: bool,
+    pub needs_attention: bool,
     pub note: String,
 }
 
@@ -245,6 +257,7 @@ pub fn integrate(
         check,
         hand_written,
         force,
+        false,
     )
 }
 
@@ -266,6 +279,7 @@ pub fn integrate_with_scope(
     check: bool,
     hand_written: devmap_query::guides::HandWrittenGuides,
     force: bool,
+    retire_duplicates: bool,
 ) -> anyhow::Result<IntegrateReport> {
     if scope == IntegrateScope::User {
         return integrate_user_scope(host, Some(executable), servers, false, dry_run, check);
@@ -286,6 +300,7 @@ pub fn integrate_with_scope(
             false,
             hand_written,
             force,
+            retire_duplicates,
         )
         .context("nothing was written: the plan was refused")?;
     }
@@ -304,6 +319,7 @@ pub fn integrate_with_scope(
         check,
         hand_written,
         force,
+        retire_duplicates,
         &mut report,
     ) {
         Ok(()) => Ok(report),
@@ -396,6 +412,8 @@ pub fn integrate_user_scope(
                         &user_path,
                         plugin_mcp,
                         "user-scope",
+                        None,
+                        false,
                         dry_run || check,
                     )?,
                     None => merge_global_mcp(&user_path, exe, dry_run || check)?,
@@ -447,7 +465,7 @@ pub fn integrate_user_scope(
         .global_mcp
         .iter()
         .chain(report.servers.iter())
-        .any(|m| m.changed);
+        .any(|m| m.changed || m.needs_attention);
     report.check_ok = !mcp_dirty;
     Ok(report)
 }
@@ -467,6 +485,7 @@ fn integrate_into(
     check: bool,
     hand_written: devmap_query::guides::HandWrittenGuides,
     force: bool,
+    retire_duplicates: bool,
     report: &mut IntegrateReport,
 ) -> anyhow::Result<()> {
     let root = project_root
@@ -529,36 +548,76 @@ fn integrate_into(
         // An enabled plugin that ships the skills makes a project copy a second
         // listing of each: Claude Code names them `devmap-impact` and
         // `devmap:devmap-impact` and puts both in every session's prompt.
-        // Withheld, not checked: `check_ok` stays true because nothing here is
-        // DevMap's to write, and the report says so rather than reading as a
-        // destination that was inspected and found current.
+        // Default runs are non-destructive and mark stranded copies as
+        // `needs_attention`; `--retire-duplicates` removes receipt-verified
+        // unmodified copies and leaves locally modified or unowned ones with a
+        // warning.
         report.notes.push(format!(
             "claude: project skills not installed: the enabled Dev Map plugin ships them at {}, \
              and Claude Code would list both copies",
             plugin_skills.display()
         ));
-        let project = root.as_path();
-        let earlier: Vec<String> = host
-            .skill_destinations()
-            .iter()
-            .flat_map(|destination| {
-                claude::PLUGIN_SKILLS
+        if retire_duplicates {
+            let retire_report =
+                skills::retire_plugin_skills(&root, host.skill_destinations(), dry_run || check)?;
+            if !retire_report.retired.is_empty() {
+                let names: Vec<String> = retire_report
+                    .retired
                     .iter()
-                    .map(move |(name, _)| project.join(destination).join(name).join("SKILL.md"))
-            })
-            .filter(|path| path.is_file())
-            .map(|path| path.display().to_string())
-            .collect();
-        if !earlier.is_empty() {
-            // integrate never removes skills (see `--remove`), so an earlier
-            // install's copies stay loaded beside the plugin's until a person
-            // deletes them.
-            report.notes.push(format!(
-                "claude: {} project skill file(s) from an earlier install are still listed beside \
-                 the plugin's copies; integrate does not remove skills, so delete them by hand: {}",
-                earlier.len(),
-                earlier.join(", ")
-            ));
+                    .map(|p| p.display().to_string())
+                    .collect();
+                if dry_run || check {
+                    report.skills_differing.extend(retire_report.retired);
+                    report.notes.push(format!(
+                        "claude: would retire {} duplicate project skill file(s) beside the \
+                         enabled plugin: {}",
+                        names.len(),
+                        names.join(", ")
+                    ));
+                } else {
+                    report.skills_retired = retire_report.retired;
+                    report.notes.push(format!(
+                        "claude: retired {} duplicate project skill file(s) beside the enabled \
+                         plugin: {}",
+                        names.len(),
+                        names.join(", ")
+                    ));
+                }
+            }
+            if !retire_report.kept.is_empty() {
+                let kept_names: Vec<String> = retire_report
+                    .kept
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                report.notes.push(format!(
+                    "claude: {} duplicate project skill file(s) beside the enabled plugin are \
+                     locally modified or unowned (not matching .devcouncil-skills.json) and were \
+                     left unchanged by --retire-duplicates; review or delete them by hand: {}",
+                    kept_names.len(),
+                    kept_names.join(", ")
+                ));
+                report.skills_duplicate = retire_report.kept;
+            }
+        } else {
+            let earlier = skills::find_duplicate_plugin_skills(&root, host.skill_destinations())?;
+            if !earlier.is_empty() {
+                let earlier_names: Vec<String> = earlier
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+                // Default integrate never removes skills, so an earlier install's
+                // copies stay loaded beside the plugin's until retired or deleted.
+                report.notes.push(format!(
+                    "claude: {} project skill file(s) from an earlier install are still listed \
+                     beside the plugin's copies; run `devmap integrate claude \
+                     --retire-duplicates` (or `devcouncil integrate claude --apply \
+                     --retire-duplicates`), or delete them by hand: {}",
+                    earlier.len(),
+                    earlier_names.join(", ")
+                ));
+                report.skills_duplicate = earlier;
+            }
         }
         report.skills_withheld = Some(plugin_skills);
     } else {
@@ -596,9 +655,14 @@ fn integrate_into(
     if scope != IntegrateScope::Project && host.registers_global_mcp() {
         for path in global_mcp_paths(host)? {
             let outcome = match &plugin_registration {
-                Some(plugin_mcp) => {
-                    retire_beside_plugin(&path, plugin_mcp, "user-scope", dry_run || check)?
-                }
+                Some(plugin_mcp) => retire_beside_plugin(
+                    &path,
+                    plugin_mcp,
+                    "user-scope",
+                    None,
+                    false,
+                    dry_run || check,
+                )?,
                 None => merge_global_mcp(&path, executable, dry_run || check)?,
             };
             report.global_mcp.push(outcome);
@@ -676,6 +740,8 @@ fn integrate_into(
                 &site.path,
                 plugin_mcp,
                 "project-scope",
+                Some(&root),
+                retire_duplicates,
                 dry_run || check,
             )?);
             continue;
@@ -703,14 +769,14 @@ fn integrate_into(
         .guides
         .iter()
         .any(|g| g.changed() || g.needs_attention());
-    let skills_dirty = !report.skills_differing.is_empty();
+    let skills_dirty = !report.skills_differing.is_empty() || !report.skills_duplicate.is_empty();
     let mcp_dirty = report
         .global_mcp
         .iter()
         .chain(report.project_mcp.iter())
         .chain(report.hooks.iter())
         .chain(report.servers.iter())
-        .any(|m| m.changed);
+        .any(|m| m.changed || m.needs_attention);
     report.check_ok =
         !(guides_dirty || skills_dirty || mcp_dirty || !skills_check_ok || plugin_kept);
 
@@ -759,7 +825,7 @@ fn project_mcp_sites(host: Host, root: &Path) -> Vec<ProjectMcpSite> {
 
 /// How a host's project document is encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DocFormat {
+pub(crate) enum DocFormat {
     Json,
     /// Codex. Written by [`merge_toml_server`], which keeps every byte
     /// outside the one table it owns.
@@ -777,12 +843,12 @@ enum DocFormat {
 /// The shapes are load-bearing: Antigravity nests servers under `mcpServers`,
 /// OpenCode under `mcp` with argv-array entries, Warp's file *is* the server
 /// map, and Codex is TOML under `mcp_servers`.
-struct HostMcpDoc {
+pub(crate) struct HostMcpDoc {
     /// Path relative to the repository root.
-    rel: &'static str,
-    format: DocFormat,
+    pub(crate) rel: &'static str,
+    pub(crate) format: DocFormat,
     /// Key the server map lives under, or `None` when the document root is it.
-    container: Option<&'static str>,
+    pub(crate) container: Option<&'static str>,
     /// Extra top-level keys to establish when creating the file.
     preamble: &'static [(&'static str, &'static str)],
     /// Whether entries name the program as an argv array (`command: [...]`)
@@ -800,7 +866,7 @@ struct HostMcpDoc {
 
 impl Host {
     /// The project-scoped server document this host reads.
-    fn project_document(self) -> HostMcpDoc {
+    pub(crate) fn project_document(self) -> HostMcpDoc {
         let json = |rel, container| HostMcpDoc {
             rel,
             format: DocFormat::Json,
@@ -847,7 +913,7 @@ impl Host {
     }
 
     /// The user-level server document this host reads, when it has one.
-    fn user_document(self, home: &Path) -> Option<(PathBuf, HostMcpDoc)> {
+    pub(crate) fn user_document(self, home: &Path) -> Option<(PathBuf, HostMcpDoc)> {
         let json = |rel, container| HostMcpDoc {
             rel,
             format: DocFormat::Json,
@@ -966,6 +1032,7 @@ fn merge_json_server(
             path,
             changed: false,
             removed_stale_db: false,
+            needs_attention: false,
             note: format!("{} already current", doc.rel),
         });
     }
@@ -987,6 +1054,7 @@ fn merge_json_server(
         path,
         changed: true,
         removed_stale_db,
+        needs_attention: false,
         note: if removed_stale_db {
             format!("{}: replaced a pinned --db entry with --root", doc.rel)
         } else {
@@ -1271,6 +1339,7 @@ fn merge_user_json_server(
             path,
             changed: false,
             removed_stale_db: false,
+            needs_attention: false,
             note: format!("{} already current", doc.rel),
         });
     }
@@ -1286,6 +1355,7 @@ fn merge_user_json_server(
         path,
         changed: true,
         removed_stale_db,
+        needs_attention: false,
         note: if removed_stale_db {
             format!("{}: replaced a pinned --db entry", doc.rel)
         } else {
@@ -1364,6 +1434,7 @@ pub fn register_user_server(
                 path,
                 changed,
                 removed_stale_db: false,
+                needs_attention: false,
                 note: if changed {
                     format!("{}: registered {}", doc.rel, spec.name)
                 } else {
@@ -1458,6 +1529,7 @@ fn merge_toml_server(
         path: path.to_path_buf(),
         changed,
         removed_stale_db: false,
+        needs_attention: false,
         note: if changed {
             format!("{}: registered {name}", doc.rel)
         } else {
@@ -1496,12 +1568,10 @@ fn splice_toml_server(
     };
     let wanted = toml::Value::Table(entry.clone());
     // Extra keys and comments inside the table are the user's. A match on the
-    // keys this installer writes is already current, even when `env` is also set.
+    // keys this installer writes is already current, even when `env` is also set
+    // or carries extra user-added variables.
     if let Some(toml::Value::Table(have)) = current {
-        if entry
-            .iter()
-            .all(|(key, value)| have.get(key) == Some(value))
-        {
+        if toml_table_matches_owned(have, &entry) {
             return Ok(None);
         }
     } else if current == Some(&wanted) {
@@ -1514,6 +1584,7 @@ fn splice_toml_server(
     wrapper.insert(container.to_string(), toml::Value::Table(servers));
     let block = toml::to_string(&wrapper).map_err(|err| anyhow!("serialize {name}: {err}"))?;
 
+    let mut patched = false;
     let updated = if let Some(current) = current {
         let cannot_retarget = format!(
             "{}: [{container}.{name}] is not one block this command can replace \
@@ -1524,6 +1595,7 @@ fn splice_toml_server(
         // is replaced whole — including a stale subtable of a key we write.
         // Anything else is patched: a comment or a key we do not set stays.
         let rewritten = if server_has_user_lines(text, container, name, &entry, current) {
+            patched = true;
             patch_owned_toml_keys(text, container, name, &entry)
         } else {
             replace_toml_table(text, container, name, &block)
@@ -1548,7 +1620,7 @@ fn splice_toml_server(
         )
     })?;
     let mut expected = parsed;
-    overlay_server_keys(&mut expected, container, name, &entry)?;
+    overlay_server_keys(&mut expected, container, name, &entry, patched)?;
     if reparsed != expected {
         bail!(
             "{}: adding [{container}.{name}] would change other settings; refuse to rewrite it",
@@ -1565,6 +1637,9 @@ pub struct McpRemoval {
     /// The server names that were registered there (and, unless this is a dry
     /// run or a check, are now gone).
     pub removed: Vec<String>,
+    /// Whether the document itself changed (e.g. a server entry or OpenCode
+    /// plugin reference was removed).
+    pub changed: bool,
     /// The document held nothing but our entries and was deleted.
     pub deleted: bool,
     pub note: String,
@@ -1595,6 +1670,7 @@ pub fn remove_registered_in_scope(
 ) -> anyhow::Result<Vec<McpRemoval>> {
     // `(path, format, container, is_user_doc)`
     let mut documents: Vec<(PathBuf, DocFormat, Option<&'static str>, bool)> = Vec::new();
+    let mut opencode_plugin: Option<String> = None;
     if scope != IntegrateScope::User {
         let root = root
             .ok_or_else(|| anyhow!("project root is required for --scope {}", scope.as_str()))?
@@ -1607,6 +1683,9 @@ pub fn remove_registered_in_scope(
             project.container,
             false,
         ));
+        if host == Host::OpenCode && names.iter().any(|name| name == MCP_SERVER_NAME) {
+            opencode_plugin = Some(opencode_plugin_ref(&root)?);
+        }
         for site in project_mcp_sites(host, &root) {
             documents.push((site.path, DocFormat::Json, Some("mcpServers"), false));
         }
@@ -1644,8 +1723,13 @@ pub fn remove_registered_in_scope(
         }) else {
             continue;
         };
+        let plugin_ref = if host == Host::OpenCode && !is_user_doc {
+            opencode_plugin.as_deref()
+        } else {
+            None
+        };
         let (updated, removed, note) = match format {
-            DocFormat::Json => cut_json_servers(&path, &text, container, names)?,
+            DocFormat::Json => cut_json_servers(&path, &text, container, names, plugin_ref)?,
             DocFormat::Toml => cut_toml_servers(
                 &path,
                 &text,
@@ -1653,12 +1737,14 @@ pub fn remove_registered_in_scope(
                 names,
             )?,
         };
-        if removed.is_empty() && note.is_none() {
+        let changed = updated.is_some();
+        if !changed && removed.is_empty() && note.is_none() {
             continue;
         }
         planned.push((
             McpRemoval {
                 path,
+                changed,
                 deleted: matches!(&updated, Some(t) if t.trim().is_empty() && format == DocFormat::Toml),
                 removed,
                 note: note.unwrap_or_default(),
@@ -1691,6 +1777,7 @@ fn cut_json_servers(
     text: &str,
     container: Option<&str>,
     names: &[String],
+    opencode_plugin: Option<&str>,
 ) -> anyhow::Result<Cut> {
     if text.trim().is_empty() {
         return Ok((None, Vec::new(), None));
@@ -1701,31 +1788,54 @@ fn cut_json_servers(
             path.display()
         )
     })?;
+    let mut removed = Vec::new();
+    let mut note = None;
     let servers = match container {
         None => document.as_object_mut(),
         Some(key) => document.get_mut(key).and_then(Value::as_object_mut),
     };
-    let Some(servers) = servers else {
-        return Ok((None, Vec::new(), None));
-    };
-    let mut removed = Vec::new();
-    let mut note = None;
-    for name in names {
-        match servers.get(name) {
-            None => {}
-            Some(entry) if name == MCP_SERVER_NAME && !is_owned_devmap_entry(entry) => {
-                note = Some(format!(
-                    "{}: a `devmap` entry this installer did not write was left in place",
-                    path.display()
-                ));
-            }
-            Some(_) => {
-                servers.remove(name);
-                removed.push(name.clone());
+    if let Some(servers) = servers {
+        for name in names {
+            match servers.get(name) {
+                None => {}
+                Some(entry) if name == MCP_SERVER_NAME && !is_owned_devmap_entry(entry) => {
+                    note = Some(format!(
+                        "{}: a `devmap` entry this installer did not write was left in place",
+                        path.display()
+                    ));
+                }
+                Some(_) => {
+                    servers.remove(name);
+                    removed.push(name.clone());
+                }
             }
         }
     }
-    if removed.is_empty() {
+    let mut plugin_removed = false;
+    if let (Some(ours), Some(object)) = (opencode_plugin, document.as_object_mut()) {
+        match object.get_mut("plugin") {
+            Some(Value::String(one)) if is_our_plugin_ref(one, ours) => {
+                object.remove("plugin");
+                plugin_removed = true;
+            }
+            Some(Value::Array(many)) => {
+                let before = many.len();
+                many.retain(|entry| {
+                    !entry
+                        .as_str()
+                        .is_some_and(|text| is_our_plugin_ref(text, ours))
+                });
+                if many.len() != before {
+                    plugin_removed = true;
+                    if many.is_empty() {
+                        object.remove("plugin");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if removed.is_empty() && !plugin_removed {
         return Ok((None, removed, note));
     }
     let mut updated = serde_json::to_string_pretty(&document)?;
@@ -1810,44 +1920,210 @@ fn cut_toml_servers(
     Ok((Some(current), removed, note))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TomlStringState {
+    #[default]
+    Normal,
+    MultiBasic,
+    MultiLiteral,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TomlLineScan {
+    started_in_string: bool,
+    comment_start: Option<usize>,
+    bracket_delta: i32,
+    brace_delta: i32,
+}
+
+/// Scan one TOML line while tracking basic (`"..."`), literal (`'...'`),
+/// multiline basic (`"""..."""`), and multiline literal (`'''...'''`) strings.
+/// Locates the first `#` comment outside strings and tracks `[`/`]`/`{`/`}`
+/// depth outside strings.
+fn scan_toml_line(line: &str, state: &mut TomlStringState) -> TomlLineScan {
+    let bytes = line.as_bytes();
+    let started_in_string = *state != TomlStringState::Normal;
+    let mut comment_start = None;
+    let mut bracket_delta = 0i32;
+    let mut brace_delta = 0i32;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match *state {
+            TomlStringState::Normal => match bytes[i] {
+                b'#' => {
+                    comment_start = Some(i);
+                    break;
+                }
+                b'"' => {
+                    if bytes[i..].starts_with(b"\"\"\"") {
+                        *state = TomlStringState::MultiBasic;
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i = (i + 2).min(bytes.len());
+                            } else if bytes[i] == b'"' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                b'\'' => {
+                    if bytes[i..].starts_with(b"'''") {
+                        *state = TomlStringState::MultiLiteral;
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\'' {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                b'[' => {
+                    bracket_delta += 1;
+                    i += 1;
+                }
+                b']' => {
+                    bracket_delta -= 1;
+                    i += 1;
+                }
+                b'{' => {
+                    brace_delta += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    brace_delta -= 1;
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            },
+            TomlStringState::MultiBasic => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    let mut run = 0usize;
+                    while i + run < bytes.len() && bytes[i + run] == b'"' {
+                        run += 1;
+                    }
+                    i += run.min(5);
+                    *state = TomlStringState::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+            TomlStringState::MultiLiteral => {
+                if bytes[i..].starts_with(b"'''") {
+                    let mut run = 0usize;
+                    while i + run < bytes.len() && bytes[i + run] == b'\'' {
+                        run += 1;
+                    }
+                    i += run.min(5);
+                    *state = TomlStringState::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    TomlLineScan {
+        started_in_string,
+        comment_start,
+        bracket_delta,
+        brace_delta,
+    }
+}
+
+fn parse_toml_header(code_before_comment: &str) -> Option<(bool, String)> {
+    let trimmed = code_before_comment.trim();
+    let (array, inner) = if let Some(rest) = trimmed.strip_prefix("[[") {
+        (true, rest.strip_suffix("]]")?)
+    } else {
+        (false, trimmed.strip_prefix('[')?.strip_suffix(']')?)
+    };
+    let key = inner
+        .split('.')
+        .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
+        .collect::<Vec<_>>()
+        .join(".");
+    Some((array, key))
+}
+
+fn line_ending(line: &str) -> &'static str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+fn extract_trailing_comment(line: &str, comment_start: Option<usize>) -> &str {
+    let Some(pos) = comment_start else {
+        return "";
+    };
+    let before = &line[..pos];
+    let ws_start = before.trim_end_matches([' ', '\t']).len();
+    line[ws_start..].trim_end_matches(['\r', '\n'])
+}
+
+fn toml_table_matches_owned(have: &toml::Table, owned: &toml::Table) -> bool {
+    owned
+        .iter()
+        .all(|(key, value)| match (have.get(key), value) {
+            (Some(toml::Value::Table(sub_have)), toml::Value::Table(sub_owned)) => {
+                toml_table_matches_owned(sub_have, sub_owned)
+            }
+            (Some(existing), expected) => existing == expected,
+            (None, _) => false,
+        })
+}
+
 /// Line range `[start, end)` of the `[<container>.<name>]` block and its
 /// subtables, or `None` when the header is not found exactly once. The caller
 /// re-parses whatever it builds from this, so a layout it misreads is refused
 /// rather than written.
 fn locate_toml_table(lines: &[&str], container: &str, name: &str) -> Option<(usize, usize)> {
     let own = format!("{container}.{name}");
-    let header_of = |line: &str| -> Option<(bool, String)> {
-        let trimmed = line.trim();
-        let (array, inner) = if let Some(rest) = trimmed.strip_prefix("[[") {
-            (true, rest.split_once("]]")?.0)
-        } else {
-            (false, trimmed.strip_prefix('[')?.split_once(']')?.0)
-        };
-        let key = inner
-            .split('.')
-            .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
-            .collect::<Vec<_>>()
-            .join(".");
-        Some((array, key))
-    };
-    let starts: Vec<usize> = lines
+    let nested = format!("{own}.");
+    let mut state = TomlStringState::Normal;
+    let mut headers: Vec<(usize, bool, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let scan = scan_toml_line(line, &mut state);
+        if !scan.started_in_string {
+            let code = match scan.comment_start {
+                Some(pos) => &line[..pos],
+                None => line,
+            };
+            if let Some((array, key)) = parse_toml_header(code) {
+                headers.push((index, array, key));
+            }
+        }
+    }
+    let starts: Vec<usize> = headers
         .iter()
-        .enumerate()
-        .filter(|(_, line)| matches!(header_of(line), Some((false, ref key)) if *key == own))
-        .map(|(index, _)| index)
+        .filter(|(_, array, key)| !array && *key == own)
+        .map(|(index, _, _)| *index)
         .collect();
     let [start] = starts.as_slice() else {
         return None;
     };
-    let nested = format!("{own}.");
-    let end = lines
+    let end = headers
         .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(
-            |(_, line)| matches!(header_of(line), Some((_, ref key)) if !key.starts_with(&nested)),
-        )
-        .map_or(lines.len(), |(index, _)| index);
+        .find(|(index, _, key)| *index > *start && !key.starts_with(&nested))
+        .map_or(lines.len(), |(index, _, _)| *index);
     Some((*start, end))
 }
 
@@ -1864,8 +2140,9 @@ fn replace_toml_table(text: &str, container: &str, name: &str, block: &str) -> O
     Some(out)
 }
 
-/// True when the table holds a comment or a key `owned` does not set. Those
-/// lines are the user's; a whole-block replace would delete them.
+/// True when the table holds a comment (full-line or inline) or a key `owned`
+/// does not set. Those lines are the user's; a whole-block replace would
+/// delete them.
 fn server_has_user_lines(
     text: &str,
     container: &str,
@@ -1884,15 +2161,81 @@ fn server_has_user_lines(
     let Some((start, end)) = locate_toml_table(&lines, container, name) else {
         return true;
     };
-    lines[start + 1..end]
+    let mut state = TomlStringState::Normal;
+    lines[start..end]
         .iter()
-        .any(|line| line.trim().starts_with('#'))
+        .any(|line| scan_toml_line(line, &mut state).comment_start.is_some())
 }
 
-/// Rewrite only `owned` keys inside `[<container>.<name>]`. Comments, every
-/// other key, and subtables stay on their original lines. `None` when the
-/// table is not one header this editor can find, or a value will not render
-/// as a single assignment.
+struct TomlSubtableSection {
+    header_key: String,
+    header_line: String,
+    missing: Vec<String>,
+    body: Vec<String>,
+}
+
+/// Find the `[idx, span_end)` line span of an assignment to `key` in `body`,
+/// tracking multiline strings and `[`/`]`/`{`/`}` nesting.
+fn find_key_assignment_span(body: &[String], key: &str) -> Option<(usize, usize, Option<usize>)> {
+    let mut state = TomlStringState::Normal;
+    let mut idx = 0usize;
+    while idx < body.len() {
+        let scan = scan_toml_line(&body[idx], &mut state);
+        if !scan.started_in_string {
+            let code = match scan.comment_start {
+                Some(pos) => &body[idx][..pos],
+                None => body[idx].as_str(),
+            };
+            if assigns_key(code, key) {
+                let mut bracket_depth = scan.bracket_delta;
+                let mut brace_depth = scan.brace_delta;
+                let mut last_comment = scan.comment_start;
+                let mut span_end = idx + 1;
+                while (bracket_depth > 0 || brace_depth > 0 || state != TomlStringState::Normal)
+                    && span_end < body.len()
+                {
+                    let next_scan = scan_toml_line(&body[span_end], &mut state);
+                    bracket_depth += next_scan.bracket_delta;
+                    brace_depth += next_scan.brace_delta;
+                    last_comment = next_scan.comment_start;
+                    span_end += 1;
+                }
+                if bracket_depth != 0 || brace_depth != 0 || state != TomlStringState::Normal {
+                    return None;
+                }
+                return Some((idx, span_end, last_comment));
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Patch non-table owned keys inside one TOML table body, preserving trailing
+/// inline comments and replacing the full span of multiline values.
+fn patch_scalar_or_array_key(
+    body: &mut Vec<String>,
+    missing: &mut Vec<String>,
+    key: &str,
+    value: &toml::Value,
+) -> Option<()> {
+    let rendered = render_assignment(key, value)?;
+    if let Some((idx, span_end, last_comment)) = find_key_assignment_span(body, key) {
+        let closing_line = &body[span_end - 1];
+        let comment = extract_trailing_comment(closing_line, last_comment);
+        let newline = line_ending(closing_line);
+        let replacement = format!("{rendered}{comment}{newline}");
+        body.splice(idx..span_end, [replacement]);
+    } else {
+        missing.push(format!("{rendered}\n"));
+    }
+    Some(())
+}
+
+/// Rewrite only `owned` keys inside `[<container>.<name>]` (and its owned
+/// nested tables such as `env`). Comments, inline comments, every other key,
+/// and user-added subtable keys stay on their original lines. `None` when the
+/// table is not one header this editor can find, or a value cannot be rendered.
 fn patch_owned_toml_keys(
     text: &str,
     container: &str,
@@ -1902,69 +2245,155 @@ fn patch_owned_toml_keys(
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let (start, end) = locate_toml_table(&lines, container, name)?;
     let nested = format!("{container}.{name}.");
-    let direct_end = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .take(end.saturating_sub(start + 1))
-        .find(|(_, line)| toml_header_key(line).is_some_and(|key| key.starts_with(&nested)))
-        .map_or(end, |(index, _)| index);
-    let mut body: Vec<String> = lines[start + 1..direct_end]
+
+    let mut state = TomlStringState::Normal;
+    let mut sub_headers: Vec<(usize, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+        let scan = scan_toml_line(line, &mut state);
+        if !scan.started_in_string {
+            let code = match scan.comment_start {
+                Some(pos) => &line[..pos],
+                None => line,
+            };
+            if let Some((false, key)) = parse_toml_header(code) {
+                if key.starts_with(&nested) {
+                    sub_headers.push((index, key));
+                }
+            }
+        }
+    }
+
+    let direct_end = sub_headers.first().map_or(end, |(index, _)| *index);
+    let mut direct_body: Vec<String> = lines[start + 1..direct_end]
         .iter()
         .map(|line| (*line).to_string())
         .collect();
-    let mut missing = Vec::new();
+    let mut direct_missing: Vec<String> = Vec::new();
+
+    let mut subtables: Vec<TomlSubtableSection> = Vec::new();
+    for (pos, (hdr_idx, hdr_key)) in sub_headers.iter().enumerate() {
+        let next_idx = sub_headers.get(pos + 1).map_or(end, |(index, _)| *index);
+        subtables.push(TomlSubtableSection {
+            header_key: hdr_key.clone(),
+            header_line: lines[*hdr_idx].to_string(),
+            missing: Vec::new(),
+            body: lines[hdr_idx + 1..next_idx]
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect(),
+        });
+    }
+    let mut appended_subtables: Vec<String> = Vec::new();
+
     for (key, value) in owned {
-        let rendered = render_assignment(key, value)?;
-        let mut found = false;
-        for line in &mut body {
-            if assigns_key(line, key) {
-                let newline = if line.ends_with('\n') { "\n" } else { "" };
-                *line = format!("{rendered}{newline}");
-                found = true;
-                break;
+        if let toml::Value::Table(sub_owned) = value {
+            let sub_header_key = format!("{container}.{name}.{key}");
+            if let Some((idx, span_end, last_comment)) = find_key_assignment_span(&direct_body, key)
+            {
+                let snippet: String = direct_body[idx..span_end].concat();
+                let mut parsed_inline: toml::Table = snippet.parse().ok()?;
+                let Some(toml::Value::Table(mut merged_inline)) = parsed_inline.remove(key) else {
+                    return None;
+                };
+                for (sk, sv) in sub_owned {
+                    merged_inline.insert(sk.clone(), sv.clone());
+                }
+                let rendered = render_inline_table_assignment(key, &merged_inline)?;
+                let closing_line = &direct_body[span_end - 1];
+                let comment = extract_trailing_comment(closing_line, last_comment);
+                let newline = line_ending(closing_line);
+                let replacement = format!("{rendered}{comment}{newline}");
+                direct_body.splice(idx..span_end, [replacement]);
+            } else {
+                let matching: Vec<usize> = subtables
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.header_key == sub_header_key)
+                    .map(|(i, _)| i)
+                    .collect();
+                match matching.as_slice() {
+                    [sub_idx] => {
+                        let section = &mut subtables[*sub_idx];
+                        for (sk, sv) in sub_owned {
+                            if matches!(sv, toml::Value::Table(_)) {
+                                return None;
+                            }
+                            patch_scalar_or_array_key(
+                                &mut section.body,
+                                &mut section.missing,
+                                sk,
+                                sv,
+                            )?;
+                        }
+                    }
+                    [] => {
+                        let mut leaf = toml::Table::new();
+                        leaf.insert(key.clone(), toml::Value::Table(sub_owned.clone()));
+                        let mut server = toml::Table::new();
+                        server.insert(name.to_string(), toml::Value::Table(leaf));
+                        let mut wrapper = toml::Table::new();
+                        wrapper.insert(container.to_string(), toml::Value::Table(server));
+                        let sub_block = toml::to_string(&wrapper).ok()?;
+                        appended_subtables.push(sub_block);
+                    }
+                    _ => return None,
+                }
             }
-        }
-        if !found {
-            missing.push(format!("{rendered}\n"));
+        } else {
+            patch_scalar_or_array_key(&mut direct_body, &mut direct_missing, key, value)?;
         }
     }
+
     let mut out = lines[..start + 1].concat();
-    for line in &missing {
+    if (!direct_missing.is_empty() || !direct_body.is_empty()) && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for line in &direct_missing {
         out.push_str(line);
     }
-    for line in &body {
+    for line in &direct_body {
         out.push_str(line);
     }
-    out.push_str(&lines[direct_end..].concat());
+    for section in &subtables {
+        out.push_str(&section.header_line);
+        if (!section.missing.is_empty() || !section.body.is_empty()) && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        for line in &section.missing {
+            out.push_str(line);
+        }
+        for line in &section.body {
+            out.push_str(line);
+        }
+    }
+    for sub_block in &appended_subtables {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(sub_block);
+    }
+    if !appended_subtables.is_empty() && end < lines.len() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(&lines[end..].concat());
     Some(out)
 }
 
-fn toml_header_key(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let inner = if let Some(rest) = trimmed.strip_prefix("[[") {
-        rest.split_once("]]")?.0
-    } else {
-        trimmed.strip_prefix('[')?.split_once(']')?.0
-    };
-    Some(
-        inner
-            .split('.')
-            .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
-            .collect::<Vec<_>>()
-            .join("."),
-    )
-}
-
-fn assigns_key(line: &str, key: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
+fn assigns_key(code_before_comment: &str, key: &str) -> bool {
+    let trimmed = code_before_comment.trim();
+    if trimmed.is_empty() {
         return false;
     }
     let Some((left, _)) = trimmed.split_once('=') else {
         return false;
     };
-    left.trim() == key
+    let lhs = left.trim();
+    lhs == key
+        || lhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')) == Some(key)
+        || lhs.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) == Some(key)
 }
 
 fn render_assignment(key: &str, value: &toml::Value) -> Option<String> {
@@ -1978,12 +2407,44 @@ fn render_assignment(key: &str, value: &toml::Value) -> Option<String> {
     Some(line.to_string())
 }
 
+fn render_inline_table_assignment(key: &str, table: &toml::Table) -> Option<String> {
+    if table.is_empty() {
+        return Some(format!("{key} = {{}}"));
+    }
+    let mut pairs = Vec::with_capacity(table.len());
+    for (k, v) in table {
+        let rendered = if let toml::Value::Table(nested) = v {
+            render_inline_table_assignment(k, nested)?
+        } else {
+            render_assignment(k, v)?
+        };
+        pairs.push(rendered);
+    }
+    Some(format!("{key} = {{ {} }}", pairs.join(", ")))
+}
+
+fn merge_toml_table_keys(target: &mut toml::Table, owned: &toml::Table) {
+    for (key, value) in owned {
+        match (target.get_mut(key), value) {
+            (Some(toml::Value::Table(existing)), toml::Value::Table(sub_owned)) => {
+                merge_toml_table_keys(existing, sub_owned);
+            }
+            _ => {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
 /// Set `owned` on `[container.name]`, leaving every other key in that table.
+/// When `merge_nested` is true (in-place patching), nested `Table` values such
+/// as `env` are merged so user-added keys survive.
 fn overlay_server_keys(
     document: &mut toml::Table,
     container: &str,
     name: &str,
     owned: &toml::Table,
+    merge_nested: bool,
 ) -> anyhow::Result<()> {
     let slot = document
         .entry(container.to_string())
@@ -1997,8 +2458,12 @@ fn overlay_server_keys(
     let toml::Value::Table(table) = server else {
         bail!("`{container}.{name}` is not a table");
     };
-    for (key, value) in owned {
-        table.insert(key.clone(), value.clone());
+    if merge_nested {
+        merge_toml_table_keys(table, owned);
+    } else {
+        for (key, value) in owned {
+            table.insert(key.clone(), value.clone());
+        }
     }
     Ok(())
 }
@@ -2108,6 +2573,19 @@ export const DevMapOpenCodeHook = async () => ({{
     ))
 }
 
+fn opencode_plugin_ref(root: &Path) -> anyhow::Result<String> {
+    let plugin_abs = devmap_extract::paths::state_dir(root)
+        .join("integrations")
+        .join(OPENCODE_PLUGIN_FILE);
+    // Listed relative to the repository root: `opencode.json` is committed in
+    // some projects, and an absolute path there names one developer's machine.
+    let plugin_rel = plugin_abs
+        .strip_prefix(root)
+        .map(|rel| rel.to_path_buf())
+        .unwrap_or_else(|_| plugin_abs.clone());
+    Ok(claude::utf8_path("the opencode plugin path", &plugin_rel)?.replace('\\', "/"))
+}
+
 /// Install the OpenCode plugin and list it in `opencode.json`.
 ///
 /// Two files, and both must agree: the module on disk, and the `plugin` entry
@@ -2122,13 +2600,7 @@ pub fn merge_opencode_plugin(
     let plugin_abs = devmap_extract::paths::state_dir(root)
         .join("integrations")
         .join(OPENCODE_PLUGIN_FILE);
-    // Listed relative to the repository root: `opencode.json` is committed in
-    // some projects, and an absolute path there names one developer's machine.
-    let plugin_rel = plugin_abs
-        .strip_prefix(root)
-        .map(|rel| rel.to_path_buf())
-        .unwrap_or_else(|_| plugin_abs.clone());
-    let plugin_ref = claude::utf8_path("the opencode plugin path", &plugin_rel)?.replace('\\', "/");
+    let plugin_ref = opencode_plugin_ref(root)?;
 
     let source = opencode_plugin_source(executable)?;
     // Plan pass included: a linked `integrations` directory (or a linked
@@ -2155,6 +2627,7 @@ pub fn merge_opencode_plugin(
         path: plugin_abs,
         changed: module_changed,
         removed_stale_db: false,
+        needs_attention: false,
         note: if module_changed {
             format!("wrote {plugin_ref}")
         } else {
@@ -2203,6 +2676,7 @@ pub fn merge_opencode_plugin(
         path: config,
         changed: reference_changed,
         removed_stale_db: false,
+        needs_attention: false,
         note: if reference_changed {
             "opencode.json: listed the DevMap plugin".into()
         } else {
@@ -2264,6 +2738,7 @@ pub fn merge_global_mcp(
                 path: path.to_path_buf(),
                 changed: false,
                 removed_stale_db: false,
+                needs_attention: false,
                 note: "devmap entry present but not owned by this installer; left unchanged".into(),
             });
         }
@@ -2283,6 +2758,7 @@ pub fn merge_global_mcp(
         path: path.to_path_buf(),
         changed,
         removed_stale_db,
+        needs_attention: false,
         note: if removed_stale_db {
             "registered global devmap mcp without --db (replaced stale --db entry)".into()
         } else if changed {
@@ -2327,7 +2803,7 @@ fn claude_plugin_registration(install: &claude::ClaudePluginInstall) -> Option<P
 /// The same resolution as [`claude_plugin_registration`], so the skills and
 /// the server defer to the same copy. A loaded plugin missing any one skill is
 /// not a substitute: the project copy is installed then.
-fn claude_plugin_skills(install: &claude::ClaudePluginInstall) -> Option<PathBuf> {
+pub(crate) fn claude_plugin_skills(install: &claude::ClaudePluginInstall) -> Option<PathBuf> {
     if install.enabled != Some(true) {
         return None;
     }
@@ -2347,25 +2823,34 @@ fn claude_plugin_skills(install: &claude::ClaudePluginInstall) -> Option<PathBuf
 /// `devmap` a second time beside the enabled plugin's registration at
 /// `plugin_mcp`.
 ///
-/// Removes only an entry this installer writes in its unpinned form. A pinned
-/// (`--root`/`--db`) entry or one this installer did not write is a choice
-/// someone made; it is reported and left, and the note says Claude Code still
-/// loads it. Every other key in the file survives.
+/// Removes an unpinned entry this installer writes. When `retire_duplicates` is
+/// true and `self_root` is `Some(root)`, also removes a self-owned
+/// `--root <root>` project entry. Custom `--db` pins, foreign `--root` pins,
+/// non-owned entries, or pinned entries when `retire_duplicates` is false are
+/// left untouched and marked `needs_attention: true`. Every other key in the
+/// file survives.
 pub fn retire_beside_plugin(
     path: &Path,
     plugin_mcp: &Path,
     scope: &str,
+    self_root: Option<&Path>,
+    retire_duplicates: bool,
     read_only: bool,
 ) -> anyhow::Result<McpMergeOutcome> {
-    let outcome = |changed: bool, note: String| McpMergeOutcome {
+    if self_root.is_some() {
+        preflight_repo_write(path)?;
+    }
+    let outcome = |changed: bool, needs_attention: bool, note: String| McpMergeOutcome {
         path: path.to_path_buf(),
         changed,
         removed_stale_db: false,
+        needs_attention,
         note,
     };
     let plugin = plugin_mcp.display();
     let skipped = || {
         outcome(
+            false,
             false,
             format!(
                 "not registered here: the enabled Dev Map plugin registers devmap for Claude \
@@ -2386,20 +2871,35 @@ pub fn retire_beside_plugin(
     if !is_owned_devmap_entry(existing) {
         return Ok(outcome(
             false,
+            true,
             format!(
-                "devmap entry present but not owned by this installer; left unchanged, though \
-                 the enabled Dev Map plugin also registers devmap at {plugin}"
+                "{}: devmap entry present but not owned by this installer; left unchanged, though \
+                 the enabled Dev Map plugin also registers devmap at {plugin}; remove one",
+                path.display()
             ),
         ));
     }
     if entry_is_pinned(existing) {
-        return Ok(outcome(
-            false,
-            format!(
-                "pinned (--root/--db) devmap entry left unchanged, but Claude Code can load it as a \
-                 second server beside the enabled Dev Map plugin's at {plugin}; remove one"
-            ),
-        ));
+        let is_self_pin = entry_is_self_root_pin(existing, self_root);
+        if !(retire_duplicates && is_self_pin) {
+            let remediation = if is_self_pin {
+                "run `devmap integrate claude --retire-duplicates` (or `devcouncil integrate \
+                 claude --apply --retire-duplicates`) to retire it"
+            } else {
+                "remove one by hand (custom --db or foreign --root pins are not auto-retired by \
+                 `devmap integrate claude --retire-duplicates`)"
+            };
+            return Ok(outcome(
+                false,
+                true,
+                format!(
+                    "{}: pinned (--root/--db) devmap entry left unchanged, but Claude Code can \
+                     load it as a second server beside the enabled Dev Map plugin's at {plugin}; \
+                     {remediation}",
+                    path.display()
+                ),
+            ));
+        }
     }
     if !read_only {
         mcp_servers_mut(&mut document)?.remove(MCP_SERVER_NAME);
@@ -2407,6 +2907,7 @@ pub fn retire_beside_plugin(
     }
     Ok(outcome(
         true,
+        false,
         format!(
             "{} the {scope} devmap entry: the enabled Dev Map plugin registers devmap at \
              {plugin}, and Claude Code would load both",
@@ -2454,6 +2955,7 @@ pub fn clean_project_mcp(
         path: path.to_path_buf(),
         changed: true,
         removed_stale_db,
+        needs_attention: false,
         note: format!(
             "replaced per-project DevMap entry with `--root {}`; `--root` is insufficient for \
 multi-tab Cursor (one shared MCP process) — always pass repo_path",
@@ -2497,6 +2999,7 @@ pub fn offer_project_mcp(
         path: path.to_path_buf(),
         changed: true,
         removed_stale_db: false,
+        needs_attention: false,
         note: format!(
             "wrote per-project `--root {}`; `--root` is insufficient for multi-tab Cursor \
 (one shared MCP process) — always pass repo_path",
@@ -2506,11 +3009,15 @@ pub fn offer_project_mcp(
 }
 
 fn is_owned_devmap_entry(entry: &Value) -> bool {
-    let Some(args) = entry.get("args").and_then(Value::as_array) else {
-        return false;
-    };
-    // Owned shapes: `["mcp"]` or `["--db", <path>, "mcp"]` with optional type/command.
-    args.last().and_then(Value::as_str) == Some("mcp")
+    if let Some(args) = entry.get("args").and_then(Value::as_array) {
+        // Owned shapes: `["mcp"]` or `["--db", <path>, "mcp"]` with optional type/command.
+        return args.last().and_then(Value::as_str) == Some("mcp");
+    }
+    if let Some(command) = entry.get("command").and_then(Value::as_array) {
+        // Owned argv-form shapes (OpenCode): `[<bin>, ..., "mcp"]`.
+        return command.len() >= 2 && command.last().and_then(Value::as_str) == Some("mcp");
+    }
+    false
 }
 
 fn project_root_from_mcp_path(path: &Path) -> anyhow::Result<PathBuf> {
@@ -2556,6 +3063,36 @@ pub fn entry_is_pinned(entry: &Value) -> bool {
                 .filter_map(Value::as_str)
                 .any(|a| a == "--root" || a == "--db")
         })
+}
+
+/// Whether `entry` is the exact self-owned `["--root", <this_root>, "mcp"]`
+/// shape written by [`offer_project_mcp`] for `expected_root` (never matching
+/// `--db` or cross-repo `--root` pins).
+fn entry_is_self_root_pin(entry: &Value, expected_root: Option<&Path>) -> bool {
+    let Some(expected_root) = expected_root else {
+        return false;
+    };
+    if entry_has_db_arg(entry) {
+        return false;
+    }
+    let Some(args) = entry.get("args").and_then(Value::as_array) else {
+        return false;
+    };
+    let strings: Option<Vec<&str>> = args.iter().map(Value::as_str).collect();
+    let Some(strings) = strings else {
+        return false;
+    };
+    let ["--root", pinned, "mcp"] = strings.as_slice() else {
+        return false;
+    };
+    let pinned_path = Path::new(pinned);
+    if pinned_path == expected_root {
+        return true;
+    }
+    matches!(
+        (pinned_path.canonicalize(), expected_root.canonicalize()),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 /// The most a host config this module inspects may weigh.
@@ -2690,6 +3227,7 @@ pub fn merge_cursor_hooks(
                 path: path.to_path_buf(),
                 changed: false,
                 removed_stale_db: false,
+                needs_attention: false,
                 note: "hooks.json present but not owned by DevMap; left unchanged".into(),
             });
         }
@@ -2698,6 +3236,7 @@ pub fn merge_cursor_hooks(
                 path: path.to_path_buf(),
                 changed: false,
                 removed_stale_db: false,
+                needs_attention: false,
                 note: "cursor hooks already current".into(),
             });
         }
@@ -2709,6 +3248,7 @@ pub fn merge_cursor_hooks(
         path: path.to_path_buf(),
         changed: true,
         removed_stale_db: false,
+        needs_attention: false,
         note: "wrote marker-owned .cursor/hooks.json (sessionStart, postToolUse, afterFileEdit, sessionEnd)"
             .into(),
     })
@@ -2755,6 +3295,7 @@ pub fn merge_codex_mcp(
         path: path.to_path_buf(),
         changed,
         removed_stale_db: false,
+        needs_attention: false,
         note: if changed {
             "merged [mcp_servers.devmap] into Codex config.toml".into()
         } else {
@@ -2845,6 +3386,7 @@ pub fn write_codex_plugin_assets(
                             path: path.to_path_buf(),
                             changed: false,
                             removed_stale_db: false,
+                            needs_attention: false,
                             note: format!(
                                 "{} present but not generated by DevMap; left unchanged, so DevMap's \
                                  Codex plugin is not installed (--force saves it beside itself and \
@@ -2898,6 +3440,7 @@ pub fn write_codex_plugin_assets(
             path: path.to_path_buf(),
             changed: true,
             removed_stale_db: false,
+            needs_attention: false,
             note,
         });
     }
@@ -4636,6 +5179,230 @@ command = \"x\"\n";
         fs::remove_dir_all(&root).ok();
     }
 
+    #[test]
+    fn codex_patches_commented_devcouncil_table_with_env_subtable_and_user_env_keys() {
+        let root = scratch("codex-patch-env-subtable");
+        let path = root.join(".codex/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "\
+# top comment\n\
+model = \"o3\"\n\
+\n\
+[mcp_servers.devcouncil]\n\
+# user note on devcouncil\n\
+command = \"/old/devcouncil\"\n\
+args = [\"mcp\"]\n\
+startup_timeout_sec = 30\n\
+\n\
+[mcp_servers.devcouncil.env]\n\
+# user env comment\n\
+USER_TOKEN = \"keep-me\"\n\
+DEVCOUNCIL_PROJECT_ROOT = \"/old/root\" # pin root\n\
+\n\
+[mcp_servers.theirs]\n\
+command = \"/opt/theirs\"\n";
+        fs::write(&path, original).unwrap();
+
+        let spec = devcouncil_spec(&root);
+        let outcome = register_server(Host::Codex, &root, &spec, false).unwrap();
+        assert!(outcome.changed);
+        let after = fs::read_to_string(&path).unwrap();
+        for keep in [
+            "# top comment",
+            "# user note on devcouncil",
+            "startup_timeout_sec = 30",
+            "# user env comment",
+            "USER_TOKEN = \"keep-me\"",
+            "# pin root",
+            "[mcp_servers.theirs]",
+            "command = \"/opt/theirs\"",
+        ] {
+            assert!(after.contains(keep), "lost {keep:?} in:\n{after}");
+        }
+        assert!(!after.contains("/old/devcouncil"), "{after}");
+        assert!(!after.contains("/old/root"), "{after}");
+        let entry = registered(Host::Codex, &root, "devcouncil").unwrap();
+        assert_eq!(entry["command"], spec.command);
+        assert_eq!(entry["args"], json!(["mcp"]));
+        assert_eq!(entry["startup_timeout_sec"], 30);
+        assert_eq!(entry["env"]["USER_TOKEN"], "keep-me");
+        assert_eq!(
+            entry["env"]["DEVCOUNCIL_PROJECT_ROOT"],
+            spec.env["DEVCOUNCIL_PROJECT_ROOT"]
+        );
+
+        // Once current, a second call is a no-op even with extra user env keys.
+        let second = register_server(Host::Codex, &root, &spec, false).unwrap();
+        assert!(
+            !second.changed,
+            "extra user env key caused rewrite:\n{after}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), after);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn codex_patches_inline_env_and_appends_missing_env_subtable() {
+        // Case 1: inline env table updated in place while preserving user keys and inline comment.
+        let root = scratch("codex-patch-inline-env");
+        let path = root.join(".codex/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "\
+[mcp_servers.devcouncil]\n\
+# keep this\n\
+command = \"/old/devcouncil\"\n\
+args = [\"mcp\"]\n\
+env = { USER_FLAG = \"1\", DEVCOUNCIL_PROJECT_ROOT = \"/old/root\" } # inline env\n";
+        fs::write(&path, original).unwrap();
+
+        let spec = devcouncil_spec(&root);
+        assert!(
+            register_server(Host::Codex, &root, &spec, false)
+                .unwrap()
+                .changed
+        );
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains("# keep this"), "{after}");
+        assert!(after.contains("# inline env"), "{after}");
+        assert!(after.contains("USER_FLAG = \"1\""), "{after}");
+        let entry = registered(Host::Codex, &root, "devcouncil").unwrap();
+        assert_eq!(entry["env"]["USER_FLAG"], "1");
+        assert_eq!(
+            entry["env"]["DEVCOUNCIL_PROJECT_ROOT"],
+            spec.env["DEVCOUNCIL_PROJECT_ROOT"]
+        );
+        assert!(
+            !register_server(Host::Codex, &root, &spec, true)
+                .unwrap()
+                .changed
+        );
+        fs::remove_dir_all(&root).ok();
+
+        // Case 2: commented table missing env altogether appends a new subtable.
+        let root2 = scratch("codex-append-env-subtable");
+        let path2 = root2.join(".codex/config.toml");
+        fs::create_dir_all(path2.parent().unwrap()).unwrap();
+        let original2 = "\
+[mcp_servers.devcouncil]\n\
+# keep comment\n\
+command = \"/old/devcouncil\"\n\
+args = [\"mcp\"]\n\
+\n\
+[mcp_servers.theirs]\n\
+command = \"/opt/theirs\"\n";
+        fs::write(&path2, original2).unwrap();
+
+        let spec2 = devcouncil_spec(&root2);
+        assert!(
+            register_server(Host::Codex, &root2, &spec2, false)
+                .unwrap()
+                .changed
+        );
+        let after2 = fs::read_to_string(&path2).unwrap();
+        assert!(after2.contains("# keep comment"), "{after2}");
+        assert!(after2.contains("[mcp_servers.devcouncil.env]"), "{after2}");
+        assert!(after2.contains("[mcp_servers.theirs]"), "{after2}");
+        let entry2 = registered(Host::Codex, &root2, "devcouncil").unwrap();
+        assert_eq!(entry2["command"], spec2.command);
+        assert_eq!(entry2["env"], json!(spec2.env));
+        fs::remove_dir_all(&root2).ok();
+    }
+
+    #[test]
+    fn codex_preserves_inline_comments_and_replaces_multiline_args_span() {
+        let root = scratch("codex-inline-comments-multiline-args");
+        let path = root.join(".codex/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "\
+[mcp_servers.devcouncil]\n\
+command = \"/old/devcouncil\"   # local binary\n\
+args = [\n\
+  \"old-subcommand\",\n\
+  \"--flag\",\n\
+] # keep args comment\n";
+        fs::write(&path, original).unwrap();
+
+        let spec = devcouncil_spec(&root);
+        assert!(
+            register_server(Host::Codex, &root, &spec, false)
+                .unwrap()
+                .changed
+        );
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("   # local binary"),
+            "lost command comment:\n{after}"
+        );
+        assert!(
+            after.contains(" # keep args comment"),
+            "lost args comment:\n{after}"
+        );
+        assert!(
+            !after.contains("old-subcommand"),
+            "left stale multiline arg:\n{after}"
+        );
+        assert!(
+            !after.contains("--flag"),
+            "left stale multiline arg:\n{after}"
+        );
+        let entry = registered(Host::Codex, &root, "devcouncil").unwrap();
+        assert_eq!(entry["command"], spec.command);
+        assert_eq!(entry["args"], json!(["mcp"]));
+        assert_eq!(entry["env"], json!(spec.env));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn codex_ignores_table_headers_inside_multiline_strings() {
+        let root = scratch("codex-multiline-strings");
+        let path = root.join(".codex/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "\
+note = \"\"\"\n\
+[mcp_servers.devcouncil]\n\
+command = \"fake\"\n\
+\"\"\"\n\
+\n\
+[mcp_servers.devcouncil]\n\
+command = \"/old/devcouncil\"\n\
+args = [\"mcp\"]\n\
+user_doc = '''\n\
+[mcp_servers.other]\n\
+command = \"also-fake\"\n\
+'''\n\
+\n\
+[mcp_servers.theirs]\n\
+command = \"/opt/theirs\"\n";
+        fs::write(&path, original).unwrap();
+
+        let spec = devcouncil_spec(&root);
+        assert!(
+            register_server(Host::Codex, &root, &spec, false)
+                .unwrap()
+                .changed
+        );
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("command = \"fake\""),
+            "touched multiline basic string:\n{after}"
+        );
+        assert!(
+            after.contains("command = \"also-fake\""),
+            "touched multiline literal string:\n{after}"
+        );
+        let entry = registered(Host::Codex, &root, "devcouncil").unwrap();
+        assert_eq!(entry["command"], spec.command);
+        assert_eq!(entry["args"], json!(["mcp"]));
+        assert_eq!(entry["env"], json!(spec.env));
+        assert_eq!(
+            entry["user_doc"],
+            "[mcp_servers.other]\ncommand = \"also-fake\"\n"
+        );
+        let theirs = registered(Host::Codex, &root, "theirs").unwrap();
+        assert_eq!(theirs["command"], "/opt/theirs");
+        fs::remove_dir_all(&root).ok();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_linked_document_or_parent_is_refused_and_nothing_lands_outside() {
@@ -4889,6 +5656,209 @@ command = \"x\"\n";
             again.check_ok,
             "a current install reported drift: {again:?}"
         );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn is_owned_devmap_entry_recognizes_argv_form_and_rejects_foreign() {
+        assert!(is_owned_devmap_entry(&json!({
+            "type": "local",
+            "command": ["/opt/devmap/bin/devmap", "--root", "/repo", "mcp"],
+            "enabled": true,
+        })));
+        assert!(is_owned_devmap_entry(&json!({
+            "type": "local",
+            "command": ["/opt/devmap/bin/devmap", "mcp"],
+        })));
+        assert!(is_owned_devmap_entry(&json!({
+            "command": "/opt/devmap/bin/devmap",
+            "args": ["--root", "/repo", "mcp"],
+        })));
+        assert!(!is_owned_devmap_entry(&json!({
+            "type": "local",
+            "command": ["mcp"],
+        })));
+        assert!(!is_owned_devmap_entry(&json!({
+            "type": "local",
+            "command": ["/opt/other/devmap", "serve"],
+        })));
+        assert!(!is_owned_devmap_entry(&json!({
+            "command": "/opt/devmap/bin/devmap",
+        })));
+    }
+
+    #[test]
+    fn opencode_remove_strips_devmap_and_plugin_while_preserving_unrelated_entries() {
+        let root = scratch("opencode-remove");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        let config = root.join("opencode.json");
+        fs::write(
+            &config,
+            serde_json::to_string_pretty(&json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {
+                    "other": {
+                        "type": "local",
+                        "command": ["/usr/bin/other", "serve"]
+                    }
+                },
+                "plugin": ["other-plugin"]
+            }))
+            .unwrap()
+                + "\n",
+        )
+        .unwrap();
+
+        merge_host_mcp(Host::OpenCode, &root, &exe, false).unwrap();
+        merge_opencode_plugin(&root, &exe, false).unwrap();
+        let installed = read(&config);
+        assert!(installed["mcp"].get("devmap").is_some());
+        assert_eq!(installed["plugin"].as_array().unwrap().len(), 2);
+
+        let removals = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0].removed, vec!["devmap"]);
+        assert!(removals[0].changed);
+        assert!(removals[0].note.is_empty());
+
+        let after = read(&config);
+        assert_eq!(after["$schema"], json!("https://opencode.ai/config.json"));
+        assert!(after["mcp"].get("devmap").is_none());
+        assert!(after["mcp"].get("other").is_some());
+        assert_eq!(after["plugin"], json!(["other-plugin"]));
+
+        // String plugin spellings (`./` and `file://`) and sole-element arrays
+        // drop the `plugin` key cleanly when removed.
+        let ours = opencode_plugin_ref(&root).unwrap();
+        for plugin_value in [
+            json!(format!("./{ours}")),
+            json!(format!("file://{ours}")),
+            json!([ours]),
+        ] {
+            fs::write(
+                &config,
+                serde_json::to_string_pretty(&json!({
+                    "$schema": "https://opencode.ai/config.json",
+                    "plugin": plugin_value,
+                }))
+                .unwrap()
+                    + "\n",
+            )
+            .unwrap();
+            let removals = remove_registered_in_scope(
+                Host::OpenCode,
+                IntegrateScope::Project,
+                Some(&root),
+                &[MCP_SERVER_NAME.to_string()],
+                std::slice::from_ref(&config),
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(removals.len(), 1);
+            assert!(removals[0].changed);
+            assert!(removals[0].removed.is_empty());
+            let cleaned = read(&config);
+            assert!(cleaned.get("plugin").is_none(), "{cleaned}");
+            assert_eq!(cleaned["$schema"], json!("https://opencode.ai/config.json"));
+        }
+
+        // Foreign `devmap` entry whose `command` does not end in `"mcp"` is left in place.
+        fs::write(
+            &config,
+            serde_json::to_string_pretty(&json!({
+                "mcp": {
+                    "devmap": {
+                        "type": "local",
+                        "command": ["/opt/custom/devmap", "serve"]
+                    }
+                }
+            }))
+            .unwrap()
+                + "\n",
+        )
+        .unwrap();
+        let foreign = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(foreign.len(), 1);
+        assert!(foreign[0].removed.is_empty());
+        assert!(!foreign[0].changed);
+        assert!(foreign[0].note.contains("left in place"));
+        assert!(read(&config)["mcp"].get("devmap").is_some());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn opencode_remove_check_reports_pending_when_only_plugin_remains() {
+        let root = scratch("opencode-remove-check");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        let config = root.join("opencode.json");
+
+        merge_opencode_plugin(&root, &exe, false).unwrap();
+        let before = read(&config);
+        assert!(before.get("mcp").is_none());
+        assert!(before.get("plugin").is_some());
+
+        let check = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(check.len(), 1);
+        assert!(check[0].changed);
+        assert!(check[0].removed.is_empty());
+        assert!(check[0].note.is_empty());
+        assert_eq!(read(&config), before, "--check must not modify the file");
+
+        let applied = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].changed);
+        assert!(read(&config).get("plugin").is_none());
+
+        let clean = remove_registered_in_scope(
+            Host::OpenCode,
+            IntegrateScope::Project,
+            Some(&root),
+            &[MCP_SERVER_NAME.to_string()],
+            std::slice::from_ref(&config),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(clean.is_empty(), "expected clean check, got {clean:?}");
+
         fs::remove_dir_all(&root).ok();
     }
 }

@@ -64,6 +64,13 @@ pub(crate) struct Args {
     /// `<name>.devcouncil-backup-<id>`. Without it such a file is left alone.
     #[arg(long, conflicts_with = "remove")]
     pub(crate) force: bool,
+    /// Retire self-owned duplicate project assets when an enabled Claude plugin
+    /// already provides them: removes a `--root <project_root>` entry from
+    /// `.mcp.json` and unmodified receipt-verified DevMap skills from
+    /// `.claude/skills/`. Custom `--db` / foreign `--root` pins and locally
+    /// modified or unowned skills are never removed.
+    #[arg(long, conflicts_with = "remove")]
+    pub(crate) retire_duplicates: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -80,6 +87,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         only_path,
         adopt_guides,
         force,
+        retire_duplicates,
     } = args;
     if *remove {
         return run_remove(
@@ -110,6 +118,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             devmap_query::guides::HandWrittenGuides::Preserve
         },
         *force,
+        *retire_duplicates,
     )
 }
 
@@ -144,7 +153,7 @@ fn run_remove(
         integrate::remove_registered_in_scope(host, scope, root, &names, only, dry_run, check)?;
     // Still registered after this run: only a run that wrote nothing leaves
     // entries behind it found.
-    let pending = (dry_run || check) && removals.iter().any(|r| !r.removed.is_empty());
+    let pending = (dry_run || check) && removals.iter().any(|r| r.changed || !r.removed.is_empty());
     let retained = "guides, skills, agents, hook and plugin files are not removed by --remove: \
         AGENTS.md and CLAUDE.md are shared by every host, and the receipts \
         (.devcouncil-skills.json and .devcouncil-agents.json) list what to delete by hand";
@@ -158,6 +167,7 @@ fn run_remove(
                 "removed": removals.iter().map(|r| serde_json::json!({
                     "path": r.path.display().to_string(),
                     "servers": r.removed,
+                    "changed": r.changed,
                     "deleted": r.deleted,
                     "note": r.note,
                 })).collect::<Vec<_>>(),
@@ -193,6 +203,7 @@ fn run_integrate(
     servers_only: bool,
     hand_written: devmap_query::guides::HandWrittenGuides,
     force: bool,
+    retire_duplicates: bool,
 ) -> anyhow::Result<()> {
     // Read and validated before anything is written: a malformed request must
     // not leave DevMap's half applied and the caller's half missing.
@@ -252,6 +263,7 @@ fn run_integrate(
             check,
             hand_written,
             force,
+            retire_duplicates,
         )?;
         (report, Some(executable))
     };
@@ -286,27 +298,33 @@ fn run_integrate(
                 })).collect::<Vec<_>>(),
                 "skills_written": report.skills_written.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                 "skills_differing": report.skills_differing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "skills_retired": report.skills_retired.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "skills_duplicate": report.skills_duplicate.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                 "skills_withheld": report.skills_withheld.as_ref().map(|p| p.display().to_string()),
                 "global_mcp": report.global_mcp.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
                     "removed_stale_db": m.removed_stale_db,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "project_mcp": report.project_mcp.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
                     "removed_stale_db": m.removed_stale_db,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "hooks": report.hooks.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "servers": report.servers.iter().map(|m| serde_json::json!({
                     "path": m.path.display().to_string(),
                     "changed": m.changed,
+                    "needs_attention": m.needs_attention,
                     "note": m.note,
                 })).collect::<Vec<_>>(),
                 "notes": report.notes,
@@ -342,11 +360,16 @@ fn run_integrate(
             outln!("  skills wrote {}", report.skills_written.len());
         } else if !report.skills_differing.is_empty() {
             outln!("  skills differing {}", report.skills_differing.len());
+        } else if !report.skills_retired.is_empty() {
+            outln!("  skills retired {}", report.skills_retired.len());
         } else if let Some(plugin_skills) = &report.skills_withheld {
             outln!(
                 "  skills withheld: the enabled plugin ships them at {}",
                 plugin_skills.display()
             );
+        }
+        if !report.skills_duplicate.is_empty() {
+            outln!("  skills needs_attention {}", report.skills_duplicate.len());
         }
         for mcp in report
             .global_mcp

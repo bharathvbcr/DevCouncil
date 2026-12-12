@@ -338,3 +338,49 @@ test("win32 ~/.local/bin falls back to USERPROFILE when HOME is not win32-absolu
     "C:\\Users\\u\\.local\\bin\\devcouncil.com",
   ]);
 });
+
+const {
+  packageVersion,
+  parseNativeVersion,
+  nativeVersionMismatchWarning,
+  missingHint,
+} = require(shimPath);
+
+test("parseNativeVersion extracts SemVer from text and JSON outputs", () => {
+  assert.equal(parseNativeVersion("devcouncil 0.2.5\n"), "0.2.5");
+  assert.equal(parseNativeVersion("v0.2.4"), "0.2.4");
+  assert.equal(parseNativeVersion('{"ok":true,"version":"0.2.5-rc.1"}'), "0.2.5-rc.1");
+  assert.equal(parseNativeVersion("no version here"), null);
+  assert.equal(parseNativeVersion(""), null);
+});
+
+test("nativeVersionMismatchWarning warns on skew and stays quiet on match", () => {
+  const pkgVer = packageVersion();
+  assert.match(pkgVer, /^\d+\.\d+\.\d+/);
+  assert.equal(
+    nativeVersionMismatchWarning("/usr/local/bin/devcouncil", pkgVer, {
+      probeVersion: () => pkgVer,
+    }),
+    null,
+  );
+  const warn = nativeVersionMismatchWarning("/usr/local/bin/devcouncil", "0.2.5", {
+    probeVersion: () => "0.2.4",
+  });
+  assert.match(warn, /0\.2\.4/);
+  assert.match(warn, /0\.2\.5/);
+  assert.match(warn, /devcouncil install/);
+  assert.equal(
+    nativeVersionMismatchWarning("/usr/local/bin/devcouncil", "0.2.5", {
+      probeVersion: () => null,
+    }),
+    null,
+  );
+});
+
+test("missingHint on Unix recommends scripts/install.sh and cgo-env.sh", () => {
+  const unixHint = missingHint(false);
+  assert.match(unixHint, /scripts\/install\.sh/);
+  assert.match(unixHint, /cgo-env\.sh --export/);
+  assert.match(unixHint, /\.\.\/gusset/);
+});
+

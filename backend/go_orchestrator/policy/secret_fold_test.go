@@ -61,6 +61,54 @@ func TestRestrictedPrefixFoldsLongS(t *testing.T) {
 	}
 }
 
+// NTFS Alternate Data Stream suffixes must not evade restricted or secret
+// pattern matchers, while non-secret colon-bearing POSIX names and valid
+// Windows drive paths must not false-positive.
+func TestNTFSStreamsMatchRestrictedAndSecretSpellings(t *testing.T) {
+	mt := matcherOf(nil)
+	for _, p := range []string{
+		".git::$DATA",
+		".GIT::$DATA",
+		".git:ads",
+		".git:stream/config",
+		".claude:ads/settings.json",
+		".devcouncil::$DATA",
+	} {
+		if !matchesRestricted(mt, p) {
+			t.Errorf("matchesRestricted(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{
+		"src/foo:bar.go",
+		"C:/repo/src/a.go",
+		"C:foo",
+	} {
+		if matchesRestricted(mt, p) {
+			t.Errorf("matchesRestricted(%q) = true, want false", p)
+		}
+	}
+	for _, p := range []string{
+		".env::$DATA",
+		"server.key::$DATA",
+		".env:ads",
+		"dir:stream/.env",
+		"C:/repo/.env::$DATA",
+	} {
+		if !SecretPathSpelling(p) {
+			t.Errorf("SecretPathSpelling(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{
+		"foo:bar.txt",
+		"C:/repo/src/a.go",
+		"C:foo",
+	} {
+		if SecretPathSpelling(p) {
+			t.Errorf("SecretPathSpelling(%q) = true, want false", p)
+		}
+	}
+}
+
 // A path that exists is matched by the name the filesystem stores it under.
 // Where the volume is case-insensitive a different case is the same file, and
 // the stored spelling is what a pattern must be checked against.
@@ -72,18 +120,18 @@ func TestOnDiskSpellingReportsTheStoredName(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "Config", "Keys", "Deploy.TXT"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got, differs := onDiskSpelling(root, "Config/Keys/Deploy.TXT"); differs {
-		t.Errorf("exact spelling reported as different: %q", got)
+	if got, differs, incomplete := onDiskSpelling(root, "Config/Keys/Deploy.TXT"); incomplete != "" || differs {
+		t.Errorf("exact spelling reported as different/incomplete: %q (incomplete=%q)", got, incomplete)
 	}
-	if got, differs := onDiskSpelling(root, "Config/Keys/new.txt"); differs || got != "Config/Keys/new.txt" {
-		t.Errorf("a path that does not exist has no stored spelling: %q %v", got, differs)
+	if got, differs, incomplete := onDiskSpelling(root, "Config/Keys/new.txt"); incomplete != "" || differs || got != "Config/Keys/new.txt" {
+		t.Errorf("a path that does not exist has no stored spelling: %q %v (incomplete=%q)", got, differs, incomplete)
 	}
 	if _, err := os.Lstat(filepath.Join(root, "config")); err != nil {
 		t.Skip("case-sensitive volume: no second spelling of an existing path exists to test")
 	}
-	got, differs := onDiskSpelling(root, "config/KEYS/deploy.txt")
-	if !differs || got != "Config/Keys/Deploy.TXT" {
-		t.Errorf("onDiskSpelling = %q (differs %v), want Config/Keys/Deploy.TXT", got, differs)
+	got, differs, incomplete := onDiskSpelling(root, "config/KEYS/deploy.txt")
+	if incomplete != "" || !differs || got != "Config/Keys/Deploy.TXT" {
+		t.Errorf("onDiskSpelling = %q (differs %v, incomplete %q), want Config/Keys/Deploy.TXT", got, differs, incomplete)
 	}
 }
 

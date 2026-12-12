@@ -76,6 +76,13 @@ pub(crate) fn open_for_read(cli: &Cli) -> anyhow::Result<ReadStore> {
     if !db.is_file() {
         if cli.db.is_none() {
             if let Some(stacked) = devmap_query::StackedStore::open_if_leased(&cli.root_hint())? {
+                if !cli.freshness_walk_disabled() {
+                    stacked
+                        .base_store()
+                        .enable_lazy_source_verification_with_budget(
+                            cli.cli_freshness_walk_budget(),
+                        );
+                }
                 return Ok(ReadStore::Stacked(Box::new(stacked)));
             }
         }
@@ -85,7 +92,19 @@ pub(crate) fn open_for_read(cli: &Cli) -> anyhow::Result<ReadStore> {
         );
     }
     // Navigation must never perform a compatibility upgrade under live clients.
-    let store = Store::open_read_only(&db)?;
+    // A store whose only fault is its full-text index can still answer graph
+    // queries that do not touch FTS; search itself fails with the typed FTS
+    // error when queried.
+    let store = match Store::open_read_only(&db) {
+        Ok(store) => store,
+        Err(error) if Store::sqlite_error_is_full_text_damage(&error) => {
+            Store::open_read_only_with(
+                &db,
+                devmap_store::ReaderMemory::CURRENT.tolerating_full_text_damage(),
+            )?
+        }
+        Err(error) => return Err(error.into()),
+    };
     if cli.db.is_none() {
         store.validate_repo_root(&cli.root_hint())?;
     }
@@ -128,6 +147,30 @@ pub(crate) fn emit_store_answer(
             .to_json()
         });
     }
+    let fitted = emit_json_value(cli, answer)?;
+    remember_answer(fitted);
+    Ok(())
+}
+
+/// Print a JSON answer returned by the resident `devmap serve` daemon,
+/// preserving the exact `repository` scope envelope and session-log accounting
+/// as [`emit_store_answer`] without opening SQLite in this process.
+pub(crate) fn emit_daemon_answer(
+    cli: &Cli,
+    db_path: &std::path::Path,
+    mut answer: serde_json::Value,
+) -> anyhow::Result<()> {
+    if let Some(object) = answer.as_object_mut() {
+        object.entry("repository").or_insert_with(|| {
+            devmap_serve::repo_scope::RepositoryRef::for_cli_read(
+                db_path,
+                &cli.root_hint(),
+                cli.root.is_some(),
+                cli.db.is_some(),
+            )
+            .to_json()
+        });
+    }
     let result = emit_json(cli, &answer);
     remember_answer(answer);
     result
@@ -148,17 +191,97 @@ pub(crate) fn take_answered() -> Option<serde_json::Value> {
     ANSWERED.lock().ok().and_then(|mut slot| slot.take())
 }
 
-pub(crate) fn emit_json(cli: &Cli, payload: &serde_json::Value) -> anyhow::Result<()> {
+fn emit_json_value(cli: &Cli, payload: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     if cli.json {
-        outln!("{}", serde_json::to_string(payload)?);
+        if cli.max_json_bytes == 0 {
+            anyhow::bail!("--max-json-bytes must be at least 1");
+        }
+        let fitted = devmap_wire_budget::fit_json(
+            Some(cli.command_budget_name()),
+            payload,
+            cli.max_json_bytes,
+        )
+        .map_err(anyhow::Error::msg)?;
+        outln!("{}", serde_json::to_string(&fitted)?);
+        Ok(fitted)
     } else {
-        outln!("{}", serde_json::to_string_pretty(payload)?);
+        outln!("{}", serde_json::to_string_pretty(&payload)?);
+        Ok(payload)
     }
+}
+
+pub(crate) fn emit_json(cli: &Cli, payload: &serde_json::Value) -> anyhow::Result<()> {
+    let _ = emit_json_value(cli, payload.clone())?;
     Ok(())
 }
 
 pub(crate) fn emit_unavailable(reason: &str) {
     outln!("unavailable: {reason}");
+}
+
+/// Escape terminal control characters (ANSI/OSC escapes, newlines, etc.) so
+/// repository-controlled paths or symbol names cannot inject terminal controls.
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Render an optional structured recovery hint in CLI text output.
+///
+/// `already_printed` avoids echoing `recovery.message` verbatim right after an
+/// identical `unavailable:` or `note:` line, while still printing suggestions
+/// and the recommended next tool.
+fn recovery_lines(
+    recovery: &devmap_query::RecoveryHint,
+    already_printed: Option<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let duplicated = already_printed.is_some_and(|prior| prior.contains(&recovery.message));
+    if !duplicated && !recovery.message.is_empty() {
+        lines.push(format!(
+            "hint: {}",
+            sanitize_terminal_text(&recovery.message)
+        ));
+    }
+    if !recovery.suggestions.is_empty() {
+        let escaped: Vec<String> = recovery
+            .suggestions
+            .iter()
+            .map(|s| sanitize_terminal_text(s))
+            .collect();
+        lines.push(format!("suggestions: {}", escaped.join(", ")));
+    }
+    if let Some(next_tool) = &recovery.next_tool {
+        lines.push(format!("next: {}", sanitize_terminal_text(next_tool)));
+    }
+    lines
+}
+
+pub(crate) fn emit_recovery(
+    recovery: Option<&devmap_query::RecoveryHint>,
+    already_printed: Option<&str>,
+) {
+    let Some(recovery) = recovery else {
+        return;
+    };
+    for line in recovery_lines(recovery, already_printed) {
+        outln!("{line}");
+    }
+}
+
+/// Render a `"recovery"` JSON object produced by JSON-value query surfaces
+/// (`api_impact`, `cypher`).
+pub(crate) fn emit_recovery_json(value: &serde_json::Value) {
+    if let Ok(hint) = serde_json::from_value::<devmap_query::RecoveryHint>(value.clone()) {
+        emit_recovery(Some(&hint), None);
+    }
 }
 
 /// The line a truncated result must carry, if any.
@@ -209,21 +332,53 @@ pub(crate) fn emit_truncation(
     }
 }
 
-pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>) {
+fn source_freshness_line(freshness: &devmap_query::SourceFreshness) -> Option<String> {
+    let reason = freshness
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    match freshness.fresh {
+        Some(true) => None,
+        Some(false) => Some(match reason {
+            Some(reason) => {
+                format!("warning: index is stale ({reason}); run `devmap build` to refresh")
+            }
+            None => "warning: index is stale; run `devmap build` to refresh".to_string(),
+        }),
+        None => Some(match reason {
+            Some(reason) => format!("warning: index freshness unverified ({reason})"),
+            None => "warning: index freshness unverified".to_string(),
+        }),
+    }
+}
+
+pub(crate) fn emit_source_freshness(freshness: &devmap_query::SourceFreshness) {
+    if let Some(line) = source_freshness_line(freshness) {
+        outln!("{line}");
+    }
+}
+
+pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>, verbose: bool) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
+        emit_recovery(resp.recovery.as_ref(), Some(reason));
         return;
     }
     emit_scope(resp.scope.as_ref());
-    for hit in &resp.items {
-        outln!(
-            "{}:{}-{}  {}  {}",
-            hit.file_path,
-            hit.span.0,
-            hit.span.1,
-            hit.kind,
-            hit.symbol_name
-        );
+    if resp.items.is_empty() {
+        outln!("(no matches)");
+    } else {
+        for hit in &resp.items {
+            outln!(
+                "{}:{}-{}  {}  {}",
+                hit.file_path,
+                hit.span.0,
+                hit.span.1,
+                hit.kind,
+                hit.symbol_name
+            );
+        }
     }
     emit_truncation(
         resp.shown,
@@ -232,6 +387,12 @@ pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>
         resp.truncated,
         Some(WIDEN_BUDGET),
     );
+    emit_honesty_summary(&resp.effective_honesty(), verbose);
+    if let Some(note) = &resp.note {
+        outln!("note: {note}");
+    }
+    emit_recovery(resp.recovery.as_ref(), resp.note.as_deref());
+    emit_source_freshness(&resp.source_freshness);
 }
 
 /// One line naming what a scoped answer was ranked over, so a short list in
@@ -284,60 +445,89 @@ fn symbol_id(file: &str, symbol: &str) -> String {
     }
 }
 
-/// Characters of a `walk_incomplete` reason kept in the one-line text form.
+/// Characters of a caveat message kept in the compact text form.
 const WALK_INCOMPLETE_TEXT_CHARS: usize = 160;
 
-/// The text-mode form of a `walk_incomplete` reason: its first clause on one
-/// line, with the flags that carry the whole of it. The reason is a paragraph
-/// of several coverage clauses (up to a thousand characters) and every
-/// command repeated it; `--json` and `--verbose` keep it whole.
-fn walk_incomplete_line(reason: &str, verbose: bool) -> String {
-    if verbose {
-        return format!("warning: {reason}");
+/// Render a structured [`devmap_query::HonestySummary`] into text-mode lines.
+///
+/// `note:` is reserved strictly for a standalone depth-only stop (no warnings
+/// and no other caveats). Whenever any warning caveat is present — including a
+/// depth stop paired with a coverage gap — every active caveat is rendered with
+/// `warning:` so no caveat is silently dropped or downgraded to `note:`.
+pub(crate) fn honesty_lines(summary: &devmap_query::HonestySummary, verbose: bool) -> Vec<String> {
+    if summary.is_empty() {
+        return Vec::new();
     }
-    let flat = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut clauses = flat.split(';').map(str::trim).filter(|c| !c.is_empty());
-    let first = clauses.next().unwrap_or("");
-    // A walk whose only stop was the depth the caller asked for went exactly
-    // as deep as asked. Said as "did not complete … a lower bound", agents
-    // read it as an unreliable answer and re-derived it with grep (measured
-    // in benchmarks/agenttokens, PREREG.md). It is not called complete: a
-    // budget cut or an unbound call site is reported on its own line. The
-    // JSON keeps the full reason.
-    if let Some(depth) = first.strip_prefix("the walk did not complete: stopped at depth ") {
-        if depth.chars().all(|c| c.is_ascii_digit()) && !depth.is_empty() {
-            let rest = clauses
-                .filter(|c| *c != "the result is a lower bound, not the full blast radius")
-                .count();
-            let more = if rest > 0 {
-                format!("; +{rest} more caveats (full detail: --verbose or --json)")
+    if let Some(depth) = summary.depth_only() {
+        let line = if verbose {
+            format!("note: {}", summary.caveats[0].message())
+        } else {
+            format!("note: stopped at the requested depth {depth}; raise --depth to walk further")
+        };
+        return vec![line];
+    }
+    summary
+        .caveats
+        .iter()
+        .map(|caveat| {
+            if verbose {
+                return format!("warning: {}", caveat.message());
+            }
+            if let devmap_query::HonestyCaveat::DepthStop { depth, .. } = caveat {
+                return format!(
+                    "warning: stopped at the requested depth {depth}; raise --depth to walk further"
+                );
+            }
+            let raw = caveat.message();
+            let multiline = raw.contains('\n');
+            let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let over_len = flat.chars().count() > WALK_INCOMPLETE_TEXT_CHARS;
+            if over_len {
+                let head: String = flat.chars().take(WALK_INCOMPLETE_TEXT_CHARS).collect();
+                format!(
+                    "warning: {}… (full detail: --verbose or --json)",
+                    head.trim_end()
+                )
+            } else if multiline {
+                format!("warning: {flat} (full detail: --verbose or --json)")
             } else {
-                String::new()
-            };
-            return format!(
-                "note: stopped at the requested depth {depth}; raise --depth to walk further{more}"
-            );
-        }
-    }
-    let dropped = clauses.count();
-    let clipped = if first.chars().count() > WALK_INCOMPLETE_TEXT_CHARS {
-        let head: String = first.chars().take(WALK_INCOMPLETE_TEXT_CHARS).collect();
-        format!("{}…", head.trim_end())
-    } else {
-        first.to_string()
-    };
-    let more = if dropped > 0 {
-        format!("+{dropped} more caveats; ")
-    } else {
-        String::new()
-    };
-    format!("warning: {clipped} ({more}full detail: --verbose or --json)")
+                format!("warning: {flat}")
+            }
+        })
+        .collect()
 }
 
-/// Print the text-mode `walk_incomplete` line; `verbose` is the CLI's
-/// `--verbose`, which keeps the whole reason.
+/// Print all lines of a [`devmap_query::HonestySummary`].
+pub(crate) fn emit_honesty_summary(summary: &devmap_query::HonestySummary, verbose: bool) {
+    for line in honesty_lines(summary, verbose) {
+        outln!("{line}");
+    }
+}
+
+/// Print all lines of a [`devmap_query::HonestySummary`] with a sub-section
+/// prefix (for example `"related tests"` in `ask --evidence`).
+pub(crate) fn emit_honesty_summary_prefixed(
+    prefix: &str,
+    summary: &devmap_query::HonestySummary,
+    verbose: bool,
+) {
+    for line in honesty_lines(summary, verbose) {
+        if let Some(rest) = line.strip_prefix("note: ") {
+            outln!("note: {prefix}: {rest}");
+        } else if let Some(rest) = line.strip_prefix("warning: ") {
+            outln!("warning: {prefix}: {rest}");
+        } else {
+            outln!("{prefix}: {line}");
+        }
+    }
+}
+
+/// Print a legacy `walk_incomplete` reason through [`emit_honesty_summary`].
 pub(crate) fn emit_walk_incomplete(reason: &str, verbose: bool) {
-    outln!("{}", walk_incomplete_line(reason, verbose));
+    emit_honesty_summary(
+        &devmap_query::HonestySummary::from_legacy_reason(reason),
+        verbose,
+    );
 }
 
 pub(crate) fn emit_edges(
@@ -346,10 +536,15 @@ pub(crate) fn emit_edges(
 ) {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
+        emit_recovery(resp.recovery.as_ref(), Some(reason));
         return;
     }
-    for edge in &resp.items {
-        outln!("{}", edge_line(edge));
+    if resp.items.is_empty() {
+        outln!("(no edges)");
+    } else {
+        for edge in &resp.items {
+            outln!("{}", edge_line(edge));
+        }
     }
     emit_truncation(
         resp.shown,
@@ -379,13 +574,13 @@ pub(crate) fn emit_edges(
     // Distinct from the truncation line, which describes the token budget. This
     // one says the walk that produced `items` stopped before the graph ran out,
     // so `total` is the size of a partial answer.
-    if let Some(reason) = &resp.walk_incomplete {
-        emit_walk_incomplete(reason, verbose);
-    }
+    emit_honesty_summary(&resp.effective_honesty(), verbose);
     // Information about a complete answer, not a defect in it: no `warning:`.
     if let Some(note) = &resp.note {
         outln!("note: {note}");
     }
+    emit_recovery(resp.recovery.as_ref(), resp.note.as_deref());
+    emit_source_freshness(&resp.source_freshness);
 }
 
 pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: bool) {
@@ -397,6 +592,7 @@ pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: boo
     }
     if let ResolutionAvailability::Unavailable { reason } = &radius.layers.resolution {
         emit_unavailable(reason);
+        emit_recovery(radius.layers.recovery.as_ref(), Some(reason));
         return;
     }
     outln!("blast radius: {} impacted", radius.total_impacted);
@@ -426,9 +622,7 @@ pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: boo
         radius.layers.truncated,
         Some(WIDEN_BUDGET),
     );
-    if let Some(reason) = &radius.layers.walk_incomplete {
-        emit_walk_incomplete(reason, verbose);
-    }
+    emit_honesty_summary(&radius.layers.effective_honesty(), verbose);
 }
 
 #[cfg(test)]
@@ -530,68 +724,96 @@ mod tests {
         assert_eq!(bare, "shown 20 of 117 (97 hidden)");
     }
 
-    /// A multi-line, multi-clause reason prints as exactly one line in text
-    /// mode and points at the flags that show the rest; `--verbose` keeps all.
+    /// `HonestySummary` renders depth-only stops as `note:` and never
+    /// downgrades multi-caveat depth stops or coverage warnings to `note:`.
     #[test]
-    fn a_walk_incomplete_reason_prints_as_one_line_in_text_mode() {
-        let reason = "the walk did not complete: stopped at depth 3; the result is a lower bound, \
-                      not the full blast radius; the analysis is partial: call extraction did not \
-                      cover the whole corpus:\n1 file(s) failed to parse,\n6 recovered by pattern";
-        let line = walk_incomplete_line(reason, false);
-        assert!(!line.contains('\n'), "{line:?}");
-        // A stop at the requested depth is said as exactly that, not as an
-        // incomplete answer; the lower-bound clause is what that sentence
-        // replaces, and the other clause is still counted rather than hidden.
+    fn honesty_summary_renders_depth_only_as_note_and_warnings_without_downgrade() {
+        let mut depth_only = devmap_query::HonestySummary::default();
+        depth_only.push(devmap_query::HonestyCaveat::DepthStop {
+            depth: 3,
+            message: "the walk did not complete: stopped at depth 3; the result is a lower bound, \
+                      not the full blast radius"
+                .into(),
+        });
+        let lines = honesty_lines(&depth_only, false);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            "note: stopped at the requested depth 3; raise --depth to walk further"
+        );
+
+        let mut depth_plus_gap = depth_only.clone();
+        depth_plus_gap.push_coverage_gap(
+            devmap_query::HonestyCategory::ParseFailure,
+            Some(1),
+            "the analysis is partial: call extraction did not cover the whole corpus:\n1 file(s) failed to parse,\n6 recovered by pattern",
+        );
+        let lines = honesty_lines(&depth_plus_gap, false);
+        assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
-            line.starts_with("note: stopped at the requested depth 3; raise --depth"),
-            "{line}"
+            lines.iter().all(|line| line.starts_with("warning:")),
+            "multi-caveat depth stop must not downgrade to note: {lines:?}"
         );
         assert!(
-            line.contains("--verbose") && line.contains("--json"),
-            "{line}"
+            lines[0].contains("stopped at the requested depth 3"),
+            "{lines:?}"
         );
-        assert!(line.len() < reason.len(), "{line}");
-        assert!(line.contains("+1 more caveats"), "{line}");
-        // A stop that is not the caller's own depth keeps the warning form.
-        let capped =
-            "the walk did not complete: stopped at 500 nodes; the result is a lower bound, \
-                      not the full blast radius; the analysis is partial";
-        let line = walk_incomplete_line(capped, false);
+        assert!(lines[1].contains("1 file(s) failed to parse"), "{lines:?}");
+        assert!(!lines[1].contains('\n'), "{lines:?}");
         assert!(
-            line.starts_with("warning: the walk did not complete"),
-            "{line}"
+            lines[1].contains("--verbose") && lines[1].contains("--json"),
+            "{lines:?}"
         );
-        assert!(line.contains("+2 more caveats"), "{line}");
-        // A reason with a single clause drops nothing and claims nothing.
-        let single = walk_incomplete_line("the walk did not complete: stopped at depth 3", false);
-        assert!(!single.contains("more caveat"), "{single}");
-        assert!(
-            single.starts_with("note: stopped at the requested depth 3"),
-            "{single}"
+
+        let mut capped = devmap_query::HonestySummary::default();
+        capped.push(devmap_query::HonestyCaveat::WalkCap {
+            category: devmap_query::HonestyCategory::NodeLimit,
+            count: Some(500),
+            message: "the walk did not complete: stopped at 500 nodes".into(),
+        });
+        let lines = honesty_lines(&capped, false);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("warning:"), "{lines:?}");
+    }
+
+    /// `--verbose` keeps every caveat's full message, including line breaks.
+    #[test]
+    fn a_verbose_honesty_summary_prints_the_whole_message() {
+        let reason = "first clause; second clause;\nthird clause";
+        let summary = devmap_query::HonestySummary::from_legacy_reason(reason);
+        assert_eq!(
+            honesty_lines(&summary, true),
+            vec![format!("warning: {reason}")]
         );
-        let mixed = walk_incomplete_line(
-            "the walk did not complete: stopped at depth 3, stopped at 500 nodes",
-            false,
-        );
-        assert!(
-            mixed.starts_with("warning:"),
-            "a node cap is not the caller's depth: {mixed}"
+        assert_ne!(
+            honesty_lines(&summary, false),
+            honesty_lines(&summary, true)
         );
     }
 
-    /// `--verbose` reaches the renderer as a parameter and keeps the whole
-    /// reason: every clause, in order, with its original line breaks.
+    /// A search coverage caveat formats as a single-line warning in default
+    /// mode and preserves the full text under `--verbose`.
     #[test]
-    fn a_verbose_walk_incomplete_prints_the_whole_reason() {
-        let reason = "first clause; second clause;\nthird clause";
-        assert_eq!(
-            walk_incomplete_line(reason, true),
-            format!("warning: {reason}")
+    fn a_search_walk_incomplete_reason_formats_compact_and_verbose() {
+        let reason = "the corpus behind this answer is not a complete read of the repository, \
+                      so a name that matches nothing here may still be declared in a file that \
+                      was never indexed: the analysis is partial: 1 file(s) partially parsed \
+                      (ERROR/MISSING in syntax tree); 2 file(s) failed to parse";
+        let summary = devmap_query::HonestySummary::from_legacy_reason(reason);
+        let compact_lines = honesty_lines(&summary, false);
+        assert_eq!(compact_lines.len(), 1, "{compact_lines:?}");
+        let compact = &compact_lines[0];
+        assert!(compact.starts_with("warning: "), "{compact}");
+        assert!(!compact.contains('\n'), "{compact:?}");
+        // Rendered through `honesty_lines` (#173): one clipped caveat line
+        // rather than a `+N more caveats` count of `;`-split clauses.
+        assert!(compact.contains('…'), "{compact}");
+        assert!(
+            compact.contains("--verbose") && compact.contains("--json"),
+            "{compact}"
         );
-        assert_ne!(
-            walk_incomplete_line(reason, false),
-            walk_incomplete_line(reason, true)
-        );
+        let full = honesty_lines(&summary, true);
+        assert_eq!(full, vec![format!("warning: {reason}")]);
     }
 
     /// `ensure_parent` actually creates the directory it promises.
@@ -617,5 +839,67 @@ mod tests {
             "ensure_parent must create the full parent chain"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_freshness_line_warns_only_when_stale_or_unverified() {
+        let fresh = devmap_query::SourceFreshness::verified(true, 1);
+        assert_eq!(source_freshness_line(&fresh), None);
+
+        let stale =
+            devmap_query::SourceFreshness::verified_with_reason(false, 1, "2 files changed");
+        let stale_line = source_freshness_line(&stale).expect("stale warns");
+        assert!(
+            stale_line.starts_with("warning: index is stale"),
+            "{stale_line}"
+        );
+        assert!(stale_line.contains("2 files changed"), "{stale_line}");
+
+        let unverified = devmap_query::SourceFreshness::unverified("walk disabled");
+        let unverified_line = source_freshness_line(&unverified).expect("unverified warns");
+        assert!(
+            unverified_line.starts_with("warning: index freshness unverified"),
+            "{unverified_line}"
+        );
+        assert!(
+            unverified_line.contains("walk disabled"),
+            "{unverified_line}"
+        );
+    }
+
+    #[test]
+    fn recovery_lines_renders_hint_suggestions_and_next_tool_without_duplicating_prior_text() {
+        let hint = devmap_query::RecoveryHint {
+            kind: devmap_query::RecoveryKind::SymbolNotFound,
+            message: "'foo' was not found in the index.".into(),
+            suggestions: vec!["src/a.rs::foo_bar".into()],
+            next_tool: Some("devmap_search".into()),
+        };
+        let full = recovery_lines(&hint, None);
+        assert_eq!(
+            full,
+            vec![
+                "hint: 'foo' was not found in the index.",
+                "suggestions: src/a.rs::foo_bar",
+                "next: devmap_search",
+            ]
+        );
+        let deduped = recovery_lines(&hint, Some("'foo' was not found in the index."));
+        assert_eq!(
+            deduped,
+            vec!["suggestions: src/a.rs::foo_bar", "next: devmap_search"]
+        );
+
+        let untrusted = devmap_query::RecoveryHint {
+            kind: devmap_query::RecoveryKind::FileNotInIndex,
+            message: "bad\x1b[31mmsg\nline".into(),
+            suggestions: vec!["src/\x1b]0;title\x07file.rs".into()],
+            next_tool: Some("devmap_search".into()),
+        };
+        let sanitized = recovery_lines(&untrusted, None);
+        assert!(
+            sanitized.iter().all(|l| !l.chars().any(char::is_control)),
+            "control bytes must be escaped in CLI recovery lines: {sanitized:?}"
+        );
     }
 }

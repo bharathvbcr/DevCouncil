@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"unicode"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -212,14 +213,14 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 
 	// The directory walk behind onDiskSpelling is the dearest thing this ladder
 	// does, and two rungs want its answer: ask once.
-	var diskName string
+	var diskName, diskIncomplete string
 	var diskDiffers, diskDone bool
-	diskOnce := func() (string, bool) {
+	diskOnce := func() (string, bool, string) {
 		if !diskDone {
-			diskName, diskDiffers = onDiskSpelling(g.Root, normalized)
+			diskName, diskDiffers, diskIncomplete = onDiskSpelling(g.Root, normalized)
 			diskDone = true
 		}
-		return diskName, diskDiffers
+		return diskName, diskDiffers, diskIncomplete
 	}
 
 	if d, done := g.preTaskDecision(mt, path, normalized, outside, internal, diskOnce, taskID); done {
@@ -304,7 +305,7 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 // so the set of paths no plan can authorise is one list rather than a copy that
 // can drift from the gate.
 func (g FileGate) preTaskDecision(mt matching, path, normalized string, outside, internal bool,
-	diskOnce func() (string, bool), taskID string) (Decision, bool) {
+	diskOnce func() (string, bool, string), taskID string) (Decision, bool) {
 	if g.HardRules {
 		// Checked on the raw input and again on the normalized result: a ".."
 		// segment can promote an interior component to the final one, so
@@ -333,7 +334,10 @@ func (g FileGate) preTaskDecision(mt matching, path, normalized string, outside,
 		// The same two rungs against the name the filesystem stores, for a path
 		// that exists: a spelling the text rules do not fold to the pattern can
 		// still be the file the pattern protects. See onDiskSpelling.
-		if disk, differs := diskOnce(); differs {
+		if disk, differs, incomplete := diskOnce(); incomplete != "" {
+			return deny(RuleRestrictedPath, "Path's on-disk spelling could not be verified ("+incomplete+"); "+
+				"an unchecked file is not treated as clean.", normalized, taskID), true
+		} else if differs {
 			if mt.anyFold(SecretPathPatterns, disk) {
 				return deny(RuleSecretPath, "Path is another name for `"+disk+"`, a secret or credential path, which is never writable.", normalized, taskID), true
 			}
@@ -410,18 +414,25 @@ func protectedHardLink(mt matching, root, rel string, internal bool) (hardLinkKi
 	if root == "" || rel == "" {
 		return hardLinkNone, ""
 	}
-	realRoot, err := filepath.EvalSymlinks(root)
+	realRoot, err := safefile.ResolvePath(root)
 	if err != nil {
 		if _, statErr := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); statErr != nil {
 			return hardLinkNone, ""
 		}
 		return hardLinkUnknown, "the repository root could not be resolved: " + err.Error()
 	}
-	info, err := os.Lstat(filepath.Join(realRoot, filepath.FromSlash(rel)))
-	if err != nil || !info.Mode().IsRegular() {
+	rootHandle, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return hardLinkUnknown, "the repository root could not be opened: " + err.Error()
+	}
+	defer rootHandle.Close()
+
+	relNative := filepath.FromSlash(rel)
+	info, err := rootHandle.Lstat(relNative)
+	if err != nil || safefile.IsReparsePoint(info) || !info.Mode().IsRegular() {
 		return hardLinkNone, ""
 	}
-	links, err := linkCount(info, filepath.Join(realRoot, filepath.FromSlash(rel)))
+	links, err := linkCount(info, rootHandle, relNative)
 	if err != nil {
 		return hardLinkUnknown, "its link count could not be read: " + err.Error()
 	}
@@ -433,53 +444,79 @@ func protectedHardLink(mt matching, root, rel string, internal bool) (hardLinkKi
 		kind       = hardLinkNone
 		found      string
 		incomplete string
-		seen       int
+		seen       = 1 // counts the root directory itself, matching filepath.WalkDir
 		names      uint64
 	)
+	if seen > hardLinkWalkCap {
+		return hardLinkUnknown, "more than " + strconv.Itoa(hardLinkWalkCap) + " entries"
+	}
 	errStop := errors.New("search ended")
-	// The error is only the stop signal or what the callback already recorded.
-	_ = filepath.WalkDir(realRoot, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			// A directory that cannot be read may hold the other name; keep
-			// going, and say so if nothing is found.
-			incomplete = "a directory could not be read: " + err.Error()
-			if d != nil && d.IsDir() {
-				return fs.SkipDir
-			}
+	var walkDir func(dir *os.Root, prefix string) error
+	walkDir = func(dir *os.Root, prefix string) error {
+		f, openErr := dir.Open(".")
+		if openErr != nil {
+			incomplete = "a directory could not be read: " + openErr.Error()
 			return nil
 		}
-		seen++
-		if seen > hardLinkWalkCap {
-			incomplete = "more than " + strconv.Itoa(hardLinkWalkCap) + " entries"
+		ents, readErr := f.ReadDir(-1)
+		_ = f.Close()
+		if readErr != nil {
+			incomplete = "a directory could not be read: " + readErr.Error()
+			return nil
+		}
+		for _, d := range ents {
+			seen++
+			if seen > hardLinkWalkCap {
+				incomplete = "more than " + strconv.Itoa(hardLinkWalkCap) + " entries"
+				return errStop
+			}
+			// Never follow symbolic links or Windows reparse points (junctions).
+			if safefile.IsReparseDirEntry(d) {
+				continue
+			}
+			name := d.Name()
+			if prefix != "" {
+				name = prefix + "/" + name
+			}
+			if d.IsDir() {
+				child, cErr := dir.OpenRoot(d.Name())
+				if cErr != nil {
+					incomplete = "a directory could not be read: " + cErr.Error()
+					continue
+				}
+				wErr := walkDir(child, name)
+				_ = child.Close()
+				if wErr != nil {
+					return wErr
+				}
+				continue
+			}
+			if !d.Type().IsRegular() {
+				continue
+			}
+			entry, statErr := d.Info()
+			if statErr != nil || safefile.IsReparsePoint(entry) || !os.SameFile(info, entry) {
+				continue
+			}
+			names++
+			if name == rel {
+				continue
+			}
+			switch {
+			case mt.anyFold(SecretPathPatterns, name):
+				kind = hardLinkSecret
+			case !internal && (matchesRestricted(mt, name) || IsPromptInput(name)):
+				kind = hardLinkRestricted
+			default:
+				continue
+			}
+			found = name
 			return errStop
 		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		entry, statErr := d.Info()
-		if statErr != nil || !os.SameFile(info, entry) {
-			return nil
-		}
-		names++
-		name, relErr := filepath.Rel(realRoot, p)
-		if relErr != nil {
-			return nil
-		}
-		name = filepath.ToSlash(name)
-		if name == rel {
-			return nil
-		}
-		switch {
-		case mt.anyFold(SecretPathPatterns, name):
-			kind = hardLinkSecret
-		case !internal && (matchesRestricted(mt, name) || IsPromptInput(name)):
-			kind = hardLinkRestricted
-		default:
-			return nil
-		}
-		found = name
-		return errStop
-	})
+		return nil
+	}
+	// The error is only the stop signal or what the callback already recorded.
+	_ = walkDir(rootHandle, "")
 	if kind != hardLinkNone {
 		return kind, found
 	}
@@ -495,13 +532,13 @@ func protectedHardLink(mt matching, root, rel string, internal bool) (hardLinkKi
 
 // linkCount is the number of names of the regular file info describes. On unix
 // the stat already holds it (Nlink); elsewhere it is read from an open handle.
-func linkCount(info os.FileInfo, full string) (uint64, error) {
+func linkCount(info os.FileInfo, root *os.Root, relNative string) (uint64, error) {
 	if sys := reflect.ValueOf(info.Sys()); sys.Kind() == reflect.Pointer && !sys.IsNil() && sys.Elem().Kind() == reflect.Struct {
 		if n := sys.Elem().FieldByName("Nlink"); n.IsValid() && n.CanUint() {
 			return n.Uint(), nil
 		}
 	}
-	f, err := os.Open(full)
+	f, err := safefile.OpenNoFollow(root, relNative, os.O_RDONLY, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -539,7 +576,7 @@ func hardDecision(root, path string) (d Decision, outside bool) {
 	defer failClosed(&d, RulePathEngineUnavailable, "", "", true)
 	g := FileGate{Root: root, HardRules: true}
 	var normalized string
-	diskOnce := func() (string, bool) { return "", false }
+	diskOnce := func() (string, bool, string) { return "", false, "" }
 	if root == "" {
 		g.Root = textOnlyRoot
 		cleaned, settled := settlePath(normalizeSlashes(path))
@@ -547,7 +584,7 @@ func hardDecision(root, path string) (d Decision, outside bool) {
 		normalized = cleaned
 	} else {
 		normalized, outside = NormalizeRepoPath(root, path)
-		diskOnce = func() (string, bool) { return onDiskSpelling(root, normalized) }
+		diskOnce = func() (string, bool, string) { return onDiskSpelling(root, normalized) }
 	}
 	if outside {
 		return Decision{}, true
@@ -641,10 +678,24 @@ func (g FileGate) EvaluateRead(path string, task *dc.Task) (d Decision) {
 			"Secret and credential paths are not readable. Their contents would enter the model's "+
 				"context, which no later redaction can undo.", normalized, taskID)
 	}
-	if disk, differs := onDiskSpelling(g.Root, normalized); differs && mt.anyFold(SecretPathPatterns, disk) {
+	if disk, differs, incomplete := onDiskSpelling(g.Root, normalized); incomplete != "" {
+		return deny(RuleSecretRead,
+			"Path's on-disk spelling could not be verified ("+incomplete+"); "+
+				"an unchecked file is not treated as clean.", normalized, taskID)
+	} else if differs && mt.anyFold(SecretPathPatterns, disk) {
 		return deny(RuleSecretRead,
 			"Path is another name for `"+disk+"`, a secret or credential path. Their contents would enter "+
 				"the model's context, which no later redaction can undo.", normalized, taskID)
+	}
+	switch kind, other := protectedHardLink(mt, g.Root, normalized, true); kind {
+	case hardLinkSecret:
+		return deny(RuleSecretRead,
+			"Path is a hard link to `"+other+"`, a secret or credential path. Their contents would enter "+
+				"the model's context, which no later redaction can undo.", normalized, taskID)
+	case hardLinkUnknown:
+		return deny(RuleSecretRead,
+			"Path has other hard links and the repository could not be searched for their names ("+other+"); "+
+				"an unchecked file is not treated as clean.", normalized, taskID)
 	}
 	return allow("Read is allowed.", normalized, taskID)
 }
@@ -684,7 +735,11 @@ func ClassifyRead(root, path string) ReadClass {
 	if fnmatch.MatchAnyFold(SecretPathPatterns, normalized) {
 		return ReadSecretPath
 	}
-	if disk, differs := onDiskSpelling(root, normalized); differs && fnmatch.MatchAnyFold(SecretPathPatterns, disk) {
+	if disk, differs, incomplete := onDiskSpelling(root, normalized); incomplete != "" || (differs && fnmatch.MatchAnyFold(SecretPathPatterns, disk)) {
+		return ReadSecretPath
+	}
+	mt := matching{m: GoMatcher}
+	if kind, _ := protectedHardLink(mt, root, normalized, true); kind == hardLinkSecret || kind == hardLinkUnknown {
 		return ReadSecretPath
 	}
 	return ReadAllowed
@@ -949,7 +1004,8 @@ func malformedPath(raw string) (string, bool) {
 	// rather than about files — and nothing legitimate has one, so it is
 	// refused rather than normalised into something that looks valid.
 	cleaned := normalizeSlashes(cleanInput(raw))
-	for _, component := range strings.Split(cleaned, "/") {
+	parts := strings.Split(cleaned, "/")
+	for i, component := range parts {
 		if component == "." || component == ".." || component == "" {
 			continue
 		}
@@ -964,8 +1020,40 @@ func malformedPath(raw string) (string, bool) {
 				" ends in a dot, which some filesystems strip when opening — " +
 				"it would not name the file the check examined.", true
 		}
+		if strings.ContainsRune(component, ':') && !(i == 0 && len(parts) > 1 && isWindowsDriveComponent(component)) {
+			return "Path component " + strconv.Quote(component) +
+				" contains a colon, which names an NTFS Alternate Data Stream on Windows — " +
+				"it would not name the file the check examined.", true
+		}
 	}
 	return "", false
+}
+
+// isWindowsDriveComponent reports whether component is a bare Windows drive
+// prefix such as "C:" or "d:".
+func isWindowsDriveComponent(component string) bool {
+	return len(component) == 2 && component[1] == ':' &&
+		((component[0] >= 'a' && component[0] <= 'z') || (component[0] >= 'A' && component[0] <= 'Z'))
+}
+
+// stripNTFSStreams removes any NTFS Alternate Data Stream suffix (from the
+// first ':' onward) from each non-drive path component. A valid Windows drive
+// prefix at component index 0 (e.g. "C:" in "C:/repo/.env::$DATA") is preserved.
+// Paths without ':' are returned unchanged without allocating.
+func stripNTFSStreams(p string) string {
+	if !strings.ContainsRune(p, ':') {
+		return p
+	}
+	parts := strings.Split(p, "/")
+	for i, part := range parts {
+		if i == 0 && len(parts) > 1 && isWindowsDriveComponent(part) {
+			continue
+		}
+		if colon := strings.IndexByte(part, ':'); colon >= 0 {
+			parts[i] = part[:colon]
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 // cleanInput strips the wrapping a path may arrive with — surrounding
@@ -1171,6 +1259,13 @@ func settlePath(raw string) (string, bool) {
 // second write, once the target existed, was refused — so the escaping write was
 // always the first one. Git carries dangling symlinks in a tree, so a clone can
 // deliver this.
+// isMissingPathErr reports whether err means a path component does not exist
+// (ENOENT) or traverses through a non-directory (ENOTDIR), as opposed to a
+// permission error (EACCES) or other failure that prevents verification.
+func isMissingPathErr(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
 func resolveExisting(p string) (string, bool) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -1183,15 +1278,17 @@ func resolveExisting(p string) (string, bool) {
 	// exhausting this means the input was built to exhaust it — reported rather
 	// than answered at whatever round the loop gave up on.
 	for steps := 0; steps < 256; steps++ {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+		if resolved, err := safefile.ResolvePath(cur); err == nil {
 			if rest == "" {
 				return resolved, true
 			}
 			return filepath.Join(resolved, rest), true
 		}
-		// Dangling link: follow it by hand and keep resolving from its target,
-		// carrying whatever tail has already been peeled.
-		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		// Dangling link or reparse point (including a Windows junction): follow
+		// it by hand and keep resolving from its target, carrying whatever tail
+		// has already been peeled.
+		fi, lerr := os.Lstat(cur)
+		if lerr == nil && safefile.IsReparsePoint(fi) {
 			target, rerr := os.Readlink(cur)
 			if rerr != nil {
 				return "", false
@@ -1201,6 +1298,12 @@ func resolveExisting(p string) (string, bool) {
 			}
 			cur = filepath.Clean(target)
 			continue
+		}
+		// Only peel a component that is confirmed missing (ENOENT/ENOTDIR).
+		// Permission errors (EACCES) or existing non-symlink components whose
+		// EvalSymlinks failed cannot be verified and must fail closed.
+		if lerr == nil || !isMissingPathErr(lerr) {
+			return "", false
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -1480,6 +1583,16 @@ func pathMatches(mt matching, pattern, path string) bool {
 // paper over that; the other seven agent-config entries were not. Trimming the
 // separator and comparing components states the rule once, for every entry.
 func matchesRestricted(mt matching, path string) bool {
+	if matchesRestrictedSingle(mt, path) {
+		return true
+	}
+	if stripped := stripNTFSStreams(path); stripped != path {
+		return matchesRestrictedSingle(mt, stripped)
+	}
+	return false
+}
+
+func matchesRestrictedSingle(mt matching, path string) bool {
 	// One question for the whole glob half: "any pattern matches" is the OR
 	// the loop below used to compute pattern by pattern, and the prefix half
 	// does not depend on it.

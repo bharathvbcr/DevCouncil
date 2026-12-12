@@ -79,7 +79,64 @@ fn hash_binary(
 /// `digests` is passed in rather than opened here because the two callers
 /// differ on one point: `paths` may leave a memo behind and `doctor` may not.
 /// Stating that at the call site keeps the policy where the contract is.
+/// Resolve the user's home directory, falling back to `USERPROFILE` when
+/// `HOME` is unset or empty (the standard Windows environment).
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    resolve_home_from_vars(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+fn resolve_home_from_vars(
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    home.filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Candidate executable filenames for `name` inside a `PATH` directory.
+/// On Windows, check `<name>.exe` first (unless `name` already ends with
+/// `.exe`), then `<name>`.
+fn path_binary_candidates(dir: &Path, name: &str, windows: bool) -> Vec<PathBuf> {
+    if windows && !name.to_ascii_lowercase().ends_with(".exe") {
+        vec![dir.join(format!("{name}.exe")), dir.join(name)]
+    } else {
+        vec![dir.join(name)]
+    }
+}
+
+/// Resolve every `devmap` executable present in `dirs`, in `PATH` order,
+/// deduplicated by canonical path. On Windows `devmap.exe` is checked first.
+fn resolve_devmap_in_path_dirs(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    is_windows: bool,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for candidate in path_binary_candidates(&dir, "devmap", is_windows) {
+            let Ok(resolved) = candidate.canonicalize() else {
+                continue;
+            };
+            if !resolved.is_file() {
+                continue;
+            }
+            if seen.insert(resolved.clone()) {
+                out.push(resolved);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn inventory_devmap_binaries(
+    root: &Path,
     digests: &mut crate::digest_cache::BinaryDigests,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let mut rows = Vec::new();
@@ -88,20 +145,14 @@ pub(crate) fn inventory_devmap_binaries(
     // cost n times the bound the caller was promised.
     let mut budget = sha256::Budget::new(BINARY_HASH_WALL_BUDGET, BINARY_HASH_BYTE_BUDGET);
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let candidate = dir.join("devmap");
-            let Ok(resolved) = candidate.canonicalize() else {
-                continue;
-            };
+        for resolved in resolve_devmap_in_path_dirs(std::env::split_paths(&path_var), cfg!(windows))
+        {
             let key = resolved.display().to_string();
             if !seen.insert(key.clone()) {
                 continue;
             }
             let probe = inspect_devmap_identity(&resolved);
-            let hash = hash_binary(&resolved, resolved.is_file(), digests, &mut budget);
+            let hash = hash_binary(&resolved, true, digests, &mut budget);
             rows.push(serde_json::json!({
                 "path": key,
                 "source": "PATH",
@@ -136,11 +187,11 @@ pub(crate) fn inventory_devmap_binaries(
             }
         }
     }
-    for site in host_mcp_config_paths() {
-        if let Some(command) = read_devmap_command_from_site(&site) {
-            let resolved = resolve_devmap_command(&command);
+    for site in host_mcp_config_paths(root) {
+        let base_dir = site.project_scoped.then_some(root);
+        for (label, command) in read_server_commands_from_site(&site, claude::MCP_SERVER_NAME) {
+            let resolved = resolve_devmap_command_in(&command, base_dir);
             let key = resolved.display().to_string();
-            let label = site.label;
             if seen.insert(key.clone()) {
                 let probe = inspect_devmap_identity(&resolved);
                 let exists = resolved.is_file();
@@ -170,12 +221,50 @@ pub(crate) fn inventory_devmap_binaries(
     Ok(rows)
 }
 
+/// Unique host-configured MCP binary paths for both `devmap` and `devcouncil`
+/// across all discovered host MCP configs (including `~/.claude.json`
+/// `projects.<repo>.mcpServers`). Consumed by `devcouncil doctor --mcp`.
+pub(crate) fn host_mcp_binary_inventory(root: &Path) -> serde_json::Value {
+    let sites = host_mcp_config_paths(root);
+    let collect = |server_name: &str| -> Vec<serde_json::Value> {
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for site in &sites {
+            // Skip non-loaded plugin bundle sources for live host probing.
+            if site.host.is_none() {
+                continue;
+            }
+            let base_dir = site.project_scoped.then_some(root);
+            for (label, command) in read_server_commands_from_site(site, server_name) {
+                let resolved = resolve_devmap_command_in(&command, base_dir);
+                let key = resolved.display().to_string();
+                if seen.insert(key.clone()) {
+                    rows.push(serde_json::json!({
+                        "path": key,
+                        "command": command,
+                        "source": label,
+                        "exists": resolved.is_file(),
+                    }));
+                } else if let Some(existing) = rows.iter_mut().find(|r| r["path"] == key) {
+                    let source = existing["source"].as_str().unwrap_or("").to_string();
+                    existing["source"] = serde_json::json!(format!("{source},{label}"));
+                }
+            }
+        }
+        rows
+    };
+    serde_json::json!({
+        "devmap": collect(claude::MCP_SERVER_NAME),
+        "devcouncil": collect("devcouncil"),
+    })
+}
+
 /// The host (or Claude Code profile) that loads an MCP config document.
 ///
 /// Two registrations are duplicates only when one host/profile loads both.
-/// Cursor, Antigravity, Codex, OpenCode, and distinct Claude Code profiles
-/// never share a process, so an entry in each is separate hosts served once
-/// apiece.
+/// Cursor, Antigravity, Codex, OpenCode, Warp, and distinct Claude Code
+/// profiles never share a process, so an entry in each is separate hosts
+/// served once apiece.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum McpHost {
     Cursor,
@@ -186,27 +275,41 @@ enum McpHost {
     Antigravity,
     Codex,
     OpenCode,
+    Warp,
 }
 
 impl McpHost {
+    fn from_integrate_host(host: integrate::Host) -> Self {
+        match host {
+            integrate::Host::Cursor => Self::Cursor,
+            integrate::Host::Claude => Self::ClaudeCode("claude-code".to_string()),
+            integrate::Host::Codex => Self::Codex,
+            integrate::Host::Antigravity => Self::Antigravity,
+            integrate::Host::OpenCode => Self::OpenCode,
+            integrate::Host::Warp => Self::Warp,
+        }
+    }
+
+    fn integrate_host(&self) -> integrate::Host {
+        match self {
+            Self::Cursor => integrate::Host::Cursor,
+            Self::ClaudeCode(_) => integrate::Host::Claude,
+            Self::Antigravity => integrate::Host::Antigravity,
+            Self::Codex => integrate::Host::Codex,
+            Self::OpenCode => integrate::Host::OpenCode,
+            Self::Warp => integrate::Host::Warp,
+        }
+    }
+
     fn as_str(&self) -> &str {
         match self {
-            Self::Cursor => "cursor",
             Self::ClaudeCode(label) => label.as_str(),
-            Self::Antigravity => "antigravity",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
+            other => other.integrate_host().as_str(),
         }
     }
 
     fn rewrite_host(&self) -> &'static str {
-        match self {
-            Self::Cursor => "cursor",
-            Self::ClaudeCode(_) => "claude",
-            Self::Antigravity => "antigravity",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-        }
+        self.integrate_host().as_str()
     }
 }
 
@@ -219,6 +322,35 @@ enum McpConfigFormat {
     TomlMcpServers,
     /// OpenCode JSON `{"mcp": { "<name>": { "command": ["...", ...] } }}`.
     JsonOpenCodeMcp,
+    /// Bare root JSON server map `{ "<name>": { "command": "...", "args": [...] } }` (Warp).
+    JsonBareMap,
+}
+
+/// Map a host and its shared [`integrate::HostMcpDoc`] descriptor to the
+/// parser format used by diagnostics. Exhaustively matches [`integrate::Host`]
+/// so adding a new host requires explicit diagnostic format handling.
+fn mcp_config_format(host: integrate::Host, doc: &integrate::HostMcpDoc) -> McpConfigFormat {
+    match host {
+        integrate::Host::Cursor | integrate::Host::Claude | integrate::Host::Antigravity => {
+            debug_assert_eq!(doc.format, integrate::DocFormat::Json);
+            debug_assert_eq!(doc.container, Some("mcpServers"));
+            McpConfigFormat::JsonMcpServers
+        }
+        integrate::Host::Codex => {
+            debug_assert_eq!(doc.format, integrate::DocFormat::Toml);
+            McpConfigFormat::TomlMcpServers
+        }
+        integrate::Host::OpenCode => {
+            debug_assert_eq!(doc.format, integrate::DocFormat::Json);
+            debug_assert_eq!(doc.container, Some("mcp"));
+            McpConfigFormat::JsonOpenCodeMcp
+        }
+        integrate::Host::Warp => {
+            debug_assert_eq!(doc.format, integrate::DocFormat::Json);
+            debug_assert_eq!(doc.container, None);
+            McpConfigFormat::JsonBareMap
+        }
+    }
 }
 
 /// One MCP config document a diagnostic inspects.
@@ -244,6 +376,10 @@ struct McpConfigSite {
     /// tools for plugins loaded by that profile even when the upstream plugin
     /// `.mcp.json` does not set `env`.
     profile_disables_embedded_devmap: bool,
+    /// True when this config document belongs to the inspected project root
+    /// (rather than a user-home config), so relative commands resolve against
+    /// `root` instead of the caller's process working directory.
+    project_scoped: bool,
 }
 
 /// Marketplace-root `.mcp.json` files from the bundle layout before the plugin
@@ -255,10 +391,9 @@ const PLUGIN_BUNDLE_SOURCES: &[&str] = &[
     ".devmap/devmap-plugin/.mcp.json",
 ];
 
-fn host_mcp_config_paths() -> Vec<McpConfigSite> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    host_mcp_config_sites(home.as_deref(), &cwd)
+fn host_mcp_config_paths(root: &Path) -> Vec<McpConfigSite> {
+    let home = user_home_dir();
+    host_mcp_config_sites(home.as_deref(), root)
 }
 
 /// `path` spelled `~/...` when it lives under `home`, else as is.
@@ -269,7 +404,7 @@ fn display_under_home(path: &Path, home: &Path) -> String {
     }
 }
 
-fn host_mcp_config_sites(home: Option<&Path>, cwd: &Path) -> Vec<McpConfigSite> {
+fn host_mcp_config_sites(home: Option<&Path>, root: &Path) -> Vec<McpConfigSite> {
     let site = |label: String, path: PathBuf, format: McpConfigFormat, host: Option<McpHost>| {
         McpConfigSite {
             label,
@@ -279,136 +414,166 @@ fn host_mcp_config_sites(home: Option<&Path>, cwd: &Path) -> Vec<McpConfigSite> 
             plugin: false,
             claude_project_mcp: false,
             profile_disables_embedded_devmap: false,
+            project_scoped: false,
         }
     };
     let mut out = Vec::new();
     if let Some(home) = home {
-        // Cursor global
-        out.push(site(
-            "~/.cursor/mcp.json".to_string(),
-            home.join(".cursor/mcp.json"),
-            McpConfigFormat::JsonMcpServers,
-            Some(McpHost::Cursor),
-        ));
-
-        // Claude Code: scan EVERY profile (`~/.claude`, `CLAUDE_CONFIG_DIR`,
-        // and sibling `~/.claude-*` profiles such as `~/.claude-chandra`).
-        for profile in claude::claude_profiles(home) {
-            let claude_host = McpHost::ClaudeCode(profile.host_label.clone());
-            let profile_no_devmap = claude_settings_disables_embedded_devmap(&profile.config_dir);
-            out.push(McpConfigSite {
-                profile_disables_embedded_devmap: profile_no_devmap,
-                ..site(
-                    display_under_home(&profile.global_config, home),
-                    profile.global_config.clone(),
-                    McpConfigFormat::JsonMcpServers,
-                    Some(claude_host.clone()),
-                )
-            });
-            // Only the copy Claude Code loads: in place for a local-directory
-            // marketplace, else the version its install record names.
-            let install = claude::claude_plugin_install_in(&profile.config_dir);
-            let plugin_host = (install.enabled == Some(true)).then(|| claude_host.clone());
-            for plugin in &install.loaded {
-                let mcp = plugin.dir.join(".mcp.json");
-                if mcp.is_file() {
-                    out.push(McpConfigSite {
-                        plugin: plugin_host.is_some(),
-                        ..site(
-                            mcp.display().to_string(),
-                            mcp,
-                            McpConfigFormat::JsonMcpServers,
-                            plugin_host.clone(),
-                        )
-                    });
-                }
-            }
-            // Enabled non-devmap plugins in this profile (e.g. waylode@* or
-            // gitpulse@*) that may serve embedded `devmap_*` tools.
-            for (plugin_key, mcp) in
-                claude::claude_enabled_other_plugin_mcps_in(&profile.config_dir)
-            {
-                out.push(McpConfigSite {
-                    plugin: true,
-                    profile_disables_embedded_devmap: profile_no_devmap,
-                    ..site(
-                        format!("{plugin_key} ({})", display_under_home(&mcp, home)),
-                        mcp,
-                        McpConfigFormat::JsonMcpServers,
-                        Some(claude_host.clone()),
-                    )
-                });
-            }
-        }
-
-        // Antigravity global config and installed plugins under
-        // `~/.gemini/config/plugins/<plugin>/`.
-        out.push(site(
-            "~/.gemini/config/mcp_config.json".to_string(),
-            home.join(".gemini/config/mcp_config.json"),
-            McpConfigFormat::JsonMcpServers,
-            Some(McpHost::Antigravity),
-        ));
-        let agy_plugins = home.join(".gemini/config/plugins");
-        if let Ok(entries) = std::fs::read_dir(&agy_plugins) {
-            let mut plugin_dirs: Vec<(String, PathBuf)> = entries
-                .flatten()
-                .filter_map(|entry| {
-                    let path = entry.path();
-                    if !path.is_dir() {
-                        return None;
+        for &host in integrate::Host::all() {
+            match host {
+                integrate::Host::Cursor => {
+                    if let Some((path, doc)) = host.user_document(home) {
+                        out.push(site(
+                            doc.rel.to_string(),
+                            path,
+                            mcp_config_format(host, &doc),
+                            Some(McpHost::from_integrate_host(host)),
+                        ));
                     }
-                    let name = entry.file_name().to_str()?.to_string();
-                    Some((name, path))
-                })
-                .collect();
-            plugin_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-            for (name, dir) in plugin_dirs {
-                // Pick at most one MCP manifest per plugin directory so a
-                // plugin shipping both `mcp.json` and `mcp_config.json` for
-                // compatibility does not self-duplicate.
-                if let Some((file_name, mcp)) = ["mcp.json", ".mcp.json", "mcp_config.json"]
-                    .into_iter()
-                    .map(|f| (f, dir.join(f)))
-                    .find(|(_, p)| p.is_file())
-                {
-                    out.push(McpConfigSite {
-                        plugin: true,
-                        ..site(
-                            format!("~/.gemini/config/plugins/{name}/{file_name}"),
-                            mcp,
-                            McpConfigFormat::JsonMcpServers,
-                            Some(McpHost::Antigravity),
-                        )
-                    });
+                }
+                integrate::Host::Claude => {
+                    // Claude Code: scan EVERY profile (`~/.claude`,
+                    // `CLAUDE_CONFIG_DIR`, and sibling `~/.claude-*` profiles
+                    // such as `~/.claude-chandra`).
+                    for profile in claude::claude_profiles(home) {
+                        let claude_host = McpHost::ClaudeCode(profile.host_label.clone());
+                        let profile_no_devmap =
+                            claude_settings_disables_embedded_devmap(&profile.config_dir);
+                        out.push(McpConfigSite {
+                            profile_disables_embedded_devmap: profile_no_devmap,
+                            ..site(
+                                display_under_home(&profile.global_config, home),
+                                profile.global_config.clone(),
+                                McpConfigFormat::JsonMcpServers,
+                                Some(claude_host.clone()),
+                            )
+                        });
+                        // Only the copy Claude Code loads: in place for a
+                        // local-directory marketplace, else the version its
+                        // install record names.
+                        let install = claude::claude_plugin_install_in(&profile.config_dir);
+                        let plugin_host =
+                            (install.enabled == Some(true)).then(|| claude_host.clone());
+                        for plugin in &install.loaded {
+                            let mcp = plugin.dir.join(".mcp.json");
+                            if mcp.is_file() {
+                                out.push(McpConfigSite {
+                                    plugin: plugin_host.is_some(),
+                                    ..site(
+                                        mcp.display().to_string(),
+                                        mcp,
+                                        McpConfigFormat::JsonMcpServers,
+                                        plugin_host.clone(),
+                                    )
+                                });
+                            }
+                        }
+                        // Enabled non-devmap plugins in this profile (e.g.
+                        // waylode@* or gitpulse@*) that may serve embedded
+                        // `devmap_*` tools.
+                        for (plugin_key, mcp) in
+                            claude::claude_enabled_other_plugin_mcps_in(&profile.config_dir)
+                        {
+                            out.push(McpConfigSite {
+                                plugin: true,
+                                profile_disables_embedded_devmap: profile_no_devmap,
+                                ..site(
+                                    format!("{plugin_key} ({})", display_under_home(&mcp, home)),
+                                    mcp,
+                                    McpConfigFormat::JsonMcpServers,
+                                    Some(claude_host.clone()),
+                                )
+                            });
+                        }
+                    }
+                }
+                integrate::Host::Antigravity => {
+                    // Antigravity global config and installed plugins under
+                    // `~/.gemini/config/plugins/<plugin>/`.
+                    if let Some((path, doc)) = host.user_document(home) {
+                        out.push(site(
+                            doc.rel.to_string(),
+                            path,
+                            mcp_config_format(host, &doc),
+                            Some(McpHost::from_integrate_host(host)),
+                        ));
+                    }
+                    let agy_plugins = home.join(".gemini/config/plugins");
+                    if let Ok(entries) = std::fs::read_dir(&agy_plugins) {
+                        let mut plugin_dirs: Vec<(String, PathBuf)> = entries
+                            .flatten()
+                            .filter_map(|entry| {
+                                let path = entry.path();
+                                if !path.is_dir() {
+                                    return None;
+                                }
+                                let name = entry.file_name().to_str()?.to_string();
+                                Some((name, path))
+                            })
+                            .collect();
+                        plugin_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+                        for (name, dir) in plugin_dirs {
+                            // Pick at most one MCP manifest per plugin
+                            // directory so a plugin shipping both `mcp.json`
+                            // and `mcp_config.json` for compatibility does not
+                            // self-duplicate.
+                            if let Some((file_name, mcp)) =
+                                ["mcp.json", ".mcp.json", "mcp_config.json"]
+                                    .into_iter()
+                                    .map(|f| (f, dir.join(f)))
+                                    .find(|(_, p)| p.is_file())
+                            {
+                                out.push(McpConfigSite {
+                                    plugin: true,
+                                    ..site(
+                                        format!("~/.gemini/config/plugins/{name}/{file_name}"),
+                                        mcp,
+                                        McpConfigFormat::JsonMcpServers,
+                                        Some(McpHost::Antigravity),
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                integrate::Host::Codex => {
+                    if let Some((path, doc)) = host.user_document(home) {
+                        out.push(site(
+                            doc.rel.to_string(),
+                            path,
+                            mcp_config_format(host, &doc),
+                            Some(McpHost::from_integrate_host(host)),
+                        ));
+                    }
+                }
+                integrate::Host::OpenCode => {
+                    if let Some((path, doc)) = host.user_document(home) {
+                        let format = mcp_config_format(host, &doc);
+                        out.push(site(
+                            doc.rel.to_string(),
+                            path.clone(),
+                            format,
+                            Some(McpHost::OpenCode),
+                        ));
+                        if let Some(opencode_dir) = path.parent() {
+                            let opencode_jsonc = opencode_dir.join("opencode.jsonc");
+                            if opencode_jsonc.is_file() {
+                                out.push(site(
+                                    "~/.config/opencode/opencode.jsonc".to_string(),
+                                    opencode_jsonc,
+                                    format,
+                                    Some(McpHost::OpenCode),
+                                ));
+                            }
+                        }
+                    }
+                }
+                integrate::Host::Warp => {
+                    // Warp has no user-scoped MCP config; it reads a
+                    // project-scoped bare map passed via `oz agent run --mcp`.
+                    debug_assert!(host.user_document(home).is_none());
                 }
             }
-        }
-
-        // Codex global
-        out.push(site(
-            "~/.codex/config.toml".to_string(),
-            home.join(".codex/config.toml"),
-            McpConfigFormat::TomlMcpServers,
-            Some(McpHost::Codex),
-        ));
-
-        // OpenCode global
-        let opencode_dir = home.join(".config/opencode");
-        out.push(site(
-            "~/.config/opencode/opencode.json".to_string(),
-            opencode_dir.join("opencode.json"),
-            McpConfigFormat::JsonOpenCodeMcp,
-            Some(McpHost::OpenCode),
-        ));
-        let opencode_jsonc = opencode_dir.join("opencode.jsonc");
-        if opencode_jsonc.is_file() {
-            out.push(site(
-                "~/.config/opencode/opencode.jsonc".to_string(),
-                opencode_jsonc,
-                McpConfigFormat::JsonOpenCodeMcp,
-                Some(McpHost::OpenCode),
-            ));
         }
 
         for rel in PLUGIN_BUNDLE_SOURCES {
@@ -424,53 +589,31 @@ fn host_mcp_config_sites(home: Option<&Path>, cwd: &Path) -> Vec<McpConfigSite> 
         }
     }
 
-    // Project-scoped configs
-    out.push(site(
-        ".cursor/mcp.json".to_string(),
-        cwd.join(".cursor").join("mcp.json"),
-        McpConfigFormat::JsonMcpServers,
-        Some(McpHost::Cursor),
-    ));
-    // Claude Code's project scope. A server there connects only once approved
-    // in an interactive session, but `claude -p`, Agent SDK and cloud sessions
-    // load it without asking, so an unapproved one still counts. A rejection
-    // in `disabledMcpjsonServers` blocks it in every mode.
-    out.push(McpConfigSite {
-        claude_project_mcp: true,
-        ..site(
-            ".mcp.json".to_string(),
-            cwd.join(".mcp.json"),
-            McpConfigFormat::JsonMcpServers,
-            Some(McpHost::ClaudeCode("claude-code".to_string())),
-        )
-    });
-    out.push(site(
-        ".agents/mcp_config.json".to_string(),
-        cwd.join(".agents").join("mcp_config.json"),
-        McpConfigFormat::JsonMcpServers,
-        Some(McpHost::Antigravity),
-    ));
-    out.push(site(
-        ".codex/config.toml".to_string(),
-        cwd.join(".codex").join("config.toml"),
-        McpConfigFormat::TomlMcpServers,
-        Some(McpHost::Codex),
-    ));
-    out.push(site(
-        "opencode.json".to_string(),
-        cwd.join("opencode.json"),
-        McpConfigFormat::JsonOpenCodeMcp,
-        Some(McpHost::OpenCode),
-    ));
+    // Project-scoped configs derived from the shared `integrate::Host` table.
+    // Claude Code's project scope connects only once approved in an interactive
+    // session, but `claude -p`, Agent SDK and cloud sessions load it without
+    // asking, so an unapproved one still counts; a rejection in
+    // `disabledMcpjsonServers` blocks it in every mode.
+    for &host in integrate::Host::all() {
+        let doc = host.project_document();
+        out.push(McpConfigSite {
+            claude_project_mcp: matches!(host, integrate::Host::Claude),
+            project_scoped: true,
+            ..site(
+                doc.rel.to_string(),
+                root.join(doc.rel),
+                mcp_config_format(host, &doc),
+                Some(McpHost::from_integrate_host(host)),
+            )
+        });
+    }
     for rel in PLUGIN_BUNDLE_SOURCES {
-        let path = cwd.join(rel);
+        let path = root.join(rel);
         if path.is_file() {
-            out.push(site(
-                rel.to_string(),
-                path,
-                McpConfigFormat::JsonMcpServers,
-                None,
-            ));
+            out.push(McpConfigSite {
+                project_scoped: true,
+                ..site(rel.to_string(), path, McpConfigFormat::JsonMcpServers, None)
+            });
         }
     }
     out
@@ -526,9 +669,28 @@ impl HostEntries {
     }
 }
 
+fn json_command_and_args(entry: &serde_json::Value) -> Vec<String> {
+    let mut words: Vec<String> = entry
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    words.extend(
+        entry
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string),
+    );
+    words
+}
+
 /// Every `devmap` launch an existing host entry makes: MCP documents, Codex's
-/// `config.toml`, and the hook handlers in Cursor's `hooks.json` and Claude
-/// Code's settings files.
+/// `config.toml` and plugin hooks, OpenCode's plugin module, and the hook
+/// handlers in Cursor's `hooks.json` and Claude Code's settings files.
 fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
     let mut found = HostEntries::default();
     for site in host_mcp_config_sites(home, cwd) {
@@ -547,26 +709,25 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
                 let Some(entry) = value.pointer("/mcpServers/devmap") else {
                     continue;
                 };
-                let mut words: Vec<String> = entry
-                    .get("command")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-                    .into_iter()
-                    .collect();
-                words.extend(
-                    entry
-                        .get("args")
-                        .and_then(serde_json::Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_string),
-                );
                 found.entries.push(HostEntry {
                     at: site.path.display().to_string(),
                     rewrite,
                     hook: false,
-                    words,
+                    words: json_command_and_args(entry),
+                });
+            }
+            McpConfigFormat::JsonBareMap => {
+                let Some(value) = found.read_json(&site.path) else {
+                    continue;
+                };
+                let Some(entry) = value.pointer("/devmap") else {
+                    continue;
+                };
+                found.entries.push(HostEntry {
+                    at: site.path.display().to_string(),
+                    rewrite,
+                    hook: false,
+                    words: json_command_and_args(entry),
                 });
             }
             McpConfigFormat::TomlMcpServers => {
@@ -647,8 +808,13 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
             }
         }
     }
-    let mut hook_files: Vec<(PathBuf, &'static str)> =
-        vec![(cwd.join(".cursor").join("hooks.json"), "cursor")];
+    let mut hook_files: Vec<(PathBuf, &'static str)> = vec![
+        (cwd.join(".cursor").join("hooks.json"), "cursor"),
+        (
+            cwd.join(".codex-plugin").join("hooks").join("hooks.json"),
+            "codex",
+        ),
+    ];
     for name in ["settings.json", "settings.local.json"] {
         hook_files.push((cwd.join(".claude").join(name), "claude"));
     }
@@ -677,7 +843,403 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
             });
         }
     }
+    for state_rel in [".devcouncil", ".devmap"] {
+        let plugin_path = cwd
+            .join(state_rel)
+            .join("integrations")
+            .join("opencode_devmap_plugin.mjs");
+        let Some(text) = found.read(&plugin_path) else {
+            continue;
+        };
+        match extract_opencode_spawn_sync_executables(&text) {
+            Ok(executables) => {
+                for exe in executables {
+                    found.entries.push(HostEntry {
+                        at: plugin_path.display().to_string(),
+                        rewrite: "opencode",
+                        hook: false,
+                        words: vec![exe],
+                    });
+                }
+            }
+            Err(reason) => found.unchecked.push(format!(
+                "could not check {}: {reason}",
+                plugin_path.display()
+            )),
+        }
+    }
     found
+}
+
+/// Extract the executable string literal from every `spawnSync(...)` call in
+/// an OpenCode DevMap plugin module.
+///
+/// Fails closed with `Err` if no `spawnSync(...)` call is found or if any
+/// `spawnSync(...)` call passes a non-literal or malformed first argument, so
+/// unreadable or tampered plugin modules are never reported clean.
+fn extract_opencode_spawn_sync_executables(source: &str) -> Result<Vec<String>, String> {
+    let mut executables = Vec::new();
+    let mut i = 0;
+    scan_js_for_spawn_sync(source, &mut i, false, &mut executables)?;
+    if executables.is_empty() {
+        return Err("no spawnSync(...) call found in OpenCode plugin".to_string());
+    }
+    Ok(executables)
+}
+
+fn scan_js_for_spawn_sync(
+    source: &str,
+    i: &mut usize,
+    stop_at_brace: bool,
+    executables: &mut Vec<String>,
+) -> Result<(), String> {
+    let bytes = source.as_bytes();
+    let mut can_start_regex = true;
+    let mut brace_depth: usize = 0;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b if b.is_ascii_whitespace() => {
+                *i += 1;
+            }
+            b'/' if *i + 1 < bytes.len() && bytes[*i + 1] == b'/' => {
+                *i += 2;
+                while *i < bytes.len() && bytes[*i] != b'\n' {
+                    *i += 1;
+                }
+            }
+            b'/' if *i + 1 < bytes.len() && bytes[*i + 1] == b'*' => {
+                *i += 2;
+                let mut closed = false;
+                while *i + 1 < bytes.len() {
+                    if bytes[*i] == b'*' && bytes[*i + 1] == b'/' {
+                        *i += 2;
+                        closed = true;
+                        break;
+                    }
+                    *i += 1;
+                }
+                if !closed {
+                    return Err("unterminated block comment in OpenCode plugin".to_string());
+                }
+            }
+            b'/' if can_start_regex => {
+                skip_js_regex_literal(bytes, i)?;
+                can_start_regex = false;
+            }
+            b'"' | b'\'' => {
+                let quote = bytes[*i];
+                *i += 1;
+                let mut closed = false;
+                while *i < bytes.len() {
+                    if bytes[*i] == b'\\' {
+                        *i += 2;
+                        continue;
+                    }
+                    if bytes[*i] == quote {
+                        *i += 1;
+                        closed = true;
+                        break;
+                    }
+                    *i += 1;
+                }
+                if !closed {
+                    return Err("unterminated string literal in OpenCode plugin".to_string());
+                }
+                can_start_regex = false;
+            }
+            b'`' => {
+                skip_js_template_literal(source, i, executables)?;
+                can_start_regex = false;
+            }
+            b'{' => {
+                if stop_at_brace {
+                    brace_depth += 1;
+                }
+                *i += 1;
+                can_start_regex = true;
+            }
+            b'}' => {
+                *i += 1;
+                if stop_at_brace {
+                    if brace_depth == 0 {
+                        return Ok(());
+                    }
+                    brace_depth -= 1;
+                }
+                can_start_regex = true;
+            }
+            b')' | b']' => {
+                *i += 1;
+                can_start_regex = false;
+            }
+            b'(' | b'[' | b',' | b';' | b':' | b'=' | b'!' | b'?' | b'&' | b'|' | b'^' | b'~'
+            | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' => {
+                *i += 1;
+                can_start_regex = true;
+            }
+            b if is_js_ident_start(b) => {
+                let start = *i;
+                *i += 1;
+                while *i < bytes.len() && is_js_ident_char(bytes[*i]) {
+                    *i += 1;
+                }
+                let ident = &source[start..*i];
+                if ident == "spawnSync" {
+                    let mut j = *i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let (exe, next) = parse_js_string_literal(source, j)?;
+                        executables.push(exe);
+                        *i = next;
+                        can_start_regex = false;
+                        continue;
+                    }
+                }
+                can_start_regex = is_js_regex_preceding_keyword(ident);
+            }
+            _ => {
+                *i += 1;
+                can_start_regex = false;
+            }
+        }
+    }
+    if stop_at_brace {
+        return Err("unterminated template interpolation in OpenCode plugin".to_string());
+    }
+    Ok(())
+}
+
+fn skip_js_template_literal(
+    source: &str,
+    i: &mut usize,
+    executables: &mut Vec<String>,
+) -> Result<(), String> {
+    let bytes = source.as_bytes();
+    debug_assert_eq!(bytes[*i], b'`');
+    *i += 1;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => {
+                *i += 2;
+            }
+            b'`' => {
+                *i += 1;
+                return Ok(());
+            }
+            b'$' if *i + 1 < bytes.len() && bytes[*i + 1] == b'{' => {
+                *i += 2;
+                scan_js_for_spawn_sync(source, i, true, executables)?;
+            }
+            _ => {
+                *i += 1;
+            }
+        }
+    }
+    Err("unterminated template literal in OpenCode plugin".to_string())
+}
+
+fn skip_js_regex_literal(bytes: &[u8], i: &mut usize) -> Result<(), String> {
+    debug_assert_eq!(bytes[*i], b'/');
+    *i += 1;
+    let mut in_class = false;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => {
+                *i += 2;
+            }
+            b'[' => {
+                in_class = true;
+                *i += 1;
+            }
+            b']' => {
+                in_class = false;
+                *i += 1;
+            }
+            b'/' if !in_class => {
+                *i += 1;
+                while *i < bytes.len() && is_js_ident_char(bytes[*i]) {
+                    *i += 1;
+                }
+                return Ok(());
+            }
+            b'\n' | b'\r' => {
+                return Err("unterminated regex literal in OpenCode plugin".to_string());
+            }
+            _ => {
+                *i += 1;
+            }
+        }
+    }
+    Err("unterminated regex literal in OpenCode plugin".to_string())
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_js_regex_preceding_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "case"
+            | "throw"
+            | "in"
+            | "of"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+    )
+}
+
+fn parse_js_string_literal(source: &str, start: usize) -> Result<(String, usize), String> {
+    let bytes = source.as_bytes();
+    if start >= bytes.len() {
+        return Err("unexpected end of file in spawnSync call".to_string());
+    }
+    let quote = match bytes[start] {
+        b'"' => '"',
+        b'\'' => '\'',
+        _ => {
+            return Err("spawnSync executable argument is not a static string literal".to_string())
+        }
+    };
+    let mut out = String::new();
+    let mut chars = source[start + 1..].char_indices().peekable();
+    while let Some((offset, c)) = chars.next() {
+        if c == quote {
+            return Ok((out, start + 1 + offset + 1));
+        }
+        if c == '\n' || c == '\r' {
+            return Err("unterminated string literal in spawnSync call".to_string());
+        }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some((_, esc)) = chars.next() else {
+            return Err("unterminated escape in spawnSync string literal".to_string());
+        };
+        match esc {
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'v' => out.push('\u{000b}'),
+            '0' => out.push('\0'),
+            '\n' => {}
+            '\r' => {
+                if matches!(chars.peek(), Some((_, '\n'))) {
+                    chars.next();
+                }
+            }
+            'x' => {
+                let code = parse_fixed_hex(&mut chars, 2, "\\x")?;
+                out.push(char::from(code as u8));
+            }
+            'u' => {
+                if matches!(chars.peek(), Some((_, '{'))) {
+                    chars.next();
+                    let mut value: u32 = 0;
+                    let mut digits = 0;
+                    let mut closed = false;
+                    for (_, h) in chars.by_ref() {
+                        if h == '}' {
+                            closed = true;
+                            break;
+                        }
+                        let Some(d) = h.to_digit(16) else {
+                            return Err("invalid hex digit in \\u{...} escape in spawnSync string"
+                                .to_string());
+                        };
+                        digits += 1;
+                        if digits > 6 {
+                            return Err(
+                                "overflow in \\u{...} escape in spawnSync string".to_string()
+                            );
+                        }
+                        value = (value << 4) | d;
+                    }
+                    if !closed || digits == 0 {
+                        return Err("malformed \\u{...} escape in spawnSync string".to_string());
+                    }
+                    let ch = char::from_u32(value).ok_or_else(|| {
+                        "invalid Unicode scalar value in \\u{...} escape in spawnSync string"
+                            .to_string()
+                    })?;
+                    out.push(ch);
+                } else {
+                    let code = parse_fixed_hex(&mut chars, 4, "\\u")?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // High surrogate: must be followed by \uXXXX low surrogate.
+                        let is_low = matches!(chars.next(), Some((_, '\\')))
+                            && matches!(chars.next(), Some((_, 'u')));
+                        if !is_low {
+                            return Err(
+                                "unpaired high surrogate in \\u escape in spawnSync string"
+                                    .to_string(),
+                            );
+                        }
+                        let low = parse_fixed_hex(&mut chars, 4, "\\u")?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err("invalid low surrogate in \\u escape in spawnSync string"
+                                .to_string());
+                        }
+                        let scalar = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                        let ch = char::from_u32(scalar).ok_or_else(|| {
+                            "invalid surrogate pair in spawnSync string".to_string()
+                        })?;
+                        out.push(ch);
+                    } else {
+                        let ch = char::from_u32(code).ok_or_else(|| {
+                            "invalid Unicode escape in spawnSync string".to_string()
+                        })?;
+                        out.push(ch);
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Err("unterminated string literal in spawnSync call".to_string())
+}
+
+fn parse_fixed_hex(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    count: usize,
+    label: &str,
+) -> Result<u32, String> {
+    let mut value: u32 = 0;
+    for _ in 0..count {
+        let Some((_, h)) = chars.next() else {
+            return Err(format!("truncated {label} escape in spawnSync string"));
+        };
+        let Some(d) = h.to_digit(16) else {
+            return Err(format!(
+                "invalid hex digit in {label} escape in spawnSync string"
+            ));
+        };
+        value = (value << 4) | d;
+    }
+    Ok(value)
 }
 
 fn collect_hook_commands(value: &serde_json::Value, out: &mut Vec<String>) {
@@ -843,7 +1405,7 @@ fn remedy(entry: &HostEntry, word: &str) -> String {
 /// that cannot be parsed, or a word that cannot be judged, is reported as
 /// "could not check", never as clean.
 pub(crate) fn host_command_defect_warning(cwd: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     // The tree doctor was asked about is the repository: its git top, or itself
     // when it has none; never the home directory.
     let home_canonical = home.as_deref().and_then(|home| home.canonicalize().ok());
@@ -892,10 +1454,19 @@ fn command_defects(
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-fn resolve_devmap_command(command: &str) -> PathBuf {
+fn resolve_devmap_command_in(command: &str, base_dir: Option<&Path>) -> PathBuf {
     let path = PathBuf::from(command);
     if command.contains('/') || command.contains('\\') {
-        return path.canonicalize().unwrap_or(path);
+        let candidate = if path.is_relative() {
+            if let Some(base) = base_dir {
+                base.join(&path)
+            } else {
+                path
+            }
+        } else {
+            path
+        };
+        return candidate.canonicalize().unwrap_or(candidate);
     }
     if let Some(found) = resolve_on_path(command) {
         return found;
@@ -909,42 +1480,100 @@ fn resolve_on_path(command: &str) -> Option<PathBuf> {
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = dir.join(command);
-        if candidate.is_file() {
-            return Some(candidate.canonicalize().unwrap_or(candidate));
+        for candidate in path_binary_candidates(&dir, command, cfg!(windows)) {
+            if candidate.is_file() {
+                return Some(candidate.canonicalize().unwrap_or(candidate));
+            }
         }
     }
     None
 }
 
-fn read_devmap_command_from_site(site: &McpConfigSite) -> Option<String> {
-    let text = integrate::read_host_config(&site.path).ok()?;
+/// Extract every `(source_label, command)` entry for `server_name` from an MCP
+/// config site. For JSON configs (`JsonMcpServers`), inspects both top-level
+/// `mcpServers.<server_name>` and per-project `projects.<repo>.mcpServers.<server_name>`
+/// (used by `~/.claude.json`).
+fn read_server_commands_from_site(
+    site: &McpConfigSite,
+    server_name: &str,
+) -> Vec<(String, String)> {
+    let Ok(text) = integrate::read_host_config(&site.path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     match site.format {
         McpConfigFormat::JsonMcpServers => {
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            value
-                .pointer("/mcpServers/devmap/command")?
-                .as_str()
-                .map(str::to_string)
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return out;
+            };
+            if let Some(cmd) = value
+                .get("mcpServers")
+                .and_then(|s| s.get(server_name))
+                .and_then(|e| e.get("command"))
+                .and_then(serde_json::Value::as_str)
+            {
+                out.push((site.label.clone(), cmd.to_string()));
+            }
+            if let Some(projects) = value.get("projects").and_then(serde_json::Value::as_object) {
+                let mut project_keys: Vec<&String> = projects.keys().collect();
+                project_keys.sort();
+                for project_key in project_keys {
+                    if let Some(cmd) = projects
+                        .get(project_key)
+                        .and_then(|p| p.get("mcpServers"))
+                        .and_then(|s| s.get(server_name))
+                        .and_then(|e| e.get("command"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        out.push((
+                            format!("{} [project: {project_key}]", site.label),
+                            cmd.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        McpConfigFormat::JsonBareMap => {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(cmd) = value
+                    .get(server_name)
+                    .and_then(|e| e.get("command"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    out.push((site.label.clone(), cmd.to_string()));
+                }
+            }
         }
         McpConfigFormat::TomlMcpServers => {
-            let table: toml::Table = text.parse().ok()?;
-            table
-                .get("mcp_servers")?
-                .get(claude::MCP_SERVER_NAME)?
-                .get("command")?
-                .as_str()
-                .map(str::to_string)
+            if let Ok(table) = text.parse::<toml::Table>() {
+                if let Some(cmd) = table
+                    .get("mcp_servers")
+                    .and_then(|s| s.get(server_name))
+                    .and_then(|e| e.get("command"))
+                    .and_then(toml::Value::as_str)
+                {
+                    out.push((site.label.clone(), cmd.to_string()));
+                }
+            }
         }
         McpConfigFormat::JsonOpenCodeMcp => {
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-            let command = value.pointer("/mcp/devmap/command")?;
-            command
-                .as_str()
-                .or_else(|| command.as_array()?.first()?.as_str())
-                .map(str::to_string)
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(command) = value
+                    .get("mcp")
+                    .and_then(|s| s.get(server_name))
+                    .and_then(|e| e.get("command"))
+                {
+                    if let Some(cmd) = command
+                        .as_str()
+                        .or_else(|| command.as_array()?.first()?.as_str())
+                    {
+                        out.push((site.label.clone(), cmd.to_string()));
+                    }
+                }
+            }
         }
     }
+    out
 }
 
 struct BinaryIdentity {
@@ -1165,6 +1794,42 @@ fn entry_disabled_json(entry: &serde_json::Value, is_opencode: bool) -> bool {
         || (is_opencode && entry.get("enabled").and_then(serde_json::Value::as_bool) == Some(false))
 }
 
+fn detect_json_server_map_providers(
+    servers: &serde_json::Map<String, serde_json::Value>,
+    site: &McpConfigSite,
+    found: &mut Vec<DetectedProvider>,
+) {
+    for (name, entry) in servers {
+        if entry_disabled_json(entry, false) {
+            continue;
+        }
+        let command = entry.get("command").and_then(serde_json::Value::as_str);
+        let args: Vec<&str> = entry
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        if name == claude::MCP_SERVER_NAME && (args.contains(&"mcp") || command.is_some()) {
+            found.push(DetectedProvider {
+                server_name: name.clone(),
+                pinned: integrate::entry_is_pinned(entry),
+                embedded: false,
+            });
+        } else if command.is_some_and(|cmd| command_is_embedded_devmap_host(cmd, &args))
+            && !site.profile_disables_embedded_devmap
+            && !env_disables_embedded_devmap_json(entry)
+        {
+            found.push(DetectedProvider {
+                server_name: name.clone(),
+                pinned: false,
+                embedded: true,
+            });
+        }
+    }
+}
+
 fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
     let Ok(text) = integrate::read_host_config(&site.path) else {
         return Vec::new();
@@ -1181,35 +1846,16 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
             else {
                 return Vec::new();
             };
-            for (name, entry) in servers {
-                if entry_disabled_json(entry, false) {
-                    continue;
-                }
-                let command = entry.get("command").and_then(serde_json::Value::as_str);
-                let args: Vec<&str> = entry
-                    .get("args")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect();
-                if name == claude::MCP_SERVER_NAME && (args.contains(&"mcp") || command.is_some()) {
-                    found.push(DetectedProvider {
-                        server_name: name.clone(),
-                        pinned: integrate::entry_is_pinned(entry),
-                        embedded: false,
-                    });
-                } else if command.is_some_and(|cmd| command_is_embedded_devmap_host(cmd, &args))
-                    && !site.profile_disables_embedded_devmap
-                    && !env_disables_embedded_devmap_json(entry)
-                {
-                    found.push(DetectedProvider {
-                        server_name: name.clone(),
-                        pinned: false,
-                        embedded: true,
-                    });
-                }
-            }
+            detect_json_server_map_providers(servers, site, &mut found);
+        }
+        McpConfigFormat::JsonBareMap => {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Vec::new();
+            };
+            let Some(servers) = value.as_object() else {
+                return Vec::new();
+            };
+            detect_json_server_map_providers(servers, site, &mut found);
         }
         McpConfigFormat::TomlMcpServers => {
             let Ok(table) = text.parse::<toml::Table>() else {
@@ -1312,10 +1958,9 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
 /// `not_loaded` holds documents that name the server but that no host loads as
 /// they stand (a plugin bundle source, a disabled plugin, a project server
 /// rejected by `disabledMcpjsonServers`).
-pub(crate) fn mcp_registration_inventory() -> serde_json::Value {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    mcp_registration_inventory_for(home.as_deref(), &cwd)
+pub(crate) fn mcp_registration_inventory(root: &Path) -> serde_json::Value {
+    let home = user_home_dir();
+    mcp_registration_inventory_for(home.as_deref(), root)
 }
 
 fn mcp_registration_inventory_for(home: Option<&Path>, cwd: &Path) -> serde_json::Value {
@@ -1367,8 +2012,8 @@ fn mcp_registration_inventory_of(
     serde_json::json!({ "global": global, "pinned": pinned, "not_loaded": not_loaded })
 }
 
-pub(crate) fn duplicate_mcp_registration_warning() -> Option<String> {
-    duplicate_registration_message(&mcp_registration_inventory())
+pub(crate) fn duplicate_mcp_registration_warning(root: &Path) -> Option<String> {
+    duplicate_registration_message(&mcp_registration_inventory(root))
 }
 
 /// A duplicate is one host/profile loading `devmap_*` tools more than once — a
@@ -1380,7 +2025,7 @@ pub(crate) fn duplicate_mcp_registration_warning() -> Option<String> {
 ///
 /// Pinned (`--root`/`--db`) entries count beside an enabled plugin or embedded
 /// provider, because neither collapses with a standalone `devmap` entry.
-fn duplicate_registration_message(inventory: &serde_json::Value) -> Option<String> {
+pub(crate) fn duplicate_registration_message(inventory: &serde_json::Value) -> Option<String> {
     let rows = |key: &str| {
         inventory
             .get(key)
@@ -1474,7 +2119,9 @@ fn duplicate_registration_message(inventory: &serde_json::Value) -> Option<Strin
     if !counted_pinned.is_empty() {
         message.push_str(
             ". A pinned (--root/--db) entry beside an enabled plugin or embedded provider is \
-             counted: hosts do not collapse separate server registrations",
+             counted: hosts do not collapse separate server registrations; run `devmap integrate \
+             claude --retire-duplicates` (or `devcouncil integrate claude --apply \
+             --retire-duplicates`) to retire self-owned Claude project duplicates",
         );
     }
     if !other_pinned.is_empty() {
@@ -1491,31 +2138,46 @@ fn duplicate_registration_message(inventory: &serde_json::Value) -> Option<Strin
     Some(message)
 }
 
-fn stray_state_dir_without_store(dir: &Path) -> bool {
-    dir.is_dir() && !dir.join("codeintel").join("devmap.sqlite").is_file()
+fn stray_state_dir_without_store(dir: &Path, is_home_devcouncil: bool) -> bool {
+    if !dir.is_dir() || dir.join("codeintel").join("devmap.sqlite").is_file() {
+        return false;
+    }
+    if is_home_devcouncil {
+        // `$HOME/.devcouncil` may legitimately hold non-codeintel DevCouncil
+        // files (config, task store, logs, caches). Only flag it as stray when
+        // it is empty or contains nothing outside `codeintel/`.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            if entries
+                .flatten()
+                .any(|entry| entry.file_name().as_os_str() != "codeintel")
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn stray_state_warning() -> Option<String> {
     let mut hits = Vec::new();
-    let mut candidates = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        candidates.push(home.join(".devcouncil"));
-        candidates.push(home.join(".devmap"));
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    if let Some(home) = user_home_dir() {
+        candidates.push((home.join(".devcouncil"), true));
+        candidates.push((home.join(".devmap"), false));
     }
     for base in ["/tmp", "/private/tmp"] {
-        candidates.push(PathBuf::from(base).join(".devcouncil"));
-        candidates.push(PathBuf::from(base).join(".devmap"));
+        candidates.push((PathBuf::from(base).join(".devcouncil"), false));
+        candidates.push((PathBuf::from(base).join(".devmap"), false));
     }
     if let Ok(tmpdir) = std::env::var("TMPDIR") {
         if !tmpdir.is_empty() {
             let base = PathBuf::from(tmpdir);
-            candidates.push(base.join(".devcouncil"));
-            candidates.push(base.join(".devmap"));
+            candidates.push((base.join(".devcouncil"), false));
+            candidates.push((base.join(".devmap"), false));
         }
     }
-    for dir in candidates {
-        if stray_state_dir_without_store(&dir) {
+    for (dir, is_home_devcouncil) in candidates {
+        if stray_state_dir_without_store(&dir, is_home_devcouncil) {
             hits.push(dir.display().to_string());
         }
     }
@@ -1532,10 +2194,20 @@ pub(crate) fn stray_state_warning() -> Option<String> {
 /// Problems with the plugin Claude Code actually loads, each repaired by
 /// regenerating and reinstalling the bundle. SessionStart injects this, so it
 /// must never carry anything that remedy does not fix — see
-/// [`plugin_cleanup_note`] for what it deliberately leaves out.
+/// [`plugin_cleanup_note`] and [`codex_trust_warning`] for what it deliberately
+/// leaves out.
 pub(crate) fn plugin_warning() -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let issues = plugin_health(&home).issues;
+    (!issues.is_empty()).then(|| issues.join("; "))
+}
+
+/// Stale Codex `hooks.trust` records in `~/.codex/config.toml` that point to a
+/// missing `hooks.json`. Kept separate from [`plugin_warning`] because
+/// regenerating the Claude plugin bundle does not repair Codex configuration.
+pub(crate) fn codex_trust_warning() -> Option<String> {
+    let home = user_home_dir()?;
+    let issues = codex_trust_issues(&home);
     (!issues.is_empty()).then(|| issues.join("; "))
 }
 
@@ -1550,7 +2222,7 @@ pub(crate) fn plugin_warning() -> Option<String> {
 /// enabled Dev Map plugin's `hooks/hooks.json` has a `SessionEnd` entry. A document that exists but cannot be read is
 /// reported as unchecked, never as clean.
 pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let config_dir = claude::claude_config_dir(&home);
     let global = claude::claude_global_config(&home);
     let read_json = |path: &Path| -> Result<Option<serde_json::Value>, String> {
@@ -1584,15 +2256,12 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             ))
         }
     }
-    // SessionEnd is the hook that writes the report. A profile that runs only
-    // `devmap hook pre-tool-use` still leaves no session record, so any other
-    // devmap hook must not clear the warning.
-    let names_devmap_hook = |config: &serde_json::Value| {
-        config
-            .get("hooks")
-            .and_then(|hooks| hooks.get("SessionEnd"))
-            .is_some_and(|hooks| hooks.to_string().contains("devmap"))
-    };
+    // Check all three lifecycle hooks that drive DevMap adoption and telemetry:
+    // SessionStart (context injection), UserPromptSubmit (no-query nudge), and
+    // SessionEnd (session report generation). Hooks may be split across profile
+    // settings, project settings, and an enabled Dev Map plugin.
+    const REQUIRED_HOOKS: [&str; 3] = ["SessionStart", "UserPromptSubmit", "SessionEnd"];
+    let mut found = [false; 3];
     let project_settings = cwd.join(".claude");
     let settings = [
         config_dir.join("settings.json"),
@@ -1601,7 +2270,19 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
     ];
     for path in &settings {
         match read_json(path) {
-            Ok(Some(config)) if names_devmap_hook(&config) => return None,
+            Ok(Some(config)) => {
+                if let Some(hooks) = config.get("hooks") {
+                    for (idx, hook_name) in REQUIRED_HOOKS.iter().enumerate() {
+                        if !found[idx]
+                            && hooks
+                                .get(*hook_name)
+                                .is_some_and(|entry| entry.to_string().contains("devmap"))
+                        {
+                            found[idx] = true;
+                        }
+                    }
+                }
+            }
             Ok(_) => {}
             Err(error) => {
                 return Some(format!(
@@ -1611,18 +2292,22 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             }
         }
     }
+    if found.iter().all(|&ok| ok) {
+        return None;
+    }
     let install = claude::claude_plugin_install(&home);
     if install.enabled == Some(true) {
         for plugin in &install.loaded {
-            let hooks = plugin.dir.join("hooks").join("hooks.json");
-            match read_json(&hooks) {
-                Ok(Some(config))
-                    if config
-                        .get("hooks")
-                        .and_then(|h| h.get("SessionEnd"))
-                        .is_some() =>
-                {
-                    return None
+            let hooks_path = plugin.dir.join("hooks").join("hooks.json");
+            match read_json(&hooks_path) {
+                Ok(Some(config)) => {
+                    if let Some(hooks) = config.get("hooks") {
+                        for (idx, hook_name) in REQUIRED_HOOKS.iter().enumerate() {
+                            if !found[idx] && hooks.get(*hook_name).is_some() {
+                                found[idx] = true;
+                            }
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -1634,12 +2319,21 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             }
         }
     }
+    let missing: Vec<&str> = REQUIRED_HOOKS
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, hook_name)| (!found[idx]).then_some(*hook_name))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let missing_list = missing.join(", ");
     Some(format!(
-        "the Claude Code profile at {} registers the Dev Map MCP server ({}) but loads no \
-         Dev Map SessionEnd hook: no `devmap` SessionEnd entry in its settings.json, the \
-         project's .claude/settings*.json, or an enabled Dev Map plugin's hooks.json. Sessions \
-         under this profile never end with a session report; enable the Dev Map \
-         plugin in this profile, or add the `devmap hook <event>` entries to its settings.json",
+        "the Claude Code profile at {} registers the Dev Map MCP server ({}) but is missing \
+         Dev Map {missing_list} hook(s): no `devmap` entry for {missing_list} in its \
+         settings.json, the project's .claude/settings*.json, or an enabled Dev Map plugin's \
+         hooks.json. Enable the Dev Map plugin in this profile, or add the `devmap hook <event>` \
+         entries to its settings.json",
         config_dir.display(),
         global.display()
     ))
@@ -1654,7 +2348,7 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
 /// Looks where Claude Code would: the active profile's settings.json, the
 /// project's `.claude/settings*.json`, and an enabled plugin's hooks.json.
 pub(crate) fn post_tool_use_matcher_warning(cwd: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let config_dir = claude::claude_config_dir(&home);
     let project_settings = cwd.join(".claude");
     let mut documents = vec![
@@ -1779,7 +2473,7 @@ fn is_devmap_post_tool_use_handler(handler: &serde_json::Value) -> bool {
 /// with a remedy (reinstall) that leaves the leftover where it is. Diagnostics
 /// still name them, as housekeeping rather than as a fault.
 pub(crate) fn plugin_cleanup_note() -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let cleanup = plugin_health(&home).cleanup;
     (!cleanup.is_empty()).then(|| cleanup.join("; "))
 }
@@ -1789,153 +2483,232 @@ struct PluginHealth {
     cleanup: Vec<String>,
 }
 
+/// Compare embedded plugin skills and binary assets in `plugin_dir` against the
+/// digests embedded in this binary. Returns relative paths of missing or
+/// differing files.
+fn plugin_content_digest_drift(plugin_dir: &Path) -> Vec<String> {
+    let mut drifted = Vec::new();
+    let skills_root = plugin_dir.join("skills");
+    if skills_root.is_dir() {
+        for (name, body) in claude::PLUGIN_SKILLS {
+            let mut expected = (*body).to_string();
+            if !expected.ends_with('\n') {
+                expected.push('\n');
+            }
+            let expected_hash = sha256::sha256_hex(expected.as_bytes());
+            let rel = format!("skills/{name}/SKILL.md");
+            let path = plugin_dir.join(&rel);
+            match std::fs::read(&path) {
+                Ok(actual) if sha256::sha256_hex(&actual) == expected_hash => {}
+                Ok(_) => drifted.push(rel),
+                Err(_) => drifted.push(format!("{rel} (missing)")),
+            }
+        }
+    }
+    let plugin_prefix = Path::new(claude::PLUGIN_NAME);
+    for (rel_with_prefix, expected_bytes) in claude::plugin_binary_assets() {
+        let Ok(rel) = rel_with_prefix.strip_prefix(plugin_prefix) else {
+            continue;
+        };
+        let path = plugin_dir.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let expected_hash = sha256::sha256_hex(expected_bytes);
+        match std::fs::read(&path) {
+            Ok(actual) if sha256::sha256_hex(&actual) == expected_hash => {}
+            _ => drifted.push(rel.display().to_string()),
+        }
+    }
+    drifted
+}
+
 fn plugin_health(home: &Path) -> PluginHealth {
     let mut issues = Vec::new();
     let mut cleanup = Vec::new();
     let binary_version = env!("CARGO_PKG_VERSION");
-    let install = claude::claude_plugin_install(home);
-    if let Some(error) = &install.record_error {
-        issues.push(format!(
-            "cannot tell which Dev Map plugin version Claude Code loads ({error}); the \
-             installed version is unchecked"
-        ));
-    }
-    if let Some(error) = &install.load_error {
-        issues.push(format!(
-            "cannot tell whether Claude Code loads the Dev Map plugin in place from its \
-             marketplace ({error}); only the install record's copy is checked, and it may not \
-             be the one sessions load"
-        ));
-    }
-    if !install.leftovers.is_empty() {
-        let names = install
-            .leftovers
-            .iter()
-            .filter_map(|dir| dir.file_name()?.to_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let active = if install.loaded.is_empty() {
-            "no install record names any version".to_string()
+    let mut checked_dirs = std::collections::BTreeSet::new();
+
+    for profile in claude::claude_profiles(home) {
+        let prefix = if profile.is_active {
+            String::new()
         } else {
-            format!(
-                "the active install is {}",
+            format!("[{}] ", profile.host_label)
+        };
+        let install = claude::claude_plugin_install_in(&profile.config_dir);
+        if let Some(error) = &install.record_error {
+            issues.push(format!(
+                "{prefix}cannot tell which Dev Map plugin version Claude Code loads ({error}); \
+                 the installed version is unchecked"
+            ));
+        }
+        if let Some(error) = &install.load_error {
+            issues.push(format!(
+                "{prefix}cannot tell whether Claude Code loads the Dev Map plugin in place from \
+                 its marketplace ({error}); only the install record's copy is checked, and it \
+                 may not be the one sessions load"
+            ));
+        }
+        if !install.leftovers.is_empty() {
+            let names = install
+                .leftovers
+                .iter()
+                .filter_map(|dir| dir.file_name()?.to_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let active = if install.loaded.is_empty() {
+                "no install record names any version".to_string()
+            } else {
+                format!(
+                    "the active install is {}",
+                    install
+                        .loaded
+                        .iter()
+                        .map(|plugin| plugin.dir.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            cleanup.push(format!(
+                "{prefix}leftover Dev Map plugin cache version(s) {names} under {}: Claude Code \
+                 does not load them ({active}); safe to delete",
+                install.cache.display()
+            ));
+        }
+        // A third state, neither loaded nor a leftover: the record still names a
+        // cache copy, but the plugin loads in place. Not deletable — the record
+        // names it — and not checked, because no session reads it.
+        if install
+            .loaded
+            .iter()
+            .any(|plugin| plugin.origin == claude::LoadOrigin::InPlace)
+            && !install.recorded.is_empty()
+        {
+            cleanup.push(format!(
+                "{prefix}installed_plugins.json names {}, but the {} marketplace is a local \
+                 directory, so sessions load the plugin in place from {}; the cache copy is not \
+                 checked",
+                install
+                    .recorded
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                claude::MARKETPLACE_NAME,
                 install
                     .loaded
                     .iter()
                     .map(|plugin| plugin.dir.display().to_string())
                     .collect::<Vec<_>>()
                     .join(", ")
-            )
-        };
-        cleanup.push(format!(
-            "leftover Dev Map plugin cache version(s) {names} under {}: Claude Code does not \
-             load them ({active}); safe to delete",
-            install.cache.display()
-        ));
-    }
-    // A third state, neither loaded nor a leftover: the record still names a
-    // cache copy, but the plugin loads in place. Not deletable — the record
-    // names it — and not checked, because no session reads it.
-    if install
-        .loaded
-        .iter()
-        .any(|plugin| plugin.origin == claude::LoadOrigin::InPlace)
-        && !install.recorded.is_empty()
-    {
-        cleanup.push(format!(
-            "installed_plugins.json names {}, but the {} marketplace is a local directory, so \
-             sessions load the plugin in place from {}; the cache copy is not checked",
-            install
-                .recorded
-                .iter()
-                .map(|dir| dir.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-            claude::MARKETPLACE_NAME,
-            install
-                .loaded
-                .iter()
-                .map(|plugin| plugin.dir.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    for plugin in &install.loaded {
-        let dir = &plugin.dir;
-        if !dir.is_dir() {
-            let named_by = match plugin.origin {
-                claude::LoadOrigin::InstallRecord => "installed_plugins.json names this install",
-                claude::LoadOrigin::InPlace => {
-                    "the local marketplace loads the plugin in place from here"
+            ));
+        }
+        if install.enabled != Some(false) {
+            for plugin in &install.loaded {
+                let dir = &plugin.dir;
+                let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                if !checked_dirs.insert(canonical) {
+                    continue;
                 }
-            };
-            issues.push(format!(
-                "{}: {named_by}, and it does not exist",
-                dir.display()
-            ));
-            continue;
-        }
-        let hooks = dir.join("hooks").join("hooks.json");
-        let mcp = dir.join(".mcp.json");
-        if !hooks.is_file() || !mcp.is_file() {
-            issues.push(format!(
-                "{}: installed plugin dir is missing hooks/hooks.json or .mcp.json at root \
-                 (malformed layout)",
-                dir.display()
-            ));
-            continue;
-        }
-        match plugin.version.as_deref() {
-            Some(version) if version == binary_version => {}
-            Some(version) => issues.push(format!(
-                "{}: installed plugin version {version} does not match binary {binary_version}",
-                dir.display()
-            )),
-            None => issues.push(format!(
-                "{}: no version could be read for the loaded plugin (`version` in \
-                 .claude-plugin/plugin.json for an in-place copy, the directory name for a \
-                 cached one); its version is unchecked",
-                dir.display()
-            )),
-        }
-        if let Ok(text) = integrate::read_host_config(&hooks) {
-            if text.contains("\"args\"") || text.contains("\"async\"") {
-                issues.push(format!(
-                    "{}: hooks still use args/async; regenerate with `devmap claude plugin` \
-                     (shell-form required for Cursor/Codex)",
-                    hooks.display()
-                ));
-            }
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(groups) = value
-                    .pointer("/hooks/SessionEnd")
-                    .and_then(|v| v.as_array())
-                {
-                    for group in groups {
-                        if let Some(handlers) = group.get("hooks").and_then(|v| v.as_array()) {
-                            for handler in handlers {
-                                if let Some(timeout) =
-                                    handler.get("timeout").and_then(serde_json::Value::as_f64)
+                if !dir.is_dir() {
+                    let named_by = match plugin.origin {
+                        claude::LoadOrigin::InstallRecord => {
+                            "installed_plugins.json names this install"
+                        }
+                        claude::LoadOrigin::InPlace => {
+                            "the local marketplace loads the plugin in place from here"
+                        }
+                    };
+                    issues.push(format!(
+                        "{prefix}{}: {named_by}, and it does not exist",
+                        dir.display()
+                    ));
+                    continue;
+                }
+                let hooks = dir.join("hooks").join("hooks.json");
+                let mcp = dir.join(".mcp.json");
+                if !hooks.is_file() || !mcp.is_file() {
+                    issues.push(format!(
+                        "{prefix}{}: installed plugin dir is missing hooks/hooks.json or .mcp.json at \
+                         root (malformed layout)",
+                        dir.display()
+                    ));
+                    continue;
+                }
+                match plugin.version.as_deref() {
+                    Some(version) if version == binary_version => {
+                        let drifted = plugin_content_digest_drift(dir);
+                        if !drifted.is_empty() {
+                            issues.push(format!(
+                                "{prefix}{}: installed plugin content digest differs from binary \
+                                 {binary_version} ({} drifted file(s): {}); regenerate with \
+                                 `devmap claude plugin`",
+                                dir.display(),
+                                drifted.len(),
+                                drifted.join(", ")
+                            ));
+                        }
+                    }
+                    Some(version) => issues.push(format!(
+                        "{prefix}{}: installed plugin version {version} does not match binary \
+                         {binary_version}",
+                        dir.display()
+                    )),
+                    None => issues.push(format!(
+                        "{prefix}{}: no version could be read for the loaded plugin (`version` in \
+                         .claude-plugin/plugin.json for an in-place copy, the directory name for a \
+                         cached one); its version is unchecked",
+                        dir.display()
+                    )),
+                }
+                if let Ok(text) = integrate::read_host_config(&hooks) {
+                    if text.contains("\"args\"") || text.contains("\"async\"") {
+                        issues.push(format!(
+                            "{prefix}{}: hooks still use args/async; regenerate with `devmap claude \
+                             plugin` (shell-form required for Cursor/Codex)",
+                            hooks.display()
+                        ));
+                    }
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(groups) = value
+                            .pointer("/hooks/SessionEnd")
+                            .and_then(|v| v.as_array())
+                        {
+                            for group in groups {
+                                if let Some(handlers) =
+                                    group.get("hooks").and_then(|v| v.as_array())
                                 {
-                                    if timeout > f64::from(claude::SESSION_END_MAX_TIMEOUT_SECS) {
-                                        issues.push(format!(
-                                            "{}: SessionEnd timeout {timeout} exceeds host budget \
-                                             (max {})",
-                                            hooks.display(),
-                                            claude::SESSION_END_MAX_TIMEOUT_SECS
-                                        ));
-                                    }
-                                }
-                                if let Some(command) =
-                                    handler.get("command").and_then(serde_json::Value::as_str)
-                                {
-                                    if let Some(why) = claude::command_word_defect(command) {
-                                        issues.push(format!(
-                                            "{}: hook command {:?} starts with an executable that \
-                                             {why}; use an absolute shell-form path",
-                                            hooks.display(),
-                                            command.trim()
-                                        ));
+                                    for handler in handlers {
+                                        if let Some(timeout) = handler
+                                            .get("timeout")
+                                            .and_then(serde_json::Value::as_f64)
+                                        {
+                                            if timeout
+                                                > f64::from(claude::SESSION_END_MAX_TIMEOUT_SECS)
+                                            {
+                                                issues.push(format!(
+                                                    "{prefix}{}: SessionEnd timeout {timeout} exceeds \
+                                                     host budget (max {})",
+                                                    hooks.display(),
+                                                    claude::SESSION_END_MAX_TIMEOUT_SECS
+                                                ));
+                                            }
+                                        }
+                                        if let Some(command) = handler
+                                            .get("command")
+                                            .and_then(serde_json::Value::as_str)
+                                        {
+                                            if let Some(why) = claude::command_word_defect(command)
+                                            {
+                                                issues.push(format!(
+                                                    "{prefix}{}: hook command {:?} starts with an \
+                                                     executable that {why}; use an absolute \
+                                                     shell-form path",
+                                                    hooks.display(),
+                                                    command.trim()
+                                                ));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1946,6 +2719,11 @@ fn plugin_health(home: &Path) -> PluginHealth {
         }
     }
 
+    PluginHealth { issues, cleanup }
+}
+
+fn codex_trust_issues(home: &Path) -> Vec<String> {
+    let mut issues = Vec::new();
     // Codex trust records naming a missing hooks.json.
     let codex_config = home.join(".codex").join("config.toml");
     if let Ok(text) = integrate::read_host_config(&codex_config) {
@@ -1965,219 +2743,11 @@ fn plugin_health(home: &Path) -> PluginHealth {
             }
         }
     }
-
-    PluginHealth { issues, cleanup }
+    issues
 }
-
-/// Parse `ps` elapsed time — `[[dd-]hh:]mm:ss` — into a duration.
-///
-/// In-process on purpose: the caller runs this once per matching line, and the
-/// previous spelling spawned `date` there instead. `None` for anything that is
-/// not that shape, which the caller skips rather than guessing at.
-///
-/// `cfg(unix)` because its only caller is `stale_server_warning`'s unix arm:
-/// there is no `ps` to parse on Windows, so compiling it there left dead code
-/// that `-D warnings` rejected. The tests below carry the same gate.
-#[cfg(unix)]
-fn parse_etime(text: &str) -> Option<std::time::Duration> {
-    let (days, rest) = match text.split_once('-') {
-        Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
-        None => (0, text),
-    };
-    let mut fields = [0u64; 3];
-    let mut count = 0usize;
-    for piece in rest.split(':') {
-        if count == 3 || piece.is_empty() {
-            return None;
-        }
-        fields[count] = piece.parse::<u64>().ok()?;
-        count += 1;
-    }
-    let (hours, minutes, seconds) = match count {
-        3 => (fields[0], fields[1], fields[2]),
-        2 => (0, fields[0], fields[1]),
-        _ => return None,
-    };
-    // `ps` never reports 60+ here; a value that does is a format this parser
-    // does not understand, and inventing a duration from it would silently
-    // mis-age a process.
-    if minutes > 59 || seconds > 59 {
-        return None;
-    }
-    Some(std::time::Duration::from_secs(
-        days * 86_400 + hours * 3_600 + minutes * 60 + seconds,
-    ))
-}
-
-/// Where the stale-server check looks for `ps`: the system's own directories,
-/// never the caller's PATH. `devmap paths` runs in the agent's environment,
-/// where a PATH entry can name a directory inside the repository, and a `ps`
-/// planted there would both run and choose the answer — an empty listing
-/// reads as "no stale servers".
-#[cfg(unix)]
-const PROCESS_INVENTORY_PATH: &str = "/bin:/usr/bin";
 
 pub(crate) fn stale_server_warning(root: &Path) -> Option<String> {
-    // A tail expression, not `return None`: on Windows this arm *is* the whole
-    // body, so the `return` was `clippy::needless_return` on the one platform
-    // that compiles it — and `-D warnings` failed the build there on a line no
-    // other target ever sees. `None` here means "not measured" rather than
-    // "nothing is stale"; the check reads `ps`, which Windows does not have.
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-        None
-    }
-    #[cfg(unix)]
-    {
-        let Ok(exe) = std::env::current_exe() else {
-            return None;
-        };
-        let Ok(meta) = std::fs::metadata(&exe) else {
-            return None;
-        };
-        let Ok(bin_mtime) = meta.modified() else {
-            return None;
-        };
-        stale_servers_along(root, PROCESS_INVENTORY_PATH, bin_mtime)
-    }
-}
-
-/// The stale-server reading with `ps` found along `path_var` by
-/// `dc_proc::resolve_outside`, which also refuses an empty or relative entry
-/// and a candidate inside `root`. A `ps` that cannot be found or is refused
-/// is a check that could not run, and says so.
-#[cfg(unix)]
-fn stale_servers_along(
-    root: &Path,
-    path_var: &str,
-    bin_mtime: std::time::SystemTime,
-) -> Option<String> {
-    let ps = match devmap_extract::subprocess::resolve_outside(
-        std::ffi::OsStr::new("ps"),
-        Some(std::ffi::OsStr::new(path_var)),
-        root,
-    ) {
-        Ok(ps) => ps,
-        Err(failure) => {
-            return Some(format!(
-                "stale-server check unavailable: process inventory could not be read: {failure}"
-            ))
-        }
-    };
-    let mut command = ps.command();
-    // `etime=` (elapsed), not `lstart=` (a local-time wall clock). Two
-    // reasons, both load-bearing:
-    //
-    // 1. `lstart` had to be turned into an instant, and that was done by
-    //    spawning `date -j -f ...` **once per matching line**. The line
-    //    count is the number of running DevMap MCP servers, which is
-    //    unbounded and grows with exactly the thing this tool is for:
-    //    measured 2026-09-12 on this machine, 67 matches meant 67 child
-    //    processes and 2.3-2.8 s inside a function whose own `ps` call is
-    //    budgeted at 500 ms. Each spawn was individually bounded and the
-    //    fan-out was not, so `devmap paths` got slower the more DevMap
-    //    sessions were open.
-    // 2. `date -j -f` is BSD-only. On Linux that child failed, and the
-    //    whole check returned "unavailable" — so it never worked in CI or
-    //    on any Linux host, and said so in a way nothing asserted.
-    //
-    // Elapsed time needs no timezone and no subprocess.
-    command.args(["-axo", "pid=,etime=,command="]);
-    // A deadline is a ceiling, not a cost: `run_bounded` returns the moment
-    // the child exits, so a wider bound is free in the common case and only
-    // widens the worst one.
-    //
-    // 500 ms was not a ceiling here, it was a coin flip. Measured
-    // 2026-09-12 on a developer machine running several agent sessions:
-    // `ps -axo` costs 0.40-0.52 s against 1,900 processes, so the check
-    // lost its own race about a third of the time on a release build and
-    // every time on a debug one — reporting "unavailable" while a genuinely
-    // stale MCP server went unmentioned. A check that usually cannot run is
-    // worse than no check, because its answer reads the same as a clean one
-    // to anything that only looks for a warning string.
-    //
-    // 4 s is ~8x the measured worst case, in the same spirit as the
-    // wall-clock budgets in verify.sh, which are set at ~2.5x measured and
-    // documented as catching a real regression rather than a busy machine.
-    let output =
-        match devmap_extract::subprocess::run_bounded(
-            &mut command,
-            devmap_extract::subprocess::Bounds {
-                deadline: std::time::Duration::from_secs(4),
-                stdout_cap: 4 * 1024 * 1024,
-                stderr_cap: 4096,
-            },
-        ) {
-            Ok(output) if !output.stdout_truncated && !output.stderr_truncated => output,
-            // Two different unavailabilities, and they were reported as one. A
-            // `ps` that never ran is not one that ran slowly; saying it "did not
-            // complete within its bounds" sends the reader looking for a slow
-            // machine.
-            Ok(_) => return Some(
-                "stale-server check unavailable: process inventory did not complete within its \
-                 time/output bounds"
-                    .into(),
-            ),
-            Err(failure) => {
-                return Some(format!(
-                "stale-server check unavailable: process inventory could not be read: {failure}"
-            ))
-            }
-        };
-    // The same conflation one line down from where it was just fixed: a `ps`
-    // that exited nonzero told the caller `None`, which is the answer a
-    // completed clean scan gives. Anything looking for a warning string read
-    // "no stale servers" out of a check that never produced a process list.
-    if !output.status.success() {
-        return Some(format!(
-            "stale-server check unavailable: process inventory exited with {}",
-            output
-                .status
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "a signal".to_string())
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    // No per-line child process here any more: `etime=` is elapsed time
-    // that `parse_etime` reads in process, where this used to ask `ps` for a
-    // local-time `lstart=` and then spawn a `date` per matching line to turn
-    // it into an instant. That fan-out was the cost worth bounding, and
-    // removing it beats capping it.
-    let mut stale = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.contains("devmap") || !line.contains("mcp") {
-            continue;
-        }
-        // `ps -axo pid=,etime=,command=` — `1-02:03:04`, `02:03:04`, `03:04`.
-        let mut parts = line.split_whitespace();
-        let Some(pid) = parts.next() else {
-            continue;
-        };
-        let Some(etime) = parts.next() else {
-            continue;
-        };
-        let Some(elapsed) = parse_etime(etime) else {
-            continue;
-        };
-        let Some(started_at) = std::time::SystemTime::now().checked_sub(elapsed) else {
-            continue;
-        };
-        if started_at < bin_mtime {
-            stale.push(pid.to_string());
-        }
-    }
-    if stale.is_empty() {
-        // Every line was examined, so an empty list is a real answer.
-        return None;
-    }
-    Some(format!(
-        "devmap mcp process(es) started before the installed binary's mtime: pid {}; \
-         restart hosts so they pick up the current binary",
-        stale.join(", ")
-    ))
+    crate::process_inspect::stale_server_warning(root)
 }
 
 #[cfg(test)]
@@ -2186,53 +2756,96 @@ mod tests {
     #[cfg(unix)]
     use std::time::Instant;
 
-    /// `ps` elapsed time, in the three shapes it actually prints.
-    ///
-    /// This replaced a `date` subprocess spawned once per matching line, so it
-    /// is now the only thing standing between a process's age and a wrong
-    /// stale-server verdict.
     #[test]
-    #[cfg(unix)]
-    fn etime_parses_every_shape_ps_prints() {
-        use std::time::Duration;
-        assert_eq!(parse_etime("03:04"), Some(Duration::from_secs(184)));
-        assert_eq!(parse_etime("02:03:04"), Some(Duration::from_secs(7384)));
-        assert_eq!(parse_etime("1-02:03:04"), Some(Duration::from_secs(93_784)));
-        assert_eq!(
-            parse_etime("10-00:00:00"),
-            Some(Duration::from_secs(864_000))
-        );
-        assert_eq!(parse_etime("00:00"), Some(Duration::ZERO));
+    fn path_binary_candidates_matches_devmap_exe_on_windows() {
+        let dir = Path::new("/tools/bin");
+        let win = path_binary_candidates(dir, "devmap", true);
+        assert_eq!(win, vec![dir.join("devmap.exe"), dir.join("devmap")]);
+        let already_exe = path_binary_candidates(dir, "devmap.exe", true);
+        assert_eq!(already_exe, vec![dir.join("devmap.exe")]);
+        let unix = path_binary_candidates(dir, "devmap", false);
+        assert_eq!(unix, vec![dir.join("devmap")]);
     }
 
-    /// Anything that is not that shape yields `None`, never a guessed age.
-    ///
-    /// The caller skips a `None` line. Returning some plausible duration for
-    /// unparseable input would silently mis-age a process and could report a
-    /// live MCP server as stale — or hide one that is.
     #[test]
-    #[cfg(unix)]
-    fn etime_refuses_what_it_does_not_understand() {
-        for bad in [
-            "",
-            ":",
-            "::",
-            "1:2:3:4",
-            "abc",
-            "-",
-            "1-",
-            "-01:02",
-            "01:60",
-            "60:00",
-            "1--02:03:04",
-            "0x10:00",
-            "01:02:",
-            ":01:02",
-            " 01:02",
-            "99999999999999999999:00",
-        ] {
-            assert_eq!(parse_etime(bad), None, "parse_etime({bad:?}) must refuse");
-        }
+    fn user_home_falls_back_to_userprofile_when_home_unset_or_empty() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            resolve_home_from_vars(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("C:\\Users\\alice"))
+            ),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            resolve_home_from_vars(None, Some(OsStr::new("C:\\Users\\alice"))),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            resolve_home_from_vars(Some(OsStr::new("")), Some(OsStr::new("C:\\Users\\alice"))),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(resolve_home_from_vars(None, None), None);
+    }
+
+    #[test]
+    fn reads_claude_json_per_project_mcp_servers() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-claude-projects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = base.join(".claude.json");
+        std::fs::write(
+            &cfg,
+            r#"{
+                "mcpServers": {
+                    "devmap": { "command": "/opt/global/devmap", "args": ["mcp"] }
+                },
+                "projects": {
+                    "/work/repo-a": {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/repo-a/devmap", "args": ["mcp"] },
+                            "devcouncil": { "command": "/opt/repo-a/devcouncil", "args": ["mcp"] }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let site = McpConfigSite {
+            label: "~/.claude.json".to_string(),
+            path: cfg,
+            format: McpConfigFormat::JsonMcpServers,
+            host: Some(McpHost::ClaudeCode("claude-code".to_string())),
+            plugin: false,
+            claude_project_mcp: false,
+            profile_disables_embedded_devmap: false,
+            project_scoped: false,
+        };
+
+        let devmap_cmds = read_server_commands_from_site(&site, "devmap");
+        assert_eq!(
+            devmap_cmds,
+            vec![
+                (
+                    "~/.claude.json".to_string(),
+                    "/opt/global/devmap".to_string()
+                ),
+                (
+                    "~/.claude.json [project: /work/repo-a]".to_string(),
+                    "/opt/repo-a/devmap".to_string()
+                ),
+            ]
+        );
+        let devcouncil_cmds = read_server_commands_from_site(&site, "devcouncil");
+        assert_eq!(
+            devcouncil_cmds,
+            vec![(
+                "~/.claude.json [project: /work/repo-a]".to_string(),
+                "/opt/repo-a/devcouncil".to_string()
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2367,145 +2980,6 @@ mod tests {
         );
     }
 
-    /// A scratch repository root and, beside it, a directory holding a `ps`
-    /// stand-in with `script` (none when empty). The stand-in is found by
-    /// passing that directory as the search path, never through PATH: the
-    /// check does not read PATH any more.
-    #[cfg(unix)]
-    fn ps_fixture(label: &str, script: &str) -> (PathBuf, PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "devmap-ps-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let root = base.join("repo");
-        let bin = base.join("system-bin");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-        if !script.is_empty() {
-            let ps = bin.join("ps");
-            std::fs::write(&ps, script).unwrap();
-            std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        (base, root, bin)
-    }
-
-    /// A stale-server check that could not run must not answer like one that
-    /// ran and found nothing: a `ps` that exits nonzero, or that is not there,
-    /// is reported as unavailable with its reason, never as `None`.
-    #[cfg(unix)]
-    #[test]
-    fn a_stale_server_check_that_could_not_run_says_so() {
-        for (label, script, expected) in [
-            (
-                "nonzero exit",
-                "#!/bin/sh\necho 'ps: unsupported option' >&2\nexit 1\n",
-                "exited with 1",
-            ),
-            ("not found", "", "could not be read"),
-        ] {
-            let (base, root, bin) = ps_fixture("fail", script);
-            let warning =
-                stale_servers_along(&root, bin.to_str().unwrap(), std::time::SystemTime::now());
-            std::fs::remove_dir_all(&base).unwrap();
-            let warning =
-                warning.unwrap_or_else(|| panic!("{label}: a check that did not run read clean"));
-            assert!(
-                warning.contains("unavailable"),
-                "{label}: a check that did not run must say so: {warning}"
-            );
-            assert!(
-                warning.contains(expected),
-                "{label}: the reason must name what happened: {warning}"
-            );
-        }
-    }
-
-    /// A process list long enough to have been a fan-out problem is now just
-    /// lines: all three hundred rows are examined and named.
-    #[cfg(unix)]
-    #[test]
-    fn a_long_process_list_is_examined_whole() {
-        // `etime` of 99 days, so every row predates the binary mtime given.
-        let (base, root, bin) = ps_fixture(
-            "long",
-            "#!/bin/sh\ni=0\nwhile [ $i -lt 300 ]; do\n  echo \"$((1000+i)) 99-00:00:01 /usr/local/bin/devmap mcp\"\n  i=$((i+1))\ndone\n",
-        );
-        let warning =
-            stale_servers_along(&root, bin.to_str().unwrap(), std::time::SystemTime::now());
-        std::fs::remove_dir_all(&base).unwrap();
-        let warning = warning.expect("expected a stale-server reading");
-        assert!(
-            warning.contains("started before the installed binary's mtime"),
-            "{warning}"
-        );
-        assert!(
-            !warning.contains("capped") && !warning.contains("incomplete"),
-            "nothing caps this scan any more: {warning}"
-        );
-        assert!(
-            warning.contains("1000"),
-            "the pids must be listed: {warning}"
-        );
-        assert!(
-            warning.contains("1299"),
-            "the last pid must be listed: {warning}"
-        );
-    }
-
-    /// The search path the check is given is held to `resolve_outside`'s
-    /// rules: a `ps` inside the repository, or behind a relative entry, is
-    /// refused and never run, and the check says it could not run.
-    #[cfg(unix)]
-    #[test]
-    fn a_ps_inside_the_repository_is_refused_not_run() {
-        let (base, root, _) = ps_fixture("inside", "");
-        let marker = base.join("planted-ps-ran");
-        let planted_dir = root.join("tools").join("bin");
-        std::fs::create_dir_all(&planted_dir).unwrap();
-        let planted = planted_dir.join("ps");
-        std::fs::write(&planted, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let inside = stale_servers_along(
-            &root,
-            planted_dir.to_str().unwrap(),
-            std::time::SystemTime::now(),
-        );
-        let relative = stale_servers_along(&root, "tools/bin", std::time::SystemTime::now());
-        let ran = marker.exists();
-        std::fs::remove_dir_all(&base).unwrap();
-        assert!(!ran, "a ps inside the repository ran");
-        for (label, warning) in [("inside", inside), ("relative", relative)] {
-            let warning = warning.unwrap_or_else(|| panic!("{label}: a refused ps read clean"));
-            assert!(
-                warning.contains("unavailable") && warning.contains("could not be read"),
-                "{label}: {warning}"
-            );
-        }
-    }
-
-    /// The system search path is fixed, so the check finds a real `ps` with
-    /// nothing from the caller's environment.
-    #[cfg(unix)]
-    #[test]
-    fn the_system_ps_is_found_without_path() {
-        let (base, root, _) = ps_fixture("system", "");
-        let found = devmap_extract::subprocess::resolve_outside(
-            std::ffi::OsStr::new("ps"),
-            Some(std::ffi::OsStr::new(PROCESS_INVENTORY_PATH)),
-            &root,
-        );
-        std::fs::remove_dir_all(&base).unwrap();
-        let found =
-            found.unwrap_or_else(|failure| panic!("no ps in {PROCESS_INVENTORY_PATH}: {failure}"));
-        assert!(found.path().is_absolute(), "{}", found.path().display());
-    }
-
     #[test]
     fn dirty_flag_fails_closed_on_anything_but_clean() {
         assert_eq!(dirty_flag("0"), (false, "clean"));
@@ -2614,6 +3088,83 @@ mod tests {
             None,
             "settings.json env WAYLODE_MCP_NO_DEVMAP=1 should suppress embedded duplicate: {inv_after}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_opencode_spawn_sync_handles_literals_and_fails_closed() {
+        let valid_double = r#"
+// spawnSync("ignored-in-comment")
+/* spawnSync("ignored-in-block-comment") */
+import { spawnSync } from "node:child_process";
+export const Hook = async () => ({
+  "tool.execute.after": async () => {
+    spawnSync("/usr/local/bin/devmap", ["--root", projectRoot, "hook", "post-tool-use"]);
+  },
+});
+"#;
+        assert_eq!(
+            extract_opencode_spawn_sync_executables(valid_double).unwrap(),
+            vec!["/usr/local/bin/devmap"]
+        );
+
+        let valid_single = r#"child_process.spawnSync('./devmap', ['hook']);"#;
+        assert_eq!(
+            extract_opencode_spawn_sync_executables(valid_single).unwrap(),
+            vec!["./devmap"]
+        );
+
+        assert!(extract_opencode_spawn_sync_executables("// no call here").is_err());
+        assert!(extract_opencode_spawn_sync_executables("spawnSync(cmd, [])").is_err());
+        assert!(extract_opencode_spawn_sync_executables("spawnSync(`${dir}/devmap`, [])").is_err());
+        assert!(extract_opencode_spawn_sync_executables("spawnSync(\"unterminated").is_err());
+    }
+
+    #[test]
+    fn host_mcp_config_sites_covers_every_integrate_host_including_warp() {
+        let root = Path::new("/tmp/project-root");
+        let sites = host_mcp_config_sites(None, root);
+        let warp_site = sites
+            .iter()
+            .find(|s| s.host == Some(McpHost::Warp))
+            .expect("Warp project site must be present");
+        assert_eq!(warp_site.format, McpConfigFormat::JsonBareMap);
+        assert_eq!(
+            warp_site.path,
+            root.join(".devcouncil/integrations/warp-mcp.json")
+        );
+        for &host in integrate::Host::all() {
+            let expected = McpHost::from_integrate_host(host);
+            assert!(
+                sites.iter().any(|s| s.host.as_ref() == Some(&expected)),
+                "missing project site for host {:?}",
+                host
+            );
+        }
+    }
+
+    #[test]
+    fn windows_path_detection_finds_devmap_exe() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-win-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let exe_a = dir_a.join("devmap.exe");
+        let bin_b = dir_b.join("devmap");
+        std::fs::write(&exe_a, b"fake exe").unwrap();
+        std::fs::write(&bin_b, b"fake posix").unwrap();
+
+        let win_found = resolve_devmap_in_path_dirs([dir_a.clone(), dir_b.clone()], true);
+        assert_eq!(win_found.len(), 2, "win_found = {win_found:?}");
+        assert_eq!(win_found[0], exe_a.canonicalize().unwrap());
+
+        let posix_found = resolve_devmap_in_path_dirs([dir_a, dir_b], false);
+        assert_eq!(posix_found.len(), 1, "posix_found = {posix_found:?}");
+        assert_eq!(posix_found[0], bin_b.canonicalize().unwrap());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

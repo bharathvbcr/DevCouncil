@@ -17,7 +17,7 @@ pub fn dispatch_ambiguous_sites(resolution: &mut ResolutionResult) -> usize {
         .unresolved
         .iter()
         .enumerate()
-        .filter_map(|(index, row)| match &row.resolution {
+        .filter_map(|(index, row)| match row.resolution.as_ref() {
             Resolution::AmbiguousGlobal { candidates, .. } => Some((
                 index,
                 Resolution::LanguageServerDispatch {

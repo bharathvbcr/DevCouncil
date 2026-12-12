@@ -101,7 +101,7 @@ fn extract(path: &str, lang: &str, source: &str) -> Extracted {
             _ => scala::extract_scala_call(node, source, path, &mut calls, &mut references),
         }
         for index in (0..node.child_count()).rev() {
-            if let Some(child) = node.child(index) {
+            if let Some(child) = u32::try_from(index).ok().and_then(|i| node.child(i)) {
                 worklist.push(child);
             }
         }

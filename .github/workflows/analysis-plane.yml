@@ -26,6 +26,9 @@ on:
       # policy's contract tests read these, including the CHECKSUMS check
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
+      - "protocols/dcverify/**"
+      - "protocols/schema-versions/**"
+      - "scripts/gen-dcverify-wire.mjs"
       - ".github/workflows/analysis-plane.yml"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
@@ -37,6 +40,9 @@ on:
       # policy's contract tests read these, including the CHECKSUMS check
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
+      - "protocols/dcverify/**"
+      - "protocols/schema-versions/**"
+      - "scripts/gen-dcverify-wire.mjs"
       - ".github/workflows/analysis-plane.yml"
       - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
@@ -76,7 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Another cache entry per branch is cost with no reader.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -87,7 +93,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence --all-targets -- -D warnings
+        run: cargo clippy --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence -p dc-parity --all-targets -- -D warnings
 
       # dc-store compiles SQLite from source (rusqlite "bundled"), so a failure
       # here is a C toolchain or portability problem rather than a test problem.
@@ -102,7 +108,24 @@ jobs:
       # dc-verify's stub detection links the Rust, Go, Python and TypeScript
       # grammars unconditionally.
       - name: Build
-        run: cargo build --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence --all-targets
+        run: cargo build --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence -p dc-parity --all-targets
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "20"
+
+      - name: Verify dcverify wire bindings and live schema
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/gen-dcverify-wire.mjs --check
+          bin="rust/target/debug/dcverify"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            bin="rust/target/debug/dcverify.exe"
+          fi
+          node scripts/gen-dcverify-wire.mjs --validate-live "$bin"
 
       # dc-verify's json_contract runs the host's `--json` commands as real
       # processes and fails if it cannot find the binary. The module's only
@@ -119,7 +142,18 @@ jobs:
         run: go build -o bin/ ./cmd/devcouncil
 
       - name: Test
-        run: cargo test --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence --no-fail-fast
+        run: cargo test --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-verify -p dc-evidence -p dc-parity --no-fail-fast
+
+      - name: Schema parity (dc-parity)
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
+          "target/debug/dc-parity$suffix" --json --devcouncil .. \
+            --dcstore-bin "target/debug/dcstore$suffix" \
+            --dcverify-bin "target/debug/dcverify$suffix" \
+            --dcgrep-bin "target/debug/dcgrep$suffix"
 
   go:
     name: clients (${{ matrix.os }})
@@ -138,7 +172,7 @@ jobs:
           go-version-file: backend/go_orchestrator/go.mod
           cache-dependency-path: backend/go_orchestrator/go.mod
       - uses: ./.github/actions/setup-rust
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Another cache entry per branch is cost with no reader.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -202,6 +236,10 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "gofmt would rewrite:"; echo "$unformatted"; exit 1
           fi
+
+      - name: Check dcgrep wire types freshness
+        working-directory: backend/go_orchestrator
+        run: go run ./dc/dcgrep/gen --check
 
       - name: Set up Gusset
         uses: ./.github/actions/setup-gusset
@@ -348,7 +386,7 @@ jobs:
           go-version-file: backend/go_orchestrator/go.mod
           cache-dependency-path: backend/go_orchestrator/go.mod
       - uses: ./.github/actions/setup-rust
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Another cache entry per branch is cost with no reader.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -387,7 +425,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: rust/Cargo.toml
           command: check advisories

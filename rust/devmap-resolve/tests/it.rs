@@ -100,6 +100,8 @@ mod go_unexported_selector;
 #[cfg(feature = "parse")]
 mod go_var_declared_type;
 #[cfg(feature = "parse")]
+mod heritage_resolution;
+#[cfg(feature = "parse")]
 mod host_global_objects;
 #[cfg(feature = "parse")]
 mod implicit_receiver_dispatch;
@@ -109,6 +111,8 @@ mod implicit_receiver_reference;
 mod import_paths_resolve_to_real_files;
 #[cfg(feature = "parse")]
 mod imports_stay_in_the_named_tree;
+#[cfg(feature = "parse")]
+mod interface_dispatch_and_receiver_chains;
 #[cfg(feature = "parse")]
 mod java_records_and_enum_members;
 #[cfg(feature = "parse")]
@@ -130,9 +134,13 @@ mod namespace_over_a_barrel;
 #[cfg(feature = "parse")]
 mod non_swift_edge_compare;
 #[cfg(feature = "parse")]
+mod oo_virtual_dispatch_and_cross_file_fields;
+#[cfg(feature = "parse")]
 mod overload_self_edges;
 #[cfg(feature = "parse")]
 mod parallel_determinism;
+#[cfg(feature = "parse")]
+mod php_namespace_routing;
 #[cfg(feature = "parse")]
 mod primary_languages;
 #[cfg(feature = "parse")]
@@ -217,13 +225,19 @@ mod rust_qualified_path_calls;
 #[cfg(feature = "parse")]
 mod rust_qualified_super_calls;
 #[cfg(feature = "parse")]
+mod rust_resolver_guards;
+#[cfg(feature = "parse")]
 mod rust_same_file_typed_receiver;
+#[cfg(feature = "parse")]
+mod rust_scope_manifest_generic;
 #[cfg(feature = "parse")]
 mod rust_self_type;
 #[cfg(feature = "parse")]
 mod rust_trait_dispatch;
 #[cfg(feature = "parse")]
 mod rust_type_paths;
+#[cfg(feature = "parse")]
+mod rust_type_route;
 #[cfg(feature = "parse")]
 mod same_file_type_position;
 #[cfg(feature = "parse")]
@@ -250,6 +264,8 @@ mod swift_resolver_residue_attack;
 mod swift_resolver_residue_attack2;
 #[cfg(feature = "parse")]
 mod test_phase3_hardening;
+#[cfg(feature = "parse")]
+mod ts_js_extraction_resolution;
 #[cfg(feature = "parse")]
 mod ts_module_scoped_types;
 #[cfg(feature = "parse")]

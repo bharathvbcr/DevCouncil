@@ -299,13 +299,13 @@ fn a_schema_14_profile_with_a_task_and_a_ci_signal_upgrades_to_17_after_a_backup
 
     let reply = call(&store, "store.upgrade", "{}");
     assert_eq!(field(&store, &reply, "$.item.from"), "14", "{reply}");
-    assert_eq!(field(&store, &reply, "$.item.to"), "17", "{reply}");
+    assert_eq!(field(&store, &reply, "$.item.to"), "18", "{reply}");
     assert_eq!(field(&store, &reply, "$.item.upgraded"), "1", "{reply}");
     assert!(
         field(&store, &reply, "$.item.backup").ends_with(".pre-schema-14.bak"),
         "{reply}"
     );
-    assert_eq!(version(&path), 17);
+    assert_eq!(version(&path), 18);
     assert_eq!(version(&path), dc_store::workbench::WORKBENCH_SCHEMA);
 
     // The backup is the whole profile at the old version, data included.
@@ -351,8 +351,8 @@ fn a_schema_17_profile_is_current_and_a_newer_one_is_refused_as_unsupported() {
     assert_eq!(err.code, "schema_upgrade_required");
     let reply = call(&store, "store.upgrade", "{}");
     assert_eq!(field(&store, &reply, "$.item.from"), "16", "{reply}");
-    assert_eq!(field(&store, &reply, "$.item.to"), "17", "{reply}");
-    assert_eq!(version(&path), 17);
+    assert_eq!(field(&store, &reply, "$.item.to"), "18", "{reply}");
+    assert_eq!(version(&path), 18);
     let queue_tables: i64 = store
         .connection()
         .query_row(
@@ -369,12 +369,12 @@ fn a_schema_17_profile_is_current_and_a_newer_one_is_refused_as_unsupported() {
     let page = call(&store, "attention.list", "{}");
     assert_eq!(field(&store, &page, "$.total"), "2", "{page}");
     put_workspace(&store, "five").unwrap();
-    assert_eq!(version(&path), 17);
+    assert_eq!(version(&path), 18);
     drop(store);
 
     // One schema ahead of this build: an older host must not touch it, and a
     // host cannot upgrade down.
-    set_version(&path, 18);
+    set_version(&path, 19);
     let store = Store::open(&path).unwrap();
     for result in [
         store.workbench_request("attention.list", "{}"),
@@ -383,12 +383,12 @@ fn a_schema_17_profile_is_current_and_a_newer_one_is_refused_as_unsupported() {
     ] {
         assert_eq!(result.unwrap_err().code, "schema_unsupported");
     }
-    assert_eq!(version(&path), 18, "a newer profile was rewritten");
+    assert_eq!(version(&path), 19, "a newer profile was rewritten");
     let backups = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().contains(".bak"))
-        .filter(|e| e.file_name().to_string_lossy().contains("pre-schema-17"))
+        .filter(|e| e.file_name().to_string_lossy().contains("pre-schema-18"))
         .count();
     assert_eq!(backups, 0, "a refused profile was backed up");
 }

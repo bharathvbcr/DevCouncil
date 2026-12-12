@@ -163,9 +163,18 @@ fn the_read_arms_never_run_git_log_and_export_still_does() {
         &export[..export.len().min(200)]
     );
     let calls = git_log_calls(&log);
-    assert_eq!(
-        calls.len(),
-        1,
-        "export writes the churn panel and must reach Git exactly once: {calls:?}"
+    assert!(
+        calls.is_empty(),
+        "streaming export reads directly from the store and must not run git log: {calls:?}"
+    );
+
+    // Prove the git trace was enabled: `manifest` writes `code_graph.json` with
+    // the churn panel, so forcing it reaches `git log`.
+    let _ = std::fs::remove_file(&log);
+    let _ = run(&db, &root, &log, &["manifest", "--force", &root_s]);
+    let calls = git_log_calls(&log);
+    assert!(
+        !calls.is_empty(),
+        "manifest writes the churn panel and must reach Git: {calls:?}"
     );
 }

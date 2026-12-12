@@ -64,7 +64,7 @@ func fakeDCVerify(t *testing.T, jsonReply string) *dcverify.Client {
 	return c
 }
 
-const cleanDCVerifyJSON = `{"ok":true,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
+const cleanDCVerifyJSON = `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
 
 func TestCollectRangeStateDetectsGitattributesDiffSuppression(t *testing.T) {
 	dir, git := initTestRepo(t)
@@ -199,9 +199,9 @@ for arg in "$@"; do
   esac
 done
 if [ "$saw_planned" -eq 1 ]; then
-  printf '%s\n' '{"ok":true,"files":1,"in_scope":["config.env"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"config.env","line":1,"evidence":"AWS_ACCESS_KEY_ID=[REDACTED]","message":"credential detected"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["config.env"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
+  printf '%s\n' '{"ok":true,"schema_version":2,"files":1,"in_scope":["config.env"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"config.env","line":1,"evidence":"AWS_ACCESS_KEY_ID=[REDACTED]","message":"credential detected"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["config.env"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
 else
-  printf '%s\n' '{"ok":true,"files":1,"in_scope":[],"orphans":["config.env"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["config.env"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
+  printf '%s\n' '{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["config.env"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["config.env"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
 fi
 `
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
@@ -224,8 +224,9 @@ fi
 }
 
 func TestRunRangePassAndAllowStubCounting(t *testing.T) {
-	reply := `{"ok":true,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[{"gate":"stub_allowed","severity":"advisory","strength":"derived","path":"app.go","line":4,"evidence":"// allow-stub: tracked in #1","message":"declared stub"}],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
-	res := RunRange(context.Background(), RangeInput{
+	reply := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[{"gate":"stub_allowed","severity":"advisory","strength":"derived","path":"app.go","line":4,"evidence":"// allow-stub: tracked in #1","message":"declared stub"}],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
+	// In enforce mode, an inline allow-stub without a signed out-of-band waiver blocks.
+	enforced := RunRange(context.Background(), RangeInput{
 		GateMode: "enforce",
 		BaseSHA:  strings.Repeat("a", 40),
 		HeadSHA:  strings.Repeat("b", 40),
@@ -235,11 +236,28 @@ func TestRunRangePassAndAllowStubCounting(t *testing.T) {
 		},
 		Rigor: fakeDCVerify(t, reply),
 	})
-	if res.Status != "verified" || !res.Passed {
-		t.Fatalf("status=%q passed=%t degraded=%+v", res.Status, res.Passed, res.Degraded)
+	if enforced.Status != "blocked" || enforced.Passed {
+		t.Fatalf("enforce without signed waiver: status=%q passed=%t, want blocked", enforced.Status, enforced.Passed)
 	}
-	if res.StubAllowedCount != 1 || len(res.StubAllowed) != 1 {
-		t.Fatalf("StubAllowedCount=%d len=%d, want 1", res.StubAllowedCount, len(res.StubAllowed))
+	if enforced.StubAllowedCount != 1 || len(enforced.StubAllowed) != 1 {
+		t.Fatalf("StubAllowedCount=%d len=%d, want 1", enforced.StubAllowedCount, len(enforced.StubAllowed))
+	}
+	// In advisory mode, inline allow-stub remains non-blocking and counted.
+	advisory := RunRange(context.Background(), RangeInput{
+		GateMode: "advisory",
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+		State: RangeState{
+			Changed: []string{"app.go"},
+			Diff:    "diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1 +1 @@\n+// allow-stub: tracked\n",
+		},
+		Rigor: fakeDCVerify(t, reply),
+	})
+	if advisory.Status != "verified" || !advisory.Passed {
+		t.Fatalf("advisory: status=%q passed=%t degraded=%+v", advisory.Status, advisory.Passed, advisory.Degraded)
+	}
+	if advisory.StubAllowedCount != 1 || len(advisory.StubAllowed) != 1 {
+		t.Fatalf("StubAllowedCount=%d len=%d, want 1", advisory.StubAllowedCount, len(advisory.StubAllowed))
 	}
 }
 
@@ -290,7 +308,7 @@ func TestRunRangeFailClosedOnMissingOrBrokenDCVerify(t *testing.T) {
 }
 
 func TestRunRangeAdvisoryStillBlocksHardSafetyGaps(t *testing.T) {
-	secretReply := `{"ok":true,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"app.go","line":2,"evidence":"token = [REDACTED]","message":"credential detected"}],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":1,"substantive_lines":1}]}}`
+	secretReply := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"app.go","line":2,"evidence":"token = [REDACTED]","message":"credential detected"}],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":1,"substantive_lines":1}]}}`
 	res := RunRange(context.Background(), RangeInput{
 		GateMode: "advisory",
 		BaseSHA:  strings.Repeat("a", 40),
@@ -351,8 +369,8 @@ func TestRunRangeDegradedCases(t *testing.T) {
 		t.Fatalf("moved gitlink: status=%q passed=%t degraded=%+v", res.Status, res.Passed, res.Degraded)
 	}
 
-	// 3. StubASTDegraded + binary scan skipped -> degraded.
-	degradedReply := `{"ok":true,"files":2,"in_scope":[],"orphans":["app.go","blob.bin"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":["blob.bin"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":["app.go: parse error","blob.bin: secret scan skipped (binary file not read: too large)"],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":1,"substantive_lines":1}]}}`
+	// 3. StubASTDegraded + binary_scan_degraded -> degraded.
+	degradedReply := `{"ok":true,"schema_version":2,"files":2,"in_scope":[],"orphans":["app.go","blob.bin"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":["blob.bin"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":["app.go: parse error"],"binary_scan_degraded":[{"path":"blob.bin","reason":"too large"}],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":1,"substantive_lines":1}]}}`
 	res = RunRange(context.Background(), RangeInput{
 		GateMode: "enforce",
 		BaseSHA:  base,
@@ -365,7 +383,7 @@ func TestRunRangeDegradedCases(t *testing.T) {
 	}
 
 	// 4. Language with no stub AST checks (stub_ast_parsed_files == 0, no stub_ast_degraded): NOT degraded!
-	noASTReply := `{"ok":true,"files":1,"in_scope":[],"orphans":["README.md"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["README.md"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"README.md","added_lines":1,"substantive_lines":1}]}}`
+	noASTReply := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["README.md"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["README.md"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"README.md","added_lines":1,"substantive_lines":1}]}}`
 	res = RunRange(context.Background(), RangeInput{
 		GateMode: "enforce",
 		BaseSHA:  base,

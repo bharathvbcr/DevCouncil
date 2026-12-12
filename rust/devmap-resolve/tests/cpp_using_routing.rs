@@ -78,7 +78,7 @@ fn external_using_declaration_blocks_unique_global_ks2_cpp4_repro() {
             module: "ext::trimx".to_string()
         }
     );
-    match &rows[0].resolution {
+    match rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("using-declaration") && reason.contains("ext"),
@@ -203,7 +203,7 @@ fn external_using_directive_blocks_unique_global_with_explicit_reason() {
             module: "ext".to_string()
         }
     );
-    match &rows[0].resolution {
+    match rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("using-directive")
@@ -236,7 +236,7 @@ fn external_using_directive_competing_with_in_repo_abstains_ambiguous() {
     let rows_c6 = unresolved_from(&res_c6, "repo/c6.cpp", "trimx");
     assert_eq!(rows_c6.len(), 1);
     assert_eq!(rows_c6[0].class, UnresolvedClass::Unresolved);
-    match &rows_c6[0].resolution {
+    match rows_c6[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("ambiguous") && reason.contains("ext"),
@@ -292,7 +292,7 @@ fn in_repo_using_directive_resolves_unique_and_abstains_on_ambiguity() {
     let rows = unresolved_from(&res_ambig, "repo/ambig.cpp", "compute");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].class, UnresolvedClass::Unresolved);
-    match &rows[0].resolution {
+    match rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("ambiguous"),
@@ -336,7 +336,7 @@ fn namespace_alias_expands_in_repo_and_abstains_external() {
             module: "ext::sub::f".to_string()
         }
     );
-    match &ext_rows[0].resolution {
+    match ext_rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("namespace alias") && reason.contains("ext::sub"),
@@ -442,7 +442,7 @@ fn pre_m2_payload_without_cpp_using_extracted_fails_closed() {
     );
     let rows = unresolved_from(&result, "repo/app.cpp", "trimx");
     assert_eq!(rows.len(), 1, "expected 1 pre-M2 ledger row: {rows:?}");
-    match &rows[0].resolution {
+    match rows[0].resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             assert!(
                 reason.contains("pre-M2") && reason.contains("unmodelled"),
@@ -915,7 +915,7 @@ fn global_candidates_collapses_cstyle_header_plus_unique_impl_and_keeps_ambiguit
     assert_eq!(two_cpp_rows.len(), 1);
     assert!(
         matches!(
-            two_cpp_rows[0].resolution,
+            two_cpp_rows[0].resolution.as_ref(),
             Resolution::AmbiguousGlobal { .. }
         ),
         "expected AmbiguousGlobal for 2 .cpp defs, got {:?}",
@@ -939,7 +939,7 @@ fn global_candidates_collapses_cstyle_header_plus_unique_impl_and_keeps_ambiguit
     assert_eq!(two_hdr_rows.len(), 1);
     assert!(
         matches!(
-            two_hdr_rows[0].resolution,
+            two_hdr_rows[0].resolution.as_ref(),
             Resolution::AmbiguousGlobal { .. }
         ),
         "expected AmbiguousGlobal for 2 headers only, got {:?}",
@@ -962,7 +962,10 @@ fn global_candidates_collapses_cstyle_header_plus_unique_impl_and_keeps_ambiguit
     let mix_rows = unresolved_from(&mix_res, "app/caller.cpp", "mix_op");
     assert_eq!(mix_rows.len(), 1);
     assert!(
-        matches!(mix_rows[0].resolution, Resolution::AmbiguousGlobal { .. }),
+        matches!(
+            mix_rows[0].resolution.as_ref(),
+            Resolution::AmbiguousGlobal { .. }
+        ),
         "expected AmbiguousGlobal for mixed kinds, got {:?}",
         mix_rows[0].resolution
     );

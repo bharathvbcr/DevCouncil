@@ -86,8 +86,11 @@ func siblingGitUnjudged(args []shellWord) string {
 	sub, rest := args[at].text, args[at+1:]
 	switch sub {
 	case "commit":
-		if parseOptArgs(rest, "mCcF", "message", "file", "author", "date", "reuse-message", "reedit-message", "fixup", "squash", "template", "cleanup", "trailer").has("--amend") {
-			return siblingGitRefusal(sub+" --amend", "rewrites a commit")
+		p := parseOptArgs(rest, "mCcF", "message", "file", "author", "date", "reuse-message", "reedit-message", "fixup", "squash", "template", "cleanup", "trailer")
+		for opt := range p.opts {
+			if len(opt) >= len("--am") && strings.HasPrefix("--amend", opt) {
+				return siblingGitRefusal(sub+" --amend", "rewrites a commit")
+			}
 		}
 		return ""
 	case "branch":

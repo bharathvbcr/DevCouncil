@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::commands::routes::{repo_root_for, report_scan, scan_budget};
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{emit_recovery_json, emit_store_answer, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "ApiImpact")]
@@ -25,10 +25,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_file_bytes,
     } = args;
     let store = open_for_read(cli)?.require_plain()?;
-    let graph = devmap_query::graph_core_for_store(&store)?;
     let budget = scan_budget(*max_files, *max_file_bytes);
     let root = repo_root_for(&store, path)?;
-    let impact = devmap_query::api_routes::api_impact(&root, &graph, &budget, route);
+    let impact = devmap_query::api_routes::api_impact_from_store(&root, &store, &budget, route)?;
     if cli.json {
         emit_store_answer(cli, &store, impact)?;
     } else {
@@ -43,6 +42,7 @@ fn report_api_impact(impact: &serde_json::Value) {
             "No route matched {:?}.",
             impact["route"].as_str().unwrap_or("")
         );
+        emit_recovery_json(&impact["recovery"]);
         report_scan(impact);
         return;
     }

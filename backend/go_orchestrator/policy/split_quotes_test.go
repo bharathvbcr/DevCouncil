@@ -392,6 +392,37 @@ func TestSplitterAndScannersShareOneQuoteReading(t *testing.T) {
 	}
 }
 
+// TestSplitCommandChainTracksSubstitutionsInsideDoubleQuotes pins that quotes
+// inside $(...) or $((...)) within a double-quoted string do not toggle the
+// outer double-quote state and swallow trailing commands.
+func TestSplitCommandChainTracksSubstitutionsInsideDoubleQuotes(t *testing.T) {
+	gate := CommandGate{GlobalAllowedCommands: []string{"echo *", "echo"}, HardRules: true}
+	task := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"echo *"}}
+
+	for _, cmd := range []string{
+		`echo "$(echo '"')"; mkdir OWNED`,
+		`echo "$(echo "hi")"; mkdir OWNED`,
+		`echo "$(echo "\")")"; mkdir OWNED`,
+		`echo "$(echo "$(echo '"')")"; mkdir OWNED`,
+		`echo "$(( $(echo '"')0 ))"; mkdir OWNED`,
+		`echo "$(echo hi)"; echo ok && mkdir OWNED`,
+	} {
+		parts := SplitCommandChain(cmd)
+		if len(parts) < 2 {
+			t.Errorf("SplitCommandChain(%q) = %q, want >= 2 parts", cmd, parts)
+		}
+		if d := gate.EvaluateCommand(cmd, task); d.Action != Deny {
+			t.Errorf("EvaluateCommand(%q) = %v (%s), want deny", cmd, d.Action, d.Reason)
+		}
+	}
+
+	// A semicolon inside a double-quoted substitution belongs to the
+	// substitution, not the outer chain.
+	if parts := SplitCommandChain(`echo "$(echo "a;b")"`); len(parts) != 1 {
+		t.Errorf("SplitCommandChain double-quoted substitution = %q, want 1 part", parts)
+	}
+}
+
 func init() {
 	// Guards the payload table against a well-meaning edit that swaps in
 	// something with side effects outside the case directory.

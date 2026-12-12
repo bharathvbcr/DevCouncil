@@ -137,6 +137,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub(crate) json: bool,
 
+    /// Maximum byte size of a `--json` response on stdout. Arrays are trimmed
+    /// with `result_truncation` metadata when a payload exceeds this ceiling.
+    #[arg(long, global = true, default_value_t = devmap_wire_budget::DEFAULT_CLI_JSON_BYTES)]
+    pub(crate) max_json_bytes: usize,
+
     /// Command progress policy. Auto animates work on interactive stderr;
     /// always also emits plain progress in logs. JSON stdout stays clean.
     #[arg(long, value_enum, global = true, default_value_t = ProgressMode::Auto)]
@@ -152,26 +157,82 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub(crate) no_freshness_walk: bool,
 
+    /// Bypass the resident `devmap serve` daemon socket and read the store
+    /// directly in this process (also disabled by `DEVMAP_NO_DAEMON=1` or `true`).
+    #[arg(long, global = true, default_value_t = false)]
+    pub(crate) no_daemon: bool,
+
     #[command(subcommand)]
     pub(crate) command: Commands,
 }
 
 pub(crate) const NO_CLI_FRESHNESS_ENV: &str = "DEVMAP_NO_CLI_FRESHNESS";
 pub(crate) const CLI_FRESHNESS_BUDGET_MS_ENV: &str = "DEVMAP_CLI_FRESHNESS_BUDGET_MS";
+pub(crate) const NO_DAEMON_ENV: &str = "DEVMAP_NO_DAEMON";
+pub(crate) const AUTOSPAWN_ENV: &str = "DEVMAP_AUTOSPAWN";
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+impl Cli {
+    /// Canonical command name for the shared `devmap-wire-budget` capability
+    /// registry, so `result_truncation.retry_guidance` cites real CLI flags.
+    pub(crate) fn command_budget_name(&self) -> &'static str {
+        match &self.command {
+            Commands::Status(_) => "status",
+            Commands::Routes(_) => "routes",
+            Commands::ApiImpact(_) => "api-impact",
+            Commands::Workspace(args) => match &args.action {
+                commands::workspace::WorkspaceAction::Links { .. } => "workspace links",
+                commands::workspace::WorkspaceAction::Search { .. } => "workspace search",
+                _ => "workspace",
+            },
+            Commands::Federate(_) => "federate impact",
+            Commands::Blast(_) => "blast",
+            Commands::Suspects(_) => "suspects",
+            Commands::Search(_) => "search",
+            Commands::Explore(_) => "explore",
+            Commands::Cypher(_) => "cypher",
+            Commands::Impact(_) => "impact",
+            Commands::Deps(_) => "dependencies",
+            Commands::Trace(_) => "trace",
+            Commands::Neighbors(_) => "neighbors",
+            Commands::Dead(_) => "dead",
+            Commands::Clones(_) => "clones",
+            Commands::Preview(_) => "preview",
+            Commands::Literals(_) => "literals",
+            Commands::DocDrift(_) => "doc-drift",
+            Commands::Affected(_) => "affected-tests",
+            Commands::Ask(_) => "ask",
+            Commands::Skeleton(_) => "skeleton",
+            _ => "devmap",
+        }
+    }
+}
 
 impl Cli {
     /// Whether the bounded CLI lazy freshness walk was opted out via
     /// `--no-freshness-walk` or `DEVMAP_NO_CLI_FRESHNESS`.
     pub(crate) fn freshness_walk_disabled(&self) -> bool {
-        if self.no_freshness_walk {
-            return true;
-        }
-        std::env::var(NO_CLI_FRESHNESS_ENV).ok().is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+        self.no_freshness_walk || env_flag_enabled(NO_CLI_FRESHNESS_ENV)
+    }
+
+    /// Whether routing read commands through a resident `devmap serve` daemon
+    /// was opted out via `--no-daemon` or `DEVMAP_NO_DAEMON`.
+    pub(crate) fn daemon_disabled(&self) -> bool {
+        self.no_daemon || env_flag_enabled(NO_DAEMON_ENV)
+    }
+
+    /// Whether optional background auto-start of `devmap serve` on a CLI
+    /// socket miss was enabled via `DEVMAP_AUTOSPAWN=1|true|yes|on`.
+    pub(crate) fn daemon_autospawn_enabled(&self) -> bool {
+        !self.daemon_disabled() && env_flag_enabled(AUTOSPAWN_ENV)
     }
 
     pub(crate) fn cli_freshness_walk_budget(&self) -> std::time::Duration {
@@ -444,6 +505,7 @@ pub(crate) enum Commands {
     Cache(commands::cache::Args),
     /// Seed or stack a linked worktree's index from a registered checkout
     Seed(commands::seed::Args),
+    /// Find symbols by name (FTS5 prefix or `--semantic` TF-IDF).
     Search(commands::search::Args),
     /// Plain-language find over names, docstrings, and the call graph.
     ///
@@ -451,7 +513,13 @@ pub(crate) enum Commands {
     /// re-ranks with personalized PageRank over stored call edges. Distinct
     /// from `--semantic` search, which ranks names only.
     Ask(commands::ask::Args),
+    /// Alias for `ask --evidence` matching MCP `devmap_ask_evidence`.
+    #[command(name = "ask-evidence")]
+    AskEvidence(commands::ask::Args),
+    /// Outbound dependencies of a file or symbol.
+    #[command(alias = "dependencies")]
     Deps(commands::deps::Args),
+    /// Inbound callers and blast radius of a file or symbol.
     Impact(commands::impact::Args),
     /// Callers and callees for several targets in one invocation.
     ///
@@ -461,6 +529,7 @@ pub(crate) enum Commands {
     /// clock. More than `MAX_NEIGHBOR_TARGETS` targets is refused rather than
     /// trimmed, so a short answer is never mistaken for a complete one.
     Neighbors(commands::neighbors::Args),
+    /// Call graph reachable from a symbol, or a path between two symbols.
     Trace(commands::trace::Args),
     /// Dead-symbol candidates with per-row confidence — not one flat delete list.
     ///
@@ -470,6 +539,7 @@ pub(crate) enum Commands {
     /// explained gaps in the unresolved ledger, not dead findings — they do
     /// not appear here. Read `walk_incomplete` before treating an empty or
     /// short list as complete coverage.
+    #[command(alias = "dead-symbols")]
     Dead(commands::dead::Args),
     /// Definitions in one file as signature plus span — never the body.
     ///
@@ -549,6 +619,7 @@ pub(crate) enum Commands {
     ///
     /// Ranked nearest-first: a budget-trimmed list keeps the tests closest to
     /// the change. Targets that match nothing are named rather than dropped.
+    #[command(alias = "affected-tests")]
     Affected(commands::affected::Args),
     /// Ask what an unsaved edit would do to the graph, without writing it.
     ///
@@ -618,7 +689,7 @@ pub(crate) enum Commands {
     /// into this build, the resolved store path, and every `devmap` found on
     /// `PATH` plus common host configs (with version), so binary skew is visible
     /// before a hook or MCP entry points at the wrong one.
-    Doctor,
+    Doctor(commands::doctor::Args),
     /// Write a session insights report from the MCP query log.
     ///
     /// SessionEnd hooks share a short budget, so this only reads the live log
@@ -658,7 +729,9 @@ pub(crate) enum Commands {
     /// prunes and the vacuum, and a CLI build's row also counts the time it
     /// waited for the lock. Compare `build_ms` only within one era.
     History(commands::history::Args),
+    /// Repair store schema, full-text index, pending queue, or page size.
     Repair(commands::repair::Args),
+    /// Semantic snapshots of symbols in the latest generation.
     Snapshots(commands::snapshots::Args),
     /// Serve queries over IPC, watching the tree for changes.
     ///
@@ -869,6 +942,11 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             budget,
             min_confidence,
             ..
+        })
+        | Commands::AskEvidence(commands::ask::Args {
+            budget,
+            min_confidence,
+            ..
         }) => {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
@@ -1043,7 +1121,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Cache(_)
         | Commands::Seed(_)
         | Commands::Status(_)
-        | Commands::Doctor
+        | Commands::Doctor(_)
         | Commands::SessionReport(_)
         // Its arguments are validated by `session::record_gap`, which refuses
         // before it writes. Checking them here as well would put the same rule
@@ -1111,6 +1189,7 @@ impl Commands {
         Some(match self {
             Commands::Search(_) => "search",
             Commands::Ask(args) if args.evidence => "ask_evidence",
+            Commands::AskEvidence(_) => "ask_evidence",
             Commands::Ask(_) => "ask",
             Commands::Deps(_) => "deps",
             Commands::Impact(_) => "impact",
@@ -1307,5 +1386,45 @@ mod tests {
             commands::tool_label_for_tag("cli_only_probe"),
             "devmap_cli_only_probe"
         );
+    }
+
+    #[test]
+    fn neighbors_defaults_match_devmap_query_params() {
+        let parsed = Cli::try_parse_from(["devmap", "neighbors", "foo"]).expect("parse neighbors");
+        match parsed.command {
+            Commands::Neighbors(args) => {
+                assert_eq!(args.depth, devmap_query::params::DEFAULT_WALK_DEPTH);
+                assert_eq!(args.budget, devmap_query::params::DEFAULT_TOKEN_BUDGET);
+            }
+            _ => panic!("expected Neighbors command"),
+        }
+    }
+
+    #[test]
+    fn mcp_aligned_aliases_and_short_names_both_parse() {
+        for (argv, expected_tag) in [
+            (&["devmap", "deps", "foo"][..], "deps"),
+            (&["devmap", "dependencies", "foo"][..], "deps"),
+            (&["devmap", "dead"][..], "dead"),
+            (&["devmap", "dead-symbols"][..], "dead"),
+            (&["devmap", "affected", "foo"][..], "affected"),
+            (&["devmap", "affected-tests", "foo"][..], "affected"),
+            (
+                &["devmap", "ask", "--evidence", "where is auth"][..],
+                "ask_evidence",
+            ),
+            (
+                &["devmap", "ask-evidence", "where is auth"][..],
+                "ask_evidence",
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert_eq!(
+                parsed.command.query_tag(),
+                Some(expected_tag),
+                "{argv:?} query_tag"
+            );
+        }
     }
 }

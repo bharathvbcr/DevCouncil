@@ -13,6 +13,7 @@ devmap-resolve = { path = "../devmap-resolve" }
 devmap-analyze = { path = "../devmap-analyze" }
 devmap-store = { path = "../devmap-store" }
 devmap-query = { path = "../devmap-query" }
+devmap-wire-budget = { path = "../devmap-wire-budget" }
 # The two git-joined directions. Both are served over IPC and MCP, so the
 # daemon links the analysis and its store adapter — the same two crates the CLI
 # links, rather than a second implementation that could disagree with it about
@@ -22,6 +23,7 @@ dc-regress-store = { path = "../dc-regress-store" }
 # The process's own disk-write counter, which paces the drain loop (see
 # `DEFAULT_DRAIN_WRITE_BUDGET`). Already in the tree through devmap-extract.
 dc-proc = { path = "../dc-proc" }
+mcp-negotiation = { path = "../mcp-negotiation" }
 tokio.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

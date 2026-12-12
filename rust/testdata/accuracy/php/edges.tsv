@@ -1,0 +1,9 @@
+# Normalized expected edges for PHP accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+php.PHP01	PHP01	src/Service/AppService.php::AppService.loadItem	src/Util/MathUtil.php::MathUtil.add	edge	must		cross-file static method call
+php.PHP02	PHP02	src/Util/MathUtil.php::MathUtil.add	src/Util/MathUtil.php::MathUtil.scale	edge	must		same-class self:: static call
+php.PHP03	PHP03	src/Service/AppService.php::AppService.loadItem	src/Store/DataStore.php::DataStore.fetch	edge	must		field-typed receiver method call
+php.PHP03.other	PHP03	src/Service/AppService.php::AppService.loadItem	src/Other/OtherStore.php::OtherStore.fetch	forbid_any_tier	must		must not bind to namesake OtherStore.fetch
+php.PHP04	PHP04	src/Store/DataStore.php::DataStore.fetch	src/Store/DataStore.php::DataStore.normalize	edge	must		same-class $this->method call
+php.PHP05	PHP05	src/Service/AppService.php	src/Util/MathUtil.php	import	must		PSR-4 use import
+php.PHP06	PHP06	src/Service/AppService.php	src/Store/DataStore.php	import	must		PSR-4 use import

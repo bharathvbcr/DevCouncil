@@ -65,6 +65,12 @@ type Server struct {
 
 	// Test hook to exercise tools/list behavior when a spec schema is invalid.
 	specsOverride []devcouncil.ToolSpec
+
+	// Startup binary identity snapshot for detecting in-place and symlink-flip
+	// upgrades. binaryIdentityFn is a test hook; nil uses currentBinaryIdentity.
+	binaryOnce       sync.Once
+	startedBinary    binaryIdentity
+	binaryIdentityFn func() binaryIdentity
 }
 
 // call is one request that has been accepted and not yet answered.
@@ -179,6 +185,7 @@ type frameRead struct {
 // time Serve returns, not left behind with PPID 1. A signal ends it with a
 // *SignalError; a second signal after the first takes the default action.
 func (s *Server) Serve() error {
+	s.snapshotBinaryIdentity()
 	if s.In == nil {
 		s.In = os.Stdin
 	}
@@ -650,7 +657,35 @@ func (s *Server) listTools() (map[string]any, error) {
 	return devcouncil.ToolsListResult(specs)
 }
 
+func (s *Server) readBinaryIdentity() binaryIdentity {
+	if s.binaryIdentityFn != nil {
+		return s.binaryIdentityFn()
+	}
+	return currentBinaryIdentity()
+}
+
+func (s *Server) snapshotBinaryIdentity() {
+	s.binaryOnce.Do(func() {
+		s.startedBinary = s.readBinaryIdentity()
+	})
+}
+
+func (s *Server) binaryReplaced() string {
+	s.snapshotBinaryIdentity()
+	current := s.readBinaryIdentity()
+	if !shouldRefuseForNewBinary(s.startedBinary, current) {
+		return ""
+	}
+	return binaryReplacedMessage(s.startedBinary)
+}
+
 func (s *Server) callTool(ctx context.Context, req rpcRequest) rpcResponse {
+	if reason := s.binaryReplaced(); reason != "" {
+		return okResult(req.ID, map[string]any{
+			"content": []map[string]any{{"type": "text", "text": reason}},
+			"isError": true,
+		})
+	}
 	var params toolsCallParams
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return errResult(req.ID, -32602, "invalid params")

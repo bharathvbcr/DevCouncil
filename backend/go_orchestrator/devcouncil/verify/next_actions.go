@@ -54,6 +54,8 @@ func actionText(g Gap, file *string) string {
 		return "Fix the gate config named in the gap (gates.mode is off, advisory or enforce), then re-verify."
 	case VerifyEnvConfigInvalid:
 		return "Write verify.env_allow in .devcouncil/config.yaml as an inline list, [NAME, NAME], then re-verify."
+	case VerificationConfigInvalid:
+		return "Fix the invalid or unknown verification.*/execution.* setting in .devcouncil/config.yaml, then re-verify."
 	case "invalid_verification_command":
 		return "Replace the unrunnable verification command with a single runnable command, then re-verify."
 	case "diff_not_exercised":

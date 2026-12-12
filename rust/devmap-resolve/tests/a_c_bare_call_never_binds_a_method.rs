@@ -239,6 +239,7 @@ fn a_name_called_from_c_and_h_with_no_method_namesake_is_charged_once() {
             caller_symbol: Some(format!("{file}::run")),
             callee_name: "leaf".into(),
             receiver_expr: None,
+            receiver_chain: None,
             span: Span {
                 start_byte: 0,
                 end_byte: 1,
@@ -268,6 +269,7 @@ fn caller_extraction(file: &str, callee: &str) -> Extraction {
         caller_symbol: Some(format!("{file}::run")),
         callee_name: callee.into(),
         receiver_expr: None,
+        receiver_chain: None,
         span: Span {
             start_byte: 0,
             end_byte: 1,

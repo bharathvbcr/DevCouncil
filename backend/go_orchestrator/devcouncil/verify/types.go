@@ -203,6 +203,10 @@ const GateConfigInvalid = dc.GateConfigInvalid
 // VerifyEnvConfigInvalid is the gap type for an unreadable verify.env_allow.
 const VerifyEnvConfigInvalid = dc.VerifyEnvConfigInvalid
 
+// VerificationConfigInvalid is the gap type for an invalid verification.* or
+// execution.* setting in .devcouncil/config.yaml.
+const VerificationConfigInvalid = dc.VerificationConfigInvalid
+
 // Input is everything orchestration needs from the outside world.
 type Input struct {
 	Root       string
@@ -221,6 +225,11 @@ type Input struct {
 	// EnvPolicy is the environment the verification commands ran with; Run
 	// records it in the evidence and reports an unreadable allowlist as a gap.
 	EnvPolicy EnvPolicy
+
+	// VerificationConfig holds the typed verification.* and execution.* policy
+	// loaded from .devcouncil/config.yaml. When Err is non-empty, Run emits a
+	// blocking hard-safety VerificationConfigInvalid gap.
+	VerificationConfig VerificationConfig
 
 	// ChangedFiles and DiffContent come from git (or a test double).
 	// AddedFiles records newly added/untracked paths so DetectOrphanDiffGaps
@@ -255,6 +264,15 @@ type Input struct {
 	// Left zero by a caller whose task claims none; a claimed llm_review
 	// criterion with zero evidence blocks, it is never discharged.
 	Reviews ReviewEvidence
+
+	// StubWaivers and StubSigners authorize inline `allow-stub` findings in
+	// enforce mode via out-of-band signed waivers (`.devcouncil/stub_waivers.json`
+	// signed by a key in `.devcouncil/review_signers.json`). When left zero and
+	// Root is set, Run loads them from Root.
+	StubWaivers    dc.StubWaiverSet
+	StubWaiversErr error
+	StubSigners    dc.ReviewSigners
+	StubSignersErr error
 
 	// Rigor runs the stub, secret and diff∩coverage gates by spawning
 	// dcverify. Nil means they do not run, which is reported as

@@ -15,9 +15,10 @@ type callKey struct{}
 type callMemo struct {
 	// slot is a one-place semaphore rather than a mutex so a caller waiting
 	// for the read in flight can give up when its own context does.
-	slot   chan struct{}
-	client *Client
-	status *Status
+	slot        chan struct{}
+	client      *Client
+	status      *Status
+	statusIsCLI bool
 }
 
 // WithCall returns a context that scopes status reads to one tool call. A

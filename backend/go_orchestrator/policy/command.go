@@ -38,6 +38,8 @@ var (
 var devBinaries = map[string]bool{
 	"dev":            true,
 	"dev.exe":        true,
+	"devc":           true,
+	"devc.exe":       true,
 	"devcouncil":     true,
 	"devcouncil.exe": true,
 }
@@ -816,7 +818,28 @@ func SplitCommandChain(command string) []string {
 		if quote != 0 {
 			// Only the "…" state reaches here. Its contents are one word as
 			// far as command boundaries go; the substitution rung judges the
-			// code that still executes inside it.
+			// code that still executes inside it. Step over nested $(…),
+			// $((…)) and `…` spans so quotes inside them cannot toggle the
+			// outer double-quote state and swallow trailing commands.
+			if r == '$' && i+2 < n && runes[i+1] == '(' && runes[i+2] == '(' {
+				if _, next, ok := scanArithmetic(runes, i); ok {
+					cur.WriteString(string(runes[i:next]))
+					i = next
+					continue
+				}
+			} else if r == '$' && i+1 < n && runes[i+1] == '(' {
+				if _, next, err := scanParenSpan(runes, i+1); err == nil {
+					cur.WriteString(string(runes[i:next]))
+					i = next
+					continue
+				}
+			} else if r == '`' {
+				if _, next, err := scanBacktickSpan(runes, i); err == nil {
+					cur.WriteString(string(runes[i:next]))
+					i = next
+					continue
+				}
+			}
 			cur.WriteRune(r)
 			i++
 			continue
@@ -1148,30 +1171,84 @@ func liveSubstitutionsAt(runes []rune, depth int) ([]string, error) {
 	return spans, nil
 }
 
+// isShellCommentBoundary reports whether a rune immediately preceding an
+// unquoted '#' starts a new shell word so '#' introduces a comment rather than
+// being part of an ordinary word (like `foo#bar` or `16#ff`).
+func isShellCommentBoundary(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')':
+		return true
+	}
+	return false
+}
+
 // scanParenSpan reads from the opening parenthesis at position open to its
-// matching close, honouring nested parentheses and quoted spans within the
-// substitution. It returns the inner text and the index one past the closing
-// parenthesis.
+// matching close, honouring nested parentheses, shell quoting/escapes, `#`
+// comments at word boundaries, and nested substitutions inside double quotes.
+// It returns the inner text and the index one past the closing parenthesis.
 func scanParenSpan(runes []rune, open int) (string, int, error) {
-	depth := 0
+	n := len(runes)
+	if open >= n || runes[open] != '(' {
+		return "", 0, fmt.Errorf("unterminated $( substitution")
+	}
+	depth := 1
 	quote := rune(0)
-	for j := open; j < len(runes); j++ {
+	for j := open + 1; j < n; {
+		if next, nq, handled := shellQuoteStep(runes, j, quote); handled {
+			quote = nq
+			j = next
+			continue
+		}
 		r := runes[j]
+		if quote != 0 {
+			// Only the "…" state reaches here. Consume nested substitutions
+			// so quotes inside them stay isolated from the outer double quote.
+			switch {
+			case r == '$' && j+2 < n && runes[j+1] == '(' && runes[j+2] == '(':
+				_, next, ok := scanArithmetic(runes, j)
+				if !ok {
+					return "", 0, fmt.Errorf("unterminated arithmetic expansion")
+				}
+				j = next
+			case r == '$' && j+1 < n && runes[j+1] == '(':
+				_, next, err := scanParenSpan(runes, j+1)
+				if err != nil {
+					return "", 0, err
+				}
+				j = next
+			case r == '`':
+				_, next, err := scanBacktickSpan(runes, j)
+				if err != nil {
+					return "", 0, err
+				}
+				j = next
+			default:
+				j++
+			}
+			continue
+		}
 		switch {
-		case quote == '\'' && r == '\'':
-			quote = 0
-		case quote == '"' && r == '"':
-			quote = 0
-		case quote != 0:
-		case r == '\'' || r == '"':
-			quote = r
+		case r == '#' && (j == open+1 || isShellCommentBoundary(runes[j-1])):
+			for j < n && runes[j] != '\n' {
+				j++
+			}
+		case r == '`':
+			_, next, err := scanBacktickSpan(runes, j)
+			if err != nil {
+				return "", 0, err
+			}
+			j = next
 		case r == '(':
 			depth++
+			j++
 		case r == ')':
 			depth--
 			if depth == 0 {
 				return string(runes[open+1 : j]), j + 1, nil
 			}
+			j++
+		default:
+			j++
 		}
 	}
 	return "", 0, fmt.Errorf("unterminated $( substitution")
@@ -1220,20 +1297,58 @@ func scanBacktickSpan(runes []rune, open int) (string, int, error) {
 // wrong place hands its caller the wrong contents, which is worse than not
 // looking at all.
 func scanArithmetic(runes []rune, start int) (string, int, bool) {
-	depth := 0
+	n := len(runes)
+	if start+2 >= n || runes[start] != '$' || runes[start+1] != '(' || runes[start+2] != '(' {
+		return "", 0, false
+	}
+	depth := 2
 	quote := rune(0)
-	for j := start; j < len(runes); j++ {
+	for j := start + 3; j < n; {
+		if next, nq, handled := shellQuoteStep(runes, j, quote); handled {
+			quote = nq
+			j = next
+			continue
+		}
 		r := runes[j]
+		if quote != 0 {
+			switch {
+			case r == '$' && j+2 < n && runes[j+1] == '(' && runes[j+2] == '(':
+				_, next, ok := scanArithmetic(runes, j)
+				if !ok {
+					return "", 0, false
+				}
+				j = next
+			case r == '$' && j+1 < n && runes[j+1] == '(':
+				_, next, err := scanParenSpan(runes, j+1)
+				if err != nil {
+					return "", 0, false
+				}
+				j = next
+			case r == '`':
+				_, next, err := scanBacktickSpan(runes, j)
+				if err != nil {
+					return "", 0, false
+				}
+				j = next
+			default:
+				j++
+			}
+			continue
+		}
 		switch {
-		case quote == '\'' && r == '\'':
-			quote = 0
-		case quote == '"' && r == '"':
-			quote = 0
-		case quote != 0:
-		case r == '\'' || r == '"':
-			quote = r
+		case r == '#' && (j == start+3 || isShellCommentBoundary(runes[j-1])):
+			for j < n && runes[j] != '\n' {
+				j++
+			}
+		case r == '`':
+			_, next, err := scanBacktickSpan(runes, j)
+			if err != nil {
+				return "", 0, false
+			}
+			j = next
 		case r == '(':
 			depth++
+			j++
 		case r == ')':
 			depth--
 			if depth == 0 {
@@ -1244,6 +1359,9 @@ func scanArithmetic(runes []rune, start int) (string, int, bool) {
 				}
 				return string(runes[start+3 : j-1]), j + 1, true
 			}
+			j++
+		default:
+			j++
 		}
 	}
 	return "", 0, false

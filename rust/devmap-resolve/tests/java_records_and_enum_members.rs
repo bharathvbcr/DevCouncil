@@ -503,7 +503,7 @@ fn type_row_reasons(
                 && row.kind == UnresolvedKind::Reference
         })
         .map(|row| {
-            let reason = match &row.resolution {
+            let reason = match row.resolution.as_ref() {
                 devmap_resolve::model::Resolution::Unresolved { reason } => reason.clone(),
                 other => format!("{other:?}"),
             };

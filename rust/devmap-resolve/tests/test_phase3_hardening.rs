@@ -22,8 +22,7 @@ fn test_g5_no_multicandidate_extracted() {
         .iter()
         .find(|row| row.callee_name == "process")
         .expect("ambiguous call candidates must remain visible");
-    assert!(matches!(
-        &row.resolution,
+    assert!(matches!(row.resolution.as_ref(),
         Resolution::AmbiguousGlobal { candidates, .. } if candidates.len() == 2
     ));
     assert_eq!(row.resolution.confidence(), Confidence::SPECULATIVE);
@@ -65,9 +64,10 @@ fn test_g3_builtin_guard_follows_the_family() {
 
 #[test]
 fn test_g6_import_scoped_no_silent_widening() {
-    // closes G6
-    let ext_a = extract_file("a.py", "from sys import path\ndef run(): foo()\n");
-    let ext_b = extract_file("b.py", "def foo(): pass\n");
+    // closes G6: in a classic JS script, an unimported global fallback remains
+    // explicitly tagged as UniqueGlobal (HIGH), never silently promoted to ImportScoped.
+    let ext_a = extract_file("a.js", "function run() { return foo(); }\n");
+    let ext_b = extract_file("b.js", "function foo() {}\n");
     let mut resolver = Resolver::new();
     resolver.index_extractions(&[ext_a.clone(), ext_b.clone()]);
     let res = resolver.resolve_all(&[ext_a, ext_b]).unwrap();
@@ -75,7 +75,7 @@ fn test_g6_import_scoped_no_silent_widening() {
     let edge = res
         .edges
         .iter()
-        .find(|e| e.edge_kind == EdgeKind::Calls && e.target_symbol == "b.py::foo")
+        .find(|e| e.edge_kind == EdgeKind::Calls && e.target_symbol == "b.js::foo")
         .expect("unique global fallback should remain explicit");
     assert_eq!(edge.confidence, Confidence::HIGH);
     assert!(matches!(
@@ -264,7 +264,7 @@ fn test_g5_ambiguous_global_resolution_preserves_all_candidates() {
         .iter()
         .find(|row| row.source_file == "main.py" && row.callee_name == "helper")
         .expect("the site is in the ledger");
-    let Resolution::AmbiguousGlobal { candidates, .. } = &row.resolution else {
+    let Resolution::AmbiguousGlobal { candidates, .. } = row.resolution.as_ref() else {
         panic!("expected AmbiguousGlobal, got {:?}", row.resolution);
     };
     let files: std::collections::BTreeSet<_> =
@@ -501,7 +501,7 @@ fn unresolvable_calls_are_recorded_rather_than_silently_dropped() {
         "the ledger must attribute the call to its calling symbol"
     );
     assert!(
-        matches!(&entry.resolution, Resolution::Unresolved { reason } if !reason.is_empty()),
+        matches!(entry.resolution.as_ref(), Resolution::Unresolved { reason } if !reason.is_empty()),
         "the ledger entry must carry a non-empty reason: {:?}",
         entry.resolution
     );

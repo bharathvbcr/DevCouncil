@@ -153,6 +153,20 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// Built-in Claude Code tools that navigate or edit source files directly.
+/// Agents whose `tools:` allowlist contains none of these (e.g. web/docs-only
+/// or Slack/issue-tracker subagents) do not navigate code and are not flagged
+/// for omitting DevMap.
+const CODE_NAV_TOOLS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+];
+
 /// Why this agent definition cannot reach DevMap, or `None` when it can or
 /// was written not to.
 ///
@@ -160,7 +174,9 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
 /// that removes DevMap in `disallowedTools` said so on purpose — a docs or web
 /// researcher has no code to navigate — and warning about it on every run
 /// would leave a warning nobody can clear. With no `tools` field the agent
-/// inherits every tool the session has, which includes DevMap.
+/// inherits every tool the session has, which includes DevMap. Agents that
+/// grant `Bash` can invoke the `devmap` CLI directly, and agents with no
+/// code-navigation tools have no code to navigate.
 fn grant_gap(text: &str) -> Option<String> {
     let frontmatter = frontmatter(text)?;
     if list_field(frontmatter, "disallowedTools")
@@ -171,7 +187,13 @@ fn grant_gap(text: &str) -> Option<String> {
     let tools = list_field(frontmatter, "tools")?;
     if tools
         .iter()
-        .any(|entry| entry == "*" || grants_devmap(entry))
+        .any(|entry| entry == "*" || entry == "Bash" || grants_devmap(entry))
+    {
+        return None;
+    }
+    if !tools
+        .iter()
+        .any(|entry| CODE_NAV_TOOLS.contains(&entry.as_str()))
     {
         return None;
     }
@@ -320,9 +342,18 @@ mod tests {
 
     #[test]
     fn an_explicit_list_without_devmap_is_a_gap() {
-        assert!(gap("tools: Read, Edit, Write, Grep, Glob, Bash\n").is_some());
+        assert!(gap("tools: Read, Edit, Write, Grep, Glob\n").is_some());
         assert!(gap("tools: [Read, Grep]\n").is_some());
         assert!(gap("tools:\n  - Read\n  - Grep\n").is_some());
+    }
+
+    #[test]
+    fn bash_and_non_code_nav_agents_are_not_gaps() {
+        assert_eq!(gap("tools: Read, Edit, Write, Grep, Glob, Bash\n"), None);
+        assert_eq!(gap("tools: Bash\n"), None);
+        assert_eq!(gap("tools: WebFetch, WebSearch\n"), None);
+        assert_eq!(gap("tools: Agent, Skill\n"), None);
+        assert_eq!(gap("tools: mcp__slack__post_message\n"), None);
     }
 
     #[test]
@@ -351,7 +382,7 @@ mod tests {
         // Same rule as its predecessor: the server whole, or one of its own
         // tools, is not DevMap.
         assert!(gap("tools: Read, mcp__plugin_waylode_waylode\n").is_some());
-        assert!(gap("tools: mcp__plugin_waylode_waylode__waylode_insights\n").is_some());
+        assert!(gap("tools: Read, mcp__plugin_waylode_waylode__waylode_insights\n").is_some());
         assert!(gap("tools: Read\ndisallowedTools: Bash, mcp__plugin_waylode_waylode\n").is_some());
         assert!(!remedy_entries().contains("waylode"));
     }
@@ -361,9 +392,9 @@ mod tests {
         // The gitpulse server whole is not a DevMap remedy, and a gitpulse
         // tool is not a devmap tool.
         assert!(gap("tools: Read, mcp__plugin_gitpulse_gitpulse\n").is_some());
-        assert!(gap("tools: mcp__plugin_gitpulse_gitpulse__gitpulse_insights\n").is_some());
+        assert!(gap("tools: Read, mcp__plugin_gitpulse_gitpulse__gitpulse_insights\n").is_some());
         // A server whose name merely starts with devmap's is another server.
-        assert!(gap("tools: mcp__devmapx__devmap_search, mcp__devmapx\n").is_some());
+        assert!(gap("tools: Read, mcp__devmapx__devmap_search, mcp__devmapx\n").is_some());
         // `tools` must be the key itself, not a key that starts with it.
         assert_eq!(gap("toolset: Read\n"), None);
     }

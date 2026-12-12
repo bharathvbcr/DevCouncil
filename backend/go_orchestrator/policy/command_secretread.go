@@ -6,6 +6,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // nonReadingCommands are command words that take a path without reading its
@@ -160,13 +162,18 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 	if !framing {
 		program = programOperandsOf(command, words, at)
 	}
+	unbound := unknownReason
 	for _, value := range program.attached {
-		if reason := secretOperandReason(value, operandRoot); reason != "" {
-			return fmt.Sprintf("`%s` names %s", command, reason), false
+		if reason, unv := secretOperandReason(value, operandRoot); reason != "" {
+			if !unv {
+				return fmt.Sprintf("`%s` names %s", command, reason), false
+			}
+			if unbound == "" {
+				unbound = fmt.Sprintf("`%s` names %s", command, reason)
+			}
 		}
 	}
 
-	unbound := unknownReason
 	for i := 0; i < len(words); i++ {
 		text := words[i].text
 		if target, isRedirect := redirectionPrefix(text); isRedirect {
@@ -188,8 +195,13 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 					unbound = fmt.Sprintf("an input redirection names an operand (`%s`) holding an expansion the gate "+
 						"cannot resolve to a value, so the file it reads was not judged. Spell the operand out.", operand)
 				}
-				if reason := secretOperandReason(operand, root); reason != "" {
-					return fmt.Sprintf("an input redirection names %s", reason), false
+				if reason, unv := secretOperandReason(operand, root); reason != "" {
+					if !unv {
+						return fmt.Sprintf("an input redirection names %s", reason), false
+					}
+					if words[i].bareExpands && unbound == "" {
+						unbound = fmt.Sprintf("an input redirection names %s", reason)
+					}
 				}
 			}
 			continue
@@ -212,8 +224,13 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 				if !touched[c] {
 					continue
 				}
-				if reason := secretOperandReason(c, operandRoot); reason != "" {
-					return fmt.Sprintf("`%s` names %s", command, reason), false
+				if reason, unv := secretOperandReason(c, operandRoot); reason != "" {
+					if !unv {
+						return fmt.Sprintf("`%s` names %s", command, reason), false
+					}
+					if unbound == "" {
+						unbound = fmt.Sprintf("`%s` names %s", command, reason)
+					}
 				}
 				// One that can steer the path (an expansion beside "..") is the
 				// write rungs' outside-root refusal, not an unreadable one.
@@ -232,8 +249,13 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 		}
 		if program.exempt[i] {
 			if program.literal[i] {
-				if reason := secretOperandReasonLiteral(text, operandRoot); reason != "" {
-					return fmt.Sprintf("`%s` names %s", command, reason), false
+				if reason, unv := secretOperandReasonLiteral(text, operandRoot); reason != "" {
+					if !unv {
+						return fmt.Sprintf("`%s` names %s", command, reason), false
+					}
+					if unbound == "" {
+						unbound = fmt.Sprintf("`%s` names %s", command, reason)
+					}
 				}
 			}
 			continue
@@ -262,8 +284,13 @@ func secretOperandViolation(clause, root string) (reason string, unverifiable bo
 				}
 				continue
 			}
-			if reason := secretOperandReason(operand, operandRoot); reason != "" {
-				return fmt.Sprintf("`%s` names %s", command, reason), false
+			if reason, unv := secretOperandReason(operand, operandRoot); reason != "" {
+				if !unv {
+					return fmt.Sprintf("`%s` names %s", command, reason), false
+				}
+				if words[i].bareExpands && unbound == "" {
+					unbound = fmt.Sprintf("`%s` names %s", command, reason)
+				}
 			}
 		}
 	}
@@ -343,8 +370,10 @@ func gitSubcommand(words []shellWord) string {
 }
 
 // secretOperandReason judges one operand, and each piece of a `rev:path` around
-// the colon. It returns the clause for the refusal, or "".
-func secretOperandReason(operand, root string) string {
+// the colon. It returns the clause for the refusal, and whether that refusal is
+// unverifiable (e.g., an unexpandable or oversized wildcard) rather than a
+// confirmed credential match.
+func secretOperandReason(operand, root string) (string, bool) {
 	return secretOperandReasonMode(operand, root, true)
 }
 
@@ -352,15 +381,16 @@ func secretOperandReason(operand, root string) string {
 // expansion: the operand is judged as the path it spells. It is for a word
 // that is a program unless options from outside the command line say
 // otherwise, where `.*` is a regex but `.env.local` may be a file.
-func secretOperandReasonLiteral(operand, root string) string {
+func secretOperandReasonLiteral(operand, root string) (string, bool) {
 	return secretOperandReasonMode(operand, root, false)
 }
 
-func secretOperandReasonMode(operand, root string, expandGlobs bool) string {
+func secretOperandReasonMode(operand, root string, expandGlobs bool) (string, bool) {
 	candidates := []string{operand}
 	if strings.Contains(operand, ":") {
 		candidates = append(candidates, strings.Split(operand, ":")...)
 	}
+	unverifiableReason := ""
 	for _, candidate := range candidates {
 		candidate = strings.TrimLeft(candidate, "!^")
 		if candidate == "" {
@@ -370,7 +400,7 @@ func secretOperandReasonMode(operand, root string, expandGlobs bool) string {
 		if class == ReadSecretPath {
 			return fmt.Sprintf("a path that holds credentials (`%s`), whose contents would enter the "+
 				"model's context. Read access to credential files is refused for the shell as it is for "+
-				"devcouncil_read_file.", candidate)
+				"devcouncil_read_file.", candidate), false
 		}
 		if class == ReadOutsideRoot {
 			candPath := filepath.FromSlash(normalizeSlashes(candidate))
@@ -380,17 +410,25 @@ func secretOperandReasonMode(operand, root string, expandGlobs bool) string {
 			if SecretPathSpelling(candidate) || isOutsideCredentialTarget(candPath) {
 				return fmt.Sprintf("a path that holds credentials (`%s`), whose contents would enter the "+
 					"model's context. Read access to credential files is refused for the shell as it is for "+
-					"devcouncil_read_file.", candidate)
+					"devcouncil_read_file.", candidate), false
 			}
 		}
 		if expandGlobs && root != "" && strings.ContainsAny(candidate, "*?[") {
-			if matched := globMatchesSecret(root, candidate); matched != "" {
+			matched, unverifiable := globMatchesSecret(root, candidate)
+			if matched != "" {
 				return fmt.Sprintf("a wildcard (`%s`) that matches a path holding credentials (`%s`), "+
-					"whose contents would enter the model's context.", candidate, matched)
+					"whose contents would enter the model's context.", candidate, matched), false
+			}
+			if unverifiable != "" && unverifiableReason == "" {
+				unverifiableReason = fmt.Sprintf("a wildcard (`%s`) that could not be verified (%s), "+
+					"so the files it reaches were not all checked against credential paths.", candidate, unverifiable)
 			}
 		}
 	}
-	return ""
+	if unverifiableReason != "" {
+		return unverifiableReason, true
+	}
+	return "", false
 }
 
 func isOutsideCredentialTarget(candPath string) bool {
@@ -398,7 +436,7 @@ func isOutsideCredentialTarget(candPath string) bool {
 	if SecretPathSpelling(slashed) || SecretPathSpelling(path.Clean(slashed)) {
 		return true
 	}
-	resolved, err := filepath.EvalSymlinks(candPath)
+	resolved, err := safefile.ResolvePath(candPath)
 	if err != nil {
 		return false
 	}
@@ -406,20 +444,80 @@ func isOutsideCredentialTarget(candPath string) bool {
 	return SecretPathSpelling(resolvedSlash) || SecretPathSpelling(path.Clean(resolvedSlash))
 }
 
+// translatePOSIXGlob converts POSIX `[!...]` bracket negation to Go's `[^...]`
+// and refuses POSIX bracket classes (`[:...:]`, `[....]`, `[=...=]`) or
+// unclosed brackets that filepath.Glob does not expand the way a POSIX shell does.
+func translatePOSIXGlob(pattern string) (string, string) {
+	var b strings.Builder
+	b.Grow(len(pattern))
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		if ch == '\\' && i+1 < len(pattern) {
+			b.WriteByte(ch)
+			i++
+			b.WriteByte(pattern[i])
+			continue
+		}
+		if ch != '[' {
+			b.WriteByte(ch)
+			continue
+		}
+		b.WriteByte('[')
+		j := i + 1
+		if j < len(pattern) && (pattern[j] == '!' || pattern[j] == '^') {
+			b.WriteByte('^')
+			j++
+		}
+		if j < len(pattern) && pattern[j] == ']' {
+			b.WriteByte(']')
+			j++
+		}
+		closed := false
+		for ; j < len(pattern); j++ {
+			if pattern[j] == '\\' && j+1 < len(pattern) {
+				b.WriteByte(pattern[j])
+				j++
+				b.WriteByte(pattern[j])
+				continue
+			}
+			if pattern[j] == '[' && j+1 < len(pattern) &&
+				(pattern[j+1] == ':' || pattern[j+1] == '.' || pattern[j+1] == '=') {
+				return "", "uses a POSIX bracket class that the gate cannot expand"
+			}
+			b.WriteByte(pattern[j])
+			if pattern[j] == ']' {
+				closed = true
+				break
+			}
+		}
+		if !closed {
+			return "", "has an unclosed bracket expression"
+		}
+		i = j
+	}
+	return b.String(), ""
+}
+
 // globMatchesSecret expands a wildcard operand against the tree (or outside
 // root when prefixed with `..` or an absolute path) and returns the first match
-// that holds credentials. Bounded: a pattern that expands to more than
-// maxGlobMatchesJudged is judged on the first that many.
-func globMatchesSecret(root, pattern string) string {
-	globPat := filepath.FromSlash(normalizeSlashes(pattern))
+// that holds credentials. When the pattern cannot be expanded or expands to
+// more than maxGlobMatchesJudged entries without finding a credential in the
+// judged prefix, it returns an unverifiable reason so the caller fails closed.
+func globMatchesSecret(root, pattern string) (matched string, unverifiable string) {
+	translated, reason := translatePOSIXGlob(normalizeSlashes(pattern))
+	if reason != "" {
+		return "", reason
+	}
+	globPat := filepath.FromSlash(translated)
 	if !filepath.IsAbs(globPat) {
 		globPat = filepath.Join(root, globPat)
 	}
 	matches, err := filepath.Glob(globPat)
 	if err != nil {
-		return ""
+		return "", "wildcard could not be expanded: " + err.Error()
 	}
-	if len(matches) > maxGlobMatchesJudged {
+	exceeded := len(matches) > maxGlobMatchesJudged
+	if exceeded {
 		matches = matches[:maxGlobMatchesJudged]
 	}
 	for _, m := range matches {
@@ -429,12 +527,15 @@ func globMatchesSecret(root, pattern string) string {
 		if rel, err := filepath.Rel(root, m); err == nil {
 			relSlash := filepath.ToSlash(rel)
 			if ClassifyRead(root, relSlash) == ReadSecretPath {
-				return relSlash
+				return relSlash, ""
 			}
 		}
 		if isOutsideCredentialTarget(m) {
-			return filepath.ToSlash(m)
+			return filepath.ToSlash(m), ""
 		}
 	}
-	return ""
+	if exceeded {
+		return "", fmt.Sprintf("wildcard expanded to more than %d matches", maxGlobMatchesJudged)
+	}
+	return "", ""
 }

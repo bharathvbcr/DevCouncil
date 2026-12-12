@@ -56,6 +56,11 @@ type Client struct {
 	// from false to true, and only after a refusal that provably ran no
 	// command.
 	oneShot atomic.Bool
+
+	// noHandshake records that this binary supports `serve` but predates the
+	// `dcstore-serve/v1` session-start framing handshake, so subsequent
+	// sessions skip the handshake header cleanly.
+	noHandshake atomic.Bool
 }
 
 // New builds a client with a default timeout.
@@ -65,17 +70,20 @@ func New(binary, db string) *Client {
 
 // Lease mirrors the store's lease record.
 type Lease struct {
-	ID        string `json:"id"`
-	TaskID    string `json:"task_id"`
-	Owner     string `json:"owner"`
-	Agent     string `json:"agent,omitempty"`
-	ClientID  string `json:"client_id,omitempty"`
-	RunID     string `json:"run_id,omitempty"`
-	Branch    string `json:"branch,omitempty"`
-	Token     string `json:"token"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"created_at"`
-	ExpiresAt string `json:"expires_at,omitempty"`
+	ID           string `json:"id"`
+	TaskID       string `json:"task_id"`
+	Owner        string `json:"owner"`
+	Agent        string `json:"agent,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
+	RunID        string `json:"run_id,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	Token        string `json:"token"`
+	Status       string `json:"status"`
+	CreatedAt    string `json:"created_at"`
+	ExpiresAt    string `json:"expires_at,omitempty"`
+	ReleasedAt   string `json:"released_at,omitempty"`
+	WorktreePath string `json:"worktree_path,omitempty"`
+	WorktreeID   string `json:"worktree_id,omitempty"`
 }
 
 // UnreadableLease is an active lease whose stored expiry is not a timestamp.
@@ -85,6 +93,14 @@ type UnreadableLease struct {
 	TaskID    string  `json:"task_id"`
 	LeaseID   string  `json:"lease_id"`
 	ExpiresAt *string `json:"expires_at"`
+}
+
+// RetiredUnreadableLease records an unreadable active lease that a forced
+// acquire retired instead of stealing.
+type RetiredUnreadableLease struct {
+	LeaseID   string `json:"lease_id"`
+	Owner     string `json:"owner"`
+	ExpiresAt string `json:"expires_at"`
 }
 
 // response is the envelope every command returns.
@@ -109,9 +125,10 @@ type response struct {
 	RepoID string      `json:"repository_id"`
 	// Degraded and UnreadableLeases: leases whose expiry the store could not
 	// read. They are excluded from Tasks and Leases and named here.
-	Degraded         bool              `json:"degraded"`
-	UnreadableLeases []UnreadableLease `json:"unreadable_leases"`
-	Written          bool              `json:"written"`
+	Degraded               bool                    `json:"degraded"`
+	UnreadableLeases       []UnreadableLease       `json:"unreadable_leases"`
+	RetiredUnreadableLease *RetiredUnreadableLease `json:"retired_unreadable_lease,omitempty"`
+	Written                bool                    `json:"written"`
 	// CurrentAppended is the appended-scope value the store holds, sent back
 	// when a compare-and-swap found a different one. It is raw so the retry
 	// compares the store's own bytes rather than a re-serialisation of them.
@@ -197,12 +214,14 @@ func (e *TaskUnavailable) Error() string { return "store: " + e.Reason }
 
 // AcquireRequest asks for a lease.
 type AcquireRequest struct {
-	TaskID   string
-	Owner    string
-	Agent    string
-	ClientID string
-	RunID    string
-	Branch   string
+	TaskID       string
+	Owner        string
+	Agent        string
+	ClientID     string
+	RunID        string
+	Branch       string
+	WorktreePath string
+	WorktreeID   string
 	// TTL bounds how long the lease survives without renewal. Zero is refused:
 	// a lease that cannot expire is a task that stays locked when its holder
 	// dies, and the harness cannot tell the difference between a builder that
@@ -226,6 +245,7 @@ func (c *Client) Acquire(ctx context.Context, req AcquireRequest) (*Lease, error
 	for flag, value := range map[string]string{
 		"--agent": req.Agent, "--client-id": req.ClientID,
 		"--run-id": req.RunID, "--branch": req.Branch,
+		"--worktree-path": req.WorktreePath, "--worktree-id": req.WorktreeID,
 	} {
 		if value != "" {
 			args = append(args, flag, value)

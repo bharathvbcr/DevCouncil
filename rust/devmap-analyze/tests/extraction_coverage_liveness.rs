@@ -155,18 +155,19 @@ fn a_lost_caller_is_not_confident_evidence_of_death() {
 /// The over-fire guard, and the reason this counts through
 /// `Extraction::is_parse_failure` rather than a bare `matches!`.
 ///
-/// Markdown, JSON, YAML, config and HTML all report `ParseOutcome::Failed` for
-/// want of a grammar that does not exist and never will — 294 of this
-/// repository's 1,310 files. Counting those would mark every build of every
-/// real repository degraded and cap every dead-code finding in it, which is a
-/// flag carrying no information.
+/// Markdown, JSON, YAML, config and HTML have no grammar and never will — 294
+/// of this repository's 1,310 files. They report `ParseOutcome::Skipped` with
+/// `ExtractionEngine::NotApplicable` (they once reported `Failed`, which is why
+/// `is_parse_failure` also excludes `NotApplicable`). Counting those would mark
+/// every build of every real repository degraded and cap every dead-code
+/// finding in it, which is a flag carrying no information.
 #[test]
 fn a_prose_file_with_no_grammar_is_not_lost_coverage() {
     let mut extractions = fixture();
     let readme = extract_file("README.md", "# Title\n\nSome prose.\n");
     assert!(
-        matches!(readme.parse_outcome, ParseOutcome::Failed { .. }),
-        "fixture assumption: prose reports Failed — {:?}",
+        matches!(readme.parse_outcome, ParseOutcome::Skipped { .. }),
+        "fixture assumption: prose reports Skipped — {:?}",
         readme.parse_outcome
     );
     assert!(

@@ -71,7 +71,7 @@ fn a_seat_profile_with_the_mcp_server_and_no_hooks_is_warned_about() {
     fs::create_dir_all(&decoy).unwrap();
     fs::write(
         decoy.join("settings.json"),
-        r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-start"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/abs/devmap hook user-prompt-submit"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#,
     )
     .unwrap();
     register_mcp(&home.join(".claude.json"));
@@ -96,7 +96,7 @@ fn a_seat_profile_with_the_mcp_server_and_no_hooks_is_warned_about() {
 #[test]
 fn hooks_in_any_scope_the_profile_loads_clear_the_warning() {
     let cwd = scratch("scopes-cwd");
-    let hooks = r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#;
+    let hooks = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-start"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/abs/devmap hook user-prompt-submit"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#;
     for place in ["profile", "project", "project-local"] {
         let home = scratch("scopes-home");
         let profile = home.join("profile");
@@ -124,7 +124,7 @@ fn an_enabled_plugin_that_ships_hooks_clears_the_warning() {
     fs::create_dir_all(bundle.join("hooks")).unwrap();
     fs::write(
         bundle.join("hooks/hooks.json"),
-        r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"devmap hook session-end"}]}]}}"#,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"devmap hook session-start"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"devmap hook user-prompt-submit"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"devmap hook session-end"}]}]}}"#,
     )
     .unwrap();
     fs::write(bundle.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
@@ -216,7 +216,40 @@ fn a_profile_with_only_a_pre_tool_use_hook_is_still_warned_about() {
     .unwrap();
     let text = warning(&doctor(&home, &cwd, Some(profile.to_str().unwrap())))
         .expect("no SessionEnd hook, no records");
+    assert!(text.contains("SessionStart"), "{text}");
+    assert!(text.contains("UserPromptSubmit"), "{text}");
     assert!(text.contains("SessionEnd"), "{text}");
+}
+
+#[test]
+fn missing_session_start_or_user_prompt_submit_hook_is_named_in_warning() {
+    let home = scratch("missing-hooks-home");
+    let cwd = scratch("missing-hooks-cwd");
+    let profile = home.join("profile");
+    register_mcp(&profile.join(".claude.json"));
+    // Only SessionEnd is configured: SessionStart and UserPromptSubmit must be named.
+    fs::write(
+        profile.join("settings.json"),
+        r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#,
+    )
+    .unwrap();
+    let text = warning(&doctor(&home, &cwd, Some(profile.to_str().unwrap())))
+        .expect("missing SessionStart and UserPromptSubmit should warn");
+    assert!(text.contains("SessionStart"), "{text}");
+    assert!(text.contains("UserPromptSubmit"), "{text}");
+    assert!(!text.contains("SessionEnd"), "{text}");
+
+    // Add SessionStart: only UserPromptSubmit remains missing.
+    fs::write(
+        profile.join("settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-start"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#,
+    )
+    .unwrap();
+    let text = warning(&doctor(&home, &cwd, Some(profile.to_str().unwrap())))
+        .expect("missing UserPromptSubmit should warn");
+    assert!(!text.contains("SessionStart"), "{text}");
+    assert!(text.contains("UserPromptSubmit"), "{text}");
+    assert!(!text.contains("SessionEnd"), "{text}");
 }
 
 /// An enabled plugin whose hooks.json lacks SessionEnd records nothing either;

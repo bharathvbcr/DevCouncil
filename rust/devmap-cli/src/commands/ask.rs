@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_scope, emit_search, emit_truncation, emit_unavailable, emit_walk_incomplete,
-    open_for_read, WIDEN_BUDGET,
+    emit_honesty_summary, emit_honesty_summary_prefixed, emit_recovery, emit_scope, emit_search,
+    emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -36,45 +36,44 @@ pub(crate) struct Args {
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    match args {
-        Args {
-            question,
-            budget,
-            min_confidence,
-            evidence: true,
-            paths,
-            languages,
-        } => {
-            let scope = devmap_query::SymbolScope::new(paths, languages)?;
-            let store = open_for_read(cli)?;
-            let engine = store.engine();
-            let pack =
-                engine.ask_evidence_scoped(question, *budget, *min_confidence, scope.as_ref())?;
-            if cli.json {
-                store.emit_answer(cli, serde_json::to_value(&pack)?)?;
-            } else {
-                emit_evidence_pack(&pack, cli.verbose);
-                store.warn_incomplete()?;
-            }
+    run_with_evidence(cli, args, args.evidence)
+}
+
+pub(crate) fn run_evidence(cli: &Cli, args: &Args) -> anyhow::Result<()> {
+    run_with_evidence(cli, args, true)
+}
+
+fn run_with_evidence(cli: &Cli, args: &Args, evidence: bool) -> anyhow::Result<()> {
+    let Args {
+        question,
+        budget,
+        min_confidence,
+        paths,
+        languages,
+        ..
+    } = args;
+    if evidence {
+        let scope = devmap_query::SymbolScope::new(paths, languages)?;
+        let store = open_for_read(cli)?;
+        let engine = store.engine();
+        let pack =
+            engine.ask_evidence_scoped(question, *budget, *min_confidence, scope.as_ref())?;
+        if cli.json {
+            store.emit_answer(cli, serde_json::to_value(&pack)?)?;
+        } else {
+            emit_evidence_pack(&pack, cli.verbose);
+            store.warn_incomplete()?;
         }
-        Args {
-            question,
-            budget,
-            min_confidence,
-            evidence: false,
-            paths,
-            languages,
-        } => {
-            let scope = devmap_query::SymbolScope::new(paths, languages)?;
-            let store = open_for_read(cli)?;
-            let engine = store.engine();
-            let resp = engine.ask_scoped(question, *budget, *min_confidence, scope.as_ref())?;
-            if cli.json {
-                store.emit_answer(cli, serde_json::to_value(&resp)?)?;
-            } else {
-                emit_search(&resp);
-                store.warn_incomplete()?;
-            }
+    } else {
+        let scope = devmap_query::SymbolScope::new(paths, languages)?;
+        let store = open_for_read(cli)?;
+        let engine = store.engine();
+        let resp = engine.ask_scoped(question, *budget, *min_confidence, scope.as_ref())?;
+        if cli.json {
+            store.emit_answer(cli, serde_json::to_value(&resp)?)?;
+        } else {
+            emit_search(&resp, cli.verbose);
+            store.warn_incomplete()?;
         }
     }
     Ok(())
@@ -212,11 +211,10 @@ fn emit_evidence_pack(pack: &devmap_query::EvidencePack, verbose: bool) {
         pack.truncated,
         Some(WIDEN_BUDGET),
     );
-    if let Some(reason) = &pack.walk_incomplete {
-        emit_walk_incomplete(reason, verbose);
-    }
+    emit_honesty_summary(&pack.effective_honesty(), verbose);
     let tests = &pack.related_tests;
-    if !tests.items.is_empty() || tests.hidden > 0 || tests.walk_incomplete.is_some() {
+    let tests_honesty = tests.effective_honesty();
+    if !tests.items.is_empty() || tests.hidden > 0 || !tests_honesty.is_empty() {
         outln!("");
         outln!("Related tests (reach the hits over call edges; not run):");
         for test in &tests.items {
@@ -253,11 +251,10 @@ fn emit_evidence_pack(pack: &devmap_query::EvidencePack, verbose: bool) {
             tests.truncated,
             Some(WIDEN_BUDGET),
         );
-        if let Some(reason) = &tests.walk_incomplete {
-            emit_walk_incomplete(&format!("related tests: {reason}"), verbose);
-        }
+        emit_honesty_summary_prefixed("related tests", &tests_honesty, verbose);
     }
     if let Some(gap) = &pack.coverage_gap {
         outln!("note: call-graph coverage: {gap}");
     }
+    emit_recovery(pack.recovery.as_ref(), None);
 }

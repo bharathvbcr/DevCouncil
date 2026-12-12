@@ -28,6 +28,11 @@ func TestNamesCmdProgramReadsOnlyCommandPosition(t *testing.T) {
 		"timeout 5 cmd",
 		"gsudo cmd",
 		"conhost cmd.exe",
+		"conhost.exe. cmd",
+		`'conhost.exe::$DATA' cmd`,
+		`C:\Windows\System32\conhost.exe. cmd`,
+		"env.exe. cmd",
+		"xargs xargs xargs xargs xargs xargs xargs xargs xargs cmd",
 		"find . -exec cmd /C x ';'",
 		"echo $(cmd /C x)",
 		"echo `cmd /C x`",
@@ -51,6 +56,7 @@ func TestNamesCmdProgramReadsOnlyCommandPosition(t *testing.T) {
 		"git log -- cmd/devcouncil",
 		"echo 'cmd /C x'",
 		"echo $(ls cmd)",
+		"xargs xargs xargs xargs xargs xargs xargs xargs xargs echo hi",
 	} {
 		if NamesCmdProgram(line) {
 			t.Errorf("%q: cmd is only an argument; want it not named", line)

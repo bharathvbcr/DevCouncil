@@ -1,0 +1,41 @@
+{
+  "contract": "dcverify-stdio/v2",
+  "schema_version": 2,
+  "evidence_schema_versions": [1],
+  "about": "What `dcverify` writes on stdout for every command at wire schema v2. The field-level schema is protocols/dcverify/v2.schema.json, from which the Rust and Go bindings are generated; this file is the per-command replay contract the live stdio tests hold the binary to. Every invocation prints exactly one JSON object carrying `ok`. A failed check or unparseable diff exits 2 with `{\"ok\":false,\"error\":\"...\"}` and never mimics an empty success result. v2 supersedes stdio.v1.json: `check` replies carry `schema_version`, and a skipped binary scan is reported as a structured `binary_scan_degraded` entry instead of a sentinel in `stub_ast_degraded`. Additive-only within v2: a producer may add optional fields, never remove or retype required ones.",
+  "documents": {
+    "version": {
+      "command": "dcverify --version",
+      "stdin": "none",
+      "required": {"ok": "boolean", "id": "string", "component": "string", "version": "string"},
+      "exit": "0"
+    },
+    "health": {
+      "command": "dcverify health",
+      "stdin": "none",
+      "required": {"ok": "boolean", "id": "string", "component": "string", "version": "string", "verifier": "string", "schema_version": "number", "evidence_schema_versions": "array"},
+      "exit": "0"
+    },
+    "check": {
+      "command": "dcverify [check] [--root ROOT] [--planned PATHS_NEWLINE_SEPARATED] [--coverage LCOV_PATH]",
+      "stdin": "unified diff bytes (bounded by 32 MiB, lossily UTF-8 decoded)",
+      "required": {"ok": "boolean", "schema_version": "number", "files": "number", "stub_ast_parsed_files": "number", "runner_hijack_checked": "boolean", "lean_tcb_checked": "boolean", "in_scope": "array", "orphans": "array", "untouched_planned": "array", "findings": "array", "coverage_unmeasured": "array", "coverage_gaps": "array", "coverage_skipped_by_type": "array", "substance": "object", "stub_ast_degraded": "array", "binary_scan_degraded": "array"},
+      "nested": {
+        "substance": {"added_lines": "number", "substantive_lines": "number", "trivial": "number", "moved": "number", "repeated": "number", "generated": "number", "judged": "boolean", "low": "boolean", "files": "array"}
+      },
+      "exit": "0 when gates ran; 2 with error_envelope when diff cannot be parsed or input is invalid"
+    },
+    "evidence_check": {
+      "command": "dcverify evidence-check --contract FILE --bundle FILE --artifacts-root DIR --expected-contract-sha256 HEX --expected-capability-sha256 HEX --expected-run-id ID --expected-session-id ID --expected-epoch N",
+      "stdin": "none",
+      "required": {"ok": "boolean", "evidence_schema_version": "number", "verdict": "string", "contract_sha256": "string", "bundle_sha256": "string", "run_id": "string", "criteria": "array", "issues": "array"},
+      "exit": "0 when verification report produced; 2 with error_envelope on invalid arguments or unreadable inputs"
+    },
+    "error_envelope": {
+      "command": "any dcverify command that fails (unknown command/flag, unparseable diff, invalid input)",
+      "stdin": "optional",
+      "required": {"ok": "boolean", "error": "string"},
+      "exit": "2 with ok === false and non-empty error"
+    }
+  }
+}
