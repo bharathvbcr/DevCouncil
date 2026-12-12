@@ -79,6 +79,7 @@ impl RootResolveInput {
         let mut attempts = Vec::new();
         // A root whose lease is corrupt was skipped in discovery; if nothing
         // else resolved, say why it was skipped.
+        let mut seen_lease_roots = std::collections::BTreeSet::new();
         for root in self
             .mcp_roots
             .iter()
@@ -86,8 +87,11 @@ impl RootResolveInput {
             .take(MAX_ROOTS)
             .chain([&self.client_cwd])
         {
-            let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-            if let Err(detail) = effective_store_for_root(&canonical) {
+            let candidate = resolve_worktree_root_for_store(root);
+            if !seen_lease_roots.insert(candidate.clone()) {
+                continue;
+            }
+            if let Err(detail) = effective_store_for_root(&candidate) {
                 attempts.push(ResolveAttempt {
                     source: "stacked lease",
                     detail,
@@ -187,10 +191,7 @@ impl RootResolveInput {
             Some(roots) => roots_with_stores(roots.iter().take(MAX_ROOTS)),
             None => Vec::new(),
         };
-        let cwd = self
-            .client_cwd
-            .canonicalize()
-            .unwrap_or_else(|_| self.client_cwd.clone());
+        let cwd = resolve_worktree_root_for_store(&self.client_cwd);
         if matches!(effective_store_for_root(&cwd), Ok(Some(_)))
             && !out.iter().any(|root| root == &cwd)
         {
@@ -479,17 +480,33 @@ fn canonical_store_path(path: PathBuf) -> Result<PathBuf, String> {
         .map_err(|error| format!("unsafe store path {}: {error}", path.display()))
 }
 
+/// Resolve `dir` to its enclosing git worktree root when `dir` itself does not
+/// directly hold a DevMap store or stacked lease.
+///
+/// Uses [`devmap_extract::git_worktree_root`], which walks upward and stops at
+/// the nearest `.git` directory or gitfile — never climbing past an inner
+/// repository into an outer parent repository.
+pub(crate) fn resolve_worktree_root_for_store(dir: &Path) -> PathBuf {
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if matches!(effective_store_for_root(&canonical), Ok(Some(_)) | Err(_)) {
+        return canonical;
+    }
+    devmap_extract::git_worktree_root(&canonical)
+        .map(|git_root| git_root.canonicalize().unwrap_or(git_root))
+        .unwrap_or(canonical)
+}
+
 /// MCP roots that have a store (or valid stacked lease), de-duplicated by canonical directory path.
 pub fn roots_with_stores<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for root in roots {
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-        if !matches!(effective_store_for_root(&canonical), Ok(Some(_))) {
+        let candidate = resolve_worktree_root_for_store(root);
+        if !matches!(effective_store_for_root(&candidate), Ok(Some(_))) {
             continue;
         }
-        if seen.insert(canonical.clone()) {
-            out.push(canonical);
+        if seen.insert(candidate.clone()) {
+            out.push(candidate);
         }
     }
     out
@@ -1094,5 +1111,66 @@ mod tests {
         fs::write(&lease, serde_json::to_vec(&body).unwrap()).unwrap();
         let err = effective_store_for_root(&root).expect_err("fails closed");
         assert!(err.contains("bytes]"), "a cut names itself: {err}");
+    }
+
+    #[test]
+    fn discovery_resolves_monorepo_subdirectory_to_enclosing_worktree_root() {
+        let base = scratch("walkup-sub");
+        let repo = base.join("monorepo");
+        let subdir = repo.join("packages/api");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&subdir).unwrap();
+        let store = paths::store_path(&repo);
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::write(&store, b"sqlite").unwrap();
+
+        let canon_repo = repo.canonicalize().unwrap();
+        // Via client_cwd inside subdirectory
+        let from_cwd = RootResolveInput {
+            mcp_roots: None,
+            client_cwd: subdir.clone(),
+            explicit_db: None,
+        };
+        assert_eq!(from_cwd.candidate_roots(), vec![canon_repo.clone()]);
+        assert_eq!(from_cwd.resolve().unwrap(), store.canonicalize().unwrap());
+
+        // Via mcp_roots inside subdirectory
+        let from_mcp = RootResolveInput {
+            mcp_roots: Some(vec![subdir.clone()]),
+            client_cwd: base.clone(),
+            explicit_db: None,
+        };
+        assert_eq!(from_mcp.candidate_roots(), vec![canon_repo]);
+        assert_eq!(from_mcp.resolve().unwrap(), store.canonicalize().unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discovery_stops_at_nested_git_boundary_without_climbing_to_outer_repo() {
+        let base = scratch("walkup-nested");
+        let outer = base.join("outer");
+        let inner = outer.join("vendor/inner");
+        let inner_sub = inner.join("src");
+        fs::create_dir_all(outer.join(".git")).unwrap();
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        fs::create_dir_all(&inner_sub).unwrap();
+        // Only outer has a store; inner has none.
+        let outer_store = paths::store_path(&outer);
+        fs::create_dir_all(outer_store.parent().unwrap()).unwrap();
+        fs::write(&outer_store, b"sqlite").unwrap();
+
+        let input = RootResolveInput {
+            mcp_roots: Some(vec![inner_sub.clone()]),
+            client_cwd: inner_sub,
+            explicit_db: None,
+        };
+        assert!(
+            input.candidate_roots().is_empty(),
+            "must not climb past inner .git into outer repo"
+        );
+        assert!(input.resolve().is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
