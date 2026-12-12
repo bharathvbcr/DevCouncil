@@ -187,3 +187,83 @@ func TestClientBlastFailsRatherThanReturningAnEmptyAnswer(t *testing.T) {
 		t.Error("unparseable output was accepted")
 	}
 }
+
+func TestBlastDecodesFilesModulesOwnersAndSeedDetails(t *testing.T) {
+	doc := `{
+  "change": "HEAD~1..` + blastHead + `",
+  "complete": true,
+  "changed_files": [{"path": "pkg/a/core.go", "status": {"kind": "modified"}}],
+  "seeds": [
+    {"qualified_name": "pkg/a/core.go::Run", "file_path": "pkg/a/core.go", "start_line": 10, "end_line": 25, "changed_lines": 7, "deletion_only": false},
+    {"qualified_name": "pkg/a/core.go::Old", "file_path": "pkg/a/core.go", "start_line": 30, "end_line": 35, "changed_lines": 2, "deletion_only": true}
+  ],
+  "impacted": [
+    {"qualified_name": "pkg/b/handler.go::Serve", "file_path": "pkg/b/handler.go", "distance": 1}
+  ],
+  "files": [
+    {"path": "pkg/a/core.go", "symbols": 2, "nearest_distance": 0, "changed": true},
+    {"path": "pkg/b/handler.go", "symbols": 1, "nearest_distance": 1, "changed": false}
+  ],
+  "modules": [
+    {"path": "pkg/a", "files": 1, "symbols": 2, "nearest_distance": 0, "changed": true, "test_signal": "changed"},
+    {"path": "pkg/b", "files": 1, "symbols": 1, "nearest_distance": 1, "changed": false, "test_signal": "stale"},
+    {"path": ".", "files": 1, "symbols": 1, "nearest_distance": 2, "changed": false, "test_signal": "none"}
+  ],
+  "tests": [{"path": "pkg/a/core_test.go", "distance": 1}],
+  "owners": [{"name": "Alice Dev", "email": "alice@example.com"}],
+  "unattributed": [],
+  "unavailable": []
+}`
+	b, err := DecodeBlast([]byte(doc))
+	if err != nil {
+		t.Fatalf("DecodeBlast failed: %v", err)
+	}
+	if len(b.Seeds) != 2 || b.Seeds[0].ChangedLines != 7 || b.Seeds[0].DeletionOnly || b.Seeds[1].ChangedLines != 2 || !b.Seeds[1].DeletionOnly {
+		t.Fatalf("seeds = %+v", b.Seeds)
+	}
+	if len(b.Files) != 2 || b.Files[0].Path != "pkg/a/core.go" || !b.Files[0].Changed || b.Files[1].NearestDistance != 1 {
+		t.Fatalf("files = %+v", b.Files)
+	}
+	if len(b.Modules) != 3 || b.Modules[0].TestSignal != "changed" || b.Modules[1].TestSignal != "stale" || b.Modules[2].Path != "." || b.Modules[2].TestSignal != "none" {
+		t.Fatalf("modules = %+v", b.Modules)
+	}
+	if len(b.Owners) != 1 || b.Owners[0].Name != "Alice Dev" || b.Owners[0].Email != "alice@example.com" {
+		t.Fatalf("owners = %+v", b.Owners)
+	}
+}
+
+func TestBlastRefusesInvalidFilesModulesAndImpactedPaths(t *testing.T) {
+	baseDoc := func(files, modules, impacted string) string {
+		return `{
+  "change": "HEAD~1..` + blastHead + `",
+  "complete": true,
+  "changed_files": [],
+  "seeds": [],
+  "impacted": ` + impacted + `,
+  "files": ` + files + `,
+  "modules": ` + modules + `,
+  "tests": [],
+  "owners": [],
+  "unattributed": [],
+  "unavailable": []
+}`
+	}
+	cases := map[string]string{
+		"traversal file":      baseDoc(`[{"path":"../secret.go","symbols":1,"nearest_distance":0,"changed":true}]`, `[]`, `[]`),
+		"absolute file":       baseDoc(`[{"path":"/etc/passwd","symbols":1,"nearest_distance":0,"changed":true}]`, `[]`, `[]`),
+		"backslash file":      baseDoc(`[{"path":"pkg\\a.go","symbols":1,"nearest_distance":0,"changed":true}]`, `[]`, `[]`),
+		"negative file dist":  baseDoc(`[{"path":"pkg/a.go","symbols":1,"nearest_distance":-1,"changed":true}]`, `[]`, `[]`),
+		"traversal module":    baseDoc(`[]`, `[{"path":"pkg/../etc","files":1,"symbols":1,"nearest_distance":0,"changed":true,"test_signal":"none"}]`, `[]`),
+		"dot-prefix module":   baseDoc(`[]`, `[{"path":"./pkg","files":1,"symbols":1,"nearest_distance":0,"changed":true,"test_signal":"none"}]`, `[]`),
+		"absolute module":     baseDoc(`[]`, `[{"path":"/etc","files":1,"symbols":1,"nearest_distance":0,"changed":true,"test_signal":"none"}]`, `[]`),
+		"empty module":        baseDoc(`[]`, `[{"path":"","files":1,"symbols":1,"nearest_distance":0,"changed":true,"test_signal":"none"}]`, `[]`),
+		"traversal impacted":  baseDoc(`[]`, `[]`, `[{"file_path":"../x.go","qualified_name":"x::F","distance":1}]`),
+		"negative impacted":   baseDoc(`[]`, `[]`, `[{"file_path":"pkg/x.go","qualified_name":"x::F","distance":-1}]`),
+		"empty impacted name": baseDoc(`[]`, `[]`, `[{"file_path":"pkg/x.go","qualified_name":"","distance":1}]`),
+	}
+	for name, doc := range cases {
+		if b, err := DecodeBlast([]byte(doc)); err == nil {
+			t.Errorf("%s decoded unexpectedly: %+v", name, b)
+		}
+	}
+}
