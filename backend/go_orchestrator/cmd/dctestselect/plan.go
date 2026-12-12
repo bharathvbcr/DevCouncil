@@ -88,12 +88,13 @@ type Plan struct {
 	// skipped and nothing can be outside the selection. It is also the plan for
 	// a selection that names every package of a suite's universe: that command
 	// would be the full suite's own, run twice.
-	Everything bool       `json:"everything"`
-	Widened    []Widening `json:"widened"`
-	Selected   []Selected `json:"selected"`
-	Dropped    []Dropped  `json:"dropped"`
-	Full       []Command  `json:"full"`
-	Notices    []string   `json:"notices"`
+	Everything   bool       `json:"everything"`
+	DeferredFull []string   `json:"deferred_full,omitempty"`
+	Widened      []Widening `json:"widened"`
+	Selected     []Selected `json:"selected"`
+	Dropped      []Dropped  `json:"dropped"`
+	Full         []Command  `json:"full"`
+	Notices      []string   `json:"notices"`
 }
 
 // normalize turns every list a plan decoded as JSON null into an empty one. The
@@ -403,6 +404,7 @@ func BuildPlan(in Inputs) Plan {
 		if len(kept) == 0 {
 			return everything(goFull)
 		}
+		p.DeferredFull = append(p.DeferredFull, "go")
 		p.Notices = append(p.Notices, goFull+"; that command is dropped from the fast phase and the full suite runs it")
 	}
 	p.Selected = kept

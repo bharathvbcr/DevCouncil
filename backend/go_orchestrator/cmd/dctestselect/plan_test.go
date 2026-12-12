@@ -706,6 +706,9 @@ func TestARustSelectionOneCrateShortOfTheUniverseIsNotCollapsed(t *testing.T) {
 	if p.Everything {
 		t.Fatalf("four of five crates must stay a selection: %v", p.Widened)
 	}
+	if len(p.DeferredFull) != 0 {
+		t.Errorf("narrow subset must not defer any full suite: %v", p.DeferredFull)
+	}
 	wantCmd(t, p, "cargo test --locked -p ca -p cb -p cc -p cf --no-fail-fast")
 }
 
@@ -722,6 +725,9 @@ func TestAFullGoSelectionBesideARustSubsetDropsOnlyTheGoCommand(t *testing.T) {
 	p := BuildPlan(in)
 	if p.Everything {
 		t.Fatalf("a Rust subset must keep its fast phase: widened=%v", p.Widened)
+	}
+	if !reflect.DeepEqual(p.DeferredFull, []string{"go"}) {
+		t.Errorf("DeferredFull = %v, want [go]", p.DeferredFull)
 	}
 	wantCmd(t, p, "cargo test --locked -p ca --no-fail-fast")
 	for _, c := range cmds(p) {
