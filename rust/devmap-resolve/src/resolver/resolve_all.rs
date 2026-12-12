@@ -2077,12 +2077,14 @@ impl Resolver {
                     // an in-repo member inherited through such a chain would
                     // otherwise have no edge at all.
                     //
-                    // Kotlin is parked (ft-87b28bb6f7ee8702a35b06117e7efc0b):
-                    // inside a lambda with receiver (`build { helper() }`,
-                    // `build(block: Other.() -> Unit)`) the bare call names
-                    // the lambda's receiver, and the extraction records no
-                    // lambda-literal spans, so the rung would bind the
-                    // enclosing class's member at ReceiverType 1.0 wrongly.
+                    // Kotlin bare member lookup is enabled outside lambda
+                    // literals (`!ext.in_kotlin_lambda`): inside a lambda with
+                    // receiver (`build { helper() }`) the bare call may name
+                    // the lambda's receiver, so lambda bodies abstain while
+                    // ordinary method bodies resolve inherited members (`kg.H1`)
+                    // via the JVM inheritance resolver (`resolve_name`), which
+                    // enforces private-member, multi-level overload, and
+                    // external-class-vs-interface soundness rules.
                     if resolution.is_none()
                         && family == LangFamily::Swift
                         && call.receiver_expr.is_none()
@@ -2113,6 +2115,48 @@ impl Resolver {
                                     target_file,
                                     receiver_type,
                                 }));
+                            }
+                        }
+                    }
+                    if resolution.is_none()
+                        && family == LangFamily::Kotlin
+                        && !ext.in_kotlin_lambda(call.span.start_byte)
+                        && call.receiver_expr.is_none()
+                        && ext
+                            .local_binding_at(call.span.start_byte, &call.callee_name)
+                            .is_none()
+                    {
+                        if let Some(caller) = call
+                            .caller_symbol
+                            .as_deref()
+                            .filter(|caller| {
+                                !self.scope_declares_local(&ext.file_path, caller, &call.callee_name)
+                            })
+                        {
+                            if self.self_type_at(&ext.file_path, LangFamily::Kotlin, caller).is_some() {
+                                let site = names::NameSite {
+                                    file: ext.file_path.as_str(),
+                                    language: "kotlin",
+                                    enclosing: Some(caller),
+                                    byte_offset: call.span.start_byte,
+                                    call: true,
+                                };
+                                if let names::NameVerdict::Decl(id) = self.resolve_name(
+                                    &site,
+                                    &call.callee_name,
+                                    names::Namespace::Method,
+                                ) {
+                                    if let Some(row_idx) = self.jvm_row_of(&id) {
+                                        let row = &self.jvm_decl_rows[row_idx];
+                                        if !row.container.is_empty() {
+                                            resolution = Some(Arc::new(Resolution::ReceiverType {
+                                                target_symbol: row.symbol.clone(),
+                                                target_file: id.file.to_string(),
+                                                receiver_type: row.container.to_string(),
+                                            }));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2257,15 +2301,26 @@ impl Resolver {
                         } else if candidates.declarations == 1 {
                             let (target_f, target_identity) = &candidates.rows[0];
                             // A Swift type nested in another type is named
-                            // bare only from inside that type; from anywhere
-                            // else the one namesake this rung found is not it.
+                            // bare only from inside that type; a Swift method
+                            // is reachable bare only from its owning type or a
+                            // subtype; and a declaration in another Swift
+                            // module is unreachable without sharing or
+                            // importing that module.
                             let out_of_scope = family == LangFamily::Swift
-                                && self.swift_nested_type_is_out_of_scope(
+                                && (self.swift_nested_type_is_out_of_scope(
                                     &ext.file_path,
                                     call.caller_symbol.as_deref(),
                                     target_f,
                                     target_identity,
-                                );
+                                ) || self.swift_method_is_out_of_scope(
+                                    &ext.file_path,
+                                    call.caller_symbol.as_deref(),
+                                    target_f,
+                                    target_identity,
+                                ) || self.swift_module_is_out_of_scope(
+                                    ext,
+                                    target_f,
+                                ));
                             if !out_of_scope
                                 && !self.plain_c_caller_declines_method(
                                     family,

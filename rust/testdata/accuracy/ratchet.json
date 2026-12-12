@@ -7,9 +7,9 @@
   },
   "kotlin": {
     "forbid_any_tier_rows": 5,
-    "known_failing": 7,
+    "known_failing": 0,
     "positive_rows": 70,
-    "present": 63
+    "present": 70
   },
   "python": {
     "forbid_any_tier_rows": 30,
@@ -25,9 +25,9 @@
   },
   "swift": {
     "forbid_any_tier_rows": 10,
-    "known_failing": 4,
+    "known_failing": 1,
     "positive_rows": 117,
-    "present": 113
+    "present": 116
   },
   "typescript": {
     "forbid_any_tier_rows": 31,

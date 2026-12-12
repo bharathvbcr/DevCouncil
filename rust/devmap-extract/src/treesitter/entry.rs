@@ -1403,6 +1403,16 @@ pub(super) fn extract_treesitter_before_deadline(
                     deadline,
                 );
                 let py_facts = crate::pyfacts::collect(root, source, lang, &symbols, deadline);
+                let (scope_receivers, kotlin_lambda_spans) = if lang == "kotlin" {
+                    crate::langcalls::kotlin::scope_receivers_and_lambdas(root, source)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let kotlin_fn_facts = if lang == "kotlin" {
+                    crate::langcalls::kotlin::fn_facts(&symbols, root, source)
+                } else {
+                    Vec::new()
+                };
                 // Bound rather than returned: the embedded-script merge below
                 // still has to run, and it mutates this value in place.
                 let mut extraction = Extraction {
@@ -1428,8 +1438,11 @@ pub(super) fn extract_treesitter_before_deadline(
                     jvm_package: matches!(lang, "kotlin" | "java")
                         .then(|| jvm_package_name(root, source))
                         .flatten(),
-                    scope_receivers: if lang == "kotlin" {
-                        crate::langcalls::kotlin::scope_receivers(root, source)
+                    scope_receivers,
+                    kotlin_lambda_spans,
+                    kotlin_fn_facts,
+                    kotlin_call_type_args: if lang == "kotlin" {
+                        crate::langcalls::kotlin::call_type_args(root, source)
                     } else {
                         Vec::new()
                     },

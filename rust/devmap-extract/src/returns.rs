@@ -102,12 +102,52 @@ fn kotlin_return(callable: Node) -> Option<Node> {
     None
 }
 
+/// A Kotlin expression-body function with no written return type whose body is
+/// a direct constructor call: `private fun zqBuild() = ZqService()`.
+fn kotlin_expr_body_return(callable: Node, source: &str) -> Option<String> {
+    if callable.kind() != "function_declaration" {
+        return None;
+    }
+    let mut cursor = callable.walk();
+    let body = callable
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "function_body")?;
+    let mut raw_cur = body.walk();
+    if !body.children(&mut raw_cur).any(|child| child.kind() == "=") {
+        return None;
+    }
+    if body.named_child_count() != 1 {
+        return None;
+    }
+    let expr = body.named_child(0)?;
+    if expr.kind() != "call_expression" {
+        return None;
+    }
+    let callee = expr.named_child(0)?;
+    let name_node = match callee.kind() {
+        "identifier" => callee,
+        "navigation_expression" => {
+            let count = callee.named_child_count();
+            callee.named_child(count.checked_sub(1)?)?
+        }
+        _ => return None,
+    };
+    if name_node.kind() != "identifier" {
+        return None;
+    }
+    let text = name_node.utf8_text(source.as_bytes()).ok()?.trim();
+    (!text.is_empty()
+        && text.len() <= MAX_RETURN_TYPE_BYTES
+        && text.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+    .then(|| text.to_string())
+}
+
 /// The written return type of `callable`, trimmed, or `None`.
 ///
 /// Grammar fields, as declared by each grammar's `node-types.json`: Go
 /// `result`, Java `type`, and `return_type` for TypeScript, Python and Rust.
 fn written_return(callable: Node, source: &str) -> Option<String> {
-    let node = callable
+    let Some(node) = callable
         .child_by_field_name("return_type")
         .or_else(|| callable.child_by_field_name("result"))
         .or_else(|| {
@@ -116,7 +156,10 @@ fn written_return(callable: Node, source: &str) -> Option<String> {
                 .flatten()
         })
         .or_else(|| swift_return(callable))
-        .or_else(|| kotlin_return(callable))?;
+        .or_else(|| kotlin_return(callable))
+    else {
+        return kotlin_expr_body_return(callable, source);
+    };
     let node = if node.kind() == "parameter_list" {
         // Go's parenthesised result list. One unnamed result is a type in
         // parentheses; anything more — `(T, error)` — is a tuple the caller

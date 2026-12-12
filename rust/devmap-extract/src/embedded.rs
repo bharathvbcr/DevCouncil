@@ -1336,6 +1336,8 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
             declared_type: None,
             initializer: None,
             held_by: None,
+            element_of: None,
+            lambda_param_of: None,
         }));
 }
 

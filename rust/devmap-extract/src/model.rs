@@ -1137,6 +1137,70 @@ pub struct ScopeReceiver {
     pub receiver: String,
 }
 
+/// A Swift `typealias` declaration with its optional owning type and target type.
+///
+/// Replaces flat alias names so the resolver can resolve cross-file extension
+/// typealiases (`extension Depot { typealias Stock = Lot }`) inside their owning
+/// type while abstaining on ambiguous or unresolvable aliases.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SwiftTypeAlias {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+fn deserialize_swift_type_aliases<'de, D>(deserializer: D) -> Result<Vec<SwiftTypeAlias>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Legacy(String),
+        Structured(SwiftTypeAlias),
+    }
+
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Legacy(name) => SwiftTypeAlias {
+                name,
+                owner: None,
+                target: None,
+            },
+            Entry::Structured(alias) => alias,
+        })
+        .collect())
+}
+
+/// Structured typing facts for a Kotlin function declaration: its type-parameter
+/// list, any `Class<T>` parameter binding a type parameter, and parameter types
+/// of its trailing function-type parameter.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KotlinFnFact {
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_type_params: Vec<(usize, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lambda_param_types: Vec<Option<String>>,
+}
+
+/// Explicit type arguments (`fn<T>()`) and `T::class.java` / `T::class`
+/// arguments recorded at a Kotlin call site, keyed by the call's `start_byte`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KotlinCallTypeArg {
+    pub start_byte: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_arg_types: Vec<(usize, String)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedCall {
     pub caller_symbol: Option<String>,
@@ -2129,13 +2193,28 @@ pub struct Extraction {
     /// in scope — which the call alone cannot say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_receivers: Vec<ScopeReceiver>,
-    /// Names a Swift file declares with `typealias`, anywhere in it, sorted. A
-    /// member alias (`extension Host { typealias Entry = Item }`) makes `Entry`
-    /// another spelling of `Item` inside `Host`, and a file that writes `Entry`
-    /// cannot tell that from a top-level `Entry` declared elsewhere; the
-    /// resolver, which sees every file, abstains on such a name.
+    /// Byte spans of every Kotlin `lambda_literal` in the file, sorted. Used to
+    /// refuse bare enclosing-class member fallback inside unmodelled DSL lambdas.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub swift_type_aliases: Vec<String>,
+    pub kotlin_lambda_spans: Vec<TextRange>,
+    /// Structured typing facts for Kotlin function declarations (type parameters,
+    /// `Class<T>` parameter bindings, and function-type parameter lists).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kotlin_fn_facts: Vec<KotlinFnFact>,
+    /// Explicit type arguments and `T::class.java` arguments at Kotlin call sites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kotlin_call_type_args: Vec<KotlinCallTypeArg>,
+    /// Structured `typealias` records a Swift file declares, sorted. A member
+    /// alias (`extension Depot { typealias Stock = Lot }`) stores its owning
+    /// type (`Depot`) and target (`Lot`) so the resolver resolves it inside
+    /// `Depot` instead of abstaining, while still abstaining on ambiguous or
+    /// unresolvable aliases.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_swift_type_aliases"
+    )]
+    pub swift_type_aliases: Vec<SwiftTypeAlias>,
     /// Whether a Go file carries a build constraint — a `//go:build` or
     /// `// +build` directive, or an implicit `_GOOS`/`_GOARCH` filename suffix.
     /// Always false for non-Go files.
@@ -2856,9 +2935,24 @@ pub struct LocalBinding {
     /// wrapper's own methods (`deref::RUST_WRAPPER_OWN_METHODS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_by: Option<String>,
+    /// Swift: the collection initializer shape (`loadItems`) whose element this
+    /// closure binding (`$0` or single explicit parameter) iterates over when
+    /// the collection's type is not known in-file (`sw.O1c`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_of: Option<String>,
+    /// Kotlin: `(callee_shape, param_index)` when this local is a lambda
+    /// parameter typed by the callee's function-type parameter (`kg.Z2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_param_of: Option<(String, usize)>,
 }
 
 impl Extraction {
+    /// Whether `byte` falls inside any Kotlin `lambda_literal` span in this file.
+    pub fn in_kotlin_lambda(&self, byte: usize) -> bool {
+        self.kotlin_lambda_spans
+            .iter()
+            .any(|range| range.start_byte <= byte && byte < range.end_byte)
+    }
     /// The innermost C++ `namespace` block whose body contains `byte`, if any.
     pub fn cpp_namespace_at(&self, byte: usize) -> Option<&CppNamespaceScope> {
         self.cpp_namespace_scopes
