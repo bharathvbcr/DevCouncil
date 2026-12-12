@@ -439,6 +439,8 @@ mod tests {
     #[test]
     fn unreachable_and_unwired_lines_distinguish_populated_empty_absent_and_incomplete() {
         let base = || devmap_query::Response::<devmap_analyze::DeadSymbolReport> {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             items: Vec::new(),
             shown: 0,
@@ -448,6 +450,7 @@ mod tests {
             tokens_used: 0,
             resolution: devmap_query::ResolutionAvailability::Available,
             walk_incomplete: None,
+            honesty: devmap_query::HonestySummary::default(),
             rungs: None,
             dead_clusters: None,
             dead_clusters_truncated: 0,
@@ -460,6 +463,7 @@ mod tests {
             unresolved_namesakes: None,
             note: None,
             scope: None,
+            recovery: None,
         };
 
         // Populated unreachable files & unwired candidates

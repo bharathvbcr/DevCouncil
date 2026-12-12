@@ -112,6 +112,7 @@ fn emit_diagnostics(report: &devmap_query::DiagnosticsReport, verbose: bool) {
         let kind = match group.kind {
             devmap_analyze::CloneKind::Exact => "exact",
             devmap_analyze::CloneKind::Structural => "structural",
+            devmap_analyze::CloneKind::Near => "near",
         };
         outln!(
             "  {kind}  {} members  {} nodes  #{:016x}",
