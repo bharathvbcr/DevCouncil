@@ -45,6 +45,16 @@ func FixedGapMessage(gapType string) string {
 		return "Changed symbol signature affects callers in the repository."
 	case "api_shape_mismatch":
 		return "API route handler response shape is missing fields read by consumers."
+	case "unwired_file":
+		return "Changed or added file is not imported or wired into production code."
+	case "dead_symbol":
+		return "Unreferenced symbol detected in changed files."
+	case "stranded_code":
+		return "Abandoned symbol cycle detected in changed files."
+	case "duplicate_code":
+		return "Duplicated symbol body detected in changed files."
+	case "structural_bloat":
+		return "Structural complexity, hotspot, or import cycle detected in changed files."
 	default:
 		return "Verification finding detected."
 	}
@@ -78,6 +88,20 @@ func FixedDegradedMessage(code string) string {
 		return "DevMap API shape-check scan did not complete."
 	case verify.DegradedDevMapConeIncomplete:
 		return "DevMap symbol-cone traversal was incomplete; scope containment could not be verified."
+	case verify.DegradedDiagnosticsUnavailable:
+		return "DevMap structural diagnostics could not run or were unavailable."
+	case verify.DegradedDiagnosticsDeadIncomplete:
+		return "DevMap dead-symbol analysis was incomplete."
+	case verify.DegradedDiagnosticsDeadClustersIncomplete:
+		return "DevMap abandoned-cycle analysis was incomplete."
+	case verify.DegradedDiagnosticsDeadTruncated:
+		return "DevMap dead-code results were truncated by a cap."
+	case verify.DegradedDiagnosticsUnwiredIncomplete:
+		return "DevMap unwired-file analysis was incomplete."
+	case verify.DegradedDiagnosticsClonesIncomplete:
+		return "DevMap duplicate-code analysis was incomplete or truncated."
+	case verify.DegradedDiagnosticsGraphIntelIncomplete:
+		return "DevMap graph intelligence analysis was incomplete or truncated."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -120,13 +144,23 @@ func Evaluate(in EvalInput) Report {
 
 	blastQ := QualifyBlastWithMap(in.Blast, in.BlastErr, in.HeadSHA, in.RepoMap)
 
-	findings := make([]FindingItem, 0, len(in.Range.Gaps))
+	var structEval verify.StructuralEvalResult
+	hasStructuralDiagnostics := in.Diagnostics != nil || in.DiagnosticsErr != nil
+	if hasStructuralDiagnostics {
+		structEval = verify.EvaluateStructuralDiagnostics("", in.Diagnostics, in.DiagnosticsErr, in.Range.ChangedFiles, mode)
+	}
+
+	allGaps := make([]verify.Gap, 0, len(in.Range.Gaps)+len(structEval.Gaps))
+	allGaps = append(allGaps, in.Range.Gaps...)
+	allGaps = append(allGaps, structEval.Gaps...)
+
+	findings := make([]FindingItem, 0, len(allGaps))
 	stubAllowed := make([]StubAllowedItem, 0, in.Range.StubAllowedCount)
 	blockingCount := 0
 	advisoryCount := 0
 	hardSafetyCount := 0
 
-	for _, g := range in.Range.Gaps {
+	for _, g := range allGaps {
 		path := ""
 		if g.File != nil {
 			path = *g.File
@@ -187,6 +221,13 @@ func Evaluate(in EvalInput) Report {
 			Code:    d.Code,
 			Path:    redactSecretPath(d.Path),
 			Message: d.Message,
+		})
+	}
+	for _, d := range structEval.Degraded {
+		degraded = append(degraded, DegradedItem{
+			Code:    d.Code,
+			Path:    redactSecretPath(d.Path),
+			Message: FixedDegradedMessage(d.Code),
 		})
 	}
 
@@ -377,6 +418,9 @@ func Evaluate(in EvalInput) Report {
 	}
 	if in.ShapeCheck != nil || in.ShapeCheckErr != nil {
 		gatesRun = append(gatesRun, "devmap_shape_check")
+	}
+	if in.Diagnostics != nil {
+		gatesRun = append(gatesRun, "structural_diagnostics")
 	}
 	if gatesRun == nil {
 		gatesRun = []string{}

@@ -275,14 +275,20 @@ Exit codes:
 		shapeCheck    *devmap.ShapeCheckReport
 		shapeCheckErr error
 	)
+	var (
+		diag    *devmap.Diagnostics
+		diagErr error
+	)
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
 		diffCheckErr = rangeGitErr
+		diagErr = rangeGitErr
 	} else {
 		dmBin, dmErr := resolvePRGateDevmap(root, devmapFlag)
 		if dmErr != nil {
 			blastErr = dmErr
 			diffCheckErr = dmErr
+			diagErr = dmErr
 		} else {
 			gateCtx, gateCancel := context.WithTimeout(ctx, timeout)
 			defer gateCancel()
@@ -293,11 +299,15 @@ Exit codes:
 				if _, buildErr := dm.Build(gateCtx, timeout); buildErr != nil {
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
 					diffCheckErr = blastErr
+					diagErr = blastErr
 				}
 			}
 			if blastErr == nil {
 				blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
 				diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
+				diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
+					Paths: state.Changed,
+				})
 			}
 			if blastErr == nil {
 				previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
@@ -309,19 +319,21 @@ Exit codes:
 	repoMap, _ := repomap.LoadForRoot(root)
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:          mode,
-		BaseSHA:       baseFlag,
-		HeadSHA:       headSHA,
-		MergeBaseSHA:  mergeBaseSHA,
-		Range:         rangeRes,
-		Blast:         blast,
-		BlastErr:      blastErr,
-		DiffCheck:     diffCheck,
-		DiffCheckErr:  diffCheckErr,
-		Previews:      previews,
-		ShapeCheck:    shapeCheck,
-		ShapeCheckErr: shapeCheckErr,
-		RepoMap:       repoMap,
+		Mode:           mode,
+		BaseSHA:        baseFlag,
+		HeadSHA:        headSHA,
+		MergeBaseSHA:   mergeBaseSHA,
+		Range:          rangeRes,
+		Blast:          blast,
+		BlastErr:       blastErr,
+		DiffCheck:      diffCheck,
+		DiffCheckErr:   diffCheckErr,
+		Previews:       previews,
+		ShapeCheck:     shapeCheck,
+		ShapeCheckErr:  shapeCheckErr,
+		RepoMap:        repoMap,
+		Diagnostics:    diag,
+		DiagnosticsErr: diagErr,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

@@ -179,3 +179,11 @@ impl StoreVerdict for crate::model::PreviewReport {
         self.broken_callers.stamp_index_health(state, recovery);
     }
 }
+
+impl StoreVerdict for crate::model::DiagnosticsReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.source_freshness = verdict.clone();
+        self.dead.stamp(verdict);
+        self.clones.stamp(verdict);
+    }
+}

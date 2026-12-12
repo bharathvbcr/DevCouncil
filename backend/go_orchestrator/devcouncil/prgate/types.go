@@ -75,7 +75,9 @@ type EvalInput struct {
 	// RepoMap provides optional authoritative DevMap subsystem and layer
 	// ownership for BlastQualification. When nil, QualifyBlast derives
 	// deterministic directory-based subsystem and layer summaries.
-	RepoMap *repomap.Map
+	RepoMap        *repomap.Map
+	Diagnostics    *devmap.Diagnostics
+	DiagnosticsErr error
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }
