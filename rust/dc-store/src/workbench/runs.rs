@@ -839,3 +839,169 @@ pub(super) fn list(input: &Input<'_>) -> Result<String> {
     let mut rows = statement.query(params_from_iter(&bindings))?;
     page_response(input.conn, collect_page(&mut rows, p.limit)?, total)
 }
+
+const CONTINUE_RECEIPT_STATES: &[&str] = &["delivered", "unresolved", "error"];
+
+fn valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+struct ContinueReceiptRow {
+    digest: String,
+    turn: i64,
+    max_turns: i64,
+    state: String,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    recorded_at: i64,
+}
+
+fn load_continue_receipt_row(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    request_id: &str,
+) -> Result<Option<ContinueReceiptRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT digest,turn,max_turns,state,error_code,error_message,recorded_at FROM work_run_continue_receipts WHERE run_id=?1 AND request_id=?2",
+            params![run_id, request_id],
+            |r| {
+                Ok(ContinueReceiptRow {
+                    digest: r.get(0)?,
+                    turn: r.get(1)?,
+                    max_turns: r.get(2)?,
+                    state: r.get(3)?,
+                    error_code: r.get(4)?,
+                    error_message: r.get(5)?,
+                    recorded_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn format_continue_receipt_item(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    request_id: &str,
+    row: &ContinueReceiptRow,
+) -> Result<String> {
+    let item_id = format!("{run_id}:{request_id}");
+    Ok(conn.query_row(
+        "SELECT json_object('ok',json('true'),'item',json_object('id',?1,'revision',1,'run_id',?2,'request_id',?3,'digest',?4,'turn',?5,'max_turns',?6,'state',?7,'error_code',?8,'error_message',?9,'recorded_at',?10))",
+        params![
+            item_id,
+            run_id,
+            request_id,
+            &row.digest,
+            row.turn,
+            row.max_turns,
+            &row.state,
+            row.error_code.as_deref(),
+            row.error_message.as_deref(),
+            row.recorded_at
+        ],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn put_continue_receipt(input: &Input<'_>, now: i64) -> Result<String> {
+    input.fields(&[
+        "run_id",
+        "request_id",
+        "digest",
+        "turn",
+        "max_turns",
+        "state",
+        "error_code",
+        "error_message",
+    ])?;
+    let run_id = input.id("run_id")?;
+    let request_id = input.id("request_id")?;
+    let digest = input.required_text("digest", 64)?;
+    if !valid_sha256_hex(&digest) {
+        return Err(Error::invalid(
+            "digest must be a 64-character lowercase sha256 hex string",
+        ));
+    }
+    let turn = input.integer("turn", None, MAX_INTEGER)?;
+    if turn <= 0 {
+        return Err(Error::invalid("turn must be positive"));
+    }
+    let max_turns = input.integer("max_turns", None, MAX_INTEGER)?;
+    if max_turns <= 0 {
+        return Err(Error::invalid("max_turns must be positive"));
+    }
+    let state = input.required_text("state", 32)?;
+    if !CONTINUE_RECEIPT_STATES.contains(&state.as_str()) {
+        return Err(Error::invalid("unknown continuation receipt state"));
+    }
+    let error_code = input.text("error_code", 128)?.filter(|s| !s.is_empty());
+    let error_message = input.text("error_message", 2048)?.filter(|s| !s.is_empty());
+    if state == "delivered" && error_code.is_some() {
+        return Err(Error::invalid(
+            "delivered continuation receipt must not carry error_code",
+        ));
+    }
+    if state != "delivered" && error_code.is_none() {
+        return Err(Error::invalid(
+            "non-delivered continuation receipt requires error_code",
+        ));
+    }
+    let run_exists: bool = input.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE id=?1)",
+        [&run_id],
+        |r| r.get(0),
+    )?;
+    if !run_exists {
+        return Err(Error::missing());
+    }
+    if let Some(existing) = load_continue_receipt_row(input.conn, &run_id, &request_id)? {
+        if existing.digest != digest
+            || existing.turn != turn
+            || existing.max_turns != max_turns
+            || existing.state != state
+            || existing.error_code != error_code
+            || existing.error_message != error_message
+        {
+            return Err(refuse(
+                "idempotency_conflict",
+                "a different continuation receipt already exists for this run_id and request_id",
+            ));
+        }
+        return format_continue_receipt_item(input.conn, &run_id, &request_id, &existing);
+    }
+    let row = ContinueReceiptRow {
+        digest,
+        turn,
+        max_turns,
+        state,
+        error_code,
+        error_message,
+        recorded_at: now,
+    };
+    input.conn.execute(
+        "INSERT INTO work_run_continue_receipts(run_id,request_id,digest,turn,max_turns,state,error_code,error_message,recorded_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            &run_id,
+            &request_id,
+            &row.digest,
+            row.turn,
+            row.max_turns,
+            &row.state,
+            row.error_code.as_deref(),
+            row.error_message.as_deref(),
+            row.recorded_at
+        ],
+    )?;
+    format_continue_receipt_item(input.conn, &run_id, &request_id, &row)
+}
+
+pub(super) fn get_continue_receipt(input: &Input<'_>) -> Result<String> {
+    input.fields(&["run_id", "request_id"])?;
+    let run_id = input.id("run_id")?;
+    let request_id = input.id("request_id")?;
+    let row =
+        load_continue_receipt_row(input.conn, &run_id, &request_id)?.ok_or_else(Error::missing)?;
+    format_continue_receipt_item(input.conn, &run_id, &request_id, &row)
+}

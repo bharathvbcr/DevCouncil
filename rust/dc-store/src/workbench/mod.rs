@@ -40,7 +40,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// version is refused, so every host sharing a profile must be built at the
 /// same one; `dcstore --version` reports it so a host can check that before
 /// handing a profile to a store it did not build.
-pub const WORKBENCH_SCHEMA: i64 = 17;
+pub const WORKBENCH_SCHEMA: i64 = 18;
 const MAX_INTEGER: i64 = 9_007_199_254_740_990;
 // Reserve envelope/cursor space within a 2 MiB response. The collector stops
 // fetching rows at this bound, including for full revision and event documents.
@@ -233,6 +233,7 @@ impl Store {
                 | "runs.finish"
                 | "runs.reconcile"
                 | "runs.cancel"
+                | "runs.continue_receipt.put"
                 | "attention.update"
                 | "notifications.settings.put"
                 | "notifications.claim"
@@ -285,6 +286,7 @@ impl Store {
                     | "automation.list"
                     | "runs.get"
                     | "runs.list"
+                    | "runs.continue_receipt.get"
                     | "attention.get"
                     | "attention.list"
                     | "notifications.settings.get"
@@ -344,6 +346,8 @@ impl Store {
                     params![upgraded.to, upgraded.from, upgraded.backup, prune],
                     |r| r.get(0),
                 )?
+            } else if method == "runs.continue_receipt.put" {
+                runs::put_continue_receipt(&input, now_ms / 1000)?
             } else {
                 mutate(&input, method, now_ms / 1000, now_ms)?
             }
@@ -901,6 +905,13 @@ fn migrate_step(conn: &Connection, from: i64) -> Result<()> {
             // durable outbox (`work_outbox`). Older hosts do not know these
             // tables or their invariants and must refuse this profile.
             conn.execute_batch(include_str!("queue_outbox.sql"))?;
+        }
+        17 => {
+            // Durable continuation receipts (`work_run_continue_receipts`) keyed
+            // by `(run_id, request_id)` so managed continue retries survive job
+            // sweeps and daemon restarts. Older hosts do not know this table and
+            // must refuse this profile.
+            conn.execute_batch(include_str!("continue_receipts.sql"))?;
         }
         other => {
             return Err(Error {
@@ -1792,6 +1803,7 @@ fn read(input: &Input<'_>, method: &str, now: i64) -> Result<String> {
         "automation.list" => automation::list(input),
         "runs.get" => runs::get(input),
         "runs.list" => runs::list(input),
+        "runs.continue_receipt.get" => runs::get_continue_receipt(input),
         "queue.get" => get(input, Entity::Queue),
         "queue.list" => queue::list(input),
         "github_sync.get" => outbox::get_sync(input),
