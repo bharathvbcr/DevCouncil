@@ -2,6 +2,9 @@ package devcouncil
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -61,7 +64,7 @@ func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
 	}
 	wantExt := []string{
 		"blast", "suspects", "skeleton", "literals", "doc_drift",
-		"routes", "api_impact", "cypher", "preview",
+		"routes", "api_impact", "cypher", "preview", "access", "writers",
 	}
 	for _, k := range wantExt {
 		if !slices.Contains(extSchema.Properties.Kind.Enum, k) {
@@ -95,6 +98,8 @@ func TestExtendedCodeArgsValidatesAndBuildsAll9ExtendedKinds(t *testing.T) {
 		{"api_impact", codeQueryArgs{Kind: "api_impact", Route: "GET /v1"}, "api-impact", "GET /v1"},
 		{"cypher", codeQueryArgs{Kind: "cypher", Query: "MATCH (a)-[:calls]->(b) RETURN a, b", Limit: 5}, "cypher", "--limit"},
 		{"preview", codeQueryArgs{Kind: "preview", File: "a.go", Content: "package a\n"}, "preview", "--content"},
+		{"access", codeQueryArgs{Kind: "access", Query: "pkg/a.go::Counter", Depth: 2}, "access", "pkg/a.go::Counter"},
+		{"writers", codeQueryArgs{Kind: "writers", Query: "pkg/a.go::Counter", Limit: 10}, "writers", "--limit"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -261,4 +266,84 @@ func TestCodeQueryPreChecksReadRefusalOnSkeletonAndPreview(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCodeExtendedAccessAndWritersVerbatimAndFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`
+
+	t.Run("supported binary surfaces truncated and unrecorded_sites verbatim", func(t *testing.T) {
+		f := newFixture(t)
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "devmap")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then\n" +
+			"  printf '%s\\n' '" + statusJSON + "'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"if [ \"$2\" = \"--help\" ]; then echo \"Usage: devmap $1 <SYM>\"; exit 0; fi\n" +
+			"if [ \"$1\" = \"access\" ]; then\n" +
+			"  printf '{\"symbol\":\"pkg/a.go::Counter\",\"reads\":[{\"file_path\":\"pkg/a.go\",\"line\":5}],\"writes\":[],\"truncated\":true,\"unrecorded_sites\":[{\"file_path\":\"pkg/a.go\",\"line\":8}]}\\n'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"if [ \"$1\" = \"writers\" ]; then\n" +
+			"  printf '{\"symbol\":\"pkg/a.go::Counter\",\"writers\":[{\"file_path\":\"pkg/b.go\",\"line\":12}],\"truncated\":false,\"unrecorded_sites\":2}\\n'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		f.reg.deps.Map = devmap.New(bin, f.root)
+		f.reopenSession()
+
+		accRes := f.call("devcouncil_code_extended", map[string]any{"kind": "access", "query": "pkg/a.go::Counter"})
+		if accRes.IsError {
+			t.Fatalf("access failed: %s", accRes.Text)
+		}
+		if !strings.Contains(accRes.Text, `"truncated": true`) || !strings.Contains(accRes.Text, `"unrecorded_sites"`) {
+			t.Fatalf("access response missing truncated or unrecorded_sites:\n%s", accRes.Text)
+		}
+
+		wrRes := f.call("devcouncil_code_extended", map[string]any{"kind": "writers", "query": "pkg/a.go::Counter"})
+		if wrRes.IsError {
+			t.Fatalf("writers failed: %s", wrRes.Text)
+		}
+		if !strings.Contains(wrRes.Text, `"truncated": false`) || !strings.Contains(wrRes.Text, `"unrecorded_sites": 2`) {
+			t.Fatalf("writers response missing truncated or unrecorded_sites:\n%s", wrRes.Text)
+		}
+	})
+
+	t.Run("older binary returns best-effort advisory fallback", func(t *testing.T) {
+		f := newFixture(t)
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "devmap-old")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then\n" +
+			"  printf '%s\\n' '" + statusJSON + "'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"echo \"error: unrecognized subcommand '$1'\" >&2\n" +
+			"exit 2\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		f.reg.deps.Map = devmap.New(bin, f.root)
+		f.reopenSession()
+
+		res := f.call("devcouncil_code_extended", map[string]any{"kind": "writers", "query": "pkg/a.go::Counter"})
+		if res.IsError {
+			t.Fatalf("expected best-effort non-error fallback, got error: %s", res.Text)
+		}
+		if !strings.Contains(res.Text, `"subcommand_unsupported"`) || !strings.Contains(res.Text, `"answer_is_partial": true`) {
+			t.Fatalf("expected structured unsupported fallback, got:\n%s", res.Text)
+		}
+		if len(res.Degraded) == 0 {
+			t.Fatalf("expected degraded note on unsupported fallback: %+v", res)
+		}
+	})
 }
