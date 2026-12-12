@@ -239,14 +239,38 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 func TestAccessProvenanceStdioContractReplay(t *testing.T) {
 	contract := loadContract(t)
 
-	// Existing required documents must remain present and non-optional.
-	for _, existing := range []string{"integrate_report", "remove_report", "build_result", "error_envelope"} {
+	// Existing required documents and their required fields must remain intact and non-optional.
+	baselineRequired := map[string]map[string]string{
+		"integrate_report": {
+			"host": "string", "guides": "array", "skills_written": "array", "skills_differing": "array",
+			"global_mcp": "array", "project_mcp": "array", "hooks": "array", "servers": "array",
+			"notes": "array", "dry_run": "boolean", "check": "boolean", "check_ok": "boolean",
+		},
+		"remove_report": {
+			"host": "string", "removed": "array", "notes": "array",
+			"dry_run": "boolean", "check": "boolean", "check_ok": "boolean",
+		},
+		"build_result": {
+			"generation_id": "number", "files_indexed": "number", "symbols": "number", "edges": "number",
+			"discovery_refused_files": "number", "discovery_refusals": "object", "over_limit_files": "array",
+		},
+		"error_envelope": {
+			"error": "string",
+		},
+	}
+	for existing, wantReq := range baselineRequired {
 		doc, ok := contract[existing]
 		if !ok {
 			t.Fatalf("existing required document %q missing from stdio.v1.json", existing)
 		}
 		if doc.Optional {
 			t.Errorf("existing document %q must not be marked optional", existing)
+		}
+		for field, wantType := range wantReq {
+			if gotType, has := doc.Required[field]; !has || gotType != wantType {
+				t.Errorf("existing document %q required field %q = (%q, %t), want (%q, true)",
+					existing, field, gotType, has, wantType)
+			}
 		}
 	}
 

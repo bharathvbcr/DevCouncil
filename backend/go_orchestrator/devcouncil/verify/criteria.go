@@ -173,6 +173,9 @@ func judgeMutationProvenance(ctx context.Context, criterion dc.AcceptanceCriteri
 		return []string{"devmap writers query failed: " + res.Err.Error()}
 	}
 	var reasons []string
+	if !res.Envelope.ResolutionAvailable() {
+		reasons = append(reasons, "devmap writers target resolution was not Available; writer set is unverified")
+	}
 	if res.Envelope.Truncated {
 		reasons = append(reasons, fmt.Sprintf("devmap writers result was truncated (shown %d of %d, hidden %d); writer set is incomplete",
 			res.Envelope.Shown, res.Envelope.Total, res.Envelope.Hidden))
@@ -189,8 +192,8 @@ func judgeMutationProvenance(ctx context.Context, criterion dc.AcceptanceCriteri
 		allowed[strings.TrimSpace(w)] = true
 	}
 	for _, item := range res.Envelope.Items {
-		if item.AccessKind == devmap.AccessUnrecorded || item.AccessKind == "" {
-			reasons = append(reasons, "unrecorded access site encountered in writers result; cannot prove bounded writers")
+		if !item.AccessKind.IsMutating() && !item.AccessKind.IsVerifiedReadOnly() {
+			reasons = append(reasons, fmt.Sprintf("unrecorded or unrecognized access kind %q encountered in writers result; cannot prove bounded writers", item.AccessKind))
 			continue
 		}
 		if item.AccessKind.IsMutating() {

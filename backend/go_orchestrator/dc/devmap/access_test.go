@@ -135,13 +135,33 @@ func TestUnrecordedStrictlyDistinctFromReadOnly(t *testing.T) {
 		t.Fatal("write/read_write must be classified as mutating")
 	}
 
-	raw := json.RawMessage(`{"items":[{"source_file":"a.go","source_symbol":"a.go::F","access_kind":"unrecorded"}],"resolution":"Available","shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"walk_incomplete":"","unrecorded_sites":1}`)
+	raw := json.RawMessage(`{"items":[{"source_file":"a.go","source_symbol":"a.go::F","access_kind":"unrecorded"}],"resolution":"Available","shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"walk_incomplete":"","unrecorded_sites":0}`)
 	env, err := DecodeAccessEnvelope(raw)
 	if err != nil {
 		t.Fatalf("DecodeAccessEnvelope: %v", err)
 	}
 	if env.Complete() {
-		t.Fatal("envelope with unrecorded_sites > 0 must not be Complete()")
+		t.Fatal("envelope with unrecorded item must not be Complete() even when unrecorded_sites == 0")
+	}
+
+	unknownRaw := json.RawMessage(`{"items":[{"source_file":"a.go","source_symbol":"a.go::F","access_kind":"mystery_access"}],"resolution":"Available","shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"walk_incomplete":"","unrecorded_sites":0}`)
+	if _, err := DecodeAccessEnvelope(unknownRaw); err == nil {
+		t.Fatal("DecodeAccessEnvelope must reject unrecognized access_kind")
+	}
+	if (AccessEnvelope{
+		Items:      []AccessItem{{SourceSymbol: "a.go::F", AccessKind: AccessKind("mystery_access")}},
+		Resolution: json.RawMessage(`"Available"`),
+	}).Complete() {
+		t.Fatal("Complete() must return false for unrecognized access_kind")
+	}
+
+	unresolvedRaw := json.RawMessage(`{"items":[],"resolution":"NotFound","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":10,"walk_incomplete":"","unrecorded_sites":0}`)
+	unresolvedEnv, err := DecodeAccessEnvelope(unresolvedRaw)
+	if err != nil {
+		t.Fatalf("DecodeAccessEnvelope(unresolved): %v", err)
+	}
+	if unresolvedEnv.ResolutionAvailable() || unresolvedEnv.Complete() {
+		t.Fatal("envelope with non-Available resolution must not be Complete()")
 	}
 }
 

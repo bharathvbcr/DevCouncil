@@ -2,6 +2,7 @@ package verify_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,7 +27,8 @@ func TestMutationProvenanceDischargesBoundedWritersAndBlocksGaps(t *testing.T) {
 							{SourceSymbol: "pkg/state.go::State.Increment", AccessKind: devmap.AccessWrite},
 							{SourceSymbol: "pkg/state.go::State.Get", AccessKind: devmap.AccessReadOnly},
 						},
-						Shown: 2, Total: 2, Hidden: 0, Truncated: false, WalkIncomplete: "", UnrecordedSites: 0,
+						Resolution: json.RawMessage(`"Available"`),
+						Shown:      2, Total: 2, Hidden: 0, Truncated: false, WalkIncomplete: "", UnrecordedSites: 0,
 					},
 				},
 			},
@@ -51,7 +53,8 @@ func TestMutationProvenanceDischargesBoundedWritersAndBlocksGaps(t *testing.T) {
 						Items: []devmap.AccessItem{
 							{SourceSymbol: "pkg/config.go::ReadKey", AccessKind: devmap.AccessReadOnly},
 						},
-						Shown: 1, Total: 1, Hidden: 0, Truncated: false, WalkIncomplete: "", UnrecordedSites: 0,
+						Resolution: json.RawMessage(`"Available"`),
+						Shown:      1, Total: 1, Hidden: 0, Truncated: false, WalkIncomplete: "", UnrecordedSites: 0,
 					},
 				},
 			},
@@ -73,7 +76,8 @@ func TestMutationProvenanceDischargesBoundedWritersAndBlocksGaps(t *testing.T) {
 						Items: []devmap.AccessItem{
 							{SourceSymbol: "pkg/rogue.go::ResetAll", AccessKind: devmap.AccessWrite},
 						},
-						Shown: 1, Total: 1, Hidden: 0, Truncated: false, WalkIncomplete: "", UnrecordedSites: 0,
+						Resolution: json.RawMessage(`"Available"`),
+						Shown:      1, Total: 1, Hidden: 0, Truncated: false, WalkIncomplete: "", UnrecordedSites: 0,
 					},
 				},
 			},
@@ -96,8 +100,9 @@ func TestMutationProvenanceDischargesBoundedWritersAndBlocksGaps(t *testing.T) {
 					Target:         "pkg/config.go::ImmutableKey",
 					AllowedWriters: nil,
 					Envelope: devmap.AccessEnvelope{
-						Items: []devmap.AccessItem{},
-						Shown: 0, Total: 0, Hidden: 0, Truncated: false, WalkIncomplete: "",
+						Items:      []devmap.AccessItem{},
+						Resolution: json.RawMessage(`"Available"`),
+						Shown:      0, Total: 0, Hidden: 0, Truncated: false, WalkIncomplete: "",
 						UnrecordedSites: 2,
 					},
 				},
@@ -115,8 +120,14 @@ func TestMutationProvenanceDischargesBoundedWritersAndBlocksGaps(t *testing.T) {
 
 	t.Run("blocks_on_truncated_or_walk_incomplete", func(t *testing.T) {
 		for name, env := range map[string]devmap.AccessEnvelope{
-			"truncated":       {Items: []devmap.AccessItem{}, Shown: 0, Total: 2, Hidden: 2, Truncated: true},
-			"walk_incomplete": {Items: []devmap.AccessItem{}, Shown: 0, Total: 0, Hidden: 0, WalkIncomplete: "depth limit"},
+			"truncated":       {Items: []devmap.AccessItem{}, Resolution: json.RawMessage(`"Available"`), Shown: 0, Total: 2, Hidden: 2, Truncated: true},
+			"walk_incomplete": {Items: []devmap.AccessItem{}, Resolution: json.RawMessage(`"Available"`), Shown: 0, Total: 0, Hidden: 0, WalkIncomplete: "depth limit"},
+			"unresolved":      {Items: []devmap.AccessItem{}, Resolution: json.RawMessage(`"NotFound"`), Shown: 0, Total: 0, Hidden: 0},
+			"unknown_kind": {
+				Items:      []devmap.AccessItem{{SourceSymbol: "pkg/x.go::F", AccessKind: devmap.AccessKind("unknown")}},
+				Resolution: json.RawMessage(`"Available"`),
+				Shown:      1, Total: 1, Hidden: 0,
+			},
 		} {
 			t.Run(name, func(t *testing.T) {
 				in := criterionInput(dc.VerifyMutationProvenance, true, 0, "go test ./...")

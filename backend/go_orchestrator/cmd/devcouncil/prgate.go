@@ -479,7 +479,10 @@ func collectBlastAccessProvenance(ctx context.Context, dm *devmap.Client, blast 
 		return nil
 	}
 	supported, err := dm.ProbeAccessProvenance(ctx)
-	if err != nil || !supported {
+	if err != nil {
+		return &devmap.BlastAccessProvenance{Supported: true, QueryErr: true}
+	}
+	if !supported {
 		return &devmap.BlastAccessProvenance{Supported: false}
 	}
 	ap := &devmap.BlastAccessProvenance{Supported: true}
@@ -509,19 +512,29 @@ func collectBlastAccessProvenance(ctx context.Context, dm *devmap.Client, blast 
 		if env.Truncated || env.WalkIncomplete != "" {
 			ap.WalkTruncated = true
 		}
+		resolved := env.ResolutionAvailable()
 		mutating := false
-		unrecorded := env.UnrecordedSites > 0
+		unrecorded := env.UnrecordedSites > 0 || !resolved
+		itemUnrecorded := 0
 		for _, item := range env.Items {
 			if item.AccessKind.IsMutating() {
 				mutating = true
 			} else if !item.AccessKind.IsVerifiedReadOnly() {
 				unrecorded = true
+				itemUnrecorded++
+			}
+		}
+		if env.UnrecordedSites == 0 {
+			if itemUnrecorded > 0 {
+				ap.UnrecordedSitesCount += itemUnrecorded
+			} else if !resolved {
+				ap.UnrecordedSitesCount++
 			}
 		}
 		switch {
 		case mutating:
 			ap.MutatingSeedsCount++
-		case !unrecorded && !env.Truncated && env.WalkIncomplete == "":
+		case resolved && !unrecorded && !env.Truncated && env.WalkIncomplete == "":
 			ap.ReadOnlySeedsCount++
 		}
 	}

@@ -7,11 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os/exec"
 	"strings"
 	"time"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // AccessKind classifies how a symbol interacts with state.
@@ -35,6 +32,11 @@ func (k AccessKind) IsMutating() bool {
 // Empty, unknown, and AccessUnrecorded values return false.
 func (k AccessKind) IsVerifiedReadOnly() bool {
 	return k == AccessReadOnly
+}
+
+// IsKnown reports whether k is one of the declared AccessKind values.
+func (k AccessKind) IsKnown() bool {
+	return k == AccessReadOnly || k == AccessWrite || k == AccessReadWrite || k == AccessUnrecorded
 }
 
 // AccessItem is one access-provenance entry returned by `access` or `writers`.
@@ -63,14 +65,45 @@ type AccessEnvelope struct {
 	UnrecordedSites int             `json:"unrecorded_sites"`
 }
 
-// Complete reports whether the access-provenance walk completed without
-// truncation, walk incompleteness, or unrecorded sites.
+// ResolutionAvailable reports whether Resolution explicitly confirms the target
+// was resolved ("Available" or {"state":"Available"}). Unresolved, empty, or
+// unknown resolution values return false so unresolved targets are never
+// misclassified as read-only or verified zero-writer.
+func (e AccessEnvelope) ResolutionAvailable() bool {
+	trimmed := bytes.TrimSpace(e.Resolution)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return false
+		}
+		return strings.EqualFold(strings.TrimSpace(s), "available")
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			State  string `json:"state"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return false
+		}
+		return strings.EqualFold(strings.TrimSpace(obj.State), "available") ||
+			strings.EqualFold(strings.TrimSpace(obj.Status), "available")
+	}
+	return false
+}
+
+// Complete reports whether the access-provenance walk resolved the target and
+// completed without truncation, walk incompleteness, unrecorded sites, or
+// unrecognized access kinds.
 func (e AccessEnvelope) Complete() bool {
-	if e.Truncated || e.WalkIncomplete != "" || e.UnrecordedSites > 0 {
+	if !e.ResolutionAvailable() || e.Truncated || e.WalkIncomplete != "" || e.UnrecordedSites > 0 {
 		return false
 	}
 	for _, item := range e.Items {
-		if item.AccessKind == AccessUnrecorded || item.AccessKind == "" {
+		if !item.AccessKind.IsKnown() || item.AccessKind == AccessUnrecorded {
 			return false
 		}
 	}
@@ -169,6 +202,15 @@ func validateAccessEnvelope(kind QueryKind, envelope json.RawMessage) error {
 	}
 	if err := validateUnrecordedSites(rawUnrecorded); err != nil {
 		return fmt.Errorf("devmap %s result has invalid unrecorded_sites: %w", kind, err)
+	}
+	var items []AccessItem
+	if err := json.Unmarshal(fields["items"], &items); err != nil {
+		return fmt.Errorf("devmap %s result has invalid items: %w", kind, err)
+	}
+	for i, item := range items {
+		if !item.AccessKind.IsKnown() {
+			return fmt.Errorf("devmap %s result item[%d] has unrecognized access_kind %q", kind, i, item.AccessKind)
+		}
 	}
 	return nil
 }
@@ -298,34 +340,21 @@ func (c *Client) runAccessProbe(ctx context.Context) (bool, error) {
 	if timeout <= 0 {
 		timeout = defaultProbeTimeout
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	out := &stopAtCap{proc.CappedBuffer{Limit: maxProbeOutput}}
-	cmd := exec.CommandContext(probeCtx, c.Binary, "--json", "access", "--help")
-	proc.ConfigureGroup(cmd)
-	cmd.Stdout = out
-	cmd.Stderr = out
-	cmd.WaitDelay = time.Second
-
-	runErr, timedOut := proc.RunBoundedWithCleanup(probeCtx, cmd.Run)
-	if timedOut {
-		if err := ctx.Err(); err != nil {
-			return false, err
+	inv, err := c.invoke(ctx, timeout, nil, "access", "--help")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
 		}
-		return false, fmt.Errorf("devmap at %s did not answer `access --help` within %s", c.Binary, timeout)
+		return false, err
 	}
-	if runErr != nil {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
-			return false, fmt.Errorf("devmap at %s did not answer `access --help` within %s", c.Binary, timeout)
+	if inv.runErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
 		}
 		// Older devmap binaries exit non-zero on unknown subcommand `access`.
 		return false, nil
 	}
-	help := string(out.Bytes())
+	help := string(inv.stdout) + "\n" + string(inv.stderr.text)
 	if strings.Contains(help, "access") && (strings.Contains(help, "--depth") || strings.Contains(help, "--budget")) {
 		return true, nil
 	}
