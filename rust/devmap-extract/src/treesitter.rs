@@ -78,6 +78,8 @@ mod cfg_copies;
 mod java_facts;
 use self::java_facts::*;
 
+mod access_pass;
+
 #[cfg(test)]
 mod tests;
 

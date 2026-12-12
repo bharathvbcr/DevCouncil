@@ -3032,3 +3032,32 @@ fn write_unresolved_rows(
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "parse"))]
+mod access_metadata_payload_tests {
+    use super::*;
+    use devmap_extract::model::{AccessMode, ReferenceKind};
+
+    #[test]
+    fn serialize_payload_preserves_access_mode_with_min_reader_schema_30() {
+        assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
+
+        let src = "fn f(s: &mut S) { s.x = 1; s.x += 2; let _ = s.x; }";
+        let ext = devmap_extract::treesitter::extract_treesitter("src/lib.rs", "rust", src);
+        let payload = serialize_payload(&ext).expect("serialize_payload must succeed");
+        let json = crate::payload_codec::inflate_document(&payload.extraction, "extraction_json")
+            .expect("inflate extraction_json");
+        let reloaded: Extraction =
+            serde_json::from_str(&json).expect("deserialize extraction_json");
+        assert_eq!(reloaded.unrecorded_access_sites, Some(0));
+        let modes: Vec<Option<AccessMode>> = reloaded
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Name && r.name == "x")
+            .map(|r| r.access_mode)
+            .collect();
+        assert!(modes.contains(&Some(AccessMode::Write)));
+        assert!(modes.contains(&Some(AccessMode::ReadWrite)));
+        assert!(modes.contains(&Some(AccessMode::Read)));
+    }
+}

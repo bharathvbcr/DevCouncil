@@ -1485,6 +1485,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_usings: csharp_using_extraction.usings,
                     csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
                     csharp_using_extracted,
+                    unrecorded_access_sites: None,
                 };
                 if lang == "java" {
                     extraction.java_facts =
@@ -1546,6 +1547,21 @@ pub(super) fn extract_treesitter_before_deadline(
                 // deduplicated against its own calls too, and once for the
                 // whole file rather than per language arm.
                 drop_duplicate_callee_names(&mut extraction.references);
+                // Priority-language post-walk access pass: annotates emitted
+                // `Name` references with `Read`/`Write`/`ReadWrite` and recovers
+                // dropped write targets and shadowed module-global reads without
+                // disturbing shared `is_defining_name` / `collect_non_symbol_locals`
+                // rules for non-priority grammars.
+                if super::access_pass::is_priority_language(effective_lang) {
+                    super::access_pass::run(
+                        root,
+                        source,
+                        effective_lang,
+                        &file_symbol_name,
+                        &mut extraction,
+                        deadline,
+                    );
+                }
                 // The other half of a template file: its markup, and its
                 // `<style>` block. After the script merge because a selector
                 // string is attributed to the function it sits inside, and that
