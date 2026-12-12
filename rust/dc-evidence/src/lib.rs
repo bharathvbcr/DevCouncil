@@ -62,6 +62,7 @@ pub fn parse_contract(bytes: &[u8]) -> Result<Contract, Error> {
     if contract.criteria.is_empty() || contract.criteria.len() > MAX_CRITERIA {
         return Err(Error("contract must contain 1..256 criteria".into()));
     }
+    validate_subsystem_ids(&contract.subsystem_ids)?;
     if !contract.criteria.iter().any(|c| c.required) {
         return Err(Error("contract must contain a required criterion".into()));
     }
@@ -69,6 +70,7 @@ pub fn parse_contract(bytes: &[u8]) -> Result<Contract, Error> {
     for criterion in &contract.criteria {
         identifier(&criterion.id)?;
         identifier(&criterion.fact)?;
+        validate_subsystem_ids(&criterion.subsystem_ids)?;
         if !ids.insert(&criterion.id) {
             return Err(Error("duplicate criterion id".into()));
         }
@@ -125,6 +127,7 @@ pub fn parse_bundle(bytes: &[u8]) -> Result<Bundle, Error> {
             "interventions, human_actions, recoveries, or locator_hits exceed 256".into(),
         ));
     }
+    validate_subsystem_ids(&bundle.subsystem_ids)?;
     validate_side_records(&bundle)?;
     let mut ids = BTreeSet::new();
     let mut paths = BTreeSet::new();
@@ -239,6 +242,16 @@ pub fn validate_artifact_path(path: &str) -> Result<(), Error> {
         {
             return Err(Error("reserved platform artifact path".into()));
         }
+    }
+    Ok(())
+}
+
+fn validate_subsystem_ids(subsystem_ids: &[String]) -> Result<(), Error> {
+    if subsystem_ids.len() > MAX_CRITERIA {
+        return Err(Error("subsystem_ids count exceeds 256".into()));
+    }
+    for subsystem_id in subsystem_ids {
+        identifier(subsystem_id)?;
     }
     Ok(())
 }
