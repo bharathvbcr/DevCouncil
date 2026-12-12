@@ -262,9 +262,10 @@ fn a_module_level_read_of_an_exported_constant_is_a_reference() {
         1,
         "exported `Limit` is read once"
     );
-    assert!(
-        name_reads(&go, "lower").is_empty(),
-        "an unexported Go constant is no symbol, so it stays a package local"
+    assert_eq!(
+        name_reads(&go, "lower").len(),
+        1,
+        "an unexported Go constant is a retained symbol, so reads of it are recorded"
     );
 
     let rust = extract_file(
@@ -447,9 +448,18 @@ fn go_multi_name_specs_declare_every_name() {
         "package p\nconst P, Q = 1, 2\nvar (\n\tX, Y = 1, 2\n\tlower, Upper = 3, 4\n)\nconst (\n\tA = iota\n\tB\n)\n",
     );
     assert_eq!(
-        names(&extraction, SymbolKind::Variable),
-        ["P", "Q", "X", "Y", "Upper", "A", "B"],
-        "Go exports by capitalisation, per name; `lower` stays out"
+        named(&extraction, SymbolKind::Variable),
+        [
+            ("P".to_string(), true),
+            ("Q".to_string(), true),
+            ("X".to_string(), true),
+            ("Y".to_string(), true),
+            ("lower".to_string(), false),
+            ("Upper".to_string(), true),
+            ("A".to_string(), true),
+            ("B".to_string(), true),
+        ],
+        "Go retains every package-level binding with capitalisation visibility per name"
     );
     assert_no_fabricated_names(&extraction);
 }
@@ -533,9 +543,9 @@ fn clause_and_default_exports_publish_local_bindings() {
             ("local".to_string(), true),
             ("renamed".to_string(), true),
             ("dflt".to_string(), true),
+            ("hidden".to_string(), false),
         ],
-        "`hidden` is exported by nothing and stays out, as a private Rust or Go \
-         constant does"
+        "`hidden` is retained as a private module binding with `is_exported = false`"
     );
     let helper = extraction
         .symbols

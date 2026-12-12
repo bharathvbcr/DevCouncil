@@ -61,7 +61,9 @@
 
 use tree_sitter::Node;
 
-use crate::model::{ExtractedReference, ReferenceKind};
+use crate::model::{
+    ExtractedReference, ExtractedSymbol, ReferenceKind, SymbolKind, MEMBER_FIELD_SIGNATURE,
+};
 use crate::treesitter::{
     bounded_parent, get_child_text, get_node_text, go_type_qualifier, is_callable_node, node_span,
 };
@@ -179,6 +181,184 @@ pub(crate) fn extract_field_type(
         receiver_expr: None,
     });
     Some(())
+}
+
+/// Emit `SymbolKind::Field` nodes for Rust, Go, TypeScript/TSX, and Python
+/// beside [`extract_field_type`].
+///
+/// Runs independently of nominal type reduction so primitive, collection, and
+/// untyped fields still emit concrete `Field` nodes carrying
+/// [`MEMBER_FIELD_SIGNATURE`].
+pub(crate) fn extract_field_symbols(
+    lang: &str,
+    node: Node,
+    source: &str,
+    file_symbol_name: &str,
+    symbols: &mut Vec<ExtractedSymbol>,
+) {
+    let push_field = |symbols: &mut Vec<ExtractedSymbol>,
+                      owner: &str,
+                      name: String,
+                      is_exported: bool,
+                      span: crate::model::Span| {
+        if name.is_empty() {
+            return;
+        }
+        let enclosing = format!("{file_symbol_name}::{owner}");
+        let qualified_name = format!("{enclosing}.{name}");
+        symbols.push(ExtractedSymbol {
+            name,
+            qualified_name,
+            kind: SymbolKind::Field,
+            span,
+            is_exported,
+            docstring: None,
+            signature: Some(MEMBER_FIELD_SIGNATURE.to_string()),
+            parent_symbol: Some(enclosing),
+            body_signature: None,
+            declaration_hash: None,
+            return_type: None,
+        });
+    };
+
+    match lang {
+        "rust" if node.kind() == "field_declaration" => {
+            // Only struct and union fields, not enum struct-variant fields.
+            let is_struct_or_union_field = bounded_parent(node)
+                .and_then(bounded_parent)
+                .is_some_and(|p| matches!(p.kind(), "struct_item" | "union_item"));
+            if !is_struct_or_union_field {
+                return;
+            }
+            let Some(owner) = owning_type_name(node, source) else {
+                return;
+            };
+            let Some(name) = get_child_text(node, "name", source) else {
+                return;
+            };
+            let is_exported = crate::treesitter::rust_item_is_pub(node, source);
+            push_field(symbols, &owner, name, is_exported, node_span(node));
+        }
+        "go" if node.kind() == "field_declaration" => {
+            let Some(owner) = owning_type_name(node, source) else {
+                return;
+            };
+            let span = node_span(node);
+            let mut cursor = node.walk();
+            for name_node in node.children_by_field_name("name", &mut cursor) {
+                let name = get_node_text(name_node, source);
+                if name.is_empty() || name == "_" {
+                    continue;
+                }
+                let is_exported = name.chars().next().is_some_and(char::is_uppercase);
+                push_field(symbols, &owner, name, is_exported, span.clone());
+            }
+        }
+        "typescript" | "tsx"
+            if matches!(
+                node.kind(),
+                "public_field_definition" | "property_signature"
+            ) =>
+        {
+            if node.kind() == "public_field_definition" {
+                // Skip function-valued class fields (`handle = () => …`): those
+                // are already emitted as `SymbolKind::Method` in `extract_node`.
+                let is_method_field = node
+                    .child_by_field_name("value")
+                    .map(crate::treesitter::js_unwrap_value)
+                    .is_some_and(|v| {
+                        matches!(
+                            v.kind(),
+                            "arrow_function" | "function_expression" | "generator_function"
+                        )
+                    });
+                if is_method_field {
+                    return;
+                }
+                // Must be a direct member of a class body, not nested inside
+                // another construct.
+                if !bounded_parent(node).is_some_and(|p| p.kind() == "class_body") {
+                    return;
+                }
+            } else {
+                // `property_signature`: only direct members of an interface
+                // body (not inline object-type properties inside method params
+                // or field types).
+                let is_interface_member = bounded_parent(node).is_some_and(|body| {
+                    matches!(body.kind(), "interface_body" | "object_type")
+                        && bounded_parent(body)
+                            .is_some_and(|decl| decl.kind() == "interface_declaration")
+                });
+                if !is_interface_member {
+                    return;
+                }
+            }
+            let Some(owner) = owning_type_name(node, source) else {
+                return;
+            };
+            let Some(name_node) = node.child_by_field_name("name") else {
+                return;
+            };
+            if !matches!(
+                name_node.kind(),
+                "property_identifier" | "private_property_identifier" | "identifier"
+            ) {
+                return;
+            }
+            let name = get_node_text(name_node, source);
+            let is_private_member = name.starts_with('#')
+                || node.children(&mut node.walk()).any(|child| {
+                    child.kind() == "accessibility_modifier"
+                        && matches!(
+                            get_node_text(child, source).as_str(),
+                            "private" | "protected"
+                        )
+                });
+            let is_exported =
+                !is_private_member && crate::treesitter::js_symbol_is_exported(node, source);
+            push_field(symbols, &owner, name, is_exported, node_span(node));
+        }
+        "python" if node.kind() == "assignment" => {
+            let Some(target) = node.child_by_field_name("left") else {
+                return;
+            };
+            let name = match target.kind() {
+                "identifier" => {
+                    // Direct class-body attribute assignment (`x = 1`, `x: int = 1`, `x: int`).
+                    let is_class_body = bounded_parent(node)
+                        .filter(|p| p.kind() == "expression_statement")
+                        .and_then(bounded_parent)
+                        .filter(|p| p.kind() == "block")
+                        .and_then(bounded_parent)
+                        .is_some_and(|p| p.kind() == "class_definition");
+                    if !is_class_body {
+                        return;
+                    }
+                    get_node_text(target, source)
+                }
+                "attribute" => {
+                    // `self.attr = ...` inside a class method.
+                    if get_child_text(target, "object", source).as_deref() != Some("self") {
+                        return;
+                    }
+                    let Some(attr) = get_child_text(target, "attribute", source) else {
+                        return;
+                    };
+                    attr
+                }
+                _ => return,
+            };
+            if name.is_empty() || name == "_" {
+                return;
+            }
+            let Some(owner) = owning_type_name(node, source) else {
+                return;
+            };
+            let is_exported = !name.starts_with('_');
+            push_field(symbols, &owner, name, is_exported, node_span(node));
+        }
+        _ => {}
+    }
 }
 
 /// Whether this build reads field types for `lang`, asked of the dispatcher.

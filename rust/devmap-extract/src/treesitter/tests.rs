@@ -1253,6 +1253,7 @@ fn each_grammar_extracts_its_exact_symbol_set() {
                     (SymbolKind::File, "f.py", true),
                     (SymbolKind::Variable, "f.py::CONST", false),
                     (SymbolKind::Class, "f.py::Widget", false),
+                    (SymbolKind::Field, "f.py::Widget.attr", true),
                     (SymbolKind::Method, "f.py::Widget.render", false),
                     (SymbolKind::Function, "f.py::helper", false),
                 ],
@@ -1267,8 +1268,10 @@ fn each_grammar_extracts_its_exact_symbol_set() {
                     (SymbolKind::Method, "f.ts::Shape.area", true),
                     (SymbolKind::Interface, "f.ts::Alias", true),
                     (SymbolKind::Class, "f.ts::Box", true),
+                    (SymbolKind::Field, "f.ts::Box.size", false),
                     (SymbolKind::Method, "f.ts::Box.area", true),
                     (SymbolKind::Function, "f.ts::make", true),
+                    (SymbolKind::Variable, "f.ts::local", false),
                 ],
             ),
             (
@@ -1278,6 +1281,7 @@ fn each_grammar_extracts_its_exact_symbol_set() {
                 &[
                     (SymbolKind::File, "f.rs", true),
                     (SymbolKind::Struct, "f.rs::Thing", true),
+                    (SymbolKind::Field, "f.rs::Thing.id", true),
                     (SymbolKind::Enum, "f.rs::Mode", true),
                     (SymbolKind::Trait, "f.rs::Doer", true),
                     (SymbolKind::Method, "f.rs::Doer.go", false),
@@ -1294,6 +1298,7 @@ fn each_grammar_extracts_its_exact_symbol_set() {
                 &[
                     (SymbolKind::File, "f.go", true),
                     (SymbolKind::Struct, "f.go::Client", true),
+                    (SymbolKind::Field, "f.go::Client.ID", true),
                     // An interface is an `Interface`, and each method it
                     // requires is a symbol a call through it can name.
                     (SymbolKind::Interface, "f.go::Runner", true),
@@ -3744,16 +3749,16 @@ fn exported_module_level_bindings_are_symbols() {
             "rust",
             "pub const LIMIT: u32 = 10;\nstatic PRIV: u32 = 1;\npub static G: u32 = 2;\n             fn f() { const INNER: u32 = 3; }\n",
         );
-    let rust_names: Vec<&str> = rust
+    let rust_names: Vec<(&str, bool)> = rust
         .symbols
         .iter()
         .filter(|symbol| symbol.kind == SymbolKind::Variable)
-        .map(|symbol| symbol.name.as_str())
+        .map(|symbol| (symbol.name.as_str(), symbol.is_exported))
         .collect();
     assert_eq!(
         rust_names,
-        ["LIMIT", "G"],
-        "only `pub` module-level bindings; not private, not function-local"
+        [("LIMIT", true), ("PRIV", false), ("G", true)],
+        "module-level bindings (both pub and private) are retained with accurate visibility; function-local stays out"
     );
 
     let go = extract_treesitter(
@@ -3761,16 +3766,16 @@ fn exported_module_level_bindings_are_symbols() {
             "go",
             "package p\nconst Limit = 10\nvar Global = 1\nconst lower = 2\n             func f() { const Inner = 4 }\n",
         );
-    let go_names: Vec<&str> = go
+    let go_names: Vec<(&str, bool)> = go
         .symbols
         .iter()
         .filter(|symbol| symbol.kind == SymbolKind::Variable)
-        .map(|symbol| symbol.name.as_str())
+        .map(|symbol| (symbol.name.as_str(), symbol.is_exported))
         .collect();
     assert_eq!(
         go_names,
-        ["Limit", "Global"],
-        "Go exports by capitalisation; `lower` and the function-local are out"
+        [("Limit", true), ("Global", true), ("lower", false)],
+        "Go retains package-level bindings with capitalisation visibility; function-local stays out"
     );
 
     let typescript = extract_treesitter(
@@ -3778,16 +3783,16 @@ fn exported_module_level_bindings_are_symbols() {
         "typescript",
         "export const VALUE = 42;\nconst local = 1;\nexport const fn = () => {};\n",
     );
-    let ts_variables: Vec<&str> = typescript
+    let ts_variables: Vec<(&str, bool)> = typescript
         .symbols
         .iter()
         .filter(|symbol| symbol.kind == SymbolKind::Variable)
-        .map(|symbol| symbol.name.as_str())
+        .map(|symbol| (symbol.name.as_str(), symbol.is_exported))
         .collect();
     assert_eq!(
         ts_variables,
-        ["VALUE"],
-        "only the exported non-function const"
+        [("VALUE", true), ("local", false)],
+        "module-level non-function bindings are retained with accurate export visibility"
     );
     assert!(
         typescript

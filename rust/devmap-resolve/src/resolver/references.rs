@@ -92,13 +92,70 @@ impl Resolver {
         // only be named as a value through a path (`Type::method`), never as
         // `value.method`, so a reference whose receiver is a value - the `self`
         // parameter, a dotted chain such as `self.inner`, or a local or
-        // parameter - cannot name a method of the same spelling. Without this
-        // `self.attended.lock()` bound its `attended` read to the method
-        // `attended` at full confidence, and every read of a field named like a
-        // method became a fabricated caller of that method.
+        // parameter - queries ONLY `property_member(name)` and never binds to
+        // a method of the same spelling.
         if family == LangFamily::Rust
             && (receiver == "self" || receiver.contains('.') || binding.is_some())
         {
+            let prop = Self::property_member(name);
+            let receiver_type = self.receiver_type_for(
+                &ext.file_path,
+                reference.enclosing_symbol.as_deref(),
+                receiver,
+                binding,
+            );
+            if let Some(class_type) = receiver_type {
+                if let Some(((target_file, target_symbol), resolved_type)) = self
+                    .receiver_method_through_deref(
+                        ext,
+                        family,
+                        reference.enclosing_symbol.as_deref(),
+                        receiver,
+                        binding,
+                        &class_type,
+                        &prop,
+                    )
+                {
+                    return Some(self.reference_edge(
+                        ext,
+                        target_file,
+                        target_symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(target_file, target_symbol),
+                            target_file: target_file.clone(),
+                            receiver_type: resolved_type,
+                        },
+                    ));
+                }
+            }
+            if receiver == "self" {
+                if let Some(ImplicitReceiverAnswer::Unique {
+                    target_file,
+                    target_symbol,
+                    receiver_type,
+                }) = reference.enclosing_symbol.as_deref().and_then(|caller| {
+                    self.implicit_receiver_target(
+                        &ext.file_path,
+                        family,
+                        caller,
+                        &prop,
+                        reference.span.start_byte,
+                    )
+                }) {
+                    return Some(self.reference_edge(
+                        ext,
+                        &target_file,
+                        &target_symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: target_symbol.clone(),
+                            target_file: target_file.clone(),
+                            receiver_type,
+                        },
+                    ));
+                }
+            }
             return None;
         }
         let receiver_type = self.receiver_type_for(
@@ -119,7 +176,7 @@ impl Resolver {
             })
             .flatten()
             .and_then(|written| {
-                self.python_method_on(
+                self.python_read_member_on(
                     &ext.file_path,
                     reference.enclosing_symbol.as_deref(),
                     &written,

@@ -102,7 +102,7 @@ pub(super) const JS_WRAPPER_NESTING: usize = 3;
 
 /// Unwrap transparent JS/TS expression wrappers (`as T`, `satisfies T`,
 /// `(…)`, `x!`, `<T>x`) to the underlying value node.
-pub(super) fn js_unwrap_value(mut node: Node) -> Node {
+pub(crate) fn js_unwrap_value(mut node: Node) -> Node {
     while matches!(
         node.kind(),
         "as_expression"
@@ -1449,7 +1449,7 @@ pub(super) fn ast_root(node: Node) -> Node {
 ///   check can never be true — a method is exported exactly when its class is.
 /// - `bounded_parent(variable_declarator)` is the `lexical_declaration`; the export
 ///   statement wraps that, not the declarator.
-pub(super) fn js_symbol_is_exported(node: Node, source: &str) -> bool {
+pub(crate) fn js_symbol_is_exported(node: Node, source: &str) -> bool {
     // One hop only: skip the factory that returns `{ method() {} }` or
     // `{ method: () => {} }`, then resume. Skipping every enclosing function
     // would publish methods of an unused helper nested inside an exported
@@ -1925,7 +1925,7 @@ pub(super) fn push_module_binding(
     span: Span,
     symbols: &mut Vec<ExtractedSymbol>,
 ) {
-    if !is_exported || name.is_empty() || !is_module_level(node) {
+    if name.is_empty() || name == "_" || !is_module_level(node) {
         return;
     }
     symbols.push(module_binding_symbol(

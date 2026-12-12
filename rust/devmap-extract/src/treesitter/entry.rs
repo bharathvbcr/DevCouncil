@@ -1182,11 +1182,13 @@ pub(super) fn extract_treesitter_before_deadline(
                     // rebinds the attribute `def f` already declares.
                     let mut seen: BTreeSet<String> = symbols
                         .iter()
-                        .filter(|symbol| symbol.kind != SymbolKind::Variable)
+                        .filter(|symbol| {
+                            !matches!(symbol.kind, SymbolKind::Variable | SymbolKind::Field)
+                        })
                         .map(|symbol| symbol.qualified_name.clone())
                         .collect();
                     symbols.retain(|symbol| {
-                        symbol.kind != SymbolKind::Variable
+                        !matches!(symbol.kind, SymbolKind::Variable | SymbolKind::Field)
                             || seen.insert(symbol.qualified_name.clone())
                     });
                 }
@@ -1194,10 +1196,10 @@ pub(super) fn extract_treesitter_before_deadline(
                 if matches!(lang, "javascript" | "typescript" | "tsx") {
                     // A binding exported by `export { local }` or
                     // `export default local` is exported as surely as one
-                    // whose declaration says `export`; mark it, then keep the
-                    // module-level bindings that are exported by either route.
-                    // Private module constants stay out, as they do for Rust
-                    // and Go.
+                    // whose declaration says `export`; mark it so `is_exported`
+                    // is accurate. Private module-level `Variable` bindings are
+                    // retained (with `is_exported = false`) and deduplicated by
+                    // qualified name.
                     let clause_exported = js_locally_exported_names(root, source, &exports);
                     for symbol in symbols.iter_mut() {
                         if symbol.kind != SymbolKind::File
@@ -1207,24 +1209,31 @@ pub(super) fn extract_treesitter_before_deadline(
                             symbol.is_exported = true;
                         }
                     }
-                    // An unexported object keeps its symbol when it owns a member
-                    // symbol: the member's `parent_symbol` and its qualified name
-                    // both name it, and a parent that is no node is a containment
-                    // edge from nothing.
-                    let owners: BTreeSet<String> = symbols
+                    let mut seen: BTreeSet<String> = symbols
                         .iter()
-                        .filter(|symbol| symbol.kind == SymbolKind::Method)
-                        .filter_map(|symbol| symbol.parent_symbol.clone())
+                        .filter(|symbol| symbol.kind != SymbolKind::Variable)
+                        .map(|symbol| symbol.qualified_name.clone())
                         .collect();
                     symbols.retain(|symbol| {
                         symbol.kind != SymbolKind::Variable
-                            || symbol.is_exported
-                            || owners.contains(&symbol.qualified_name)
+                            || seen.insert(symbol.qualified_name.clone())
                     });
                 }
 
                 publish_exports(&symbols, &mut exports);
                 if lang == "rust" {
+                    let non_field_names: BTreeSet<String> = symbols
+                        .iter()
+                        .filter(|symbol| symbol.kind != SymbolKind::Field)
+                        .map(|symbol| symbol.qualified_name.clone())
+                        .collect();
+                    for symbol in symbols.iter_mut() {
+                        if symbol.kind == SymbolKind::Field
+                            && non_field_names.contains(&symbol.qualified_name)
+                        {
+                            symbol.qualified_name.push_str("#field");
+                        }
+                    }
                     rust_expand_local_macros(
                         root,
                         source,

@@ -59,10 +59,16 @@ fn a_call_through_a_typescript_interface_is_a_direct_edge_and_a_dispatch_per_imp
         "an interface method is a symbol: {symbols:?}"
     );
     assert!(
-        !symbols
-            .iter()
-            .any(|symbol| symbol.qualified_name.ends_with("Paper.title")),
+        !symbols.iter().any(|symbol| {
+            symbol.kind == SymbolKind::Method && symbol.qualified_name.ends_with("Paper.title")
+        }),
         "a property signature is not a method"
+    );
+    assert!(
+        symbols.iter().any(|symbol| {
+            symbol.kind == SymbolKind::Field && symbol.qualified_name.ends_with("Paper.title")
+        }),
+        "a property signature is emitted as a Field: {symbols:?}"
     );
     assert_eq!(
         symbols

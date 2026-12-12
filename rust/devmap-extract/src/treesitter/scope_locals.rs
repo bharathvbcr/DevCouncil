@@ -90,19 +90,19 @@ pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
             "variable_declarator" => {
                 return is_field_child(parent, "name", current)
                     && is_module_level(parent)
-                    && (js_symbol_is_exported(parent, source) || js_owns_member_symbols(parent));
+                    && !js_declarator_loads_module(parent, source);
             }
             "const_spec" | "var_spec" => {
                 let mut cursor = parent.walk();
                 return parent
                     .children_by_field_name("name", &mut cursor)
                     .any(|name| name.id() == node.id())
-                    && !go_name_is_unexported(&get_node_text(node, source))
+                    && get_node_text(node, source) != "_"
                     && is_module_level(parent);
             }
             "const_item" | "static_item" => {
                 return is_field_child(parent, "name", current)
-                    && rust_item_is_pub(parent, source)
+                    && get_node_text(node, source) != "_"
                     && is_module_level(parent);
             }
             _ => return false,
@@ -114,7 +114,7 @@ pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
 }
 
 /// Whether a Rust item carries a `pub` visibility of any reach.
-pub(super) fn rust_item_is_pub(node: Node, source: &str) -> bool {
+pub(crate) fn rust_item_is_pub(node: Node, source: &str) -> bool {
     let mut cursor = node.walk();
     let is_pub = node.children(&mut cursor).any(|child| {
         child.kind() == "visibility_modifier" && get_node_text(child, source).starts_with("pub")
@@ -240,40 +240,6 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
     locals
 }
 
-/// Whether a module-level declarator's value is an object literal with a
-/// function-valued member, which makes the declarator the owner of those member
-/// symbols ([`js_object_member_owner`]) and therefore a symbol itself even when
-/// it is not exported: `const core = { log() {} }; export const l = { ...core }`.
-pub(super) fn js_owns_member_symbols(declarator: Node) -> bool {
-    let Some(mut value) = declarator.child_by_field_name("value") else {
-        return false;
-    };
-    while matches!(
-        value.kind(),
-        "as_expression"
-            | "satisfies_expression"
-            | "parenthesized_expression"
-            | "non_null_expression"
-    ) {
-        let Some(inner) = value.named_child(0) else {
-            return false;
-        };
-        value = inner;
-    }
-    if value.kind() != "object" || !is_module_level(declarator) {
-        return false;
-    }
-    let mut cursor = value.walk();
-    let found = value.named_children(&mut cursor).any(|member| {
-        member.kind() == "method_definition"
-            || (member.kind() == "pair"
-                && member
-                    .child_by_field_name("value")
-                    .is_some_and(|function| js_object_member_owner(function).is_some()))
-    });
-    found
-}
-
 /// Whether `name` is written in an export specifier: `f` and `g` in
 /// `export { f as g }` or `export { f } from './m'`. Neither form binds a name
 /// in the module. The first exports a binding made elsewhere, and the second
@@ -328,6 +294,12 @@ pub(super) fn js_names_a_loaded_module(name: Node, source: &str) -> bool {
     else {
         return false;
     };
+    js_declarator_loads_module(declarator, source)
+}
+
+/// Whether a JS/TS `variable_declarator`'s initializer is a `require(...)` or
+/// `import(...)` module load (possibly wrapped in `await` or parentheses).
+pub(super) fn js_declarator_loads_module(declarator: Node, source: &str) -> bool {
     let Some(mut value) = declarator.child_by_field_name("value") else {
         return false;
     };

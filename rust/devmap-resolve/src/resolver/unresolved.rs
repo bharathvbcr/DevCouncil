@@ -148,7 +148,8 @@ impl Resolver {
                         )
                 })
                 .filter(|(kind, _)| {
-                    !Self::family_needs_explicit_receiver(family) || *kind != SymbolKind::Method
+                    !Self::family_needs_explicit_receiver(family)
+                        || !matches!(kind, SymbolKind::Method | SymbolKind::Field)
                 })
                 .filter(|(kind, identity)| {
                     !(for_a_call
