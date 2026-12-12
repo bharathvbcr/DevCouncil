@@ -701,6 +701,34 @@ impl DeltaStore {
             extraction_schema_version,
         })
     }
+
+    /// Read all `References` edges recorded in `delta_edges`.
+    pub fn reference_edges(&self) -> Result<Vec<DeltaEdgeRecord>> {
+        tag_damage(&self.path, self.reference_edges_untagged())
+    }
+
+    fn reference_edges_untagged(&self) -> Result<Vec<DeltaEdgeRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT path, source_symbol, target_symbol, edge_kind, confidence
+             FROM delta_edges
+             WHERE edge_kind = 'References'
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DeltaEdgeRecord {
+                path: row.get(0)?,
+                source_symbol: row.get(1)?,
+                target_symbol: row.get(2)?,
+                edge_kind: row.get(3)?,
+                confidence: u8::try_from(row.get::<_, i64>(4)?.clamp(0, 100)).unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
 }
 
 fn read_extraction_schema_version(conn: &Connection) -> Result<Option<String>> {

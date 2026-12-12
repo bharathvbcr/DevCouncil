@@ -1259,6 +1259,41 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
 /// has the path's type and is held through the path's wrapper.
 pub const RUST_CLONE_OF: &str = ".clone()";
 
+/// How a value-position reference accesses its target symbol.
+///
+/// Stored as an optional field on [`ExtractedReference`] inside
+/// `file_payloads.extraction_json` and `delta_files.extraction_json`.
+/// Absence (`None`) means the access mode was not recorded (for example,
+/// in a pre-feature cached payload or a non-value reference) — never a
+/// default of `Read`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl AccessMode {
+    /// Combine two observed access modes for the same `(source, target)` edge.
+    /// A read and a write to the same target aggregate to [`AccessMode::ReadWrite`].
+    pub const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Read, Self::Read) => Self::Read,
+            (Self::Write, Self::Write) => Self::Write,
+            _ => Self::ReadWrite,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "read_write",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedReference {
     pub name: String,
@@ -1287,6 +1322,11 @@ pub struct ExtractedReference {
     /// import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_expr: Option<String>,
+    /// Optional read/write access semantics for value-position references.
+    /// Omitted when `None` so pre-feature payloads and older v30 readers remain
+    /// fully compatible without bumping `EXTRACTION_SCHEMA_VERSION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
 }
 
 impl ExtractedReference {
@@ -3665,6 +3705,7 @@ mod go_interface_exemption_tests {
             enclosing_symbol: None,
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         };
 
         let mut extraction = base_extraction();

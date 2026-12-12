@@ -133,6 +133,7 @@ pub(crate) fn extract_field_type(
             enclosing_symbol: Some(enclosing.clone()),
             assigned_to: Some(field.name.clone()),
             receiver_expr: None,
+            access_mode: None,
         });
     }
     // A field held through `Arc`/`Rc`/`Box` records the wrapper in its own
@@ -150,6 +151,7 @@ pub(crate) fn extract_field_type(
                 enclosing_symbol: Some(enclosing.clone()),
                 assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_HELD_BY)),
                 receiver_expr: None,
+                access_mode: None,
             });
         }
     }
@@ -167,6 +169,7 @@ pub(crate) fn extract_field_type(
                 enclosing_symbol: Some(enclosing.clone()),
                 assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_UPGRADE_SLOT)),
                 receiver_expr: None,
+                access_mode: None,
             });
         }
     }
@@ -177,6 +180,7 @@ pub(crate) fn extract_field_type(
         enclosing_symbol: Some(enclosing),
         assigned_to: Some(field.name),
         receiver_expr: None,
+        access_mode: None,
     });
     Some(())
 }

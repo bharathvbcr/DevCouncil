@@ -266,6 +266,113 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
+    /// Forward access query: inspect what symbols `target` (typically a function
+    /// or method) reads and mutates by hydrating its outgoing `References` edges
+    /// from the source file's `extraction_json`.
+    pub fn symbol_accesses(
+        &self,
+        target: &str,
+        options: crate::access::AccessQueryOptions,
+    ) -> anyhow::Result<crate::access::AccessHydrationReport> {
+        self.hydrate_accesses(target, crate::access::AccessDirection::Forward, options)
+    }
+
+    /// Reverse access query: inspect all functions/symbols that access `target`
+    /// (for example a shared struct field) by hydrating incoming `References`
+    /// edges from each distinct source file's `extraction_json`, up to
+    /// `options.max_hydrated_files`.
+    pub fn field_accessors(
+        &self,
+        target: &str,
+        options: crate::access::AccessQueryOptions,
+    ) -> anyhow::Result<crate::access::AccessHydrationReport> {
+        self.hydrate_accesses(target, crate::access::AccessDirection::Reverse, options)
+    }
+
+    /// Hydrate outgoing (`Forward`) or incoming (`Reverse`) `References` edges
+    /// for `target` with optional `AccessMode` semantics loaded on demand from
+    /// `file_payloads.extraction_json` (clean files) or `delta_files.extraction_json`
+    /// (dirty worktree files in `StackedStore`).
+    pub fn hydrate_accesses(
+        &self,
+        target: &str,
+        direction: crate::access::AccessDirection,
+        options: crate::access::AccessQueryOptions,
+    ) -> anyhow::Result<crate::access::AccessHydrationReport> {
+        let min_confidence = devmap_store::checked_min_confidence(options.min_confidence)?;
+        let reverse = direction == crate::access::AccessDirection::Reverse;
+        let mut edges: Vec<StoredEdge> = Vec::new();
+
+        if let Some((_, index)) = self.generation_edges_with_id()? {
+            let exact_ids = if reverse {
+                index.into_target_symbol(target)
+            } else {
+                index.from_source_symbol(target)
+            };
+            if !exact_ids.is_empty() {
+                for &id in exact_ids {
+                    self.cancel.check_every(edges.len())?;
+                    if index.kind(id) == EdgeKind::References && index.admits(id, min_confidence) {
+                        edges.push(index.stored_edge(id));
+                    }
+                }
+            } else {
+                for (sym, ids) in index.symbols(reverse) {
+                    if !crate::access::symbol_matches_target(sym, target) {
+                        continue;
+                    }
+                    for &id in ids {
+                        self.cancel.check_every(edges.len())?;
+                        if index.kind(id) == EdgeKind::References
+                            && index.admits(id, min_confidence)
+                        {
+                            edges.push(index.stored_edge(id));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(stacked) = self.stacked {
+            let min_millis = devmap_extract::model::confidence_millis(min_confidence);
+            for rec in stacked.delta_reference_edges()? {
+                self.cancel.check_every(edges.len())?;
+                let confidence = f32::from(rec.confidence) / 100.0;
+                if devmap_extract::model::confidence_millis(confidence) < min_millis {
+                    continue;
+                }
+                let matched = if reverse {
+                    crate::access::symbol_matches_target(&rec.target_symbol, target)
+                } else {
+                    crate::access::symbol_matches_target(&rec.source_symbol, target)
+                };
+                if !matched {
+                    continue;
+                }
+                let target_file = rec
+                    .target_symbol
+                    .split_once("::")
+                    .map(|(prefix, _)| prefix.to_string())
+                    .filter(|prefix| prefix.contains('/') || prefix.contains('.'))
+                    .unwrap_or_default();
+                edges.push(StoredEdge {
+                    source_file: rec.path,
+                    target_file,
+                    source_symbol: rec.source_symbol,
+                    target_symbol: rec.target_symbol,
+                    edge_kind: rec.edge_kind,
+                    confidence,
+                    resolution: None,
+                });
+            }
+        }
+
+        crate::access::hydrate_access_edges(target, direction, edges, &options, |path| {
+            self.cancel.check()?;
+            self.latest_extraction_for_path(path)
+        })
+    }
+
     /// Run `hook` between building an answer and reading its freshness verdict.
     /// Exists so a test can land a generation or refresh the verdict cache in
     /// exactly that window; production callers never set it.
