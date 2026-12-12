@@ -3,6 +3,7 @@
 package safefile
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -25,9 +26,13 @@ func LinkCount(f *os.File) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	return linkCountFromFileInfo(fi)
+}
+
+func linkCountFromFileInfo(fi fs.FileInfo) (uint64, error) {
 	info, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
-		return 0, fmt.Errorf("platform cannot count file links")
+		return 0, fmt.Errorf("platform cannot count file links: %w", errors.ErrUnsupported)
 	}
 	//nolint:unconvert // Nlink widths differ between Darwin and Linux.
 	return uint64(info.Nlink), nil
