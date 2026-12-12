@@ -19,6 +19,7 @@ impl Resolver {
         self.rust_declared_libs.clear();
         self.rust_signatures.clear();
         self.unexported_symbols.clear();
+        self.rust_trait_methods.clear();
         self.reexport_chains.clear();
         self.reexport_glob_cutoff = None;
         self.rust_restricted_reexports.clear();
@@ -205,6 +206,14 @@ impl Resolver {
                         .collect()
                 })
                 .unwrap_or_default();
+            if family == LangFamily::Rust {
+                for annotation in &ext.wiring {
+                    if annotation.kind == devmap_extract::WiringKind::StructuralExempt {
+                        self.rust_trait_methods
+                            .insert((ext.file_path.clone(), annotation.target_symbol.clone()));
+                    }
+                }
+            }
             for sym in &ext.symbols {
                 if family == LangFamily::Rust {
                     if let Some(signature) = &sym.signature {

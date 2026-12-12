@@ -379,6 +379,11 @@ pub struct Resolver {
     /// a TS/JS module, a non-`pub` Rust item. Read by the bare-name rung so
     /// it never binds a name its caller cannot see (S2).
     unexported_symbols: BTreeSet<(String, String)>,
+    /// Rust: `(file, qualified name)` of trait items and trait-impl items
+    /// (`WiringKind::StructuralExempt`). Rust forbids `pub` on these items,
+    /// so their own `is_exported` is always `false` and their visibility
+    /// follows the declaring trait / type rather than a `pub` modifier.
+    rust_trait_methods: BTreeSet<(String, String)>,
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
     reexport_chains: BTreeMap<String, String>,
@@ -986,6 +991,7 @@ impl Resolver {
             swift_targets: Vec::new(),
             rust_signatures: BTreeMap::new(),
             unexported_symbols: BTreeSet::new(),
+            rust_trait_methods: BTreeSet::new(),
             reexport_chains: BTreeMap::new(),
             reexport_glob_cutoff: None,
             rust_restricted_reexports: BTreeMap::new(),
