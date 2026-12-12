@@ -176,6 +176,8 @@ pub(crate) fn grammar_for(lang: &str) -> Option<(&'static str, Language)> {
         // `detect_language` already produces these keys from its fallback table.
         "shell" => Some(("shell", tree_sitter_bash::LANGUAGE.into())),
         "sql" => Some(("sql", tree_sitter_sequel::LANGUAGE.into())),
+        "protobuf" => Some(("protobuf", tree_sitter_proto::LANGUAGE.into())),
+        "powershell" => Some(("powershell", tree_sitter_powershell::LANGUAGE.into())),
         _ => None,
     }
 }
@@ -220,6 +222,8 @@ pub(super) const GRAMMAR_LANGUAGE_KEYS: &[&str] = &[
     "nix",
     "shell",
     "sql",
+    "protobuf",
+    "powershell",
 ];
 
 /// Distinct tree-sitter grammar keys this binary can load.
