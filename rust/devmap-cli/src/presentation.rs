@@ -120,6 +120,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::ShapeCheck(_) => ("Shape check", "Checking the fit"),
         Commands::LeanTcb(_) => ("Lean TCB audit", "Auditing proof boundaries"),
         Commands::ApiImpact(_) => ("API impact", "Tracing the API ripples"),
+        Commands::BreakingCheck(_) => ("Breaking check", "Checking symbol and route contracts"),
         Commands::Claude(_) => ("Claude integration", "Checking the connections"),
         Commands::Skills(_) => ("Skills", "Packing your toolkit"),
         Commands::Agents(_) => ("Agents", "Installing host agents"),

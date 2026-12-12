@@ -1914,7 +1914,36 @@ CREATE TABLE IF NOT EXISTS payload_routes (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 34;
+/// v35: generation-keyed SQLite cache tables for shared breaking-change checks
+/// (`dc-breaking-check`).
+///
+/// Both tables are purely additive caches:
+/// - `breaking_file_decl_cache` caches per-file declaration hash snapshots
+///   keyed by `(file_path, content_sha256, extractor_mode)` so unchanged files
+///   across stacked or rebased PRs skip re-parsing.
+/// - `breaking_range_verdict_cache` caches evaluated commit-range verdicts
+///   keyed by `(base_sha, head_sha, generation_id, extractor_mode)` so
+///   overlapping PR checks reuse deterministic verdicts in O(1).
+pub const MIGRATION_V34_TO_V35: &str = r#"
+CREATE TABLE IF NOT EXISTS breaking_file_decl_cache (
+    file_path       TEXT NOT NULL,
+    content_sha256  TEXT NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    symbols_json    TEXT NOT NULL,
+    PRIMARY KEY (file_path, content_sha256, extractor_mode)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS breaking_range_verdict_cache (
+    base_sha        TEXT NOT NULL,
+    head_sha        TEXT NOT NULL,
+    generation_id   INTEGER NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    verdict_json    TEXT NOT NULL,
+    PRIMARY KEY (base_sha, head_sha, generation_id, extractor_mode)
+) WITHOUT ROWID;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 35;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1962,6 +1991,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (32, 30),
     (33, 30),
     (34, 30),
+    (35, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2050,6 +2080,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V32_TO_V33,
     // v34 adds `payload_routes` for direct indexed route queries.
     MIGRATION_V33_TO_V34,
+    // v35 adds breaking-change declaration and range verdict cache tables.
+    MIGRATION_V34_TO_V35,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
