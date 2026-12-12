@@ -1509,20 +1509,11 @@ pub fn tool_for_command(tag: &str) -> Option<&'static str> {
 
 /// The `devmap` CLI command corresponding to a declared MCP tool name.
 ///
-/// Built from [`TOOLS`] so every tool in the full surface has a CLI fallback
-/// name without maintaining a second list that can drift.
+/// Read from the shared tool manifest (`protocols/devmap/tools.v1.json`), the
+/// one owner of each tool's CLI fallback; a test holds the manifest and
+/// [`TOOLS`] to the same list, so every declared tool has an entry.
 fn cli_command_for_tool(name: &str) -> Option<String> {
-    let (_, tag) = TOOLS.iter().find(|(tool_name, _)| *tool_name == name)?;
-    let command = match *tag {
-        "ask_evidence" => "devmap ask --evidence".to_string(),
-        "doc_drift" => "devmap doc-drift".to_string(),
-        "api_impact" => "devmap api-impact".to_string(),
-        "workspace_search" => "devmap workspace search".to_string(),
-        "workspace_links" => "devmap workspace links".to_string(),
-        "federate_impact" => "devmap federate impact".to_string(),
-        other => format!("devmap {other}"),
-    };
-    Some(command)
+    manifest_tool(name).map(|entry| entry.cli.clone())
 }
 
 /// The declared tool surface, as `(mcp tool name, ipc cmd tag)`.
@@ -1611,6 +1602,41 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_affected_tests",
     "devmap_diagnostics",
 ];
+
+/// Shared DevMap tool catalog manifest (`protocols/devmap/tools.v1.json`).
+#[derive(Debug, serde::Deserialize)]
+struct ToolManifest {
+    #[allow(dead_code)]
+    schema_version: u32,
+    tools: Vec<ToolManifestEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ToolManifestEntry {
+    name: String,
+    #[allow(dead_code)]
+    ipc_cmd: String,
+    cli: String,
+    #[allow(dead_code)]
+    profiles: Vec<String>,
+    #[allow(dead_code)]
+    key_params: Vec<String>,
+}
+
+fn tool_manifest() -> &'static ToolManifest {
+    static MANIFEST: std::sync::OnceLock<ToolManifest> = std::sync::OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../protocols/devmap/tools.v1.json"))
+            .expect("protocols/devmap/tools.v1.json must be valid JSON")
+    })
+}
+
+fn manifest_tool(name: &str) -> Option<&'static ToolManifestEntry> {
+    tool_manifest()
+        .tools
+        .iter()
+        .find(|entry| entry.name == name)
+}
 
 impl ToolSet {
     /// Whether this set lists and answers `name`.
@@ -7453,7 +7479,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 17, "expected 17 non-core tools");
+        assert_eq!(non_core.len(), 20, "expected 20 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
@@ -7779,6 +7805,123 @@ pub fn entry() -> i32 {
         assert!(
             wt_sc["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
             "expected caller/callee conflict for worktree pair: {wt_sc}"
+        );
+    }
+
+    #[test]
+    fn devmap_serve_catalog_and_schemas_match_shared_tool_manifest() {
+        let manifest = super::tool_manifest();
+        assert_eq!(manifest.schema_version, 1);
+
+        let manifest_pairs: Vec<(&str, &str)> = manifest
+            .tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.ipc_cmd.as_str()))
+            .collect();
+        assert_eq!(
+            super::TOOLS,
+            manifest_pairs.as_slice(),
+            "devmap-serve TOOLS must match protocols/devmap/tools.v1.json"
+        );
+
+        let manifest_core: Vec<&str> = manifest
+            .tools
+            .iter()
+            .filter(|t| t.profiles.iter().any(|p| p == "core"))
+            .map(|t| t.name.as_str())
+            .collect();
+        let mut expected_core = manifest_core.clone();
+        expected_core.sort_unstable();
+        let mut actual_core = super::CORE_TOOL_NAMES.to_vec();
+        actual_core.sort_unstable();
+        assert_eq!(
+            actual_core, expected_core,
+            "CORE_TOOL_NAMES must match the manifest core profile"
+        );
+        assert_eq!(
+            super::CORE_TOOL_NAMES.len(),
+            8,
+            "ToolSet::Core must stay at 8 tools"
+        );
+
+        let specs = super::tool_specs();
+        for entry in &manifest.tools {
+            assert!(
+                entry.profiles.iter().any(|p| p == "all"),
+                "every manifest tool must belong to the 'all' profile: {}",
+                entry.name
+            );
+            assert!(
+                !entry.cli.trim().is_empty(),
+                "manifest tool {} must declare a CLI fallback",
+                entry.name
+            );
+            let spec = specs
+                .iter()
+                .find(|s| s["name"] == entry.name)
+                .unwrap_or_else(|| panic!("missing tool_specs entry for {}", entry.name));
+            let props = spec["inputSchema"]["properties"]
+                .as_object()
+                .expect("inputSchema.properties must be an object");
+            for param in &entry.key_params {
+                assert!(
+                    props.contains_key(param),
+                    "tool {} inputSchema missing manifest key_param '{param}'",
+                    entry.name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn core_profile_returns_in_band_cli_fallback_for_manifest_tools_and_32602_for_unknown() {
+        let scratch_dir = scratch("core-manifest-fallback");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::Core));
+
+        // Known manifest tool outside core profile -> in-band isError: true with CLI fallback.
+        let unlisted_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "devmap_dead_symbols", "arguments": {}}
+        })
+        .to_string();
+        let reply = handle_line(&slot, &unlisted_frame)
+            .await
+            .expect("unlisted manifest tool reply");
+        assert!(
+            reply.get("error").is_none(),
+            "expected in-band error: {reply}"
+        );
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        assert!(
+            text.contains("devmap dead"),
+            "fallback must include manifest CLI command: {text}"
+        );
+
+        // Truly unknown tool not in manifest -> JSON-RPC -32602.
+        let unknown_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "devmap_nonexistent", "arguments": {}}
+        })
+        .to_string();
+        let reply = handle_line(&slot, &unknown_frame)
+            .await
+            .expect("unknown tool reply");
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unknown tool"),
+            "{reply}"
         );
     }
 }
