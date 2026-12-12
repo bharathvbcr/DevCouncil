@@ -434,24 +434,22 @@ func commandSegments(text string) []string {
 	var cur strings.Builder
 	quote := rune(0)
 	runes := []rune(text)
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		switch {
-		case quote == 0 && r == '\\' && i+1 < len(runes):
-			cur.WriteRune(r)
-			cur.WriteRune(runes[i+1])
-			i++
+	for i := 0; i < len(runes); {
+		if next, nq, handled := shellQuoteStep(runes, i, quote); handled {
+			cur.WriteString(string(runes[i:next]))
+			quote = nq
+			i = next
 			continue
-		case quote == 0 && (r == '\'' || r == '"'):
-			quote = r
-		case quote != 0 && r == quote:
-			quote = 0
-		case quote == 0 && (r == ';' || r == '&' || r == '|' || r == '\n'):
+		}
+		r := runes[i]
+		if quote == 0 && (r == ';' || r == '&' || r == '|' || r == '\n') {
 			out = append(out, cur.String())
 			cur.Reset()
+			i++
 			continue
 		}
 		cur.WriteRune(r)
+		i++
 	}
 	return append(out, cur.String())
 }

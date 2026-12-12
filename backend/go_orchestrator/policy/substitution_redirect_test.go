@@ -251,3 +251,51 @@ func TestNormalizationCannotBeReachedThroughAnEscapedChain(t *testing.T) {
 		}
 	}
 }
+
+func TestEscapedParenAndQuotesInsideSubstitutionReportRedirects(t *testing.T) {
+	t.Setenv("HOME", "/home/agent")
+	t.Setenv("USERPROFILE", "/home/agent")
+
+	tests := []struct {
+		command string
+		targets []string
+	}{
+		// Escaped \) inside $(...) and "$(...)" must not terminate scanParenSpan early.
+		{`echo "$(echo \); git diff > ~/.ssh/authorized_keys)"`, []string{"/home/agent/.ssh/authorized_keys"}},
+		{`echo $(echo \); git diff > out.patch)`, []string{"out.patch"}},
+		// Escaped \" inside "..." inside $(...) must not close the double quote early.
+		{`echo "$(echo "a\")"; git diff > ~/.ssh/authorized_keys)"`, []string{"/home/agent/.ssh/authorized_keys"}},
+		// ANSI-C $'\'' inside $(...) must not leave quotes unbalanced.
+		{`echo "$(echo $'\''; git diff > out.patch)"`, []string{"out.patch"}},
+		// Escaped \) and \" inside $(( ... )) must not end scanArithmetic early.
+		{`echo "$(( $(echo \); git diff > out.patch) + 0 ))"`, []string{"out.patch"}},
+		{`echo "$(( $(echo "a\")"; git diff > out.patch) + 0 ))"`, []string{"out.patch"}},
+		// Process substitution with escaped \) inside <(...).
+		{`cat <(echo \); git diff > out.patch)`, []string{"out.patch"}},
+	}
+	for _, tc := range tests {
+		targets, opaque, err := RedirectTargets(tc.command)
+		if err != nil {
+			t.Errorf("RedirectTargets(%q): unexpected error %v", tc.command, err)
+			continue
+		}
+		if opaque {
+			t.Errorf("RedirectTargets(%q): unexpected opaque=true (targets=%v)", tc.command, targets)
+		}
+		if strings.Join(targets, "|") != strings.Join(tc.targets, "|") {
+			t.Errorf("RedirectTargets(%q) = %v, want %v", tc.command, targets, tc.targets)
+		}
+	}
+
+	// Trailing backslashes and unterminated $'...' inside substitutions must fail closed without panicking.
+	for _, cmd := range []string{
+		`echo $(echo \`,
+		`echo $(echo $'unterminated)`,
+		`echo $(( $(echo \`,
+		`echo $(( $(echo $'unterminated) ))`,
+	} {
+		if _, _, err := RedirectTargets(cmd); err == nil {
+			t.Errorf("RedirectTargets(%q) returned nil error, want fail-closed error", cmd)
+		}
+	}
+}

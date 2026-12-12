@@ -392,6 +392,85 @@ func TestSplitterAndScannersShareOneQuoteReading(t *testing.T) {
 	}
 }
 
+func TestANSICQuoteEscapesInWordAndSegmentScanners(t *testing.T) {
+	// scanShellWords must keep $'...' in ansiCQuote so \' does not close the
+	// span and swallow following commands, while keeping ansiC=true for $"..."
+	// and not triggering ansiC when $ itself is backslash-escaped.
+	words := shellWords(`FOO=$'\'' eval id`)
+	if len(words) != 3 || words[1].text != "eval" || words[2].text != "id" {
+		t.Fatalf("shellWords(`FOO=$'\\'' eval id`) = %+v, want 3 words with eval and id", words)
+	}
+	if !words[0].ansiC || !words[0].anyQuoted || !words[0].expands {
+		t.Errorf("expected ansiC/anyQuoted/expands on FOO=$'\\'', got %+v", words[0])
+	}
+
+	// $"..." locale quoting keeps ansiC=true and normal double-quote rules.
+	localeWords := shellWords(`echo $"hello"`)
+	if len(localeWords) != 2 || !localeWords[1].ansiC || !localeWords[1].anyQuoted || !localeWords[1].expands {
+		t.Errorf("shellWords(`echo $\"hello\"`) = %+v, want ansiC/anyQuoted/expands", localeWords)
+	}
+
+	// Escaped \$ before a quote is a literal $ followed by a regular quote,
+	// not ANSI-C or locale quoting.
+	for _, cmd := range []string{`echo \$'hello'`, `echo \$"hello"`} {
+		ws := shellWords(cmd)
+		if len(ws) != 2 {
+			t.Fatalf("shellWords(%q) = %+v, want 2 words", cmd, ws)
+		}
+		if ws[1].ansiC {
+			t.Errorf("shellWords(%q)[1].ansiC = true, want false when $ is escaped", cmd)
+		}
+	}
+
+	// Line continuation (\<newline>) is disabled inside $'...' and multibyte
+	// runes / trailing backslashes / unterminated spans must not panic.
+	nlWords := shellWords("echo $'a\\\nb' next")
+	if len(nlWords) != 3 || nlWords[2].text != "next" {
+		t.Errorf("shellWords with \\<newline> inside $'...' = %+v, want 3 words ending in next", nlWords)
+	}
+	for _, edge := range []string{
+		`echo $'α\'β' ok`,
+		`echo $'unterminated\`,
+		`echo $'unterminated`,
+		`echo trailing\`,
+	} {
+		if ws := shellWords(edge); len(ws) == 0 {
+			t.Errorf("shellWords(%q) returned empty slice", edge)
+		}
+	}
+
+	// commandSegments must route through shellQuoteStep so $'\'' and \" inside
+	// double quotes do not hide subsequent commands in harness-only checks.
+	for _, tc := range []struct {
+		input string
+		want  int
+	}{
+		{`echo $'\'' ; devcouncil review record`, 2},
+		{`echo "a\""; devcouncil review record`, 2},
+		{`echo $'a;b'`, 1},
+		{`echo trailing\`, 1},
+	} {
+		if got := commandSegments(tc.input); len(got) != tc.want {
+			t.Errorf("commandSegments(%q) = %q (len %d), want len %d", tc.input, got, len(got), tc.want)
+		}
+	}
+
+	// End-to-end gate checks: $'\'' and \" must not hide eval or harness-only
+	// commands.
+	gate := CommandGate{GlobalAllowedCommands: []string{"*"}, HardRules: true}
+	task := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"*"}}
+	for _, cmd := range []string{
+		`FOO=$'\'' eval "rm -rf ~"`,
+		`FOO=$'\'' devcouncil review record --file r.json`,
+		`sh -c "echo \$'\\'' ; devcouncil review record --file r.json"`,
+		`sh -c 'echo "a\""; devcouncil review record --file r.json'`,
+	} {
+		if d := gate.EvaluateCommand(cmd, task); d.Action != Deny || d.Severity != Hard {
+			t.Errorf("EvaluateCommand(%q) = %v/%s (%s), want Hard Deny", cmd, d.Action, d.Severity, d.Reason)
+		}
+	}
+}
+
 func init() {
 	// Guards the payload table against a well-meaning edit that swaps in
 	// something with side effects outside the case directory.
