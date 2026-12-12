@@ -24,6 +24,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"sync"
 	"time"
@@ -52,8 +53,135 @@ type PullRequestEvent struct {
 type PullRequestBody struct {
 	Number int          `json:"number"`
 	State  string       `json:"state"`
+	Title  string       `json:"title,omitempty"`
+	Body   string       `json:"body,omitempty"`
 	Base   GitCommitRef `json:"base"`
 	Head   GitCommitRef `json:"head"`
+}
+
+// IssueCommentEvent is the subset of GitHub's `issue_comment` webhook payload
+// consumed for interactive PR slash commands.
+type IssueCommentEvent struct {
+	Action       string          `json:"action"`
+	Issue        IssueBody       `json:"issue"`
+	Comment      CommentBody     `json:"comment"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+	Sender       AccountOwner    `json:"sender"`
+}
+
+// IssueBody represents the issue or pull request metadata in an issue_comment webhook.
+type IssueBody struct {
+	Number      int              `json:"number"`
+	Title       string           `json:"title,omitempty"`
+	Body        string           `json:"body,omitempty"`
+	State       string           `json:"state,omitempty"`
+	PullRequest *json.RawMessage `json:"pull_request,omitempty"`
+}
+
+// PullRequestReviewCommentEvent is the subset of GitHub's
+// `pull_request_review_comment` webhook payload consumed for inline slash commands.
+type PullRequestReviewCommentEvent struct {
+	Action       string          `json:"action"`
+	PullRequest  PullRequestBody `json:"pull_request"`
+	Comment      CommentBody     `json:"comment"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+	Sender       AccountOwner    `json:"sender"`
+}
+
+// CommentBody carries comment text, author, and optional inline diff location.
+type CommentBody struct {
+	ID   int64        `json:"id"`
+	Body string       `json:"body"`
+	Path string       `json:"path,omitempty"`
+	Line int          `json:"line,omitempty"`
+	User AccountOwner `json:"user"`
+}
+
+// SlashCommandKind identifies a supported interactive PR slash command.
+type SlashCommandKind string
+
+const (
+	SlashCommandReview   SlashCommandKind = "/review"
+	SlashCommandDescribe SlashCommandKind = "/describe"
+	SlashCommandImprove  SlashCommandKind = "/improve"
+	SlashCommandAsk      SlashCommandKind = "/ask"
+)
+
+// SlashCommand holds a parsed interactive PR comment command and any trailing prompt.
+type SlashCommand struct {
+	Kind   SlashCommandKind
+	Prompt string
+}
+
+// ParseSlashCommand parses leading `/review`, `/describe`, `/improve`, or `/ask`
+// commands from a PR comment body. Returns false if the comment is not a command.
+func ParseSlashCommand(body string) (SlashCommand, bool) {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
+		return SlashCommand{}, false
+	}
+	firstLine := trimmed
+	restLines := ""
+	if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
+		firstLine = strings.TrimSpace(trimmed[:nl])
+		restLines = strings.TrimSpace(trimmed[nl+1:])
+	}
+
+	token := firstLine
+	args := ""
+	if sp := strings.IndexAny(firstLine, " \t"); sp >= 0 {
+		token = firstLine[:sp]
+		args = strings.TrimSpace(firstLine[sp+1:])
+	}
+
+	var kind SlashCommandKind
+	switch strings.ToLower(token) {
+	case string(SlashCommandReview):
+		kind = SlashCommandReview
+	case string(SlashCommandDescribe):
+		kind = SlashCommandDescribe
+	case string(SlashCommandImprove):
+		kind = SlashCommandImprove
+	case string(SlashCommandAsk):
+		kind = SlashCommandAsk
+	default:
+		return SlashCommand{}, false
+	}
+
+	prompt := args
+	if restLines != "" {
+		if prompt != "" {
+			prompt += "\n" + restLines
+		} else {
+			prompt = restLines
+		}
+	}
+	return SlashCommand{Kind: kind, Prompt: strings.TrimSpace(prompt)}, true
+}
+
+// DefaultBotLogin is the default GitHub App bot login ignored to prevent
+// self-trigger webhook loops.
+const DefaultBotLogin = "devcouncil[bot]"
+
+// IsSelfBot reports whether user represents the DevCouncil GitHub App bot user.
+func IsSelfBot(user AccountOwner, configuredBotLogin string) bool {
+	login := strings.ToLower(strings.TrimSpace(user.Login))
+	if login == "" {
+		return false
+	}
+	bot := strings.ToLower(strings.TrimSpace(configuredBotLogin))
+	if bot == "" {
+		bot = DefaultBotLogin
+	}
+	if login == bot {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(user.Type), "Bot") && strings.Contains(login, "devcouncil") {
+		return true
+	}
+	return false
 }
 
 // GitCommitRef identifies a commit SHA and its repository.

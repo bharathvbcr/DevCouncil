@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/modelrouter"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prreview"
 )
 
 type appConfig struct {
@@ -39,6 +41,10 @@ type appConfig struct {
 	workers            int
 	queueCapacity      int
 	rateLimitPerMinute int
+	botLogin           string
+	bedrockRegion      string
+	bedrockFlexModel   string
+	bedrockBatchModel  string
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -98,11 +104,41 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	var reviewEngine *prreview.Orchestrator
+	bedrockRegion := strings.TrimSpace(cfg.bedrockRegion)
+	awsAccessKey := strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID"))
+	awsSecretKey := strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY"))
+	if bedrockRegion != "" && awsAccessKey != "" && awsSecretKey != "" {
+		bedrockRouter := &modelrouter.BedrockClient{
+			Region: bedrockRegion,
+			Credentials: modelrouter.AWSCredentials{
+				AccessKeyID:     awsAccessKey,
+				SecretAccessKey: awsSecretKey,
+				SessionToken:    strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN")),
+			},
+			Batch: modelrouter.BatchConfig{
+				RoleARN:     strings.TrimSpace(os.Getenv("DEVCOUNCIL_BEDROCK_BATCH_ROLE_ARN")),
+				InputS3URI:  strings.TrimSpace(os.Getenv("DEVCOUNCIL_BEDROCK_BATCH_INPUT_S3")),
+				OutputS3URI: strings.TrimSpace(os.Getenv("DEVCOUNCIL_BEDROCK_BATCH_OUTPUT_S3")),
+			},
+			Policy: modelrouter.RoutingPolicy{
+				FlexModelID:  strings.TrimSpace(cfg.bedrockFlexModel),
+				BatchModelID: strings.TrimSpace(cfg.bedrockBatchModel),
+			},
+		}
+		reviewEngine = &prreview.Orchestrator{
+			Router:  bedrockRouter,
+			Harness: "devcouncil-app",
+		}
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
 		Runner:             runner,
+		ReviewEngine:       reviewEngine,
+		BotLogin:           strings.TrimSpace(cfg.botLogin),
 		Scrubber:           scrubber,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
@@ -128,6 +164,10 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.StringVar(&cfg.botLogin, "bot-login", envOr("DEVCOUNCIL_BOT_LOGIN", prgateapp.DefaultBotLogin), "GitHub App bot login ignored for self-trigger loop prevention")
+	fs.StringVar(&cfg.bedrockRegion, "bedrock-region", envOr("DEVCOUNCIL_BEDROCK_REGION", os.Getenv("AWS_REGION")), "AWS region for Bedrock PR review inference")
+	fs.StringVar(&cfg.bedrockFlexModel, "bedrock-flex-model", envOr("DEVCOUNCIL_BEDROCK_FLEX_MODEL", modelrouter.DefaultFlexModelID), "AWS Bedrock model ID for flex inference")
+	fs.StringVar(&cfg.bedrockBatchModel, "bedrock-batch-model", envOr("DEVCOUNCIL_BEDROCK_BATCH_MODEL", modelrouter.DefaultBatchModelID), "AWS Bedrock model ID for batch inference")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

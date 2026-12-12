@@ -109,6 +109,20 @@ func TestCreateSignedReviewRecord(t *testing.T) {
 	resp := &verify.SecondaryJudgeResponse{
 		AllPassed: true,
 		Summary:   "Spec compliance verified",
+		Reviewers: []dc.ReviewerRun{
+			{
+				ID:      "persona-security",
+				Persona: "security",
+				Model:   "anthropic.claude-sonnet-4-20250514-v1:0",
+				Status:  dc.ReviewerCompleted,
+			},
+			{
+				ID:      "persona-correctness",
+				Persona: "correctness",
+				Model:   "anthropic.claude-sonnet-4-20250514-v1:0",
+				Status:  dc.ReviewerCompleted,
+			},
+		},
 	}
 
 	record, err := verify.CreateSignedReviewRecord(
@@ -153,6 +167,20 @@ func TestExecuteSecondaryJudgeVerificationWithGaps(t *testing.T) {
 		return &verify.SecondaryJudgeResponse{
 			AllPassed: false,
 			Summary:   "Missing boundary checks",
+			Reviewers: []dc.ReviewerRun{
+				{
+					ID:      "persona-security",
+					Persona: "security",
+					Model:   "anthropic.claude-sonnet-4-20250514-v1:0",
+					Status:  dc.ReviewerCompleted,
+				},
+				{
+					ID:      "persona-correctness",
+					Persona: "correctness",
+					Model:   "anthropic.claude-sonnet-4-20250514-v1:0",
+					Status:  dc.ReviewerCompleted,
+				},
+			},
 			BlockingGaps: []verify.SecondaryJudgeGap{
 				{
 					GapType:        "contract_violation",
@@ -258,5 +286,26 @@ func TestExecuteSecondaryJudgeVerificationNilEvaluatorFailsClosed(t *testing.T) 
 	)
 	if err == nil {
 		t.Fatal("expected error when evaluator is nil, got nil")
+	}
+}
+
+func TestCreateSignedReviewRecordRejectsMissingReviewers(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = verify.CreateSignedReviewRecord(
+		"TASK-NO-REV",
+		"AC-1",
+		"tree-sha256:abc1234",
+		strings.Repeat("a", 64),
+		"docs/rubric.md",
+		[]byte("Rubric"),
+		"test-signer",
+		priv,
+		&verify.SecondaryJudgeResponse{AllPassed: true, Summary: "no reviewers"},
+	)
+	if err == nil {
+		t.Fatal("expected error when response has no actual reviewers")
 	}
 }

@@ -35,6 +35,15 @@ type fakeGitHub struct {
 	tokenCalls    int
 	createCalls   []CheckRunRequest
 	updateCalls   []CheckRunRequest
+	prDetails     *PullRequestDetails
+	reviews       []PullRequestReviewRequest
+	issueComments []IssueComment
+	updatedBodies map[int64]string
+	reviewReplies []struct {
+		PullNumber int
+		CommentID  int64
+		Body       string
+	}
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
@@ -71,6 +80,69 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	}
 	f.updateCalls = append(f.updateCalls, req)
 	return &CheckRunResponse{ID: id}, nil
+}
+
+func (f *fakeGitHub) GetPullRequest(_ context.Context, _, _, _ string, pullNumber int) (*PullRequestDetails, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prDetails != nil {
+		return f.prDetails, nil
+	}
+	return &PullRequestDetails{
+		Number: pullNumber,
+		State:  "open",
+		Title:  "Test PR",
+		Base:   GitCommitRef{SHA: testBaseSHA},
+		Head:   GitCommitRef{SHA: testHeadSHA},
+	}, nil
+}
+
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reviews = append(f.reviews, req)
+	return &PullRequestReviewResponse{ID: int64(500 + len(f.reviews))}, nil
+}
+
+func (f *fakeGitHub) ListIssueComments(_ context.Context, _, _, _ string, _ int) ([]IssueComment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]IssueComment, len(f.issueComments))
+	copy(out, f.issueComments)
+	return out, nil
+}
+
+func (f *fakeGitHub) CreateIssueComment(_ context.Context, _, _, _ string, _ int, body string) (*IssueComment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := IssueComment{
+		ID:   int64(800 + len(f.issueComments) + 1),
+		Body: body,
+		User: AccountOwner{Login: DefaultBotLogin, Type: "Bot"},
+	}
+	f.issueComments = append(f.issueComments, c)
+	return &c, nil
+}
+
+func (f *fakeGitHub) UpdateIssueComment(_ context.Context, _, _, _ string, commentID int64, body string) (*IssueComment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.updatedBodies == nil {
+		f.updatedBodies = make(map[int64]string)
+	}
+	f.updatedBodies[commentID] = body
+	return &IssueComment{ID: commentID, Body: body}, nil
+}
+
+func (f *fakeGitHub) CreateReviewCommentReply(_ context.Context, _, _, _ string, pullNumber int, commentID int64, body string) (*ReviewCommentResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reviewReplies = append(f.reviewReplies, struct {
+		PullNumber int
+		CommentID  int64
+		Body       string
+	}{PullNumber: pullNumber, CommentID: commentID, Body: body})
+	return &ReviewCommentResponse{ID: int64(900 + len(f.reviewReplies))}, nil
 }
 
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {

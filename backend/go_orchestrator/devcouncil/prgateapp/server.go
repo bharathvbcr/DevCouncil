@@ -12,7 +12,9 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/modelrouter"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prreview"
 )
 
 const (
@@ -32,6 +34,8 @@ type ServerConfig struct {
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
 	Runner             Runner
+	ReviewEngine       *prreview.Orchestrator
+	BotLogin           string
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -41,11 +45,31 @@ type ServerConfig struct {
 	RateLimitPerMinute int
 }
 
+type jobKind int
+
+const (
+	jobKindPullRequest jobKind = iota
+	jobKindSlashCommand
+)
+
 type prGateJob struct {
-	deliveryID string
-	event      PullRequestEvent
-	owner      string
-	repoName   string
+	kind            jobKind
+	deliveryID      string
+	event           PullRequestEvent
+	owner           string
+	repoName        string
+	repository      RepositoryBody
+	installationID  int64
+	pullNumber      int
+	baseSHA         string
+	headSHA         string
+	prTitle         string
+	prBody          string
+	command         SlashCommand
+	commentID       int64
+	isReviewComment bool
+	focusPath       string
+	focusLine       int
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -209,41 +233,171 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "pong"})
 		return
 	}
-	if eventType != "pull_request" {
+
+	var job prGateJob
+	switch eventType {
+	case "pull_request":
+		var ev PullRequestEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		switch ev.Action {
+		case "opened", "synchronize", "reopened":
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
+		if !ok {
+			owner = strings.TrimSpace(ev.Repository.Owner.Login)
+			repoName = strings.TrimSpace(ev.Repository.Name)
+		}
+		if owner == "" || repoName == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+			return
+		}
+		if ev.Installation.ID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
+			return
+		}
+		if !gitrev.IsSHA40(ev.PullRequest.Base.SHA) || !gitrev.IsSHA40(ev.PullRequest.Head.SHA) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+			return
+		}
+		prNum := ev.PullRequest.Number
+		if prNum == 0 {
+			prNum = ev.Number
+		}
+		job = prGateJob{
+			kind:           jobKindPullRequest,
+			deliveryID:     deliveryID,
+			event:          ev,
+			owner:          owner,
+			repoName:       repoName,
+			repository:     ev.Repository,
+			installationID: ev.Installation.ID,
+			pullNumber:     prNum,
+			baseSHA:        ev.PullRequest.Base.SHA,
+			headSHA:        ev.PullRequest.Head.SHA,
+			prTitle:        ev.PullRequest.Title,
+			prBody:         ev.PullRequest.Body,
+		}
+
+	case "issue_comment":
+		var ev IssueCommentEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		if ev.Action != "created" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		if ev.Issue.PullRequest == nil {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_non_pr_issue"})
+			return
+		}
+		if IsSelfBot(ev.Comment.User, s.cfg.BotLogin) || IsSelfBot(ev.Sender, s.cfg.BotLogin) {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_bot"})
+			return
+		}
+		cmd, ok := ParseSlashCommand(ev.Comment.Body)
+		if !ok {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_comment"})
+			return
+		}
+		owner, repoName, splitOK := splitOwnerRepo(ev.Repository.FullName)
+		if !splitOK {
+			owner = strings.TrimSpace(ev.Repository.Owner.Login)
+			repoName = strings.TrimSpace(ev.Repository.Name)
+		}
+		if owner == "" || repoName == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+			return
+		}
+		if ev.Installation.ID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
+			return
+		}
+		if ev.Issue.Number <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_pull_number"})
+			return
+		}
+		job = prGateJob{
+			kind:           jobKindSlashCommand,
+			deliveryID:     deliveryID,
+			owner:          owner,
+			repoName:       repoName,
+			repository:     ev.Repository,
+			installationID: ev.Installation.ID,
+			pullNumber:     ev.Issue.Number,
+			prTitle:        ev.Issue.Title,
+			prBody:         ev.Issue.Body,
+			command:        cmd,
+			commentID:      ev.Comment.ID,
+		}
+
+	case "pull_request_review_comment":
+		var ev PullRequestReviewCommentEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		if ev.Action != "created" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		if IsSelfBot(ev.Comment.User, s.cfg.BotLogin) || IsSelfBot(ev.Sender, s.cfg.BotLogin) {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_bot"})
+			return
+		}
+		cmd, ok := ParseSlashCommand(ev.Comment.Body)
+		if !ok {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_comment"})
+			return
+		}
+		owner, repoName, splitOK := splitOwnerRepo(ev.Repository.FullName)
+		if !splitOK {
+			owner = strings.TrimSpace(ev.Repository.Owner.Login)
+			repoName = strings.TrimSpace(ev.Repository.Name)
+		}
+		if owner == "" || repoName == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+			return
+		}
+		if ev.Installation.ID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
+			return
+		}
+		if ev.PullRequest.Number <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_pull_number"})
+			return
+		}
+		job = prGateJob{
+			kind:            jobKindSlashCommand,
+			deliveryID:      deliveryID,
+			owner:           owner,
+			repoName:        repoName,
+			repository:      ev.Repository,
+			installationID:  ev.Installation.ID,
+			pullNumber:      ev.PullRequest.Number,
+			baseSHA:         ev.PullRequest.Base.SHA,
+			headSHA:         ev.PullRequest.Head.SHA,
+			prTitle:         ev.PullRequest.Title,
+			prBody:          ev.PullRequest.Body,
+			command:         cmd,
+			commentID:       ev.Comment.ID,
+			isReviewComment: true,
+			focusPath:       ev.Comment.Path,
+			focusLine:       ev.Comment.Line,
+		}
+
+	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
 		return
 	}
 
-	var ev PullRequestEvent
-	if err := json.Unmarshal(body, &ev); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
-		return
-	}
-
-	switch ev.Action {
-	case "opened", "synchronize", "reopened":
-	default:
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
-		return
-	}
-
-	owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
-	if !ok {
-		owner = strings.TrimSpace(ev.Repository.Owner.Login)
-		repoName = strings.TrimSpace(ev.Repository.Name)
-	}
-	if owner == "" || repoName == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
-		return
-	}
-	if ev.Installation.ID <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
-		return
-	}
-	if !gitrev.IsSHA40(ev.PullRequest.Base.SHA) || !gitrev.IsSHA40(ev.PullRequest.Head.SHA) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
-		return
-	}
 	if s.cfg.GitHub == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github_client_unconfigured"})
 		return
@@ -262,7 +416,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Per-installation + repository rate limiting (C5). On rejection, clear
 	// deliveryID so a later redelivery is not permanently dropped (C4).
-	rateKey := fmt.Sprintf("%d:%s/%s", ev.Installation.ID, owner, repoName)
+	rateKey := fmt.Sprintf("%d:%s/%s", job.installationID, job.owner, job.repoName)
 	if !s.limiter.Allow(rateKey) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "60")
@@ -271,12 +425,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
-	if !s.enqueue(prGateJob{
-		deliveryID: deliveryID,
-		event:      ev,
-		owner:      owner,
-		repoName:   repoName,
-	}) {
+	if !s.enqueue(job) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker_queue_full"})
@@ -317,6 +466,14 @@ func (s *Server) processJob(job prGateJob) {
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
+	if job.kind == jobKindSlashCommand {
+		s.processSlashCommandJob(ctx, job)
+		return
+	}
+	s.processPullRequestJob(ctx, job)
+}
+
+func (s *Server) processPullRequestJob(ctx context.Context, job prGateJob) {
 	ev := job.event
 	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
 	if err != nil {
@@ -357,15 +514,23 @@ func (s *Server) processJob(job prGateJob) {
 	//   - Public repositories ALWAYS run free and never consult the relay.
 	//   - Private / internal repositories require server-side HMAC-authenticated
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
+	plan := "public"
 	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
+		deniedCheck, entTier := s.checkPrivateEntitlement(ctx, ev.Installation.ID, ev.Repository, ev.PullRequest.Head.SHA, job.owner, job.repoName)
+		if deniedCheck != nil {
 			publishFinal(*deniedCheck)
 			return
 		}
+		if entTier != "" {
+			plan = entTier
+		}
 	}
 
-	// Dispatch pluggable PR Gate runner.
+	// Dispatch pluggable PR Gate runner (preserving isolated checkout and capturing
+	// diff + DevMap blast context when Runner implements ContextRunner).
 	var checkReq CheckRunRequest
+	var bundle RunBundle
+	var runErr error
 	if s.cfg.Runner == nil {
 		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
 	} else {
@@ -377,7 +542,7 @@ func (s *Server) processJob(job prGateJob) {
 		if cloneURL == "" {
 			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
+		runReq := RunRequest{
 			Owner:        job.owner,
 			Repo:         job.repoName,
 			CloneURL:     cloneURL,
@@ -386,19 +551,214 @@ func (s *Server) processJob(job prGateJob) {
 			HeadSHA:      ev.PullRequest.Head.SHA,
 			PullNumber:   prNum,
 			Private:      !ev.Repository.IsPublic(),
-		})
+		}
+		if ctxRunner, ok := s.cfg.Runner.(ContextRunner); ok {
+			bundle, runErr = ctxRunner.RunWithContext(ctx, runReq)
+		} else {
+			bundle.Report, runErr = s.cfg.Runner.Run(ctx, runReq)
+		}
 		if runErr != nil {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, bundle.Report)
 		}
 	}
 
 	publishFinal(checkReq)
+
+	// When the embedded multi-persona review engine is configured, run parallel
+	// personas over the sanitized diff + DevMap blast context and publish the
+	// scrubbed sticky walkthrough + Pull Request Review with inline suggestions.
+	if s.cfg.ReviewEngine != nil && runErr == nil && job.pullNumber > 0 {
+		s.runAndPublishReview(ctx, installToken, job, prreview.ReviewContext{
+			Owner:      job.owner,
+			Repo:       job.repoName,
+			PullNumber: job.pullNumber,
+			BaseSHA:    ev.PullRequest.Base.SHA,
+			HeadSHA:    ev.PullRequest.Head.SHA,
+			Title:      ev.PullRequest.Title,
+			Body:       ev.PullRequest.Body,
+			Private:    !ev.Repository.IsPublic(),
+			Plan:       plan,
+			Trigger:    modelrouter.TriggerAutomatedPR,
+			RawDiff:    bundle.Diff,
+			Blast:      bundle.Blast,
+		})
+	}
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
-	headSHA := ev.PullRequest.Head.SHA
+func (s *Server) processSlashCommandJob(ctx context.Context, job prGateJob) {
+	if s.cfg.ReviewEngine == nil {
+		return
+	}
+	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, job.installationID, job.repoName)
+	if err != nil {
+		s.deliveries.Remove(job.deliveryID)
+		return
+	}
+
+	baseSHA := job.baseSHA
+	headSHA := job.headSHA
+	prTitle := job.prTitle
+	prBody := job.prBody
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
+		details, prErr := s.cfg.GitHub.GetPullRequest(ctx, installToken, job.owner, job.repoName, job.pullNumber)
+		if prErr != nil || details == nil {
+			s.deliveries.Remove(job.deliveryID)
+			return
+		}
+		baseSHA = details.Base.SHA
+		headSHA = details.Head.SHA
+		if prTitle == "" {
+			prTitle = details.Title
+		}
+		if prBody == "" {
+			prBody = details.Body
+		}
+	}
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
+		return
+	}
+
+	// Entitlement enforcement BEFORE invoking Bedrock: fail closed when unentitled.
+	plan := "public"
+	if !job.repository.IsPublic() {
+		deniedCheck, entTier := s.checkPrivateEntitlement(ctx, job.installationID, job.repository, headSHA, job.owner, job.repoName)
+		if deniedCheck != nil {
+			return
+		}
+		if entTier != "" {
+			plan = entTier
+		}
+	}
+
+	var bundle RunBundle
+	if ctxRunner, ok := s.cfg.Runner.(ContextRunner); ok {
+		cloneURL := strings.TrimSpace(job.repository.CloneURL)
+		if cloneURL == "" {
+			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+		}
+		var runErr error
+		bundle, runErr = ctxRunner.RunWithContext(ctx, RunRequest{
+			Owner:        job.owner,
+			Repo:         job.repoName,
+			CloneURL:     cloneURL,
+			InstallToken: installToken,
+			BaseSHA:      baseSHA,
+			HeadSHA:      headSHA,
+			PullNumber:   job.pullNumber,
+			Private:      !job.repository.IsPublic(),
+		})
+		if runErr != nil {
+			return
+		}
+	}
+
+	trigger := mapCommandTrigger(job.command.Kind)
+	s.runAndPublishReview(ctx, installToken, job, prreview.ReviewContext{
+		Owner:         job.owner,
+		Repo:          job.repoName,
+		PullNumber:    job.pullNumber,
+		BaseSHA:       baseSHA,
+		HeadSHA:       headSHA,
+		Title:         prTitle,
+		Body:          prBody,
+		Private:       !job.repository.IsPublic(),
+		Plan:          plan,
+		Trigger:       trigger,
+		CommandPrompt: job.command.Prompt,
+		FocusPath:     job.focusPath,
+		FocusLine:     job.focusLine,
+		RawDiff:       bundle.Diff,
+		Blast:         bundle.Blast,
+	})
+}
+
+func (s *Server) runAndPublishReview(ctx context.Context, installToken string, job prGateJob, rc prreview.ReviewContext) {
+	outcome, err := s.cfg.ReviewEngine.Review(ctx, rc)
+	if err != nil {
+		return
+	}
+
+	// CRITICAL INVARIANT: Pass ALL LLM-generated walkthroughs, replies, and
+	// inline suggestions through redact.Scrubber and fail closed on any error.
+	scrubbed, scrubErr := prreview.ScrubOutcome(ctx, outcome, s.cfg.Scrubber)
+	if scrubErr != nil {
+		return
+	}
+
+	if rc.Trigger == modelrouter.TriggerSlashAsk || rc.Trigger == modelrouter.TriggerSlashDescribe {
+		replyBody := scrubbed.Reply
+		if strings.TrimSpace(replyBody) == "" {
+			replyBody = scrubbed.Walkthrough
+		}
+		if job.isReviewComment && job.commentID > 0 {
+			_, _ = s.cfg.GitHub.CreateReviewCommentReply(ctx, installToken, job.owner, job.repoName, job.pullNumber, job.commentID, replyBody)
+		} else {
+			_, _ = s.cfg.GitHub.CreateIssueComment(ctx, installToken, job.owner, job.repoName, job.pullNumber, replyBody)
+		}
+		return
+	}
+
+	// Upsert sticky walkthrough summary comment (`<!-- devcouncil:pr-review -->`).
+	if strings.TrimSpace(scrubbed.Walkthrough) != "" {
+		s.upsertStickyReviewComment(ctx, installToken, job.owner, job.repoName, job.pullNumber, scrubbed.Walkthrough)
+	}
+
+	// Build inline Pull Request Review with suggestion blocks.
+	reviewComments := make([]PullRequestReviewComment, 0, len(scrubbed.Suggestions))
+	for _, sug := range scrubbed.Suggestions {
+		rcItem := PullRequestReviewComment{
+			Path: sug.Path,
+			Line: sug.Line,
+			Side: "RIGHT",
+			Body: prreview.RenderSuggestionBody(sug),
+		}
+		if sug.StartLine > 0 && sug.StartLine < sug.Line {
+			rcItem.StartLine = sug.StartLine
+			rcItem.StartSide = "RIGHT"
+		}
+		reviewComments = append(reviewComments, rcItem)
+	}
+
+	reviewBody := fmt.Sprintf("DevCouncil multi-persona review completed (%d inline suggestion(s)).", len(reviewComments))
+	_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, PullRequestReviewRequest{
+		CommitID: rc.HeadSHA,
+		Body:     reviewBody,
+		Event:    "COMMENT",
+		Comments: reviewComments,
+	})
+}
+
+func (s *Server) upsertStickyReviewComment(ctx context.Context, token, owner, repo string, pullNumber int, body string) {
+	comments, err := s.cfg.GitHub.ListIssueComments(ctx, token, owner, repo, pullNumber)
+	if err == nil {
+		for _, c := range comments {
+			if strings.HasPrefix(c.Body, prreview.StickyMarker) && IsSelfBot(c.User, s.cfg.BotLogin) {
+				_, _ = s.cfg.GitHub.UpdateIssueComment(ctx, token, owner, repo, c.ID, body)
+				return
+			}
+		}
+	}
+	_, _ = s.cfg.GitHub.CreateIssueComment(ctx, token, owner, repo, pullNumber, body)
+}
+
+func mapCommandTrigger(kind SlashCommandKind) modelrouter.TriggerKind {
+	switch kind {
+	case SlashCommandReview:
+		return modelrouter.TriggerSlashReview
+	case SlashCommandDescribe:
+		return modelrouter.TriggerSlashDescribe
+	case SlashCommandImprove:
+		return modelrouter.TriggerSlashImprove
+	case SlashCommandAsk:
+		return modelrouter.TriggerSlashAsk
+	default:
+		return modelrouter.TriggerSlashReview
+	}
+}
+
+func (s *Server) checkPrivateEntitlement(ctx context.Context, installationID int64, repo RepositoryBody, headSHA, owner, repoName string) (*CheckRunRequest, string) {
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
 			Name:       CheckRunName,
@@ -410,20 +770,20 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 				Summary: "Private repository verification requires server-side entitlement verification via GitPulse Relay. Entitlement checking is not configured on this app instance; failing closed.",
 			},
 		}
-		return &req
+		return &req, ""
 	}
 
 	entReq := EntitlementRequest{
 		HeadSHA:              headSHA,
-		InstallationID:       ev.Installation.ID,
-		RepositoryID:         fmt.Sprintf("%d", ev.Repository.ID),
+		InstallationID:       installationID,
+		RepositoryID:         fmt.Sprintf("%d", repo.ID),
 		RepositoryName:       owner + "/" + repoName,
-		RepositoryOwnerID:    ev.Repository.Owner.ID,
-		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
+		RepositoryOwnerID:    repo.Owner.ID,
+		RepositoryVisibility: repo.NormalizedVisibility(),
 	}
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
 	if err == nil && res.Allowed {
-		return nil
+		return nil, res.Tier
 	}
 
 	conclusion := "failure"
@@ -455,7 +815,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 			Summary: summary,
 		},
 	}
-	return &req
+	return &req, ""
 }
 
 func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {

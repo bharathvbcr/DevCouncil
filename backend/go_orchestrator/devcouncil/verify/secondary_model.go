@@ -210,6 +210,7 @@ type SecondaryJudgeResponse struct {
 	AllPassed    bool                `json:"all_passed"`
 	Summary      string              `json:"summary"`
 	BlockingGaps []SecondaryJudgeGap `json:"blocking_gaps"`
+	Reviewers    []dc.ReviewerRun    `json:"reviewers,omitempty"`
 }
 
 // SecondaryJudgeGap is one finding identified by the secondary judge model.
@@ -259,18 +260,23 @@ func CreateSignedReviewRecord(
 	rubricSum := sha256.Sum256(rubricBytes)
 	rubricHex := hex.EncodeToString(rubricSum[:])
 
-	var findings []dc.ReviewFinding
-	if resp != nil {
-		for i, g := range resp.BlockingGaps {
-			findings = append(findings, dc.ReviewFinding{
-				ID:         fmt.Sprintf("GAP-%d", i+1),
-				Severity:   dc.SeverityBlocker,
-				Summary:    g.Description,
-				Location:   fmt.Sprintf("%s:%d", g.File, g.Line),
-				Resolution: dc.ResolutionOpen,
-			})
-		}
+	if resp == nil || len(resp.Reviewers) == 0 {
+		return nil, fmt.Errorf("secondary judge response must record actual reviewer runs (no hardcoded stub reviewers)")
 	}
+
+	var findings []dc.ReviewFinding
+	for i, g := range resp.BlockingGaps {
+		findings = append(findings, dc.ReviewFinding{
+			ID:         fmt.Sprintf("GAP-%d", i+1),
+			Severity:   dc.SeverityBlocker,
+			Summary:    g.Description,
+			Location:   fmt.Sprintf("%s:%d", g.File, g.Line),
+			Resolution: dc.ResolutionOpen,
+		})
+	}
+
+	reviewers := make([]dc.ReviewerRun, len(resp.Reviewers))
+	copy(reviewers, resp.Reviewers)
 
 	record := dc.ReviewRecord{
 		Schema:                dc.ReviewRecordSchema,
@@ -287,21 +293,8 @@ func CreateSignedReviewRecord(
 			Probe:  dc.IsolationPassed,
 			Detail: "CDATA XML isolated diff prompt with comment stripping",
 		},
-		Reviewers: []dc.ReviewerRun{
-			{
-				ID:      "judge-primary",
-				Persona: "forensic_auditor",
-				Model:   "gemini-2.5-pro",
-				Status:  dc.ReviewerCompleted,
-			},
-			{
-				ID:      "judge-secondary",
-				Persona: "spec_validator",
-				Model:   "gemini-2.5-flash",
-				Status:  dc.ReviewerCompleted,
-			},
-		},
-		Findings: findings,
+		Reviewers: reviewers,
+		Findings:  findings,
 	}
 
 	if err := record.Sign(keyID, privKey); err != nil {

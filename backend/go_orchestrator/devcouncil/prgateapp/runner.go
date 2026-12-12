@@ -12,10 +12,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
+
+const maxCapturedDiffBytes = 512 * 1024
 
 // subprocessWaitDelay bounds how long a child's output pipes may stay open
 // after it is killed at the deadline, so a grandchild holding them cannot keep
@@ -40,6 +43,20 @@ type Runner interface {
 	Run(ctx context.Context, req RunRequest) (prgate.Report, error)
 }
 
+// RunBundle bundles the static `prgate.Report` with the unified diff and
+// `devmap.Blast` call-graph output extracted from the same isolated checkout.
+type RunBundle struct {
+	Report prgate.Report
+	Diff   string
+	Blast  *devmap.Blast
+}
+
+// ContextRunner is an optional extension of Runner that also returns the
+// unified diff and DevMap blast output from the isolated checkout.
+type ContextRunner interface {
+	RunWithContext(ctx context.Context, req RunRequest) (RunBundle, error)
+}
+
 // CLIRunner shallow-clones the PR head and base commits into an ephemeral
 // temporary directory (treating the checkout strictly as untrusted data) and
 // runs the pinned external `devcouncil pr-gate` binary.
@@ -57,17 +74,28 @@ type CLIRunner struct {
 // allowlisted subprocess environment, and credentials deleted immediately after
 // `git fetch` before `git checkout` or `devcouncil pr-gate` runs).
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
+	bundle, err := r.RunWithContext(ctx, req)
+	if err != nil {
+		return prgate.Report{}, err
+	}
+	return bundle.Report, nil
+}
+
+// RunWithContext executes `devcouncil pr-gate` and additionally extracts the
+// bounded unified diff and `devmap.Blast` output from the same isolated
+// checkout (strictly after installation token purge and binary path validation).
+func (r *CLIRunner) RunWithContext(ctx context.Context, req RunRequest) (RunBundle, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
-		return prgate.Report{}, errors.New("invalid base or head commit SHA")
+		return RunBundle{}, errors.New("invalid base or head commit SHA")
 	}
 	if strings.TrimSpace(r.DevCouncilBin) == "" {
-		return prgate.Report{}, errors.New("devcouncil binary path is not configured")
+		return RunBundle{}, errors.New("devcouncil binary path is not configured")
 	}
 	if strings.TrimSpace(req.CloneURL) == "" {
-		return prgate.Report{}, errors.New("repository clone URL is empty")
+		return RunBundle{}, errors.New("repository clone URL is empty")
 	}
 	if !strings.HasPrefix(req.CloneURL, "https://") && !isLoopbackHTTP(req.CloneURL) {
-		return prgate.Report{}, errors.New("refusing non-HTTPS repository clone URL")
+		return RunBundle{}, errors.New("refusing non-HTTPS repository clone URL")
 	}
 
 	timeout := r.Timeout
@@ -79,7 +107,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 
 	workDir, err := os.MkdirTemp("", "devcouncil-app-run-*")
 	if err != nil {
-		return prgate.Report{}, fmt.Errorf("create ephemeral workdir: %w", err)
+		return RunBundle{}, fmt.Errorf("create ephemeral workdir: %w", err)
 	}
 	defer os.RemoveAll(workDir)
 
@@ -88,7 +116,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	tmpSubDir := filepath.Join(workDir, "tmp")
 	for _, d := range []string{repoDir, homeDir, tmpSubDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
-			return prgate.Report{}, err
+			return RunBundle{}, err
 		}
 	}
 
@@ -107,12 +135,12 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		askpassPath = filepath.Join(workDir, "askpass.sh")
 		tokenPath = filepath.Join(workDir, "token")
 		if err := os.WriteFile(tokenPath, []byte(req.InstallToken), 0o600); err != nil {
-			return prgate.Report{}, err
+			return RunBundle{}, err
 		}
 		script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n  *) cat %q ;;\nesac\n", tokenPath)
 		if err := os.WriteFile(askpassPath, []byte(script), 0o700); err != nil {
 			_ = os.Remove(tokenPath)
-			return prgate.Report{}, err
+			return RunBundle{}, err
 		}
 		fetchEnv = append(fetchEnv, "GIT_ASKPASS="+askpassPath)
 	}
@@ -154,13 +182,13 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	}
 
 	if _, err := gitRun(fetchEnv, "init", "--quiet"); err != nil {
-		return prgate.Report{}, err
+		return RunBundle{}, err
 	}
 	if _, err := gitRun(fetchEnv, "remote", "add", "origin", req.CloneURL); err != nil {
-		return prgate.Report{}, err
+		return RunBundle{}, err
 	}
 	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.BaseSHA, req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return RunBundle{}, err
 	}
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
@@ -174,14 +202,14 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		"GIT_CONFIG_GLOBAL=/dev/null",
 	)
 	if _, err := gitRun(noAuthGitEnv, "checkout", "--detach", "--force", req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return RunBundle{}, err
 	}
 	actualHead, err := gitRun(noAuthGitEnv, "rev-parse", "HEAD")
 	if err != nil {
-		return prgate.Report{}, err
+		return RunBundle{}, err
 	}
 	if actualHead != req.HeadSHA {
-		return prgate.Report{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
+		return RunBundle{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
 	}
 
 	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
@@ -190,7 +218,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 			continue
 		}
 		if err := ensurePathOutside(repoDir, bin); err != nil {
-			return prgate.Report{}, err
+			return RunBundle{}, err
 		}
 	}
 
@@ -228,7 +256,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	// A run cut off at its deadline is not a verdict, whatever it left in
 	// --json-out: the report may be one the killed process was still writing.
 	if timedOut {
-		return prgate.Report{}, fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
+		return RunBundle{}, fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
 	}
 
 	// `devcouncil pr-gate` exits 1 on findings and 2 on degraded/error while
@@ -236,15 +264,46 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	reportBytes, readErr := os.ReadFile(jsonOut)
 	if readErr != nil {
 		if runErr != nil {
-			return prgate.Report{}, fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
+			return RunBundle{}, fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
 		}
-		return prgate.Report{}, fmt.Errorf("read pr-gate report: %w", readErr)
+		return RunBundle{}, fmt.Errorf("read pr-gate report: %w", readErr)
 	}
 	var report prgate.Report
 	if err := json.Unmarshal(reportBytes, &report); err != nil {
-		return prgate.Report{}, fmt.Errorf("decode pr-gate report: %w", err)
+		return RunBundle{}, fmt.Errorf("decode pr-gate report: %w", err)
 	}
-	return report, nil
+
+	// Extract bounded unified diff from the already-isolated checkout (no credentials).
+	diffOut, diffErr := gitRun(noAuthGitEnv, "diff", "--no-color", "--unified=3", req.BaseSHA, req.HeadSHA)
+	if diffErr == nil && len(diffOut) > maxCapturedDiffBytes {
+		diffOut = diffOut[:maxCapturedDiffBytes]
+	}
+
+	// Optionally extract structured devmap.Blast call-graph context using the
+	// pinned external devmap binary (already verified outside repoDir).
+	var blast *devmap.Blast
+	if r.DevMapBin != "" {
+		blastCmd := exec.CommandContext(runCtx, r.DevMapBin, "blast", "--since", req.BaseSHA, "--json")
+		proc.ConfigureGroup(blastCmd)
+		blastCmd.WaitDelay = subprocessWaitDelay
+		blastCmd.Dir = repoDir
+		blastCmd.Env = baseEnv
+		var blastOut, blastErr bytes.Buffer
+		blastCmd.Stdout = &blastOut
+		blastCmd.Stderr = &blastErr
+		bErr, bTimedOut := proc.RunBounded(runCtx, blastCmd.Run)
+		if !bTimedOut && bErr == nil && blastOut.Len() > 0 {
+			if decoded, decErr := devmap.DecodeBlast(blastOut.Bytes()); decErr == nil {
+				blast = decoded
+			}
+		}
+	}
+
+	return RunBundle{
+		Report: report,
+		Diff:   diffOut,
+		Blast:  blast,
+	}, nil
 }
 
 // allowlistedSubprocessEnv constructs a minimal, strict allowlist environment
