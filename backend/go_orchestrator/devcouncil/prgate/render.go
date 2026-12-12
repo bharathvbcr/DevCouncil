@@ -75,6 +75,52 @@ func EscapeMarkdownPath(p string) string {
 	return "`" + sanitizeCodeSpanInner(p, true) + "`"
 }
 
+// EscapeMarkdownModule renders a module directory path (including "." for the
+// repository root) inside a Markdown code span.
+func EscapeMarkdownModule(p string) string {
+	if p == "" {
+		return "-"
+	}
+	if p == "." {
+		return "`.`"
+	}
+	return EscapeMarkdownPath(p)
+}
+
+// EscapeMarkdownIdentifier renders an untrusted symbol identifier inside a
+// single-backtick Markdown code span, escaping control characters, backticks,
+// HTML angle brackets, GitHub Actions `::` tokens, and table pipes.
+func EscapeMarkdownIdentifier(s string, tableCell bool) string {
+	if s == "" {
+		return "-"
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('`')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c < 0x20 || c == 0x7f:
+			fmt.Fprintf(&b, "\\x%02x", c)
+		case c == '`':
+			b.WriteString("\\x60")
+		case c == '<':
+			b.WriteString("\\x3c")
+		case c == '>':
+			b.WriteString("\\x3e")
+		case c == '|' && tableCell:
+			b.WriteString("\\|")
+		case c == ':' && i+1 < len(s) && s[i+1] == ':':
+			b.WriteString("\\x3a\\x3a")
+			i++
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('`')
+	return b.String()
+}
+
 // EscapeMarkdownLocation renders an optional path and line number inside a
 // single Markdown code span (e.g. “ `pkg/a.go:42` “).
 func EscapeMarkdownLocation(p string, line int, tableCell bool) string {
@@ -130,6 +176,14 @@ func RenderMarkdown(r Report) string {
 	fmt.Fprintf(&b, "| Degraded checks | %d |\n", r.Summary.Degraded)
 	fmt.Fprintf(&b, "| Sensitive config/workflow paths | %d |\n", r.Summary.SensitivePaths)
 	fmt.Fprintf(&b, "| Affected test files (DevMap) | %d |\n", r.Summary.AffectedTests)
+	if r.Blast.Available {
+		fmt.Fprintf(&b, "| Touched symbols (DevMap seeds) | %d |\n", r.Blast.SeedsCount)
+		fmt.Fprintf(&b, "| Impacted symbols (DevMap) | %d |\n", r.Blast.ImpactedCount)
+	}
+
+	if hasGraphSection(r) {
+		renderGraphSection(&b, r)
+	}
 
 	if len(r.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")
@@ -207,6 +261,165 @@ func RenderMarkdown(r Report) string {
 	}
 
 	return enforceCommentCap(b.String())
+}
+
+func hasGraphSection(r Report) bool {
+	if len(r.Blast.Modules) > 0 {
+		return true
+	}
+	if r.GraphEnrichment != nil && r.GraphEnrichment.Enabled {
+		return len(r.GraphEnrichment.BrokenCallers) > 0 ||
+			len(r.GraphEnrichment.Neighbors) > 0 ||
+			len(r.GraphEnrichment.CrossModuleDeps) > 0 ||
+			len(r.GraphEnrichment.DeadSymbols) > 0 ||
+			len(r.Blast.AffectedTests) > 0
+	}
+	return false
+}
+
+func renderGraphSection(b *strings.Builder, r Report) {
+	b.WriteString("\n<details>\n<summary>Call-Graph &amp; Blast-Radius Diff</summary>\n")
+
+	if len(r.Blast.Modules) > 0 {
+		b.WriteString("\n#### Module Blast Radius\n\n")
+		b.WriteString("| Module | Files | Symbols | Nearest Distance | Changed | Test Signal |\n| --- | ---: | ---: | ---: | --- | --- |\n")
+		limit := min(len(r.Blast.Modules), MaxEnrichTableRows)
+		for i := 0; i < limit; i++ {
+			m := r.Blast.Modules[i]
+			changed := "no"
+			if m.Changed {
+				changed = "yes"
+			}
+			fmt.Fprintf(b, "| %s | %d | %d | %d | %s | `%s` |\n",
+				EscapeMarkdownModule(m.Path), m.Files, m.Symbols, m.NearestDistance, changed, safeWord(m.TestSignal))
+		}
+		if len(r.Blast.Modules) > limit {
+			fmt.Fprintf(b, "\n_... and %d more module(s) omitted._\n", len(r.Blast.Modules)-limit)
+		}
+	}
+
+	if len(r.Blast.AffectedTests) > 0 {
+		b.WriteString("\n#### Affected Test Files\n\n")
+		limit := min(len(r.Blast.AffectedTests), MaxEnrichTableRows)
+		for i := 0; i < limit; i++ {
+			fmt.Fprintf(b, "- %s\n", EscapeMarkdownPath(r.Blast.AffectedTests[i]))
+		}
+		if len(r.Blast.AffectedTests) > limit {
+			fmt.Fprintf(b, "- _... and %d more test file(s) omitted._\n", len(r.Blast.AffectedTests)-limit)
+		}
+	}
+
+	e := r.GraphEnrichment
+	if e != nil && e.Enabled {
+		symbolsMode := e.Detail == BlastDetailSymbols
+
+		if len(e.BrokenCallers) > 0 {
+			b.WriteString("\n#### Broken Callers (Preview)\n\n")
+			limit := min(len(e.BrokenCallers), MaxEnrichTableRows)
+			if symbolsMode {
+				b.WriteString("| Caller File | Caller Symbol | Target File | Target Symbol | Confidence |\n| --- | --- | --- | --- | ---: |\n")
+				for i := 0; i < limit; i++ {
+					bc := e.BrokenCallers[i]
+					fmt.Fprintf(b, "| %s | %s | %s | %s | %.2f |\n",
+						EscapeMarkdownPath(bc.CallerFile),
+						EscapeMarkdownIdentifier(bc.CallerSymbol, true),
+						EscapeMarkdownPath(bc.TargetFile),
+						EscapeMarkdownIdentifier(bc.TargetSymbol, true),
+						bc.Confidence)
+				}
+			} else {
+				b.WriteString("| Caller File | Target File | Affected Calls |\n| --- | --- | ---: |\n")
+				for i := 0; i < limit; i++ {
+					bc := e.BrokenCallers[i]
+					fmt.Fprintf(b, "| %s | %s | %d |\n",
+						EscapeMarkdownPath(bc.CallerFile),
+						EscapeMarkdownPath(bc.TargetFile),
+						bc.Count)
+				}
+			}
+			if len(e.BrokenCallers) > limit {
+				fmt.Fprintf(b, "\n_... and %d more broken caller(s) omitted._\n", len(e.BrokenCallers)-limit)
+			}
+		}
+
+		if len(e.Neighbors) > 0 {
+			b.WriteString("\n#### 1-Hop Call-Graph Neighbors\n\n")
+			limit := min(len(e.Neighbors), MaxEnrichTableRows)
+			if symbolsMode {
+				b.WriteString("| File | Symbol | Callers | Callees |\n| --- | --- | ---: | ---: |\n")
+				for i := 0; i < limit; i++ {
+					n := e.Neighbors[i]
+					fmt.Fprintf(b, "| %s | %s | %d | %d |\n",
+						EscapeMarkdownPath(n.FilePath),
+						EscapeMarkdownIdentifier(n.Target, true),
+						n.CallersCount,
+						n.CalleesCount)
+				}
+			} else {
+				b.WriteString("| File | Inbound Callers | Outbound Callees |\n| --- | ---: | ---: |\n")
+				for i := 0; i < limit; i++ {
+					n := e.Neighbors[i]
+					fmt.Fprintf(b, "| %s | %d | %d |\n",
+						EscapeMarkdownPath(n.FilePath),
+						n.CallersCount,
+						n.CalleesCount)
+				}
+			}
+			if len(e.Neighbors) > limit {
+				fmt.Fprintf(b, "\n_... and %d more neighbor row(s) omitted._\n", len(e.Neighbors)-limit)
+			}
+		}
+
+		if len(e.CrossModuleDeps) > 0 {
+			b.WriteString("\n#### Cross-Module Dependencies\n\n")
+			b.WriteString("| Source Module | Target Module | Edges |\n| --- | --- | ---: |\n")
+			limit := min(len(e.CrossModuleDeps), MaxEnrichTableRows)
+			for i := 0; i < limit; i++ {
+				dep := e.CrossModuleDeps[i]
+				fmt.Fprintf(b, "| %s | %s | %d |\n",
+					EscapeMarkdownModule(dep.SourceModule),
+					EscapeMarkdownModule(dep.TargetModule),
+					dep.EdgeCount)
+			}
+			if len(e.CrossModuleDeps) > limit {
+				fmt.Fprintf(b, "\n_... and %d more cross-module edge(s) omitted._\n", len(e.CrossModuleDeps)-limit)
+			}
+		}
+
+		if len(e.DeadSymbols) > 0 {
+			b.WriteString("\n#### Newly Dead Symbols in Changed Files\n\n")
+			limit := min(len(e.DeadSymbols), MaxEnrichTableRows)
+			if symbolsMode {
+				b.WriteString("| File | Symbol | Confidence | Exempt |\n| --- | --- | ---: | --- |\n")
+				for i := 0; i < limit; i++ {
+					d := e.DeadSymbols[i]
+					exempt := "no"
+					if d.IsExempt {
+						exempt = "yes"
+					}
+					fmt.Fprintf(b, "| %s | %s | %.2f | %s |\n",
+						EscapeMarkdownPath(d.FilePath),
+						EscapeMarkdownIdentifier(d.Symbol, true),
+						d.Confidence,
+						exempt)
+				}
+			} else {
+				b.WriteString("| File | Dead Symbols | Exempt |\n| --- | ---: | ---: |\n")
+				for i := 0; i < limit; i++ {
+					d := e.DeadSymbols[i]
+					fmt.Fprintf(b, "| %s | %d | %d |\n",
+						EscapeMarkdownPath(d.FilePath),
+						d.Count,
+						d.ExemptCount)
+				}
+			}
+			if len(e.DeadSymbols) > limit {
+				fmt.Fprintf(b, "\n_... and %d more dead symbol row(s) omitted._\n", len(e.DeadSymbols)-limit)
+			}
+		}
+	}
+
+	b.WriteString("\n</details>\n")
 }
 
 func outcomeHeadline(outcome string) string {

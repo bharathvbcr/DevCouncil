@@ -14,6 +14,8 @@
 package prgate
 
 import (
+	"time"
+
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
@@ -45,6 +47,19 @@ const (
 	MaxStatusDescription = 140   // GitHub commit status description limit
 	MaxEvidenceBytes     = 256
 	MaxMarkdownRows      = 100
+
+	// BlastDetailPaths withholds symbol names and aggregates graph intelligence
+	// to file/module paths and counts only (safe default for public forks).
+	BlastDetailPaths = "paths"
+	// BlastDetailSymbols opts into rendering symbol names in blast and graph
+	// enrichment outputs.
+	BlastDetailSymbols = "symbols"
+
+	MaxEnrichNeighborTargets  = 16
+	MaxEnrichFiles            = 20
+	MaxEnrichTableRows        = 25
+	DefaultGraphBudget        = 2000
+	DefaultGraphEnrichTimeout = 30 * time.Second
 )
 
 // EvalInput holds the pre-collected verification and blast inputs for Evaluate.
@@ -56,24 +71,118 @@ type EvalInput struct {
 	Range        verify.RangeResult
 	Blast        *devmap.Blast
 	BlastErr     error
+	// BlastDetail controls whether symbol names are included ("symbols") or
+	// withheld to file/module granularity ("paths", default).
+	BlastDetail string
+	// Enrichment holds optional bounded DevMap graph enrichment results.
+	Enrichment *GraphEnrichment
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }
 
+// BlastFileItem is one impacted file rollup preserved from BlastReport.
+type BlastFileItem struct {
+	Path            string `json:"path"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+}
+
+// BlastModuleItem is one impacted module rollup with its test_signal.
+type BlastModuleItem struct {
+	Path            string `json:"path"`
+	Files           int    `json:"files"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+	TestSignal      string `json:"test_signal"`
+}
+
+// BlastSeedItem is one touched symbol (populated only in --blast-detail=symbols).
+type BlastSeedItem struct {
+	FilePath      string `json:"file_path"`
+	QualifiedName string `json:"qualified_name"`
+	StartLine     int    `json:"start_line"`
+	EndLine       int    `json:"end_line"`
+	ChangedLines  int    `json:"changed_lines"`
+	DeletionOnly  bool   `json:"deletion_only,omitempty"`
+}
+
 // BlastQualification is the qualified blast summary and its completeness signals.
 type BlastQualification struct {
-	Available         bool           `json:"available"`
-	Complete          bool           `json:"complete"`
-	HeadSHA           string         `json:"head_sha,omitempty"`
-	Error             bool           `json:"error,omitempty"`
-	ErrorCode         string         `json:"error_code,omitempty"`
-	ChangedFilesCount int            `json:"changed_files_count"`
-	SeedsCount        int            `json:"seeds_count"`
-	ImpactedCount     int            `json:"impacted_count"`
-	AffectedTests     []string       `json:"affected_tests"`
-	UnattributedCount int            `json:"unattributed_count"`
-	Degraded          []DegradedItem `json:"degraded"`
-	Notices           []NoticeItem   `json:"notices"`
+	Available         bool              `json:"available"`
+	Complete          bool              `json:"complete"`
+	HeadSHA           string            `json:"head_sha,omitempty"`
+	Error             bool              `json:"error,omitempty"`
+	ErrorCode         string            `json:"error_code,omitempty"`
+	ChangedFilesCount int               `json:"changed_files_count"`
+	SeedsCount        int               `json:"seeds_count"`
+	ImpactedCount     int               `json:"impacted_count"`
+	ChangedLinesTotal int               `json:"changed_lines_total,omitempty"`
+	DeletionOnlySeeds int               `json:"deletion_only_seeds,omitempty"`
+	AffectedTests     []string          `json:"affected_tests"`
+	Files             []BlastFileItem   `json:"files,omitempty"`
+	Modules           []BlastModuleItem `json:"modules,omitempty"`
+	Seeds             []BlastSeedItem   `json:"seeds,omitempty"`
+	Degraded          []DegradedItem    `json:"degraded"`
+	Notices           []NoticeItem      `json:"notices"`
+	UnattributedCount int               `json:"unattributed_count"`
+}
+
+// GraphBrokenCaller records a caller affected by a removed or signature-changed
+// symbol from `devmap preview`. In `paths` mode, symbol names are omitted and
+// entries are aggregated per (CallerFile, TargetFile) pair.
+type GraphBrokenCaller struct {
+	CallerFile   string  `json:"caller_file"`
+	CallerSymbol string  `json:"caller_symbol,omitempty"`
+	TargetFile   string  `json:"target_file"`
+	TargetSymbol string  `json:"target_symbol,omitempty"`
+	Confidence   float64 `json:"confidence,omitempty"`
+	Count        int     `json:"count"`
+}
+
+// GraphNeighborSummary summarizes 1-hop inbound/outbound call-graph neighbors.
+// In `paths` mode, Target is omitted and entries are aggregated per FilePath.
+type GraphNeighborSummary struct {
+	FilePath     string `json:"file_path"`
+	Target       string `json:"target,omitempty"`
+	CallersCount int    `json:"callers_count"`
+	CalleesCount int    `json:"callees_count"`
+	HiddenEdges  int    `json:"hidden_edges,omitempty"`
+}
+
+// GraphModuleEdge summarizes outbound cross-module dependency edges from `deps`.
+type GraphModuleEdge struct {
+	SourceModule string `json:"source_module"`
+	TargetModule string `json:"target_module"`
+	EdgeCount    int    `json:"edge_count"`
+}
+
+// GraphDeadSymbol records newly unreachable symbols strictly inside changed
+// files. In `paths` mode, Symbol is omitted and entries are aggregated per file.
+type GraphDeadSymbol struct {
+	FilePath    string  `json:"file_path"`
+	Symbol      string  `json:"symbol,omitempty"`
+	Confidence  float64 `json:"confidence,omitempty"`
+	IsExempt    bool    `json:"is_exempt,omitempty"`
+	Count       int     `json:"count"`
+	ExemptCount int     `json:"exempt_count,omitempty"`
+}
+
+// GraphEnrichment holds bounded, non-degrading call-graph diff signals from
+// warm DevMap `neighbors`, `deps`, `dead`, and `preview` queries.
+type GraphEnrichment struct {
+	Enabled                bool                   `json:"enabled"`
+	Detail                 string                 `json:"detail"`
+	NeighborTargetsQueried int                    `json:"neighbor_targets_queried"`
+	DepsFilesAnalyzed      int                    `json:"deps_files_analyzed"`
+	PreviewFilesAnalyzed   int                    `json:"preview_files_analyzed"`
+	Truncated              bool                   `json:"truncated,omitempty"`
+	BrokenCallers          []GraphBrokenCaller    `json:"broken_callers"`
+	Neighbors              []GraphNeighborSummary `json:"neighbors"`
+	CrossModuleDeps        []GraphModuleEdge      `json:"cross_module_deps"`
+	DeadSymbols            []GraphDeadSymbol      `json:"dead_symbols"`
+	Notices                []NoticeItem           `json:"notices"`
 }
 
 // FindingItem is one privacy-safe finding in the PR Gate report.
@@ -148,6 +257,7 @@ type Report struct {
 	GatesRun          []string           `json:"gates_run"`
 	Coverage          CoverageSummary    `json:"coverage"`
 	Blast             BlastQualification `json:"blast"`
+	GraphEnrichment   *GraphEnrichment   `json:"graph_enrichment,omitempty"`
 	Findings          []FindingItem      `json:"findings"`
 	StubAllowed       []StubAllowedItem  `json:"stub_allowed"`
 	Degraded          []DegradedItem     `json:"degraded"`

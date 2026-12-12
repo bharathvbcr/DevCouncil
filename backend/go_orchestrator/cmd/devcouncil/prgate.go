@@ -35,6 +35,8 @@ func runPRGate(args []string) int {
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
+                     [--graph-enrich=true|false] [--blast-detail paths|symbols]
+                     [--graph-budget N]
                      [--coverage PATH] [--timeout 5m]
 
 Exit codes:
@@ -60,6 +62,9 @@ Exit codes:
 		sarifOut        string
 		emitAnnotations bool
 		buildIndex      bool
+		graphEnrich     bool
+		blastDetailFlag string
+		graphBudget     int
 		coveragePath    string
 		timeout         time.Duration
 	)
@@ -77,6 +82,9 @@ Exit codes:
 	fs.StringVar(&sarifOut, "sarif-out", "", "write SARIF 2.1.0 report to PATH")
 	fs.BoolVar(&emitAnnotations, "annotations", false, "also print GitHub workflow annotations")
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
+	fs.BoolVar(&graphEnrich, "graph-enrich", true, "run bounded DevMap neighbors, deps, dead, and preview enrichment after blast")
+	fs.StringVar(&blastDetailFlag, "blast-detail", prgate.BlastDetailPaths, "blast and graph enrichment detail level: paths (default) or symbols")
+	fs.IntVar(&graphBudget, "graph-budget", prgate.DefaultGraphBudget, "token budget per DevMap enrichment query")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 
@@ -102,6 +110,16 @@ Exit codes:
 	case "json", "markdown", "sarif", "annotations":
 	default:
 		console.Errorf("pr-gate: invalid --format %q (expected json, markdown, sarif, or annotations)\n", formatFlag)
+		return prgate.ExitUsage
+	}
+
+	blastDetail, err := prgate.NormalizeBlastDetail(strings.ToLower(strings.TrimSpace(blastDetailFlag)))
+	if err != nil {
+		console.Errorf("pr-gate: %v\n", err)
+		return prgate.ExitUsage
+	}
+	if graphBudget <= 0 {
+		console.Errorf("pr-gate: --graph-budget must be positive (got %d)\n", graphBudget)
 		return prgate.ExitUsage
 	}
 
@@ -263,9 +281,11 @@ Exit codes:
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast on mergeBase..headSHA.
+	// Run DevMap build (if requested) + blast on mergeBase..headSHA, then
+	// optional bounded graph enrichment over a single warm devmap session.
 	var blast *devmap.Blast
 	var blastErr error
+	var enrichment *prgate.GraphEnrichment
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
 	} else {
@@ -273,8 +293,11 @@ Exit codes:
 		if dmErr != nil {
 			blastErr = dmErr
 		} else {
-			dm := devmap.New(dmBin, root)
+			dm := devmap.NewWarm(dmBin, root)
+			dm.EnableWarmMCPContext(ctx)
+			defer func() { _ = dm.Close() }()
 			dm.Timeout = timeout
+			dm.Budget = graphBudget
 			if buildIndex {
 				if _, buildErr := dm.Build(ctx, timeout); buildErr != nil {
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
@@ -282,6 +305,29 @@ Exit codes:
 			}
 			if blastErr == nil {
 				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
+			}
+			if blastErr == nil && blast != nil && graphEnrich {
+				readBase := func(readCtx context.Context, repoPath string) (string, error) {
+					if err := gitrev.CheckRepoPath(repoPath); err != nil {
+						return "", err
+					}
+					res, err := git.Run(readCtx, devmap.PreviewMaxSourceBytes+1, "show", mergeBaseSHA+":"+repoPath)
+					if err != nil {
+						return "", err
+					}
+					if res.Truncated || len(res.Stdout) > devmap.PreviewMaxSourceBytes {
+						return "", fmt.Errorf("base file %s exceeds preview source cap", repoPath)
+					}
+					return string(res.Stdout), nil
+				}
+				enrichment = prgate.EnrichGraph(ctx, prgate.EnrichInput{
+					Client:       dm,
+					Blast:        blast,
+					Detail:       blastDetail,
+					Budget:       graphBudget,
+					Timeout:      prgate.ComputeEnrichTimeout(timeout),
+					ReadBaseFile: readBase,
+				})
 			}
 		}
 	}
@@ -294,6 +340,8 @@ Exit codes:
 		Range:        rangeRes,
 		Blast:        blast,
 		BlastErr:     blastErr,
+		BlastDetail:  blastDetail,
+		Enrichment:   enrichment,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

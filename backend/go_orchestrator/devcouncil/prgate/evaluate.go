@@ -98,7 +98,11 @@ func Evaluate(in EvalInput) Report {
 		return errorReport(in, "checkout_head_mismatch", "devcouncil pr-gate: checked-out HEAD does not match PR head SHA")
 	}
 
-	blastQ := QualifyBlast(in.Blast, in.BlastErr, in.HeadSHA)
+	detail := in.BlastDetail
+	if detail != BlastDetailSymbols {
+		detail = BlastDetailPaths
+	}
+	blastQ := QualifyBlastWithDetail(in.Blast, in.BlastErr, in.HeadSHA, detail)
 
 	findings := make([]FindingItem, 0, len(in.Range.Gaps))
 	stubAllowed := make([]StubAllowedItem, 0, in.Range.StubAllowedCount)
@@ -192,6 +196,15 @@ func Evaluate(in EvalInput) Report {
 			Message: "AST stub/test rigor checks are not applicable to the changed file types.",
 		})
 	}
+	if in.Enrichment != nil {
+		for _, n := range in.Enrichment.Notices {
+			notices = append(notices, NoticeItem{
+				Code:    n.Code,
+				Path:    redactSecretPath(n.Path),
+				Message: n.Message,
+			})
+		}
+	}
 	notices = sortNoticeItems(notices)
 
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
@@ -219,6 +232,7 @@ func Evaluate(in EvalInput) Report {
 		GatesRun:        gatesRun,
 		Coverage:        cov,
 		Blast:           blastQ,
+		GraphEnrichment: in.Enrichment,
 		Findings:        findings,
 		StubAllowed:     stubAllowed,
 		Degraded:        degraded,

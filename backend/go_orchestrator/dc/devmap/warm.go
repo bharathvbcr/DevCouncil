@@ -595,21 +595,31 @@ func (c *Client) decodeWarmMCP(ctx context.Context, into any, timeout time.Durat
 		return c.probeParent.decodeWarmMCP(ctx, into, timeout, args...)
 	}
 
+	if len(args) == 0 {
+		return false, nil
+	}
+	toolName, toolArgs, ok := c.mapWarmToolArgs(ctx, args)
+	if !ok {
+		return false, nil
+	}
+	return c.decodeWarmMCPTool(ctx, into, timeout, args[0], toolName, toolArgs)
+}
+
+func (c *Client) decodeWarmMCPTool(ctx context.Context, into any, timeout time.Duration, cliCmd, toolName string, toolArgs map[string]any) (bool, error) {
+	if c.warmShared && c.probeParent != nil {
+		return c.probeParent.decodeWarmMCPTool(ctx, into, timeout, cliCmd, toolName, toolArgs)
+	}
+
 	c.warmMu.Lock()
 	enabled := c.warmEnabled && !c.warmDisabled
 	ownerGone := c.ownerCtx != nil && c.ownerCtx.Err() != nil
 	c.warmMu.Unlock()
-	if !enabled || len(args) == 0 {
+	if !enabled {
 		return false, nil
 	}
 	if ownerGone {
 		// The owner's lifetime is over: its session was closed with it. Answer
 		// from the CLI rather than failing every call with "context canceled".
-		return false, nil
-	}
-
-	toolName, toolArgs, ok := c.mapWarmToolArgs(ctx, args)
-	if !ok {
 		return false, nil
 	}
 
@@ -631,7 +641,7 @@ func (c *Client) decodeWarmMCP(ctx context.Context, into any, timeout time.Durat
 			return true, err
 		}
 
-		retry, callErr := c.callWarmTool(callCtx, sess, args[0], toolName, toolArgs, into)
+		retry, callErr := c.callWarmTool(callCtx, sess, cliCmd, toolName, toolArgs, into)
 		if callErr == nil {
 			return true, nil
 		}
