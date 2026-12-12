@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -78,12 +79,14 @@ func (r *Registry) codeExtendedTool() tools.Tool {
 				"skeleton (signatures+spans for file), literals (string constant sites), "+
 				"doc_drift (stale markdown refs), routes (HTTP routes+callers), "+
 				"api_impact (callers+risk for route), cypher (bounded openCypher query), "+
-				"and preview (unsaved edit impact for file+content). "+
-				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes): "+
-				"an empty list on a truncated answer is not 'nothing exists'.",
+				"preview (unsaved edit impact for file+content), "+
+				"access (read/write access provenance for symbol or file), "+
+				"and writers (writer set for symbol, field, or global). "+
+				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes, unrecorded_sites): "+
+				"an empty list on a truncated answer or non-zero unrecorded_sites is not 'read-only' or 'nothing exists'.",
 			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview"]},`+
-				`"query":{"type":"string","description":"symptom, file, literal, route, or Cypher query"},`+
+				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview","access","writers"]},`+
+				`"query":{"type":"string","description":"symptom, symbol, field, file, literal, route, or Cypher query"},`+
 				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (doc_drift)"},`+
 				`"since":{"type":"string","description":"base revision for blast or suspects"},`+
 				`"at":{"type":"string","description":"path:line or path:start-end for blast"},`+
@@ -111,7 +114,7 @@ func (r *Registry) codeExtendedQuery(ctx context.Context, call tools.Call) tools
 		return tools.Errorf("bad arguments: %v", err)
 	}
 	if !isExtendedCodeKind(args.Kind) {
-		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, or preview; got %q", args.Kind)
+		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, or writers; got %q", args.Kind)
 	}
 	return r.codeQuery(ctx, call)
 }
@@ -152,13 +155,17 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		if valErr != nil {
 			return tools.Errorf("%v", valErr)
 		}
-		if (q.Kind == devmapext.QuerySkeleton || q.Kind == devmapext.QueryPreview) && q.File != "" {
+		if (q.Kind == devmapext.QuerySkeleton || q.Kind == devmapext.QueryPreview ||
+			q.Kind == devmapext.QueryAccess || q.Kind == devmapext.QueryWriters) && q.File != "" {
 			if rule := r.readRefusal(q.File); rule != "" {
 				return tools.Errorf("refusing %s on %s: it is withheld by %s%s", q.Kind, q.File, rule, withheldRemedy(rule))
 			}
 		}
 		res, err = runExtendedCodeCLI(ctx, client, q)
 		if err != nil {
+			if errors.Is(err, devmapext.ErrSubcommandUnsupported) {
+				return unsupportedExtendedFallback(args.Kind)
+			}
 			return unavailable("code graph "+args.Kind, err)
 		}
 	} else {
@@ -343,7 +350,7 @@ func codeQueryFor(kind, query, to string, targets []string, depth, budget int) (
 	case devmap.QueryExplore, devmap.QueryImpact, devmap.QueryTrace, devmap.QueryAffected, devmap.QueryAskEvidence:
 	default:
 		return devmap.AdvancedQuery{}, fmt.Errorf(
-			"kind must be one of explore, impact, trace, affected, ask_evidence, blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, or preview; got %q", kind)
+			"kind must be one of explore, impact, trace, affected, ask_evidence, blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, or writers; got %q", kind)
 	}
 	if err := devmap.ValidateAdvancedQuery(q); err != nil {
 		return devmap.AdvancedQuery{}, err
@@ -393,6 +400,37 @@ func extendedCodeArgs(root string, args codeQueryArgs) (cliArgs []string, stdinC
 
 func runExtendedCodeCLI(ctx context.Context, client *devmap.Client, q devmapext.Query) (devmap.AdvancedResult, error) {
 	return devmapext.Run(ctx, client, q)
+}
+
+// unsupportedExtendedFallback returns a best-effort advisory response when the
+// installed devmap binary does not yet support an additive extended subcommand
+// (access or writers). It explicitly marks the result partial/unverified and
+// never collapses missing support into a read-only claim.
+func unsupportedExtendedFallback(kind string) tools.Result {
+	note := fmt.Sprintf("installed devmap binary does not support %s queries; state mutations and unrecorded write sites are unverified", kind)
+	payload, err := json.Marshal(map[string]any{
+		"available":        false,
+		"reason":           "subcommand_unsupported",
+		"subcommand":       kind,
+		"truncated":        false,
+		"unrecorded_sites": nil,
+		"note":             note,
+	}, json.Deterministic(true))
+	if err != nil {
+		return tools.Errorf("rendering fallback answer: %v", err)
+	}
+	notes := []string{note}
+	resp := codeQueryResponse{
+		Answer:          jsontext.Value(payload),
+		AnswerIsPartial: true,
+		Degraded:        notes,
+		Kind:            kind,
+	}
+	raw, err := json.Marshal(resp, jsontext.WithIndent("  "), json.Deterministic(true))
+	if err != nil {
+		return tools.Errorf("rendering fallback envelope: %v", err)
+	}
+	return tools.Result{Text: string(raw), Degraded: notes}
 }
 
 // sourceKeys are the envelope fields that carry file content. The list is
