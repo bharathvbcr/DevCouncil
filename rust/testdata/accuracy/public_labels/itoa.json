@@ -174,9 +174,9 @@
     {
       "language": "rust",
       "construct": "non_self",
-      "caller": "src/lib.rs::Buffer.format",
-      "name": "Buffer",
-      "truth": "src/lib.rs::Buffer"
+      "caller": "tests/test.rs",
+      "name": "format",
+      "truth": "src/lib.rs::Buffer.format"
     }
   ],
   "oracle": [],

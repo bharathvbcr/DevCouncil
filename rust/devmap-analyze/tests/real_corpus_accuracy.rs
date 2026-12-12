@@ -8,7 +8,7 @@
 //! DEVMAP_CORPUS_SCHOLARLM=~/src/scholarlm \
 //! DEVMAP_CORPUS_LAPPI_DECISION=~/src/Lappi-decision \
 //!   cargo test --release -p devmap-analyze --test real_corpus_accuracy \
-//!   -- --ignored --nocapture
+//!   score_the_pinned_corpora_and_write_the_record -- --ignored --nocapture
 //! ```
 //!
 //! * **Pinned.** `corpora.json` names the one commit each corpus is measured at.
@@ -1420,6 +1420,10 @@ fn dead_fp_state(row: &Value) -> DeadFp {
     }
     if rows > 0 {
         DeadFp::Measured(fp as f64 / rows as f64)
+    } else if matches!(row.get("dead_empty_tier"), Some(Value::Null)) {
+        // Confident-tier candidates existed (dead_empty_tier is explicitly null),
+        // but zero rows received a judged verdict (for example, all were `unsure`).
+        DeadFp::Unmeasured
     } else {
         DeadFp::EmptyTier
     }
@@ -1940,7 +1944,8 @@ fn retry_command_with(corpus: &str, labels: Option<&str>) -> String {
     });
     format!(
         "retry on an idle machine: RAYON_NUM_THREADS=4 {}=<checkout>{labels} cargo test --release -j 4 \
-         -p devmap-analyze --test real_corpus_accuracy -- --ignored --nocapture",
+         -p devmap-analyze --test real_corpus_accuracy score_the_pinned_corpora_and_write_the_record \
+         -- --ignored --nocapture",
         env_name(corpus)
     )
 }
@@ -4261,6 +4266,9 @@ fn the_dead_gate_tells_an_empty_tier_from_an_unmeasured_one_and_only_the_empty_t
     let mut empty_but_malformed = tier(0, 0);
     empty_but_malformed["dead_unmeasured"] = json!({ "unlabelled": 0, "malformed": 1 });
     assert_eq!(dead_fp_state(&empty_but_malformed), DeadFp::Unmeasured);
+    let mut all_unsure = tier(0, 0);
+    all_unsure["dead_empty_tier"] = Value::Null;
+    assert_eq!(dead_fp_state(&all_unsure), DeadFp::Unmeasured);
 
     let dead_findings = |row: &Value| -> Vec<String> {
         regression_gates("go", None, row, &BTreeMap::new())
@@ -4801,7 +4809,13 @@ fn a_missing_or_malformed_baseline_refuses() {
 #[test]
 fn the_committed_baselines_are_the_documented_idle_counts() {
     let (pins, gates) = load_pins();
-    let expected = [("scholarlm", 8), ("Lappi-decision", 0), ("zstd-jni", 0)];
+    let expected = [
+        ("scholarlm", 8),
+        ("Lappi-decision", 0),
+        ("GitPulse", 0),
+        ("DevType", 0),
+        ("ChronosFlow", 3),
+    ];
     for (name, count) in expected {
         assert_eq!(
             parse_baseline(gates.parse_failed.get(name)),

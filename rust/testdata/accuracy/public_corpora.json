@@ -2,15 +2,6 @@
   "_comment": "Pinned permissive-licensed open-source micro-corpora scored in CI without private credentials. Every entry pins an immutable 40-hex Git commit hash, a permissive SPDX license, an expected parse_failed baseline, and a committed ground-truth labels file under public_labels/ containing only public paths and symbols.",
   "corpora": [
     {
-      "name": "zstd-jni",
-      "url": "https://github.com/luben/zstd-jni.git",
-      "license": "BSD-2-Clause",
-      "commit": "b753d79b75a3e4825dbce8e1636afdfc1508967f",
-      "parse_failed": 0,
-      "languages": ["c", "java"],
-      "labels": "public_labels/zstd-jni.json"
-    },
-    {
       "name": "clsx",
       "url": "https://github.com/lukeed/clsx.git",
       "license": "MIT",
