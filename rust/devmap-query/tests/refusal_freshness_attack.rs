@@ -158,12 +158,12 @@ pub(crate) fn sweep(engine: &StoreQueryEngine) -> (Seen, Vec<String>) {
         );
         resp!(
             format!("dependencies_at_rung({q:?})"),
-            engine.dependencies_at_rung(req(q, 3), Some(Rung::Deterministic))
+            engine.dependencies_at_rung(req(q, 3), Some(Rung::Deterministic), None)
         );
         resp!(format!("impact({q:?})"), engine.impact(req(q, 3)));
         resp!(
             format!("impact_at_rung({q:?})"),
-            engine.impact_at_rung(req(q, 3), Some(Rung::Deterministic))
+            engine.impact_at_rung(req(q, 3), Some(Rung::Deterministic), None)
         );
         resp!(format!("trace({q:?})"), engine.trace(req(q, 3)));
         resp!(
@@ -218,7 +218,8 @@ pub(crate) fn sweep(engine: &StoreQueryEngine) -> (Seen, Vec<String>) {
             }
             Err(e) => errored.push(format!("neighbors({targets:?}): {e}")),
         }
-        match engine.neighbors_at_rung(&s(&targets), 4_000, 0.0, 2, Some(Rung::Deterministic)) {
+        match engine.neighbors_at_rung(&s(&targets), 4_000, 0.0, 2, Some(Rung::Deterministic), None)
+        {
             Ok(list) => {
                 for n in list {
                     rec!(

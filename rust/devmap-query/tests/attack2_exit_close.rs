@@ -117,7 +117,7 @@ fn default_rung_is_the_unnarrowed_walk() {
             let pairs = [
                 (
                     engine.impact(req(q, depth)).unwrap(),
-                    engine.impact_at_rung(req(q, depth), None).unwrap(),
+                    engine.impact_at_rung(req(q, depth), None, None).unwrap(),
                     "impact",
                 ),
                 (
@@ -139,7 +139,7 @@ fn default_rung_is_the_unnarrowed_walk() {
             }
             // A named rung must still narrow: it may only drop items.
             let narrowed = engine
-                .impact_at_rung(req(q, depth), Some(Rung::Deterministic))
+                .impact_at_rung(req(q, depth), Some(Rung::Deterministic), None)
                 .unwrap();
             let all = engine.impact(req(q, depth)).unwrap();
             assert!(narrowed.items.len() <= all.items.len(), "{q:?}");

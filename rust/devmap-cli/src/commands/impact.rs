@@ -23,6 +23,11 @@ pub(crate) struct Args {
     /// mistaken for a sparse graph.
     #[arg(long)]
     pub(crate) min_rung: Option<String>,
+    /// Keep only edges matching these symbol access modes (`read`, `write`,
+    /// `read_write`, `unrecorded`), comma-separated or repeated. Refused
+    /// together with `--layers`.
+    #[arg(long = "access-mode", value_delimiter = ',')]
+    pub(crate) access_modes: Vec<String>,
     /// Also band the reached symbols by distance from the target.
     ///
     /// The flat edge list says *what* reaches the target; it cannot say how
@@ -148,9 +153,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         budget,
         depth,
         min_rung,
+        access_modes,
         layers,
         no_tests,
     } = args;
+    let parsed_modes = if access_modes.is_empty() {
+        None
+    } else {
+        Some(devmap_query::parse_access_modes(access_modes).map_err(anyhow::Error::msg)?)
+    };
     if *no_tests && cli.json {
         anyhow::bail!(
             "--no-tests filters the text answer; with --json, filter the edges on \
@@ -192,6 +203,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             // Already validated above, so `None` here means "none was
             // asked for", never "one was asked for and did not parse".
             min_rung.as_deref().and_then(devmap_query::Rung::parse),
+            parsed_modes.as_deref(),
         )?;
         let (mut dropped, mut unclassified) = (0, 0);
         if *no_tests {

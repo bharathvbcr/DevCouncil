@@ -277,6 +277,7 @@ mod tests {
                 resolution: devmap_query::ResolutionAvailability::Available,
                 walk_incomplete: None,
                 rungs: None,
+                access_accounting: None,
                 dead_clusters: clusters,
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: incomplete.map(str::to_string),

@@ -100,7 +100,11 @@ fn a_walk_toward_callees_that_refuses_carries_the_stores_freshness() {
 fn a_min_rung_impact_refusal_carries_the_stores_freshness() {
     let store = store();
     let answer = StoreQueryEngine::new(&store)
-        .impact_at_rung(req("does_not_exist_probe", 3), Some(Rung::Deterministic))
+        .impact_at_rung(
+            req("does_not_exist_probe", 3),
+            Some(Rung::Deterministic),
+            None,
+        )
         .unwrap();
     assert!(!reason(&answer.source_freshness).contains(NO_GENERATION));
 }

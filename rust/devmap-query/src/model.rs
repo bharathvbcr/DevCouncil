@@ -305,6 +305,12 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    /// Pre-filter symbol access-mode counts (`read`, `write`, `read_write`,
+    /// `unrecorded`) and truncation indicator. Present when an `access_modes`
+    /// filter was applied; omitted when `None` so existing callers receive
+    /// byte-compatible responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_accounting: Option<crate::access::AccessAccounting>,
 }
 
 /// The unresolved call sites that name an `impact` target. See

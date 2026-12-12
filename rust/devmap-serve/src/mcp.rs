@@ -1436,6 +1436,31 @@ fn rung_prop() -> Value {
     })
 }
 
+/// The `access_modes` property: filter edges by symbol access mode.
+///
+/// Read from [`devmap_query::AccessMode::ALL`] rather than restated so the
+/// schema enum and `parse_access_modes` never drift. No `default`: absent means
+/// unfiltered and omits `access_accounting` for byte-compatible responses.
+fn access_modes_prop() -> Value {
+    let names: Vec<&str> = devmap_query::AccessMode::ALL
+        .iter()
+        .map(|mode| mode.label())
+        .collect();
+    json!({
+        "type": "array",
+        "items": {
+            "type": "string",
+            "enum": names
+        },
+        "minItems": 1,
+        "maxItems": devmap_query::AccessMode::ALL.len(),
+        "description": "Filter edges to matching symbol access modes (`read`, `write`, \
+    `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches \
+    `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from \
+    `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage)."
+    })
+}
+
 /// The `paths` property of the three ranking tools.
 ///
 /// `ranking` names what is narrowed, so `devmap_search` can say it applies
@@ -1637,7 +1662,8 @@ symbol name. An empty list is complete: read `note` for the inbound edges it lef
                         "description": "File path or symbol name."},
                     "budget": budget_prop(2000),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop()
                 },
                 "required": ["target"],
                 "additionalProperties": false
@@ -1649,9 +1675,9 @@ before deleting or changing a symbol. `items` mixes every hop; pass layers=true 
 `blast_radius` banded by distance, where depth 1 is the direct callers. `unresolved_namesakes` \
 lists call sites that name the target but were not bound to it (untyped receiver, module \
 loaded by file path) — candidates to verify, not callers. A result carrying walk_incomplete \
-is a partial blast radius, not a complete one. `layers` and `min_rung` are refused together: the \
-distance bands are walked without a rung floor, so honouring both would return two halves that \
-describe different graphs.",
+is a partial blast radius, not a complete one. `layers` is refused together with `min_rung` or \
+`access_modes`: the distance bands are walked without those filters, so honouring both would \
+return two halves that describe different graphs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1660,6 +1686,7 @@ describe different graphs.",
                     "budget": budget_prop(2000),
                     "depth": depth_prop(3),
                     "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop(),
                     "layers": {"type": "boolean", "default": false,
                         "description": "Also band the reached symbols by hop distance \
             (`blast_radius.layers`). The budget is split between the bands and the edge list."}
@@ -1713,7 +1740,8 @@ underneath the answer.",
                     // field could not get the answer the schema described.
                     "depth": depth_prop(3),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop()
                 },
                 "required": ["targets"],
                 "additionalProperties": false
@@ -2137,7 +2165,10 @@ fn budgeted_envelope(items: &str) -> Value {
             "note": {"type": ["string", "null"],
                 "description": "Present when a complete answer has something worth reading — for \
     `deps`, an empty list over a target that has callers, or edges hidden by `min_rung`. It is \
-    information, not a warning: it never means the answer is partial."}
+    information, not a warning: it never means the answer is partial."},
+            "access_accounting": {"type": ["object", "null"],
+                "description": "Present when `access_modes` was supplied: pre-filter counts for \
+    `read`, `write`, `read_write`, `unrecorded`, `filtered_out`, and `truncated`."}
         },
         "required": ["items", "shown", "hidden", "total", "truncated", "tokens_used", "resolution"],
         "additionalProperties": true
@@ -3163,6 +3194,11 @@ nothing.",
                     "{key} accepts at most {maximum} entries, got {}",
                     items.len()
                 ));
+            }
+        }
+        if let Some(item_rules) = rules.get("items") {
+            for (index, item) in items.iter().enumerate() {
+                check_constraints(&format!("{key}[{index}]"), item, item_rules)?;
             }
         }
     }
@@ -6079,5 +6115,40 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[test]
+    fn mcp_schemas_expose_access_modes_and_validate_items() {
+        let tools = super::tool_specs();
+        for name in ["devmap_dependencies", "devmap_impact", "devmap_neighbors"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let prop = &tool["inputSchema"]["properties"]["access_modes"];
+            assert_eq!(prop["type"], "array", "{name} access_modes must be array");
+            assert_eq!(
+                prop["items"]["enum"],
+                json!(["read", "write", "read_write", "unrecorded"]),
+                "{name} access_modes enum mismatch"
+            );
+        }
+        let impact = tools.iter().find(|t| t["name"] == "devmap_impact").unwrap();
+        let desc = impact["description"].as_str().unwrap_or("");
+        assert!(
+            desc.contains("layers") && desc.contains("access_modes"),
+            "devmap_impact description must document layers + access_modes refusal: {desc}"
+        );
+        let neighbors = tools
+            .iter()
+            .find(|t| t["name"] == "devmap_neighbors")
+            .unwrap();
+        let budget_desc = neighbors["inputSchema"]["properties"]["budget"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            budget_desc.contains("per target") || budget_desc.contains("each target"),
+            "devmap_neighbors budget must document per-target per-direction spend: {budget_desc}"
+        );
     }
 }

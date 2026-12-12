@@ -89,6 +89,7 @@ fn p8_the_cli_json_payload_is_the_engine_payload() {
                 max_depth: 1,
             },
             None,
+            None,
         );
         match engine {
             Ok(r) => {

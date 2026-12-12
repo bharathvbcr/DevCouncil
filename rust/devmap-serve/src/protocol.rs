@@ -470,6 +470,10 @@ pub enum IpcCommand {
         /// deterministic edges should not have to know that means 1.0.
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional symbol access-mode filter (`read`, `write`, `read_write`,
+        /// `unrecorded`). Absent means unfiltered and omits `access_accounting`.
+        #[serde(default)]
+        access_modes: Option<Vec<String>>,
     },
     Impact {
         target: String,
@@ -482,12 +486,17 @@ pub enum IpcCommand {
         /// two that could not be narrowed.
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional symbol access-mode filter (`read`, `write`, `read_write`,
+        /// `unrecorded`). Refused together with `layers: true`.
+        #[serde(default)]
+        access_modes: Option<Vec<String>>,
         /// Band the reached symbols by distance as well as listing the edges.
         ///
         /// Defaulted false, so a client that predates this sends the request it
         /// always sent and reads the response it always read. Refused together
-        /// with `min_rung`: the band walk takes a confidence floor and no rung,
-        /// so honouring one would narrow half the answer.
+        /// with `min_rung` or `access_modes`: the band walk takes a confidence
+        /// floor and neither filter, so honouring one would narrow half the
+        /// answer.
         #[serde(default)]
         layers: bool,
     },
@@ -524,6 +533,10 @@ pub enum IpcCommand {
         /// floor, which is what every caller predating it already sent.
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional symbol access-mode filter applied uniformly to both
+        /// callers and callees.
+        #[serde(default)]
+        access_modes: Option<Vec<String>>,
     },
     Dead {
         #[serde(default = "default_budget")]
@@ -822,6 +835,25 @@ fn request_min_rung(command: &IpcCommand) -> Option<&str> {
     }
 }
 
+/// The `access_modes` filter a command carries, if it accepts one.
+fn request_access_modes(command: &IpcCommand) -> Option<&[String]> {
+    match command {
+        IpcCommand::Deps { access_modes, .. }
+        | IpcCommand::Impact { access_modes, .. }
+        | IpcCommand::Neighbors { access_modes, .. } => access_modes.as_deref(),
+        _ => None,
+    }
+}
+
+/// The requested access modes, parsed after [`validate_request`] has checked them.
+fn parsed_access_modes(
+    access_modes: &Option<Vec<String>>,
+) -> Option<Vec<devmap_query::AccessMode>> {
+    access_modes
+        .as_deref()
+        .and_then(|raw| devmap_query::parse_access_modes(raw).ok())
+}
+
 /// The scope a ranking command carries, checked for shape.
 ///
 /// `Ok(None)` for a command with no scope, or none given. Whether each prefix
@@ -906,11 +938,16 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
         }
     }
 
+    if let Some(modes) = request_access_modes(&request.command) {
+        devmap_query::parse_access_modes(modes)?;
+    }
+
     // Refused rather than half-applied, exactly as the CLI refuses
-    // `--layers --min-rung`: the band walk takes a confidence floor and knows
-    // nothing of rungs, so serving both would return edges cut to the floor
-    // beside bands that were not — one answer whose halves describe different
-    // graphs, and nothing in it saying so.
+    // `--layers --min-rung` and `--layers --access-mode`: the band walk takes
+    // a confidence floor and knows nothing of rungs or access modes, so
+    // serving both would return edges cut to the filter beside bands that were
+    // not — one answer whose halves describe different graphs, and nothing in
+    // it saying so.
     if let IpcCommand::Impact {
         layers: true,
         min_rung: Some(_),
@@ -920,6 +957,19 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
         return Err(
             "impact cannot take both layers and min_rung: the distance bands are walked \
              without a rung floor, so the two halves of the answer would describe \
+             different graphs"
+                .to_string(),
+        );
+    }
+    if let IpcCommand::Impact {
+        layers: true,
+        access_modes: Some(_),
+        ..
+    } = &request.command
+    {
+        return Err(
+            "impact cannot take both layers and access_modes: the distance bands are walked \
+             without an access-mode filter, so the two halves of the answer would describe \
              different graphs"
                 .to_string(),
         );
@@ -1779,6 +1829,7 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             min_confidence,
             min_rung,
+            access_modes,
             // The two floors are applied at different places, and both are
             // applied. `min_confidence` goes to the store, which drops rows
             // below it before the engine sees them; the rung is applied in the
@@ -1786,25 +1837,31 @@ pub(crate) fn dispatch_with_stacked(
             // can report what it removed. A caller sending both means the
             // intersection, and gets it — but only the rung's cut is
             // *countable*, which is why the named parameter exists.
-        } => Ok(serde_json::to_value(engine.dependencies_at_rung(
-            Request {
-                query: target,
-                min_confidence,
-                token_budget: budget,
-                max_depth: 1,
-            },
-            parsed_min_rung(&min_rung),
-        )?)?),
+        } => {
+            let modes = parsed_access_modes(&access_modes);
+            Ok(serde_json::to_value(engine.dependencies_at_rung(
+                Request {
+                    query: target,
+                    min_confidence,
+                    token_budget: budget,
+                    max_depth: 1,
+                },
+                parsed_min_rung(&min_rung),
+                modes.as_deref(),
+            )?)?)
+        }
         IpcCommand::Impact {
             target,
             budget,
             depth,
             min_rung,
+            access_modes,
             layers: true,
         } => {
-            // `min_rung` alongside `layers` was refused in `validate_request`,
-            // so it is `None` here by construction rather than by being dropped.
+            // `min_rung` and `access_modes` alongside `layers` were refused in
+            // `validate_request`, so both are `None` here by construction.
             debug_assert!(min_rung.is_none());
+            debug_assert!(access_modes.is_none());
             Ok(serde_json::to_value(engine.impact_layered(Request {
                 query: target,
                 token_budget: budget,
@@ -1817,16 +1874,21 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             depth,
             min_rung,
+            access_modes,
             layers: false,
-        } => Ok(serde_json::to_value(engine.impact_at_rung(
-            Request {
-                query: target,
-                token_budget: budget,
-                min_confidence: 0.0,
-                max_depth: depth,
-            },
-            parsed_min_rung(&min_rung),
-        )?)?),
+        } => {
+            let modes = parsed_access_modes(&access_modes);
+            Ok(serde_json::to_value(engine.impact_at_rung(
+                Request {
+                    query: target,
+                    token_budget: budget,
+                    min_confidence: 0.0,
+                    max_depth: depth,
+                },
+                parsed_min_rung(&min_rung),
+                modes.as_deref(),
+            )?)?)
+        }
         IpcCommand::Trace {
             from,
             to,
@@ -1865,15 +1927,20 @@ pub(crate) fn dispatch_with_stacked(
             depth,
             min_confidence,
             min_rung,
-        } => Ok(json!({
-            "neighbors": engine.neighbors_at_rung(
-                &targets,
-                budget,
-                min_confidence,
-                depth,
-                parsed_min_rung(&min_rung),
-            )?,
-        })),
+            access_modes,
+        } => {
+            let modes = parsed_access_modes(&access_modes);
+            Ok(json!({
+                "neighbors": engine.neighbors_at_rung(
+                    &targets,
+                    budget,
+                    min_confidence,
+                    depth,
+                    parsed_min_rung(&min_rung),
+                    modes.as_deref(),
+                )?,
+            }))
+        }
         IpcCommand::Dead { budget } => Ok(serde_json::to_value(engine.dead_symbols(budget)?)?),
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
@@ -2860,6 +2927,7 @@ mod tests {
                 budget: 10,
                 min_confidence,
                 min_rung: None,
+                access_modes: None,
             },
         };
 
@@ -3278,6 +3346,7 @@ mod tests {
                 depth: 1,
                 min_confidence: 0.0,
                 min_rung: None,
+                access_modes: None,
             },
         };
         let value = dispatch(
@@ -3341,6 +3410,7 @@ mod tests {
                 depth: 1,
                 min_confidence: 0.0,
                 min_rung: None,
+                access_modes: None,
             },
         };
         let limit = devmap_query::MAX_NEIGHBOR_TARGETS;
@@ -3498,6 +3568,7 @@ mod tests {
                 budget: 10,
                 depth,
                 min_rung: None,
+                access_modes: None,
                 layers: false,
             },
         };
@@ -3539,6 +3610,7 @@ mod tests {
                 budget: 10,
                 depth: 2,
                 min_rung: min_rung.map(str::to_string),
+                access_modes: None,
                 layers,
             },
         };
@@ -5200,6 +5272,49 @@ mod workspace_socket_tests {
                 refused.to_string().contains("answered only over MCP"),
                 "{request}: {refused}"
             );
+        }
+    }
+
+    #[test]
+    fn access_modes_validation_and_impact_layers_refusal() {
+        // layers: true + access_modes is refused.
+        let layered_impact: IpcRequest = serde_json::from_value(json!({
+            "version": 1,
+            "cmd": "impact",
+            "target": "hub",
+            "layers": true,
+            "access_modes": ["write"]
+        }))
+        .expect("deserialize impact");
+        let err = validate_request(&layered_impact)
+            .expect_err("impact with both layers and access_modes must be refused");
+        assert!(
+            err.contains("layers") && err.contains("access_modes"),
+            "{err}"
+        );
+
+        // Invalid access_mode values and empty lists are refused across deps, impact, neighbors.
+        for bad in [
+            json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": []}),
+            json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": ["bogus"]}),
+            json!({"version": 1, "cmd": "impact", "target": "hub", "access_modes": ["mutate"]}),
+            json!({"version": 1, "cmd": "neighbors", "targets": ["hub"], "access_modes": ["nope"]}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(bad.clone()).expect("deserialize");
+            assert!(
+                validate_request(&req).is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Valid access_modes pass validation on deps, impact (layers: false), and neighbors.
+        for good in [
+            json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": ["read", "write"]}),
+            json!({"version": 1, "cmd": "impact", "target": "hub", "access_modes": ["write", "read_write"]}),
+            json!({"version": 1, "cmd": "neighbors", "targets": ["hub"], "access_modes": ["unrecorded"]}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(good.clone()).expect("deserialize");
+            validate_request(&req).unwrap_or_else(|e| panic!("unexpected refusal for {good}: {e}"));
         }
     }
 }

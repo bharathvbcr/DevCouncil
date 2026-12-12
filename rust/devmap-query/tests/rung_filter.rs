@@ -283,7 +283,7 @@ fn dependencies_takes_the_same_floor() {
 
     let open = engine.dependencies(request("app.py")).expect("deps");
     let floored = engine
-        .dependencies_at_rung(request("app.py"), Some(Rung::Deterministic))
+        .dependencies_at_rung(request("app.py"), Some(Rung::Deterministic), None)
         .expect("deps at rung");
 
     assert!(

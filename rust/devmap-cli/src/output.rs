@@ -376,6 +376,17 @@ pub(crate) fn emit_edges(
             );
         }
     }
+    if let Some(accounting) = &resp.access_accounting {
+        outln!(
+            "note: --access-mode accounting (read {}, write {}, read_write {}, unrecorded {}, filtered_out {}{})",
+            accounting.read,
+            accounting.write,
+            accounting.read_write,
+            accounting.unrecorded,
+            accounting.filtered_out,
+            if accounting.truncated { ", truncated" } else { "" }
+        );
+    }
     // Distinct from the truncation line, which describes the token budget. This
     // one says the walk that produced `items` stopped before the graph ran out,
     // so `total` is the size of a partial answer.
@@ -481,6 +492,7 @@ mod tests {
             resolution: None,
             evidence: None,
             details: None,
+            access_mode: None,
         }
     }
 

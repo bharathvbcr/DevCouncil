@@ -1,10 +1,11 @@
 use super::{
     blast_layer_tokens, budget_take, edge_kind_name, stored_edge_to_resolved, BYTES_PER_TOKEN,
 };
+use crate::access::AccessAccounting;
 use crate::cancel::Cancel;
 use crate::model::{BlastLayer, BlastRadius, ResolutionAvailability, UnresolvedNamesakes};
 use devmap_analyze::traversal::TraversalStop;
-use devmap_resolve::model::{LangFamily, ResolutionKind, ResolvedEdge};
+use devmap_resolve::model::{AccessMode, LangFamily, ResolutionKind, ResolvedEdge};
 use devmap_store::GenerationEdges;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -134,8 +135,9 @@ pub(super) fn indexed_traversed_edges(
     index: &GenerationEdges,
     traversal: &devmap_analyze::traversal::TraversalResult,
     min_confidence: f32,
+    access_modes: Option<&[AccessMode]>,
     cancel: &Cancel,
-) -> anyhow::Result<Vec<ResolvedEdge>> {
+) -> anyhow::Result<(Vec<ResolvedEdge>, Option<AccessAccounting>)> {
     let traversed: std::collections::BTreeSet<(&str, &str, &str)> = traversal
         .traversed_edges
         .iter()
@@ -174,7 +176,7 @@ pub(super) fn indexed_traversed_edges(
         cancel.check_every(checked)?;
         edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
     }
-    Ok(edges)
+    Ok(crate::access::narrow(edges, access_modes))
 }
 
 /// Traversal starts, found through the index rather than by scanning.
