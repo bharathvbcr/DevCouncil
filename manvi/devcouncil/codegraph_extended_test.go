@@ -234,6 +234,29 @@ func TestCodeQueryLoadsStatusKeyContractAndFallsBack(t *testing.T) {
 		}
 	})
 
+	t.Run("a published list that omits a compiled-in key does not unprotect it", func(t *testing.T) {
+		f := newFixture(t)
+		s := newStubIndex(t, f, 4, true)
+		// signature and file_path are compiled-in keys this status leaves out.
+		s.set(t, "status", `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["future_snippet"],"path_keys":["custom_path"]}`)
+		s.set(t, "explore", `{"query":"S","limit":20,"definitions":{"items":[{"file_path":".env","signature":"TOP_SECRET_SIGNATURE","symbol_name":"S"}],"shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"resolution":"Available"},"blast_radius":{"layers":{"items":[],"shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0,"resolution":"Available"}}}`)
+
+		res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "S"})
+		if res.IsError {
+			t.Fatalf("explore failed: %s", res.Text)
+		}
+		if strings.Contains(res.Text, "TOP_SECRET_SIGNATURE") {
+			t.Fatalf("a compiled-in content key the status omitted leaked: %s", res.Text)
+		}
+		if !strings.Contains(res.Text, "path.secret_read") {
+			t.Fatalf("expected the refusal rule on the omitted key: %s", res.Text)
+		}
+		keys := f.reg.graphKeyContract(t.Context(), f.reg.deps.Map)
+		if keys.pathKeys[0] != "custom_path" || keys.sourceKeys[0] != "future_snippet" {
+			t.Errorf("published keys must come first: %+v", keys)
+		}
+	})
+
 	t.Run("older status without key lists falls back to defaults including was and file", func(t *testing.T) {
 		f := newFixture(t)
 		s := newStubIndex(t, f, 4, true)
@@ -313,6 +336,10 @@ func TestCodeQueryPreChecksReadRefusalBeforeDevMapIsAsked(t *testing.T) {
 		{"access by path and symbol", map[string]any{"kind": "access", "query": ".env::TOKEN"}},
 		{"writers by query", map[string]any{"kind": "writers", "query": ".env"}},
 		{"writers by path and symbol", map[string]any{"kind": "writers", "query": ".env::TOKEN"}},
+		// query is what DevMap receives when both are given, so an allowed
+		// file must not authorize a withheld query.
+		{"access with an allowed file and a withheld query", map[string]any{"kind": "access", "file": "pkg/a.go", "query": ".env::TOKEN"}},
+		{"writers with an allowed file and a withheld query", map[string]any{"kind": "writers", "file": "pkg/a.go", "query": ".env"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := f.call("devcouncil_code_extended", tc.args)

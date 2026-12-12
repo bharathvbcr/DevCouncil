@@ -146,20 +146,21 @@ type codeQueryArgs struct {
 
 // extendedReadTarget is the file an extended query reads, when it names one,
 // so a withheld path is refused before DevMap is asked about it. skeleton and
-// preview name the file in file. access and writers take their target in
-// query as well, as a path, a symbol, or path::symbol, and validation copies
-// file into query when query is empty; checking file alone let a withheld
-// path through whenever it arrived in query. A bare symbol matches no path
-// rule and passes.
+// preview name the file in file. access and writers send query to DevMap, as
+// a path, a symbol, or path::symbol, and fall back to file only when query is
+// empty, so the check follows the same order: checking file first let
+// {file: allowed, query: withheld} through, because file was authorized and
+// query was what ran. A bare symbol matches no path rule and passes.
 func extendedReadTarget(q devmapext.Query) string {
 	switch q.Kind {
 	case devmapext.QuerySkeleton, devmapext.QueryPreview:
 		return q.File
 	case devmapext.QueryAccess, devmapext.QueryWriters:
-		if q.File != "" {
-			return q.File
+		operand := q.Query
+		if strings.TrimSpace(operand) == "" {
+			operand = q.File
 		}
-		target, _, _ := strings.Cut(q.Query, "::")
+		target, _, _ := strings.Cut(operand, "::")
 		return strings.TrimSpace(target)
 	}
 	return ""
@@ -510,8 +511,8 @@ type graphKeyCache struct {
 }
 
 // graphKeyContract loads content_bearing_keys and path_keys published by
-// `devmap --json status` once per binary, falling back to the compiled-in
-// defaults for older binaries that omit those fields.
+// `devmap --json status` once per binary and adds them to the compiled-in
+// defaults, which are all an older binary that omits those fields gets.
 func (r *Registry) graphKeyContract(ctx context.Context, client *devmap.Client) graphKeyContract {
 	if client == nil || strings.TrimSpace(client.Binary) == "" {
 		return defaultGraphKeyContract()
@@ -590,14 +591,15 @@ func probeGraphKeyContract(ctx context.Context, client *devmap.Client) (graphKey
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return graphKeyContract{}, false
 	}
-	keys := defaultGraphKeyContract()
-	if clean := cleanKeyList(doc.ContentBearingKeys); len(clean) > 0 {
-		keys.sourceKeys = clean
-	}
-	if clean := cleanKeyList(doc.PathKeys); len(clean) > 0 {
-		keys.pathKeys = clean
-	}
-	return keys, true
+	// The published lists add to the compiled-in ones and never replace
+	// them. A status answer that left out a key this build already treats as
+	// content (or as naming a file) would otherwise switch that protection
+	// off: the omitted field would pass the gate unexamined. DevMap's own
+	// order comes first, so its precedence between path keys is kept.
+	return graphKeyContract{
+		sourceKeys: cleanKeyList(append(slices.Clone(doc.ContentBearingKeys), sourceKeys...)),
+		pathKeys:   cleanKeyList(append(slices.Clone(doc.PathKeys), pathKeys...)),
+	}, true
 }
 
 func cleanKeyList(in []string) []string {
