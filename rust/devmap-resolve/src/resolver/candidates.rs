@@ -328,19 +328,23 @@ impl Resolver {
     ///
     /// `type_methods` is keyed by the bare type name, so a private type or
     /// private method in another crate shares a key with every other namesake.
-    /// Both the method symbol and any `Struct`, `Enum`, or `Trait` declaration
-    /// of `type_name` in the hit's own file must be visible from `file`
-    /// (`candidate_is_visible_from` allows same-crate `pub(crate)` / private
-    /// items via `shares_crate_or_unowned`). A file that declares no type of
-    /// that name (an `impl` block in another module of the crate) says nothing
-    /// about the type's visibility, so the method alone decides.
+    /// Both the method symbol (unless it is a trait item or trait-impl item,
+    /// where Rust forbids `pub` so visibility follows the trait/type) and any
+    /// `Struct`, `Enum`, or `Trait` declaration of `type_name` in the hit's
+    /// own file must be visible from `file` (`candidate_is_visible_from`
+    /// allows same-crate `pub(crate)` / private items via
+    /// `shares_crate_or_unowned`). A file that declares no type of that name
+    /// (an `impl` block in another module of the crate) says nothing about the
+    /// type's visibility, so the method alone decides.
     pub(super) fn rust_member_hit_is_visible_from(
         &self,
         file: &str,
         hit: &(String, String),
         type_name: &str,
     ) -> bool {
-        if !self.candidate_is_visible_from(LangFamily::Rust, file, &hit.0, &hit.1) {
+        if !self.rust_trait_methods.contains(hit)
+            && !self.candidate_is_visible_from(LangFamily::Rust, file, &hit.0, &hit.1)
+        {
             return false;
         }
         let mut declared = self
