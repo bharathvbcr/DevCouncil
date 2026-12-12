@@ -15,20 +15,21 @@ import (
 const maxWorkbenchInput = 256 << 10
 const maxWorkbenchReply = 2 << 20
 
-// WorkbenchMethods is the profile API this client understands. It excludes
-// repository-local execution leases, permissions and provider operations.
+// WorkbenchMethods is the profile API this Go store client understands. It is
+// an internal allowlist for store.Client.Workbench (used by Manvi internal
+// runners and CLI commands) and excludes repository-local execution leases,
+// permissions and provider operations.
 //
-// It also deliberately excludes signals.record. That method records a host's CI
-// result into task attention; its only writer is GitPulse, which calls the Rust
-// dc-store in-process, and nothing on the Go side calls it. A Go host such as
-// Manvi serve copies this list into the ops it serves, so listing it would
-// expose that write to every serve client. Access like that is opt-in. The Rust
-// dispatcher and the dcstore CLI keep the method.
+// WorkbenchMethods is permanently decoupled from `manvi serve`: starting in
+// serve protocol v2, `manvi serve` exposes only explicitly typed Go-owned
+// operations and never copies WorkbenchMethods into its RPC router. Modifying
+// this list evolves the Go store client independently of the serve wire
+// contract.
 //
-// store.vacuum is excluded for the same reason: it rewrites the whole profile
-// file under the write lock for as long as that takes, which a serve client
-// must not be able to start. The owner runs it deliberately through the
-// dcstore CLI (`dcstore --db <profile> work --method store.vacuum --input {}`).
+// It deliberately excludes signals.record (its only writer is Waylode calling
+// the Rust dc-store in-process) and store.vacuum (which rewrites the whole
+// profile file under the write lock and is invoked deliberately through the
+// dcstore CLI: `dcstore --db <profile> work --method store.vacuum --input {}`).
 func WorkbenchMethods() []string {
 	return []string{
 		"workspaces.list", "workspaces.get", "workspaces.put", "workspaces.delete",
