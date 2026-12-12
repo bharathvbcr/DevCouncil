@@ -235,6 +235,21 @@ pub(crate) fn confidence_label(value: f32) -> &'static str {
     }
 }
 
+fn contract_language(rel_path: &str) -> &'static str {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".json") {
+        "json"
+    } else if lower.ends_with(".md") {
+        "markdown"
+    } else if lower.ends_with(".proto") {
+        "proto"
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        "yaml"
+    } else {
+        "contract"
+    }
+}
+
 /// Bucket label for a file, shared with `repo_map.json`'s `files[].area`.
 /// A symbol's identity relative to its own file: `MyClass.execute`.
 ///
@@ -540,7 +555,11 @@ pub(crate) fn unwired_candidates(
         // unwired, the same way a Python module imported only by its test is.
         // Skipping the node here keeps `is_wiring_evidence` edges (calls,
         // type uses) as the file-level answer.
-        if edge.target_file.starts_with("module:") {
+        if edge.target_file.starts_with("module:")
+            || edge
+                .target_file
+                .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
             continue;
         }
         depended_on_by_production.insert(edge.target_file.as_str());
@@ -666,6 +685,10 @@ struct GraphProvenance {
     /// cannot find them by kind, because a symbol of kind Route or Endpoint is
     /// labelled `route` too.
     route_nodes: usize,
+    /// Synthetic contract boundary nodes (`contract:<repo-relative-path>`)
+    /// written from resolved contract edges. Like `route_nodes`, they are not
+    /// symbols in the index.
+    contract_nodes: usize,
     /// The part of `duplicate_node_ids_dropped` that was route ids, for the same
     /// comparison: only a dropped symbol is a symbol the index holds and the
     /// artifact does not.
@@ -1009,6 +1032,66 @@ fn graph_core(
                 "extras": Value::Object(extras),
             }));
         }
+    }
+
+    // Synthetic structural contract boundary nodes (`contract:<repo-relative-path>`).
+    let mut contract_ids: BTreeSet<&str> = BTreeSet::new();
+    for edge in edges {
+        if edge
+            .source_file
+            .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
+            contract_ids.insert(edge.source_file.as_str());
+        }
+        if edge
+            .target_file
+            .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
+            contract_ids.insert(edge.target_file.as_str());
+        }
+    }
+    if !contract_ids.is_empty() {
+        for contract_id in contract_ids {
+            if node_index.contains_key(contract_id) {
+                continue;
+            }
+            let rel_path = contract_id
+                .strip_prefix(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                .unwrap_or(contract_id);
+            let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            let area = file_area(rel_path);
+            let community = communities.get(contract_id).copied().unwrap_or_default();
+            let language = contract_language(rel_path);
+            let kind = node_kind_label(SymbolKind::Interface);
+            let mut extras = Map::new();
+            extras.insert("contract".to_string(), Value::Bool(true));
+            extras.insert("synthetic".to_string(), Value::Bool(true));
+            extras.insert(
+                "contract_path".to_string(),
+                Value::String(rel_path.to_string()),
+            );
+            node_index.insert(contract_id.to_string(), (0, kind));
+            provenance.contract_nodes += 1;
+            nodes.push(json!({
+                "id": contract_id,
+                "kind": kind,
+                "path": rel_path,
+                "name": name,
+                "line": 0,
+                "end_line": 0,
+                "area": area,
+                "language": language,
+                "exported": true,
+                "community": community,
+                "extras": Value::Object(extras),
+            }));
+        }
+        // Keep `nodes` in sorted `id` order (pinned by artifact ordering tests).
+        nodes.sort_by(|left, right| {
+            let l = left.get("id").and_then(Value::as_str).unwrap_or("");
+            let r = right.get("id").and_then(Value::as_str).unwrap_or("");
+            l.cmp(r)
+        });
     }
 
     // (source, target, kind, confidence, resolution, resolution_source) —
@@ -1359,6 +1442,7 @@ pub fn build_code_graph_value(
                 // that this artifact and the index describe the same tree
                 // (repomap.DisagreementsWith) compares symbols with symbols.
                 "route_nodes": provenance.route_nodes,
+                "contract_nodes": provenance.contract_nodes,
                 "duplicate_route_ids_dropped": provenance.duplicate_route_ids_dropped,
                 "duplicate_edges_dropped": provenance.duplicate_edges_dropped,
                 "edge_endpoints_without_node": provenance.edge_endpoints_without_node,
@@ -3435,5 +3519,75 @@ mod tests {
         assert_eq!(meta["duplicate_route_ids_dropped"], json!(1));
         assert_eq!(meta["duplicate_node_ids_dropped"], json!(1));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn code_graph_emits_sorted_synthetic_contract_nodes_with_no_orphan_endpoints() {
+        use devmap_resolve::model::Resolution;
+        use std::sync::Arc;
+
+        let extractions = vec![
+            extract_file("backend/go_orchestrator/dc/devmap/a.go", "package devmap\n"),
+            extract_file("rust/devmap-cli/src/main.rs", "fn main() {}\n"),
+        ];
+        let contract = "contract:protocols/example/wire.v1.json";
+        let edges = vec![
+            ResolvedEdge::resolved(
+                contract.to_string(),
+                contract.to_string(),
+                contract.to_string(),
+                contract.to_string(),
+                EdgeKind::Defines,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+            ResolvedEdge::resolved(
+                "backend/go_orchestrator/dc/devmap/a.go".to_string(),
+                contract.to_string(),
+                "backend/go_orchestrator/dc/devmap/a.go".to_string(),
+                contract.to_string(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+            ResolvedEdge::resolved(
+                "rust/devmap-cli/src/main.rs".to_string(),
+                contract.to_string(),
+                "rust/devmap-cli/src/main.rs".to_string(),
+                contract.to_string(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+        ];
+
+        let value = graph(&extractions, &analysis(Vec::new(), Vec::new()), &edges);
+        let node_ids: Vec<&str> = value["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        let mut sorted = node_ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(node_ids, sorted, "nodes must remain sorted by id");
+        assert!(
+            node_ids.contains(&contract),
+            "contract node must be emitted in code_graph.json: {node_ids:?}"
+        );
+        assert_eq!(value["meta"]["devmap_rust"]["contract_nodes"], json!(1));
+        assert_eq!(
+            value["meta"]["devmap_rust"]["edge_endpoints_without_node"],
+            json!(0)
+        );
     }
 }

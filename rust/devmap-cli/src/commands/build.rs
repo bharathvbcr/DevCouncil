@@ -2238,6 +2238,7 @@ fn affected_closure(
     // forward. Full write, full resolve.
     if changed.iter().any(|path| {
         devmap_extract::is_resolution_input_name(path.rsplit(['/', '\\']).next().unwrap_or(path))
+            || devmap_extract::is_contract_artifact_path(path)
     }) {
         return Ok(None);
     }

@@ -788,6 +788,10 @@ pub struct Resolver {
     /// Gradle module directories named by `settings.gradle(.kts)` `include`
     /// statements, repo-relative: each holds `src/<set>/{java,kotlin}` roots.
     gradle_module_dirs: Vec<String>,
+    /// Checked-in protocol and schema contract artifacts collected by
+    /// `devmap-extract` (`ProjectManifests::contracts`), materialized as
+    /// synthetic `contract:<repo-relative-path>` boundary nodes.
+    contracts: Vec<devmap_extract::ContractArtifact>,
     /// module name → every indexed file that constitutes it.
     swift_module_files: BTreeMap<String, BTreeSet<String>>,
     /// `(module, bare name)` → the **file-level** declarations of that name.
@@ -1073,6 +1077,7 @@ impl Resolver {
             jvm_members: Default::default(),
             field_initializers: BTreeMap::new(),
             gradle_module_dirs: Vec::new(),
+            contracts: Vec::new(),
             swift_module_files: BTreeMap::new(),
             swift_module_symbols: BTreeMap::new(),
             scope_locals: BTreeSet::new(),
@@ -1122,6 +1127,9 @@ fn hits_import_binding(
         .and_then(|bindings| bindings.get(member))
         .is_some_and(|(file, _)| file == target_file)
 }
+
+mod contracts;
+pub use contracts::{contract_node_id, CONTRACT_NODE_PREFIX};
 
 mod value_types;
 

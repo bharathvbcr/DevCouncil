@@ -108,6 +108,7 @@ mod sveltetext;
 mod parse_repair;
 // Python-only facts (dynamic dispatch). Walks a parse tree; its one caller is
 // `treesitter::extract_treesitter`.
+pub mod contracts;
 #[cfg(feature = "parse")]
 mod pyfacts;
 pub mod pyproject;
@@ -136,6 +137,7 @@ use std::path::{Path, PathBuf};
 // frontend is compiled in, so `scan_tree` needs rayon in both shapes.
 use rayon::prelude::*;
 
+pub use contracts::{is_contract_artifact_path, ContractArtifact};
 pub use gomod::{
     collect_go_modules, collect_project_manifests, collect_project_manifests_cancellable,
     git_worktree_root, go_dirs_with_unindexed_files, is_resolution_input_name, owning_rust_crate,
