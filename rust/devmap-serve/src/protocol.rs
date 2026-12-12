@@ -253,6 +253,10 @@ fn default_budget() -> u32 {
     2_000
 }
 
+fn default_access_direction() -> String {
+    devmap_query::AccessDirection::Both.label().to_string()
+}
+
 fn default_depth() -> usize {
     3
 }
@@ -522,6 +526,21 @@ pub enum IpcCommand {
         /// The rung floor, which this composition accepts because `impact` and
         /// `deps` — the two queries it is — each accept one. Absent means no
         /// floor, which is what every caller predating it already sent.
+        #[serde(default)]
+        min_rung: Option<String>,
+    },
+    /// Bi-directional symbol access query (`targets`, `accessors`, `both`)
+    /// with optional access-mode filtering and explicit accounting.
+    Access {
+        target: String,
+        #[serde(default = "default_access_direction")]
+        direction: String,
+        #[serde(default)]
+        modes: Vec<String>,
+        #[serde(default = "default_budget")]
+        budget: u32,
+        #[serde(default)]
+        min_confidence: f32,
         #[serde(default)]
         min_rung: Option<String>,
     },
@@ -817,7 +836,8 @@ fn request_min_rung(command: &IpcCommand) -> Option<&str> {
         IpcCommand::Deps { min_rung, .. }
         | IpcCommand::Impact { min_rung, .. }
         | IpcCommand::Trace { min_rung, .. }
-        | IpcCommand::Neighbors { min_rung, .. } => min_rung.as_deref(),
+        | IpcCommand::Neighbors { min_rung, .. }
+        | IpcCommand::Access { min_rung, .. } => min_rung.as_deref(),
         _ => None,
     }
 }
@@ -1038,6 +1058,37 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => (target.as_str(), *budget, 1, Some(*min_confidence)),
+        IpcCommand::Access {
+            target,
+            direction,
+            modes,
+            budget,
+            min_confidence,
+            ..
+        } => {
+            if devmap_query::AccessDirection::parse(direction).is_none() {
+                return Err(format!(
+                    "unknown access direction {:?}; expected one of: targets, accessors, both",
+                    direction
+                ));
+            }
+            if modes.len() > devmap_query::AccessMode::ALL.len() {
+                return Err(format!(
+                    "access accepts at most {} modes, got {}",
+                    devmap_query::AccessMode::ALL.len(),
+                    modes.len()
+                ));
+            }
+            for mode in modes {
+                if devmap_query::AccessMode::parse(mode).is_none() {
+                    return Err(format!(
+                        "unknown access mode {:?}; expected one of: read, write, read_write, unrecorded",
+                        mode
+                    ));
+                }
+            }
+            (target.as_str(), *budget, 1, Some(*min_confidence))
+        }
         IpcCommand::Impact {
             target,
             budget,
@@ -1795,6 +1846,46 @@ pub(crate) fn dispatch_with_stacked(
             },
             parsed_min_rung(&min_rung),
         )?)?),
+        IpcCommand::Access {
+            target,
+            direction,
+            modes,
+            budget,
+            min_confidence,
+            min_rung,
+        } => {
+            let direction = devmap_query::AccessDirection::parse(&direction).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown access direction {:?}; expected one of: targets, accessors, both",
+                    direction
+                )
+            })?;
+            let parsed_modes = if modes.is_empty() {
+                None
+            } else {
+                let mut out = Vec::with_capacity(modes.len());
+                for mode in &modes {
+                    let parsed = devmap_query::AccessMode::parse(mode).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unknown access mode {:?}; expected one of: read, write, read_write, unrecorded",
+                            mode
+                        )
+                    })?;
+                    out.push(parsed);
+                }
+                Some(out)
+            };
+            Ok(serde_json::to_value(engine.accesses(
+                devmap_query::AccessQuery {
+                    target,
+                    direction,
+                    modes: parsed_modes,
+                    token_budget: budget,
+                    min_confidence,
+                    min_rung: parsed_min_rung(&min_rung),
+                },
+            )?)?)
+        }
         IpcCommand::Impact {
             target,
             budget,
