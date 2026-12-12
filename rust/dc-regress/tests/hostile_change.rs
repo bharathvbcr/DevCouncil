@@ -123,6 +123,7 @@ fn change(path: &str, ranges: Vec<ChangedRange>) -> ChangeSet {
             ranges,
         }],
         capped: false,
+        partial_coverage: None,
     }
 }
 
@@ -196,6 +197,7 @@ fn counting_the_widest_possible_range_does_not_overflow() {
             }],
         }],
         capped: false,
+        partial_coverage: None,
     };
     assert_eq!(set.touched_lines(), u64::from(u32::MAX) + 1);
 }
@@ -433,6 +435,7 @@ fn the_same_file_appearing_twice_accumulates_rather_than_duplicating() {
     let set = ChangeSet {
         files: vec![entry(vec![range(3, 3)]), entry(vec![range(4, 4)])],
         capped: false,
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &set, &head);
     assert_eq!(report.seeds.len(), 1, "one symbol, not two: {report:#?}");

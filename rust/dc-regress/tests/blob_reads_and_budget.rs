@@ -286,6 +286,7 @@ fn change_of(files: usize) -> ChangeSet {
             })
             .collect(),
         capped: false,
+        partial_coverage: None,
     }
 }
 

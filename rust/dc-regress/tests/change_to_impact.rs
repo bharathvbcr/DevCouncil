@@ -155,6 +155,7 @@ fn change_of(path: &str, ranges: &[(u32, u32)]) -> ChangeSet {
                 .collect(),
         }],
         capped: false,
+        partial_coverage: None,
     }
 }
 
@@ -349,6 +350,7 @@ fn a_pure_deletion_seeds_the_function_it_was_removed_from() {
             }],
         }],
         capped: false,
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     assert_eq!(report.seeds.len(), 1, "{report:#?}");
@@ -512,6 +514,7 @@ fn a_deleted_file_contributes_no_seeds_and_says_why() {
             ranges: Vec::new(),
         }],
         capped: false,
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     assert!(report.seeds.is_empty());
@@ -536,6 +539,7 @@ fn a_binary_file_contributes_no_seeds_and_says_why() {
             ranges: Vec::new(),
         }],
         capped: false,
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     let UnattributedReason::NoPostImageLines { ref status } = report.unattributed[0].reason else {
@@ -558,6 +562,7 @@ fn a_file_changed_without_any_lines_leaves_the_report_complete() {
             ranges: Vec::new(),
         }],
         capped: false,
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     assert!(report.seeds.is_empty());
