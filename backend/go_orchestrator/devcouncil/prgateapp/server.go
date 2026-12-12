@@ -2,6 +2,7 @@ package prgateapp
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
@@ -26,7 +28,7 @@ const (
 	DefaultRateLimitPerMinute = 30
 )
 
-// ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
+// ServerConfig configures the hosted DevCouncil PR Gate & Review GitHub App server.
 type ServerConfig struct {
 	WebhookSecret      string
 	GitHub             GitHubClient
@@ -36,9 +38,17 @@ type ServerConfig struct {
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
 	WorkerCount        int
+	FlexWorkerCount    int
 	QueueCapacity      int
 	JobTimeout         time.Duration
 	RateLimitPerMinute int
+
+	// Optional durable review service configuration (AWS Bedrock Batch + Flex).
+	ReviewStore       ReviewJobStore
+	ReviewRouter      ReviewRouter
+	ReviewSignerKeyID string
+	ReviewSignerKey   ed25519.PrivateKey
+	BatchPollInterval time.Duration
 }
 
 type prGateJob struct {
@@ -51,22 +61,27 @@ type prGateJob struct {
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
 // a bounded worker pool so webhook responses always beat GitHub's 10s timeout.
 type Server struct {
-	cfg        ServerConfig
-	deliveries *DeliveryCache
-	limiter    *KeyedRateLimiter
-	jobTimeout time.Duration
+	cfg               ServerConfig
+	deliveries        *DeliveryCache
+	limiter           *KeyedRateLimiter
+	jobTimeout        time.Duration
+	batchPollInterval time.Duration
 
-	mu       sync.RWMutex
-	closed   bool
-	jobs     chan prGateJob
-	wg       sync.WaitGroup
-	inFlight sync.WaitGroup
-	baseCtx  context.Context
-	cancel   context.CancelFunc
+	mu          sync.RWMutex
+	closed      bool
+	jobs        chan prGateJob
+	flexJobs    chan flexCommandJob
+	batchNotify chan struct{}
+	batchStop   chan struct{}
+	wg          sync.WaitGroup
+	inFlight    sync.WaitGroup
+	baseCtx     context.Context
+	cancel      context.CancelFunc
 }
 
-// NewServer constructs a Server and starts its bounded worker pool.
-// Call Shutdown(ctx) when stopping the server to drain in-flight jobs cleanly.
+// NewServer constructs a Server and starts its bounded worker pools (static
+// prgate workers, optional durable Bedrock batch coordinator, and interactive
+// flex slash-command workers). Call Shutdown(ctx) when stopping the server.
 func NewServer(cfg ServerConfig) *Server {
 	deliveries := cfg.Deliveries
 	if deliveries == nil {
@@ -84,6 +99,10 @@ func NewServer(cfg ServerConfig) *Server {
 	if workers <= 0 {
 		workers = DefaultWorkerCount
 	}
+	flexWorkers := cfg.FlexWorkerCount
+	if flexWorkers <= 0 {
+		flexWorkers = workers
+	}
 	queueCap := cfg.QueueCapacity
 	if queueCap <= 0 {
 		queueCap = DefaultQueueCapacity
@@ -92,20 +111,38 @@ func NewServer(cfg ServerConfig) *Server {
 	if jobTimeout <= 0 {
 		jobTimeout = DefaultJobTimeout
 	}
+	batchPoll := cfg.BatchPollInterval
+	if batchPoll <= 0 {
+		batchPoll = DefaultBatchPollInterval
+	}
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:        cfg,
-		deliveries: deliveries,
-		limiter:    limiter,
-		jobTimeout: jobTimeout,
-		jobs:       make(chan prGateJob, queueCap),
-		baseCtx:    baseCtx,
-		cancel:     cancel,
+		cfg:               cfg,
+		deliveries:        deliveries,
+		limiter:           limiter,
+		jobTimeout:        jobTimeout,
+		batchPollInterval: batchPoll,
+		jobs:              make(chan prGateJob, queueCap),
+		flexJobs:          make(chan flexCommandJob, queueCap),
+		batchNotify:       make(chan struct{}, 1),
+		batchStop:         make(chan struct{}),
+		baseCtx:           baseCtx,
+		cancel:            cancel,
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
 		go s.workerLoop()
+	}
+	if cfg.ReviewRouter != nil {
+		for i := 0; i < flexWorkers; i++ {
+			s.wg.Add(1)
+			go s.flexWorkerLoop()
+		}
+	}
+	if s.reviewEnabled() {
+		s.wg.Add(1)
+		go s.batchWorkerLoop()
 	}
 	return s
 }
@@ -133,6 +170,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if !s.closed {
 		s.closed = true
 		close(s.jobs)
+		close(s.flexJobs)
+		close(s.batchStop)
 	}
 	s.mu.Unlock()
 
@@ -205,15 +244,26 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	eventType := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
-	if eventType == "ping" {
+	switch eventType {
+	case "ping":
 		writeJSON(w, http.StatusOK, map[string]string{"status": "pong"})
 		return
-	}
-	if eventType != "pull_request" {
+	case "pull_request":
+		s.handlePullRequestEvent(w, body, deliveryID)
+		return
+	case "issue_comment":
+		s.handleIssueCommentEvent(w, body, deliveryID)
+		return
+	case "pull_request_review_comment":
+		s.handlePullRequestReviewCommentEvent(w, body, deliveryID)
+		return
+	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
 		return
 	}
+}
 
+func (s *Server) handlePullRequestEvent(w http.ResponseWriter, body []byte, deliveryID string) {
 	var ev PullRequestEvent
 	if err := json.Unmarshal(body, &ev); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
@@ -250,7 +300,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Replay check BEFORE consuming rate-limit budget or enqueueing.
-	if s.deliveries.SeenOrRecord(deliveryID) {
+	if s.seenOrRecordDelivery(deliveryID) {
 		w.Header().Set("X-DevCouncil-Duplicate", "true")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":      "duplicate_ignored",
@@ -264,20 +314,204 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	// deliveryID so a later redelivery is not permanently dropped (C4).
 	rateKey := fmt.Sprintf("%d:%s/%s", ev.Installation.ID, owner, repoName)
 	if !s.limiter.Allow(rateKey) {
-		s.deliveries.Remove(deliveryID)
+		s.removeDelivery(deliveryID)
 		w.Header().Set("Retry-After", "60")
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
 		return
 	}
 
-	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
+	// Enqueue fast static prgate Check Run onto bounded worker pool.
 	if !s.enqueue(prGateJob{
 		deliveryID: deliveryID,
 		event:      ev,
 		owner:      owner,
 		repoName:   repoName,
 	}) {
-		s.deliveries.Remove(deliveryID)
+		s.removeDelivery(deliveryID)
+		w.Header().Set("Retry-After", "30")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker_queue_full"})
+		return
+	}
+
+	// Independently supersede older commits and enqueue a durable Bedrock batch
+	// review job when the review service is configured.
+	var reviewJobID string
+	if s.reviewEnabled() {
+		prNum := ev.PullRequest.Number
+		if prNum == 0 {
+			prNum = ev.Number
+		}
+		if prNum > 0 {
+			_, _ = s.cfg.ReviewStore.SupersedeOlderJobs(owner, repoName, prNum, ev.PullRequest.Head.SHA)
+			if enqueued, err := s.cfg.ReviewStore.EnqueueJob(ReviewJob{
+				DeliveryID:     deliveryID,
+				Owner:          owner,
+				Repo:           repoName,
+				PullNumber:     prNum,
+				InstallationID: ev.Installation.ID,
+				RepositoryID:   ev.Repository.ID,
+				OwnerID:        ev.Repository.Owner.ID,
+				Private:        !ev.Repository.IsPublic(),
+				Visibility:     ev.Repository.NormalizedVisibility(),
+				BaseSHA:        ev.PullRequest.Base.SHA,
+				HeadSHA:        ev.PullRequest.Head.SHA,
+				Lane:           dc.PRReviewLaneBatch,
+				State:          JobStateQueued,
+			}); err == nil {
+				reviewJobID = enqueued.ID
+				s.notifyBatch()
+			}
+		}
+	}
+
+	resp := map[string]any{
+		"status":      "accepted",
+		"delivery_id": deliveryID,
+	}
+	if reviewJobID != "" {
+		resp["review_job_id"] = reviewJobID
+	}
+	writeJSON(w, http.StatusAccepted, resp)
+}
+
+func (s *Server) handleIssueCommentEvent(w http.ResponseWriter, body []byte, deliveryID string) {
+	var ev IssueCommentEvent
+	if err := json.Unmarshal(body, &ev); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+		return
+	}
+	if ev.Action != "created" || ev.Issue.PullRequest == nil || ev.Issue.Number <= 0 {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_comment"})
+		return
+	}
+	if ev.Comment.User.IsBot() {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_bot_comment"})
+		return
+	}
+	cmd, ok := ParseSlashCommand(ev.Comment.Body)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_comment"})
+		return
+	}
+	s.dispatchInteractiveCommand(w, deliveryID, ev.Repository, ev.Installation, ev.Issue.Number, "", "", ev.Comment, cmd)
+}
+
+func (s *Server) handlePullRequestReviewCommentEvent(w http.ResponseWriter, body []byte, deliveryID string) {
+	var ev PullRequestReviewCommentEvent
+	if err := json.Unmarshal(body, &ev); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+		return
+	}
+	if ev.Action != "created" || ev.PullRequest.Number <= 0 {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_comment"})
+		return
+	}
+	if ev.Comment.User.IsBot() {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_bot_comment"})
+		return
+	}
+	cmd, ok := ParseSlashCommand(ev.Comment.Body)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_comment"})
+		return
+	}
+	s.dispatchInteractiveCommand(w, deliveryID, ev.Repository, ev.Installation, ev.PullRequest.Number, ev.PullRequest.Base.SHA, ev.PullRequest.Head.SHA, ev.Comment, cmd)
+}
+
+func (s *Server) dispatchInteractiveCommand(
+	w http.ResponseWriter,
+	deliveryID string,
+	repo RepositoryBody,
+	install InstallationRef,
+	pullNumber int,
+	baseSHA, headSHA string,
+	comment CommentBody,
+	cmd SlashCommand,
+) {
+	owner, repoName, ok := splitOwnerRepo(repo.FullName)
+	if !ok {
+		owner = strings.TrimSpace(repo.Owner.Login)
+		repoName = strings.TrimSpace(repo.Name)
+	}
+	if owner == "" || repoName == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+		return
+	}
+	if install.ID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
+		return
+	}
+	if s.cfg.GitHub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github_client_unconfigured"})
+		return
+	}
+	if s.cfg.ReviewRouter == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "review_router_unconfigured"})
+		return
+	}
+
+	if s.seenOrRecordDelivery(deliveryID) {
+		w.Header().Set("X-DevCouncil-Duplicate", "true")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":      "duplicate_ignored",
+			"duplicate":   true,
+			"delivery_id": deliveryID,
+		})
+		return
+	}
+
+	rateKey := fmt.Sprintf("%d:%s/%s", install.ID, owner, repoName)
+	if !s.limiter.Allow(rateKey) {
+		s.removeDelivery(deliveryID)
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
+
+	jobID := newJobID()
+	if s.cfg.ReviewStore != nil {
+		if persisted, err := s.cfg.ReviewStore.EnqueueJob(ReviewJob{
+			ID:             jobID,
+			DeliveryID:     deliveryID,
+			Owner:          owner,
+			Repo:           repoName,
+			PullNumber:     pullNumber,
+			InstallationID: install.ID,
+			RepositoryID:   repo.ID,
+			OwnerID:        repo.Owner.ID,
+			Private:        !repo.IsPublic(),
+			Visibility:     repo.NormalizedVisibility(),
+			BaseSHA:        baseSHA,
+			HeadSHA:        headSHA,
+			Lane:           dc.PRReviewLaneFlex,
+			Command:        cmd.Name,
+			CommandArgs:    cmd.Args,
+			CommentBody:    comment.Body,
+			CommentID:      comment.ID,
+			State:          JobStateQueued,
+		}); err == nil {
+			jobID = persisted.ID
+		}
+	}
+
+	if !s.enqueueFlex(flexCommandJob{
+		jobID:          jobID,
+		deliveryID:     deliveryID,
+		owner:          owner,
+		repoName:       repoName,
+		pullNumber:     pullNumber,
+		installationID: install.ID,
+		repositoryID:   repo.ID,
+		ownerID:        repo.Owner.ID,
+		private:        !repo.IsPublic(),
+		visibility:     repo.NormalizedVisibility(),
+		baseSHA:        baseSHA,
+		headSHA:        headSHA,
+		command:        cmd,
+		commentBody:    comment.Body,
+		commentID:      comment.ID,
+	}) {
+		s.removeDelivery(deliveryID)
 		w.Header().Set("Retry-After", "30")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker_queue_full"})
 		return
@@ -285,8 +519,45 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":      "accepted",
+		"lane":        "flex",
+		"command":     cmd.Name,
 		"delivery_id": deliveryID,
+		"job_id":      jobID,
 	})
+}
+
+func (s *Server) seenOrRecordDelivery(deliveryID string) bool {
+	if s.cfg.ReviewStore != nil {
+		seen, err := s.cfg.ReviewStore.SeenOrRecordDelivery(deliveryID)
+		if err == nil {
+			return seen
+		}
+	}
+	return s.deliveries.SeenOrRecord(deliveryID)
+}
+
+func (s *Server) removeDelivery(deliveryID string) {
+	if s.cfg.ReviewStore != nil {
+		_ = s.cfg.ReviewStore.RemoveDelivery(deliveryID)
+		return
+	}
+	s.deliveries.Remove(deliveryID)
+}
+
+func (s *Server) enqueueFlex(job flexCommandJob) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return false
+	}
+	s.inFlight.Add(1)
+	select {
+	case s.flexJobs <- job:
+		return true
+	default:
+		s.inFlight.Done()
+		return false
+	}
 }
 
 func (s *Server) enqueue(job prGateJob) bool {
@@ -321,7 +592,7 @@ func (s *Server) processJob(job prGateJob) {
 	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
 	if err != nil {
 		// Transient GitHub auth failure: clear delivery ID so redelivery retries (C4).
-		s.deliveries.Remove(job.deliveryID)
+		s.removeDelivery(job.deliveryID)
 		return
 	}
 
@@ -349,7 +620,7 @@ func (s *Server) processJob(job prGateJob) {
 		}
 		if postErr != nil {
 			// Clear delivery ID on upstream GitHub failure so redelivery can retry (C4).
-			s.deliveries.Remove(job.deliveryID)
+			s.removeDelivery(job.deliveryID)
 		}
 	}
 

@@ -20,7 +20,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/modelrouter"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
 )
 
@@ -39,6 +41,16 @@ type appConfig struct {
 	workers            int
 	queueCapacity      int
 	rateLimitPerMinute int
+
+	// Optional durable review service & AWS Bedrock configuration.
+	reviewStoreDir       string
+	reviewSigningKeyFile string
+	bedrockRegion        string
+	bedrockS3Bucket      string
+	bedrockRoleARN       string
+	bedrockBatchModel    string
+	bedrockFlexModel     string
+	batchPollInterval    time.Duration
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -98,6 +110,44 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	var reviewStore prgateapp.ReviewJobStore
+	if dir := strings.TrimSpace(cfg.reviewStoreDir); dir != "" {
+		st, err := prgateapp.NewFileJobStore(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open review job store: %w", err)
+		}
+		reviewStore = st
+	}
+
+	var signerKeyID string
+	var signerPriv []byte
+	if keyPath := strings.TrimSpace(cfg.reviewSigningKeyFile); keyPath != "" {
+		kID, priv, err := dc.LoadSigningKey(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("load review signing key: %w", err)
+		}
+		signerKeyID = kID
+		signerPriv = priv
+	}
+
+	var reviewRouter prgateapp.ReviewRouter
+	if region := strings.TrimSpace(cfg.bedrockRegion); region != "" {
+		creds := modelrouter.AWSCredentials{
+			AccessKeyID:     strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID")),
+			SecretAccessKey: strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY")),
+			SessionToken:    strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN")),
+		}
+		reviewRouter = modelrouter.NewCoordinator(modelrouter.CoordinatorConfig{
+			S3:           &modelrouter.HTTPS3Client{Region: region, Credentials: creds},
+			BedrockBatch: &modelrouter.HTTPBedrockBatchClient{Region: region, Credentials: creds},
+			BedrockFlex:  &modelrouter.HTTPBedrockFlexClient{Region: region, Credentials: creds},
+			Bucket:       strings.TrimSpace(cfg.bedrockS3Bucket),
+			RoleARN:      strings.TrimSpace(cfg.bedrockRoleARN),
+			BatchModelID: strings.TrimSpace(cfg.bedrockBatchModel),
+			FlexModelID:  strings.TrimSpace(cfg.bedrockFlexModel),
+		})
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
@@ -108,6 +158,11 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		QueueCapacity:      cfg.queueCapacity,
 		JobTimeout:         cfg.gateTimeout,
 		RateLimitPerMinute: cfg.rateLimitPerMinute,
+		ReviewStore:        reviewStore,
+		ReviewRouter:       reviewRouter,
+		ReviewSignerKeyID:  signerKeyID,
+		ReviewSignerKey:    signerPriv,
+		BatchPollInterval:  cfg.batchPollInterval,
 	}), nil
 }
 
@@ -128,6 +183,14 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.StringVar(&cfg.reviewStoreDir, "review-store-dir", os.Getenv("DEVCOUNCIL_REVIEW_STORE_DIR"), "Optional directory for durable PR review job store")
+	fs.StringVar(&cfg.reviewSigningKeyFile, "review-signing-key-file", os.Getenv("DEVCOUNCIL_REVIEW_SIGNING_KEY_FILE"), "Optional path to mode-0600 Ed25519 signing key JSON for dc.PRReviewRecord")
+	fs.StringVar(&cfg.bedrockRegion, "bedrock-region", os.Getenv("DEVCOUNCIL_BEDROCK_REGION"), "Optional AWS region for Bedrock batch/flex review routing")
+	fs.StringVar(&cfg.bedrockS3Bucket, "bedrock-s3-bucket", os.Getenv("DEVCOUNCIL_BEDROCK_S3_BUCKET"), "S3 bucket for Bedrock batch manifests and outputs")
+	fs.StringVar(&cfg.bedrockRoleARN, "bedrock-role-arn", os.Getenv("DEVCOUNCIL_BEDROCK_ROLE_ARN"), "IAM role ARN for Bedrock batch inference jobs")
+	fs.StringVar(&cfg.bedrockBatchModel, "bedrock-batch-model", envOr("DEVCOUNCIL_BEDROCK_BATCH_MODEL", modelrouter.DefaultBatchModelID), "Bedrock model ID for asynchronous batch reviews")
+	fs.StringVar(&cfg.bedrockFlexModel, "bedrock-flex-model", envOr("DEVCOUNCIL_BEDROCK_FLEX_MODEL", modelrouter.DefaultFlexModelID), "Bedrock model ID for interactive slash-command flex reviews")
+	fs.DurationVar(&cfg.batchPollInterval, "batch-poll-interval", prgateapp.DefaultBatchPollInterval, "Poll interval for in-flight Bedrock batch jobs")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

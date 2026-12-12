@@ -260,3 +260,47 @@ func TestExecuteSecondaryJudgeVerificationNilEvaluatorFailsClosed(t *testing.T) 
 		t.Fatal("expected error when evaluator is nil, got nil")
 	}
 }
+
+func TestCreateSignedReviewRecordUsesDynamicReviewers(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp := &verify.SecondaryJudgeResponse{
+		AllPassed: true,
+		Summary:   "Verified by Bedrock batch personas",
+		Reviewers: []dc.ReviewerRun{
+			{
+				ID:      "bedrock-sec-1",
+				Persona: "security_auditor",
+				Model:   "anthropic.claude-3-7-sonnet-20250219-v1:0",
+				Status:  dc.ReviewerCompleted,
+			},
+			{
+				ID:      "bedrock-corr-2",
+				Persona: "correctness_reviewer",
+				Model:   "anthropic.claude-3-7-sonnet-20250219-v1:0",
+				Status:  dc.ReviewerCompleted,
+			},
+		},
+	}
+
+	record, err := verify.CreateSignedReviewRecord(
+		"TASK-202",
+		"AC-2",
+		"tree-sha256:def5678",
+		strings.Repeat("b", 64),
+		"docs/rubric.md",
+		[]byte("Rubric"),
+		"bedrock-signer",
+		priv,
+		resp,
+	)
+	if err != nil {
+		t.Fatalf("CreateSignedReviewRecord: %v", err)
+	}
+	if len(record.Reviewers) != 2 || record.Reviewers[0].ID != "bedrock-sec-1" || record.Reviewers[1].Persona != "correctness_reviewer" {
+		t.Fatalf("expected dynamic reviewers to be preserved, got %+v", record.Reviewers)
+	}
+}

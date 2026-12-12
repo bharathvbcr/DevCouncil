@@ -210,6 +210,39 @@ type SecondaryJudgeResponse struct {
 	AllPassed    bool                `json:"all_passed"`
 	Summary      string              `json:"summary"`
 	BlockingGaps []SecondaryJudgeGap `json:"blocking_gaps"`
+	// Reviewers records the actual independent reviewer runs executed by the
+	// caller or model router. When omitted, DefaultSecondaryReviewers is used.
+	Reviewers []dc.ReviewerRun `json:"reviewers,omitempty"`
+}
+
+// DefaultSecondaryReviewers returns the fallback reviewer metadata used only
+// when a caller does not supply explicit model-router reviewer runs.
+func DefaultSecondaryReviewers() []dc.ReviewerRun {
+	return []dc.ReviewerRun{
+		{
+			ID:      "judge-primary",
+			Persona: "forensic_auditor",
+			Model:   "configured-primary",
+			Status:  dc.ReviewerCompleted,
+		},
+		{
+			ID:      "judge-secondary",
+			Persona: "spec_validator",
+			Model:   "configured-secondary",
+			Status:  dc.ReviewerCompleted,
+		},
+	}
+}
+
+// ResolveReviewers returns a defensive copy of resp.Reviewers when provided,
+// falling back to DefaultSecondaryReviewers.
+func ResolveReviewers(resp *SecondaryJudgeResponse) []dc.ReviewerRun {
+	if resp != nil && len(resp.Reviewers) > 0 {
+		out := make([]dc.ReviewerRun, len(resp.Reviewers))
+		copy(out, resp.Reviewers)
+		return out
+	}
+	return DefaultSecondaryReviewers()
 }
 
 // SecondaryJudgeGap is one finding identified by the secondary judge model.
@@ -287,21 +320,8 @@ func CreateSignedReviewRecord(
 			Probe:  dc.IsolationPassed,
 			Detail: "CDATA XML isolated diff prompt with comment stripping",
 		},
-		Reviewers: []dc.ReviewerRun{
-			{
-				ID:      "judge-primary",
-				Persona: "forensic_auditor",
-				Model:   "gemini-2.5-pro",
-				Status:  dc.ReviewerCompleted,
-			},
-			{
-				ID:      "judge-secondary",
-				Persona: "spec_validator",
-				Model:   "gemini-2.5-flash",
-				Status:  dc.ReviewerCompleted,
-			},
-		},
-		Findings: findings,
+		Reviewers: ResolveReviewers(resp),
+		Findings:  findings,
 	}
 
 	if err := record.Sign(keyID, privKey); err != nil {

@@ -85,6 +85,93 @@ type InstallationRef struct {
 	ID int64 `json:"id"`
 }
 
+// CommentUser identifies the author of an issue or PR review comment.
+type CommentUser struct {
+	ID    int64  `json:"id"`
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+
+// IsBot reports whether the comment author is a GitHub App / bot account.
+func (u CommentUser) IsBot() bool {
+	t := strings.ToLower(strings.TrimSpace(u.Type))
+	login := strings.ToLower(strings.TrimSpace(u.Login))
+	return t == "bot" || strings.HasSuffix(login, "[bot]")
+}
+
+// CommentBody carries the comment ID, body text, and author.
+type CommentBody struct {
+	ID   int64       `json:"id"`
+	Body string      `json:"body"`
+	User CommentUser `json:"user"`
+	Path string      `json:"path,omitempty"`
+	Line int         `json:"line,omitempty"`
+}
+
+// IssuePullRequestRef is non-nil on `issue_comment` events targeting a PR.
+type IssuePullRequestRef struct {
+	URL string `json:"url"`
+}
+
+// IssueBody carries the subset of GitHub's issue object needed to identify a PR.
+type IssueBody struct {
+	Number      int                  `json:"number"`
+	State       string               `json:"state"`
+	PullRequest *IssuePullRequestRef `json:"pull_request,omitempty"`
+}
+
+// IssueCommentEvent is GitHub's `issue_comment` webhook payload.
+type IssueCommentEvent struct {
+	Action       string          `json:"action"`
+	Issue        IssueBody       `json:"issue"`
+	Comment      CommentBody     `json:"comment"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// PullRequestReviewCommentEvent is GitHub's `pull_request_review_comment`
+// webhook payload.
+type PullRequestReviewCommentEvent struct {
+	Action       string          `json:"action"`
+	PullRequest  PullRequestBody `json:"pull_request"`
+	Comment      CommentBody     `json:"comment"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// SlashCommand represents an interactive review command parsed from a PR comment.
+type SlashCommand struct {
+	Name string // "review" | "improve" | "ask"
+	Args string
+	Raw  string
+}
+
+// ParseSlashCommand extracts a supported interactive slash command (`/review`,
+// `/improve`, `/ask`) from a PR or review comment body.
+func ParseSlashCommand(body string) (SlashCommand, bool) {
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "/") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		cmd := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
+		switch cmd {
+		case "review", "improve", "ask":
+			args := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+			return SlashCommand{
+				Name: cmd,
+				Args: args,
+				Raw:  line,
+			}, true
+		}
+	}
+	return SlashCommand{}, false
+}
+
 // IsPublic reports whether the repository is unambiguously public.
 // Fail-closed: any repository marked `private: true` or with non-public
 // visibility (e.g. `private` or `internal`) returns false.

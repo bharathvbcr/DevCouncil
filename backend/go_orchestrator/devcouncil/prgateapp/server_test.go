@@ -73,6 +73,31 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	return &CheckRunResponse{ID: id}, nil
 }
 
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, _ PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	return &PullRequestReviewResponse{ID: 1, State: "COMMENTED"}, nil
+}
+
+func (f *fakeGitHub) UpsertStickyComment(_ context.Context, _, _, _ string, _ int, _, body string) (*IssueCommentResponse, error) {
+	return &IssueCommentResponse{ID: 1, Body: body}, nil
+}
+
+func (f *fakeGitHub) CreateIssueComment(_ context.Context, _, _, _ string, _ int, body string) (*IssueCommentResponse, error) {
+	return &IssueCommentResponse{ID: 1, Body: body}, nil
+}
+
+func (f *fakeGitHub) GetPullRequest(_ context.Context, _, _, _ string, pullNumber int) (*PullRequestDetails, error) {
+	return &PullRequestDetails{
+		Number: pullNumber,
+		State:  "open",
+		Base:   GitCommitRef{SHA: testBaseSHA},
+		Head:   GitCommitRef{SHA: testHeadSHA},
+	}, nil
+}
+
+func (f *fakeGitHub) GetPullRequestDiff(_ context.Context, _, _, _ string, _ int) (string, error) {
+	return "", nil
+}
+
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
