@@ -154,4 +154,10 @@ func TestDecodePRReviewRecordRejectsUnknownFields(t *testing.T) {
 	if _, err := DecodePRReviewRecord([]byte(injected)); err == nil {
 		t.Fatal("expected DecodePRReviewRecord to reject unknown fields")
 	}
+
+	// Append trailing JSON value.
+	trailing := string(raw) + `{}`
+	if _, err := DecodePRReviewRecord([]byte(trailing)); err == nil {
+		t.Fatal("expected DecodePRReviewRecord to reject trailing JSON data")
+	}
 }

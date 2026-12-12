@@ -148,6 +148,10 @@ func (c *BedrockClient) invokeConverse(ctx context.Context, decision RouteDecisi
 	if maxTokens <= 0 {
 		maxTokens = 2048
 	}
+	serviceTier := decision.ServiceTier
+	if serviceTier == "" || serviceTier == string(TierBatch) {
+		serviceTier = string(TierFlex)
+	}
 	bodyObj := converseRequest{
 		Messages: []converseMessage{
 			{
@@ -160,7 +164,7 @@ func (c *BedrockClient) invokeConverse(ctx context.Context, decision RouteDecisi
 			Temperature: req.Temperature,
 		},
 		ServiceTier: &converseServiceTier{
-			Type: decision.ServiceTier,
+			Type: serviceTier,
 		},
 	}
 	if strings.TrimSpace(req.SystemPrompt) != "" {

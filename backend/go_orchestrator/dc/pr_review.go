@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -66,7 +67,8 @@ func DecodePRReviewRecord(data []byte) (PRReviewRecord, error) {
 	if err := dec.Decode(&r); err != nil {
 		return PRReviewRecord{}, fmt.Errorf("pr review record: %w", err)
 	}
-	if dec.More() {
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return PRReviewRecord{}, fmt.Errorf("pr review record: trailing data after the object")
 	}
 	if err := r.Validate(); err != nil {

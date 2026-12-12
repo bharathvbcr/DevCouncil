@@ -51,6 +51,9 @@ type Client struct {
 	Timeout time.Duration
 	// Budget caps how much a query may return, in the binary's own units.
 	Budget int
+	// Env optionally overrides the subprocess environment. When nil, the
+	// subprocess inherits the current process environment.
+	Env []string
 	// maxOutput and maxStderr bound what one invocation may hand back, in
 	// bytes. They are fields rather than the constants they replaced so a test
 	// can drive the bound without generating megabytes to reach it; nothing
@@ -1245,6 +1248,9 @@ func (c *Client) invokeIn(ctx context.Context, dir string, timeout time.Duration
 	// See proc.ConfigureGroup: the deadline must reach the whole group.
 	proc.ConfigureGroup(cmd)
 	cmd.Dir = dir
+	if c.Env != nil {
+		cmd.Env = c.Env
+	}
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

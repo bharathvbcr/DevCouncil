@@ -65,13 +65,13 @@ func ParseValidRightLines(diff string) map[string]map[int]bool {
 		if !inHunk || currentPath == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+		if strings.HasPrefix(line, "+") {
 			valid[currentPath][rightLine] = true
 			rightLine++
 		} else if strings.HasPrefix(line, " ") {
 			valid[currentPath][rightLine] = true
 			rightLine++
-		} else if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
+		} else if strings.HasPrefix(line, "-") {
 			// Deleted line does not advance right-side line counter.
 		} else if strings.HasPrefix(line, "\\") {
 			// "\ No newline at end of file"

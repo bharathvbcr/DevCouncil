@@ -275,27 +275,23 @@ func (r *CLIRunner) RunWithContext(ctx context.Context, req RunRequest) (RunBund
 
 	// Extract bounded unified diff from the already-isolated checkout (no credentials).
 	diffOut, diffErr := gitRun(noAuthGitEnv, "diff", "--no-color", "--unified=3", req.BaseSHA, req.HeadSHA)
-	if diffErr == nil && len(diffOut) > maxCapturedDiffBytes {
+	if diffErr != nil {
+		return RunBundle{}, fmt.Errorf("extract unified diff: %w", diffErr)
+	}
+	if len(diffOut) > maxCapturedDiffBytes {
 		diffOut = diffOut[:maxCapturedDiffBytes]
 	}
 
 	// Optionally extract structured devmap.Blast call-graph context using the
-	// pinned external devmap binary (already verified outside repoDir).
+	// pinned external devmap binary (already verified outside repoDir) via the
+	// canonical devmap.Client boundary with the strict allowlisted environment.
 	var blast *devmap.Blast
 	if r.DevMapBin != "" {
-		blastCmd := exec.CommandContext(runCtx, r.DevMapBin, "blast", "--since", req.BaseSHA, "--json")
-		proc.ConfigureGroup(blastCmd)
-		blastCmd.WaitDelay = subprocessWaitDelay
-		blastCmd.Dir = repoDir
-		blastCmd.Env = baseEnv
-		var blastOut, blastErr bytes.Buffer
-		blastCmd.Stdout = &blastOut
-		blastCmd.Stderr = &blastErr
-		bErr, bTimedOut := proc.RunBounded(runCtx, blastCmd.Run)
-		if !bTimedOut && bErr == nil && blastOut.Len() > 0 {
-			if decoded, decErr := devmap.DecodeBlast(blastOut.Bytes()); decErr == nil {
-				blast = decoded
-			}
+		dmClient := devmap.New(r.DevMapBin, repoDir)
+		dmClient.Timeout = timeout
+		dmClient.Env = baseEnv
+		if decoded, bErr := dmClient.Blast(runCtx, req.BaseSHA); bErr == nil {
+			blast = decoded
 		}
 	}
 

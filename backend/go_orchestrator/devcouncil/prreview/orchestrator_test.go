@@ -217,3 +217,22 @@ func TestScrubOutcomeFailsClosedOnScrubberError(t *testing.T) {
 		t.Fatal("expected ScrubOutcome to fail closed when scrubber errors")
 	}
 }
+
+func TestParseValidRightLinesCountsAddedPlusPlusLines(t *testing.T) {
+	diff := `diff --git a/counter.cc b/counter.cc
+--- a/counter.cc
++++ b/counter.cc
+@@ -1,2 +1,4 @@
+ int i = 0;
++++i;
++return i;
+ // end
+`
+	valid := ParseValidRightLines(diff)
+	lines := valid["counter.cc"]
+	for _, want := range []int{1, 2, 3, 4} {
+		if !lines[want] {
+			t.Fatalf("expected line %d to be valid in %+v", want, lines)
+		}
+	}
+}

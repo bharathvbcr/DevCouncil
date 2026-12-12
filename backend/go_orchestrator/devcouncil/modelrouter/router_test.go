@@ -173,6 +173,30 @@ func TestBedrockClientDispatchesFlexAndBatchWithSigV4(t *testing.T) {
 		t.Fatalf("expected serviceTier.type=flex, got %+v", flexPayload["serviceTier"])
 	}
 
+	// 1b. Large automated PR without async batch S3 config -> Converse fallback uses valid serviceTier.type=flex.
+	fallbackResp, err := client.Invoke(context.Background(), InvokeRequest{
+		Route: RouteInput{
+			Trigger:   TriggerAutomatedPR,
+			DiffBytes: 8192,
+			Persona:   "architecture",
+		},
+		UserPrompt: "Review architecture without S3 batch config.",
+	})
+	if err != nil {
+		t.Fatalf("batch fallback Invoke: %v", err)
+	}
+	if fallbackResp.Tier != TierBatch {
+		t.Fatalf("expected TierBatch decision on fallback, got %+v", fallbackResp)
+	}
+	var fallbackPayload map[string]any
+	if err := json.Unmarshal(lastBody, &fallbackPayload); err != nil {
+		t.Fatalf("unmarshal fallback body: %v", err)
+	}
+	fallbackTierObj, _ := fallbackPayload["serviceTier"].(map[string]any)
+	if fallbackTierObj["type"] != "flex" {
+		t.Fatalf("expected Converse fallback serviceTier.type=flex, got %+v", fallbackPayload["serviceTier"])
+	}
+
 	// 2. Large automated PR with async batch S3 config -> POST /model-invocation-job.
 	client.Batch = BatchConfig{
 		ControlEndpoint: srv.URL,
