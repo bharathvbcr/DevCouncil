@@ -520,6 +520,7 @@ fn an_unknown_resolution_label_counts_as_a_confidence_mismatch() {
             edge_kind: "Calls".into(),
             confidence: 0.9,
             resolution: Some("NotARealKind".into()),
+            access_mode: None,
         })
         .is_err(),
         "an unknown label must not reconstruct as UniqueGlobal/SameFile"

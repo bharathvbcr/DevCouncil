@@ -54,8 +54,8 @@ use devmap_store::seed::{
     set_file_writable, sidecar, stage_seed_healing_wal, DonorCsr, SQLITE_SIDECARS, STORE_SIDECARS,
 };
 use devmap_store::{
-    CallersPage, DeadPage, FileEdges, GenerationEdges, SearchNarrowing, SearchPage, Store,
-    StoredEdge, StoredFile, StoredSymbol,
+    AccessModeCounts, CallersPage, DeadPage, FileEdges, GenerationEdges, SearchNarrowing,
+    SearchPage, Store, StoredEdge, StoredFile, StoredSymbol,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2552,25 +2552,19 @@ impl StackedStore {
             .iter()
             .filter(|e| e.source == symbol || e.target == symbol)
         {
-            if seen.insert((e.source.clone(), e.target.clone(), e.kind.clone())) {
+            if seen.insert((
+                e.source.clone(),
+                e.target.clone(),
+                e.kind.clone(),
+                e.access_mode.clone(),
+            )) {
                 out.push(e.clone());
             }
         }
 
-        let mut base_edges = self.base.callers_of(&[symbol.to_string()], "", 0.0)?;
-        let mut defining_files = BTreeSet::new();
-        for sym in self.base.search_symbols(symbol, 64)? {
-            if sym.name == symbol || sym.qualified_name == symbol {
-                defining_files.insert(sym.path);
-            }
-        }
-        for file_path in defining_files {
-            for edge in self.base.latest_edges_for_file(&file_path, 0.0)? {
-                if edge.source_symbol == symbol || edge.target_symbol == symbol {
-                    base_edges.push(edge);
-                }
-            }
-        }
+        let base_edges = self
+            .base
+            .edges_for_symbol_by_access_mode(symbol, None, 0.0)?;
 
         for edge in base_edges {
             let src_path = Path::new(&edge.source_file);
@@ -2587,16 +2581,51 @@ impl StackedStore {
                 edge.source_symbol.clone(),
                 edge.target_symbol.clone(),
                 edge.edge_kind.clone(),
+                edge.access_mode.clone(),
             )) {
                 out.push(OverlayEdge {
                     source: edge.source_symbol,
                     target: edge.target_symbol,
                     kind: edge.edge_kind,
                     confidence: (edge.confidence * 100.0).round().clamp(0.0, 100.0) as u8,
+                    access_mode: edge.access_mode,
                 });
             }
         }
         Ok(out)
+    }
+
+    /// Return edges touching `symbol` merged from `base.sqlite` (`generation_edges`)
+    /// and `delta.sqlite` (`delta_edges`) with dirty/tombstoned files masked by
+    /// `WorktreeOverlay`, optionally filtered by `access_mode`.
+    ///
+    /// Routes directly to SQLite and `DeltaStore` without touching `base.sqlite.csr`
+    /// or decompressing `file_payloads`.
+    pub fn edges_for_symbol_by_access_mode(
+        &self,
+        symbol: &str,
+        filter: Option<Option<&str>>,
+    ) -> Result<Vec<OverlayEdge>> {
+        let edges = self.edges_for_symbol(symbol)?;
+        Ok(match filter {
+            None => edges,
+            Some(expected) => edges
+                .into_iter()
+                .filter(|e| e.access_mode.as_deref() == expected)
+                .collect(),
+        })
+    }
+
+    /// Exact `read`, `write`, `read_write`, and `unrecorded` counts for edges
+    /// touching `symbol`, merging `base.sqlite` and `delta.sqlite` via
+    /// `WorktreeOverlay` without mutating `base.sqlite` or reading `base.sqlite.csr`.
+    pub fn access_mode_counts_for_symbol(&self, symbol: &str) -> Result<AccessModeCounts> {
+        let edges = self.edges_for_symbol(symbol)?;
+        let mut counts = AccessModeCounts::default();
+        for edge in &edges {
+            counts.record(edge.access_mode.as_deref());
+        }
+        Ok(counts)
     }
 
     pub fn latest_file(&self, rel_path: &str) -> Result<Option<StoredFile>> {
@@ -4015,6 +4044,7 @@ fn resolve_delta_stored_edges(
             edge_kind: format!("{:?}", edge.edge_kind),
             confidence: edge.confidence.persist_real() as f32,
             resolution: res_kind.map(|kind| kind.label().to_string()),
+            access_mode: edge.access_mode.map(|mode| mode.as_str().to_string()),
         });
     }
 
@@ -4135,6 +4165,7 @@ fn resolve_delta_stored_edges(
                             confidence: ResolutionKind::ImportScoped.confidence().persist_real()
                                 as f32,
                             resolution: Some(ResolutionKind::ImportScoped.label().to_string()),
+                            access_mode: None,
                         });
                         continue;
                     }
@@ -4256,6 +4287,7 @@ fn resolve_delta_stored_edges(
                     edge_kind: "Calls".to_string(),
                     confidence: ResolutionKind::ImportScoped.confidence().persist_real() as f32,
                     resolution: Some(ResolutionKind::ImportScoped.label().to_string()),
+                    access_mode: None,
                 });
             } else if candidates.len() == 1 && *base_exhaustive {
                 // `UniqueGlobal` claims no other symbol in the corpus carries the
@@ -4276,6 +4308,7 @@ fn resolve_delta_stored_edges(
                             confidence: ResolutionKind::UniqueGlobal.confidence().persist_real()
                                 as f32,
                             resolution: Some(ResolutionKind::UniqueGlobal.label().to_string()),
+                            access_mode: None,
                         });
                     }
                 }
@@ -4325,6 +4358,7 @@ fn resolve_delta_stored_edges(
                         edge_kind: "Imports".to_string(),
                         confidence: 1.0,
                         resolution: Some("ImportScoped".to_string()),
+                        access_mode: None,
                     });
                     break;
                 }
@@ -4350,7 +4384,8 @@ fn merge_generation_edges(
     cancel: &crate::cancel::Cancel,
 ) -> Result<GenerationEdges> {
     let mut merged: Vec<StoredEdge> = Vec::with_capacity(base_index.len() + 64);
-    let mut seen: HashSet<(String, String, String, String, String)> = HashSet::new();
+    let mut seen: HashSet<(String, String, String, String, String, Option<String>)> =
+        HashSet::new();
     let key_of = |edge: &StoredEdge| {
         (
             edge.source_file.clone(),
@@ -4358,6 +4393,7 @@ fn merge_generation_edges(
             edge.source_symbol.clone(),
             edge.target_symbol.clone(),
             edge.edge_kind.clone(),
+            edge.access_mode.clone(),
         )
     };
 
@@ -4555,6 +4591,7 @@ fn build_overlay_from_delta(
             target: edge.target_symbol,
             kind: edge.edge_kind,
             confidence: edge.confidence,
+            access_mode: edge.access_mode,
         });
     }
 
@@ -4573,13 +4610,14 @@ fn extract_delta_edges(rel_path: &str, extraction: &Extraction) -> Vec<DeltaEdge
             Some(recv) if !recv.is_empty() => format!("{recv}.{}", call.callee_name),
             _ => call.callee_name.clone(),
         };
-        if seen.insert((src.clone(), dst.clone(), "Calls")) {
+        if seen.insert((src.clone(), dst.clone(), "Calls", None)) {
             edges.push(DeltaEdgeRecord {
                 path: rel_path.to_string(),
                 source_symbol: src,
                 target_symbol: dst,
                 edge_kind: "Calls".to_string(),
                 confidence: 85,
+                access_mode: None,
             });
         }
     }
@@ -4589,6 +4627,7 @@ fn extract_delta_edges(rel_path: &str, extraction: &Extraction) -> Vec<DeltaEdge
                 rel_path.to_string(),
                 imp.module_specifier.clone(),
                 "Imports",
+                None,
             ))
         {
             edges.push(DeltaEdgeRecord {
@@ -4597,7 +4636,36 @@ fn extract_delta_edges(rel_path: &str, extraction: &Extraction) -> Vec<DeltaEdge
                 target_symbol: imp.module_specifier.clone(),
                 edge_kind: "Imports".to_string(),
                 confidence: 95,
+                access_mode: None,
             });
+        }
+    }
+    for reference in &extraction.references {
+        if let Some(mode) = reference.access_mode {
+            let src = reference
+                .enclosing_symbol
+                .clone()
+                .unwrap_or_else(|| rel_path.to_string());
+            let dst = match &reference.receiver_expr {
+                Some(recv) if !recv.is_empty() => format!("{recv}.{}", reference.name),
+                _ => reference.name.clone(),
+            };
+            let mode_str = mode.as_str().to_string();
+            if seen.insert((
+                src.clone(),
+                dst.clone(),
+                "References",
+                Some(mode_str.clone()),
+            )) {
+                edges.push(DeltaEdgeRecord {
+                    path: rel_path.to_string(),
+                    source_symbol: src,
+                    target_symbol: dst,
+                    edge_kind: "References".to_string(),
+                    confidence: 85,
+                    access_mode: Some(mode_str),
+                });
+            }
         }
     }
     edges
@@ -9690,6 +9758,7 @@ mod tests {
                         edge_kind: "Calls".to_string(),
                         confidence: 1.0,
                         resolution: Some("SameFile".to_string()),
+                        access_mode: None,
                     })
                     .collect();
                 let index = Arc::new(GenerationEdges::build(Arc::new(edges), None).unwrap());
@@ -10858,6 +10927,210 @@ mod tests {
                 .is_empty(),
             "ENOTDIR-removed base file must be tombstoned"
         );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn delta_overrides_base_access_modes_without_mutating_base_or_csr() {
+        use devmap_extract::model::{AccessMode, Confidence, EdgeKind};
+        use devmap_resolve::{ResolvedEdge, Resolver};
+        use devmap_store::{AccessModeCounts, DeltaEdgeRecord, DeltaStore, GenerationWriteOpts};
+
+        let root = temp_repo_dir("delta-access-mode-override");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let state_src = "COUNTER = 0\n";
+        let worker_src = "def touch():\n    return 1\n\ndef bump():\n    return 2\n";
+        let other_src = "def legacy():\n    return 3\n";
+        fs::write(anchor.join("src/state.py"), state_src).unwrap();
+        fs::write(anchor.join("src/worker.py"), worker_src).unwrap();
+        fs::write(anchor.join("src/other.py"), other_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+
+        // Build base generation with explicit `read` (worker.py) and `unrecorded` (other.py) edges.
+        let extractions = vec![
+            devmap_extract::extract_file("src/state.py", state_src),
+            devmap_extract::extract_file("src/worker.py", worker_src),
+            devmap_extract::extract_file("src/other.py", other_src),
+        ];
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let mut resolution = resolver.resolve_all(&extractions).unwrap();
+        resolution.edges.push(ResolvedEdge {
+            source_file: "src/worker.py".into(),
+            target_file: "src/state.py".into(),
+            source_symbol: "src/worker.py::touch".into(),
+            target_symbol: "src/state.py::COUNTER".into(),
+            edge_kind: EdgeKind::References,
+            confidence: Confidence::DETERMINISTIC,
+            resolution: None,
+            details: None,
+            evidence: None,
+            access_mode: Some(AccessMode::Read),
+        });
+        resolution.edges.push(ResolvedEdge {
+            source_file: "src/other.py".into(),
+            target_file: "src/state.py".into(),
+            source_symbol: "src/other.py::legacy".into(),
+            target_symbol: "src/state.py::COUNTER".into(),
+            edge_kind: EdgeKind::References,
+            confidence: Confidence::DETERMINISTIC,
+            resolution: None,
+            details: None,
+            evidence: None,
+            access_mode: None,
+        });
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let anchor_db = store_path(&anchor);
+        fs::create_dir_all(anchor_db.parent().unwrap()).unwrap();
+        let anchor_store = Store::open(&anchor_db).unwrap();
+        let anchor_canon = anchor.canonicalize().unwrap();
+        anchor_store.bind_repo_root(&anchor_canon).unwrap();
+        let _base_gen = anchor_store
+            .save_generation_with_metadata(
+                &extractions,
+                &resolution,
+                &analysis,
+                GenerationWriteOpts::default(),
+                &git_head(&anchor),
+            )
+            .unwrap();
+        // Ensure a CSR sidecar exists alongside devmap.sqlite so the lane gets base.sqlite.csr.
+        let _ = anchor_store.write_latest_csr_sidecar().unwrap();
+        drop(anchor_store);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let base_sqlite_path = stack_dir(&lane).join(BASE_SQLITE);
+        let base_csr_path = base_sqlite_path.with_extension("sqlite.csr");
+        let base_sqlite_before = fs::read(&base_sqlite_path).unwrap();
+        let base_csr_before = base_csr_path
+            .exists()
+            .then(|| fs::read(&base_csr_path).unwrap());
+
+        // Before delta edit: base reports 1 read + 2 unrecorded (src/other.py::legacy + src/state.py Contains).
+        let stacked_before = StackedStore::open(&lane).unwrap();
+        assert_eq!(
+            stacked_before
+                .access_mode_counts_for_symbol("src/state.py::COUNTER")
+                .unwrap(),
+            AccessModeCounts {
+                read: 1,
+                write: 0,
+                read_write: 0,
+                unrecorded: 2,
+            }
+        );
+        drop(stacked_before);
+
+        // Record an uncommitted edit to src/worker.py in delta.sqlite overriding `read` with `write` + `read_write`.
+        let delta_store = DeltaStore::open(stack_delta_path(&lane)).unwrap();
+        let edited_worker = devmap_extract::extract_file(
+            "src/worker.py",
+            "def touch():\n    return 10\n\ndef bump():\n    return 20\n",
+        );
+        delta_store
+            .upsert_extracted_file(
+                "src/worker.py",
+                "edited-worker-hash",
+                &edited_worker,
+                &[
+                    DeltaEdgeRecord {
+                        path: "src/worker.py".into(),
+                        source_symbol: "src/worker.py::touch".into(),
+                        target_symbol: "src/state.py::COUNTER".into(),
+                        edge_kind: "references".into(),
+                        confidence: 100,
+                        access_mode: Some("write".into()),
+                    },
+                    DeltaEdgeRecord {
+                        path: "src/worker.py".into(),
+                        source_symbol: "src/worker.py::bump".into(),
+                        target_symbol: "src/state.py::COUNTER".into(),
+                        edge_kind: "references".into(),
+                        confidence: 100,
+                        access_mode: Some("read_write".into()),
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+        drop(delta_store);
+
+        // Re-open StackedStore so WorktreeOverlay picks up delta.sqlite.
+        let stacked_after = StackedStore::open(&lane).unwrap();
+        assert!(
+            stacked_after
+                .edges_for_symbol_by_access_mode("src/state.py::COUNTER", Some(Some("read")))
+                .unwrap()
+                .is_empty(),
+            "overridden worker.py read edge must be shadowed by delta.sqlite"
+        );
+        let writes = stacked_after
+            .edges_for_symbol_by_access_mode("src/state.py::COUNTER", Some(Some("write")))
+            .unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].source, "src/worker.py::touch");
+        assert_eq!(writes[0].access_mode.as_deref(), Some("write"));
+
+        let read_writes = stacked_after
+            .edges_for_symbol_by_access_mode("src/state.py::COUNTER", Some(Some("read_write")))
+            .unwrap();
+        assert_eq!(read_writes.len(), 1);
+        assert_eq!(read_writes[0].source, "src/worker.py::bump");
+        assert_eq!(read_writes[0].access_mode.as_deref(), Some("read_write"));
+
+        let unrecorded = stacked_after
+            .edges_for_symbol_by_access_mode("src/state.py::COUNTER", Some(None))
+            .unwrap();
+        assert_eq!(unrecorded.len(), 2);
+        assert!(unrecorded
+            .iter()
+            .any(|e| e.source == "src/other.py::legacy" && e.access_mode.is_none()));
+
+        assert_eq!(
+            stacked_after
+                .access_mode_counts_for_symbol("src/state.py::COUNTER")
+                .unwrap(),
+            AccessModeCounts {
+                read: 0,
+                write: 1,
+                read_write: 1,
+                unrecorded: 2,
+            }
+        );
+
+        // Verify base.sqlite and base.sqlite.csr are untouched and valid.
+        assert_eq!(
+            stacked_after
+                .base_store()
+                .access_mode_counts_for_symbol("src/state.py::COUNTER", 0.0)
+                .unwrap(),
+            AccessModeCounts {
+                read: 1,
+                write: 0,
+                read_write: 0,
+                unrecorded: 2,
+            },
+            "base.sqlite must remain unmutated"
+        );
+        assert_eq!(
+            fs::read(&base_sqlite_path).unwrap(),
+            base_sqlite_before,
+            "base.sqlite bytes must not change"
+        );
+        if let Some(csr_before) = base_csr_before {
+            assert_eq!(
+                fs::read(&base_csr_path).unwrap(),
+                csr_before,
+                "base.sqlite.csr bytes must not change or be invalidated"
+            );
+        }
 
         let _ = remove_readonly_tree(&root);
     }

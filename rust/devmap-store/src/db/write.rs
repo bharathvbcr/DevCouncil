@@ -1676,7 +1676,8 @@ impl Store {
         {
             let mut stmt = tx.prepare(
                 "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                        target_symbol, edge_kind, confidence, resolution, candidate_total
+                        target_symbol, edge_kind, confidence, resolution, candidate_total,
+                        access_mode
                  FROM edge_rows WHERE valid_to IS NULL",
             )?;
             let mut rows = stmt.query([])?;
@@ -1708,6 +1709,9 @@ impl Store {
                         .get::<_, Option<String>>(7)?
                         .map(std::borrow::Cow::Owned),
                     candidate_total: row.get(8)?,
+                    access_mode: row
+                        .get::<_, Option<String>>(9)?
+                        .map(std::borrow::Cow::Owned),
                 };
                 let still_valid = claim_matching_candidate(
                     &edge_buckets,
@@ -1728,7 +1732,7 @@ impl Store {
             for edge_id in &close_edges {
                 close.execute(params![edge_id, gen_id])?;
             }
-            // `prepare_cached` so this 10-parameter INSERT is compiled once per
+            // `prepare_cached` so this 11-parameter INSERT is compiled once per
             // transaction rather than once per edge. It is the writer's
             // highest-frequency statement on a cold build — one execution per
             // resolved edge, 102,083 of them here — and on an incremental build
@@ -1736,8 +1740,8 @@ impl Store {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
                                         target_symbol, edge_kind, confidence, resolution,
-                                        candidate_total, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                                        candidate_total, access_mode, valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
             )?;
             // In emission order, and only the copies the live set did not
             // already supply: a tuple wanted three times and valid twice is
@@ -1759,6 +1763,7 @@ impl Store {
                     f64::from_bits(tuple.confidence),
                     tuple.resolution.as_deref(),
                     tuple.candidate_total,
+                    tuple.access_mode.as_deref(),
                     gen_id,
                 ])?;
             }

@@ -1259,6 +1259,37 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
 /// has the path's type and is held through the path's wrapper.
 pub const RUST_CLONE_OF: &str = ".clone()";
 
+/// Verified access semantics for a symbol reference or edge.
+///
+/// `Option<AccessMode>` keeps `None` (`unrecorded`) strictly distinct from
+/// `Some(AccessMode::Read)`: an unrecorded site never defaults to `Read`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl AccessMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "read_write",
+        }
+    }
+
+    pub fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            "read_write" => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedReference {
     pub name: String,
@@ -1287,6 +1318,10 @@ pub struct ExtractedReference {
     /// import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_expr: Option<String>,
+    /// Verified read/write access semantics when known. `None` means unrecorded
+    /// and is strictly distinct from `Some(AccessMode::Read)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
 }
 
 impl ExtractedReference {
@@ -3665,6 +3700,7 @@ mod go_interface_exemption_tests {
             enclosing_symbol: None,
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         };
 
         let mut extraction = base_extraction();

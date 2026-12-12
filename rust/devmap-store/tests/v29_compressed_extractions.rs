@@ -210,7 +210,24 @@ fn reduce_to_v28(db: &Path) {
         .unwrap();
     }
     conn.execute_batch(
-        "ALTER TABLE generations DROP COLUMN policy_rule_set;
+        "DROP VIEW generation_edges;
+         CREATE VIEW generation_edges AS
+         SELECT g.id            AS generation_id,
+                e.edge_id       AS ordinal,
+                e.source_file_id  AS source_file_id,
+                e.target_file_id  AS target_file_id,
+                e.source_symbol   AS source_symbol,
+                e.target_symbol   AS target_symbol,
+                e.edge_kind       AS edge_kind,
+                e.confidence      AS confidence,
+                e.resolution      AS resolution,
+                e.candidate_total AS candidate_total
+           FROM edge_rows e
+           JOIN generations g
+             ON g.id >= e.valid_from
+            AND (e.valid_to IS NULL OR g.id < e.valid_to);
+         ALTER TABLE edge_rows DROP COLUMN access_mode;
+         ALTER TABLE generations DROP COLUMN policy_rule_set;
          ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;
          UPDATE reader_compat SET min_reader_schema = 28;
          PRAGMA user_version = 28;",
@@ -221,7 +238,7 @@ fn reduce_to_v28(db: &Path) {
 #[test]
 fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
     let (dir, db) = written_store("frames");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 30);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 31);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert_eq!(
         one::<i64>(&db, "PRAGMA user_version"),

@@ -210,6 +210,8 @@ pub struct OverlayEdge {
     pub target: String,
     pub kind: String,
     pub confidence: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
 }
 
 /// Ephemeral overlay containing uncommitted worktree changes.
@@ -420,6 +422,7 @@ mod tests {
             target: "sym_b".to_string(),
             kind: "calls".to_string(),
             confidence: 95,
+            access_mode: None,
         });
         assert_eq!(overlay.delta_edges.len(), 1);
         assert_eq!(overlay.delta_edges[0].kind, "calls");

@@ -110,6 +110,7 @@ fn synthetic_edges(count: usize) -> Vec<ResolvedEdge> {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         })
         .collect()
 }
