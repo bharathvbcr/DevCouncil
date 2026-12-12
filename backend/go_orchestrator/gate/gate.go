@@ -270,19 +270,36 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		refusal.Decision.Reason = decision.Reason
 	}
 	if refusal.Refused {
-		// Returned without settling the command decision, so a grant scoped to
-		// the command is not consumed for a command that will not run — and so
-		// nothing on the command side can clear a refusal the file side made.
-		// The redirect verdict has already been through the file gate's own
-		// ledger and mode inside EvaluateWrite; if it still blocks after that,
-		// it is a refusal those seams declined to clear.
-		if refusal.FromTarget {
-			return refusal.Decision, nil
+		// Hard, unjudgeable, or rung-synthesised refusals win immediately
+		// without settling the command decision, so a grant scoped to the
+		// command is not consumed for a command that will not run — and so
+		// hard file/sibling rules always override soft command denials.
+		// Likewise, a soft target refusal that requires human authority
+		// (!AgentCanGrant) outranks a soft command refusal that an agent may
+		// self-grant (AgentCanGrant), so an agent-grantable command denial
+		// never hides a stricter file rule.
+		stricterFileAuthority := decision.Blocked() && decision.Severity != policy.Hard &&
+			g.AgentCanGrant(decision.Rule) && !g.AgentCanGrant(refusal.Decision.Rule)
+		if !refusal.FromTarget || refusal.Unjudgeable || refusal.Decision.Severity == policy.Hard || stricterFileAuthority {
+			if refusal.FromTarget {
+				return refusal.Decision, nil
+			}
+			// Synthesised by the rung itself, so nothing else has seen it. Recorded
+			// here or the run summary undercounts a denial this gate made — a
+			// fail-closed decision that Report() could not account for.
+			return g.record(refusal.Decision), nil
 		}
-		// Synthesised by the rung itself, so nothing else has seen it. Recorded
-		// here or the run summary undercounts a denial this gate made — a
-		// fail-closed decision that Report() could not account for.
-		return g.record(refusal.Decision), nil
+		// Soft target refusal (e.g. scope.operation, scope.unplanned): settle
+		// the command decision first so a blocked command rule (such as
+		// command.not_allowed) is surfaced before the soft file refusal. If
+		// the command decision was allowed, granted, or demoted, return the
+		// soft target refusal so a command grant or demotion never clears a
+		// file-side refusal.
+		settled := g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode)
+		if settled.Blocked() {
+			return settled, nil
+		}
+		return refusal.Decision, nil
 	}
 	// The redirects were judged and passed. A refusal that remains is only
 	// "the gate could not read this", and the marker is what lets a host tell
@@ -384,6 +401,9 @@ type RedirectRefusal struct {
 // scope bound there is no fence, and such a command is left to the rest of the
 // ladder as before. The refusal reuses command.substitution, the rung's word
 // for a write it cannot judge, so no new rule enters the contract.
+//
+// Deprecated: Use EvaluateRedirectsOpsInRoot, which preserves the caller root,
+// file operation (dc.OpDelete vs dc.OpWrite), and sibling worktree evaluation.
 func EvaluateRedirects(command, taskID string, scopeBound bool, evalWrite WriteEvaluator) (RedirectRefusal, error) {
 	return EvaluateRedirectsOps(command, taskID, scopeBound, func(target string, _ dc.Operation) (policy.Decision, error) {
 		return evalWrite(target)
@@ -393,6 +413,9 @@ func EvaluateRedirects(command, taskID string, scopeBound bool, evalWrite WriteE
 // EvaluateRedirectsOps is EvaluateRedirects for an evaluator that judges
 // removals as the deletes they are. A file planned for modification is not a
 // file the task may delete, and `rm` of it was judged as a write and allowed.
+//
+// Deprecated: Use EvaluateRedirectsOpsInRoot, which preserves the caller root
+// and sibling worktree evaluation.
 func EvaluateRedirectsOps(command, taskID string, scopeBound bool, evalWrite OperationEvaluator) (RedirectRefusal, error) {
 	return EvaluateRedirectsOpsInRoot(command, "", taskID, scopeBound, evalWrite, nil)
 }
