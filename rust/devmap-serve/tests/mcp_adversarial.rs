@@ -406,6 +406,10 @@ async fn every_published_default_is_the_default_that_is_applied() {
             "devmap_workspace_search" => json!({"repo_path": app, "query": "shared_helper"}),
             "devmap_workspace_links" => json!({"repo_path": app}),
             "devmap_federate_impact" => json!({"repo_path": app, "symbol": "shared_helper"}),
+            // Diffs two git refs, and this in-memory corpus has no checkout, so
+            // both arms refuse alike — the same plain statement as for the
+            // git-joined pair above.
+            "devmap_semantic_conflicts" => json!({"target_a": "main", "target_b": "HEAD"}),
             other => panic!("tool {other} has no fixture in this gate"),
         };
 
