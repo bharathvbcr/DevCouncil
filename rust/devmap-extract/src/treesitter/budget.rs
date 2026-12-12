@@ -29,6 +29,9 @@ thread_local! {
     /// Swift member references refused in this file because the grammar read
     /// them off a bare `as?`/`as!` cast. See [`note_swift_bare_cast_member`].
     pub(super) static SWIFT_BARE_CAST_MEMBERS: Cell<usize> = const { Cell::new(0) };
+    /// Priority-language access sites in this file that could not be safely
+    /// classified. See [`note_unrecorded_access_site`].
+    pub(super) static UNRECORDED_ACCESS_SITES: Cell<u32> = const { Cell::new(0) };
     /// Byte ranges of statements the Kotlin loss detector charged, which the
     /// walks that derive per-scope tables leave out. See [`set_charged_regions`].
     pub(super) static CHARGED_REGIONS: RefCell<Vec<(usize, usize)>> =
@@ -65,6 +68,8 @@ pub(super) struct BudgetGuard {
     /// The Swift refusal counts of the extraction this one runs inside: its
     /// unspelled-operator calls and its bare-cast members.
     outer_swift_refusals: (usize, usize),
+    /// The unrecorded access-site count of the extraction this one runs inside.
+    outer_unrecorded_access_sites: u32,
 }
 
 impl BudgetGuard {
@@ -81,10 +86,12 @@ impl BudgetGuard {
             SWIFT_UNSPELLED_OPERATORS.with(|count| count.replace(0)),
             SWIFT_BARE_CAST_MEMBERS.with(|count| count.replace(0)),
         );
+        let outer_unrecorded_access_sites = UNRECORDED_ACCESS_SITES.with(|count| count.replace(0));
         BudgetGuard {
             outer,
             outer_regions,
             outer_swift_refusals,
+            outer_unrecorded_access_sites,
         }
     }
 }
@@ -97,6 +104,7 @@ impl Drop for BudgetGuard {
         });
         SWIFT_UNSPELLED_OPERATORS.with(|count| count.set(self.outer_swift_refusals.0));
         SWIFT_BARE_CAST_MEMBERS.with(|count| count.set(self.outer_swift_refusals.1));
+        UNRECORDED_ACCESS_SITES.with(|count| count.set(self.outer_unrecorded_access_sites));
         // Retain the incomplete-walk signal until the next extraction arms
         // its budget. The publication gate must not lose a helper's refusal.
     }
@@ -317,6 +325,27 @@ pub(super) fn take_swift_bare_cast_member_notes() -> Vec<String> {
     vec![format!(
         "swift: refused {count} member reference(s) the grammar read off a bare cast"
     )]
+}
+
+/// Record that the priority-language access classifier encountered an access
+/// site it could not safely classify (e.g. a dynamic computed key on a write
+/// target, an unsupported destructuring target, a syntax-error region, or a
+/// deadline-truncated walk).
+pub(crate) fn note_unrecorded_access_site() {
+    UNRECORDED_ACCESS_SITES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// Drain the per-file count of unrecorded access sites.
+pub(super) fn take_unrecorded_access_site_count() -> u32 {
+    UNRECORDED_ACCESS_SITES.with(|count| count.replace(0))
+}
+
+/// Format the per-file diagnostic note for unrecorded access sites, mirroring
+/// [`take_swift_bare_cast_member_notes`].
+pub(super) fn format_unrecorded_access_site_note(lang: &str, count: u32) -> Option<String> {
+    (count > 0).then(|| {
+        format!("{lang}: {count} access site(s) could not be classified and were left unrecorded")
+    })
 }
 
 /// Drop the per-scope local-name cache between files.

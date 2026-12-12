@@ -655,6 +655,14 @@ fn extract_notebook_with_parser(
         extraction.routes.extend(parsed.routes);
         extraction.wiring.extend(parsed.wiring);
         extraction.diagnostics.extend(parsed.diagnostics);
+        if let Some(cell_unrecorded) = parsed.unrecorded_access_sites {
+            extraction.unrecorded_access_sites = Some(
+                extraction
+                    .unrecorded_access_sites
+                    .unwrap_or(0)
+                    .saturating_add(cell_unrecorded),
+            );
+        }
         extraction.scope_locals.extend(parsed.scope_locals);
         extraction.local_bindings.extend(parsed.local_bindings);
         extraction.literals.extend(parsed.literals);

@@ -4342,3 +4342,390 @@ fn the_walk_deadline_is_armed_again_after_a_kotlin_recovery() {
         "the deadline must be armed when the outer file finishes"
     );
 }
+
+fn name_accesses(extraction: &Extraction, name: &str) -> Vec<(Option<String>, Option<AccessMode>)> {
+    extraction
+        .references
+        .iter()
+        .filter(|r| r.kind == ReferenceKind::Name && r.name == name)
+        .map(|r| (r.receiver_expr.clone(), r.access_mode))
+        .collect()
+}
+
+#[test]
+fn rust_access_classifier_covers_fields_compound_destructuring_and_mut_borrows() {
+    let source = r#"
+static mut COUNTER: i32 = 0;
+static mut A: i32 = 0;
+static mut B: i32 = 0;
+
+struct State {
+    count: i32,
+}
+
+fn update(s: &mut State, count: i32) -> i32 {
+    let mut local = 0;
+    local = 1;
+    s.count = count;
+    s.count += 2;
+    let r = &mut s.count;
+    let imm = &s.count;
+    unsafe {
+        COUNTER = 1;
+        COUNTER += 3;
+        let _m = &mut COUNTER;
+        (A, B) = (1, 2);
+        COUNTER + *r + *imm + local
+    }
+}
+"#;
+    let ex = extract_treesitter("lib.rs", "rust", source);
+    assert_eq!(
+        ex.unrecorded_access_sites,
+        Some(0),
+        "clean Rust file with no dynamic keys should record Some(0): {:?}",
+        ex.diagnostics
+    );
+    assert_eq!(
+        name_accesses(&ex, "count"),
+        vec![
+            (Some("s".to_string()), Some(AccessMode::Write)),
+            (Some("s".to_string()), Some(AccessMode::ReadWrite)),
+            (Some("s".to_string()), Some(AccessMode::ReadWrite)),
+            (Some("s".to_string()), Some(AccessMode::Read)),
+        ],
+        "s.count writes, compound updates, &mut borrows, and & reads must be classified even when parameter `count` shares the name"
+    );
+    assert_eq!(
+        name_accesses(&ex, "COUNTER"),
+        vec![
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::Read)),
+        ],
+        "module static COUNTER must emit write, compound, &mut borrow, and subsequent read without local shadowing"
+    );
+    assert_eq!(
+        name_accesses(&ex, "A"),
+        vec![(None, Some(AccessMode::Write))],
+        "tuple destructuring assignment target A must be classified as Write"
+    );
+    assert_eq!(
+        name_accesses(&ex, "B"),
+        vec![(None, Some(AccessMode::Write))],
+        "tuple destructuring assignment target B must be classified as Write"
+    );
+    assert!(
+        name_accesses(&ex, "local").is_empty(),
+        "pure let-declared local variable must stay shadowed"
+    );
+}
+
+#[test]
+fn go_access_classifier_covers_fields_compound_inc_dec_destructuring_and_globals() {
+    let source = r#"
+package p
+
+var counter = 0
+var a, b int
+
+type State struct {
+    Count int
+}
+
+func update(s *State, Count int) int {
+    local := 1
+    local = 2
+    s.Count = Count
+    s.Count += 3
+    s.Count++
+    s.Count--
+    counter = 10
+    counter += 5
+    counter++
+    counter--
+    a, b = 1, 2
+    return counter + s.Count + local
+}
+"#;
+    let ex = extract_treesitter("state.go", "go", source);
+    assert_eq!(
+        ex.unrecorded_access_sites,
+        Some(0),
+        "clean Go file should record Some(0): {:?}",
+        ex.diagnostics
+    );
+    assert_eq!(
+        name_accesses(&ex, "Count"),
+        vec![
+            (Some("s".to_string()), Some(AccessMode::Write)),
+            (Some("s".to_string()), Some(AccessMode::ReadWrite)),
+            (Some("s".to_string()), Some(AccessMode::ReadWrite)),
+            (Some("s".to_string()), Some(AccessMode::ReadWrite)),
+            (Some("s".to_string()), Some(AccessMode::Read)),
+        ],
+        "s.Count field write, +=, ++, --, and read must be classified"
+    );
+    assert_eq!(
+        name_accesses(&ex, "counter"),
+        vec![
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::Read)),
+        ],
+        "package global counter must emit write, +=, ++, --, and read without local shadowing"
+    );
+    assert_eq!(
+        name_accesses(&ex, "a"),
+        vec![(None, Some(AccessMode::Write))]
+    );
+    assert_eq!(
+        name_accesses(&ex, "b"),
+        vec![(None, Some(AccessMode::Write))]
+    );
+    assert!(
+        name_accesses(&ex, "local").is_empty(),
+        "short_var_declaration local must stay suppressed and shadowed"
+    );
+}
+
+#[test]
+fn typescript_and_tsx_access_classifier_covers_fields_updates_destructuring_and_globals() {
+    let ts_source = r#"
+let counter = 0;
+let first = 0;
+let second = 0;
+
+function update(obj: { count: number; first: number; second: number }, count: number, arr: number[]) {
+    const local = 1;
+    obj.count = count;
+    obj.count += 2;
+    obj.count++;
+    --obj.count;
+    counter = 1;
+    counter += 2;
+    counter++;
+    ({ first, second } = obj);
+    [first, second] = arr;
+    return counter + obj.count + first + second + local;
+}
+"#;
+    let ts = extract_treesitter("state.ts", "typescript", ts_source);
+    assert_eq!(
+        ts.unrecorded_access_sites,
+        Some(0),
+        "clean TS file should record Some(0): {:?}",
+        ts.diagnostics
+    );
+    assert_eq!(
+        name_accesses(&ts, "count"),
+        vec![
+            (Some("obj".to_string()), Some(AccessMode::Write)),
+            (Some("obj".to_string()), Some(AccessMode::ReadWrite)),
+            (Some("obj".to_string()), Some(AccessMode::ReadWrite)),
+            (Some("obj".to_string()), Some(AccessMode::ReadWrite)),
+            (Some("obj".to_string()), Some(AccessMode::Read)),
+        ]
+    );
+    assert_eq!(
+        name_accesses(&ts, "counter"),
+        vec![
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::Read)),
+        ],
+        "module-level TS variable must emit writes and subsequent reads without local shadowing"
+    );
+    assert_eq!(
+        name_accesses(&ts, "first"),
+        vec![
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::Read)),
+        ],
+        "object and array destructuring targets must be classified as Write"
+    );
+    assert_eq!(
+        name_accesses(&ts, "second"),
+        vec![
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::Read)),
+        ]
+    );
+    assert!(
+        name_accesses(&ts, "local").is_empty(),
+        "const-declared local must stay suppressed"
+    );
+
+    let tsx_source = r#"
+let clicks = 0;
+export function Counter({ step }: { step: number }) {
+    clicks += step;
+    clicks++;
+    return <div>{clicks}</div>;
+}
+"#;
+    let tsx = extract_treesitter("Counter.tsx", "tsx", tsx_source);
+    assert_eq!(tsx.unrecorded_access_sites, Some(0));
+    assert_eq!(
+        name_accesses(&tsx, "clicks"),
+        vec![
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::Read)),
+        ]
+    );
+}
+
+#[test]
+fn python_access_classifier_honors_global_nonlocal_fields_and_destructuring() {
+    let source = r#"
+COUNTER = 0
+A = 0
+B = 0
+
+class Box:
+    def update(self, count):
+        local_tmp = 1
+        self.count = count
+        self.count += 2
+        return self.count + local_tmp
+
+def mutate_global():
+    global COUNTER, A, B
+    COUNTER = 1
+    COUNTER += 2
+    A, B = 3, 4
+    return COUNTER + A + B
+
+def outer():
+    total = 0
+    def inner():
+        nonlocal total
+        total += 1
+        return total
+    return inner
+"#;
+    let py = extract_treesitter("state.py", "python", source);
+    assert_eq!(
+        py.unrecorded_access_sites,
+        Some(0),
+        "clean Python file should record Some(0): {:?}",
+        py.diagnostics
+    );
+    let self_count: Vec<_> = name_accesses(&py, "count")
+        .into_iter()
+        .filter(|(recv, _)| recv.as_deref() == Some("self"))
+        .collect();
+    assert_eq!(
+        self_count,
+        vec![
+            (Some("self".to_string()), Some(AccessMode::Write)),
+            (Some("self".to_string()), Some(AccessMode::ReadWrite)),
+            (Some("self".to_string()), Some(AccessMode::Read)),
+        ],
+        "self.count write, +=, and read must be classified even when parameter `count` shares the name"
+    );
+    assert_eq!(
+        name_accesses(&py, "COUNTER"),
+        vec![
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::Read)),
+        ],
+        "Python global statement must prevent local shadowing so both write and later read are emitted"
+    );
+    assert_eq!(
+        name_accesses(&py, "A"),
+        vec![
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::Read)),
+        ]
+    );
+    assert_eq!(
+        name_accesses(&py, "B"),
+        vec![
+            (None, Some(AccessMode::Write)),
+            (None, Some(AccessMode::Read)),
+        ]
+    );
+    assert_eq!(
+        name_accesses(&py, "total"),
+        vec![
+            (None, Some(AccessMode::ReadWrite)),
+            (None, Some(AccessMode::Read)),
+        ],
+        "Python nonlocal statement must prevent local shadowing so both write and read are emitted"
+    );
+    assert!(
+        name_accesses(&py, "local_tmp").is_empty(),
+        "ordinary Python local assignment must stay shadowed"
+    );
+}
+
+#[test]
+fn unrecorded_access_sites_are_counted_and_non_priority_languages_stay_none() {
+    // Dynamic computed key writes across priority languages increment
+    // `unrecorded_access_sites` and emit a diagnostic note on Clean parses.
+    let ts = extract_treesitter(
+        "dyn.ts",
+        "typescript",
+        "function f(obj: Record<string, number>, key: string) {\n  obj[key] = 1;\n  obj[key] += 2;\n  obj[key]++;\n}\n",
+    );
+    assert_eq!(ts.unrecorded_access_sites, Some(3));
+    assert!(
+        ts.diagnostics
+            .iter()
+            .any(|d| d.contains("typescript: 3 access site(s)")),
+        "expected diagnostic note for unrecorded TS sites: {:?}",
+        ts.diagnostics
+    );
+
+    let py = extract_treesitter(
+        "dyn.py",
+        "python",
+        "def f(d, k):\n    d[k] = 1\n    d[k] += 2\n",
+    );
+    assert_eq!(py.unrecorded_access_sites, Some(2));
+    assert!(
+        py.diagnostics
+            .iter()
+            .any(|d| d.contains("python: 2 access site(s)")),
+        "expected diagnostic note for unrecorded Python sites: {:?}",
+        py.diagnostics
+    );
+
+    // Syntax ERROR-enclosed reference keeps `access_mode: None` (never coerced
+    // to `Read`) and increments `unrecorded_access_sites`.
+    let broken = extract_treesitter("broken.py", "python", "def ((( invalid\n");
+    assert!(
+        broken.unrecorded_access_sites.unwrap_or(0) >= 1,
+        "syntax-error access site must increment unrecorded_access_sites"
+    );
+    assert!(
+        broken
+            .references
+            .iter()
+            .any(|r| r.name == "invalid" && r.access_mode.is_none()),
+        "unclassified reference must keep access_mode: None, never Read: {:?}",
+        broken.references
+    );
+
+    // Non-priority language (C) keeps `unrecorded_access_sites: None`,
+    // `access_mode: None`, and existing `is_defining_name` suppression.
+    let c = extract_treesitter(
+        "counter.c",
+        "c",
+        "int counter = 0;\nint bump(void) { counter = 1; return counter; }\n",
+    );
+    assert_eq!(c.unrecorded_access_sites, None);
+    assert!(
+        c.references.iter().all(|r| r.access_mode.is_none()),
+        "non-priority languages must leave access_mode as None"
+    );
+}

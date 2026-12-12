@@ -1259,6 +1259,19 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
 /// has the path's type and is held through the path's wrapper.
 pub const RUST_CLONE_OF: &str = ".clone()";
 
+/// Verified access semantics for a priority-language value-position reference.
+///
+/// `None` on [`ExtractedReference::access_mode`] means unrecorded or
+/// unclassified (legacy payload, non-priority language, or an unsupported /
+/// deadline-truncated site) and must never be coerced to [`Self::Read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedReference {
     pub name: String,
@@ -1287,6 +1300,11 @@ pub struct ExtractedReference {
     /// import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_expr: Option<String>,
+    /// Verified read, write, or read-write access mode for priority languages
+    /// (`rust`, `go`, `typescript`, `tsx`, `python`), or `None` when
+    /// unclassified or unrecorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
 }
 
 impl ExtractedReference {
@@ -2418,6 +2436,15 @@ pub struct Extraction {
     /// assume the file has zero `using` directives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csharp_using_extracted: bool,
+    /// Number of priority-language access sites in this file that could not be
+    /// safely classified (e.g. dynamic computed keys, unsupported destructuring
+    /// targets, syntax error regions, or deadline-truncated walks).
+    ///
+    /// `Some(0)` means the access classifier ran and dropped zero sites;
+    /// `None` means the file was not access-classified (non-priority language,
+    /// unparsed/fallback payload, or a legacy serialized payload).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrecorded_access_sites: Option<u32>,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -3665,6 +3692,7 @@ mod go_interface_exemption_tests {
             enclosing_symbol: None,
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         };
 
         let mut extraction = base_extraction();
@@ -3742,5 +3770,72 @@ mod go_interface_exemption_tests {
             }),
             "call-kind references without a binding are still dropped"
         );
+    }
+
+    #[test]
+    fn legacy_extraction_and_reference_json_default_access_fields_to_none() {
+        let legacy_ref_json = r#"{
+            "name": "counter",
+            "kind": "Name",
+            "span": { "start_byte": 0, "end_byte": 7 }
+        }"#;
+        let legacy_ref: ExtractedReference =
+            serde_json::from_str(legacy_ref_json).expect("legacy reference deserializes");
+        assert_eq!(
+            legacy_ref.access_mode, None,
+            "absent access_mode must deserialize to None and never coerce to Read"
+        );
+        let reserialized = serde_json::to_string(&legacy_ref).unwrap();
+        assert!(
+            !reserialized.contains("access_mode"),
+            "None access_mode must be omitted from JSON: {reserialized}"
+        );
+
+        for (mode, expected) in [
+            (AccessMode::Read, "\"read\""),
+            (AccessMode::Write, "\"write\""),
+            (AccessMode::ReadWrite, "\"read_write\""),
+        ] {
+            let mut r = legacy_ref.clone();
+            r.access_mode = Some(mode);
+            let json = serde_json::to_string(&r).unwrap();
+            assert!(
+                json.contains(&format!("\"access_mode\":{expected}")),
+                "expected snake_case access_mode {expected} in {json}"
+            );
+            let round_trip: ExtractedReference = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_trip.access_mode, Some(mode));
+        }
+
+        let legacy_extraction_json = r#"{
+            "file_path": "legacy.py",
+            "language": "python",
+            "content_hash": 42,
+            "parse_outcome": "Clean",
+            "symbols": [],
+            "imports": [],
+            "calls": []
+        }"#;
+        let legacy_extraction: Extraction =
+            serde_json::from_str(legacy_extraction_json).expect("legacy extraction deserializes");
+        assert_eq!(
+            legacy_extraction.unrecorded_access_sites, None,
+            "legacy Extraction JSON without unrecorded_access_sites must deserialize to None"
+        );
+        let legacy_json = serde_json::to_string(&legacy_extraction).unwrap();
+        assert!(
+            !legacy_json.contains("unrecorded_access_sites"),
+            "None unrecorded_access_sites must be omitted from JSON"
+        );
+
+        let mut classified = legacy_extraction;
+        classified.unrecorded_access_sites = Some(0);
+        let classified_json = serde_json::to_string(&classified).unwrap();
+        assert!(
+            classified_json.contains("\"unrecorded_access_sites\":0"),
+            "Some(0) must serialize explicitly to distinguish classified from legacy"
+        );
+        let classified_round_trip: Extraction = serde_json::from_str(&classified_json).unwrap();
+        assert_eq!(classified_round_trip.unrecorded_access_sites, Some(0));
     }
 }
