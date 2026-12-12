@@ -101,7 +101,7 @@ func use() int { return len(x) }\n";
     assert!(!ex.references.iter().any(|r| r.name == "RawMessage"));
     let result = resolve(&[("p/p.go", src)]);
     assert!(
-        edges_to(&result, "use", "x").is_empty() && raw_message_classes(&result).is_empty(),
+        !edges_to(&result, "use", "x").is_empty() && raw_message_classes(&result).is_empty(),
         "{:?}",
         all_edges(&result)
     );

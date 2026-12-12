@@ -380,10 +380,57 @@ impl Resolver {
         class_type: &str,
         method: &str,
     ) -> Option<(&(String, String), String)> {
+        self.receiver_member_through_deref(
+            &self.type_methods,
+            ext,
+            family,
+            scope,
+            receiver,
+            binding,
+            class_type,
+            method,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn receiver_field_through_deref(
+        &self,
+        ext: &Extraction,
+        family: LangFamily,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        class_type: &str,
+        field: &str,
+    ) -> Option<(&(String, String), String)> {
+        self.receiver_member_through_deref(
+            &self.type_fields,
+            ext,
+            family,
+            scope,
+            receiver,
+            binding,
+            class_type,
+            field,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn receiver_member_through_deref<'a>(
+        &'a self,
+        table: &'a TypeMemberIndex,
+        ext: &Extraction,
+        family: LangFamily,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        class_type: &str,
+        member: &str,
+    ) -> Option<(&'a (String, String), String)> {
         let mut class_type = class_type.to_string();
         for _ in 0..=Self::RUST_DEREF_HOPS {
-            let key = (family, class_type.clone(), method.to_string());
-            if let Some(hits) = self.type_methods.get(&key) {
+            let key = (family, class_type.clone(), member.to_string());
+            if let Some(hits) = table.get(&key) {
                 return self
                     .receiver_type_method(ext, scope, receiver, binding, &class_type, hits)
                     .map(|hit| (hit, class_type));

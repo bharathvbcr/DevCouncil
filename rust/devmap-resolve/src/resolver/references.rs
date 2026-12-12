@@ -90,15 +90,64 @@ impl Resolver {
         };
         // Rust: `value.name` that is not a call is a FIELD read. A method can
         // only be named as a value through a path (`Type::method`), never as
-        // `value.method`, so a reference whose receiver is a value - the `self`
+        // `value.method`, so a reference whose receiver is a value — the `self`
         // parameter, a dotted chain such as `self.inner`, or a local or
-        // parameter - cannot name a method of the same spelling. Without this
-        // `self.attended.lock()` bound its `attended` read to the method
-        // `attended` at full confidence, and every read of a field named like a
-        // method became a fabricated caller of that method.
+        // parameter — queries ONLY `type_fields` (through deref chains) and
+        // never falls through to `type_methods`.
         if family == LangFamily::Rust
             && (receiver == "self" || receiver.contains('.') || binding.is_some())
         {
+            if receiver == "self" {
+                if let Some(ImplicitReceiverAnswer::Unique {
+                    target_file,
+                    target_symbol,
+                    receiver_type,
+                }) = reference.enclosing_symbol.as_deref().and_then(|caller| {
+                    self.implicit_receiver_field_target(&ext.file_path, family, caller, name)
+                }) {
+                    return Some(self.reference_edge(
+                        ext,
+                        &target_file,
+                        &target_symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(&target_file, &target_symbol),
+                            target_file: target_file.clone(),
+                            receiver_type,
+                        },
+                    ));
+                }
+            }
+            if let Some(class_type) = self.receiver_type_for(
+                &ext.file_path,
+                reference.enclosing_symbol.as_deref(),
+                receiver,
+                binding,
+            ) {
+                if let Some(((target_file, target_symbol), receiver_type)) = self
+                    .receiver_field_through_deref(
+                        ext,
+                        family,
+                        reference.enclosing_symbol.as_deref(),
+                        receiver,
+                        binding,
+                        &class_type,
+                        name,
+                    )
+                {
+                    return Some(self.reference_edge(
+                        ext,
+                        target_file,
+                        target_symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(target_file, target_symbol),
+                            target_file: target_file.clone(),
+                            receiver_type,
+                        },
+                    ));
+                }
+            }
             return None;
         }
         let receiver_type = self.receiver_type_for(
@@ -107,26 +156,38 @@ impl Resolver {
             receiver,
             binding,
         );
-        // Python: a property read (`Engine(1).size`) or attribute of a class
-        // written at the reference, or of a typed receiver, through the file's
-        // own class identity and the declared bases — the call ladder's rule.
-        let python_class = (family == LangFamily::Python)
+        // Python: a field/attribute read (`Engine(1).size`) or method value on
+        // a class written at the reference, or of a typed receiver, through the
+        // file's own class identity and the declared C3 bases — querying
+        // `type_fields` before falling back to `type_methods`.
+        let python_written = (family == LangFamily::Python)
             .then(|| {
                 receiver_type.clone().or_else(|| {
                     (binding.is_none() && Self::is_plain_ident(receiver))
                         .then(|| receiver.to_string())
                 })
             })
-            .flatten()
-            .and_then(|written| {
-                self.python_method_on(
-                    &ext.file_path,
-                    reference.enclosing_symbol.as_deref(),
-                    &written,
-                    name,
-                )
-                .ok()
-            });
+            .flatten();
+        let python_class = python_written.as_deref().and_then(|written| {
+            let field_res = self.python_field_on(
+                &ext.file_path,
+                reference.enclosing_symbol.as_deref(),
+                written,
+                name,
+            );
+            match field_res {
+                Ok(Some(found)) => Some(Some(found)),
+                Ok(None) => self
+                    .python_method_on(
+                        &ext.file_path,
+                        reference.enclosing_symbol.as_deref(),
+                        written,
+                        name,
+                    )
+                    .ok(),
+                Err(()) => None,
+            }
+        });
         let class_is_known = python_class.is_some();
         if let Some(Some(found)) = python_class {
             return Some(self.reference_edge(
@@ -142,54 +203,96 @@ impl Resolver {
             ));
         }
         if let Some(class_type) = receiver_type.filter(|_| !class_is_known) {
-            for member in Self::read_members(family, name) {
-                if let Some(((target_file, target_symbol), receiver_type)) = self
-                    .receiver_method_through_deref(
-                        ext,
-                        family,
-                        reference.enclosing_symbol.as_deref(),
-                        receiver,
-                        binding,
-                        &class_type,
-                        &member,
-                    )
+            if let Some(((target_file, target_symbol), receiver_type)) = self
+                .receiver_field_through_deref(
+                    ext,
+                    family,
+                    reference.enclosing_symbol.as_deref(),
+                    receiver,
+                    binding,
+                    &class_type,
+                    name,
+                )
+            {
+                return Some(self.reference_edge(
+                    ext,
+                    target_file,
+                    target_symbol,
+                    reference,
+                    Resolution::ReceiverType {
+                        target_symbol: self.qualified_for(target_file, target_symbol),
+                        target_file: target_file.clone(),
+                        receiver_type,
+                    },
+                ));
+            }
+            if matches!(
+                family,
+                LangFamily::Swift | LangFamily::Go | LangFamily::JsTs
+            ) && !self
+                .type_fields
+                .contains_key(&(family, class_type.clone(), name.to_string()))
+            {
+                if let Some((target_file, target_symbol, receiver_type)) =
+                    self.inherited_field(family, &class_type, name)
                 {
                     return Some(self.reference_edge(
                         ext,
-                        target_file,
-                        target_symbol,
+                        &target_file,
+                        &target_symbol,
                         reference,
                         Resolution::ReceiverType {
-                            target_symbol: self.qualified_for(target_file, target_symbol),
+                            target_symbol: self.qualified_for(&target_file, &target_symbol),
                             target_file: target_file.clone(),
                             receiver_type,
                         },
                     ));
                 }
-                // Swift: a member the type does not write is the one a
-                // superclass supplies, as it is for a call.
-                if family == LangFamily::Swift
-                    && !self.type_methods.contains_key(&(
-                        family,
-                        class_type.clone(),
-                        member.clone(),
-                    ))
+            }
+            if let Some(((target_file, target_symbol), receiver_type)) = self
+                .receiver_method_through_deref(
+                    ext,
+                    family,
+                    reference.enclosing_symbol.as_deref(),
+                    receiver,
+                    binding,
+                    &class_type,
+                    name,
+                )
+            {
+                return Some(self.reference_edge(
+                    ext,
+                    target_file,
+                    target_symbol,
+                    reference,
+                    Resolution::ReceiverType {
+                        target_symbol: self.qualified_for(target_file, target_symbol),
+                        target_file: target_file.clone(),
+                        receiver_type,
+                    },
+                ));
+            }
+            // Swift: a member the type does not write is the one a
+            // superclass supplies, as it is for a call.
+            if family == LangFamily::Swift
+                && !self
+                    .type_methods
+                    .contains_key(&(family, class_type.clone(), name.to_string()))
+            {
+                if let Some((target_file, target_symbol, receiver_type)) =
+                    self.inherited_method(family, &class_type, name)
                 {
-                    if let Some((target_file, target_symbol, receiver_type)) =
-                        self.inherited_method(family, &class_type, &member)
-                    {
-                        return Some(self.reference_edge(
-                            ext,
-                            &target_file,
-                            &target_symbol,
-                            reference,
-                            Resolution::ReceiverType {
-                                target_symbol: self.qualified_for(&target_file, &target_symbol),
-                                target_file: target_file.clone(),
-                                receiver_type,
-                            },
-                        ));
-                    }
+                    return Some(self.reference_edge(
+                        ext,
+                        &target_file,
+                        &target_symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(&target_file, &target_symbol),
+                            target_file: target_file.clone(),
+                            receiver_type,
+                        },
+                    ));
                 }
             }
         }
@@ -252,18 +355,16 @@ impl Resolver {
             && Self::is_plain_ident(receiver)
             && receiver.chars().next().is_some_and(char::is_uppercase)
         {
-            for member in Self::read_members(family, name) {
-                let key = (family, receiver.to_string(), member);
-                if let Some((target_file, target_symbol)) =
-                    self.type_methods.get(&key).and_then(|hits| {
-                        self.type_method_target(
-                            &ext.file_path,
-                            receiver,
-                            hits,
-                            Site::of(reference.span.start_byte),
-                        )
-                    })
-                {
+            let key = (family, receiver.to_string(), name.to_string());
+            for table in [&self.type_fields, &self.type_methods] {
+                if let Some((target_file, target_symbol)) = table.get(&key).and_then(|hits| {
+                    self.type_method_target(
+                        &ext.file_path,
+                        receiver,
+                        hits,
+                        Site::of(reference.span.start_byte),
+                    )
+                }) {
                     return Some(self.reference_edge(
                         ext,
                         target_file,
@@ -345,14 +446,13 @@ impl Resolver {
         let implicit = Self::receiver_is_self(receiver) && !Self::rust_module_self_path(receiver);
         if implicit {
             let answer = reference.enclosing_symbol.as_deref().and_then(|caller| {
-                Self::read_members(family, name)
-                    .into_iter()
-                    .find_map(|member| {
+                self.implicit_receiver_field_target(&ext.file_path, family, caller, name)
+                    .or_else(|| {
                         self.implicit_receiver_target(
                             &ext.file_path,
                             family,
                             caller,
-                            &member,
+                            name,
                             reference.span.start_byte,
                         )
                     })
@@ -887,30 +987,33 @@ impl Resolver {
             && reference.kind == ReferenceKind::Name
         {
             if let Some(caller) = reference.enclosing_symbol.as_deref() {
-                for member in Self::read_members(family, name) {
-                    if let Some(ImplicitReceiverAnswer::Unique {
-                        target_file,
-                        target_symbol,
-                        receiver_type,
-                    }) = self.implicit_receiver_target(
-                        &ext.file_path,
-                        family,
-                        caller,
-                        &member,
-                        reference.span.start_byte,
-                    ) {
-                        return Some(self.reference_edge(
-                            ext,
-                            &target_file,
-                            &target_symbol,
-                            reference,
-                            Resolution::ReceiverType {
-                                target_symbol: target_symbol.clone(),
-                                target_file: target_file.clone(),
-                                receiver_type,
-                            },
-                        ));
-                    }
+                if let Some(ImplicitReceiverAnswer::Unique {
+                    target_file,
+                    target_symbol,
+                    receiver_type,
+                }) = self
+                    .implicit_receiver_field_target(&ext.file_path, family, caller, name)
+                    .or_else(|| {
+                        self.implicit_receiver_target(
+                            &ext.file_path,
+                            family,
+                            caller,
+                            name,
+                            reference.span.start_byte,
+                        )
+                    })
+                {
+                    return Some(self.reference_edge(
+                        ext,
+                        &target_file,
+                        &target_symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: target_symbol.clone(),
+                            target_file: target_file.clone(),
+                            receiver_type,
+                        },
+                    ));
                 }
             }
         }

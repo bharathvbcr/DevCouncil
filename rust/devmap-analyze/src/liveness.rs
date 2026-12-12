@@ -3354,6 +3354,18 @@ fn swift_types_with_supertypes(extractions: &[Extraction]) -> HashSet<String> {
         .collect()
 }
 
+/// Qualified names of Python classes that inherit from at least one base class.
+fn python_classes_with_bases(extractions: &[Extraction]) -> HashSet<String> {
+    extractions
+        .iter()
+        .filter(|ext| ext.language == "python")
+        .flat_map(|ext| ext.references.iter())
+        .filter(|reference| reference.kind == ReferenceKind::Heritage)
+        .filter_map(|reference| reference.enclosing_symbol.as_deref())
+        .map(str::to_string)
+        .collect()
+}
+
 fn symbol_exemption_index(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
@@ -3372,6 +3384,7 @@ fn symbol_exemption_index(
     let go_type_mentions = go_type_mentions(extractions);
     let go_exported_specs = go_exported_interface_specs(extractions);
     let swift_conforming = swift_types_with_supertypes(extractions);
+    let python_inheriting = python_classes_with_bases(extractions);
 
     // The one annotation kind whose target lives in a *different* file from the
     // one that carries it: `[project.scripts] cli = "pkg.mod:func"` is written
@@ -3470,6 +3483,22 @@ fn symbol_exemption_index(
         } else {
             HashSet::new()
         };
+        let exported_type_owners: HashSet<&str> = ext
+            .symbols
+            .iter()
+            .filter(|sym| {
+                sym.is_exported
+                    && matches!(
+                        sym.kind,
+                        SymbolKind::Struct
+                            | SymbolKind::Class
+                            | SymbolKind::Enum
+                            | SymbolKind::Interface
+                            | SymbolKind::Trait
+                    )
+            })
+            .map(|sym| sym.qualified_name.as_str())
+            .collect();
 
         for sym in &ext.symbols {
             if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
@@ -3524,6 +3553,65 @@ fn symbol_exemption_index(
                         "Swift private stored property of a type with supertypes — a synthesized conformance reads every stored property"
                             .to_string()
                     })
+                })
+                // Targeted structural exemptions for struct/class fields in
+                // Rust, Go, TypeScript/TSX, and Python (mirroring Swift's
+                // stored-property conformance exemption above):
+                // - fields of exported types (public API / structural layout)
+                // - Rust fields on `#[derive(...)]` types
+                // - Go tag-bearing or embedded struct fields
+                // - Python `@dataclass` fields or fields of classes with bases
+                .or_else(|| {
+                    (sym.kind == SymbolKind::Field
+                        && matches!(
+                            ext.language.as_str(),
+                            "rust" | "go" | "typescript" | "tsx" | "python"
+                        ))
+                    .then(|| {
+                        if sym
+                            .parent_symbol
+                            .as_deref()
+                            .is_some_and(|parent| exported_type_owners.contains(parent))
+                        {
+                            Some("Field of an exported type — public interface".to_string())
+                        } else if ext.language == "rust"
+                            && sym.signature.as_deref()
+                                == Some(devmap_extract::model::RUST_DERIVED_FIELD)
+                        {
+                            Some(
+                                "Rust field of a #[derive(...)] type — derived traits read every field"
+                                    .to_string(),
+                            )
+                        } else if ext.language == "go"
+                            && matches!(
+                                sym.signature.as_deref(),
+                                Some(
+                                    devmap_extract::model::GO_TAGGED_FIELD
+                                        | devmap_extract::model::GO_EMBEDDED_FIELD
+                                )
+                            )
+                        {
+                            Some(
+                                "Go tagged or embedded struct field — read by reflection or promotion"
+                                    .to_string(),
+                            )
+                        } else if ext.language == "python"
+                            && (sym.signature.as_deref()
+                                == Some(devmap_extract::model::PYTHON_DATACLASS_FIELD)
+                                || sym
+                                    .parent_symbol
+                                    .as_deref()
+                                    .is_some_and(|parent| python_inheriting.contains(parent)))
+                        {
+                            Some(
+                                "Python @dataclass or inherited-class field — read by dataclass synthesis or base contract"
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
                 })
                 .or_else(|| {
                     go_interface_exemptions

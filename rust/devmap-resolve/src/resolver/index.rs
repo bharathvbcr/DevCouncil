@@ -41,6 +41,7 @@ impl Resolver {
         self.scoped_receiver_types.clear();
         self.poisoned_receiver_keys.clear();
         self.type_methods.clear();
+        self.type_fields.clear();
         self.supertypes.clear();
         self.python_bases.clear();
         self.python_import_binds.clear();
@@ -258,15 +259,16 @@ impl Resolver {
                         family,
                         Arc::clone(&identity),
                     ));
-                // A Swift property lives in the same per-type member index as a
-                // method, under its own key (`property_member`), so the one
-                // lookup machinery — typed receiver, implicit self, the
-                // supertype walk — serves both without a call ever meeting a
-                // property or a read ever mistaking one for the other. An enum
-                // case shares `Field` but is spelled and called like a method,
-                // so it keeps the plain key.
+                // Methods (and Swift enum cases, which are called like methods)
+                // live in `type_methods`; struct/class/interface fields and
+                // Swift member properties live in `type_fields` under their
+                // plain member name with no sentinel prefix.
+                let is_swift_enum_case = family == LangFamily::Swift
+                    && sym.kind == SymbolKind::Field
+                    && !sym.is_member_property();
                 if sym.kind == SymbolKind::Method
-                    || Self::is_swift_member_property(family, sym.kind)
+                    || is_swift_enum_case
+                    || sym.kind == SymbolKind::Field
                 {
                     if let Some(type_name) = sym
                         .parent_symbol
@@ -280,13 +282,13 @@ impl Resolver {
                             }
                         })
                     {
-                        let member = if sym.is_member_property() {
-                            Self::property_member(&sym.name)
+                        let target_map = if sym.kind == SymbolKind::Field && !is_swift_enum_case {
+                            &mut self.type_fields
                         } else {
-                            sym.name.clone()
+                            &mut self.type_methods
                         };
-                        self.type_methods
-                            .entry((family, type_name.to_string(), member))
+                        target_map
+                            .entry((family, type_name.to_string(), sym.name.clone()))
                             .or_default()
                             .push((ext.file_path.clone(), sym.qualified_name.clone()));
                     }

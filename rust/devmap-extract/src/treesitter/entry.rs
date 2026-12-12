@@ -1194,10 +1194,10 @@ pub(super) fn extract_treesitter_before_deadline(
                 if matches!(lang, "javascript" | "typescript" | "tsx") {
                     // A binding exported by `export { local }` or
                     // `export default local` is exported as surely as one
-                    // whose declaration says `export`; mark it, then keep the
-                    // module-level bindings that are exported by either route.
-                    // Private module constants stay out, as they do for Rust
-                    // and Go.
+                    // whose declaration says `export`; mark it so `is_exported`
+                    // reflects both forms. Private module-level bindings are
+                    // retained with `is_exported = false` (matching Python,
+                    // Rust, and Go) and deduplicated by qualified name.
                     let clause_exported = js_locally_exported_names(root, source, &exports);
                     for symbol in symbols.iter_mut() {
                         if symbol.kind != SymbolKind::File
@@ -1207,19 +1207,53 @@ pub(super) fn extract_treesitter_before_deadline(
                             symbol.is_exported = true;
                         }
                     }
-                    // An unexported object keeps its symbol when it owns a member
-                    // symbol: the member's `parent_symbol` and its qualified name
-                    // both name it, and a parent that is no node is a containment
-                    // edge from nothing.
-                    let owners: BTreeSet<String> = symbols
+                    // `const x = require(...)`, `const x = await import(...)`, and
+                    // `const Page = lazy(() => import(...))` are import bindings
+                    // already recorded in `imports`, not standalone local variables.
+                    let mut import_bound: BTreeSet<String> = BTreeSet::new();
+                    for import in &imports {
+                        if let Some(alias) = &import.alias {
+                            import_bound.insert(alias.clone());
+                        }
+                        if !import.local_names.is_empty() {
+                            for local in &import.local_names {
+                                import_bound.insert(local.clone());
+                            }
+                        } else {
+                            for name in &import.imported_names {
+                                if name != "*" && name != "default" {
+                                    import_bound.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                    let mut seen: BTreeSet<String> = symbols
                         .iter()
-                        .filter(|symbol| symbol.kind == SymbolKind::Method)
-                        .filter_map(|symbol| symbol.parent_symbol.clone())
+                        .filter(|symbol| symbol.kind != SymbolKind::Variable)
+                        .map(|symbol| symbol.qualified_name.clone())
                         .collect();
                     symbols.retain(|symbol| {
                         symbol.kind != SymbolKind::Variable
-                            || symbol.is_exported
-                            || owners.contains(&symbol.qualified_name)
+                            || (!import_bound.contains(&symbol.name)
+                                && seen.insert(symbol.qualified_name.clone()))
+                    });
+                }
+
+                if matches!(lang, "rust" | "go" | "typescript" | "tsx" | "python") {
+                    // One `Field` symbol per `(type, field_name)`: e.g. Python
+                    // `self.x` assigned across multiple methods or alongside a
+                    // class attribute, or Rust enum variants sharing a field
+                    // name, collapse to the first declaration, and never shadow
+                    // an existing `Method` of the same qualified name (such as
+                    // a Python `@property`).
+                    let mut seen: BTreeSet<String> = symbols
+                        .iter()
+                        .filter(|symbol| symbol.kind != SymbolKind::Field)
+                        .map(|symbol| symbol.qualified_name.clone())
+                        .collect();
+                    symbols.retain(|symbol| {
+                        symbol.kind != SymbolKind::Field
+                            || seen.insert(symbol.qualified_name.clone())
                     });
                 }
 

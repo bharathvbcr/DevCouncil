@@ -516,13 +516,13 @@ fn a_self_value_is_not_explained_as_a_rust_module_path() {
         ),
         (
             "src/self_value.rs",
-            "pub struct Example { pub field: u32 }\nimpl Example { pub fn run(&self) -> u32 { self.field } }\n",
-            "field",
+            "pub struct Example { pub field: u32 }\nimpl Example { pub fn run(&self) -> u32 { self.missing } }\n",
+            "missing",
         ),
         (
             "src/self_import_gap.rs",
-            "use self::omitted::Type;\npub struct Example { pub field: u32 }\nimpl Example { pub fn run(&self) -> u32 { self.field } }\n",
-            "field",
+            "use self::omitted::Type;\npub struct Example { pub field: u32 }\nimpl Example { pub fn run(&self) -> u32 { self.missing } }\n",
+            "missing",
         ),
     ] {
         let (_, result) = resolve(&[(path, source)]);

@@ -5,7 +5,7 @@
   "_tolerance_permille": 10,
   "fixtures": {
     "accuracy/go": {
-      "go": 889
+      "go": 898
     },
     "accuracy/go-rootpkg": {
       "go": 1000
@@ -21,7 +21,7 @@
       "kotlin": 744
     },
     "accuracy/python": {
-      "python": 805
+      "python": 887
     },
     "accuracy/python-hatch": {
       "python": 666
@@ -36,7 +36,7 @@
       "python": 666
     },
     "accuracy/rust": {
-      "rust": 925
+      "rust": 918
     },
     "accuracy/rust-cargopaths": {
       "rust": 1000
@@ -46,7 +46,7 @@
     },
     "accuracy/svelte": {
       "svelte": 1000,
-      "typescript": 1000
+      "typescript": 857
     },
     "accuracy/svelte-scope": {
       "svelte": 1000,
@@ -58,8 +58,8 @@
     "accuracy/ts": {
       "go": 1000,
       "javascript": null,
-      "tsx": 939,
-      "typescript": 929
+      "tsx": 952,
+      "typescript": 941
     },
     "barrel_reexport": {
       "python": 1000

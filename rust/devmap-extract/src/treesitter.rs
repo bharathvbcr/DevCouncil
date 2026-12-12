@@ -55,6 +55,9 @@ pub use self::lang_helpers::*;
 mod extract_node;
 use self::extract_node::*;
 
+mod field_symbols;
+use self::field_symbols::*;
+
 mod cfamily;
 pub(crate) use self::cfamily::*;
 
