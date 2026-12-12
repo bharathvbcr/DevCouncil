@@ -895,6 +895,123 @@ async fn a_refused_component_pass_arrives_as_dead_clusters_incomplete() {
     );
 }
 
+#[tokio::test]
+async fn the_dead_tool_supports_filters_and_declares_unreachable_and_unwired_fields() {
+    let extractions = vec![
+        devmap_extract::extract_file(
+            "src/billing/unused.py",
+            "def _ping():\n    return _pong()\n\ndef _pong():\n    return _ping()\n\ndef _lonely_fn():\n    return 1\n\nclass Box:\n    def _lonely_method(self):\n        return 2\n",
+        ),
+        devmap_extract::extract_file(
+            "pkg/legacy/old.go",
+            "package legacy\n\nfunc oldHelper() int { return 1 }\n",
+        ),
+    ];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolution");
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().expect("store");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("generation");
+    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::new(store)));
+
+    // Unfiltered call returns unreachable_files, unwired_candidates, unwired_excluded
+    let unfiltered = dead_answer(&slot).await;
+    assert_eq!(
+        structured_content_violation("devmap_dead_symbols", &unfiltered),
+        None
+    );
+    assert!(
+        unfiltered["unreachable_files"].is_array(),
+        "unreachable_files must be present: {unfiltered}"
+    );
+    assert!(
+        unfiltered["unwired_candidates"].is_array(),
+        "unwired_candidates must be present: {unfiltered}"
+    );
+    assert!(
+        unfiltered["unwired_excluded"].is_object(),
+        "unwired_excluded must be present: {unfiltered}"
+    );
+    assert!(
+        unfiltered.get("unwired_incomplete").is_none(),
+        "clean scan must not set unwired_incomplete: {unfiltered}"
+    );
+
+    // Filtered call using path, language, kind, min_confidence
+    let frame = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "devmap_dead_symbols",
+            "arguments": {
+                "path": "src/billing/",
+                "language": "python",
+                "kind": "class",
+                "min_confidence": 0.3
+            }
+        }
+    })
+    .to_string();
+    let response = handle_line(&slot, &frame).await.expect("answered");
+    assert_eq!(response["result"]["isError"], json!(false), "{response}");
+    let filtered = &response["result"]["structuredContent"];
+    assert_eq!(
+        structured_content_violation("devmap_dead_symbols", filtered),
+        None
+    );
+    let items = filtered["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1, "only Box matches: {filtered}");
+    assert_eq!(items[0]["symbol_name"], json!("Box"));
+    assert_eq!(filtered["shown"], json!(1));
+    assert_eq!(filtered["hidden"], json!(0));
+    assert_eq!(filtered["total"], json!(1));
+    let unwired: Vec<&str> = filtered["unwired_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        unwired.iter().all(|p| p.starts_with("src/billing/")),
+        "unwired_candidates must be filtered by path/language: {unwired:?}"
+    );
+
+    // Schema declares the new input and output fields
+    let spec = tool_specs()
+        .into_iter()
+        .find(|spec| spec["name"] == "devmap_dead_symbols")
+        .expect("dead tool declared");
+    let input_props = &spec["inputSchema"]["properties"];
+    for key in [
+        "path",
+        "paths",
+        "language",
+        "languages",
+        "kind",
+        "kinds",
+        "min_confidence",
+    ] {
+        assert!(
+            input_props.get(key).is_some(),
+            "inputSchema must declare {key}: {spec}"
+        );
+    }
+    let output_props = &spec["outputSchema"]["properties"];
+    for key in [
+        "unreachable_files",
+        "unwired_candidates",
+        "unwired_excluded",
+        "unwired_incomplete",
+    ] {
+        assert!(
+            output_props.get(key).is_some(),
+            "outputSchema must declare {key}: {spec}"
+        );
+    }
+}
+
 /// The validator has to be able to fail, or the test above is a tautology.
 #[test]
 fn the_output_schema_check_rejects_a_result_that_does_not_conform() {
