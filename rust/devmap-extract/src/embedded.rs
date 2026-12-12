@@ -928,6 +928,7 @@ fn take_expression(
                         enclosing_symbol: Some(file_path.to_string()),
                         assigned_to: None,
                         receiver_expr: None,
+                        access_mode: None,
                     });
                     return;
                 }
@@ -944,6 +945,7 @@ fn take_expression(
                         enclosing_symbol: Some(file_path.to_string()),
                         assigned_to: None,
                         receiver_expr: None,
+                        access_mode: None,
                     });
                 }
                 return;
@@ -962,6 +964,7 @@ fn take_expression(
                 enclosing_symbol: Some(file_path.to_string()),
                 assigned_to: None,
                 receiver_expr: None,
+                access_mode: None,
             });
             return;
         }
@@ -978,6 +981,7 @@ fn take_expression(
             enclosing_symbol: Some(file_path.to_string()),
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         });
         return;
     }
@@ -1144,6 +1148,7 @@ fn directive_reference(node: Node, source: &str, file_path: &str) -> Option<Extr
         enclosing_symbol: Some(file_path.to_string()),
         assigned_to: None,
         receiver_expr: None,
+        access_mode: None,
     })
 }
 
@@ -2116,6 +2121,7 @@ fn push_store_reads(
             enclosing_symbol: Some(enclosing),
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         });
     }
     Ok(())
@@ -2640,6 +2646,14 @@ fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, source:
             binding
         }));
     extraction.diagnostics.extend(inner.diagnostics);
+    if let Some(inner_unrecorded) = inner.unrecorded_access_sites {
+        extraction.unrecorded_access_sites = Some(
+            extraction
+                .unrecorded_access_sites
+                .unwrap_or(0)
+                .saturating_add(inner_unrecorded),
+        );
+    }
     for mut call in inner.rust_implicit_calls {
         shift(&mut call.span, offset);
         extraction.rust_implicit_calls.push(call);

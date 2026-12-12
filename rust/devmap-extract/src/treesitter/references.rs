@@ -1,5 +1,11 @@
 use super::*;
 
+/// Whether `lang` is one of the five priority languages with inline AST
+/// read/write/read-write access classification.
+pub(crate) fn is_priority_access_lang(lang: &str) -> bool {
+    matches!(lang, "rust" | "go" | "typescript" | "tsx" | "python")
+}
+
 pub(super) fn maybe_push_name_reference(
     node: Node,
     source: &str,
@@ -7,6 +13,7 @@ pub(super) fn maybe_push_name_reference(
     file_symbol_name: &str,
     references: &mut Vec<ExtractedReference>,
 ) {
+    let priority = is_priority_access_lang(lang);
     let mut ref_kind = match node.kind() {
         // `namespace_identifier` is how tree-sitter-cpp spells the scope of
         // `Plain::K`: a use of `Plain`, which a struct mentioned no other way
@@ -33,7 +40,17 @@ pub(super) fn maybe_push_name_reference(
         // (`is_defining_name`), a callee position (`is_call_callee`) and a name
         // shadowed by a local binding are all still refused.
         | "simple_identifier" => ReferenceKind::Name,
-        _ => return,
+        // TypeScript/TSX destructuring assignment targets `({ a, b } = obj)`
+        // spell shorthand targets as `shorthand_property_identifier_pattern`.
+        // True declarations (`const { a, b } = obj`) are still suppressed by
+        // `is_pure_declaration_name`.
+        "shorthand_property_identifier_pattern" if priority => ReferenceKind::Name,
+        _ => {
+            if priority {
+                maybe_note_unclassifiable_mutation_site(node, lang);
+            }
+            return;
+        }
     };
     // The package or outer-class segments of a written Java type (`p` and `Outer` of
     // `p.Outer.Inner`, `AAClass` of `AAClass<String>.BBClass`, `Range` of
@@ -59,9 +76,14 @@ pub(super) fn maybe_push_name_reference(
     {
         return;
     }
+    let is_suppressed_binding = if priority {
+        is_pure_declaration_name(node, lang, source)
+    } else {
+        is_defining_name(node)
+    };
     if is_argument_label(node)
         || name_field_holds_a_use(node)
-        || is_defining_name(node)
+        || is_suppressed_binding
         || is_inside_import_or_export(node)
         || is_call_callee(node)
         || rust_macro_member_name(node, lang)
@@ -105,6 +127,7 @@ pub(super) fn maybe_push_name_reference(
     if ref_kind == ReferenceKind::Type && name.chars().all(|character| character == '_') {
         return;
     }
+    let receiver_expr = member_access_receiver(node, source);
     // A local destructured from a call's result, `const { goBack } = useNav()`,
     // named as a value (`{ goBack }`, `[goBack]`, `onClick={goBack}`) is the
     // member `useNav().goBack`, not a local whose value is unknown: recorded
@@ -113,9 +136,14 @@ pub(super) fn maybe_push_name_reference(
     if ref_kind == ReferenceKind::Name
         && matches!(lang, "javascript" | "typescript" | "tsx")
         && matches!(node.kind(), "identifier" | "shorthand_property_identifier")
-        && member_access_receiver(node, source).is_none()
+        && receiver_expr.is_none()
     {
-        if let Some((member, receiver)) = js_destructured_call_member(node, source) {
+        if let Some((member, receiver)) = js_destructured_call_member(node, source, lang) {
+            let access_mode = if priority {
+                classify_name_access(node, lang, source)
+            } else {
+                None
+            };
             references.push(ExtractedReference {
                 name: member,
                 kind: ref_kind,
@@ -128,11 +156,15 @@ pub(super) fn maybe_push_name_reference(
                 ),
                 assigned_to: None,
                 receiver_expr: Some(receiver),
+                access_mode,
             });
             return;
         }
     }
-    if ref_kind == ReferenceKind::Name && name_is_shadowed_by_local(node, source, &name) {
+    if ref_kind == ReferenceKind::Name
+        && (!priority || receiver_expr.is_none())
+        && name_is_shadowed_by_local(node, source, &name, lang)
+    {
         return;
     }
     // A Go struct literal's key names a field of that struct, not a symbol.
@@ -143,6 +175,11 @@ pub(super) fn maybe_push_name_reference(
     {
         return;
     }
+    let access_mode = if priority && ref_kind == ReferenceKind::Name {
+        classify_name_access(node, lang, source)
+    } else {
+        None
+    };
     references.push(ExtractedReference {
         name,
         kind: ref_kind,
@@ -162,7 +199,8 @@ pub(super) fn maybe_push_name_reference(
             }),
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
-        receiver_expr: member_access_receiver(node, source),
+        receiver_expr,
+        access_mode,
     });
 }
 
@@ -220,6 +258,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol: enclosing_symbol.clone(),
         assigned_to: Some(binding.clone()),
         receiver_expr: None,
+        access_mode: None,
     });
     references.push(ExtractedReference {
         name,
@@ -228,6 +267,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol,
         assigned_to: Some(binding),
         receiver_expr: None,
+        access_mode: None,
     });
     true
 }
@@ -886,6 +926,435 @@ pub(super) fn is_defining_name(node: Node) -> bool {
             continue;
         }
         return false;
+    }
+}
+
+/// Whether `parent` has a direct child whose tree-sitter kind matches `kind`.
+fn has_child_kind(parent: Node, kind: &str) -> bool {
+    let mut cursor = parent.walk();
+    let found = parent
+        .children(&mut cursor)
+        .any(|child| child.kind() == kind);
+    found
+}
+
+/// Whether a TypeScript/TSX `for_in_statement` / `for_of_statement` declares a
+/// new loop binding (`for (const x of arr)` / `let` / `var` / `using`) rather
+/// than assigning to an existing binding (`for (x of arr)`).
+fn js_for_in_declares_binding(parent: Node) -> bool {
+    let mut cursor = parent.walk();
+    let found = parent
+        .children(&mut cursor)
+        .any(|child| matches!(child.kind(), "const" | "let" | "var" | "using"));
+    found
+}
+
+/// Split counterpart to [`is_defining_name`] for priority access-classified
+/// languages (`rust`, `go`, `typescript`, `tsx`, `python`).
+///
+/// Returns `true` only for **pure declarations** (`let`, `const`, `var`,
+/// parameters, closure parameters, Go `short_var_declaration` new bindings,
+/// Go `:=` `range_clause`, loop variable declarations, Python `global`/`nonlocal`
+/// declarations, Python module-level symbol bindings, object literal / pair
+/// pattern keys). Reassignment and destructuring assignment targets return
+/// `false` so `maybe_push_name_reference` can emit them with `AccessMode::Write`
+/// or `AccessMode::ReadWrite`.
+pub(super) fn is_pure_declaration_name(node: Node, lang: &str, source: &str) -> bool {
+    if is_argument_label(node) || name_field_holds_a_use(node) {
+        return false;
+    }
+    if bounded_parent(node).is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            "method_invocation"
+                | "function_call"
+                | "call"
+                | "call_expression"
+                | "invocation_expression"
+        )
+    }) {
+        return false;
+    }
+    // Python `global x` and `nonlocal x` are scope directives, not value reads
+    // or writes.
+    if lang == "python"
+        && bounded_parent(node).is_some_and(|parent| {
+            matches!(parent.kind(), "global_statement" | "nonlocal_statement")
+        })
+    {
+        return true;
+    }
+    let mut current = node;
+    loop {
+        let Some(parent) = bounded_parent(current) else {
+            return false;
+        };
+        if matches!(
+            parent.kind(),
+            "scoped_identifier" | "scoped_type_identifier" | "qualified_identifier"
+        ) {
+            return false;
+        }
+        if parent.kind() == "generic_type" {
+            return false;
+        }
+        if parent.kind() == "struct_expression" && field_contains(parent, "name", current) {
+            return false;
+        }
+        if matches!(
+            parent.kind(),
+            "assignment_pattern" | "object_assignment_pattern"
+        ) && parent
+            .child_by_field_name("right")
+            .is_some_and(|right| right.id() == current.id())
+        {
+            return false;
+        }
+        // In `({ prop: target } = obj)`, `prop` is the property name key, not a
+        // variable target being written; `target` sits on `value` and continues.
+        if parent.kind() == "pair_pattern"
+            && parent
+                .child_by_field_name("key")
+                .is_some_and(|key| key.id() == current.id())
+        {
+            return true;
+        }
+        if matches!(
+            parent.kind(),
+            "var_spec" | "const_spec" | "parameter_declaration" | "variadic_parameter_declaration"
+        ) {
+            let mut cursor = parent.walk();
+            let is_named = parent
+                .children_by_field_name("name", &mut cursor)
+                .any(|name_child| name_child.id() == node.id());
+            if is_named {
+                return true;
+            }
+        }
+        if field_contains(parent, "name", node)
+            || field_contains(parent, "alias", node)
+            || field_contains(parent, "parameter", node)
+            || field_contains(parent, "pattern", node)
+        {
+            return true;
+        }
+        if parent.kind() == "closure_parameters" {
+            return true;
+        }
+        if parent.kind() == "pair" {
+            if let Some(key) = parent.child_by_field_name("key") {
+                if key.id() == node.id() {
+                    return true;
+                }
+            }
+        }
+        if field_contains(parent, "left", node) {
+            match parent.kind() {
+                "short_var_declaration" | "var_spec" | "const_spec" => return true,
+                "range_clause" => return has_child_kind(parent, ":="),
+                "for_statement" | "for_in_clause" | "for_of_clause" => return true,
+                "for_in_statement" | "for_of_statement" => {
+                    return js_for_in_declares_binding(parent);
+                }
+                // Python module-scope `COUNTER = 0` binds a `Variable` symbol
+                // and must not emit a self-reference; attribute writes
+                // (`obj.attr = 1`) and in-function assignments are NOT pure
+                // declarations.
+                "assignment" if lang == "python" => {
+                    return module_binding_is_symbol(node, source);
+                }
+                _ => {}
+            }
+        }
+        if is_binding_wrapper(parent.kind()) {
+            current = parent;
+            continue;
+        }
+        return false;
+    }
+}
+
+/// Whether a Python identifier is a bare or pattern-destructured assignment
+/// target (`x = 1`, `a, b = 1, 2`, `x += 1`) that binds a local variable in
+/// its enclosing Python function unless declared `global` or `nonlocal`.
+///
+/// Attribute writes (`self.x = 1`) and subscript writes (`d[k] = 1`) return
+/// `false` so they never pollute `scope_locals`.
+pub(super) fn is_python_local_assignment_target(node: Node) -> bool {
+    let mut current = node;
+    while let Some(parent) = bounded_parent(current) {
+        match parent.kind() {
+            "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "list_splat_pattern"
+            | "parenthesized_expression" => {
+                current = parent;
+            }
+            "assignment" | "augmented_assignment" => {
+                return parent
+                    .child_by_field_name("left")
+                    .is_some_and(|left| left.id() == current.id());
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Lift a member-access identifier to its enclosing member expression, or
+/// identify when `node` is the object/receiver half of a member access (which
+/// is always a `Read`).
+enum MemberRole<'tree> {
+    /// `node` is the member half (`obj.field`, `self.x`, `s.Field`, `MOD::X`).
+    Member(Node<'tree>),
+    /// `node` is the object/receiver half (`obj` in `obj.field = 1`).
+    Receiver,
+    /// `node` is not a direct child of a member-access node.
+    None,
+}
+
+fn member_role(node: Node) -> MemberRole {
+    let Some(parent) = bounded_parent(node) else {
+        return MemberRole::None;
+    };
+    let (object_field, member_field) = match parent.kind() {
+        "attribute" => ("object", "attribute"),
+        "member_expression" => ("object", "property"),
+        "selector_expression" => ("operand", "field"),
+        "field_expression" => ("value", "field"),
+        "scoped_identifier" => ("path", "name"),
+        _ => return MemberRole::None,
+    };
+    if parent
+        .child_by_field_name(member_field)
+        .is_some_and(|member| member.id() == node.id())
+    {
+        MemberRole::Member(parent)
+    } else if parent
+        .child_by_field_name(object_field)
+        .is_some_and(|object| object.id() == node.id())
+    {
+        MemberRole::Receiver
+    } else {
+        MemberRole::None
+    }
+}
+
+/// Classify a priority-language `ReferenceKind::Name` access site into
+/// `Read`, `Write`, `ReadWrite`, or `None` (unrecorded, incrementing
+/// `UNRECORDED_ACCESS_SITES`).
+fn classify_name_access(node: Node, lang: &str, source: &str) -> Option<AccessMode> {
+    if walk_deadline_passed() {
+        note_unrecorded_access_site();
+        return None;
+    }
+    let mut current = match member_role(node) {
+        MemberRole::Member(member_expr) => member_expr,
+        MemberRole::Receiver => {
+            if walk_deadline_passed() {
+                note_unrecorded_access_site();
+                return None;
+            }
+            return Some(AccessMode::Read);
+        }
+        MemberRole::None => node,
+    };
+    loop {
+        let Some(parent) = bounded_parent(current) else {
+            if walk_deadline_passed() {
+                note_unrecorded_access_site();
+                return None;
+            }
+            return Some(AccessMode::Read);
+        };
+        if parent.kind() == "ERROR" {
+            note_unrecorded_access_site();
+            return None;
+        }
+        match parent.kind() {
+            "compound_assignment_expr"
+            | "augmented_assignment"
+            | "augmented_assignment_expression" => {
+                if parent
+                    .child_by_field_name("left")
+                    .is_some_and(|left| left.id() == current.id())
+                {
+                    return Some(AccessMode::ReadWrite);
+                }
+                return Some(AccessMode::Read);
+            }
+            "assignment_statement" => {
+                if parent
+                    .child_by_field_name("left")
+                    .is_some_and(|left| left.id() == current.id())
+                {
+                    let is_plain_assign = parent
+                        .child_by_field_name("operator")
+                        .map(|op| get_node_text(op, source))
+                        .is_some_and(|op| op == "=");
+                    return Some(if is_plain_assign {
+                        AccessMode::Write
+                    } else {
+                        AccessMode::ReadWrite
+                    });
+                }
+                return Some(AccessMode::Read);
+            }
+            "assignment_expression" | "assignment" => {
+                if parent
+                    .child_by_field_name("left")
+                    .is_some_and(|left| left.id() == current.id())
+                {
+                    return Some(AccessMode::Write);
+                }
+                return Some(AccessMode::Read);
+            }
+            "inc_statement" | "dec_statement" => {
+                return Some(AccessMode::ReadWrite);
+            }
+            "update_expression" => {
+                if parent
+                    .child_by_field_name("argument")
+                    .is_some_and(|arg| arg.id() == current.id())
+                {
+                    return Some(AccessMode::ReadWrite);
+                }
+                return Some(AccessMode::Read);
+            }
+            "reference_expression" if lang == "rust" => {
+                if parent
+                    .child_by_field_name("value")
+                    .is_some_and(|val| val.id() == current.id())
+                    && has_child_kind(parent, "mutable_specifier")
+                {
+                    return Some(AccessMode::ReadWrite);
+                }
+                return Some(AccessMode::Read);
+            }
+            "range_clause" if lang == "go" => {
+                if parent
+                    .child_by_field_name("left")
+                    .is_some_and(|left| left.id() == current.id())
+                {
+                    return Some(AccessMode::Write);
+                }
+                return Some(AccessMode::Read);
+            }
+            "for_in_statement" | "for_of_statement" if matches!(lang, "typescript" | "tsx") => {
+                if parent
+                    .child_by_field_name("left")
+                    .is_some_and(|left| left.id() == current.id())
+                {
+                    return Some(AccessMode::Write);
+                }
+                return Some(AccessMode::Read);
+            }
+            // Destructuring defaults: left is the target, right is a read.
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if parent
+                    .child_by_field_name("right")
+                    .is_some_and(|right| right.id() == current.id())
+                {
+                    return Some(AccessMode::Read);
+                }
+                current = parent;
+            }
+            // Destructuring pair `{ key: target } = obj`: value is the target.
+            "pair_pattern" => {
+                if parent
+                    .child_by_field_name("value")
+                    .is_some_and(|val| val.id() == current.id())
+                {
+                    current = parent;
+                } else {
+                    return Some(AccessMode::Read);
+                }
+            }
+            // Rust destructuring assignment `(a, b) = (1, 2)` / `[a, b] = [1, 2]`.
+            "tuple_expression" | "array_expression" if lang == "rust" => {
+                current = parent;
+            }
+            kind if is_binding_wrapper(kind) => {
+                current = parent;
+            }
+            _ => return Some(AccessMode::Read),
+        }
+    }
+}
+
+/// Record an unclassifiable priority-language mutation target (such as a
+/// dynamic computed key `obj[key] = 1`, `m[k] += 1`, `obj[key]++`, or
+/// `({ [key]: x } = obj)`) that cannot be attributed to a static symbol name.
+fn maybe_note_unclassifiable_mutation_site(node: Node, lang: &str) {
+    let is_computed_target = match node.kind() {
+        "subscript_expression" => matches!(lang, "typescript" | "tsx"),
+        "subscript" => lang == "python",
+        "index_expression" => matches!(lang, "go" | "rust"),
+        "computed_property_name" => matches!(lang, "typescript" | "tsx"),
+        _ => false,
+    };
+    if !is_computed_target {
+        return;
+    }
+    let mut current = node;
+    while let Some(parent) = bounded_parent(current) {
+        match parent.kind() {
+            "assignment_expression"
+            | "assignment"
+            | "assignment_statement"
+            | "compound_assignment_expr"
+            | "augmented_assignment"
+            | "augmented_assignment_expression" => {
+                if parent
+                    .child_by_field_name("left")
+                    .is_some_and(|left| left.id() == current.id())
+                {
+                    note_unrecorded_access_site();
+                }
+                return;
+            }
+            "inc_statement" | "dec_statement" => {
+                note_unrecorded_access_site();
+                return;
+            }
+            "update_expression" => {
+                if parent
+                    .child_by_field_name("argument")
+                    .is_some_and(|arg| arg.id() == current.id())
+                {
+                    note_unrecorded_access_site();
+                }
+                return;
+            }
+            "reference_expression" if lang == "rust" => {
+                if parent
+                    .child_by_field_name("value")
+                    .is_some_and(|val| val.id() == current.id())
+                    && has_child_kind(parent, "mutable_specifier")
+                {
+                    note_unrecorded_access_site();
+                }
+                return;
+            }
+            "pair_pattern" => {
+                if node.kind() == "computed_property_name"
+                    && parent
+                        .child_by_field_name("key")
+                        .is_some_and(|key| key.id() == current.id())
+                {
+                    current = parent;
+                } else {
+                    return;
+                }
+            }
+            kind if is_binding_wrapper(kind)
+                || (lang == "rust" && matches!(kind, "tuple_expression" | "array_expression")) =>
+            {
+                current = parent;
+            }
+            _ => return,
+        }
     }
 }
 

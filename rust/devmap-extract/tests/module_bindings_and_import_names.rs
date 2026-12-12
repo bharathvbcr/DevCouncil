@@ -241,13 +241,27 @@ fn a_module_level_read_of_a_module_binding_is_a_reference() {
         "two module-level reads and one function read; `shadows` binds its own `OUT`"
     );
 
-    // An augmented assignment rebinds the same module attribute; it does not
-    // turn the name into a module local that hides the reads.
+    // An augmented assignment mutates the same module attribute; it emits a
+    // ReadWrite reference rather than turning the name into a module local
+    // that hides subsequent reads.
     let extended = extract_file(
         "scripts/report.py",
         "lines = ['# Report']\nlines += ['', 'body']\nprint('\\n'.join(lines))\n",
     );
-    assert_eq!(name_reads(&extended, "lines"), [None]);
+    assert_eq!(name_reads(&extended, "lines"), [None, None]);
+    let modes: Vec<_> = extended
+        .references
+        .iter()
+        .filter(|r| r.name == "lines" && r.kind == devmap_extract::model::ReferenceKind::Name)
+        .map(|r| r.access_mode)
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            Some(devmap_extract::model::AccessMode::ReadWrite),
+            Some(devmap_extract::model::AccessMode::Read),
+        ]
+    );
 }
 
 /// The same holds for an exported constant in the brace languages.

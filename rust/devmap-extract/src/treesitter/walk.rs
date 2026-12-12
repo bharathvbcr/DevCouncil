@@ -73,6 +73,7 @@ pub(super) fn unparsed_extraction(
         csharp_usings: Vec::new(),
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
+        unrecorded_access_sites: None,
     }
 }
 
@@ -293,6 +294,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
                 enclosing_symbol: call.caller_symbol,
                 assigned_to: None,
                 receiver_expr: call.receiver_expr,
+                access_mode: None,
             }));
             references
         },
@@ -333,6 +335,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         csharp_usings: Vec::new(),
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
+        unrecorded_access_sites: None,
     }
 }
 

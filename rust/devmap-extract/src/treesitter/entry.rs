@@ -1485,6 +1485,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_usings: csharp_using_extraction.usings,
                     csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
                     csharp_using_extracted,
+                    unrecorded_access_sites: None,
                 };
                 if lang == "java" {
                     extraction.java_facts =
@@ -1613,6 +1614,22 @@ pub(super) fn extract_treesitter_before_deadline(
                 extraction
                     .diagnostics
                     .extend(take_swift_bare_cast_member_notes());
+                let unrecorded_access_sites = take_unrecorded_access_site_count();
+                if is_priority_access_lang(effective_lang) {
+                    let merged_unrecorded = extraction
+                        .unrecorded_access_sites
+                        .unwrap_or(0)
+                        .saturating_add(unrecorded_access_sites);
+                    extraction.unrecorded_access_sites = Some(merged_unrecorded);
+                    if matches!(extraction.parse_outcome, ParseOutcome::Clean) {
+                        if let Some(note) = format_unrecorded_access_site_note(
+                            effective_lang,
+                            unrecorded_access_sites,
+                        ) {
+                            extraction.diagnostics.push(note);
+                        }
+                    }
+                }
                 #[cfg(test)]
                 EXTRACTION_FINISH_HOOK.with(|hook| {
                     if let Some(finish) = hook.take() {

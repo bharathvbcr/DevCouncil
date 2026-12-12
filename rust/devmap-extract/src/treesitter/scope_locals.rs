@@ -190,7 +190,7 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
     false
 }
 
-pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<String> {
+pub(super) fn collect_non_symbol_locals(scope: Node, source: &str, lang: &str) -> HashSet<String> {
     let mut locals = HashSet::new();
     // Names a module-level `Variable` binds. Filtered out at the end rather
     // than per occurrence: `lines = [...]` binds the symbol and a later
@@ -198,6 +198,11 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
     // module attribute, so neither may make `lines` a local that shadows the
     // module-level reads of it. Only module scope can contain these.
     let mut module_bindings = HashSet::new();
+    // Names declared `global` or `nonlocal` inside a Python callable scope.
+    // Assignments to these mutate outer bindings and must never shadow reads
+    // or writes in this scope.
+    let mut python_nonlocals = HashSet::new();
+    let priority = is_priority_access_lang(lang);
     let mut worklist = Vec::new();
     push_children(scope, &mut worklist);
     let mut since_check = 0u32;
@@ -215,13 +220,35 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
         if is_callable_node(node) || in_charged_region(node) {
             continue;
         }
-        if matches!(
+        if lang == "python" && matches!(node.kind(), "global_statement" | "nonlocal_statement") {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "identifier" {
+                    let name = get_node_text(child, source);
+                    if is_user_ident(&name) {
+                        python_nonlocals.insert(name);
+                    }
+                }
+            }
+            continue;
+        }
+        let is_local_binding = if matches!(
             node.kind(),
             "identifier"
                 | "simple_identifier"
                 | "shorthand_property_identifier"
                 | "shorthand_property_identifier_pattern"
-        ) && is_defining_name(node)
+        ) {
+            if priority {
+                is_pure_declaration_name(node, lang, source)
+                    || (lang == "python" && is_python_local_assignment_target(node))
+            } else {
+                is_defining_name(node)
+            }
+        } else {
+            false
+        };
+        if is_local_binding
             && !js_names_a_loaded_module(node, source)
             && !is_js_export_specifier_name(node)
         {
@@ -236,7 +263,7 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
         }
         push_children_reversed(node, &mut worklist);
     }
-    locals.retain(|name| !module_bindings.contains(name));
+    locals.retain(|name| !module_bindings.contains(name) && !python_nonlocals.contains(name));
     locals
 }
 
@@ -350,12 +377,13 @@ pub(super) fn js_names_a_loaded_module(name: Node, source: &str) -> bool {
 pub(super) fn with_scope_locals<R>(
     scope: Node,
     source: &str,
+    lang: &str,
     visit: impl FnOnce(&HashSet<String>) -> R,
 ) -> R {
     let id = scope.id();
     let known = SCOPE_LOCALS.with(|cache| cache.borrow().contains_key(&id));
     if !known {
-        let locals = collect_non_symbol_locals(scope, source);
+        let locals = collect_non_symbol_locals(scope, source, lang);
         if walk_overran() {
             // A set the deadline cut short is not this scope's local-name set.
             // The file is refused either way, but caching it would serve the
@@ -393,7 +421,11 @@ pub(super) fn with_scope_locals<R>(
 /// binds it any other way — a parameter, a `let` or `var`, a default value, a
 /// rest element, a second destructuring — answers `None`: its value is then
 /// not only the member's.
-pub(super) fn js_destructured_call_member(node: Node, source: &str) -> Option<(String, String)> {
+pub(super) fn js_destructured_call_member(
+    node: Node,
+    source: &str,
+    lang: &str,
+) -> Option<(String, String)> {
     let name = get_node_text(node, source);
     let mut scope = enclosing_scope_node(node);
     loop {
@@ -402,7 +434,7 @@ pub(super) fn js_destructured_call_member(node: Node, source: &str) -> Option<(S
         if let Some(entry) = found {
             return entry;
         }
-        if with_scope_locals(scope, source, |locals| locals.contains(&name))
+        if with_scope_locals(scope, source, lang, |locals| locals.contains(&name))
             || callable_binds_parameter(scope, source, &name)
         {
             return None;
@@ -775,7 +807,7 @@ pub(super) fn collect_site_bindings(
                         names
                     });
                     if names.contains(name)
-                        || with_scope_locals(scope, source, |locals| locals.contains(name))
+                        || with_scope_locals(scope, source, lang, |locals| locals.contains(name))
                     {
                         // A pytest signature requests a declared fixture. Preserve
                         // that dependency at the signature only; uses in its body
@@ -1305,9 +1337,9 @@ pub(super) fn binding_declared_type_for(
     })
 }
 
-pub(super) fn name_is_shadowed_by_local(node: Node, source: &str, name: &str) -> bool {
+pub(super) fn name_is_shadowed_by_local(node: Node, source: &str, name: &str, lang: &str) -> bool {
     let scope = enclosing_scope_node(node);
-    with_scope_locals(scope, source, |locals| locals.contains(name))
+    with_scope_locals(scope, source, lang, |locals| locals.contains(name))
 }
 
 /// Every value a callable binds itself, keyed by the identity a call made inside
@@ -1672,7 +1704,7 @@ pub(super) fn collect_scope_locals(
                     .and_then(|child| enclosing_callable_qualified(child, source, file_symbol_name))
                 {
                     let entry = by_scope.entry(scope).or_default();
-                    with_scope_locals(node, source, |locals| {
+                    with_scope_locals(node, source, lang, |locals| {
                         entry.extend(locals.iter().cloned());
                     });
                     // `collect_non_symbol_locals` recognises a parameter only when
