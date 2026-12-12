@@ -18,6 +18,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
 
 const (
@@ -29,7 +32,27 @@ const (
 	MaxCheckRunAnnotations = 50
 	// MaxCheckRunSummaryBytes stays safely below GitHub's 65,535-byte summary cap.
 	MaxCheckRunSummaryBytes = 60_000
+	// DefaultAutoFixMaxFiles caps the number of files in a single hosted auto-fix commit.
+	DefaultAutoFixMaxFiles = 32
+	// DefaultAutoFixMaxBytes caps the total file bytes in a single hosted auto-fix commit.
+	DefaultAutoFixMaxBytes = 512 * 1024
 )
+
+var (
+	// ErrStaleHeadSHA is returned when GitHub rejects a non-force ref update
+	// because the PR branch head advanced while the auto-fix patch was running.
+	ErrStaleHeadSHA = errors.New("PR head branch advanced before auto-fix commit could be published")
+	// ErrPatchRejected is returned when an auto-fix patch violates safety
+	// guardrails (binary file, symlink escape, invalid path, or size limit).
+	ErrPatchRejected = errors.New("auto-fix patch rejected by safety guardrails")
+)
+
+// CheckRunAction is a GitHub Checks API action button shown on a Check Run.
+type CheckRunAction struct {
+	Label       string `json:"label"`
+	Description string `json:"description"`
+	Identifier  string `json:"identifier"`
+}
 
 // CheckRunAnnotation is one GitHub Checks API file annotation.
 type CheckRunAnnotation struct {
@@ -51,11 +74,12 @@ type CheckRunOutput struct {
 // CheckRunRequest is the payload sent to `POST /repos/{owner}/{repo}/check-runs`
 // or `PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}`.
 type CheckRunRequest struct {
-	Name       string         `json:"name"`
-	HeadSHA    string         `json:"head_sha,omitempty"`
-	Status     string         `json:"status"`               // queued | in_progress | completed
-	Conclusion string         `json:"conclusion,omitempty"` // success | failure | action_required (NEVER neutral on degraded)
-	Output     CheckRunOutput `json:"output"`
+	Name       string           `json:"name"`
+	HeadSHA    string           `json:"head_sha,omitempty"`
+	Status     string           `json:"status"`               // queued | in_progress | completed
+	Conclusion string           `json:"conclusion,omitempty"` // success | failure | action_required (NEVER neutral on degraded)
+	Output     CheckRunOutput   `json:"output"`
+	Actions    []CheckRunAction `json:"actions,omitempty"`
 }
 
 // CheckRunResponse holds the GitHub Check Run response fields we care about.
@@ -64,12 +88,45 @@ type CheckRunResponse struct {
 	HTMLURL string `json:"html_url,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange and Checks API publishing
-// so unit tests can inject a mock or `httptest` server.
+// AutoFixFileChange describes one validated file addition, modification, or
+// deletion to publish via the GitHub Git Data API.
+type AutoFixFileChange struct {
+	Path    string
+	Content []byte
+	Mode    string // "100644" (default) or "100755"; symlinks ("120000") and gitlinks ("160000") are rejected
+	Deleted bool
+}
+
+// AutoFixCommitRequest carries all parameters required to publish a verified
+// auto-fix patch as a single commit on `refs/heads/<HeadRef>` with `force: false`.
+type AutoFixCommitRequest struct {
+	InstallationID int64
+	Owner          string
+	Repo           string
+	HeadRef        string
+	ParentSHA      string
+	Message        string
+	Changes        []AutoFixFileChange
+	MaxFiles       int
+	MaxBytes       int64
+}
+
+// AutoFixCommitResult holds the commit metadata returned after a successful
+// non-force ref update.
+type AutoFixCommitResult struct {
+	CommitSHA string
+	TreeSHA   string
+	Ref       string
+}
+
+// GitHubClient abstracts GitHub App token exchange, Checks API publishing, and
+// Git Data API auto-fix commit publishing so unit tests can inject a mock or
+// `httptest` server.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
+	CreateAutoFixCommit(ctx context.Context, req AutoFixCommitRequest) (*AutoFixCommitResult, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -160,8 +217,21 @@ func (c *HTTPGitHubClient) now() time.Time {
 }
 
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
-// installation access token (`contents: read`, `checks: write`).
+// read-only installation access token (`contents: read`, `checks: write`).
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	return c.createScopedInstallationToken(ctx, installationID, repoName, map[string]string{
+		"contents": "read",
+		"checks":   "write",
+	})
+}
+
+func (c *HTTPGitHubClient) createContentsWriteToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	return c.createScopedInstallationToken(ctx, installationID, repoName, map[string]string{
+		"contents": "write",
+	})
+}
+
+func (c *HTTPGitHubClient) createScopedInstallationToken(ctx context.Context, installationID int64, repoName string, permissions map[string]string) (string, error) {
 	if installationID <= 0 {
 		return "", fmt.Errorf("invalid GitHub installation ID: %d", installationID)
 	}
@@ -170,10 +240,7 @@ func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installa
 		return "", err
 	}
 	reqBody := map[string]any{
-		"permissions": map[string]string{
-			"contents": "read",
-			"checks":   "write",
-		},
+		"permissions": permissions,
 	}
 	if strings.TrimSpace(repoName) != "" {
 		reqBody["repositories"] = []string{strings.TrimSpace(repoName)}
@@ -272,4 +339,280 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 		return nil, fmt.Errorf("decode check run response: %w", err)
 	}
 	return &out, nil
+}
+
+// ValidateAutoFixChanges enforces patch safety guardrails before any GitHub API
+// call: rejects empty patches, binary files, symlinks/gitlinks, path escapes,
+// duplicate paths, and patches exceeding configured file or byte ceilings.
+func ValidateAutoFixChanges(changes []AutoFixFileChange, maxFiles int, maxBytes int64) error {
+	if len(changes) == 0 {
+		return fmt.Errorf("%w: no file changes to publish", ErrPatchRejected)
+	}
+	if maxFiles <= 0 {
+		maxFiles = DefaultAutoFixMaxFiles
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultAutoFixMaxBytes
+	}
+	if len(changes) > maxFiles {
+		return fmt.Errorf("%w: %d changed files exceeds max_files limit %d", ErrPatchRejected, len(changes), maxFiles)
+	}
+	seen := make(map[string]struct{}, len(changes))
+	var totalBytes int64
+	for _, ch := range changes {
+		p := strings.TrimSpace(ch.Path)
+		if p == "" || p != ch.Path {
+			return fmt.Errorf("%w: invalid file path %q", ErrPatchRejected, ch.Path)
+		}
+		if err := gitrev.CheckRepoPath(p); err != nil {
+			return fmt.Errorf("%w: unsafe path %q: %v", ErrPatchRejected, p, err)
+		}
+		for _, seg := range strings.Split(p, "/") {
+			if seg == ".git" || seg == ".." || seg == "." || seg == "" {
+				return fmt.Errorf("%w: forbidden path segment in %q", ErrPatchRejected, p)
+			}
+		}
+		if _, dup := seen[p]; dup {
+			return fmt.Errorf("%w: duplicate file path %q", ErrPatchRejected, p)
+		}
+		seen[p] = struct{}{}
+
+		mode := strings.TrimSpace(ch.Mode)
+		if mode == "" {
+			mode = "100644"
+		}
+		if mode != "100644" && mode != "100755" {
+			return fmt.Errorf("%w: unsupported file mode %q for %q (symlinks and gitlinks are prohibited)", ErrPatchRejected, mode, p)
+		}
+		if !ch.Deleted {
+			totalBytes += int64(len(ch.Content))
+			if totalBytes > maxBytes {
+				return fmt.Errorf("%w: total patch size %d bytes exceeds max_bytes limit %d", ErrPatchRejected, totalBytes, maxBytes)
+			}
+			if isBinaryContent(ch.Content) {
+				return fmt.Errorf("%w: binary file %q is prohibited", ErrPatchRejected, p)
+			}
+		}
+	}
+	return nil
+}
+
+func isBinaryContent(data []byte) bool {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return true
+	}
+	return !utf8.Valid(data)
+}
+
+func normalizeHeadBranchRef(raw string) (string, error) {
+	ref := strings.TrimSpace(raw)
+	if strings.HasPrefix(ref, "refs/heads/") {
+		ref = strings.TrimPrefix(ref, "refs/heads/")
+	} else if strings.HasPrefix(ref, "refs/") {
+		return "", fmt.Errorf("head ref %q must be a branch under refs/heads/", raw)
+	}
+	if ref == "" || strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.Contains(ref, "//") || strings.Contains(ref, "..") || strings.Contains(ref, "@{") {
+		return "", fmt.Errorf("invalid PR head branch ref %q", raw)
+	}
+	for _, r := range ref {
+		if r <= 0x20 || r == 0x7f || strings.ContainsRune("~^:?*[\\", r) {
+			return "", fmt.Errorf("invalid character in PR head branch ref %q", raw)
+		}
+	}
+	return ref, nil
+}
+
+func escapeGitRefPath(branch string) string {
+	parts := strings.Split(branch, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+// CreateAutoFixCommit mints an ephemeral in-memory `contents: write` token,
+// creates Git blobs, a tree, and a commit on top of `req.ParentSHA`, and
+// updates `refs/heads/<req.HeadRef>` with `force: false`.
+func (c *HTTPGitHubClient) CreateAutoFixCommit(ctx context.Context, req AutoFixCommitRequest) (*AutoFixCommitResult, error) {
+	owner := strings.TrimSpace(req.Owner)
+	repo := strings.TrimSpace(req.Repo)
+	if owner == "" || repo == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if !gitrev.IsSHA40(req.ParentSHA) {
+		return nil, fmt.Errorf("invalid parent commit SHA: %q", req.ParentSHA)
+	}
+	branch, err := normalizeHeadBranchRef(req.HeadRef)
+	if err != nil {
+		return nil, err
+	}
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		return nil, errors.New("commit message is required")
+	}
+	if err := ValidateAutoFixChanges(req.Changes, req.MaxFiles, req.MaxBytes); err != nil {
+		return nil, err
+	}
+
+	// Mint an ephemeral in-memory `contents: write` token strictly outside any
+	// sandbox subprocess and scoped to this single repository.
+	writeToken, err := c.createContentsWriteToken(ctx, req.InstallationID, repo)
+	if err != nil {
+		return nil, fmt.Errorf("mint contents:write installation token: %w", err)
+	}
+
+	// 1. Read parent commit to obtain its base_tree SHA.
+	commitURL := fmt.Sprintf("%s/repos/%s/%s/git/commits/%s", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(req.ParentSHA))
+	var parentCommit struct {
+		SHA  string `json:"sha"`
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	if _, err := c.doGitHubJSON(ctx, http.MethodGet, commitURL, writeToken, nil, &parentCommit); err != nil {
+		return nil, fmt.Errorf("fetch parent commit %s: %w", req.ParentSHA, err)
+	}
+	if !gitrev.IsSHA40(parentCommit.Tree.SHA) {
+		return nil, errors.New("parent commit response missing valid tree SHA")
+	}
+
+	// 2. Create Git blobs for each non-deleted file and build tree entries.
+	type gitTreeEntry struct {
+		Path string  `json:"path"`
+		Mode string  `json:"mode"`
+		Type string  `json:"type"`
+		SHA  *string `json:"sha"`
+	}
+	blobsURL := fmt.Sprintf("%s/repos/%s/%s/git/blobs", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo))
+	entries := make([]gitTreeEntry, 0, len(req.Changes))
+	for _, ch := range req.Changes {
+		mode := strings.TrimSpace(ch.Mode)
+		if mode == "" {
+			mode = "100644"
+		}
+		if ch.Deleted {
+			entries = append(entries, gitTreeEntry{
+				Path: ch.Path,
+				Mode: "100644",
+				Type: "blob",
+				SHA:  nil,
+			})
+			continue
+		}
+		var blobResp struct {
+			SHA string `json:"sha"`
+		}
+		blobReq := map[string]string{
+			"content":  base64.StdEncoding.EncodeToString(ch.Content),
+			"encoding": "base64",
+		}
+		if _, err := c.doGitHubJSON(ctx, http.MethodPost, blobsURL, writeToken, blobReq, &blobResp); err != nil {
+			return nil, fmt.Errorf("create git blob for %q: %w", ch.Path, err)
+		}
+		if !gitrev.IsSHA40(blobResp.SHA) {
+			return nil, fmt.Errorf("invalid blob SHA returned for %q", ch.Path)
+		}
+		blobSHA := blobResp.SHA
+		entries = append(entries, gitTreeEntry{
+			Path: ch.Path,
+			Mode: mode,
+			Type: "blob",
+			SHA:  &blobSHA,
+		})
+	}
+
+	// 3. Create Git tree anchored on parentCommit.Tree.SHA.
+	treesURL := fmt.Sprintf("%s/repos/%s/%s/git/trees", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo))
+	var treeResp struct {
+		SHA string `json:"sha"`
+	}
+	treeReq := map[string]any{
+		"base_tree": parentCommit.Tree.SHA,
+		"tree":      entries,
+	}
+	if _, err := c.doGitHubJSON(ctx, http.MethodPost, treesURL, writeToken, treeReq, &treeResp); err != nil {
+		return nil, fmt.Errorf("create git tree: %w", err)
+	}
+	if !gitrev.IsSHA40(treeResp.SHA) {
+		return nil, errors.New("invalid tree SHA returned by GitHub")
+	}
+
+	// 4. Create Git commit with single parent req.ParentSHA.
+	commitsURL := fmt.Sprintf("%s/repos/%s/%s/git/commits", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo))
+	var newCommitResp struct {
+		SHA string `json:"sha"`
+	}
+	newCommitReq := map[string]any{
+		"message": msg,
+		"tree":    treeResp.SHA,
+		"parents": []string{req.ParentSHA},
+	}
+	if _, err := c.doGitHubJSON(ctx, http.MethodPost, commitsURL, writeToken, newCommitReq, &newCommitResp); err != nil {
+		return nil, fmt.Errorf("create git commit: %w", err)
+	}
+	if !gitrev.IsSHA40(newCommitResp.SHA) {
+		return nil, errors.New("invalid commit SHA returned by GitHub")
+	}
+
+	// 5. Update refs/heads/<branch> with force: false (optimistic SHA lock).
+	refURL := fmt.Sprintf("%s/repos/%s/%s/git/refs/heads/%s", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), escapeGitRefPath(branch))
+	refReq := map[string]any{
+		"sha":   newCommitResp.SHA,
+		"force": false,
+	}
+	status, err := c.doGitHubJSON(ctx, http.MethodPatch, refURL, writeToken, refReq, nil)
+	if err != nil {
+		if status == http.StatusUnprocessableEntity || status == http.StatusConflict {
+			return nil, fmt.Errorf("%w (HTTP %d)", ErrStaleHeadSHA, status)
+		}
+		return nil, fmt.Errorf("update git ref refs/heads/%s: %w", branch, err)
+	}
+
+	return &AutoFixCommitResult{
+		CommitSHA: newCommitResp.SHA,
+		TreeSHA:   treeResp.SHA,
+		Ref:       "refs/heads/" + branch,
+	}, nil
+}
+
+func (c *HTTPGitHubClient) doGitHubJSON(ctx context.Context, method, endpoint, token string, reqBody any, out any) (int, error) {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		payload, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, err
+		}
+		bodyReader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return resp.StatusCode, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("github %s %s failed (HTTP %d)", method, endpoint, resp.StatusCode)
+	}
+	if out != nil {
+		if err := json.Unmarshal(body, out); err != nil {
+			return resp.StatusCode, fmt.Errorf("decode github response: %w", err)
+		}
+	}
+	return resp.StatusCode, nil
 }

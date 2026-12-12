@@ -35,9 +35,12 @@ type fakeGitHub struct {
 	tokenCalls    int
 	createCalls   []CheckRunRequest
 	updateCalls   []CheckRunRequest
+	commitCalls   []AutoFixCommitRequest
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
+	commitResult  *AutoFixCommitResult
+	commitErr     error
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
@@ -73,6 +76,23 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	return &CheckRunResponse{ID: id}, nil
 }
 
+func (f *fakeGitHub) CreateAutoFixCommit(_ context.Context, req AutoFixCommitRequest) (*AutoFixCommitResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.commitCalls = append(f.commitCalls, req)
+	if f.commitErr != nil {
+		return nil, f.commitErr
+	}
+	if f.commitResult != nil {
+		return f.commitResult, nil
+	}
+	return &AutoFixCommitResult{
+		CommitSHA: "3333333333333333333333333333333333333333",
+		TreeSHA:   "4444444444444444444444444444444444444444",
+		Ref:       "refs/heads/" + req.HeadRef,
+	}, nil
+}
+
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -82,10 +102,16 @@ func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
 }
 
 type fakeEntitlement struct {
-	mu     sync.Mutex
-	calls  []EntitlementRequest
-	result EntitlementResult
-	err    error
+	mu           sync.Mutex
+	calls        []EntitlementRequest
+	debitCalls   []AutoFixDebitRequest
+	refundCalls  []AutoFixRefundRequest
+	result       EntitlementResult
+	err          error
+	debitResult  AutoFixDebitResult
+	debitErr     error
+	refundResult AutoFixRefundResult
+	refundErr    error
 }
 
 func (f *fakeEntitlement) CheckPrivateRepo(_ context.Context, req EntitlementRequest) (EntitlementResult, error) {
@@ -93,6 +119,20 @@ func (f *fakeEntitlement) CheckPrivateRepo(_ context.Context, req EntitlementReq
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, req)
 	return f.result, f.err
+}
+
+func (f *fakeEntitlement) DebitAutoFixCredit(_ context.Context, req AutoFixDebitRequest) (AutoFixDebitResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.debitCalls = append(f.debitCalls, req)
+	return f.debitResult, f.debitErr
+}
+
+func (f *fakeEntitlement) RefundAutoFixCredit(_ context.Context, req AutoFixRefundRequest) (AutoFixRefundResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refundCalls = append(f.refundCalls, req)
+	return f.refundResult, f.refundErr
 }
 
 type fakeRunner struct {

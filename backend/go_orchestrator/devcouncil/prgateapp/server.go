@@ -3,6 +3,7 @@ package prgateapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,11 @@ const (
 	DefaultJobTimeout = 5 * time.Minute
 	// DefaultRateLimitPerMinute bounds accepted webhooks per installation/repo.
 	DefaultRateLimitPerMinute = 30
+	// AutoFixActionIdentifier is the GitHub Checks API action identifier that
+	// triggers a metered hosted Manvi auto-fix commit.
+	AutoFixActionIdentifier = "autofix"
+	// AutoFixCheckRunName is the GitHub Checks API check name posted for auto-fix runs.
+	AutoFixCheckRunName = "devcouncil/pr-gate-autofix"
 )
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
@@ -32,6 +38,7 @@ type ServerConfig struct {
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
 	Runner             Runner
+	AutoFixRunner      AutoFixRunner
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -41,9 +48,28 @@ type ServerConfig struct {
 	RateLimitPerMinute int
 }
 
+type jobKind int
+
+const (
+	jobKindPRGate jobKind = iota
+	jobKindAutoFix
+)
+
+type autoFixJob struct {
+	checkRunID int64
+	pullNumber int
+	baseSHA    string
+	headSHA    string
+	headRef    string
+	repository RepositoryBody
+	installID  int64
+}
+
 type prGateJob struct {
+	kind       jobKind
 	deliveryID string
 	event      PullRequestEvent
+	autoFix    autoFixJob
 	owner      string
 	repoName   string
 }
@@ -209,6 +235,10 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "pong"})
 		return
 	}
+	if eventType == "check_run" {
+		s.handleCheckRunWebhook(w, body, deliveryID)
+		return
+	}
 	if eventType != "pull_request" {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
 		return
@@ -289,6 +319,118 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleCheckRunWebhook(w http.ResponseWriter, body []byte, deliveryID string) {
+	var ev CheckRunEvent
+	if err := json.Unmarshal(body, &ev); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+		return
+	}
+	if ev.Action != "requested_action" {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+		return
+	}
+	if strings.TrimSpace(ev.RequestedAction.Identifier) != AutoFixActionIdentifier {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_requested_action"})
+		return
+	}
+
+	owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
+	if !ok {
+		owner = strings.TrimSpace(ev.Repository.Owner.Login)
+		repoName = strings.TrimSpace(ev.Repository.Name)
+	}
+	if owner == "" || repoName == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+		return
+	}
+	if ev.Installation.ID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
+		return
+	}
+	if s.cfg.GitHub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github_client_unconfigured"})
+		return
+	}
+
+	var matchedPR *CheckRunPullRequest
+	for i := range ev.CheckRun.PullRequests {
+		pr := &ev.CheckRun.PullRequests[i]
+		if pr.Head.SHA == ev.CheckRun.HeadSHA || ev.CheckRun.HeadSHA == "" {
+			matchedPR = pr
+			break
+		}
+	}
+	if matchedPR == nil && len(ev.CheckRun.PullRequests) > 0 {
+		matchedPR = &ev.CheckRun.PullRequests[0]
+	}
+	if matchedPR == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_pull_request"})
+		return
+	}
+	if !IsSameRepositoryPR(ev.Repository, matchedPR.Head, matchedPR.Base) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_fork_pr"})
+		return
+	}
+	headSHA := strings.TrimSpace(ev.CheckRun.HeadSHA)
+	if headSHA == "" {
+		headSHA = strings.TrimSpace(matchedPR.Head.SHA)
+	}
+	baseSHA := strings.TrimSpace(matchedPR.Base.SHA)
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+		return
+	}
+	headRef, err := normalizeHeadBranchRef(matchedPR.Head.Ref)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_head_ref"})
+		return
+	}
+
+	if s.deliveries.SeenOrRecord(deliveryID) {
+		w.Header().Set("X-DevCouncil-Duplicate", "true")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":      "duplicate_ignored",
+			"duplicate":   true,
+			"delivery_id": deliveryID,
+		})
+		return
+	}
+
+	rateKey := fmt.Sprintf("%d:%s/%s", ev.Installation.ID, owner, repoName)
+	if !s.limiter.Allow(rateKey) {
+		s.deliveries.Remove(deliveryID)
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
+
+	if !s.enqueue(prGateJob{
+		kind:       jobKindAutoFix,
+		deliveryID: deliveryID,
+		owner:      owner,
+		repoName:   repoName,
+		autoFix: autoFixJob{
+			checkRunID: ev.CheckRun.ID,
+			pullNumber: matchedPR.Number,
+			baseSHA:    baseSHA,
+			headSHA:    headSHA,
+			headRef:    headRef,
+			repository: ev.Repository,
+			installID:  ev.Installation.ID,
+		},
+	}) {
+		s.deliveries.Remove(deliveryID)
+		w.Header().Set("Retry-After", "30")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker_queue_full"})
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":      "accepted",
+		"delivery_id": deliveryID,
+	})
+}
+
 func (s *Server) enqueue(job prGateJob) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -314,6 +456,10 @@ func (s *Server) workerLoop() {
 }
 
 func (s *Server) processJob(job prGateJob) {
+	if job.kind == jobKindAutoFix {
+		s.processAutoFixJob(job)
+		return
+	}
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
@@ -395,6 +541,186 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	publishFinal(checkReq)
+}
+
+func (s *Server) autoFixRunner() AutoFixRunner {
+	if s.cfg.AutoFixRunner != nil {
+		return s.cfg.AutoFixRunner
+	}
+	if ar, ok := s.cfg.Runner.(AutoFixRunner); ok {
+		return ar
+	}
+	return nil
+}
+
+func (s *Server) processAutoFixJob(job prGateJob) {
+	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
+	defer cancel()
+
+	af := job.autoFix
+	// Read-only token for Check Runs and ephemeral clone fetch. Write tokens
+	// are NEVER minted here or passed into the patch sandbox.
+	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, af.installID, job.repoName)
+	if err != nil {
+		s.deliveries.Remove(job.deliveryID)
+		return
+	}
+
+	var checkRunID int64
+	if initialResp, initErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, CheckRunRequest{
+		Name:    AutoFixCheckRunName,
+		HeadSHA: af.headSHA,
+		Status:  "in_progress",
+		Output: CheckRunOutput{
+			Title:   "DevCouncil Auto-Fix: generating verified patch",
+			Summary: "Debiting metered auto-fix credit and running Manvi inside a credential-free sandbox.",
+		},
+	}); initErr == nil && initialResp != nil {
+		checkRunID = initialResp.ID
+	}
+
+	publishFinal := func(conclusion, title, summary string) {
+		req := CheckRunRequest{
+			Name:       AutoFixCheckRunName,
+			HeadSHA:    af.headSHA,
+			Status:     "completed",
+			Conclusion: conclusion,
+			Output: CheckRunOutput{
+				Title:   title,
+				Summary: summary,
+			},
+		}
+		var postErr error
+		if checkRunID > 0 {
+			_, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
+		} else {
+			_, postErr = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req)
+		}
+		if postErr != nil {
+			s.deliveries.Remove(job.deliveryID)
+		}
+	}
+
+	if s.cfg.Entitlements == nil {
+		publishFinal("failure", "DevCouncil Auto-Fix: billing unconfigured", "Metered auto-fix requires server-side credit verification via GitPulse Relay; failing closed.")
+		return
+	}
+
+	debitRes, debitErr := s.cfg.Entitlements.DebitAutoFixCredit(ctx, AutoFixDebitRequest{
+		HeadSHA:              af.headSHA,
+		HeadRef:              af.headRef,
+		InstallationID:       af.installID,
+		RepositoryID:         fmt.Sprintf("%d", af.repository.ID),
+		RepositoryName:       job.owner + "/" + job.repoName,
+		RepositoryOwnerID:    af.repository.Owner.ID,
+		RepositoryVisibility: af.repository.NormalizedVisibility(),
+		PullNumber:           af.pullNumber,
+		CheckRunID:           af.checkRunID,
+		IdempotencyKey:       job.deliveryID,
+	})
+	if debitErr != nil || !debitRes.Allowed {
+		conclusion := "failure"
+		title := "DevCouncil Auto-Fix: credit debit failed"
+		summary := "Unable to debit metered auto-fix credit; no changes were made."
+		if debitErr == nil && (debitRes.InsufficientCredits || debitRes.TierRequired) {
+			conclusion = "action_required"
+			if debitRes.InsufficientCredits {
+				title = "DevCouncil Auto-Fix: insufficient credits"
+				summary = "Insufficient metered auto-fix credits for this account. Top up credits in Waylode / GitPulse billing to run hosted auto-fix."
+			} else {
+				title = "DevCouncil Auto-Fix: subscription required"
+				summary = "Hosted metered auto-fix requires an eligible Pro, Team, or Enterprise subscription."
+			}
+		}
+		if code := sanitizeCode(debitRes.ReasonCode); code != "" {
+			summary += "\n\nReason code: `" + code + "`"
+		}
+		publishFinal(conclusion, title, summary)
+		return
+	}
+
+	refundCredit := func(reason string) bool {
+		if debitRes.DebitID == "" {
+			return false
+		}
+		refRes, refErr := s.cfg.Entitlements.RefundAutoFixCredit(ctx, AutoFixRefundRequest{
+			DebitID:           debitRes.DebitID,
+			InstallationID:    af.installID,
+			RepositoryID:      fmt.Sprintf("%d", af.repository.ID),
+			RepositoryName:    job.owner + "/" + job.repoName,
+			RepositoryOwnerID: af.repository.Owner.ID,
+			Reason:            reason,
+			IdempotencyKey:    job.deliveryID + ":refund",
+		})
+		return refErr == nil && refRes.Refunded
+	}
+
+	afRunner := s.autoFixRunner()
+	if afRunner == nil {
+		refunded := refundCredit("autofix_runner_unconfigured")
+		summary := "Hosted auto-fix patch runner is not configured."
+		if refunded {
+			summary += " Debited credit has been refunded."
+		}
+		publishFinal("failure", "DevCouncil Auto-Fix: runner unconfigured", summary)
+		return
+	}
+
+	cloneURL := strings.TrimSpace(af.repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+	}
+	patchRes, patchErr := afRunner.RunAutoFixPatch(ctx, AutoFixPatchRequest{
+		Owner:        job.owner,
+		Repo:         job.repoName,
+		CloneURL:     cloneURL,
+		InstallToken: installToken,
+		BaseSHA:      af.baseSHA,
+		HeadSHA:      af.headSHA,
+		HeadRef:      af.headRef,
+		PullNumber:   af.pullNumber,
+		Private:      !af.repository.IsPublic(),
+	})
+	if patchErr != nil {
+		refunded := refundCredit("patch_generation_failed")
+		summary := "Manvi failed to generate a verified patch inside the credential-free sandbox."
+		if refunded {
+			summary += " Debited credit has been refunded."
+		}
+		publishFinal("failure", "DevCouncil Auto-Fix: patch generation failed", summary)
+		return
+	}
+
+	commitRes, commitErr := s.cfg.GitHub.CreateAutoFixCommit(ctx, AutoFixCommitRequest{
+		InstallationID: af.installID,
+		Owner:          job.owner,
+		Repo:           job.repoName,
+		HeadRef:        af.headRef,
+		ParentSHA:      af.headSHA,
+		Message:        patchRes.CommitMessage,
+		Changes:        patchRes.Changes,
+	})
+	if commitErr != nil {
+		if errors.Is(commitErr, ErrStaleHeadSHA) {
+			refunded := refundCredit("stale_head_sha")
+			summary := fmt.Sprintf("Branch `refs/heads/%s` advanced past `%s` while auto-fix was running. Aborted without force-pushing.", af.headRef, af.headSHA[:7])
+			if refunded {
+				summary += " Debited credit has been refunded."
+			}
+			publishFinal("action_required", "DevCouncil Auto-Fix: branch advanced (aborted safely)", summary)
+			return
+		}
+		refunded := refundCredit("commit_publish_failed")
+		summary := "Verified patch could not be published via the GitHub Git Data API."
+		if refunded {
+			summary += " Debited credit has been refunded."
+		}
+		publishFinal("failure", "DevCouncil Auto-Fix: commit publication failed", summary)
+		return
+	}
+
+	summary := fmt.Sprintf("Published verified auto-fix commit `%s` to `%s` (%d file(s)).", commitRes.CommitSHA, commitRes.Ref, len(patchRes.Changes))
+	publishFinal("success", "DevCouncil Auto-Fix: commit published", summary)
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
@@ -490,6 +816,17 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 
 	annotations := buildCheckAnnotations(report)
 
+	var actions []CheckRunAction
+	if conclusion == "failure" && !isDegraded && report.Summary.BlockingFindings > 0 && s.autoFixRunner() != nil {
+		actions = []CheckRunAction{
+			{
+				Label:       "Auto-fix with Manvi",
+				Description: "Generate a verified patch and publish one commit to this PR branch",
+				Identifier:  AutoFixActionIdentifier,
+			},
+		}
+	}
+
 	return CheckRunRequest{
 		Name:       CheckRunName,
 		HeadSHA:    headSHA,
@@ -500,6 +837,7 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 			Summary:     summary,
 			Annotations: annotations,
 		},
+		Actions: actions,
 	}
 }
 

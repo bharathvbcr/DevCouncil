@@ -56,10 +56,56 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// GitCommitRef identifies a commit SHA, optional branch ref, and its repository.
 type GitCommitRef struct {
 	SHA  string          `json:"sha"`
+	Ref  string          `json:"ref,omitempty"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// CheckRunEvent is the subset of GitHub's `check_run` webhook payload consumed
+// when a user triggers a `requested_action` (e.g. `autofix`).
+type CheckRunEvent struct {
+	Action          string          `json:"action"`
+	CheckRun        CheckRunBody    `json:"check_run"`
+	RequestedAction RequestedAction `json:"requested_action"`
+	Repository      RepositoryBody  `json:"repository"`
+	Installation    InstallationRef `json:"installation"`
+}
+
+// CheckRunBody carries the Check Run metadata and associated pull requests.
+type CheckRunBody struct {
+	ID           int64                 `json:"id"`
+	Name         string                `json:"name"`
+	HeadSHA      string                `json:"head_sha"`
+	PullRequests []CheckRunPullRequest `json:"pull_requests,omitempty"`
+}
+
+// CheckRunPullRequest is a pull request reference embedded in a `check_run` webhook.
+type CheckRunPullRequest struct {
+	Number int          `json:"number"`
+	Head   GitCommitRef `json:"head"`
+	Base   GitCommitRef `json:"base"`
+}
+
+// RequestedAction identifies which Checks API action button the user clicked.
+type RequestedAction struct {
+	Identifier string `json:"identifier"`
+}
+
+// IsSameRepositoryPR reports whether the pull request head and base commits
+// unambiguously belong to `repo` (rejecting cross-repository fork PRs).
+func IsSameRepositoryPR(repo RepositoryBody, head, base GitCommitRef) bool {
+	if repo.ID <= 0 {
+		return false
+	}
+	if head.Repo == nil || head.Repo.ID != repo.ID {
+		return false
+	}
+	if base.Repo != nil && base.Repo.ID != repo.ID {
+		return false
+	}
+	return true
 }
 
 // RepositoryBody identifies the target repository and its visibility.
