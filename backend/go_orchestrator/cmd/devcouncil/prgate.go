@@ -35,6 +35,7 @@ func runPRGate(args []string) int {
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
+                     [--allow-incomplete-blast]
                      [--coverage PATH] [--timeout 5m]
 
 Exit codes:
@@ -46,22 +47,23 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
-		emitAnnotations bool
-		buildIndex      bool
-		coveragePath    string
-		timeout         time.Duration
+		baseFlag             string
+		headFlag             string
+		repoFlag             string
+		projectRootFlag      string
+		modeFlag             string
+		devmapFlag           string
+		dcverifyFlag         string
+		dcredactFlag         string
+		formatFlag           string
+		jsonOut              string
+		markdownOut          string
+		sarifOut             string
+		emitAnnotations      bool
+		buildIndex           bool
+		allowIncompleteBlast bool
+		coveragePath         string
+		timeout              time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -77,6 +79,7 @@ Exit codes:
 	fs.StringVar(&sarifOut, "sarif-out", "", "write SARIF 2.1.0 report to PATH")
 	fs.BoolVar(&emitAnnotations, "annotations", false, "also print GitHub workflow annotations")
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
+	fs.BoolVar(&allowIncompleteBlast, "allow-incomplete-blast", false, "allow incomplete DevMap blast analysis by downgrading completeness gaps to notices (never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 
@@ -287,13 +290,14 @@ Exit codes:
 	}
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:         mode,
-		BaseSHA:      baseFlag,
-		HeadSHA:      headSHA,
-		MergeBaseSHA: mergeBaseSHA,
-		Range:        rangeRes,
-		Blast:        blast,
-		BlastErr:     blastErr,
+		Mode:                 mode,
+		AllowIncompleteBlast: allowIncompleteBlast,
+		BaseSHA:              baseFlag,
+		HeadSHA:              headSHA,
+		MergeBaseSHA:         mergeBaseSHA,
+		Range:                rangeRes,
+		Blast:                blast,
+		BlastErr:             blastErr,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

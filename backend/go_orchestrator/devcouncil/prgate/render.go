@@ -122,14 +122,20 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "- **Gates run:** %s\n", strings.Join(safeGates, ", "))
 	}
 
-	b.WriteString("\n| Metric | Count |\n| --- | ---: |\n")
+	if r.AllowIncompleteBlast && r.Blast.Available && !r.Blast.Complete {
+		b.WriteString("\n> **Warning:** Incomplete blast analysis was allowed via `--allow-incomplete-blast`; impact and affected-test results are a lower bound.\n")
+	}
+
+	b.WriteString("\n| Metric | Value |\n| --- | ---: |\n")
 	fmt.Fprintf(&b, "| Changed files | %d |\n", r.Summary.ChangedFiles)
 	fmt.Fprintf(&b, "| Blocking findings | %d |\n", r.Summary.BlockingFindings)
 	fmt.Fprintf(&b, "| Advisory findings | %d |\n", r.Summary.AdvisoryFindings)
 	fmt.Fprintf(&b, "| Author `allow-stub` markers | %d |\n", r.Summary.StubAllowed)
 	fmt.Fprintf(&b, "| Degraded checks | %d |\n", r.Summary.Degraded)
+	fmt.Fprintf(&b, "| Notices | %d |\n", r.Summary.Notices)
 	fmt.Fprintf(&b, "| Sensitive config/workflow paths | %d |\n", r.Summary.SensitivePaths)
 	fmt.Fprintf(&b, "| Affected test files (DevMap) | %d |\n", r.Summary.AffectedTests)
+	fmt.Fprintf(&b, "| Blast complete | %s |\n", safeBlastCompleteLabel(r.Blast))
 
 	if len(r.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")
@@ -229,6 +235,16 @@ func safeCoverageLabel(c CoverageSummary) string {
 		return "measured"
 	}
 	return "not measured"
+}
+
+func safeBlastCompleteLabel(b BlastQualification) string {
+	if !b.Available {
+		return "unavailable"
+	}
+	if b.Complete {
+		return "yes"
+	}
+	return "no"
 }
 
 func shortSHA(sha string) string {
@@ -362,11 +378,11 @@ type sarifRegion struct {
 	StartLine int `json:"startLine"`
 }
 
-// RenderSARIF renders a deterministic SARIF 2.1.0 document containing findings
-// and degraded checks using ONLY fixed per-gate messages and URI-encoded relative paths.
+// RenderSARIF renders a deterministic SARIF 2.1.0 document containing findings,
+// degraded checks, and notices using ONLY fixed per-gate messages and URI-encoded relative paths.
 func RenderSARIF(r Report) ([]byte, error) {
 	rulesMap := map[string]sarifRule{}
-	results := make([]sarifResult, 0, len(r.Findings)+len(r.Degraded))
+	results := make([]sarifResult, 0, len(r.Findings)+len(r.Degraded)+len(r.Notices))
 
 	addRule := func(id, desc string) {
 		if _, exists := rulesMap[id]; !exists {
@@ -422,6 +438,35 @@ func RenderSARIF(r Report) ([]byte, error) {
 			Message: sarifMessage{Text: d.Message},
 		}
 		if uri := sarifURI(d.Path); uri != "" {
+			res.Locations = []sarifLocation{{
+				PhysicalLocation: sarifPhysicalLocation{
+					ArtifactLocation: sarifArtifactLocation{URI: uri},
+				},
+			}}
+		}
+		results = append(results, res)
+	}
+
+	if r.AllowIncompleteBlast && r.Blast.Available && !r.Blast.Complete {
+		ruleID := "notice/blast_incomplete_waiver"
+		msg := "Incomplete blast analysis was allowed via --allow-incomplete-blast; impact and affected-test results are a lower bound."
+		addRule(ruleID, msg)
+		results = append(results, sarifResult{
+			RuleID:  ruleID,
+			Level:   "note",
+			Message: sarifMessage{Text: msg},
+		})
+	}
+
+	for _, n := range r.Notices {
+		ruleID := "notice/" + safeWord(n.Code)
+		addRule(ruleID, n.Message)
+		res := sarifResult{
+			RuleID:  ruleID,
+			Level:   "note",
+			Message: sarifMessage{Text: n.Message},
+		}
+		if uri := sarifURI(n.Path); uri != "" {
 			res.Locations = []sarifLocation{{
 				PhysicalLocation: sarifPhysicalLocation{
 					ArtifactLocation: sarifArtifactLocation{URI: uri},

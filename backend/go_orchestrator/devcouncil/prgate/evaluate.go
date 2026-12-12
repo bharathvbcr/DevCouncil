@@ -98,7 +98,9 @@ func Evaluate(in EvalInput) Report {
 		return errorReport(in, "checkout_head_mismatch", "devcouncil pr-gate: checked-out HEAD does not match PR head SHA")
 	}
 
-	blastQ := QualifyBlast(in.Blast, in.BlastErr, in.HeadSHA)
+	blastQ := QualifyBlastWithOptions(in.Blast, in.BlastErr, in.HeadSHA, BlastOptions{
+		AllowIncompleteBlast: in.AllowIncompleteBlast,
+	})
 
 	findings := make([]FindingItem, 0, len(in.Range.Gaps))
 	stubAllowed := make([]StubAllowedItem, 0, in.Range.StubAllowedCount)
@@ -209,22 +211,23 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	rep := Report{
-		Schema:          SchemaVersion,
-		ShouldPost:      true,
-		StatusContext:   StatusContext,
-		Mode:            mode,
-		BaseSHA:         in.BaseSHA,
-		HeadSHA:         in.HeadSHA,
-		MergeBaseSHA:    in.MergeBaseSHA,
-		GatesRun:        gatesRun,
-		Coverage:        cov,
-		Blast:           blastQ,
-		Findings:        findings,
-		StubAllowed:     stubAllowed,
-		Degraded:        degraded,
-		Notices:         notices,
-		SensitivePaths:  sensitive,
-		DependencyPaths: deps,
+		Schema:               SchemaVersion,
+		ShouldPost:           true,
+		StatusContext:        StatusContext,
+		Mode:                 mode,
+		AllowIncompleteBlast: in.AllowIncompleteBlast,
+		BaseSHA:              in.BaseSHA,
+		HeadSHA:              in.HeadSHA,
+		MergeBaseSHA:         in.MergeBaseSHA,
+		GatesRun:             gatesRun,
+		Coverage:             cov,
+		Blast:                blastQ,
+		Findings:             findings,
+		StubAllowed:          stubAllowed,
+		Degraded:             degraded,
+		Notices:              notices,
+		SensitivePaths:       sensitive,
+		DependencyPaths:      deps,
 		Summary: SummaryCounts{
 			ChangedFiles:     len(in.Range.ChangedFiles),
 			BlockingFindings: blockingCount,
@@ -279,6 +282,12 @@ func Evaluate(in EvalInput) Report {
 		rep.StatusState = "error"
 		rep.ErrorCode = "degraded"
 		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: degraded (%d incomplete check(s))", len(degraded)))
+	case blastQ.Available && !blastQ.Complete && !in.AllowIncompleteBlast:
+		rep.Outcome = OutcomeError
+		rep.ExitCode = ExitError
+		rep.StatusState = "error"
+		rep.ErrorCode = "blast_incomplete"
+		rep.StatusDescription = clampDescription("devcouncil pr-gate: blast analysis is incomplete")
 	case in.Range.Status != "verified" || !in.Range.Passed:
 		rep.Outcome = OutcomeError
 		rep.ExitCode = ExitError
@@ -289,7 +298,11 @@ func Evaluate(in EvalInput) Report {
 		rep.Outcome = OutcomeSuccess
 		rep.ExitCode = ExitPass
 		rep.StatusState = "success"
-		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed (%d file(s), %d advisory, %d allow-stub)", rep.Summary.ChangedFiles, advisoryCount, len(stubAllowed)))
+		if in.AllowIncompleteBlast && blastQ.Available && !blastQ.Complete {
+			rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed with incomplete blast waiver (%d file(s), %d advisory, %d notice(s))", rep.Summary.ChangedFiles, advisoryCount, len(notices)))
+		} else {
+			rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed (%d file(s), %d advisory, %d allow-stub)", rep.Summary.ChangedFiles, advisoryCount, len(stubAllowed)))
+		}
 	}
 
 	return rep
