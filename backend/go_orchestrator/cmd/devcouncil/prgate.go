@@ -47,18 +47,18 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
+		baseFlag         string
+		headFlag         string
+		repoFlag         string
+		projectRootFlag  string
+		modeFlag         string
+		devmapFlag       string
+		dcverifyFlag     string
+		dcredactFlag     string
+		formatFlag       string
+		jsonOut          string
+		markdownOut      string
+		sarifOut         string
 		emitAnnotations  bool
 		buildIndex       bool
 		accessProvenance bool
