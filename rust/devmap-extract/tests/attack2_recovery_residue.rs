@@ -247,7 +247,6 @@ const COUNTED: &[&str] = &[
     "func f() {\n    _ = (b as? T ?? (c as? U ?? .x()).y())\n}\n",
     "func f() {\n    _ = b as? T ?? (c as? U ?? .x()).y()\n}\n",
     "func f() {\n    _ = (c as? U ?? .x()).y()\n}\n",
-    "func f() {\n    _ = (b as? (c as? T).U)\n}\n",
     "func f() {\n    _ = (b as? T).u ?? (c as? V).w\n}\n",
     // two bare casts in one expression, each with its own member
     "func f() {\n    _ = [b as? T ?? .x(), c as? U ?? .y()]\n}\n",
@@ -298,6 +297,14 @@ fn every_refused_member_is_one_note_in_the_shapes_the_move_could_disturb() {
         COUNTED.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Malformed nested cast with a trailing `.U` (not a cast-coalesce): under
+    // tree-sitter 0.26 error recovery, tree-sitter-swift parses `(b as? (c
+    // [ERROR]).U)` as `navigation_expression(as_expression, .U)`, so `.U` is
+    // refused once off the bare cast with no leaked receiver.
+    let nested_cast = ex("a.swift", "func f() {\n    _ = (b as? (c as? T).U)\n}\n");
+    assert_eq!(note_count(&nested_cast), 1, "{}", describe(&nested_cast));
+    assert!(leaks(&nested_cast).is_empty(), "{}", describe(&nested_cast));
 }
 
 // ------------------------------------------------------------- ATTACK 2 (meta)
