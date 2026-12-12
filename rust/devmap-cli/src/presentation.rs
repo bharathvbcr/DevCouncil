@@ -87,6 +87,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Literals(_) => ("Literals", "Finding where a string is written"),
         Commands::DocDrift(_) => ("Doc drift", "Checking the docs against the code"),
         Commands::Deps(_) => ("Dependencies", "Following the connections"),
+        Commands::Access(_) => ("Accesses", "Checking symbol reads and writes"),
         Commands::Impact(_) => ("Impact", "Tracing the ripples"),
         Commands::Neighbors(_) => ("Neighbors", "Meeting the neighbors"),
         Commands::Trace(_) => ("Call trail", "Following the call trail"),

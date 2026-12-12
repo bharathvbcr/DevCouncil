@@ -4,6 +4,7 @@
 use crate::cli::{Cli, Commands};
 use crate::reporter::ProgressReporter;
 
+pub(crate) mod access;
 pub(crate) mod affected;
 pub(crate) mod agents;
 pub(crate) mod api_impact;
@@ -103,6 +104,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Search(args) => search::run(cli, args),
         Commands::Ask(args) => ask::run(cli, args),
         Commands::Deps(args) => deps::run(cli, args),
+        Commands::Access(args) => access::run(cli, args),
         Commands::Impact(args) => impact::run(cli, args),
         Commands::Neighbors(args) => neighbors::run(cli, args),
         Commands::Trace(args) => trace::run(cli, args),

@@ -1255,6 +1255,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_impact", "impact"),
     ("devmap_trace", "trace"),
     ("devmap_neighbors", "neighbors"),
+    ("devmap_access", "access"),
     ("devmap_dead_symbols", "dead"),
     ("devmap_skeleton", "skeleton"),
     ("devmap_clones", "clones"),
@@ -1716,6 +1717,49 @@ underneath the answer.",
                     "min_rung": rung_prop()
                 },
                 "required": ["targets"],
+                "additionalProperties": false
+            }),
+        ),
+        "access" => (
+            "Bi-directional symbol access query (`targets`, `accessors`, or `both` from one \
+generation snapshot). Reports `access_accounting` with separate pre-filter counts for `read`, \
+`write`, `read_write`, and `unrecorded` sites (never counting unrecorded sites as reads), plus \
+budget truncation (`shown + hidden == total`) and `walk_incomplete` warnings.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "maxLength": 4096,
+                        "description": "Symbol or function name (e.g. `file::symbol` or `symbol`)."},
+                    "direction": {
+                        "type": "string",
+                        "enum": devmap_query::AccessDirection::ALL
+                            .iter()
+                            .map(|d| d.label())
+                            .collect::<Vec<_>>(),
+                        "default": devmap_query::AccessDirection::Both.label(),
+                        "description": "Query direction: `targets` (outgoing accesses from a symbol), \
+`accessors` (incoming readers/writers/mutators of a symbol), or `both` (both halves from one \
+generation snapshot with split budget)."
+                    },
+                    "modes": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": devmap_query::AccessMode::ALL
+                                .iter()
+                                .map(|m| m.label())
+                                .collect::<Vec<_>>()
+                        },
+                        "minItems": 1,
+                        "maxItems": devmap_query::AccessMode::ALL.len(),
+                        "description": "Optional access-mode filter (`read`, `write`, `read_write`, \
+`unrecorded`). Pre-filter counts across all four modes remain reported in `access_accounting`."
+                    },
+                    "budget": budget_prop(2000),
+                    "min_confidence": confidence_prop(),
+                    "min_rung": rung_prop()
+                },
+                "required": ["target"],
                 "additionalProperties": false
             }),
         ),
@@ -2327,6 +2371,23 @@ Candidate list to verify, not a delete list.",
                     "description": "One entry per requested target, in the order asked."}
             },
             "required": ["neighbors"],
+            "additionalProperties": true
+        }),
+        "access" => json!({
+            "type": "object",
+            "properties": {
+                "target": {"type": "string",
+                    "description": "The symbol or file target as requested."},
+                "direction": {"type": "string",
+                    "description": "Requested access direction: `targets`, `accessors`, or `both`."},
+                "modes": {"type": "array",
+                    "description": "Access-mode filter applied (`read`, `write`, `read_write`, `unrecorded`), if any."},
+                "targets": {"type": "object",
+                    "description": "Budgeted envelope of outbound symbols/targets accessed by `target`, with pre-filter `access_accounting`."},
+                "accessors": {"type": "object",
+                    "description": "Budgeted envelope of inbound symbols/accessors accessing `target`, with pre-filter `access_accounting`."}
+            },
+            "required": ["target", "direction"],
             "additionalProperties": true
         }),
         "clones" => json!({
@@ -6079,5 +6140,85 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn devmap_access_tool_is_registered_outside_core_and_answers_with_valid_schema() {
+        assert!(
+            super::TOOL_NAMES.contains(&"devmap_access"),
+            "devmap_access must be registered in TOOL_NAMES"
+        );
+        assert!(
+            !super::CORE_TOOL_NAMES.contains(&"devmap_access"),
+            "devmap_access must remain outside CORE_TOOL_NAMES"
+        );
+
+        let scratch_dir = scratch("mcp-access");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_access",
+                "arguments": {
+                    "target": "greet",
+                    "direction": "both"
+                }
+            }
+        })
+        .to_string();
+        let reply = handle_line(&slot, &call).await.expect("access reply");
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        let structured = &reply["result"]["structuredContent"];
+        assert_eq!(structured["direction"], json!("both"));
+        assert!(structured["targets"].is_object());
+        assert!(structured["accessors"].is_object());
+        assert_eq!(
+            super::structured_content_violation("devmap_access", structured),
+            None,
+            "structuredContent must satisfy devmap_access outputSchema"
+        );
+
+        // Invalid direction is rejected cleanly as a tool error.
+        let bad_dir = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_access",
+                "arguments": {
+                    "target": "greet",
+                    "direction": "sideways"
+                }
+            }
+        })
+        .to_string();
+        let bad_reply = handle_line(&slot, &bad_dir).await.expect("bad dir reply");
+        assert_eq!(bad_reply["result"]["isError"], json!(true), "{bad_reply}");
+
+        // Invalid mode is rejected cleanly as a tool error.
+        let bad_mode = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_access",
+                "arguments": {
+                    "target": "greet",
+                    "modes": ["bogus"]
+                }
+            }
+        })
+        .to_string();
+        let bad_mode_reply = handle_line(&slot, &bad_mode).await.expect("bad mode reply");
+        assert_eq!(
+            bad_mode_reply["result"]["isError"],
+            json!(true),
+            "{bad_mode_reply}"
+        );
     }
 }

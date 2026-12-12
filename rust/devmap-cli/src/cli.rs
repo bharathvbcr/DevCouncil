@@ -452,6 +452,9 @@ pub(crate) enum Commands {
     /// from `--semantic` search, which ranks names only.
     Ask(commands::ask::Args),
     Deps(commands::deps::Args),
+    /// Bi-directional symbol access query (`targets`, `accessors`, or `both`)
+    /// with optional access-mode filtering and explicit unrecorded-site accounting.
+    Access(commands::access::Args),
     Impact(commands::impact::Args),
     /// Callers and callees for several targets in one invocation.
     ///
@@ -938,6 +941,32 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_rung(min_rung)?;
             check_confidence(*min_confidence)
         }
+        Commands::Access(commands::access::Args {
+            direction,
+            modes,
+            budget,
+            min_confidence,
+            min_rung,
+            ..
+        }) => {
+            if devmap_query::AccessDirection::parse(direction).is_none() {
+                return Err(format!(
+                    "unknown --direction {:?}; expected one of: targets, accessors, both",
+                    direction
+                ));
+            }
+            for mode in modes {
+                if devmap_query::AccessMode::parse(mode).is_none() {
+                    return Err(format!(
+                        "unknown --mode {:?}; expected one of: read, write, read_write, unrecorded",
+                        mode
+                    ));
+                }
+            }
+            check_budget(*budget)?;
+            check_rung(min_rung)?;
+            check_confidence(*min_confidence)
+        }
         Commands::Impact(commands::impact::Args {
             budget,
             depth,
@@ -1113,6 +1142,7 @@ impl Commands {
             Commands::Ask(args) if args.evidence => "ask_evidence",
             Commands::Ask(_) => "ask",
             Commands::Deps(_) => "deps",
+            Commands::Access(_) => "access",
             Commands::Impact(_) => "impact",
             Commands::Neighbors(_) => "neighbors",
             Commands::Trace(_) => "trace",
