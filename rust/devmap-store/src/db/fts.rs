@@ -15,7 +15,7 @@
 //!   creates a fresh sidecar, and repopulates `nodes_fts` from `payload_nodes`
 //!   without modifying `devmap.sqlite`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use devmap_extract::paths::fts_path_for_store;
@@ -1076,7 +1076,7 @@ impl Store {
             if !deleted_payloads.is_empty() {
                 let mut del_stmt =
                     tx.prepare_cached("DELETE FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2")?;
-                let mut seen = HashSet::new();
+                let mut seen = std::collections::HashSet::new();
                 for &payload_id in deleted_payloads {
                     if seen.insert(payload_id) {
                         let low = payload_id << NODE_ORD_BITS;

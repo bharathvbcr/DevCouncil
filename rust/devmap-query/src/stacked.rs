@@ -4891,7 +4891,7 @@ mod tests {
     use std::process::Command;
     #[cfg(feature = "parse")]
     use std::sync::atomic::{AtomicU64, Ordering};
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "parse"))]
     use std::sync::Arc;
 
     /// `with_fake_git` replaces `PATH` for the whole process, so every test that
