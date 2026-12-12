@@ -117,6 +117,11 @@ pub enum UnattributedReason {
     /// The file has no post-image lines to intersect: it was deleted, or its
     /// content is binary.
     NoPostImageLines { status: String },
+    /// The file was renamed without content edits. Indexed symbols from the
+    /// new or pre-image path are seeded when available, but pre-image
+    /// importers referencing the old path cannot be verified from a pure
+    /// rename.
+    FileRenamed { from: String },
     /// The spans and the content did not share a basis, so no line could be
     /// placed without inventing the arithmetic.
     BasisMismatch {
@@ -159,6 +164,10 @@ impl UnattributedReason {
             UnattributedReason::NoPostImageLines { status } => {
                 format!("the file is {status} in the post-image, so it has no lines to place")
             }
+            UnattributedReason::FileRenamed { from } => format!(
+                "the file was renamed from {from} without content edits; pre-image importers \
+                 cannot be verified from a pure rename"
+            ),
             UnattributedReason::BasisMismatch {
                 spans_taken_against,
                 lines_built_from,
@@ -693,9 +702,14 @@ fn place_file<G: CodeGraph>(
     } = out;
     // A file with no post-image lines cannot be intersected with anything. Its
     // ranges are empty by construction, so there is nothing to mark
-    // unattributed either — but the file is still reported as changed, and
-    // saying why it contributed no seeds is the point.
+    // unattributed either — but for a deleted file we still seed any symbols
+    // the graph still holds for that path so callers and affected tests are
+    // surfaced, and we record why no post-image lines could be placed.
     if matches!(file.status, ChangeStatus::Deleted | ChangeStatus::Binary) {
+        if matches!(file.status, ChangeStatus::Deleted) {
+            let (symbols, _) = graph.symbols_in(&file.path);
+            seed_file_symbols(seeds, symbols, None, true);
+        }
         unattributed.push(UnattributedChange {
             path: file.path.clone(),
             start_line: 0,
@@ -722,9 +736,30 @@ fn place_file<G: CodeGraph>(
         return;
     }
     if file.ranges.is_empty() {
-        // A mode-only change, or a rename with no edits. Nothing changed
-        // inside the content, so there is nothing to place and nothing
-        // missing.
+        if let Some(old_path) = &file.renamed_from {
+            let (new_symbols, new_basis) = graph.symbols_in(&file.path);
+            if !new_symbols.is_empty() {
+                let line_index = blobs
+                    .read(until, &file.path)
+                    .ok()
+                    .filter(|resolved| new_basis.comparable_with(&resolved.identity))
+                    .map(|resolved| LineIndex::new(&resolved.content));
+                seed_file_symbols(seeds, new_symbols, line_index.as_ref(), false);
+            }
+            let (old_symbols, _) = graph.symbols_in(old_path);
+            seed_file_symbols(seeds, old_symbols, None, false);
+            unattributed.push(UnattributedChange {
+                path: file.path.clone(),
+                start_line: 0,
+                end_line: 0,
+                reason: UnattributedReason::FileRenamed {
+                    from: old_path.clone(),
+                },
+            });
+            return;
+        }
+        // A mode-only change with no rename. Nothing changed inside the
+        // content, so there is nothing to place and nothing missing.
         return;
     }
 
@@ -873,6 +908,39 @@ fn place_file<G: CodeGraph>(
                 },
             });
         }
+    }
+}
+
+/// Seed all indexed symbols from a deleted or pure-renamed file.
+fn seed_file_symbols(
+    seeds: &mut BTreeMap<String, SeedSymbol>,
+    symbols: Vec<GraphSymbol>,
+    line_index: Option<&LineIndex>,
+    deletion_only: bool,
+) {
+    for symbol in symbols {
+        let (start_line, end_line) = match line_index {
+            Some(index) => {
+                let span = Span {
+                    start_byte: symbol.span_start,
+                    end_byte: symbol.span_end,
+                };
+                let (start, end) = index.line_range(&span);
+                let end = if end < start { start } else { end };
+                (start, end)
+            }
+            None => (0, 0),
+        };
+        seeds
+            .entry(symbol.qualified_name.clone())
+            .or_insert_with(|| SeedSymbol {
+                qualified_name: symbol.qualified_name,
+                file_path: symbol.file_path,
+                start_line,
+                end_line,
+                changed_lines: 0,
+                deletion_only,
+            });
     }
 }
 

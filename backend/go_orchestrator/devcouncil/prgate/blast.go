@@ -16,6 +16,8 @@ const (
 	BlastErrInvalidPath          = "blast_invalid_path"
 
 	BlastDegFileNotIndexed     = "blast_file_not_indexed"
+	BlastDegFileRenamed        = "blast_file_renamed"
+	BlastDegFileDeleted        = "blast_file_deleted"
 	BlastDegBasisMismatch      = "blast_basis_mismatch"
 	BlastDegContentUnavailable = "blast_content_unavailable"
 	BlastDegBeyondEndOfFile    = "blast_beyond_end_of_file"
@@ -35,9 +37,10 @@ const (
 //   - Decode/invocation failure, Head() != headSHA, invalid repository paths,
 //     or change_unattributed/unattributed list disagreement -> Error.
 //   - impact_incomplete, affected_tests_incomplete, owners_unavailable,
-//     outside_every_symbol, no_post_image_lines -> Notices only.
-//   - file_not_indexed, basis_mismatch, content_unavailable,
-//     beyond_end_of_file, or any unknown unavailable/unattributed kind -> Degraded.
+//     outside_every_symbol, binary no_post_image_lines -> Notices only.
+//   - file_not_indexed, file_renamed, deleted no_post_image_lines,
+//     basis_mismatch, content_unavailable, beyond_end_of_file, or any unknown
+//     unavailable/unattributed kind -> Degraded.
 func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQualification {
 	q := BlastQualification{
 		AffectedTests: []string{},
@@ -78,6 +81,13 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 			q.Error = true
 			q.ErrorCode = BlastErrInvalidPath
 			return q
+		}
+		if u.From != "" {
+			if err := gitrev.CheckRepoPath(u.From); err != nil {
+				q.Error = true
+				q.ErrorCode = BlastErrInvalidPath
+				return q
+			}
 		}
 	}
 
@@ -151,10 +161,24 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 				Message: "Changed lines lie outside any indexed symbol; impact is a lower bound.",
 			})
 		case "no_post_image_lines":
-			q.Notices = append(q.Notices, NoticeItem{
-				Code:    BlastNoticeNoPostImageLines,
+			if u.Status == "deleted" {
+				q.Degraded = append(q.Degraded, DegradedItem{
+					Code:    BlastDegFileDeleted,
+					Path:    u.Path,
+					Message: "Deleted file has no post-image lines; pre-image importers cannot be fully verified.",
+				})
+			} else {
+				q.Notices = append(q.Notices, NoticeItem{
+					Code:    BlastNoticeNoPostImageLines,
+					Path:    u.Path,
+					Message: "Changed hunk has no post-image lines to map to a symbol.",
+				})
+			}
+		case "file_renamed":
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegFileRenamed,
 				Path:    u.Path,
-				Message: "Changed hunk has no post-image lines to map to a symbol.",
+				Message: "File was renamed without content edits; pre-image importers cannot be verified.",
 			})
 		case "file_not_indexed":
 			q.Degraded = append(q.Degraded, DegradedItem{
