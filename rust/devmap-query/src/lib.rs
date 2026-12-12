@@ -5,6 +5,7 @@
 // across several builders.
 #![recursion_limit = "512"]
 
+pub mod access;
 pub mod api_routes;
 pub mod artifacts;
 pub mod ast;
@@ -53,6 +54,11 @@ pub mod workspace_answer;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
+pub use access::{
+    access_mode_label, hydrate_access_edges, hydrate_reference_edge, AccessDirection,
+    AccessHydrationReport, AccessQueryOptions, HydratedAccessEdge, DEFAULT_HYDRATION_FILE_BUDGET,
+    UNRECORDED_ACCESS_LABEL,
+};
 pub use artifacts::{
     should_regenerate, write_atomic, writer_identity, ArtifactCurrency, ArtifactFingerprint,
     ArtifactRecord, ArtifactStamp,

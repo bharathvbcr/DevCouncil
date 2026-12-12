@@ -293,6 +293,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
                 enclosing_symbol: call.caller_symbol,
                 assigned_to: None,
                 receiver_expr: call.receiver_expr,
+                access_mode: None,
             }));
             references
         },

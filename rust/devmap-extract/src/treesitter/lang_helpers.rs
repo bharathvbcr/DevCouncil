@@ -1030,6 +1030,7 @@ pub(super) fn extracted_reference(
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
         receiver_expr: member_access_receiver(node, source),
+        access_mode: None,
     }
 }
 
@@ -1369,6 +1370,7 @@ pub(super) fn rust_push_attr_callback(
         enclosing_symbol,
         assigned_to: None,
         receiver_expr,
+        access_mode: None,
     });
 }
 
