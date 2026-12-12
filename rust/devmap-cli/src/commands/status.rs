@@ -399,6 +399,14 @@ fn host_contract_fields(
             // queried however current its schema; `degraded_reason` says why.
             serde_json::json!(reader_ready && generation_id.is_some() && !search_index_damaged),
         ),
+        (
+            "content_bearing_keys".into(),
+            serde_json::json!(devmap_query::CONTENT_BEARING_KEYS),
+        ),
+        (
+            "path_keys".into(),
+            serde_json::json!(devmap_query::PATH_KEYS),
+        ),
     ])
 }
 

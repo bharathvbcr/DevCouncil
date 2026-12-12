@@ -376,7 +376,17 @@ pub const CONTENT_BEARING_KEYS: &[&str] = &[
     // `impact` `unresolved_namesakes.sites`: the expression a call was made on,
     // up to 64 characters of the file. Never repeated in prose.
     "receiver",
+    // `preview`: the on-disk declaration text prior to the candidate edit.
+    "was",
 ];
+
+/// JSON keys under which a content-bearing object names its repository-relative
+/// file path.
+///
+/// Every object carrying a key from [`CONTENT_BEARING_KEYS`] carries one of
+/// these keys locally so a host read gate can attribute and judge the item
+/// without walking parent objects.
+pub const PATH_KEYS: &[&str] = &["file_path", "path", "source_file", "file"];
 
 /// Whether the string at JSON path `path` (dot-joined keys, array indices
 /// elided, e.g. `$.definitions.items.callers.items.evidence.source`) is file
@@ -477,16 +487,21 @@ pub enum PreviewChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewSymbol {
+    pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
     pub kind: String,
     pub change: PreviewChange,
-    /// The indexed declaration, when there was one.
+    /// The indexed declaration, when there was one (withheld on secret paths).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was: Option<String>,
     /// The buffer's declaration, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<String>,
+    /// `"secret_path"` when the file is one of `policy.SecretPathPatterns` and
+    /// on-disk declaration text (`was`) was withheld. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -949,6 +964,7 @@ pub enum SkeletonPresence {
 /// One definition as a signature and a span — never the body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkeletonSymbol {
+    pub file_path: String,
     pub qualified_name: String,
     pub kind: String,
     /// One-based inclusive lines in the on-disk file when it could be read;
