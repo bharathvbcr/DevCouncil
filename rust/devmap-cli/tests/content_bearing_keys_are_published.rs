@@ -8,10 +8,11 @@
 //! answer. It also pins the `withheld` marker: a secret-path file's content key
 //! is empty *and* says why, and an ordinary file has no such key.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
-use devmap_query::model::{is_content_bearing_path, CONTENT_BEARING_KEYS};
+use devmap_query::model::{is_content_bearing_path, CONTENT_BEARING_KEYS, PATH_KEYS};
 use serde_json::Value;
 
 /// Text that exists only inside a file's bytes: in a body, a literal, a
@@ -119,6 +120,66 @@ fn json(root: &Path, args: &[&str]) -> Value {
         .unwrap_or_else(|error| panic!("devmap {full:?} is not one JSON value: {error}"))
 }
 
+fn json_with_stdin(root: &Path, args: &[&str], stdin_body: &str) -> Value {
+    let mut full = vec!["--json"];
+    full.extend_from_slice(args);
+    let mut child = Command::new(devmap())
+        .args(&full)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("devmap {full:?}: {error}"));
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(stdin_body.as_bytes())
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait devmap");
+    assert!(
+        output.status.success(),
+        "devmap {full:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("devmap {full:?} is not one JSON value: {error}"))
+}
+
+/// JSON paths of objects that carry a content-bearing string without carrying a
+/// non-empty local path key from `PATH_KEYS` on the same object.
+fn unattributable_content_objects(value: &Value) -> Vec<String> {
+    fn walk(value: &Value, path: &str, out: &mut Vec<String>) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, path, out);
+                }
+            }
+            Value::Object(map) => {
+                let has_local_path = PATH_KEYS.iter().any(|key| {
+                    map.get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                });
+                for (name, child) in map {
+                    let child_path = format!("{path}.{name}");
+                    if child.is_string() && is_content_bearing_path(&child_path) && !has_local_path
+                    {
+                        out.push(child_path.clone());
+                    }
+                    walk(child, &child_path, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, "$", &mut out);
+    out
+}
+
 /// Every (key path, key, string) in `value`. A string inside an array is
 /// attributed to the key that holds the array.
 fn strings<'a>(value: &'a Value, key: &str, path: &str, out: &mut Vec<(String, String, &'a str)>) {
@@ -211,12 +272,33 @@ fn file_text_appears_only_under_published_content_keys() {
         ("search", json(&root, &["search", "LoadConfig"])),
         ("skeleton", json(&root, &["skeleton", "src/lib.rs"])),
         ("literals", json(&root, &["literals", "literaltoken"])),
+        (
+            "preview src/lib.rs",
+            json_with_stdin(
+                &root,
+                &["preview", "--file", "src/lib.rs", "--content", "-"],
+                "pub fn compute(renamed: u32) -> u32 {\n    renamed\n}\n",
+            ),
+        ),
+        (
+            "preview secrets/vault.go",
+            json_with_stdin(
+                &root,
+                &["preview", "--file", "secrets/vault.go", "--content", "-"],
+                "package secrets\n\nfunc OpenVault(newArg int) string {\n\treturn \"ok\"\n}\n",
+            ),
+        ),
     ];
     for (label, answer) in &answers {
         let found = leaks(answer, ALL_TOKENS);
         assert!(
             found.is_empty(),
             "{label}: file text under keys outside CONTENT_BEARING_KEYS: {found:?}\n{answer}"
+        );
+        let unattributable = unattributable_content_objects(answer);
+        assert!(
+            unattributable.is_empty(),
+            "{label}: content-bearing object missing local path key from PATH_KEYS: {unattributable:?}\n{answer}"
         );
     }
     // The positive side: the listed keys really do carry the text, so the
@@ -226,6 +308,7 @@ fn file_text_appears_only_under_published_content_keys() {
     assert!(!carried(by("ask --evidence"), &[BODY_TOKEN, LITERAL_TOKEN]).is_empty());
     assert!(!carried(by("skeleton"), &[SIGNATURE_TOKEN]).is_empty());
     assert!(!carried(by("literals"), &[LITERAL_TOKEN]).is_empty());
+    assert!(!carried(by("preview src/lib.rs"), &[SIGNATURE_TOKEN]).is_empty());
     // A receiver is file text and is published as such.
     assert_eq!(
         carried(by("impact resolve_with"), &[RECEIVER_TOKEN]),
@@ -368,4 +451,78 @@ fn the_host_integration_doc_lists_every_content_bearing_key() {
         CONTENT_BEARING_KEYS.len(),
         "doc rows and constant differ"
     );
+}
+
+#[test]
+fn a_secret_path_preview_withholds_was_and_an_ordinary_one_does_not() {
+    let root = fixture();
+
+    let secret_preview = json_with_stdin(
+        &root,
+        &["preview", "--file", "secrets/vault.go", "--content", "-"],
+        "package secrets\n\nfunc OpenVault(newArg int) string {\n\treturn \"ok\"\n}\n",
+    );
+    let symbols = secret_preview["symbols"].as_array().unwrap();
+    assert!(
+        !symbols.is_empty(),
+        "expected symbol delta: {secret_preview}"
+    );
+    let sym = &symbols[0];
+    assert_eq!(sym["file_path"], "secrets/vault.go", "{sym}");
+    assert!(
+        sym.get("was").is_none(),
+        "secret preview must withhold on-disk `was`: {sym}"
+    );
+    assert_eq!(sym["withheld"], "secret_path", "{sym}");
+    assert!(
+        !secret_preview.to_string().contains(SECRET_TOKEN),
+        "secret text reached preview answer: {secret_preview}"
+    );
+
+    let plain_preview = json_with_stdin(
+        &root,
+        &["preview", "--file", "src/lib.rs", "--content", "-"],
+        "pub fn compute(renamed: u32) -> u32 {\n    renamed\n}\n",
+    );
+    let plain_symbols = plain_preview["symbols"].as_array().unwrap();
+    assert!(
+        !plain_symbols.is_empty(),
+        "expected symbol delta: {plain_preview}"
+    );
+    let plain_sym = &plain_symbols[0];
+    assert_eq!(plain_sym["file_path"], "src/lib.rs", "{plain_sym}");
+    assert!(
+        plain_sym["was"]
+            .as_str()
+            .is_some_and(|w| w.contains(SIGNATURE_TOKEN)),
+        "ordinary preview should retain `was`: {plain_sym}"
+    );
+    assert!(
+        plain_sym.get("withheld").is_none(),
+        "ordinary preview must not carry withheld: {plain_sym}"
+    );
+}
+
+#[test]
+fn status_publishes_content_bearing_keys_and_path_keys() {
+    let root = fixture();
+    let status = json(&root, &["status"]);
+    assert_eq!(status["host_contract_version"], 1, "{status}");
+    let published_content: Vec<&str> = status["content_bearing_keys"]
+        .as_array()
+        .expect("content_bearing_keys array in status")
+        .iter()
+        .map(|v| v.as_str().expect("string key"))
+        .collect();
+    assert_eq!(published_content, CONTENT_BEARING_KEYS);
+    assert!(published_content.contains(&"was"));
+
+    let published_paths: Vec<&str> = status["path_keys"]
+        .as_array()
+        .expect("path_keys array in status")
+        .iter()
+        .map(|v| v.as_str().expect("string key"))
+        .collect();
+    assert_eq!(published_paths, PATH_KEYS);
+    assert!(published_paths.contains(&"file_path"));
 }

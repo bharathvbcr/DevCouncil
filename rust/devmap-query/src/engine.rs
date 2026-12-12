@@ -2855,6 +2855,7 @@ impl<'a> StoreQueryEngine<'a> {
                         _ => (None, Some("not extracted".to_string())),
                     };
                     SkeletonSymbol {
+                        file_path: path.clone(),
                         qualified_name: sym.qualified_name.clone(),
                         kind: sym.kind.as_str().to_string(),
                         start_line,
@@ -3989,17 +3990,22 @@ impl<'a> StoreQueryEngine<'a> {
                 new_by_name.insert(symbol.qualified_name.as_str(), symbol);
             }
 
+            let withheld = devmap_extract::secret::is_secret_path(path)
+                .then(|| devmap_extract::secret::WITHHELD_SECRET_PATH.to_string());
+
             let mut symbols: Vec<PreviewSymbol> = Vec::new();
             let mut bodies_not_compared = 0usize;
             for (qualified, now) in &new_by_name {
                 match old_by_name.get(qualified) {
                     None => symbols.push(PreviewSymbol {
+                        file_path: path.to_string(),
                         symbol_name: now.name.clone(),
                         qualified_name: now.qualified_name.clone(),
                         kind: now.kind.as_str().to_string(),
                         change: PreviewChange::Added,
                         was: None,
                         now: now.signature.clone(),
+                        withheld: None,
                     }),
                     Some(was) => {
                         // Declaration first: that is what a caller binds to, and a
@@ -4041,12 +4047,18 @@ impl<'a> StoreQueryEngine<'a> {
                             },
                         };
                         symbols.push(PreviewSymbol {
+                            file_path: path.to_string(),
                             symbol_name: now.name.clone(),
                             qualified_name: now.qualified_name.clone(),
                             kind: now.kind.as_str().to_string(),
                             change,
-                            was: was.signature.clone(),
+                            was: if withheld.is_some() {
+                                None
+                            } else {
+                                was.signature.clone()
+                            },
                             now: now.signature.clone(),
+                            withheld: withheld.clone(),
                         });
                     }
                 }
@@ -4056,12 +4068,18 @@ impl<'a> StoreQueryEngine<'a> {
                     continue;
                 }
                 symbols.push(PreviewSymbol {
+                    file_path: path.to_string(),
                     symbol_name: was.name.clone(),
                     qualified_name: was.qualified_name.clone(),
                     kind: was.kind.as_str().to_string(),
                     change: PreviewChange::Removed,
-                    was: was.signature.clone(),
+                    was: if withheld.is_some() {
+                        None
+                    } else {
+                        was.signature.clone()
+                    },
                     now: None,
+                    withheld: withheld.clone(),
                 });
             }
             symbols.sort_by(|a, b| {
