@@ -376,6 +376,8 @@ pub const CONTENT_BEARING_KEYS: &[&str] = &[
     // `impact` `unresolved_namesakes.sites`: the expression a call was made on,
     // up to 64 characters of the file. Never repeated in prose.
     "receiver",
+    // `preview`: the on-disk declaration text being diffed against.
+    "was",
 ];
 
 /// Whether the string at JSON path `path` (dot-joined keys, array indices
@@ -487,6 +489,10 @@ pub struct PreviewSymbol {
     /// The buffer's declaration, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<String>,
+    /// `"secret_path"` when the file is one of `policy.SecretPathPatterns` and
+    /// on-disk declaration text (`was`) was withheld. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
