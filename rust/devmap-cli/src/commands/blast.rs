@@ -1,7 +1,7 @@
 use clap::ValueEnum;
 
 use crate::cli::Cli;
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "Blast")]
@@ -33,10 +33,19 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         depth,
         format,
     } = args;
-    let store = open_for_read(cli)?.require_plain()?;
-    let root =
-        std::path::absolute(cli.root_hint()).unwrap_or_else(|_| cli.root_hint().to_path_buf());
-    let graph = dc_regress_store::StoreGraph::new(&store, &root)?;
+    let opened = open_for_read(cli)?;
+    let (graph, root) = match &opened {
+        ReadStore::Plain(store) => {
+            let root = std::path::absolute(cli.root_hint())
+                .unwrap_or_else(|_| cli.root_hint().to_path_buf());
+            (dc_regress_store::StoreGraph::new(store, &root)?, root)
+        }
+        ReadStore::Stacked(stacked) => {
+            let graph = dc_regress_store::StoreGraph::from_stacked(stacked)?;
+            let root = graph.indexed_repo().to_path_buf();
+            (graph, root)
+        }
+    };
     // Pinned to the indexed head for the same reason `suspects` is:
     // the graph's byte offsets describe that revision's content and
     // no other, so any other post-image makes every file's basis check
@@ -68,11 +77,14 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         (None, None) => unreachable!("blast requires --since or --at"),
     };
     if cli.json {
-        emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
-    } else if *format == BlastFormat::Markdown {
-        emit_blast_markdown(&report);
+        opened.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_blast(&report);
+        if *format == BlastFormat::Markdown {
+            emit_blast_markdown(&report);
+        } else {
+            emit_blast(&report);
+        }
+        opened.warn_incomplete()?;
     }
     Ok(())
 }
