@@ -136,6 +136,11 @@ impl StoreVerdict for crate::model::BloatReport {
         self.oversized_symbols.stamp(verdict);
         self.god_files.stamp(verdict);
     }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.oversized_symbols.stamp_index_health(state, recovery);
+        self.god_files.stamp_index_health(state, recovery);
+    }
 }
 
 impl StoreVerdict for crate::model::GraphIntelReport {
@@ -143,6 +148,12 @@ impl StoreVerdict for crate::model::GraphIntelReport {
         self.god_nodes.stamp(verdict);
         self.circular_imports.stamp(verdict);
         self.hotspots.stamp(verdict);
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.god_nodes.stamp_index_health(state, recovery);
+        self.circular_imports.stamp_index_health(state, recovery);
+        self.hotspots.stamp_index_health(state, recovery);
     }
 }
 
@@ -199,6 +210,11 @@ impl StoreVerdict for crate::architecture::ArchitectureReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.source_freshness = verdict.clone();
     }
+
+    /// The architecture report holds no `Response` and carries no
+    /// `index_state` of its own; an index with no persisted generation is
+    /// reported through `ArchitectureReport::unavailable` instead.
+    fn stamp_index_health(&mut self, _state: IndexState, _recovery: Option<&RecoveryAction>) {}
 }
 
 impl StoreVerdict for crate::model::DiagnosticsReport {
@@ -206,5 +222,10 @@ impl StoreVerdict for crate::model::DiagnosticsReport {
         self.source_freshness = verdict.clone();
         self.dead.stamp(verdict);
         self.clones.stamp(verdict);
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.dead.stamp_index_health(state, recovery);
+        self.clones.stamp_index_health(state, recovery);
     }
 }

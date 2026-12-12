@@ -3843,7 +3843,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             self.cancel.check()?;
 
-            let unwired_scan = crate::code_graph::unwired_candidates(&extractions, &edges);
+            let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
             let unwired_total = unwired_scan.paths.len();
             let unwired_paths: Vec<String> = unwired_scan
                 .paths
