@@ -182,3 +182,71 @@ func TestACommandGrantStillClearsACommandRefusalWithACleanTarget(t *testing.T) {
 		t.Error("the allow should carry the grant that produced it, not read as a clean pass")
 	}
 }
+
+// Soft command denials (command.not_allowed) must surface before soft file
+// refusals (scope.operation) so an operator or agent cannot bypass an unallowed
+// chained command after a single file grant, while hard file refusals
+// (path.secret) still win immediately over soft command denials.
+func TestSoftCommandDenialSurfacesBeforeSoftRedirectRefusal(t *testing.T) {
+	task := &dc.Task{
+		ID: "TASK-APP",
+		PlannedFiles: []dc.PlannedFile{
+			{Path: "src/app.go", AllowedChange: dc.ChangeModify},
+		},
+	}
+
+	const chained = "rm src/app.go && printf unallowed-ran"
+
+	g := newGate(t, nil) // strict posture
+	d, err := g.EvaluateCommand(chained, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Blocked() || d.Rule != policy.RuleCommandNotAllowed {
+		t.Fatalf("%q = %s/%s (%s); want blocked as %s before soft %s",
+			chained, d.Action, d.Rule, d.Reason, policy.RuleCommandNotAllowed, policy.RuleOperation)
+	}
+
+	// Once command.not_allowed is cleared by a grant, the soft file refusal
+	// (scope.operation) must still block the command.
+	if _, err := g.RequestOverride(d, grants.Grantor{Authority: grants.Human, ID: "operator"},
+		"testing chained command", task.ID); err != nil {
+		t.Fatalf("granting %s: %v", d.Rule, err)
+	}
+	afterGrant, err := g.EvaluateCommand(chained, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterGrant.Blocked() || afterGrant.Rule != policy.RuleOperation {
+		t.Fatalf("after command grant: %q = %s/%s (%s); want blocked as %s",
+			chained, afterGrant.Action, afterGrant.Rule, afterGrant.Reason, policy.RuleOperation)
+	}
+
+	// When command mode demotes command.not_allowed, the soft file refusal
+	// still survives under enforcing file mode.
+	gAdv := newGate(t, map[string]string{
+		flags.PolicyCommandMode: flags.ModeAdvisory,
+		flags.PolicyFileMode:    flags.ModeEnforce,
+	})
+	dAdv, err := gAdv.EvaluateCommand(chained, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dAdv.Blocked() || dAdv.Rule != policy.RuleOperation {
+		t.Fatalf("advisory command mode: %q = %s/%s (%s); want blocked as %s",
+			chained, dAdv.Action, dAdv.Rule, dAdv.Reason, policy.RuleOperation)
+	}
+
+	// Hard file refusals must still override soft command.not_allowed denials
+	// immediately so `printf unallowed-ran > .env` never prompts for a command grant.
+	const secretCmd = "printf unallowed-ran > .env"
+	gSecret := newGate(t, nil)
+	dSecret, err := gSecret.EvaluateCommand(secretCmd, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dSecret.Blocked() || dSecret.Severity != policy.Hard || dSecret.Rule != policy.RuleSecretPath {
+		t.Fatalf("%q = %s/%s/%s (%s); want hard %s",
+			secretCmd, dSecret.Action, dSecret.Rule, dSecret.Severity, dSecret.Reason, policy.RuleSecretPath)
+	}
+}
