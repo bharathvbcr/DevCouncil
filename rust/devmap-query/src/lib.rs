@@ -5,6 +5,7 @@
 // across several builders.
 #![recursion_limit = "512"]
 
+pub mod access;
 pub mod api_routes;
 pub mod artifacts;
 pub mod ast;
@@ -111,7 +112,12 @@ pub use stacked::{
     SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
 };
 
+pub use access::{
+    classify_edge as classify_edge_access_mode, narrow as narrow_by_access_modes,
+    parse_access_modes, unrecorded_reason as access_unrecorded_reason, AccessAccounting,
+};
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
+pub use devmap_resolve::model::AccessMode;
 pub use overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
 pub use rung::{
     filter_by_rung, histogram as rung_histogram, LadderHistogram, ResolutionLadderTier, Rung,

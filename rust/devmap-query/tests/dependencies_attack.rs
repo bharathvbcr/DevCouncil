@@ -1164,7 +1164,11 @@ fn p5_a_rung_that_filters_every_edge_does_not_claim_the_target_depends_on_nothin
         "fixture: helper must have dispatch edges: {open:?}"
     );
     let floored = engine
-        .dependencies_at_rung(request("app.py::helper", 8_000), Some(Rung::Deterministic))
+        .dependencies_at_rung(
+            request("app.py::helper", 8_000),
+            Some(Rung::Deterministic),
+            None,
+        )
         .unwrap();
     assert!(
         floored.items.is_empty(),

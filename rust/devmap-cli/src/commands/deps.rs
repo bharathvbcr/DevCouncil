@@ -21,6 +21,11 @@ pub(crate) struct Args {
     /// mistaken for a sparse graph.
     #[arg(long)]
     pub(crate) min_rung: Option<String>,
+    /// Keep only edges matching these symbol access modes (`read`, `write`,
+    /// `read_write`, `unrecorded`), comma-separated or repeated. Omitted
+    /// filters nothing and omits `access_accounting`.
+    #[arg(long = "access-mode", value_delimiter = ',')]
+    pub(crate) access_modes: Vec<String>,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -29,7 +34,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         budget,
         min_confidence,
         min_rung,
+        access_modes,
     } = args;
+    let parsed_modes = if access_modes.is_empty() {
+        None
+    } else {
+        Some(devmap_query::parse_access_modes(access_modes).map_err(anyhow::Error::msg)?)
+    };
     let store = open_for_read(cli)?;
     let engine = store.engine();
     // Both floors apply, at different places: `min_confidence` goes to
@@ -44,6 +55,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             max_depth: 1,
         },
         min_rung.as_deref().and_then(devmap_query::Rung::parse),
+        parsed_modes.as_deref(),
     )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&resp)?)?;
