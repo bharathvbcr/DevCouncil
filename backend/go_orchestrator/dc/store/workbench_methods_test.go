@@ -7,26 +7,21 @@ import (
 	"testing"
 )
 
-// signals.record is deliberately NOT part of the Go profile API. An earlier
-// revision listed it (and pinned that it was listed) so a Go host could report
-// CI results; nothing on the Go side ever did. Its only writer is GitPulse,
-// which calls the Rust dc-store in-process, and a Go host such as Manvi serve
-// copies WorkbenchMethods() into the ops it serves, so listing it would hand
-// every serve client a write that records CI results into task attention.
-// Access like that is opt-in, so these tests reverse the earlier pin on
-// purpose: the method stays out, and the Rust dispatcher and the dcstore CLI
-// keep it.
+// signals.record is deliberately NOT part of the Go profile client API. Its
+// only writer is GitPulse calling the Rust dc-store in-process; nothing on the
+// Go side calls it, so the Go client allowlist keeps it excluded while the Rust
+// dispatcher and the dcstore CLI keep it.
 func TestWorkbenchMethodsExcludeSignalsRecord(t *testing.T) {
 	if slices.Contains(WorkbenchMethods(), "signals.record") {
-		t.Fatal("WorkbenchMethods must not list signals.record: its only writer is GitPulse in-process, and a Go host would expose it to its clients")
+		t.Fatal("WorkbenchMethods must not list signals.record: nothing on the Go client side writes CI signals")
 	}
 }
 
 // store.vacuum rewrites the whole profile under the write lock; only the
-// dcstore CLI starts it, never a Go host's clients.
+// dcstore CLI starts it, never the Go store client.
 func TestWorkbenchMethodsExcludeStoreVacuum(t *testing.T) {
 	if slices.Contains(WorkbenchMethods(), "store.vacuum") {
-		t.Fatal("WorkbenchMethods must not list store.vacuum: a Go host would let every serve client start a full rewrite of the profile")
+		t.Fatal("WorkbenchMethods must not list store.vacuum: full profile vacuum is CLI-only")
 	}
 	c := New("/nonexistent/dcstore-must-never-run", "/nonexistent/store.db")
 	_, err := c.Workbench(context.Background(), "store.vacuum", []byte(`{}`))
