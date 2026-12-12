@@ -362,6 +362,7 @@ async fn every_published_default_is_the_default_that_is_applied() {
             "devmap_status" | "devmap_dead_symbols" | "devmap_clones" => json!({}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_dependencies" | "devmap_impact" => json!({"target": "core.py"}),
+            "devmap_access" => json!({"target": "helper"}),
             "devmap_trace" => json!({"from": "helper"}),
             "devmap_neighbors" => json!({"targets": ["helper"]}),
             "devmap_preview" => {

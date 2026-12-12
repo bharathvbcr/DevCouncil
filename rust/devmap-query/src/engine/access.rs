@@ -108,10 +108,15 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    #[cfg(feature = "parse")]
     use crate::model::{AccessDirection, AccessQuery, Budget};
+    #[cfg(feature = "parse")]
     use crate::{QueryEngine, StoreQueryEngine};
     use devmap_extract::model::{Confidence, EdgeKind};
-    use devmap_resolve::model::{Resolution, ResolutionResult};
+    use devmap_resolve::model::Resolution;
+    #[cfg(feature = "parse")]
+    use devmap_resolve::model::ResolutionResult;
+    #[cfg(feature = "parse")]
     use devmap_store::Store;
 
     fn make_edge(
@@ -139,6 +144,7 @@ mod tests {
         edge
     }
 
+    #[cfg(feature = "parse")]
     fn make_access_query(
         target: &str,
         direction: AccessDirection,
@@ -154,6 +160,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "parse")]
     fn resolution_with_edges(edges: Vec<ResolvedEdge>) -> ResolutionResult {
         ResolutionResult {
             edges,

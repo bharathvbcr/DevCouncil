@@ -575,6 +575,7 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         ("devmap_ask_evidence", json!({"query": "helper"})),
         ("devmap_dependencies", json!({"target": "run"})),
         ("devmap_impact", json!({"target": "helper"})),
+        ("devmap_access", json!({"target": "helper"})),
         ("devmap_trace", json!({"from": "run"})),
         ("devmap_neighbors", json!({"targets": ["helper"]})),
         ("devmap_dead_symbols", json!({})),
