@@ -54,8 +54,10 @@ pub use devmap_extract::paths;
 pub use devmap_store;
 
 pub use artifacts::{
-    should_regenerate, write_atomic, writer_identity, ArtifactCurrency, ArtifactFingerprint,
-    ArtifactRecord, ArtifactStamp,
+    artifact_stamp_path, should_regenerate, write_atomic, write_consumer_artifacts,
+    write_consumer_artifacts_default, writer_identity, ArtifactCurrency, ArtifactFingerprint,
+    ArtifactHooks, ArtifactRecord, ArtifactStamp, ArtifactWriteCancelled, ConsumerArtifactOutcome,
+    ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
 };
 pub use ask::*;
 pub use bounded::{

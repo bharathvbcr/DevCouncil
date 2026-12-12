@@ -2203,6 +2203,11 @@ fn describe_output(cmd: &str) -> Value {
                     "description": "The same per-language attribution rate `devmap build` \
         prints, persisted on the generation. Includes `by_language`. Null when no generation \
         exists or the summary predates the field — unexplained is not zero."},
+                "artifacts": {"type": "object",
+                    "description": "Currency of on-disk architectural artifacts (`repo_map.json`, \
+        `code_graph.json`) relative to `generation_id`, read from `<db>.artifacts.json`. Includes \
+        `current`, `written_from_generation`, `store_generation`, `lag_generations`, `reason`, \
+        `outputs`, and `output_generations`."},
                 "candidate_roots": {"type": "array",
                     "description": "MCP roots that currently hold a DevMap store. Present so a \
         shared process can name every repository it could have answered from."},
@@ -2211,7 +2216,8 @@ fn describe_output(cmd: &str) -> Value {
         did not name repo_path. False when repo_path was provided — that path is authoritative."}
             },
             "required": ["generation_id", "pending_count", "node_count", "edge_count",
-                "is_fresh", "degraded_reason", "quarantined_count", "coverage_gaps"],
+                "is_fresh", "degraded_reason", "quarantined_count", "coverage_gaps",
+                "artifacts"],
             "additionalProperties": true
         }),
         "search" => with_scope_output(budgeted_envelope(
