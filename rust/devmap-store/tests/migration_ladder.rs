@@ -189,6 +189,13 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V35_TO_V36: normalized generation architecture tables.
+        36 => {
+            "DROP TABLE generation_subsystem_edges;
+             DROP TABLE generation_file_subsystems;
+             DROP TABLE generation_subsystems;
+             DROP TABLE generation_layers;"
+        }
         // MIGRATION_V34_TO_V35: additive breaking-change cache tables.
         35 => {
             "DROP TABLE breaking_range_verdict_cache;

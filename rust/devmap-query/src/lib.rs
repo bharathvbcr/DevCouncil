@@ -6,6 +6,7 @@
 #![recursion_limit = "512"]
 
 pub mod api_routes;
+pub mod architecture;
 pub mod artifacts;
 pub mod ast;
 pub mod block_layout;
@@ -59,6 +60,10 @@ pub use devmap_analyze;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
+pub use architecture::{
+    build_architecture_report, merge_architecture_with_delta, ArchitectureEdge, ArchitectureLayer,
+    ArchitectureQuery, ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
+};
 pub use artifacts::{
     should_regenerate, write_atomic, write_atomic_streaming, writer_identity, ArtifactCurrency,
     ArtifactFingerprint, ArtifactRecord, ArtifactStamp,

@@ -11,10 +11,10 @@ use crate::schema::{
     MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
     MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
-    MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
-    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
-    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
-    SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
+    MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
+    MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
+    MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -485,6 +485,13 @@ impl Store {
     /// cache tables ([`MIGRATION_V34_TO_V35`]).
     fn migrate_to_v35(conn: &Connection) -> Result<()> {
         conn.execute_batch(MIGRATION_V34_TO_V35)
+    }
+
+    /// The v36 rung: create normalized architectural layer, subsystem,
+    /// file-to-subsystem membership, and cross-subsystem edge tables
+    /// ([`MIGRATION_V35_TO_V36`]).
+    fn migrate_to_v36(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V35_TO_V36)
     }
 
     /// Compress every stored extraction that is still text and give every
@@ -1031,6 +1038,7 @@ impl Store {
             Self::migrate_to_v33(tx)?;
             Self::migrate_to_v34(tx)?;
             Self::migrate_to_v35(tx)?;
+            Self::migrate_to_v36(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1483,6 +1491,11 @@ impl Store {
             Self::migrate_to_v35(conn)?;
             conn.execute("PRAGMA user_version = 35", [])?;
             version = 35;
+        }
+        if version == 35 {
+            Self::migrate_to_v36(conn)?;
+            conn.execute("PRAGMA user_version = 36", [])?;
+            version = 36;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

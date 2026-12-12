@@ -1943,7 +1943,63 @@ CREATE TABLE IF NOT EXISTS breaking_range_verdict_cache (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 35;
+/// v36: normalized architectural layers, subsystems, file-to-subsystem
+/// membership, and cross-subsystem edges per generation so live queries never
+/// scan `generations.analysis_json`.
+pub const MIGRATION_V35_TO_V36: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_layers (
+    generation_id   INTEGER NOT NULL,
+    layer_name      TEXT NOT NULL,
+    rank            INTEGER NOT NULL,
+    subsystem_count INTEGER NOT NULL,
+    file_count      INTEGER NOT NULL,
+    PRIMARY KEY (generation_id, layer_name)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_subsystems (
+    generation_id     INTEGER NOT NULL,
+    subsystem_id      TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    layer_name        TEXT NOT NULL,
+    parent_id         TEXT,
+    depth             INTEGER NOT NULL,
+    summary           TEXT NOT NULL,
+    cohesion_score    REAL NOT NULL,
+    file_count        INTEGER NOT NULL,
+    symbol_count      INTEGER NOT NULL,
+    entry_points_json TEXT NOT NULL,
+    PRIMARY KEY (generation_id, subsystem_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_subsystems_layer
+    ON generation_subsystems(generation_id, layer_name);
+
+CREATE TABLE IF NOT EXISTS generation_file_subsystems (
+    generation_id  INTEGER NOT NULL,
+    file_id        INTEGER NOT NULL REFERENCES paths(id),
+    subsystem_id   TEXT NOT NULL,
+    layer_name     TEXT NOT NULL,
+    is_entry_point INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (generation_id, file_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_file_subsystems_sub
+    ON generation_file_subsystems(generation_id, subsystem_id);
+
+CREATE TABLE IF NOT EXISTS generation_subsystem_edges (
+    generation_id    INTEGER NOT NULL,
+    source_subsystem TEXT NOT NULL,
+    target_subsystem TEXT NOT NULL,
+    edge_count       INTEGER NOT NULL,
+    sample_edges_json TEXT NOT NULL,
+    PRIMARY KEY (generation_id, source_subsystem, target_subsystem)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_subsystem_edges_target
+    ON generation_subsystem_edges(generation_id, target_subsystem);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 36;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1992,6 +2048,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (33, 30),
     (34, 30),
     (35, 30),
+    (36, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2082,6 +2139,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V33_TO_V34,
     // v35 adds breaking-change declaration and range verdict cache tables.
     MIGRATION_V34_TO_V35,
+    // v36 adds normalized generation architecture tables.
+    MIGRATION_V35_TO_V36,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
