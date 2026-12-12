@@ -22,16 +22,36 @@ import (
 // the run alive (the group kill reaches it; this bounds the reap).
 const subprocessWaitDelay = 5 * time.Second
 
-// RunRequest carries the validated PR parameters handed to a gate Runner.
+// RunRequest carries the validated PR or merge-group parameters handed to a gate Runner.
 type RunRequest struct {
 	Owner        string
 	Repo         string
 	CloneURL     string
 	InstallToken string
+	BaseRef      string
 	BaseSHA      string
 	HeadSHA      string
 	PullNumber   int
 	Private      bool
+	MergeGroup   bool
+}
+
+// VerifyReport is the privacy-safe verdict produced by Manvi verification for
+// the `devcouncil/verify` Check Run.
+type VerifyReport struct {
+	Passed    bool   `json:"passed"`
+	Degraded  bool   `json:"degraded,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+}
+
+// RunOutcome bundles the PR Gate report with patch-ID / changed-file metadata
+// for the collision index and the optional Manvi verification verdict.
+type RunOutcome struct {
+	Report       prgate.Report
+	PatchIDs     []string
+	ChangedFiles []string
+	Verify       *VerifyReport
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -40,34 +60,58 @@ type Runner interface {
 	Run(ctx context.Context, req RunRequest) (prgate.Report, error)
 }
 
+// DetailedRunner is an optional extension of Runner that also returns canonical
+// `git patch-id --stable` hashes, changed file paths, and Manvi verification
+// results from the same ephemeral checkout.
+type DetailedRunner interface {
+	RunDetailed(ctx context.Context, req RunRequest) (RunOutcome, error)
+}
+
+// VerifyRunner executes Manvi verification for a commit and returns a
+// privacy-safe VerifyReport for the `devcouncil/verify` Check Run.
+type VerifyRunner interface {
+	Verify(ctx context.Context, req RunRequest) (VerifyReport, error)
+}
+
 // CLIRunner shallow-clones the PR head and base commits into an ephemeral
 // temporary directory (treating the checkout strictly as untrusted data) and
-// runs the pinned external `devcouncil pr-gate` binary.
+// runs the pinned external `devcouncil pr-gate` and optional `manvi` binaries.
 type CLIRunner struct {
 	DevCouncilBin string
 	DevMapBin     string
 	DCVerifyBin   string
 	DCRedactBin   string
+	ManviBin      string
 	BuildIndex    bool
 	Timeout       time.Duration
 }
 
-// Run performs an ephemeral shallow fetch of base and head commits (with hooks,
-// fsmonitor, global/system gitconfig, and file:// protocol disabled, strict
-// allowlisted subprocess environment, and credentials deleted immediately after
-// `git fetch` before `git checkout` or `devcouncil pr-gate` runs).
+// Run executes `devcouncil pr-gate` and returns the parsed report.
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
+	out, err := r.RunDetailed(ctx, req)
+	if err != nil {
+		return prgate.Report{}, err
+	}
+	return out.Report, nil
+}
+
+// RunDetailed performs an ephemeral shallow fetch of base and head commits
+// (with hooks, fsmonitor, global/system gitconfig, and file:// protocol
+// disabled, strict allowlisted subprocess environment, and credentials deleted
+// immediately after `git fetch` before `git checkout`, `devcouncil pr-gate`,
+// or Manvi verification runs).
+func (r *CLIRunner) RunDetailed(ctx context.Context, req RunRequest) (RunOutcome, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
-		return prgate.Report{}, errors.New("invalid base or head commit SHA")
+		return RunOutcome{}, errors.New("invalid base or head commit SHA")
 	}
 	if strings.TrimSpace(r.DevCouncilBin) == "" {
-		return prgate.Report{}, errors.New("devcouncil binary path is not configured")
+		return RunOutcome{}, errors.New("devcouncil binary path is not configured")
 	}
 	if strings.TrimSpace(req.CloneURL) == "" {
-		return prgate.Report{}, errors.New("repository clone URL is empty")
+		return RunOutcome{}, errors.New("repository clone URL is empty")
 	}
 	if !strings.HasPrefix(req.CloneURL, "https://") && !isLoopbackHTTP(req.CloneURL) {
-		return prgate.Report{}, errors.New("refusing non-HTTPS repository clone URL")
+		return RunOutcome{}, errors.New("refusing non-HTTPS repository clone URL")
 	}
 
 	timeout := r.Timeout
@@ -79,7 +123,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 
 	workDir, err := os.MkdirTemp("", "devcouncil-app-run-*")
 	if err != nil {
-		return prgate.Report{}, fmt.Errorf("create ephemeral workdir: %w", err)
+		return RunOutcome{}, fmt.Errorf("create ephemeral workdir: %w", err)
 	}
 	defer os.RemoveAll(workDir)
 
@@ -88,7 +132,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	tmpSubDir := filepath.Join(workDir, "tmp")
 	for _, d := range []string{repoDir, homeDir, tmpSubDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
-			return prgate.Report{}, err
+			return RunOutcome{}, err
 		}
 	}
 
@@ -107,12 +151,12 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		askpassPath = filepath.Join(workDir, "askpass.sh")
 		tokenPath = filepath.Join(workDir, "token")
 		if err := os.WriteFile(tokenPath, []byte(req.InstallToken), 0o600); err != nil {
-			return prgate.Report{}, err
+			return RunOutcome{}, err
 		}
 		script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n  *) cat %q ;;\nesac\n", tokenPath)
 		if err := os.WriteFile(askpassPath, []byte(script), 0o700); err != nil {
 			_ = os.Remove(tokenPath)
-			return prgate.Report{}, err
+			return RunOutcome{}, err
 		}
 		fetchEnv = append(fetchEnv, "GIT_ASKPASS="+askpassPath)
 	}
@@ -154,18 +198,18 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	}
 
 	if _, err := gitRun(fetchEnv, "init", "--quiet"); err != nil {
-		return prgate.Report{}, err
+		return RunOutcome{}, err
 	}
 	if _, err := gitRun(fetchEnv, "remote", "add", "origin", req.CloneURL); err != nil {
-		return prgate.Report{}, err
+		return RunOutcome{}, err
 	}
 	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.BaseSHA, req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return RunOutcome{}, err
 	}
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
 	// askpass helper IMMEDIATELY after `git fetch` — before checking out
-	// untrusted tree data or invoking `devcouncil pr-gate`.
+	// untrusted tree data or invoking `devcouncil pr-gate` or `manvi`.
 	purgeAuthFiles()
 
 	noAuthGitEnv := append(append([]string(nil), baseEnv...),
@@ -174,23 +218,28 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		"GIT_CONFIG_GLOBAL=/dev/null",
 	)
 	if _, err := gitRun(noAuthGitEnv, "checkout", "--detach", "--force", req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return RunOutcome{}, err
 	}
 	actualHead, err := gitRun(noAuthGitEnv, "rev-parse", "HEAD")
 	if err != nil {
-		return prgate.Report{}, err
+		return RunOutcome{}, err
 	}
 	if actualHead != req.HeadSHA {
-		return prgate.Report{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
+		return RunOutcome{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
 	}
 
+	// Extract canonical `git patch-id --stable` and changed file list from the
+	// credential-purged checkout for the PR collision index.
+	changedFiles := extractChangedFiles(gitRun, noAuthGitEnv, req.BaseSHA, req.HeadSHA)
+	patchIDs := extractStablePatchIDs(runCtx, repoDir, noAuthGitEnv, req.BaseSHA, req.HeadSHA)
+
 	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
-	for _, bin := range []string{r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
+	for _, bin := range []string{r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin, r.ManviBin} {
 		if bin == "" {
 			continue
 		}
 		if err := ensurePathOutside(repoDir, bin); err != nil {
-			return prgate.Report{}, err
+			return RunOutcome{}, err
 		}
 	}
 
@@ -228,7 +277,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	// A run cut off at its deadline is not a verdict, whatever it left in
 	// --json-out: the report may be one the killed process was still writing.
 	if timedOut {
-		return prgate.Report{}, fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
+		return RunOutcome{}, fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
 	}
 
 	// `devcouncil pr-gate` exits 1 on findings and 2 on degraded/error while
@@ -236,15 +285,158 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	reportBytes, readErr := os.ReadFile(jsonOut)
 	if readErr != nil {
 		if runErr != nil {
-			return prgate.Report{}, fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
+			return RunOutcome{}, fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
 		}
-		return prgate.Report{}, fmt.Errorf("read pr-gate report: %w", readErr)
+		return RunOutcome{}, fmt.Errorf("read pr-gate report: %w", readErr)
 	}
 	var report prgate.Report
 	if err := json.Unmarshal(reportBytes, &report); err != nil {
-		return prgate.Report{}, fmt.Errorf("decode pr-gate report: %w", err)
+		return RunOutcome{}, fmt.Errorf("decode pr-gate report: %w", err)
 	}
-	return report, nil
+
+	var verifyRes *VerifyReport
+	if strings.TrimSpace(r.ManviBin) != "" {
+		vr := runManviVerify(runCtx, r.ManviBin, repoDir, workDir, baseEnv, req.BaseSHA, req.HeadSHA, timeout)
+		verifyRes = &vr
+	}
+
+	return RunOutcome{
+		Report:       report,
+		PatchIDs:     patchIDs,
+		ChangedFiles: changedFiles,
+		Verify:       verifyRes,
+	}, nil
+}
+
+func extractChangedFiles(gitRun func([]string, ...string) (string, error), env []string, baseSHA, headSHA string) []string {
+	out, err := gitRun(env, "diff", "--name-only", baseSHA, headSHA)
+	if err != nil || out == "" {
+		return nil
+	}
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			paths = append(paths, trimmed)
+		}
+	}
+	return sanitizeIndexPaths(paths)
+}
+
+func extractStablePatchIDs(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) []string {
+	diffCmd := exec.CommandContext(ctx, "git",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.file.allow=never",
+		"-c", "submodule.recurse=false",
+		"diff", "--no-ext-diff", "--binary", baseSHA, headSHA,
+	)
+	proc.ConfigureGroup(diffCmd)
+	diffCmd.WaitDelay = subprocessWaitDelay
+	diffCmd.Dir = repoDir
+	diffCmd.Env = env
+	var diffOut bytes.Buffer
+	diffCmd.Stdout = &diffOut
+	if err, timedOut := proc.RunBounded(ctx, diffCmd.Run); err != nil || timedOut || diffOut.Len() == 0 {
+		return nil
+	}
+
+	pidCmd := exec.CommandContext(ctx, "git",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"patch-id", "--stable",
+	)
+	proc.ConfigureGroup(pidCmd)
+	pidCmd.WaitDelay = subprocessWaitDelay
+	pidCmd.Dir = repoDir
+	pidCmd.Env = env
+	pidCmd.Stdin = bytes.NewReader(diffOut.Bytes())
+	var pidOut bytes.Buffer
+	pidCmd.Stdout = &pidOut
+	if err, timedOut := proc.RunBounded(ctx, pidCmd.Run); err != nil || timedOut {
+		return nil
+	}
+	var ids []string
+	for _, line := range strings.Split(strings.TrimSpace(pidOut.String()), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && fields[0] != "" {
+			ids = append(ids, fields[0])
+		}
+	}
+	return sanitizeHexHashes(ids)
+}
+
+func runManviVerify(ctx context.Context, manviBin, repoDir, workDir string, baseEnv []string, baseSHA, headSHA string, timeout time.Duration) VerifyReport {
+	args := []string{
+		"verify",
+		"--repo", repoDir,
+		"--base", baseSHA,
+		"--head", headSHA,
+		"--json",
+	}
+	cmd := exec.CommandContext(ctx, manviBin, args...)
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Dir = workDir
+	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr, timedOut := proc.RunBounded(ctx, cmd.Run)
+	if timedOut {
+		return VerifyReport{
+			Passed:    false,
+			Degraded:  true,
+			ErrorCode: "manvi_verify_timeout",
+			Summary:   fmt.Sprintf("Manvi verification did not finish within %s; failing closed.", timeout),
+		}
+	}
+	var parsed struct {
+		Passed    *bool  `json:"passed"`
+		Degraded  bool   `json:"degraded"`
+		Status    string `json:"status"`
+		ErrorCode string `json:"error_code"`
+		Summary   string `json:"summary"`
+	}
+	if len(bytes.TrimSpace(stdout.Bytes())) > 0 && json.Unmarshal(stdout.Bytes(), &parsed) == nil && (parsed.Passed != nil || parsed.Status != "") {
+		passed := false
+		if parsed.Passed != nil {
+			passed = *parsed.Passed
+		} else {
+			passed = strings.EqualFold(parsed.Status, "passed") || strings.EqualFold(parsed.Status, "verified")
+		}
+		degraded := parsed.Degraded || strings.EqualFold(parsed.Status, "degraded") || strings.EqualFold(parsed.Status, "error")
+		if degraded {
+			passed = false
+		}
+		summary := sanitizeAnnotationText(parsed.Summary)
+		if summary == "" {
+			if passed {
+				summary = "Manvi verification passed."
+			} else if degraded {
+				summary = "Manvi verification degraded; failing closed."
+			} else {
+				summary = "Manvi verification reported blocking findings."
+			}
+		}
+		return VerifyReport{
+			Passed:    passed && runErr == nil,
+			Degraded:  degraded,
+			ErrorCode: sanitizeCode(parsed.ErrorCode),
+			Summary:   summary,
+		}
+	}
+	if runErr != nil {
+		return VerifyReport{
+			Passed:    false,
+			Degraded:  true,
+			ErrorCode: "manvi_verify_failed",
+			Summary:   "Manvi verification failed to complete cleanly; failing closed.",
+		}
+	}
+	return VerifyReport{
+		Passed:  true,
+		Summary: "Manvi verification passed.",
+	}
 }
 
 // allowlistedSubprocessEnv constructs a minimal, strict allowlist environment

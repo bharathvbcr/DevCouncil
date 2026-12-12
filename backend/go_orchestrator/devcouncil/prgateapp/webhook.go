@@ -56,10 +56,28 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// GitCommitRef identifies a commit SHA, branch ref, and its repository.
 type GitCommitRef struct {
+	Ref  string          `json:"ref,omitempty"`
 	SHA  string          `json:"sha"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
+// consumed by the PR Gate GitHub App for Merge Queue gating.
+type MergeGroupEvent struct {
+	Action       string          `json:"action"`
+	MergeGroup   MergeGroupBody  `json:"merge_group"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// MergeGroupBody carries the queued merge group's head and base commits.
+type MergeGroupBody struct {
+	HeadSHA string `json:"head_sha"`
+	HeadRef string `json:"head_ref"`
+	BaseSHA string `json:"base_sha"`
+	BaseRef string `json:"base_ref"`
 }
 
 // RepositoryBody identifies the target repository and its visibility.

@@ -34,6 +34,8 @@ type appConfig struct {
 	devmapBin          string
 	dcverifyBin        string
 	dcredactBin        string
+	manviBin           string
+	collisionDB        string
 	buildIndex         bool
 	gateTimeout        time.Duration
 	workers            int
@@ -94,8 +96,21 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		DevMapBin:     cfg.devmapBin,
 		DCVerifyBin:   cfg.dcverifyBin,
 		DCRedactBin:   cfg.dcredactBin,
+		ManviBin:      cfg.manviBin,
 		BuildIndex:    cfg.buildIndex,
 		Timeout:       cfg.gateTimeout,
+	}
+
+	var collisionStore prgateapp.CollisionStore
+	if dbPath := strings.TrimSpace(cfg.collisionDB); dbPath != "" {
+		if strings.HasSuffix(strings.ToLower(dbPath), ".json") {
+			collisionStore, err = prgateapp.NewFileCollisionStore(dbPath)
+		} else {
+			collisionStore, err = prgateapp.NewSQLiteCollisionStore(context.Background(), dbPath, "")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("init collision index store: %w", err)
+		}
 	}
 
 	return prgateapp.NewServer(prgateapp.ServerConfig{
@@ -103,6 +118,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
 		Runner:             runner,
+		CollisionStore:     collisionStore,
 		Scrubber:           scrubber,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
@@ -123,6 +139,8 @@ func run(args []string) int {
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
 	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")
+	fs.StringVar(&cfg.manviBin, "manvi-bin", os.Getenv("MANVI_BIN"), "Optional path to pinned manvi binary for devcouncil/verify Check Runs")
+	fs.StringVar(&cfg.collisionDB, "collision-db", os.Getenv("DEVCOUNCIL_COLLISION_DB"), "Path to durable SQLite WAL (.sqlite) or JSON (.json) PR collision index")
 	fs.BoolVar(&cfg.buildIndex, "build-index", true, "Run devmap build before blast")
 	fs.DurationVar(&cfg.gateTimeout, "timeout", 5*time.Minute, "Per-PR background verification timeout")
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")

@@ -38,6 +38,28 @@ type fakeGitHub struct {
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
+	openPRs       []PullRequestSummary
+	prByNumber    map[int]PullRequestSummary
+}
+
+func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _ string) ([]PullRequestSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]PullRequestSummary, len(f.openPRs))
+	copy(out, f.openPRs)
+	return out, nil
+}
+
+func (f *fakeGitHub) GetPullRequest(_ context.Context, _, _, _ string, number int) (*PullRequestSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prByNumber != nil {
+		if pr, ok := f.prByNumber[number]; ok {
+			cp := pr
+			return &cp, nil
+		}
+	}
+	return nil, nil
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {

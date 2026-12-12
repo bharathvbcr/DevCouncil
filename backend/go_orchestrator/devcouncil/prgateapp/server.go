@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,8 @@ type ServerConfig struct {
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
 	Runner             Runner
+	VerifyRunner       VerifyRunner
+	CollisionStore     CollisionStore
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -39,11 +42,14 @@ type ServerConfig struct {
 	QueueCapacity      int
 	JobTimeout         time.Duration
 	RateLimitPerMinute int
+	MaxSiblingFanout   int
 }
 
 type prGateJob struct {
 	deliveryID string
+	eventType  string
 	event      PullRequestEvent
+	mergeGroup MergeGroupEvent
 	owner      string
 	repoName   string
 }
@@ -209,41 +215,101 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "pong"})
 		return
 	}
-	if eventType != "pull_request" {
+
+	var (
+		job            prGateJob
+		installationID int64
+		owner          string
+		repoName       string
+	)
+
+	switch eventType {
+	case "pull_request":
+		var ev PullRequestEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		switch ev.Action {
+		case "opened", "synchronize", "reopened", "closed":
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		var ok bool
+		owner, repoName, ok = splitOwnerRepo(ev.Repository.FullName)
+		if !ok {
+			owner = strings.TrimSpace(ev.Repository.Owner.Login)
+			repoName = strings.TrimSpace(ev.Repository.Name)
+		}
+		if owner == "" || repoName == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+			return
+		}
+		if ev.Installation.ID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
+			return
+		}
+		if ev.Action != "closed" {
+			if !gitrev.IsSHA40(ev.PullRequest.Base.SHA) || !gitrev.IsSHA40(ev.PullRequest.Head.SHA) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+				return
+			}
+		} else if ev.PullRequest.Number <= 0 && ev.Number <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_pull_number"})
+			return
+		}
+		installationID = ev.Installation.ID
+		job = prGateJob{
+			deliveryID: deliveryID,
+			eventType:  "pull_request",
+			event:      ev,
+			owner:      owner,
+			repoName:   repoName,
+		}
+
+	case "merge_group":
+		var mg MergeGroupEvent
+		if err := json.Unmarshal(body, &mg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		if mg.Action != "checks_requested" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		var ok bool
+		owner, repoName, ok = splitOwnerRepo(mg.Repository.FullName)
+		if !ok {
+			owner = strings.TrimSpace(mg.Repository.Owner.Login)
+			repoName = strings.TrimSpace(mg.Repository.Name)
+		}
+		if owner == "" || repoName == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+			return
+		}
+		if mg.Installation.ID <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
+			return
+		}
+		if !gitrev.IsSHA40(mg.MergeGroup.BaseSHA) || !gitrev.IsSHA40(mg.MergeGroup.HeadSHA) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+			return
+		}
+		installationID = mg.Installation.ID
+		job = prGateJob{
+			deliveryID: deliveryID,
+			eventType:  "merge_group",
+			mergeGroup: mg,
+			owner:      owner,
+			repoName:   repoName,
+		}
+
+	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
 		return
 	}
 
-	var ev PullRequestEvent
-	if err := json.Unmarshal(body, &ev); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
-		return
-	}
-
-	switch ev.Action {
-	case "opened", "synchronize", "reopened":
-	default:
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
-		return
-	}
-
-	owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
-	if !ok {
-		owner = strings.TrimSpace(ev.Repository.Owner.Login)
-		repoName = strings.TrimSpace(ev.Repository.Name)
-	}
-	if owner == "" || repoName == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
-		return
-	}
-	if ev.Installation.ID <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
-		return
-	}
-	if !gitrev.IsSHA40(ev.PullRequest.Base.SHA) || !gitrev.IsSHA40(ev.PullRequest.Head.SHA) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
-		return
-	}
 	if s.cfg.GitHub == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github_client_unconfigured"})
 		return
@@ -262,7 +328,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Per-installation + repository rate limiting (C5). On rejection, clear
 	// deliveryID so a later redelivery is not permanently dropped (C4).
-	rateKey := fmt.Sprintf("%d:%s/%s", ev.Installation.ID, owner, repoName)
+	rateKey := fmt.Sprintf("%d:%s/%s", installationID, owner, repoName)
 	if !s.limiter.Allow(rateKey) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "60")
@@ -271,12 +337,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
-	if !s.enqueue(prGateJob{
-		deliveryID: deliveryID,
-		event:      ev,
-		owner:      owner,
-		repoName:   repoName,
-	}) {
+	if !s.enqueue(job) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker_queue_full"})
@@ -313,15 +374,35 @@ func (s *Server) workerLoop() {
 	}
 }
 
+func (s *Server) maxSiblingFanout() int {
+	if s.cfg.MaxSiblingFanout > 0 {
+		return s.cfg.MaxSiblingFanout
+	}
+	return DefaultMaxSiblingFanout
+}
+
 func (s *Server) processJob(job prGateJob) {
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
+	if job.eventType == "merge_group" {
+		s.processMergeGroupJob(ctx, job)
+		return
+	}
+	s.processPullRequestJob(ctx, job)
+}
+
+func (s *Server) processPullRequestJob(ctx context.Context, job prGateJob) {
 	ev := job.event
 	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
 	if err != nil {
 		// Transient GitHub auth failure: clear delivery ID so redelivery retries (C4).
 		s.deliveries.Remove(job.deliveryID)
+		return
+	}
+
+	if ev.Action == "closed" {
+		s.processPullRequestClosed(ctx, installToken, job)
 		return
 	}
 
@@ -358,47 +439,416 @@ func (s *Server) processJob(job prGateJob) {
 	//   - Private / internal repositories require server-side HMAC-authenticated
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
 	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
+		if deniedCheck := s.checkPrivateEntitlement(ctx, ev.Repository, ev.Installation.ID, ev.PullRequest.Head.SHA, job.owner, job.repoName); deniedCheck != nil {
 			publishFinal(*deniedCheck)
 			return
 		}
 	}
 
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	baseRef := NormalizeBaseRef(ev.PullRequest.Base.Ref)
+	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+	}
+	runReq := RunRequest{
+		Owner:        job.owner,
+		Repo:         job.repoName,
+		CloneURL:     cloneURL,
+		InstallToken: installToken,
+		BaseRef:      baseRef,
+		BaseSHA:      ev.PullRequest.Base.SHA,
+		HeadSHA:      ev.PullRequest.Head.SHA,
+		PullNumber:   prNum,
+		Private:      !ev.Repository.IsPublic(),
+	}
+
 	// Dispatch pluggable PR Gate runner.
-	var checkReq CheckRunRequest
+	var (
+		checkReq   CheckRunRequest
+		runOutcome RunOutcome
+		hasOutcome bool
+	)
 	if s.cfg.Runner == nil {
 		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
 	} else {
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
+		var runErr error
+		if detailed, ok := s.cfg.Runner.(DetailedRunner); ok {
+			runOutcome, runErr = detailed.RunDetailed(ctx, runReq)
+		} else {
+			runOutcome.Report, runErr = s.cfg.Runner.Run(ctx, runReq)
 		}
-		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
-		if cloneURL == "" {
-			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
-		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-			Owner:        job.owner,
-			Repo:         job.repoName,
-			CloneURL:     cloneURL,
-			InstallToken: installToken,
-			BaseSHA:      ev.PullRequest.Base.SHA,
-			HeadSHA:      ev.PullRequest.Head.SHA,
-			PullNumber:   prNum,
-			Private:      !ev.Repository.IsPublic(),
-		})
 		if runErr != nil {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+			hasOutcome = true
+			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, runOutcome.Report)
 		}
 	}
 
 	publishFinal(checkReq)
+
+	// Publish `devcouncil/verify` Check Run if Manvi verification ran or VerifyRunner is configured.
+	if hasOutcome && runOutcome.Verify != nil {
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildVerifyCheckRun(ev.PullRequest.Head.SHA, *runOutcome.Verify))
+	} else if s.cfg.VerifyRunner != nil {
+		vr, vErr := s.cfg.VerifyRunner.Verify(ctx, runReq)
+		if vErr != nil {
+			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildDegradedVerifyCheckRun(ev.PullRequest.Head.SHA, "Manvi verification failed to complete cleanly; failing closed."))
+		} else {
+			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildVerifyCheckRun(ev.PullRequest.Head.SHA, vr))
+		}
+	}
+
+	// Update persistent PR collision index and publish `devcouncil/pr-dedup` on target + affected siblings.
+	if s.cfg.CollisionStore != nil && ev.Repository.ID > 0 && prNum > 0 {
+		s.indexAndPublishPRCollisions(ctx, installToken, job, prNum, baseRef, runOutcome, hasOutcome)
+	}
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
-	headSHA := ev.PullRequest.Head.SHA
+func (s *Server) processPullRequestClosed(ctx context.Context, installToken string, job prGateJob) {
+	if s.cfg.CollisionStore == nil {
+		return
+	}
+	ev := job.event
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	if prNum <= 0 || ev.Repository.ID <= 0 {
+		return
+	}
+	baseRef := NormalizeBaseRef(ev.PullRequest.Base.Ref)
+	tenant := TenantKey{
+		InstallationID: ev.Installation.ID,
+		RepositoryID:   ev.Repository.ID,
+	}
+
+	// Reconcile out-of-order deliveries against GitHub before mutating the index.
+	if summary, err := s.cfg.GitHub.GetPullRequest(ctx, installToken, job.owner, job.repoName, prNum); err == nil && summary != nil {
+		if strings.EqualFold(summary.State, "open") {
+			return
+		}
+		if summary.BaseRef != "" {
+			baseRef = NormalizeBaseRef(summary.BaseRef)
+		}
+	}
+
+	peersBefore, err := s.cfg.CollisionStore.ListOpenPRs(ctx, tenant, baseRef)
+	if err != nil {
+		return
+	}
+	deleted, err := s.cfg.CollisionStore.DeletePR(ctx, tenant, baseRef, prNum)
+	if err != nil || deleted == nil {
+		return
+	}
+
+	// Find siblings that previously collided with the closed PR so their
+	// `devcouncil/pr-dedup` Check Runs are re-evaluated and cleared.
+	prevReport := DetectCollisions(*deleted, peersBefore)
+	if !prevReport.HasCollisions() {
+		return
+	}
+	peersAfter, err := s.cfg.CollisionStore.ListOpenPRs(ctx, tenant, baseRef)
+	if err != nil {
+		return
+	}
+	peerByNum := make(map[int]PRIndexRecord, len(peersAfter))
+	for _, p := range peersAfter {
+		peerByNum[p.PRNumber] = p
+	}
+	affected := make([]int, 0, len(prevReport.Collisions))
+	for _, c := range prevReport.Collisions {
+		if _, exists := peerByNum[c.PeerPRNumber]; exists {
+			affected = append(affected, c.PeerPRNumber)
+		}
+	}
+	sort.Ints(affected)
+	fanoutLimit := s.maxSiblingFanout()
+	if len(affected) > fanoutLimit {
+		affected = affected[:fanoutLimit]
+	}
+	for _, siblingNum := range affected {
+		sibling := peerByNum[siblingNum]
+		sibReport := DetectCollisions(sibling, peersAfter)
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, BuildDedupCheckRun(sibling.HeadSHA, sibReport))
+	}
+}
+
+func (s *Server) indexAndPublishPRCollisions(
+	ctx context.Context,
+	installToken string,
+	job prGateJob,
+	prNum int,
+	baseRef string,
+	outcome RunOutcome,
+	hasOutcome bool,
+) {
+	ev := job.event
+	tenant := TenantKey{
+		InstallationID: ev.Installation.ID,
+		RepositoryID:   ev.Repository.ID,
+	}
+
+	// Reconcile out-of-order webhook deliveries against GitHub's authoritative PR state.
+	if summary, err := s.cfg.GitHub.GetPullRequest(ctx, installToken, job.owner, job.repoName, prNum); err == nil && summary != nil {
+		if strings.EqualFold(summary.State, "closed") {
+			_, _ = s.cfg.CollisionStore.DeletePR(ctx, tenant, baseRef, prNum)
+			return
+		}
+		if summary.HeadSHA != "" && summary.HeadSHA != ev.PullRequest.Head.SHA {
+			// Superseded commit delivery arrived out of order; do not overwrite newer state.
+			return
+		}
+		if summary.BaseRef != "" {
+			baseRef = NormalizeBaseRef(summary.BaseRef)
+		}
+	}
+
+	peersBefore, listBeforeErr := s.cfg.CollisionStore.ListOpenPRs(ctx, tenant, baseRef)
+	if listBeforeErr != nil {
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+			BuildDegradedDedupCheckRun(ev.PullRequest.Head.SHA, "Collision index read failed; failing closed."))
+		return
+	}
+
+	var prevAffected []int
+	for _, p := range peersBefore {
+		if p.PRNumber == prNum {
+			prevRep := DetectCollisions(p, peersBefore)
+			for _, c := range prevRep.Collisions {
+				prevAffected = append(prevAffected, c.PeerPRNumber)
+			}
+			break
+		}
+	}
+
+	changedFiles := append([]string(nil), outcome.ChangedFiles...)
+	if hasOutcome {
+		changedFiles = append(changedFiles, outcome.Report.Blast.ChangedFiles...)
+	}
+	rec := PRIndexRecord{
+		Tenant:            tenant,
+		BaseRef:           baseRef,
+		PRNumber:          prNum,
+		BaseSHA:           ev.PullRequest.Base.SHA,
+		HeadSHA:           ev.PullRequest.Head.SHA,
+		PatchIDs:          outcome.PatchIDs,
+		ChangedFiles:      changedFiles,
+		SeedSymbolIDs:     outcome.Report.Blast.SeedSymbolIDs,
+		ImpactedSymbolIDs: outcome.Report.Blast.ImpactedSymbolIDs,
+		UpdatedAt:         time.Now().UTC(),
+	}
+	if err := s.cfg.CollisionStore.UpsertPR(ctx, rec); err != nil {
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+			BuildDegradedDedupCheckRun(ev.PullRequest.Head.SHA, "Collision index write failed; failing closed."))
+		return
+	}
+
+	peersAfter, err := s.cfg.CollisionStore.ListOpenPRs(ctx, tenant, baseRef)
+	if err != nil {
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+			BuildDegradedDedupCheckRun(ev.PullRequest.Head.SHA, "Collision index query failed; failing closed."))
+		return
+	}
+
+	// Use the sanitized record stored in the index for collision detection.
+	storedTarget := rec
+	peerByNum := make(map[int]PRIndexRecord, len(peersAfter))
+	for _, p := range peersAfter {
+		peerByNum[p.PRNumber] = p
+		if p.PRNumber == prNum {
+			storedTarget = p
+		}
+	}
+
+	targetReport := DetectCollisions(storedTarget, peersAfter)
+	_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+		BuildDedupCheckRun(ev.PullRequest.Head.SHA, targetReport))
+
+	affectedSet := make(map[int]struct{})
+	for _, n := range prevAffected {
+		if n != prNum {
+			affectedSet[n] = struct{}{}
+		}
+	}
+	for _, c := range targetReport.Collisions {
+		if c.PeerPRNumber != prNum {
+			affectedSet[c.PeerPRNumber] = struct{}{}
+		}
+	}
+	affected := make([]int, 0, len(affectedSet))
+	for n := range affectedSet {
+		if _, ok := peerByNum[n]; ok {
+			affected = append(affected, n)
+		}
+	}
+	sort.Ints(affected)
+	fanoutLimit := s.maxSiblingFanout()
+	if len(affected) > fanoutLimit {
+		affected = affected[:fanoutLimit]
+	}
+	for _, siblingNum := range affected {
+		sibling := peerByNum[siblingNum]
+		sibReport := DetectCollisions(sibling, peersAfter)
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+			BuildDedupCheckRun(sibling.HeadSHA, sibReport))
+	}
+}
+
+func (s *Server) processMergeGroupJob(ctx context.Context, job prGateJob) {
+	mg := job.mergeGroup
+	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, mg.Installation.ID, job.repoName)
+	if err != nil {
+		s.deliveries.Remove(job.deliveryID)
+		return
+	}
+
+	headSHA := mg.MergeGroup.HeadSHA
+	baseRef := NormalizeBaseRef(mg.MergeGroup.BaseRef)
+
+	// Entitlement gate for private repositories.
+	if !mg.Repository.IsPublic() {
+		if deniedCheck := s.checkPrivateEntitlement(ctx, mg.Repository, mg.Installation.ID, headSHA, job.owner, job.repoName); deniedCheck != nil {
+			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, *deniedCheck)
+			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildDegradedVerifyCheckRun(headSHA, "Private repository entitlement denied; failing closed."))
+			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, BuildDegradedDedupCheckRun(headSHA, "Private repository entitlement denied; failing closed."))
+			return
+		}
+	}
+
+	// 1. Check collision index for unresolved collisions on baseRef -> `devcouncil/pr-dedup`.
+	if s.cfg.CollisionStore == nil {
+		_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+			BuildDegradedDedupCheckRun(headSHA, "Collision index store is not configured; failing closed."))
+	} else {
+		tenant := TenantKey{
+			InstallationID: mg.Installation.ID,
+			RepositoryID:   mg.Repository.ID,
+		}
+		openPRs, listErr := s.cfg.CollisionStore.ListOpenPRs(ctx, tenant, baseRef)
+		if listErr != nil {
+			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+				BuildDegradedDedupCheckRun(headSHA, "Collision index query failed for merge group; failing closed."))
+		} else {
+			pairs := DetectMergeGroupCollisions(openPRs)
+			_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName,
+				BuildMergeGroupDedupCheckRun(headSHA, baseRef, pairs))
+		}
+	}
+
+	// 2. Run `devcouncil pr-gate` -> `devcouncil/pr-gate`.
+	cloneURL := strings.TrimSpace(mg.Repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+	}
+	runReq := RunRequest{
+		Owner:        job.owner,
+		Repo:         job.repoName,
+		CloneURL:     cloneURL,
+		InstallToken: installToken,
+		BaseRef:      baseRef,
+		BaseSHA:      mg.MergeGroup.BaseSHA,
+		HeadSHA:      headSHA,
+		Private:      !mg.Repository.IsPublic(),
+		MergeGroup:   true,
+	}
+
+	var (
+		gateCheck  CheckRunRequest
+		runOutcome RunOutcome
+		hasOutcome bool
+	)
+	if s.cfg.Runner == nil {
+		gateCheck = buildDegradedCheckRun(headSHA, "DevCouncil PR Gate runner is not configured")
+	} else {
+		var runErr error
+		if detailed, ok := s.cfg.Runner.(DetailedRunner); ok {
+			runOutcome, runErr = detailed.RunDetailed(ctx, runReq)
+		} else {
+			runOutcome.Report, runErr = s.cfg.Runner.Run(ctx, runReq)
+		}
+		if runErr != nil {
+			gateCheck = buildDegradedCheckRun(headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+		} else {
+			hasOutcome = true
+			gateCheck = s.buildReportCheckRun(ctx, headSHA, runOutcome.Report)
+		}
+	}
+	_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, gateCheck)
+
+	// 3. Run Manvi verification -> `devcouncil/verify` (required on merge_group; fail-closed).
+	var verifyCheck CheckRunRequest
+	if hasOutcome && runOutcome.Verify != nil {
+		verifyCheck = buildVerifyCheckRun(headSHA, *runOutcome.Verify)
+	} else if s.cfg.VerifyRunner != nil {
+		vr, vErr := s.cfg.VerifyRunner.Verify(ctx, runReq)
+		if vErr != nil {
+			verifyCheck = buildDegradedVerifyCheckRun(headSHA, "Manvi verification failed to complete cleanly; failing closed.")
+		} else {
+			verifyCheck = buildVerifyCheckRun(headSHA, vr)
+		}
+	} else {
+		verifyCheck = buildDegradedVerifyCheckRun(headSHA, "Manvi verification runner is not configured; failing closed.")
+	}
+	_, _ = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, verifyCheck)
+}
+
+func buildVerifyCheckRun(headSHA string, report VerifyReport) CheckRunRequest {
+	// CRITICAL INVARIANT: Degraded NEVER maps to `neutral` or `success`.
+	conclusion := "failure"
+	title := "DevCouncil Verify: verification failed"
+	if report.Degraded {
+		title = "DevCouncil Verify: verification degraded (failing closed)"
+	} else if report.Passed {
+		conclusion = "success"
+		title = "DevCouncil Verify: passed"
+	}
+	summary := strings.TrimSpace(report.Summary)
+	if summary == "" {
+		if conclusion == "success" {
+			summary = "Manvi verification passed."
+		} else if report.Degraded {
+			summary = "Manvi verification degraded; failing closed."
+		} else {
+			summary = "Manvi verification reported blocking findings."
+		}
+	}
+	if code := sanitizeCode(report.ErrorCode); code != "" {
+		summary += "\n\nError code: `" + code + "`"
+	}
+	if len(summary) > MaxCheckRunSummaryBytes {
+		summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
+	}
+	return CheckRunRequest{
+		Name:       VerifyCheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: conclusion,
+		Output: CheckRunOutput{
+			Title:   title,
+			Summary: summary,
+		},
+	}
+}
+
+func buildDegradedVerifyCheckRun(headSHA, summary string) CheckRunRequest {
+	return CheckRunRequest{
+		Name:       VerifyCheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: "failure", // NEVER neutral
+		Output: CheckRunOutput{
+			Title:   "DevCouncil Verify: verification degraded (failing closed)",
+			Summary: summary,
+		},
+	}
+}
+
+func (s *Server) checkPrivateEntitlement(ctx context.Context, repo RepositoryBody, installationID int64, headSHA, owner, repoName string) *CheckRunRequest {
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
 			Name:       CheckRunName,
@@ -415,11 +865,11 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 
 	entReq := EntitlementRequest{
 		HeadSHA:              headSHA,
-		InstallationID:       ev.Installation.ID,
-		RepositoryID:         fmt.Sprintf("%d", ev.Repository.ID),
+		InstallationID:       installationID,
+		RepositoryID:         fmt.Sprintf("%d", repo.ID),
 		RepositoryName:       owner + "/" + repoName,
-		RepositoryOwnerID:    ev.Repository.Owner.ID,
-		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
+		RepositoryOwnerID:    repo.Owner.ID,
+		RepositoryVisibility: repo.NormalizedVisibility(),
 	}
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
 	if err == nil && res.Allowed {

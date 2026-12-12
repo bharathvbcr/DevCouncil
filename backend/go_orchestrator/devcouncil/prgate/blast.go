@@ -1,12 +1,22 @@
 package prgate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"sort"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
+
+// OpaqueSymbolID returns a deterministic, privacy-safe SHA-256 identifier for
+// a symbol (filePath + NUL + qualifiedName) so cross-PR semantic collision
+// matching never stores or emits raw symbol names.
+func OpaqueSymbolID(filePath, qualifiedName string) string {
+	sum := sha256.Sum256([]byte(filePath + "\x00" + qualifiedName))
+	return hex.EncodeToString(sum[:])
+}
 
 // Blast error, degraded, and notice codes (fixed vocabulary).
 const (
@@ -101,6 +111,45 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 	q.SeedsCount = len(blast.Seeds)
 	q.ImpactedCount = len(blast.Impacted)
 	q.UnattributedCount = len(blast.Unattributed)
+
+	seenChanged := make(map[string]struct{}, len(blast.ChangedFiles))
+	for _, f := range blast.ChangedFiles {
+		redacted := redactSecretPath(f.Path)
+		if redacted == "" {
+			continue
+		}
+		if _, dup := seenChanged[redacted]; !dup {
+			seenChanged[redacted] = struct{}{}
+			q.ChangedFiles = append(q.ChangedFiles, redacted)
+		}
+	}
+	sort.Strings(q.ChangedFiles)
+
+	seenSeeds := make(map[string]struct{}, len(blast.Seeds))
+	for _, s := range blast.Seeds {
+		if s.FilePath == "" || s.QualifiedName == "" {
+			continue
+		}
+		id := OpaqueSymbolID(s.FilePath, s.QualifiedName)
+		if _, dup := seenSeeds[id]; !dup {
+			seenSeeds[id] = struct{}{}
+			q.SeedSymbolIDs = append(q.SeedSymbolIDs, id)
+		}
+	}
+	sort.Strings(q.SeedSymbolIDs)
+
+	seenImpacted := make(map[string]struct{}, len(blast.Impacted))
+	for _, imp := range blast.Impacted {
+		if imp.Distance != 1 || imp.FilePath == "" || imp.QualifiedName == "" {
+			continue
+		}
+		id := OpaqueSymbolID(imp.FilePath, imp.QualifiedName)
+		if _, dup := seenImpacted[id]; !dup {
+			seenImpacted[id] = struct{}{}
+			q.ImpactedSymbolIDs = append(q.ImpactedSymbolIDs, id)
+		}
+	}
+	sort.Strings(q.ImpactedSymbolIDs)
 
 	seenTests := make(map[string]struct{}, len(blast.Tests))
 	for _, t := range blast.Tests {

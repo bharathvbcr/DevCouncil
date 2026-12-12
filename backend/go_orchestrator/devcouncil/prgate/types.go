@@ -70,6 +70,9 @@ type BlastQualification struct {
 	ChangedFilesCount int            `json:"changed_files_count"`
 	SeedsCount        int            `json:"seeds_count"`
 	ImpactedCount     int            `json:"impacted_count"`
+	ChangedFiles      []string       `json:"changed_files,omitempty"`
+	SeedSymbolIDs     []string       `json:"seed_symbol_ids,omitempty"`
+	ImpactedSymbolIDs []string       `json:"impacted_symbol_ids,omitempty"`
 	AffectedTests     []string       `json:"affected_tests"`
 	UnattributedCount int            `json:"unattributed_count"`
 	Degraded          []DegradedItem `json:"degraded"`
