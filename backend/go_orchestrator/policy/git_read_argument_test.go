@@ -90,7 +90,7 @@ func TestCommonReadOnlyGitOrientationPasses(t *testing.T) {
 func TestHookBypassVectorsAreBlocked(t *testing.T) {
 	blocked := []string{
 		"git commit --no-verify -m x",
-		"git push --no-verify origin feature",
+		"git push --no-verify --dry-run origin feature",
 		`git commit "--no-verify" -m x`,
 		`git commit --no-'v'erify -m x`,
 		"git commit -n -m x",
@@ -136,12 +136,15 @@ func TestHookBypassVectorsAreBlocked(t *testing.T) {
 		"git config --list",
 		"git config -l",
 		"git config user.name",
-		"git push origin feature",
+		"git push --dry-run origin feature",
 	}
 	for _, command := range allowed {
 		if d := GitSafety(command); d.Action == Deny {
 			t.Errorf("GitSafety(%q) = deny %s: %s; want allowed", command, d.Rule, d.Reason)
 		}
+	}
+	if d := GitSafety("git push --no-verify origin feature"); d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandBypassFlag {
+		t.Errorf("a non-dry-run push with --no-verify must refuse as a hard %s before the soft %s rule is reached, got %s/%s/%s", RuleCommandBypassFlag, RuleCommandRemotePush, d.Action, d.Severity, d.Rule)
 	}
 }
 

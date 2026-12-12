@@ -587,6 +587,8 @@ pub(crate) enum Commands {
     /// break. This command needs a committed post-image so the basis is a real
     /// blob rather than a worktree read that nothing can be compared against.
     Blast(commands::blast::Args),
+    /// Range-level breaking-change check over `<since>..HEAD` in one store session.
+    DiffCheck(commands::diff_check::Args),
     /// Definitions matching a query, with source, callers, callees and a
     /// layered blast radius — the whole neighbourhood in one invocation.
     ///
@@ -659,6 +661,11 @@ pub(crate) enum Commands {
 
     /// Structural graph intelligence: god nodes, circular imports, and churn hotspots.
     Intel(commands::intel::Args),
+    /// Unified, diff-scoped structural diagnostics over a single index
+    /// generation: dead symbols (with clusters and exclusions), unwired
+    /// candidates, clones, and graph intelligence (`god_nodes`, `hotspots`,
+    /// `circular_imports`).
+    Diagnostics(commands::diagnostics::Args),
     /// Write the consumer artifacts: `repo_map.json` and its symbol-level
     /// companion `code_graph.json`.
     ///
@@ -988,6 +995,25 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             check_depth(*depth as usize)
         }
+        Commands::DiffCheck(commands::diff_check::Args {
+            since,
+            head: _,
+            min_confidence,
+            max_files: _,
+            max_file_bytes: _,
+        }) => {
+            if since.trim().is_empty() {
+                return Err(
+                    "--since must name a revision: an empty one asks about the whole \
+                     history rather than a change"
+                        .to_string(),
+                );
+            }
+            if !min_confidence.is_finite() || *min_confidence < 0.0 || *min_confidence > 1.0 {
+                return Err("--min-confidence must be a finite number in [0.0, 1.0]".to_string());
+            }
+            Ok(())
+        }
         Commands::Blast(commands::blast::Args {
             since,
             at,
@@ -1151,6 +1177,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             Ok(())
         }
         Commands::Intel(commands::intel::Args { budget, .. }) => check_budget(*budget),
+        Commands::Diagnostics(commands::diagnostics::Args { budget, .. }) => check_budget(*budget),
         Commands::History(commands::history::Args { last }) => {
             if *last == 0 {
                 return Err("--last must be at least 1".to_string());
@@ -1247,6 +1274,7 @@ impl Commands {
             Commands::Skeleton(_) => "skeleton",
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
+            Commands::DiffCheck(_) => "diff_check",
             Commands::Explore(_) => "explore",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc_drift",
@@ -1256,6 +1284,7 @@ impl Commands {
             Commands::Architecture(_) => "architecture",
             Commands::Bloat(_) => "bloat",
             Commands::Intel(_) => "intel",
+            Commands::Diagnostics(_) => "diagnostics",
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",

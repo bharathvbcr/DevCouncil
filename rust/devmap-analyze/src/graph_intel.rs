@@ -144,7 +144,7 @@ impl FileChurn {
 }
 
 /// The whole report, each list with the bounds of its own cap.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct GraphIntel {
     pub god_nodes: Vec<GodNode>,
     /// Ranked candidates before the cap. Carried so a reader never mistakes

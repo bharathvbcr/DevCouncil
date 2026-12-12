@@ -200,3 +200,11 @@ impl StoreVerdict for crate::architecture::ArchitectureReport {
         self.source_freshness = verdict.clone();
     }
 }
+
+impl StoreVerdict for crate::model::DiagnosticsReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.source_freshness = verdict.clone();
+        self.dead.stamp(verdict);
+        self.clones.stamp(verdict);
+    }
+}

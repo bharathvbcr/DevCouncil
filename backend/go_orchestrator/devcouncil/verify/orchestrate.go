@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -272,6 +273,26 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		cone := VerifyDevMapCone(taskID, *in.DevMapCone)
 		gaps = append(gaps, cone.Gaps...)
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
+	}
+
+	// Unified, diff-scoped DevMap structural diagnostics: evaluates dead
+	// symbols, abandoned clusters, unwired files, clones, and graph_intel over
+	// changed/planned files without ever deleting code.
+	if in.DevMapDiagnostics != nil || in.DevMapDiagnosticsErr != nil || in.DevMap != nil {
+		scopePaths := in.ChangedFiles
+		if len(scopePaths) == 0 {
+			scopePaths = plannedExpectingChange(planned)
+		}
+		diag := in.DevMapDiagnostics
+		diagErr := in.DevMapDiagnosticsErr
+		if diag == nil && diagErr == nil && in.DevMap != nil {
+			diag, diagErr = in.DevMap.Diagnostics(ctx, devmap.DiagnosticsOptions{
+				Paths: scopePaths,
+			})
+		}
+		structEval := EvaluateStructuralDiagnostics(taskID, diag, diagErr, scopePaths, meta.GateMode)
+		gaps = append(gaps, structEval.Gaps...)
+		meta.DegradedReasons = append(meta.DegradedReasons, structEval.DegradedReasons...)
 	}
 
 	// Each claimed acceptance criterion, dispatched on its verification
@@ -1232,6 +1253,14 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 			readOnlyOracles = append(readOnlyOracles, pf.Path)
 		}
 	}
+	var devMapCone *DevMapConeEvidence
+	if HasDevMapIndex(root) || devMapEnvOverride().Path != "" {
+		dm := DevMapClient(root)
+		if dm != nil {
+			defer dm.Close()
+		}
+		devMapCone = CollectDevMapCone(ctx, dm, root, state.Changed, task.PlannedFiles, "")
+	}
 	in := Input{
 		Requirements:       linked,
 		RequirementsErr:    linkedErr,
@@ -1240,6 +1269,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		Task:               task,
 		Sandbox:            resolvedSandbox,
 		OraclePaths:        readOnlyOracles,
+		DevMapCone:         devMapCone,
 		GateMode:           gate.Mode,
 		GateOrigin:         gate.Origin,
 		GateConfigPath:     gate.ConfigPath,

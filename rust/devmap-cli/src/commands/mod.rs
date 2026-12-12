@@ -20,6 +20,8 @@ pub(crate) mod clones;
 pub(crate) mod cypher;
 pub(crate) mod dead;
 pub(crate) mod deps;
+pub(crate) mod diagnostics;
+pub(crate) mod diff_check;
 pub(crate) mod doc_drift;
 pub(crate) mod doctor;
 pub(crate) mod explore;
@@ -115,6 +117,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Skeleton(args) => skeleton::run(cli, args),
         Commands::Suspects(args) => suspects::run(cli, args),
         Commands::Blast(args) => blast::run(cli, args),
+        Commands::DiffCheck(args) => diff_check::run(cli, args),
         Commands::Explore(args) => explore::run(cli, args),
         Commands::Literals(args) => literals::run(cli, args),
         Commands::DocDrift(args) => doc_drift::run(cli, args),
@@ -127,6 +130,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Architecture(args) => architecture::run(cli, args),
         Commands::Bloat(args) => bloat::run(cli, args),
         Commands::Intel(args) => intel::run(cli, args),
+        Commands::Diagnostics(args) => diagnostics::run(cli, args),
         Commands::Manifest(args) => manifest::run(cli, args),
         Commands::MapHtml(args) => map_html::run(cli, args),
         Commands::Freshness(args) => freshness::run(cli, args),

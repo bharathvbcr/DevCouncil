@@ -83,6 +83,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         }) => return None,
         Commands::Suspects(_) => ("Suspects", "Asking what could have caused this"),
         Commands::Blast(_) => ("Blast radius", "Following what this change reaches"),
+        Commands::DiffCheck(_) => ("Diff check", "Checking commit range for breaking changes"),
         Commands::Search(_) => ("Search", "Looking for the right thread"),
         Commands::Literals(_) => ("Literals", "Finding where a string is written"),
         Commands::DocDrift(_) => ("Doc drift", "Checking the docs against the code"),
@@ -105,6 +106,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
             "Measuring oversized symbols and god files",
         ),
         Commands::Intel(_) => ("Graph intelligence", "Ranking hubs, cycles, and hotspots"),
+        Commands::Diagnostics(_) => ("Structural diagnostics", "Checking structural health"),
         Commands::Manifest(_) => ("Manifest", "Packing the essentials"),
         Commands::MapHtml(_) | Commands::Html(_) => {
             ("Map visualization", "Giving the graph a view")
