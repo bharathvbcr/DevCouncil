@@ -257,6 +257,9 @@ func TestEveryOutcomeFieldIsClassified(t *testing.T) {
 	reportedVia := map[string]string{
 		"NoProgressSteps": "TruncatedBySteps",
 		"BudgetSpent":     "Repeated/Stalled",
+		// Names which cap fired; the MalformedExhausted notice says "consecutive" or
+		// "per-turn total" from it and has no meaning without that flag.
+		"MalformedExhaustedReason": "MalformedExhausted",
 	}
 
 	typ := reflect.TypeOf(agent.Outcome{})

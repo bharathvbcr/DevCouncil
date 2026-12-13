@@ -393,11 +393,12 @@ func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 		return tools.ProfileFull
 	}
 	if provider == local.Name {
-		if on, _, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil {
-			if on {
-				return tools.ProfileMinimal
-			}
-			return tools.ProfileFull
+		// The shipped flag default (owned by DevCouncil's catalog) is true, which
+		// would keep local sessions dynamic. A local session declares the static
+		// full set unless the operator set llm.local.dynamic_tools themselves, so
+		// the origin, not the value, decides.
+		if on, origin, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil && origin != flags.OriginDefault && on {
+			return tools.ProfileMinimal
 		}
 		return tools.ProfileFull
 	}
