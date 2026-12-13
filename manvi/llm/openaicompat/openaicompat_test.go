@@ -926,3 +926,45 @@ func TestBuildRequestDoesNotMergeNonUserRoles(t *testing.T) {
 		t.Errorf("user message[5] = %+v", wire.Messages[5])
 	}
 }
+
+func TestBuildRequestPreservesAlternatingRolesWithAssistantPlaceholder(t *testing.T) {
+	adapter := New(Options{
+		Name:     "local",
+		BaseURL:  "http://127.0.0.1:0",
+		Validate: func(req llm.Request) error { return nil },
+		Header:   func() (http.Header, error) { return http.Header{}, nil },
+	})
+
+	req := llm.Request{
+		Model:  "mistral-small",
+		System: "system prompt",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "write the file"}}},
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "[malformed tool call: write_file]"}}},
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "Your last message contained tool call(s) this harness could not read:\n  - write_file: truncated json\n\nSend the call again in full."}}},
+		},
+	}
+
+	wire, err := adapter.buildRequest(req)
+	if err != nil {
+		t.Fatalf("buildRequest failed: %v", err)
+	}
+	wantRoles := []string{"system", "user", "assistant", "user"}
+	if len(wire.Messages) != len(wantRoles) {
+		t.Fatalf("got %d wire messages (%+v), want %d", len(wire.Messages), wire.Messages, len(wantRoles))
+	}
+	for i, want := range wantRoles {
+		if wire.Messages[i].Role != want {
+			t.Errorf("wire.Messages[%d].Role = %q, want %q", i, wire.Messages[i].Role, want)
+		}
+	}
+	if wire.Messages[1].Content != "write the file" {
+		t.Errorf("wire.Messages[1].Content = %q, want %q", wire.Messages[1].Content, "write the file")
+	}
+	if wire.Messages[2].Content != "[malformed tool call: write_file]" {
+		t.Errorf("wire.Messages[2].Content = %q, want placeholder", wire.Messages[2].Content)
+	}
+	if !strings.Contains(wire.Messages[3].Content, "could not read") {
+		t.Errorf("wire.Messages[3].Content = %q, want malformed feedback", wire.Messages[3].Content)
+	}
+}

@@ -946,6 +946,42 @@ func (l *Loop) recordMalformedEvents(response llm.Response) error {
 	return nil
 }
 
+// hasSendableNonReasoning reports whether msg already contains at least one
+// sendable non-reasoning block that will survive both session projection and
+// PrepareHistoryFor reasoning stripping.
+func hasSendableNonReasoning(msg llm.Message) bool {
+	for _, block := range msg.Content {
+		if block.Kind() == llm.KindReasoning {
+			continue
+		}
+		if llm.BlockSendable(block) {
+			return true
+		}
+	}
+	return false
+}
+
+// malformedAssistantPlaceholder formats a concise, bounded assistant message
+// naming the rejected tool call(s) so malformed-only turns keep alternating
+// user/assistant/user roles in the durable session history and on the wire.
+func malformedAssistantPlaceholder(malformed []llm.MalformedCall) string {
+	if len(malformed) == 0 {
+		return "[malformed tool call: (unnamed)]"
+	}
+	names := make([]string, 0, len(malformed))
+	for _, m := range malformed {
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			name = "(unnamed)"
+		}
+		names = append(names, name)
+	}
+	if len(names) == 1 {
+		return fmt.Sprintf("[malformed tool call: %s]", boundField(names[0]))
+	}
+	return fmt.Sprintf("[malformed tool calls: %s]", boundField(strings.Join(names, ", ")))
+}
+
 // reportMalformed records the failure and hands the model a usable account of
 // it, as a user message rather than a tool result: a tool result must name a
 // call id the assistant message actually contains, and a call that could not be
@@ -969,6 +1005,17 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 
 	if err := l.recordMalformedEvents(response); err != nil {
 		return err
+	}
+	if !hasSendableNonReasoning(response.Message) {
+		if _, err := l.log.Append(session.AssistantMessage, session.MessageData{
+			Message: llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock{Text: malformedAssistantPlaceholder(response.Malformed)}},
+			},
+			Origin: session.OriginHarness,
+		}); err != nil {
+			return err
+		}
 	}
 	_, err := l.log.Append(session.UserMessage, session.MessageData{
 		Message: llm.Message{
