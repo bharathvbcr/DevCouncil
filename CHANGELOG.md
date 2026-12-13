@@ -23,6 +23,15 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- Empty reasoning-only turns now recover cleanly across all `agent.Loop` callers
+  and providers: `closeOrBounce` adds a bounded single empty-answer fallback
+  with an empty-aware prompt when `FinalEmpty` is set and no `TurnStopping`
+  listener injected a prompt (without overlapping `isNullResponse` or
+  double-bouncing with `sensor.check`), `llm.PrepareHistoryFor` records
+  `MergedAdjacentUser` metadata on emptied `llm.Drop` records when coalescing
+  adjacent user messages (tracked in `session.RecordProvenanceDrops`), and
+  `llm/openaicompat` separates merged `RoleUser` `TextBlock` items cleanly.
+
 - `manvi serve` daemon reliability (`manvi/serve`): consumed armed follow-ups are now deleted immediately after `r.factory` succeeds or fails ambiguously (preventing 128 KiB leaks and lingering `"launching"` state), untaken `r.follows` entries now record `armedAt` and enforce bounded TTL and oldest-first cap eviction, finished jobs now archive compact post-run receipts into a bounded LRU+TTL `r.history` map so `work.runs.managed.continue` retries (including `E_CONTINUE_UNRESOLVED`) and unkept follow-up diagnostics survive unrelated `work.runs.managed.prepare` sweeps without retaining `job.output`, `callbacks`, or `provider` references or blocking `watchIdle`, `work.runs.managed.stop` now consistently returns typed `E_RUN_ENDED` for ended and unknown runs, and `serve.status` additively exposes optional `armed_follows` (omitting message bodies) and `blocked_checkouts` summaries within protocol version 1 (`contracts/serve.ops.schema.json`).
 
 - `serve` assist and enhancement results no longer trust a raw `stop` at the

@@ -926,3 +926,38 @@ func TestBuildRequestDoesNotMergeNonUserRoles(t *testing.T) {
 		t.Errorf("user message[5] = %+v", wire.Messages[5])
 	}
 }
+
+func TestBuildRequestEncodesMergedUserTextBlocksWithSeparator(t *testing.T) {
+	adapter := New(Options{
+		Name:     "local",
+		BaseURL:  "http://127.0.0.1:0",
+		Validate: func(req llm.Request) error { return nil },
+		Header:   func() (http.Header, error) { return http.Header{}, nil },
+	})
+
+	req := llm.Request{
+		Model:  "qwen3",
+		System: "sys",
+		Messages: []llm.Message{
+			{
+				Role: llm.RoleUser,
+				Content: []llm.ContentBlock{
+					llm.TextBlock{Text: "fix the bug"},
+					llm.TextBlock{Text: "Your previous response produced no visible answer."},
+				},
+			},
+		},
+	}
+
+	wire, err := adapter.buildRequest(req)
+	if err != nil {
+		t.Fatalf("buildRequest failed: %v", err)
+	}
+	if len(wire.Messages) != 2 {
+		t.Fatalf("got %d wire messages, want 2", len(wire.Messages))
+	}
+	want := "fix the bug\n\nYour previous response produced no visible answer."
+	if wire.Messages[1].Role != "user" || wire.Messages[1].Content != want {
+		t.Fatalf("user message = %+v, want role=user content=%q", wire.Messages[1], want)
+	}
+}

@@ -158,11 +158,17 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 		e.Verdict = agent.SensorFailed
 		// Nothing was read: the answer is sent back before the files are.
 		e.Unexamined = true
-		e.Inject = "Your previous answer stopped at the output limit, so it is cut off rather " +
-			"than complete. Finish it — briefly. Do not restate what you already said."
+		finding := "the answer was truncated by the output cap"
+		if e.Empty {
+			e.Inject = agent.EmptyBouncePrompt(true)
+			finding = "the response hit the output cap before producing a visible answer"
+		} else {
+			e.Inject = "Your previous answer stopped at the output limit, so it is cut off rather " +
+				"than complete. Finish it — briefly. Do not restate what you already said."
+		}
 		return s.record(e, session.VerifyReportData{
 			Verdict: string(agent.SensorFailed), Source: "output cap",
-			Findings: []string{"the answer was truncated by the output cap"},
+			Findings: []string{finding},
 			Bounce:   e.Bounce,
 		})
 	}
