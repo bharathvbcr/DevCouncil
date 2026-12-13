@@ -129,6 +129,9 @@ var contractTypes = map[string]reflect.Type{
 	"PRPlanParams":    reflect.TypeFor[PRPlanParams](),
 	"PRExecuteParams": reflect.TypeFor[PRExecuteParams](),
 	"PRCommandResult": reflect.TypeFor[PRCommandResult](),
+	// Multi-persona PR review plane: work.review.pr.
+	"PRReviewParams": reflect.TypeFor[PRReviewParams](),
+	"PRReviewResult": reflect.TypeFor[PRReviewResult](),
 }
 
 // contractOpSpec binds a served operation to its parameter and result type
@@ -197,6 +200,7 @@ var contractOperations = map[string]contractOpSpec{
 	OpPRPlan:                          {Params: "PRPlanParams", Result: "PRCommandResult"},
 	OpPRExecute:                       {Params: "PRExecuteParams", Result: "PRCommandResult"},
 	OpVerifyTask:                      {Params: "VerifyTaskParams", Result: "VerifyResult"},
+	OpWorkReviewPR:                    {Params: "PRReviewParams", Result: "PRReviewResult"},
 }
 
 // contractErrorCodes is the canonical sorted list of all E_* wire error codes
@@ -494,6 +498,7 @@ func currentContract(t *testing.T) serveContract {
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
 		PRModule{Workbench: client},
+		&PRReviewModule{},
 	}})
 	var optional []string
 	for _, op := range full {

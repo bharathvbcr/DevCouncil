@@ -94,7 +94,11 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		return local.New(cfg, adapterCredential), nil
 	case labs.Name:
 		socketPath := env(labs.SocketEnvVar, labs.DefaultSocketPath)
-		return labs.New(socketPath, resolve)
+		adapter, err := labs.New(socketPath, resolve)
+		if err != nil {
+			return nil, err
+		}
+		return meterHostedProvider(ctx, adapter)
 	case bedrock.Name:
 		region, _, err := reg.String(bedrockRegionKey)
 		if err != nil || strings.TrimSpace(region) == "" {
