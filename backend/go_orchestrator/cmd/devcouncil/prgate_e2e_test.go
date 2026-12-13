@@ -810,6 +810,112 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	}
 }
 
+func TestPRGateE2EAccessProvenanceAndOlderBinaryFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nvar count int\nfunc Run() { count++ }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nvar count int\nfunc Run() { count += 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+
+	// 1. Older devmap binary without `access` subcommand: exit 0 + unavailable notice.
+	oldDevmap := makeFakeDevmapForPRGate(t, base, head)
+	stdoutOld, restoreOutOld := swapStdout(t)
+	stderrOld, restoreErrOld := swapStderr(t)
+	codeOld := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--mode", "enforce",
+		"--devmap", oldDevmap,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+	})
+	restoreErrOld()
+	restoreOutOld()
+	if codeOld != prgate.ExitPass {
+		t.Fatalf("older devmap exit=%d want 0\nstderr=%s\nstdout=%s", codeOld, stderrOld.String(), stdoutOld.String())
+	}
+	var repOld prgate.Report
+	if err := json.Unmarshal(stdoutOld.Bytes(), &repOld); err != nil {
+		t.Fatalf("older devmap stdout json: %v", err)
+	}
+	foundUnavail := false
+	for _, n := range repOld.Notices {
+		if n.Code == prgate.AccessNoticeUnavailable {
+			foundUnavail = true
+		}
+	}
+	if !foundUnavail {
+		t.Fatalf("older devmap report missing %s notice: %+v", prgate.AccessNoticeUnavailable, repOld.Notices)
+	}
+
+	// 2. Newer devmap binary supporting `access`: exit 0 + mutating & unrecorded notices + summary counts.
+	binDir := t.TempDir()
+	newDevmap := filepath.Join(binDir, "devmap")
+	blastJSON := `{"change":"` + base + `..` + head + `","complete":true,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[{"distance":1,"path":"app_test.go"}],"unattributed":[],"unavailable":[]}`
+	script := `#!/bin/sh
+if [ "$1" = "--json" ]; then shift; fi
+case "$1" in
+  manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
+  build) echo '{"nodes":2,"edges":1}'; exit 0 ;;
+  status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
+  blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
+  access)
+    if [ "$2" = "--help" ]; then echo "Usage: devmap access <SYMBOL>"; exit 0; fi
+    printf '{"symbol":"app.go::Run","writes":[{"file_path":"app.go","line":3}],"reads":[],"truncated":false,"unrecorded_sites":2}\n'
+    exit 0
+    ;;
+  *) echo "unexpected devmap args: $*" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(newDevmap, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stdoutNew, restoreOutNew := swapStdout(t)
+	stderrNew, restoreErrNew := swapStderr(t)
+	codeNew := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--mode", "enforce",
+		"--devmap", newDevmap,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+	})
+	restoreErrNew()
+	restoreOutNew()
+	if codeNew != prgate.ExitPass {
+		t.Fatalf("access-capable devmap exit=%d want 0\nstderr=%s\nstdout=%s", codeNew, stderrNew.String(), stdoutNew.String())
+	}
+	var repNew prgate.Report
+	if err := json.Unmarshal(stdoutNew.Bytes(), &repNew); err != nil {
+		t.Fatalf("new devmap stdout json: %v", err)
+	}
+	if repNew.Summary.MutatingSeeds != 1 || repNew.Summary.UnrecordedSites != 2 {
+		t.Fatalf("unexpected access summary counts: %+v", repNew.Summary)
+	}
+	codes := map[string]bool{}
+	for _, n := range repNew.Notices {
+		codes[n.Code] = true
+	}
+	if !codes[prgate.AccessNoticeMutatingSeeds] || !codes[prgate.AccessNoticeUnrecordedSites] {
+		t.Fatalf("expected mutating and unrecorded notices, got %+v", repNew.Notices)
+	}
+}
+
 func mustReadFile(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
