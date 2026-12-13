@@ -1351,6 +1351,18 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "nix",
                 tree_sitter_nix::LANGUAGE.into(),
             ),
+            "protobuf" => (
+                "tree-sitter-proto",
+                env!("DEVMAP_GRAMMAR_PROTO_VERSION"),
+                "protobuf",
+                tree_sitter_proto::LANGUAGE.into(),
+            ),
+            "powershell" => (
+                "tree-sitter-powershell",
+                env!("DEVMAP_GRAMMAR_POWERSHELL_VERSION"),
+                "powershell",
+                tree_sitter_powershell::LANGUAGE.into(),
+            ),
             "shell" => (
                 "tree-sitter-bash",
                 env!("DEVMAP_GRAMMAR_BASH_VERSION"),
@@ -1519,6 +1531,8 @@ mod tests {
             "erlang",
             "solidity",
             "nix",
+            "protobuf",
+            "powershell",
             "kotlin",
             "svelte",
             "astro",
