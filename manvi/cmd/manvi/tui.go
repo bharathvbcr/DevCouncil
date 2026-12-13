@@ -1005,14 +1005,14 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 	}
 	switch name {
 	case "doctor":
-		return "", doctor(out, h.reg)
+		return "", doctor(ctx, out, h.reg)
 	case "flags":
 		if err := h.refuseFlagMoveDuringATurn(sessionID, fields); err != nil {
 			return "", err
 		}
 		return flagsCommand(out, h.reg, fields, surfaceSession)
 	case "providers":
-		return "", showProviders(out, h.reg)
+		return "", showProviders(ctx, out, h.reg)
 	case "agents":
 		return "", showAgents(out, h.reg)
 	case "budget":
@@ -1039,12 +1039,12 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 	case "tools":
 		return "", toolsCommand(out, h.reg, fields) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	case "leases":
-		return "", lease(out, append([]string{"list"}, fields...))
+		return "", lease(ctx, out, append([]string{"list"}, fields...))
 	case "lease":
 		if len(fields) == 0 {
-			return "", lease(out, []string{"list"})
+			return "", lease(ctx, out, []string{"list"})
 		}
-		return "", lease(out, fields)
+		return "", lease(ctx, out, fields)
 	case "check":
 		// The session's own gate, so what this reports is what will
 		// actually decide the session's next write.
@@ -1065,9 +1065,9 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 		// its approval seam, so a blocked write raises a card here rather
 		// than being refused by a registry nobody is watching.
 		_, scrubber := h.creds()
-		return "", callTool(out, out, scrubber, s.pipeline, fields)
+		return "", callTool(ctx, out, out, scrubber, s.pipeline, fields)
 	case "map":
-		return "", mapCommand(out, h.reg, fields)
+		return "", mapCommand(ctx, out, h.reg, fields)
 	case "probe":
 		return "", probe(ctx, out, h.reg, fields)
 	case "reflect":

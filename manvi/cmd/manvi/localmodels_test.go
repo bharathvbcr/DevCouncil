@@ -322,7 +322,7 @@ func TestAnExplicitModelSettingBeatsDiscovery(t *testing.T) {
 // reported as unavailable while it was working.
 func TestLocalReadinessIsNotACredentialQuestion(t *testing.T) {
 	srv := fakeOllama(t, map[string][]string{"qwen3.8:27b-mlx": {"completion", "tools"}})
-	got := describeLocalReadiness(pinnedTo(t, srv.URL+"/v1"))
+	got := describeLocalReadiness(t.Context(), pinnedTo(t, srv.URL+"/v1"))
 	if !strings.HasPrefix(got, "ready") {
 		t.Fatalf("readiness = %q, want a reachable server reported as ready", got)
 	}
@@ -330,7 +330,7 @@ func TestLocalReadinessIsNotACredentialQuestion(t *testing.T) {
 		t.Errorf("readiness = %q, want the runtime named", got)
 	}
 
-	down := describeLocalReadiness(pinnedTo(t, "http://127.0.0.1:1/v1"))
+	down := describeLocalReadiness(t.Context(), pinnedTo(t, "http://127.0.0.1:1/v1"))
 	if !strings.HasPrefix(down, "unavailable") {
 		t.Fatalf("readiness = %q, want an unreachable server reported as unavailable", down)
 	}
