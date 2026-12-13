@@ -44,6 +44,11 @@ type Inspector struct {
 	Open bool
 	Tab  InspectorTab
 
+	// modal is true only when the operator explicitly opened the Inspector on a
+	// terminal narrower than inspectorMinWidth. It is never set automatically
+	// on resize, and clears when widening to >= inspectorMinWidth.
+	modal bool
+
 	// thoughtIdx selects which reasoning step to display in TabThink; -1 means
 	// follow the latest thought automatically (regenerating in place).
 	thoughtIdx int
@@ -131,6 +136,9 @@ func NewInspector() *Inspector {
 // Toggle opens or closes the drawer.
 func (ins *Inspector) Toggle() {
 	ins.Open = !ins.Open
+	if !ins.Open {
+		ins.modal = false
+	}
 	ins.scroll = 0
 	ins.followThink = true
 }
@@ -514,6 +522,7 @@ func (ins *Inspector) Click(x, y int, v *AgentView) (copiedLabel, copiedText str
 	}
 	if !ins.closeBtn.Empty() && ins.closeBtn.Contains(x, y) {
 		ins.Open = false
+		ins.modal = false
 		return "", ""
 	}
 	for t := InspectorTab(0); t < inspectorTabCount; t++ {

@@ -293,13 +293,14 @@ func (a *App) syncCounts() {
 
 // inspectorModalOpen reports whether the Inspector should render and handle
 // input as a centered modal overlay (below inspectorMinWidth, down to
-// inspectorModalMinWidth). A blocking approval card or an overlay outranks it.
+// inspectorModalMinWidth). Modal mode is only entered on explicit operator
+// request (never on resize), and a blocking approval card or overlay outranks it.
 func (a *App) inspectorModalOpen() bool {
 	if a.mode != ModeSession || a.overlay != nil {
 		return false
 	}
 	v := a.Current()
-	if v == nil || v.Inspector == nil || !v.Inspector.Open || v.activeCard() != nil {
+	if v == nil || v.Inspector == nil || !v.Inspector.Open || !v.Inspector.modal || v.activeCard() != nil {
 		return false
 	}
 	return a.width >= inspectorModalMinWidth && a.width < inspectorMinWidth
@@ -314,6 +315,28 @@ func (a *App) toggleInspector() {
 	if v == nil || v.Inspector == nil {
 		return
 	}
+	if a.width > 0 && a.width < inspectorMinWidth {
+		if v.Inspector.Open && v.Inspector.modal {
+			v.Inspector.Open = false
+			v.Inspector.modal = false
+			if v.Focus == CtxInspector {
+				v.Focus = CtxPrompt
+			}
+			a.setNotice("inspector closed", StatusInfo)
+			return
+		}
+		if a.width < inspectorModalMinWidth {
+			a.setNotice("terminal too narrow for inspector (need >= "+itoa(inspectorModalMinWidth)+" cols)", StatusWarn)
+			return
+		}
+		v.Inspector.Open = true
+		v.Inspector.modal = true
+		v.Inspector.scroll = 0
+		v.Inspector.followThink = true
+		v.Focus = CtxInspector
+		a.setNotice("inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
+		return
+	}
 	if v.Inspector.Open {
 		v.Inspector.Toggle()
 		if v.Focus == CtxInspector {
@@ -322,16 +345,9 @@ func (a *App) toggleInspector() {
 		a.setNotice("inspector closed", StatusInfo)
 		return
 	}
-	if a.width > 0 && a.width < inspectorModalMinWidth {
-		a.setNotice("terminal too narrow for inspector (need >= "+itoa(inspectorModalMinWidth)+" cols)", StatusWarn)
-		return
-	}
 	v.Inspector.Toggle()
-	if a.width >= inspectorModalMinWidth && a.width < inspectorMinWidth {
-		a.setNotice("inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
-	} else {
-		a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
-	}
+	v.Inspector.modal = false
+	a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
 }
 
 // Context is where keys are currently being resolved.
@@ -457,8 +473,13 @@ func (a *App) Dispatch(act Action) []Effect {
 			if card := v.activeCard(); card != nil {
 				card.subjectEndPainted = false
 			}
+			if v.Inspector != nil && t.W >= inspectorMinWidth && v.Inspector.modal {
+				v.Inspector.modal = false
+			}
 			if t.W < inspectorMinWidth && v.Focus == CtxInspector {
-				v.Focus = CtxPrompt
+				if v.Inspector == nil || !v.Inspector.modal || t.W < inspectorModalMinWidth {
+					v.Focus = CtxPrompt
+				}
 			}
 		}
 		return nil
@@ -844,6 +865,7 @@ func (a *App) dismiss() []Effect {
 	v := a.Current()
 	if a.inspectorModalOpen() {
 		v.Inspector.Open = false
+		v.Inspector.modal = false
 		if v.Focus == CtxInspector {
 			v.Focus = CtxPrompt
 		}

@@ -16,7 +16,9 @@ func (a *App) scroll(t ActionScroll) []Effect {
 		return nil
 	}
 	if a.inspectorModalOpen() {
-		a.Current().Inspector.ScrollBy(t.Delta)
+		if ins := a.Current().Inspector; ins.Contains(t.X, t.Y) {
+			ins.ScrollBy(t.Delta)
+		}
 		return nil
 	}
 	if a.mode == ModeDashboard {
@@ -120,6 +122,7 @@ func (a *App) click(t ActionClick) []Effect {
 		if !a.overlayRect.Contains(t.X, t.Y) {
 			if t.Button == 1 {
 				v.Inspector.Open = false
+				v.Inspector.modal = false
 				if v.Focus == CtxInspector {
 					v.Focus = CtxPrompt
 				}
@@ -130,6 +133,9 @@ func (a *App) click(t ActionClick) []Effect {
 			if label, text := v.Inspector.Click(t.X, t.Y, v); text != "" {
 				a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
 				return []Effect{EffectCopy{Text: text}}
+			}
+			if !v.Inspector.Open && v.Focus == CtxInspector {
+				v.Focus = CtxPrompt
 			}
 		}
 		return nil
