@@ -214,3 +214,57 @@ func TestClientBlastFailsRatherThanReturningAnEmptyAnswer(t *testing.T) {
 		t.Error("unparseable output was accepted")
 	}
 }
+
+func TestBlastDecodesFullReportFieldsAndValidatesPaths(t *testing.T) {
+	fullDoc := `{
+  "change": "HEAD~1..` + blastHead + `",
+  "complete": true,
+  "changed_files": [{"path": "pkg/a.go", "status": {"kind": "modified"}}],
+  "seeds": [
+    {"file_path": "pkg/a.go", "qualified_name": "pkg/a.go::Run", "start_line": 10, "end_line": 25, "changed_lines": 7, "deletion_only": false},
+    {"file_path": "pkg/a.go", "qualified_name": "pkg/a.go::Old", "start_line": 30, "end_line": 35, "changed_lines": 2, "deletion_only": true}
+  ],
+  "impacted": [{"distance": 1, "file_path": "cmd/main.go", "qualified_name": "cmd/main.go::main"}],
+  "files": [
+    {"path": "pkg/a.go", "symbols": 2, "nearest_distance": 0, "changed": true},
+    {"path": "cmd/main.go", "symbols": 1, "nearest_distance": 1, "changed": false}
+  ],
+  "modules": [
+    {"path": ".", "files": 1, "symbols": 1, "nearest_distance": 0, "changed": true, "test_signal": "changed"},
+    {"path": "pkg", "files": 1, "symbols": 2, "nearest_distance": 0, "changed": true, "test_signal": "stale"},
+    {"path": "cmd", "files": 1, "symbols": 1, "nearest_distance": 1, "changed": false, "test_signal": "none"}
+  ],
+  "tests": [{"distance": 1, "path": "pkg/a_test.go"}],
+  "owners": [{"name": "Alice", "email": "alice@example.com"}],
+  "unattributed": [],
+  "unavailable": []
+}`
+	b, err := DecodeBlast([]byte(fullDoc))
+	if err != nil {
+		t.Fatalf("DecodeBlast(full): %v", err)
+	}
+	if len(b.Seeds) != 2 || b.Seeds[0].ChangedLines != 7 || b.Seeds[0].DeletionOnly || !b.Seeds[1].DeletionOnly || b.Seeds[1].ChangedLines != 2 {
+		t.Fatalf("seeds = %+v", b.Seeds)
+	}
+	if len(b.Files) != 2 || b.Files[0].Path != "pkg/a.go" || !b.Files[0].Changed || b.Files[1].NearestDistance != 1 {
+		t.Fatalf("files = %+v", b.Files)
+	}
+	if len(b.Modules) != 3 || b.Modules[0].Path != "." || b.Modules[0].TestSignal != "changed" || b.Modules[1].TestSignal != "stale" {
+		t.Fatalf("modules = %+v", b.Modules)
+	}
+	if len(b.Owners) != 1 || b.Owners[0].Name != "Alice" || b.Owners[0].Email != "alice@example.com" {
+		t.Fatalf("owners = %+v", b.Owners)
+	}
+
+	// Reject invalid paths in files, modules, and impacted, or missing test_signal.
+	for name, mutate := range map[string]func(string) string{
+		"escaping file":   func(s string) string { return strings.Replace(s, `"path": "cmd/main.go"`, `"path": "../escape.go"`, 1) },
+		"escaping module": func(s string) string { return strings.Replace(s, `"path": "cmd"`, `"path": "/etc"`, 1) },
+		"empty signal":    func(s string) string { return strings.Replace(s, `"test_signal": "stale"`, `"test_signal": ""`, 1) },
+		"neg changed":     func(s string) string { return strings.Replace(s, `"changed_lines": 7`, `"changed_lines": -1`, 1) },
+	} {
+		if _, err := DecodeBlast([]byte(mutate(fullDoc))); err == nil {
+			t.Errorf("%s unexpectedly decoded", name)
+		}
+	}
+}

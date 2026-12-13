@@ -118,8 +118,13 @@ func Evaluate(in EvalInput) Report {
 		return errorReport(in, "checkout_head_mismatch", "devcouncil pr-gate: checked-out HEAD does not match PR head SHA")
 	}
 
+	detail := in.BlastDetail
+	if detail != BlastDetailSymbols {
+		detail = BlastDetailPaths
+	}
 	blastQ := QualifyBlastWithMapOptions(in.Blast, in.BlastErr, in.HeadSHA, in.RepoMap, BlastOptions{
 		AllowIncompleteBlast: in.AllowIncompleteBlast,
+		Detail:               detail,
 	})
 
 	findings := make([]FindingItem, 0, len(in.Range.Gaps))
@@ -291,6 +296,15 @@ func Evaluate(in EvalInput) Report {
 			})
 		}
 	}
+	if in.Enrichment != nil {
+		for _, n := range in.Enrichment.Notices {
+			notices = append(notices, NoticeItem{
+				Code:    n.Code,
+				Path:    redactSecretPath(n.Path),
+				Message: n.Message,
+			})
+		}
+	}
 	notices = sortNoticeItems(notices)
 
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
@@ -330,6 +344,7 @@ func Evaluate(in EvalInput) Report {
 		GatesRun:             gatesRun,
 		Coverage:             cov,
 		Blast:                blastQ,
+		GraphEnrichment:      in.Enrichment,
 		DiffCheck:            diffCheckQ,
 		Structural:           structuralSummary,
 		Findings:             findings,
