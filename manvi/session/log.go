@@ -94,6 +94,10 @@ const (
 	// It is not a policy denial and not a tool result: nothing ran, and the
 	// evidence trail must not imply that something did.
 	MalformedToolCall Type = "tool/malformed"
+	// MalformedRecovery records an adaptive recovery action taken by the
+	// malformed-call controller (such as narrowing the offered tool surface to
+	// core tools mid-turn or exhausting the malformed retry budget).
+	MalformedRecovery Type = "tool/malformed_recovery"
 	// DecodingCompensated records that an adapter had to work around how a
 	// server framed its response — recovering a tool call from plain text, or
 	// correcting a prefilled reasoning tag. Both mean the server is not
@@ -388,6 +392,15 @@ type (
 		ToolCallID llm.CallID `json:"tool_call_id"`
 		Tool       string     `json:"tool,omitempty"`
 		Reason     string     `json:"reason"`
+	}
+	// MalformedRecoveryData records a malformed-controller recovery transition.
+	MalformedRecoveryData struct {
+		Action      string `json:"action"`
+		Reason      string `json:"reason,omitempty"`
+		Consecutive int    `json:"consecutive"`
+		Total       int    `json:"total"`
+		BeforeTools int    `json:"before_tools,omitempty"`
+		AfterTools  int    `json:"after_tools,omitempty"`
 	}
 	// DecodingData records adapter-level compensation for a server's framing.
 	DecodingData struct {

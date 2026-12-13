@@ -338,6 +338,13 @@ func Project(e session.Event) []Event {
 		}
 		return diagnostic(e, base, data)
 
+	case session.MalformedRecovery:
+		var data session.MalformedRecoveryData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		return diagnostic(e, base, data)
+
 	case session.DecodingCompensated:
 		var data session.DecodingData
 		if err := json.Unmarshal(e.Data, &data); err != nil {

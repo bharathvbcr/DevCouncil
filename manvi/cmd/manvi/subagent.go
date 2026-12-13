@@ -60,11 +60,13 @@ type subAgentConfig struct {
 	roster agents.Roster
 	// fallbacks is where a child on each tier re-runs, once, when its
 	// provider is unavailable; see failover.
-	fallbacks       map[agents.Tier]agents.TierSpec
-	registry        *tools.Registry
-	coreToolsOnly   bool
-	assertInvariant bool
-	systemPrompt    string
+	fallbacks           map[agents.Tier]agents.TierSpec
+	registry            *tools.Registry
+	coreToolsOnly       bool
+	assertInvariant     bool
+	maxMalformedRetries int
+	maxMalformedTotal   int
+	systemPrompt        string
 	// sessionID is the parent face's session identifier so child turns
 	// accumulate spend under the same per-session spend breaker cap.
 	sessionID string
@@ -795,17 +797,19 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		// The same model registry the parent uses, so a child's request gets the
 		// same assembly-time capability check. Without it an impossible request
 		// surfaces as a 400 mid-turn instead of a refusal before the wire.
-		models:          cfg.models,
-		model:           placed.model,
-		effort:          placed.effort,
-		effortCeiling:   placed.effortCeiling,
-		systemPrompt:    systemPrompt,
-		coreToolsOnly:   cfg.coreToolsOnly,
-		assertInvariant: cfg.assertInvariant,
-		sessionID:       cfg.sessionID,
-		log:             log,
-		tools:           registry,
-		inbox:           inbox,
+		models:              cfg.models,
+		model:               placed.model,
+		effort:              placed.effort,
+		effortCeiling:       placed.effortCeiling,
+		systemPrompt:        systemPrompt,
+		coreToolsOnly:       cfg.coreToolsOnly,
+		assertInvariant:     cfg.assertInvariant,
+		maxMalformedRetries: cfg.maxMalformedRetries,
+		maxMalformedTotal:   cfg.maxMalformedTotal,
+		sessionID:           cfg.sessionID,
+		log:                 log,
+		tools:               registry,
+		inbox:               inbox,
 	})
 	if err != nil {
 		if cleanup != nil {

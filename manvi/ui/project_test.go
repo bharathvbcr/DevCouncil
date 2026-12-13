@@ -249,7 +249,7 @@ func TestMalformedObservabilityRecordsProjectToAnError(t *testing.T) {
 		session.StepEnd, session.VerifyReport, session.PromptAssembled,
 		session.ToolActivated, session.ToolDeactivated,
 		session.ToolResultCompacted, session.ContextOverflow,
-		session.MalformedToolCall, session.DecodingCompensated,
+		session.MalformedToolCall, session.MalformedRecovery, session.DecodingCompensated,
 	} {
 		got := Project(session.Event{Seq: 3, Type: typ, Data: json.RawMessage(`{"nope":`)})
 		if len(got) != 1 || got[0].Kind != KindError {

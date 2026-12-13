@@ -820,11 +820,13 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	}, turnDeps{
 		provider: env.provider, models: env.models, model: env.model,
 		effort: env.effort, effortCeiling: env.effortCeiling,
-		systemPrompt:    systemPrompt,
-		coreToolsOnly:   coreOnly,
-		assertInvariant: assertInvariant(s.reg),
-		sessionID:       sess.id,
-		log:             sess.log, tools: pipeline,
+		systemPrompt:        systemPrompt,
+		coreToolsOnly:       coreOnly,
+		assertInvariant:     assertInvariant(s.reg),
+		maxMalformedRetries: maxMalformedConsecutive(s.reg),
+		maxMalformedTotal:   maxMalformedTotal(s.reg),
+		sessionID:           sess.id,
+		log:                 sess.log, tools: pipeline,
 	})
 	if err != nil {
 		return acpTurnResult{}, err
