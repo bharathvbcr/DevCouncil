@@ -26,20 +26,26 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 )
 
-func encodeBedrockFrame(t *testing.T, payload []byte) []byte {
+// encodeConverseFrame encodes one AWS EventStream message carrying a
+// ConverseStream event: string headers :message-type, :event-type and
+// :content-type, then the JSON payload.
+func encodeConverseFrame(t *testing.T, eventType string, payload []byte) []byte {
 	t.Helper()
-	wrapper, err := json.Marshal(map[string]string{
-		"bytes": base64.StdEncoding.EncodeToString(payload),
-	})
-	if err != nil {
-		t.Fatal(err)
+	var headers bytes.Buffer
+	for _, h := range [][2]string{{":message-type", "event"}, {":event-type", eventType}, {":content-type", "application/json"}} {
+		headers.WriteByte(byte(len(h[0])))
+		headers.WriteString(h[0])
+		headers.WriteByte(7) // string value type
+		_ = binary.Write(&headers, binary.BigEndian, uint16(len(h[1])))
+		headers.WriteString(h[1])
 	}
-	totalLen := uint32(12 + len(wrapper) + 4)
+	totalLen := uint32(12 + headers.Len() + len(payload) + 4)
 	var buf bytes.Buffer
 	_ = binary.Write(&buf, binary.BigEndian, totalLen)
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))
+	_ = binary.Write(&buf, binary.BigEndian, uint32(headers.Len()))
 	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
-	buf.Write(wrapper)
+	buf.Write(headers.Bytes())
+	buf.Write(payload)
 	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
 	return buf.Bytes()
 }
@@ -97,15 +103,21 @@ func makeTestGitRepo(t *testing.T) (repoDir, baseSHA, head1SHA, head2SHA string)
 }
 
 type recordedBedrockCall struct {
-	System      string `json:"system"`
-	ServiceTier string `json:"service_tier"`
-	Messages    []struct {
+	System []struct {
+		Text string `json:"text"`
+	} `json:"system"`
+	ServiceTier struct {
+		Type string `json:"type"`
+	} `json:"serviceTier"`
+	Messages []struct {
 		Role    string `json:"role"`
 		Content []struct {
 			Text string `json:"text"`
 		} `json:"content"`
 	} `json:"messages"`
-	Tools []any `json:"tools"`
+	ToolConfig *struct {
+		Tools []any `json:"tools"`
+	} `json:"toolConfig"`
 }
 
 func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
@@ -123,15 +135,15 @@ func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBed
 
 		reply := responder(idx, parsed)
 		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
-		deltaBytes, _ := json.Marshal(map[string]any{
-			"type":  "content_block_delta",
-			"delta": map[string]any{"type": "text_delta", "text": reply},
+		textDelta, _ := json.Marshal(map[string]any{
+			"contentBlockIndex": 0,
+			"delta":             map[string]any{"text": reply},
 		})
 		frames := [][]byte{
-			encodeBedrockFrame(t, []byte(`{"type":"message_start","message":{"usage":{"input_tokens":150}}}`)),
-			encodeBedrockFrame(t, deltaBytes),
-			encodeBedrockFrame(t, []byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":60}}`)),
-			encodeBedrockFrame(t, []byte(`{"type":"message_stop"}`)),
+			encodeConverseFrame(t, "messageStart", []byte(`{"role":"assistant"}`)),
+			encodeConverseFrame(t, "contentBlockDelta", textDelta),
+			encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"end_turn"}`)),
+			encodeConverseFrame(t, "metadata", []byte(`{"usage":{"inputTokens":150,"outputTokens":60},"serviceTier":{"type":"flex"}}`)),
 		}
 		for _, f := range frames {
 			_, _ = w.Write(f)
@@ -233,14 +245,14 @@ func TestPRReviewMultiPersonaSignedAndMetered(t *testing.T) {
 		t.Fatalf("expected 2 isolated Bedrock calls, got %d", len(*calls))
 	}
 	for i, c := range *calls {
-		if c.ServiceTier != bedrock.TierFlex {
-			t.Errorf("call %d service_tier = %q, want %q", i, c.ServiceTier, bedrock.TierFlex)
+		if c.ServiceTier.Type != llm.ServiceTierFlex {
+			t.Errorf("call %d service_tier = %q, want %q", i, c.ServiceTier.Type, llm.ServiceTierFlex)
 		}
 		if len(c.Messages) != 1 {
 			t.Errorf("call %d had %d messages, want 1 isolated message", i, len(c.Messages))
 		}
-		if len(c.Tools) != 0 {
-			t.Errorf("call %d exposed %d tools, want 0 (read-only)", i, len(c.Tools))
+		if c.ToolConfig != nil && len(c.ToolConfig.Tools) != 0 {
+			t.Errorf("call %d exposed %d tools, want 0 (read-only)", i, len(c.ToolConfig.Tools))
 		}
 	}
 

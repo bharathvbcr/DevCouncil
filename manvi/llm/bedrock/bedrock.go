@@ -45,23 +45,6 @@ const DefaultModel = "anthropic.claude-3-7-sonnet-20250219-v1:0"
 // Anthropic Claude models invoked through Bedrock Runtime.
 const AnthropicBedrockVersion = "bedrock-2023-05-31"
 
-// Supported AWS Bedrock cost-tiered inference classes.
-const (
-	TierFlex  = "flex"
-	TierBatch = "batch"
-)
-
-// IsValidServiceTier reports whether tier is empty (default) or one of the
-// supported AWS Bedrock cost-tiered execution classes ("flex" or "batch").
-func IsValidServiceTier(tier string) bool {
-	switch strings.ToLower(strings.TrimSpace(tier)) {
-	case "", TierFlex, TierBatch:
-		return true
-	default:
-		return false
-	}
-}
-
 const defaultMaxTokens = 8192
 
 // Config configures the Bedrock Runtime adapter.
@@ -365,9 +348,6 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err := cap.Validate(req); err != nil {
 		return nil, err
 	}
-	if !IsValidServiceTier(req.ServiceTier) {
-		return nil, fmt.Errorf("bedrock: unsupported service_tier %q (supported: %q, %q)", req.ServiceTier, TierFlex, TierBatch)
-	}
 
 	tier := strings.ToLower(strings.TrimSpace(req.ServiceTier))
 	switch tier {
@@ -560,7 +540,6 @@ type bedrockBody struct {
 	TopP             *float64         `json:"top_p,omitempty"`
 	TopK             *int             `json:"top_k,omitempty"`
 	StopSequences    []string         `json:"stop_sequences,omitempty"`
-	ServiceTier      string           `json:"service_tier,omitempty"`
 }
 
 func thinkingConfigForEffort(effort string, maxTokens int) *bedrockThinking {
@@ -686,7 +665,6 @@ func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) 
 		TopP:             req.TopP,
 		TopK:             req.TopK,
 		StopSequences:    req.Stop,
-		ServiceTier:      strings.ToLower(strings.TrimSpace(req.ServiceTier)),
 	}
 	return json.Marshal(body)
 }

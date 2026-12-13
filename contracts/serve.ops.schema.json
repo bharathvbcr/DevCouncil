@@ -2869,8 +2869,7 @@
                 "required": false,
                 "omitempty": true,
                 "enum": [
-                  "flex",
-                  "batch"
+                  "flex"
                 ]
               },
               "max_tokens": {

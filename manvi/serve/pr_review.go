@@ -1,7 +1,6 @@
 package serve
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -14,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,7 +20,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -31,7 +28,7 @@ import (
 
 const (
 	// OpWorkReviewPR executes a metered, multi-persona read-only pull request
-	// review on AWS Bedrock (flex or batch tier), emits an Ed25519-signed
+	// review on AWS Bedrock (flex tier), emits an Ed25519-signed
 	// dc.ReviewRecord, and optionally verifies an opt-in auto-fix patch in an
 	// isolated worktree without holding GitHub credentials.
 	OpWorkReviewPR = "work.review.pr"
@@ -60,7 +57,7 @@ type PRReviewPersona struct {
 	Persona       string `json:"persona"`
 	SystemPrompt  string `json:"system_prompt,omitempty"`
 	Model         string `json:"model,omitempty"`
-	InferenceTier string `json:"inference_tier,omitempty" contract:"optional,enum=flex|batch"`
+	InferenceTier string `json:"inference_tier,omitempty" contract:"optional,enum=flex"`
 	MaxTokens     int    `json:"max_tokens,omitempty"`
 }
 
@@ -217,7 +214,7 @@ func defaultPRReviewPersonas() []PRReviewPersona {
 			Persona:       "security-auditor",
 			SystemPrompt:  "You are an independent read-only security auditor reviewing a pull request diff. Identify injection, auth, secret exposure, privilege escalation, or unsafe boundary issues. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"path\":\"...\",\"line\":1,\"summary\":\"...\"}]}.",
 			Model:         bedrock.DefaultModel,
-			InferenceTier: bedrock.TierFlex,
+			InferenceTier: llm.ServiceTierFlex,
 			MaxTokens:     defaultPRReviewMaxTokens,
 		},
 		{
@@ -225,7 +222,7 @@ func defaultPRReviewPersonas() []PRReviewPersona {
 			Persona:       "correctness-reviewer",
 			SystemPrompt:  "You are an independent read-only correctness and reliability reviewer examining a pull request diff and its DevMap blast radius. Identify logic bugs, race conditions, error handling gaps, and invariant regressions. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"path\":\"...\",\"line\":1,\"summary\":\"...\"}]}.",
 			Model:         bedrock.DefaultModel,
-			InferenceTier: bedrock.TierFlex,
+			InferenceTier: llm.ServiceTierFlex,
 			MaxTokens:     defaultPRReviewMaxTokens,
 		},
 	}
@@ -282,10 +279,13 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		}
 		tier := strings.ToLower(strings.TrimSpace(p.InferenceTier))
 		if tier == "" {
-			tier = bedrock.TierFlex
+			tier = llm.ServiceTierFlex
 		}
-		if tier != bedrock.TierFlex && tier != bedrock.TierBatch {
-			return nil, badRequest("persona %q inference_tier %q must be %q or %q", p.ID, p.InferenceTier, bedrock.TierFlex, bedrock.TierBatch)
+		if tier != llm.ServiceTierFlex {
+			// Batch is asynchronous (package batch/bedrock); the synchronous
+			// bedrock adapter refuses it, so reject it here rather than fail
+			// after the review has started.
+			return nil, badRequest("persona %q inference_tier %q must be %q", p.ID, p.InferenceTier, llm.ServiceTierFlex)
 		}
 		p.InferenceTier = tier
 		if p.MaxTokens <= 0 {
@@ -832,7 +832,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}
 
 	model := bedrock.DefaultModel
-	tier := bedrock.TierFlex
+	tier := llm.ServiceTierFlex
 	if len(params.Personas) > 0 {
 		if params.Personas[0].Model != "" {
 			model = params.Personas[0].Model
@@ -948,20 +948,6 @@ func (m *PRReviewModule) verifyAutoFixWorktree(ctx context.Context, wtDir string
 		}
 	}
 	return strings.Join(notes, ", "), nil
-}
-
-func applyGitPatch(ctx context.Context, wtDir, patchDiff string) error {
-	// #nosec G204 -- fixed git apply invocation with untrusted patch on stdin.
-	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "apply", "--whitespace=nowarn", "-")
-	cmd.Dir = wtDir
-	cmd.Env = childenv.Inherit()
-	cmd.Stdin = strings.NewReader(patchDiff)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	return nil
 }
 
 func gitWorktreeModifiedFiles(ctx context.Context, wtDir string) ([]string, error) {
