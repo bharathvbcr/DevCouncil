@@ -91,8 +91,8 @@ func TestSlashCommandsHonorPreCancelledContext(t *testing.T) {
 		args        []string
 		wantCanceled bool
 	}{
-		{name: "doctor", wantCanceled: true},
-		{name: "providers", wantCanceled: true},
+		{name: "doctor", wantCanceled: false},
+		{name: "providers", wantCanceled: false},
 		{name: "map", args: []string{"status"}, wantCanceled: true},
 		{name: "map", args: []string{"build"}, wantCanceled: true},
 		{name: "map", args: []string{"rebuild"}, wantCanceled: true},
@@ -277,8 +277,8 @@ func TestProvidersAndDoctorCancelMidFlight(t *testing.T) {
 
 			select {
 			case err := <-done:
-				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("%s err = %v; want context.Canceled", name, err)
+				if err != nil {
+					t.Fatalf("%s err = %v; want nil (diagnostic report completes promptly on cancel)", name, err)
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatalf("%s did not abort promptly after mid-flight ctx cancellation", name)

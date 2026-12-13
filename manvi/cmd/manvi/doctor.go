@@ -42,9 +42,6 @@ func doctor(ctx context.Context, out io.Writer, reg *flags.Registry) error {
 // directory is skipped and said to be skipped. Like every other UNAVAILABLE row
 // it does not change doctor's exit status: the report is the answer.
 func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, stateRefusal error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	_, _ = fmt.Fprintln(out, "manvi doctor")
 	_, _ = fmt.Fprintln(out)
 
@@ -148,9 +145,6 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		_, _ = fmt.Fprintf(out, "                  %s\n", note)
 	}
 	if err := (rigorProbe{verifier}).check(ctx); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
 		_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
 		_, _ = fmt.Fprintln(out, "                  secret_scan, stub_detection, and diff_coverage will report as degraded")
 	} else {
@@ -160,9 +154,6 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 	searcher := grepClient(projectRoot())
 	_, _ = fmt.Fprintf(out, "  searcher        %s\n", searcher.Binary)
 	if err := searcher.Available(ctx); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
 		_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
 		_, _ = fmt.Fprintln(out, "                  devcouncil_grep will refuse rather than report zero matches")
 	} else {
@@ -187,23 +178,14 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		defer client.Close()
 		_, _ = fmt.Fprintf(out, "  store           %s -> %s\n", client.Binary, client.DB)
 		if err := client.Available(probeCtx); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
 			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
 			_, _ = fmt.Fprintln(out, "                  lease checks cannot run; writes that need one will be refused")
 		} else {
 			leases, _ := client.ActiveLeases(probeCtx)
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
 			_, _ = fmt.Fprintf(out, "                  reachable, %d active lease(s)\n", len(leases))
 		}
 
 		reportDevMap(out, probeCtx, mapClient(projectRoot()))
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
 
 		if store, err := newArtifactStore(); err != nil {
 			_, _ = fmt.Fprintf(out, "  artifact fs     NOT PROBED: the artifact store was refused: %s\n", hygiene.EscapeLine(err.Error()))
@@ -260,9 +242,6 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 	// needs no key, so "no credential" said nothing about whether a local model
 	// was available to run against.
 	_, _ = fmt.Fprintf(out, "  %-15s %s\n", "local models", describeLocalReadiness(ctx, reg))
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 
 	// A green run assembled under relaxed settings is not a green run.
 	if weak := reg.Weakened(); len(weak) > 0 {

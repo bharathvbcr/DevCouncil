@@ -94,7 +94,11 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		return local.New(cfg, adapterCredential), nil
 	case labs.Name:
 		socketPath := env(labs.SocketEnvVar, labs.DefaultSocketPath)
-		return labs.New(socketPath, resolve)
+		adapter, err := labs.New(socketPath, resolve)
+		if err != nil {
+			return nil, err
+		}
+		return meterHostedProvider(ctx, adapter)
 	case bedrock.Name:
 		region, _, err := reg.String(bedrockRegionKey)
 		if err != nil || strings.TrimSpace(region) == "" {
@@ -829,16 +833,9 @@ func stallTimeoutSetting(reg *flags.Registry) (time.Duration, error) {
 // discloses the thing it is diagnosing is a diagnostic nobody can paste into a
 // bug report.
 func showProviders(ctx context.Context, out io.Writer, reg *flags.Registry) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	profile := outputProfile(out)
 	th := outputTheme(profile)
-	rows := providerRows(ctx, reg)
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	lines := providerLines(rows, th)
+	lines := providerLines(providerRows(ctx, reg), th)
 	if footer := activeProviderLine(reg, th); footer != nil {
 		lines = append(lines, nil, footer)
 	}
