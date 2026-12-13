@@ -34,7 +34,7 @@ struct ExtractionV30Reader {
 /// pin tracks the current number like the other extraction-version pins.
 #[test]
 fn extraction_schema_version_is_not_bumped_by_access_mode() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "122");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "123");
 }
 
 #[test]

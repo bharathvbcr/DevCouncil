@@ -97,7 +97,7 @@ fn make_ref_edge(
 fn schema_constants_remain_unchanged() {
     assert_eq!(CURRENT_SCHEMA_VERSION, 37);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 37);
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "122");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "123");
 }
 
 #[test]

@@ -1062,7 +1062,16 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `http_client_calls`. A v121 payload carries none of these, so a cached build
 /// would omit cross-language `WiredTo` seam edges.
 /// (Its branch stamped 110; the merge takes 122.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "122";
+///
+/// v123 enables tree-sitter call extraction for Terraform (`hcl`), Protobuf
+/// (`protobuf`), and PowerShell (`powershell`), linking `tree-sitter-proto` and
+/// `tree-sitter-powershell` under the `parse` feature and extracting `module`
+/// invocations in HCL, `rpc` message references/calls in Protobuf, and command
+/// and method invocations in PowerShell. A v122 row for any of those three
+/// languages lacks those calls (and for `.proto`/`.ps1` came from regex
+/// fallback rather than tree-sitter).
+/// (Its branch stamped 110; the merge takes 123.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "123";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
