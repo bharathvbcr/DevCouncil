@@ -395,6 +395,7 @@ type (
 		ReasoningReclassified bool   `json:"reasoning_reclassified,omitempty"`
 		PrefillDisproved      bool   `json:"prefill_disproved,omitempty"`
 		ArgumentsRepaired     bool   `json:"arguments_repaired,omitempty"`
+		DuplicateIDsRefused   bool   `json:"duplicate_ids_refused,omitempty"`
 	}
 	// OverflowData records history that could not be made to fit.
 	OverflowData struct {
@@ -1332,6 +1333,13 @@ func (l *Log) Turn() int {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return l.turn
+}
+
+// Step returns the current step number within the active turn (0 before the first step).
+func (l *Log) Step() int {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.step
 }
 
 // snapshot is Events without the copy, for a caller in this package that only
