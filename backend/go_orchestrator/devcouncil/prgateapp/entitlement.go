@@ -40,21 +40,32 @@ type EntitlementRequest struct {
 // EntitlementResult is the fail-closed entitlement decision returned by the
 // relay or an injected test double.
 type EntitlementResult struct {
-	Allowed      bool   `json:"allowed"`
-	Tier         string `json:"tier,omitempty"`
-	ReposUsed    int    `json:"repos_used,omitempty"`
-	MaxRepos     int    `json:"max_repos,omitempty"`
-	Unlimited    bool   `json:"unlimited,omitempty"`
-	ReasonCode   string `json:"code,omitempty"`
-	QuotaLimited bool   `json:"quota_limited,omitempty"`
-	TierRequired bool   `json:"tier_required,omitempty"`
-	Message      string `json:"message,omitempty"`
+	Allowed         bool   `json:"allowed"`
+	Tier            string `json:"tier,omitempty"`
+	ReposUsed       int    `json:"repos_used,omitempty"`
+	MaxRepos        int    `json:"max_repos,omitempty"`
+	Unlimited       bool   `json:"unlimited,omitempty"`
+	ReasonCode      string `json:"code,omitempty"`
+	QuotaLimited    bool   `json:"quota_limited,omitempty"`
+	TierRequired    bool   `json:"tier_required,omitempty"`
+	Message         string `json:"message,omitempty"`
+	MeteredReview   bool   `json:"metered_review,omitempty"`
+	AutoFixAllowed  bool   `json:"auto_fix_allowed,omitempty"`
+	MaxSpendNanoUSD int64  `json:"max_spend_nano_usd,omitempty"`
 }
 
 // EntitlementChecker verifies whether a private/internal repository is
 // entitled to run the hosted DevCouncil PR Gate.
 type EntitlementChecker interface {
 	CheckPrivateRepo(ctx context.Context, req EntitlementRequest) (EntitlementResult, error)
+}
+
+// MeteredEntitlementChecker optionally verifies whether a repository (public or
+// private) is entitled to metered Stage 2 multi-persona reviews and opt-in
+// auto-fix commits. Base subscriptions without metered credits must return
+// MeteredReview: false so Stage 2 and Bedrock are never invoked.
+type MeteredEntitlementChecker interface {
+	CheckMeteredReview(ctx context.Context, req EntitlementRequest) (EntitlementResult, error)
 }
 
 // ComputeAppServiceSignature computes the canonical HMAC-SHA256 signature
@@ -177,18 +188,21 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 	}
 
 	var parsed struct {
-		Allowed      bool   `json:"allowed"`
-		Tier         string `json:"tier"`
-		Plan         string `json:"plan"`
-		ReposUsed    int    `json:"repos_used"`
-		MaxRepos     int    `json:"max_repos"`
-		Unlimited    bool   `json:"unlimited"`
-		Reason       string `json:"reason"`
-		Error        string `json:"error"`
-		Code         string `json:"code"`
-		Message      string `json:"message"`
-		QuotaLimited bool   `json:"quota_limited"`
-		TierRequired bool   `json:"tier_required"`
+		Allowed         bool   `json:"allowed"`
+		Tier            string `json:"tier"`
+		Plan            string `json:"plan"`
+		ReposUsed       int    `json:"repos_used"`
+		MaxRepos        int    `json:"max_repos"`
+		Unlimited       bool   `json:"unlimited"`
+		Reason          string `json:"reason"`
+		Error           string `json:"error"`
+		Code            string `json:"code"`
+		Message         string `json:"message"`
+		QuotaLimited    bool   `json:"quota_limited"`
+		TierRequired    bool   `json:"tier_required"`
+		MeteredReview   bool   `json:"metered_review"`
+		AutoFixAllowed  bool   `json:"auto_fix_allowed"`
+		MaxSpendNanoUSD int64  `json:"max_spend_nano_usd"`
 	}
 	_ = json.Unmarshal(body, &parsed)
 
@@ -249,11 +263,14 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 		}, nil
 	}
 	return EntitlementResult{
-		Allowed:   true,
-		Tier:      tier,
-		ReposUsed: parsed.ReposUsed,
-		MaxRepos:  parsed.MaxRepos,
-		Unlimited: parsed.Unlimited,
+		Allowed:         true,
+		Tier:            tier,
+		ReposUsed:       parsed.ReposUsed,
+		MaxRepos:        parsed.MaxRepos,
+		Unlimited:       parsed.Unlimited,
+		MeteredReview:   parsed.MeteredReview,
+		AutoFixAllowed:  parsed.AutoFixAllowed,
+		MaxSpendNanoUSD: parsed.MaxSpendNanoUSD,
 	}, nil
 }
 

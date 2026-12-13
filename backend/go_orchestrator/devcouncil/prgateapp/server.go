@@ -28,17 +28,19 @@ const (
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
-	WebhookSecret      string
-	GitHub             GitHubClient
-	Entitlements       EntitlementChecker
-	Runner             Runner
-	Scrubber           *redact.Scrubber
-	Deliveries         *DeliveryCache
-	RateLimiter        *KeyedRateLimiter
-	WorkerCount        int
-	QueueCapacity      int
-	JobTimeout         time.Duration
-	RateLimitPerMinute int
+	WebhookSecret       string
+	GitHub              GitHubClient
+	Entitlements        EntitlementChecker
+	MeteredEntitlements MeteredEntitlementChecker
+	Runner              Runner
+	ReviewRunner        ReviewRunner
+	Scrubber            *redact.Scrubber
+	Deliveries          *DeliveryCache
+	RateLimiter         *KeyedRateLimiter
+	WorkerCount         int
+	QueueCapacity       int
+	JobTimeout          time.Duration
+	RateLimitPerMinute  int
 }
 
 type prGateJob struct {
@@ -354,29 +356,37 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	// Entitlement gate:
-	//   - Public repositories ALWAYS run free and never consult the relay.
+	//   - Public repositories ALWAYS run Stage 1 free and never consult private
+	//     entitlement checks.
 	//   - Private / internal repositories require server-side HMAC-authenticated
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
+	var entResult EntitlementResult
 	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
+		deniedCheck, res := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName)
+		if deniedCheck != nil {
 			publishFinal(*deniedCheck)
 			return
 		}
+		entResult = res
 	}
 
-	// Dispatch pluggable PR Gate runner.
-	var checkReq CheckRunRequest
+	// Dispatch pluggable Stage 1 deterministic PR Gate runner.
+	var (
+		checkReq   CheckRunRequest
+		stage1Rep  prgate.Report
+		stage1Done bool
+	)
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+	}
 	if s.cfg.Runner == nil {
 		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
 	} else {
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
-		}
-		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
-		if cloneURL == "" {
-			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
-		}
 		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
 			Owner:        job.owner,
 			Repo:         job.repoName,
@@ -390,14 +400,135 @@ func (s *Server) processJob(job prGateJob) {
 		if runErr != nil {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
+			stage1Rep = report
+			stage1Done = true
 			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
 		}
 	}
 
 	publishFinal(checkReq)
+
+	// Stage 2: optional in-process multi-persona review (and opt-in auto-fix)
+	// ONLY for metered repositories. Base repositories never invoke Stage 2,
+	// Bedrock, or request `pull_requests: write`.
+	if s.cfg.ReviewRunner == nil || !stage1Done || prNum <= 0 {
+		return
+	}
+	meteredEnt := entResult
+	if !meteredEnt.MeteredReview && s.cfg.MeteredEntitlements != nil {
+		if mRes, mErr := s.cfg.MeteredEntitlements.CheckMeteredReview(ctx, buildEntitlementRequest(ev, job.owner, job.repoName)); mErr == nil {
+			meteredEnt = mRes
+		}
+	}
+	if !meteredEnt.Allowed || !meteredEnt.MeteredReview {
+		return
+	}
+
+	prevHead := ""
+	if gitrev.IsSHA40(ev.Before) && ev.Before != ev.PullRequest.Head.SHA {
+		prevHead = ev.Before
+	}
+	reviewRes, reviewErr := s.cfg.ReviewRunner.RunReview(ctx, ReviewRequest{
+		Owner:           job.owner,
+		Repo:            job.repoName,
+		CloneURL:        cloneURL,
+		InstallToken:    installToken,
+		InstallationID:  ev.Installation.ID,
+		BaseSHA:         ev.PullRequest.Base.SHA,
+		HeadSHA:         ev.PullRequest.Head.SHA,
+		PreviousHeadSHA: prevHead,
+		HeadRef:         strings.TrimSpace(ev.PullRequest.Head.Ref),
+		PullNumber:      prNum,
+		Private:         !ev.Repository.IsPublic(),
+		IsFork:          ev.IsFork(),
+		Entitlement:     meteredEnt,
+		Stage1Report:    stage1Rep,
+		GitHub:          s.cfg.GitHub,
+		Scrubber:        s.cfg.Scrubber,
+	})
+	if reviewErr != nil || reviewRes.Skipped {
+		return
+	}
+	s.publishStage2Review(ctx, ev.Installation.ID, job.owner, job.repoName, prNum, ev.PullRequest.Head.SHA, reviewRes)
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
+func (s *Server) publishStage2Review(ctx context.Context, installationID int64, owner, repoName string, pullNumber int, headSHA string, res ReviewResult) {
+	if strings.TrimSpace(res.Summary) == "" && len(res.Comments) == 0 {
+		return
+	}
+	// Fail closed on egress scrubbing: never post unscrubbed model output.
+	scrubbedSummary, err := s.cfg.Scrubber.Scrub(ctx, res.Summary)
+	if err != nil {
+		return
+	}
+	if len(scrubbedSummary) > MaxCheckRunSummaryBytes {
+		scrubbedSummary = scrubbedSummary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
+	}
+
+	scrubbedComments := make([]PullRequestReviewComment, 0, len(res.Comments))
+	for _, c := range res.Comments {
+		if len(scrubbedComments) >= MaxCheckRunAnnotations {
+			break
+		}
+		if err := gitrev.CheckRepoPath(c.Path); err != nil || c.Line <= 0 {
+			continue
+		}
+		body, err := s.cfg.Scrubber.Scrub(ctx, c.Body)
+		if err != nil {
+			// Fail closed: abort publishing if any comment fails redaction.
+			return
+		}
+		if strings.TrimSpace(body) == "" {
+			continue
+		}
+		side := strings.TrimSpace(c.Side)
+		if side == "" {
+			side = "RIGHT"
+		}
+		scrubbedComments = append(scrubbedComments, PullRequestReviewComment{
+			Path: c.Path,
+			Line: c.Line,
+			Side: side,
+			Body: body,
+		})
+	}
+	if strings.TrimSpace(scrubbedSummary) == "" && len(scrubbedComments) == 0 {
+		return
+	}
+
+	event := strings.ToUpper(strings.TrimSpace(res.Event))
+	if event != "REQUEST_CHANGES" {
+		event = "COMMENT"
+	}
+
+	// Mint a minimally scoped `pull_requests: write` token ONLY for metered
+	// review publishing and discard it immediately after the API call.
+	reviewToken, err := s.cfg.GitHub.CreateScopedInstallationToken(ctx, installationID, repoName, map[string]string{
+		"pull_requests": "write",
+	})
+	if err != nil {
+		return
+	}
+	_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, reviewToken, owner, repoName, pullNumber, PullRequestReviewRequest{
+		CommitID: headSHA,
+		Body:     scrubbedSummary,
+		Event:    event,
+		Comments: scrubbedComments,
+	})
+}
+
+func buildEntitlementRequest(ev PullRequestEvent, owner, repoName string) EntitlementRequest {
+	return EntitlementRequest{
+		HeadSHA:              ev.PullRequest.Head.SHA,
+		InstallationID:       ev.Installation.ID,
+		RepositoryID:         fmt.Sprintf("%d", ev.Repository.ID),
+		RepositoryName:       owner + "/" + repoName,
+		RepositoryOwnerID:    ev.Repository.Owner.ID,
+		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
+	}
+}
+
+func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) (*CheckRunRequest, EntitlementResult) {
 	headSHA := ev.PullRequest.Head.SHA
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
@@ -410,20 +541,13 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 				Summary: "Private repository verification requires server-side entitlement verification via GitPulse Relay. Entitlement checking is not configured on this app instance; failing closed.",
 			},
 		}
-		return &req
+		return &req, EntitlementResult{}
 	}
 
-	entReq := EntitlementRequest{
-		HeadSHA:              headSHA,
-		InstallationID:       ev.Installation.ID,
-		RepositoryID:         fmt.Sprintf("%d", ev.Repository.ID),
-		RepositoryName:       owner + "/" + repoName,
-		RepositoryOwnerID:    ev.Repository.Owner.ID,
-		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
-	}
+	entReq := buildEntitlementRequest(ev, owner, repoName)
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
 	if err == nil && res.Allowed {
-		return nil
+		return nil, res
 	}
 
 	conclusion := "failure"
@@ -455,7 +579,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 			Summary: summary,
 		},
 	}
-	return &req
+	return &req, res
 }
 
 func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {

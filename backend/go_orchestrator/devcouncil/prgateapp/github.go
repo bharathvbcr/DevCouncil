@@ -18,6 +18,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
 
 const (
@@ -64,12 +66,19 @@ type CheckRunResponse struct {
 	HTMLURL string `json:"html_url,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange and Checks API publishing
-// so unit tests can inject a mock or `httptest` server.
+// GitHubClient abstracts GitHub App token exchange, Checks API publishing,
+// inline pull request review publishing, and scoped opt-in branch commits so
+// unit tests can inject a mock or `httptest` server.
+//
+// SECURITY INVARIANT: Autonomous pull request merging is strictly prohibited.
+// GitHubClient must never expose or call pull request merge endpoints.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
+	CreateScopedInstallationToken(ctx context.Context, installationID int64, repoName string, permissions map[string]string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
+	CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error)
+	CreateBranchCommit(ctx context.Context, token, owner, repo, branch string, req BranchCommitRequest) (*BranchCommitResponse, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -162,18 +171,52 @@ func (c *HTTPGitHubClient) now() time.Time {
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
 // installation access token (`contents: read`, `checks: write`).
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	return c.CreateScopedInstallationToken(ctx, installationID, repoName, map[string]string{
+		"contents": "read",
+		"checks":   "write",
+	})
+}
+
+// CreateScopedInstallationToken exchanges an RS256 App JWT for a minimally
+// scoped repository installation access token. Only allowlisted permissions
+// (`contents`, `checks`, `pull_requests`) with `read` or `write` levels are
+// permitted. Callers must request `contents: write` only for explicit opt-in
+// auto-fix commits on non-fork branches and discard the token immediately.
+func (c *HTTPGitHubClient) CreateScopedInstallationToken(ctx context.Context, installationID int64, repoName string, permissions map[string]string) (string, error) {
 	if installationID <= 0 {
 		return "", fmt.Errorf("invalid GitHub installation ID: %d", installationID)
+	}
+	if len(permissions) == 0 {
+		return "", errors.New("installation token permissions must not be empty")
+	}
+	validated := make(map[string]string, len(permissions))
+	for k, v := range permissions {
+		perm := strings.TrimSpace(k)
+		level := strings.TrimSpace(v)
+		switch perm {
+		case "contents":
+			if level != "read" && level != "write" {
+				return "", fmt.Errorf("unsupported contents permission level %q", level)
+			}
+		case "checks":
+			if level != "read" && level != "write" {
+				return "", fmt.Errorf("unsupported checks permission level %q", level)
+			}
+		case "pull_requests":
+			if level != "read" && level != "write" {
+				return "", fmt.Errorf("unsupported pull_requests permission level %q", level)
+			}
+		default:
+			return "", fmt.Errorf("refusing non-allowlisted GitHub App permission %q", perm)
+		}
+		validated[perm] = level
 	}
 	jwtToken, err := MintAppJWT(c.AppID, c.PrivateKey, c.now())
 	if err != nil {
 		return "", err
 	}
 	reqBody := map[string]any{
-		"permissions": map[string]string{
-			"contents": "read",
-			"checks":   "write",
-		},
+		"permissions": validated,
 	}
 	if strings.TrimSpace(repoName) != "" {
 		reqBody["repositories"] = []string{strings.TrimSpace(repoName)}
@@ -272,4 +315,213 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 		return nil, fmt.Errorf("decode check run response: %w", err)
 	}
 	return &out, nil
+}
+
+// CreatePullRequestReview publishes an inline pull request review on
+// `owner/repo#pullNumber`. Only `COMMENT` and `REQUEST_CHANGES` events are
+// allowed; autonomous approval or merging is prohibited.
+func (c *HTTPGitHubClient) CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, review PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	event := strings.ToUpper(strings.TrimSpace(review.Event))
+	if event == "" {
+		event = "COMMENT"
+	}
+	if event != "COMMENT" && event != "REQUEST_CHANGES" {
+		return nil, fmt.Errorf("refusing unsupported pull request review event %q (only COMMENT or REQUEST_CHANGES allowed)", review.Event)
+	}
+	review.Event = event
+	for i := range review.Comments {
+		if err := gitrev.CheckRepoPath(review.Comments[i].Path); err != nil {
+			return nil, fmt.Errorf("invalid review comment path %q: %w", review.Comments[i].Path, err)
+		}
+		if review.Comments[i].Line <= 0 {
+			return nil, fmt.Errorf("invalid review comment line %d for %q", review.Comments[i].Line, review.Comments[i].Path)
+		}
+		if strings.TrimSpace(review.Comments[i].Side) == "" {
+			review.Comments[i].Side = "RIGHT"
+		}
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	var out PullRequestReviewResponse
+	if err := c.doJSONRequest(ctx, http.MethodPost, endpoint, token, review, &out); err != nil {
+		return nil, fmt.Errorf("create pull request review: %w", err)
+	}
+	return &out, nil
+}
+
+// CreateBranchCommit creates one fast-forward commit on `branch` (with
+// `force: false`) using the GitHub Git Data API. It never merges pull requests.
+func (c *HTTPGitHubClient) CreateBranchCommit(ctx context.Context, token, owner, repo, branch string, req BranchCommitRequest) (*BranchCommitResponse, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	branch = strings.TrimSpace(strings.TrimPrefix(branch, "refs/heads/"))
+	if branch == "" || strings.Contains(branch, "..") {
+		return nil, fmt.Errorf("invalid target branch %q", branch)
+	}
+	if !gitrev.IsSHA40(req.ParentSHA) {
+		return nil, fmt.Errorf("invalid parent commit SHA %q", req.ParentSHA)
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		return nil, errors.New("commit message is required")
+	}
+	if len(req.Files) == 0 {
+		return nil, errors.New("at least one file is required for branch commit")
+	}
+
+	escapedOwner := url.PathEscape(owner)
+	escapedRepo := url.PathEscape(repo)
+
+	// 1. Fetch parent commit to discover its base tree SHA.
+	var parentCommit struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	parentURL := fmt.Sprintf("%s/repos/%s/%s/git/commits/%s", c.baseURL(), escapedOwner, escapedRepo, url.PathEscape(req.ParentSHA))
+	if err := c.doJSONRequest(ctx, http.MethodGet, parentURL, token, nil, &parentCommit); err != nil {
+		return nil, fmt.Errorf("fetch parent commit: %w", err)
+	}
+	if !gitrev.IsSHA40(parentCommit.Tree.SHA) {
+		return nil, errors.New("parent commit response missing valid base tree SHA")
+	}
+
+	// 2. Create blobs for each modified file.
+	type treeEntry struct {
+		Path string `json:"path"`
+		Mode string `json:"mode"`
+		Type string `json:"type"`
+		SHA  string `json:"sha"`
+	}
+	entries := make([]treeEntry, 0, len(req.Files))
+	blobsURL := fmt.Sprintf("%s/repos/%s/%s/git/blobs", c.baseURL(), escapedOwner, escapedRepo)
+	for _, f := range req.Files {
+		if err := gitrev.CheckRepoPath(f.Path); err != nil {
+			return nil, fmt.Errorf("invalid commit file path %q: %w", f.Path, err)
+		}
+		mode := strings.TrimSpace(f.Mode)
+		if mode == "" {
+			mode = "100644"
+		}
+		var blobResp struct {
+			SHA string `json:"sha"`
+		}
+		if err := c.doJSONRequest(ctx, http.MethodPost, blobsURL, token, map[string]string{
+			"content":  f.Content,
+			"encoding": "utf-8",
+		}, &blobResp); err != nil {
+			return nil, fmt.Errorf("create blob for %s: %w", f.Path, err)
+		}
+		if !gitrev.IsSHA40(blobResp.SHA) {
+			return nil, fmt.Errorf("invalid blob SHA returned for %s", f.Path)
+		}
+		entries = append(entries, treeEntry{
+			Path: f.Path,
+			Mode: mode,
+			Type: "blob",
+			SHA:  blobResp.SHA,
+		})
+	}
+
+	// 3. Create new tree layered on top of parent's base tree.
+	var treeResp struct {
+		SHA string `json:"sha"`
+	}
+	treesURL := fmt.Sprintf("%s/repos/%s/%s/git/trees", c.baseURL(), escapedOwner, escapedRepo)
+	if err := c.doJSONRequest(ctx, http.MethodPost, treesURL, token, map[string]any{
+		"base_tree": parentCommit.Tree.SHA,
+		"tree":      entries,
+	}, &treeResp); err != nil {
+		return nil, fmt.Errorf("create git tree: %w", err)
+	}
+	if !gitrev.IsSHA40(treeResp.SHA) {
+		return nil, errors.New("invalid git tree SHA returned")
+	}
+
+	// 4. Create commit referencing the new tree and parent commit.
+	var commitResp BranchCommitResponse
+	commitsURL := fmt.Sprintf("%s/repos/%s/%s/git/commits", c.baseURL(), escapedOwner, escapedRepo)
+	if err := c.doJSONRequest(ctx, http.MethodPost, commitsURL, token, map[string]any{
+		"message": req.Message,
+		"tree":    treeResp.SHA,
+		"parents": []string{req.ParentSHA},
+	}, &commitResp); err != nil {
+		return nil, fmt.Errorf("create git commit: %w", err)
+	}
+	if !gitrev.IsSHA40(commitResp.SHA) {
+		return nil, errors.New("invalid git commit SHA returned")
+	}
+
+	// 5. Fast-forward update the branch ref (`force: false`).
+	refURL := fmt.Sprintf("%s/repos/%s/%s/git/refs/heads/%s", c.baseURL(), escapedOwner, escapedRepo, escapeBranchPath(branch))
+	if err := c.doJSONRequest(ctx, http.MethodPatch, refURL, token, map[string]any{
+		"sha":   commitResp.SHA,
+		"force": false,
+	}, nil); err != nil {
+		return nil, fmt.Errorf("update branch ref %s: %w", branch, err)
+	}
+
+	return &commitResp, nil
+}
+
+func escapeBranchPath(branch string) string {
+	parts := strings.Split(branch, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
+func (c *HTTPGitHubClient) doJSONRequest(ctx context.Context, method, endpoint, token string, reqBody any, out any) error {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		payload, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("github %s failed (HTTP %d)", method, resp.StatusCode)
+	}
+	if out != nil && len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, out); err != nil {
+			return fmt.Errorf("decode response: %w", err)
+		}
+	}
+	return nil
 }

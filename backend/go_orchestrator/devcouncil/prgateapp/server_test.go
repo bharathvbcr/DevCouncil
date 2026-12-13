@@ -31,13 +31,16 @@ const (
 )
 
 type fakeGitHub struct {
-	mu            sync.Mutex
-	tokenCalls    int
-	createCalls   []CheckRunRequest
-	updateCalls   []CheckRunRequest
-	tokenToReturn string
-	tokenErr      error
-	checkErr      error
+	mu               sync.Mutex
+	tokenCalls       int
+	scopedTokenCalls []map[string]string
+	createCalls      []CheckRunRequest
+	updateCalls      []CheckRunRequest
+	reviewCalls      []PullRequestReviewRequest
+	branchCommits    []BranchCommitRequest
+	tokenToReturn    string
+	tokenErr         error
+	checkErr         error
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
@@ -51,6 +54,20 @@ func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ strin
 		return f.tokenToReturn, nil
 	}
 	return "ghs_test_installation_token", nil
+}
+
+func (f *fakeGitHub) CreateScopedInstallationToken(_ context.Context, _ int64, _ string, permissions map[string]string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := make(map[string]string, len(permissions))
+	for k, v := range permissions {
+		cp[k] = v
+	}
+	f.scopedTokenCalls = append(f.scopedTokenCalls, cp)
+	if f.tokenErr != nil {
+		return "", f.tokenErr
+	}
+	return "ghs_test_scoped_token", nil
 }
 
 func (f *fakeGitHub) CreateCheckRun(_ context.Context, _, _, _ string, req CheckRunRequest) (*CheckRunResponse, error) {
@@ -71,6 +88,20 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	}
 	f.updateCalls = append(f.updateCalls, req)
 	return &CheckRunResponse{ID: id}, nil
+}
+
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reviewCalls = append(f.reviewCalls, req)
+	return &PullRequestReviewResponse{ID: int64(200 + len(f.reviewCalls)), State: req.Event}, nil
+}
+
+func (f *fakeGitHub) CreateBranchCommit(_ context.Context, _, _, _, _ string, req BranchCommitRequest) (*BranchCommitResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.branchCommits = append(f.branchCommits, req)
+	return &BranchCommitResponse{SHA: "3333333333333333333333333333333333333333"}, nil
 }
 
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
@@ -776,5 +807,236 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	}
 	if created.ID != 55501 || updated.ID != 55501 || gotCreate.Status != "in_progress" || gotUpdate.Conclusion != "success" {
 		t.Fatalf("unexpected check run exchange: created=%+v updated=%+v create=%+v update=%+v", created, updated, gotCreate, gotUpdate)
+	}
+}
+
+type fakeReviewRunner struct {
+	mu     sync.Mutex
+	calls  []ReviewRequest
+	result ReviewResult
+	err    error
+}
+
+func (f *fakeReviewRunner) RunReview(_ context.Context, req ReviewRequest) (ReviewResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, req)
+	return f.result, f.err
+}
+
+func TestBaseRepoRunsOnlyStage1WithoutReviewRunnerOrPullRequestsWrite(t *testing.T) {
+	gh := &fakeGitHub{}
+	ent := &fakeEntitlement{result: EntitlementResult{Allowed: true, Tier: "base", MeteredReview: false}}
+	runner := &fakeRunner{report: passingReport()}
+	reviewRunner := &fakeReviewRunner{
+		result: ReviewResult{Summary: "should never run", Event: "COMMENT"},
+	}
+
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Entitlements:  ent,
+		Runner:        runner,
+		ReviewRunner:  reviewRunner,
+	})
+	defer srv.Shutdown(context.Background())
+
+	body := makePRPayload(t, true, "private")
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "deliv-base-stage1", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	if len(reviewRunner.calls) != 0 {
+		t.Fatalf("expected base repo NOT to invoke ReviewRunner, got %d calls", len(reviewRunner.calls))
+	}
+	if len(gh.scopedTokenCalls) != 0 {
+		t.Fatalf("expected base repo NOT to request scoped tokens (pull_requests: write), got %+v", gh.scopedTokenCalls)
+	}
+	if len(gh.reviewCalls) != 0 {
+		t.Fatalf("expected base repo NOT to publish PR reviews, got %d", len(gh.reviewCalls))
+	}
+	if len(gh.finalCheckRuns()) != 1 || gh.finalCheckRuns()[0].Conclusion != "success" {
+		t.Fatalf("expected Stage 1 check run to succeed, got %+v", gh.finalCheckRuns())
+	}
+}
+
+func TestMeteredRepoRunsStage2ScrubsOutputAndPostsInlineComments(t *testing.T) {
+	gh := &fakeGitHub{}
+	ent := &fakeEntitlement{result: EntitlementResult{
+		Allowed:         true,
+		Tier:            "pro",
+		MeteredReview:   true,
+		AutoFixAllowed:  false,
+		MaxSpendNanoUSD: 500_000_000,
+	}}
+	runner := &fakeRunner{report: passingReport()}
+	reviewRunner := &fakeReviewRunner{
+		result: ReviewResult{
+			Summary: "Review complete. Leaked token ghp_1234567890abcdefghij123456 should be scrubbed.",
+			Event:   "COMMENT",
+			Comments: []PullRequestReviewComment{
+				{
+					Path: "pkg/auth.go",
+					Line: 42,
+					Body: "Avoid logging secret AKIAIOSFODNN7EXAMPLE here.",
+				},
+			},
+		},
+	}
+
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Entitlements:  ent,
+		Runner:        runner,
+		ReviewRunner:  reviewRunner,
+	})
+	defer srv.Shutdown(context.Background())
+
+	body := makePRPayload(t, true, "private")
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "deliv-metered-stage2", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	if len(reviewRunner.calls) != 1 {
+		t.Fatalf("expected 1 Stage 2 ReviewRunner call, got %d", len(reviewRunner.calls))
+	}
+	if len(gh.scopedTokenCalls) != 1 || gh.scopedTokenCalls[0]["pull_requests"] != "write" || len(gh.scopedTokenCalls[0]) != 1 {
+		t.Fatalf("expected exactly one pull_requests:write scoped token call, got %+v", gh.scopedTokenCalls)
+	}
+	if len(gh.reviewCalls) != 1 {
+		t.Fatalf("expected 1 PR review call, got %d", len(gh.reviewCalls))
+	}
+	rev := gh.reviewCalls[0]
+	if strings.Contains(rev.Body, "ghp_1234567890") {
+		t.Fatalf("expected summary secret to be scrubbed, got %q", rev.Body)
+	}
+	if len(rev.Comments) != 1 || strings.Contains(rev.Comments[0].Body, "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("expected inline comment secret to be scrubbed, got %+v", rev.Comments)
+	}
+	if rev.Comments[0].Side != "RIGHT" || rev.Comments[0].Path != "pkg/auth.go" || rev.Comments[0].Line != 42 {
+		t.Fatalf("unexpected inline comment metadata: %+v", rev.Comments[0])
+	}
+}
+
+func TestHTTPGitHubClientReviewAndBranchCommitExcludeMerge(t *testing.T) {
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+
+	var (
+		gotReview  PullRequestReviewRequest
+		gotRefBody map[string]any
+	)
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/merge") {
+			t.Errorf("merge endpoint must never be called: %s", r.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/777/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"token":"ghs_scoped_ok"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widget/pulls/42/reviews":
+			_ = json.NewDecoder(r.Body).Decode(&gotReview)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":9001,"state":"COMMENTED"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/git/commits/"+testHeadSHA:
+			_, _ = w.Write([]byte(`{"tree":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widget/git/blobs":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widget/git/trees":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"sha":"cccccccccccccccccccccccccccccccccccccccc"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widget/git/commits":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"sha":"dddddddddddddddddddddddddddddddddddddddd"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/widget/git/refs/heads/feat/fix":
+			_ = json.NewDecoder(r.Body).Decode(&gotRefBody)
+			_, _ = w.Write([]byte(`{"ref":"refs/heads/feat/fix"}`))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	client := &HTTPGitHubClient{
+		AppID:      "123456",
+		PrivateKey: privKey,
+		APIBase:    ghSrv.URL,
+		Now:        func() time.Time { return time.Unix(1_700_000_000, 0) },
+	}
+
+	// Non-allowlisted permissions must be rejected.
+	if _, err := client.CreateScopedInstallationToken(context.Background(), 777, "widget", map[string]string{"administration": "write"}); err == nil {
+		t.Fatal("expected non-allowlisted permission to be rejected")
+	}
+
+	// APPROVE review event must be rejected.
+	if _, err := client.CreatePullRequestReview(context.Background(), "ghs_scoped_ok", "acme", "widget", 42, PullRequestReviewRequest{
+		Body:  "auto approve",
+		Event: "APPROVE",
+	}); err == nil {
+		t.Fatal("expected APPROVE review event to be rejected")
+	}
+
+	revResp, err := client.CreatePullRequestReview(context.Background(), "ghs_scoped_ok", "acme", "widget", 42, PullRequestReviewRequest{
+		CommitID: testHeadSHA,
+		Body:     "Findings summary",
+		Event:    "COMMENT",
+		Comments: []PullRequestReviewComment{{Path: "main.go", Line: 10, Body: "Check error"}},
+	})
+	if err != nil || revResp.ID != 9001 || gotReview.Event != "COMMENT" {
+		t.Fatalf("CreatePullRequestReview failed: resp=%+v err=%v got=%+v", revResp, err, gotReview)
+	}
+
+	commitResp, err := client.CreateBranchCommit(context.Background(), "ghs_scoped_ok", "acme", "widget", "feat/fix", BranchCommitRequest{
+		ParentSHA: testHeadSHA,
+		Message:   "fix: verified auto-fix",
+		Files:     []BranchCommitFile{{Path: "main.go", Content: "package main\n"}},
+	})
+	if err != nil || commitResp.SHA != "dddddddddddddddddddddddddddddddddddddddd" {
+		t.Fatalf("CreateBranchCommit failed: resp=%+v err=%v", commitResp, err)
+	}
+	if force, _ := gotRefBody["force"].(bool); force {
+		t.Fatalf("expected fast-forward ref update (force=false), got %+v", gotRefBody)
+	}
+}
+
+func TestPullRequestEventIsForkFailClosed(t *testing.T) {
+	sameRepo := PullRequestEvent{
+		Repository: RepositoryBody{ID: 42, FullName: "acme/widget"},
+		PullRequest: PullRequestBody{
+			Head: GitCommitRef{Repo: &RepositoryBody{ID: 42, FullName: "acme/widget"}},
+		},
+	}
+	if sameRepo.IsFork() {
+		t.Fatal("expected same-repo PR not to be flagged as fork")
+	}
+
+	missingHeadRepo := PullRequestEvent{
+		Repository: RepositoryBody{ID: 42, FullName: "acme/widget"},
+	}
+	if !missingHeadRepo.IsFork() {
+		t.Fatal("expected missing head repo to fail closed as fork")
+	}
+
+	forkRepo := PullRequestEvent{
+		Repository: RepositoryBody{ID: 42, FullName: "acme/widget"},
+		PullRequest: PullRequestBody{
+			Head: GitCommitRef{Repo: &RepositoryBody{ID: 99, FullName: "attacker/widget"}},
+		},
+	}
+	if !forkRepo.IsFork() {
+		t.Fatal("expected mismatched repo ID/name to be flagged as fork")
 	}
 }

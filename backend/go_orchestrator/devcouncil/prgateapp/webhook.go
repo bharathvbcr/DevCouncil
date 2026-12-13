@@ -43,6 +43,8 @@ const (
 type PullRequestEvent struct {
 	Action       string          `json:"action"`
 	Number       int             `json:"number"`
+	Before       string          `json:"before,omitempty"`
+	After        string          `json:"after,omitempty"`
 	PullRequest  PullRequestBody `json:"pull_request"`
 	Repository   RepositoryBody  `json:"repository"`
 	Installation InstallationRef `json:"installation"`
@@ -56,10 +58,31 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// GitCommitRef identifies a commit SHA, branch ref, and its repository.
 type GitCommitRef struct {
+	Ref  string          `json:"ref,omitempty"`
 	SHA  string          `json:"sha"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// IsFork reports whether the pull request head comes from a fork repository.
+// Fail-closed: returns true whenever head repository metadata is absent or does
+// not match the base repository by immutable ID and full name.
+func (e PullRequestEvent) IsFork() bool {
+	if e.PullRequest.Head.Repo == nil {
+		return true
+	}
+	if e.Repository.ID > 0 && e.PullRequest.Head.Repo.ID > 0 {
+		if e.PullRequest.Head.Repo.ID != e.Repository.ID {
+			return true
+		}
+	}
+	baseFull := strings.TrimSpace(e.Repository.FullName)
+	headFull := strings.TrimSpace(e.PullRequest.Head.Repo.FullName)
+	if baseFull != "" && headFull != "" && !strings.EqualFold(baseFull, headFull) {
+		return true
+	}
+	return e.PullRequest.Head.Repo.ID == 0 && headFull == ""
 }
 
 // RepositoryBody identifies the target repository and its visibility.
