@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -40,6 +41,28 @@ type Runner interface {
 	Run(ctx context.Context, req RunRequest) (prgate.Report, error)
 }
 
+// InternalReviewSlice is a private, metered review artifact containing budgeted
+// diff hunks and call-graph source context produced by `devmap slice-pr`.
+//
+// Privacy invariant: InternalReviewSlice is strictly for internal metered
+// agentic review workers and MUST NEVER be serialized into public
+// prgate.Report, GitHub PR comments, SARIF output, or workflow annotations.
+type InternalReviewSlice struct {
+	Owner      string
+	Repo       string
+	PullNumber int
+	BaseSHA    string
+	HeadSHA    string
+	Slice      *devmap.SlicePRResult
+}
+
+// ReviewSliceRunner produces an InternalReviewSlice for metered review workers,
+// keeping source-bearing slices separate from public deterministic prgate
+// reports.
+type ReviewSliceRunner interface {
+	RunReviewSlice(ctx context.Context, req RunRequest, opts devmap.SlicePROptions) (InternalReviewSlice, error)
+}
+
 // CLIRunner shallow-clones the PR head and base commits into an ephemeral
 // temporary directory (treating the checkout strictly as untrusted data) and
 // runs the pinned external `devcouncil pr-gate` binary.
@@ -52,43 +75,46 @@ type CLIRunner struct {
 	Timeout       time.Duration
 }
 
-// Run performs an ephemeral shallow fetch of base and head commits (with hooks,
-// fsmonitor, global/system gitconfig, and file:// protocol disabled, strict
-// allowlisted subprocess environment, and credentials deleted immediately after
-// `git fetch` before `git checkout` or `devcouncil pr-gate` runs).
-func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
-	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
-		return prgate.Report{}, errors.New("invalid base or head commit SHA")
+type ephemeralCheckout struct {
+	workDir string
+	repoDir string
+	baseEnv []string
+}
+
+func (c *ephemeralCheckout) cleanup() {
+	if c != nil && c.workDir != "" {
+		_ = os.RemoveAll(c.workDir)
 	}
-	if strings.TrimSpace(r.DevCouncilBin) == "" {
-		return prgate.Report{}, errors.New("devcouncil binary path is not configured")
+}
+
+func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ephemeralCheckout, error) {
+	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
+		return nil, errors.New("invalid base or head commit SHA")
 	}
 	if strings.TrimSpace(req.CloneURL) == "" {
-		return prgate.Report{}, errors.New("repository clone URL is empty")
+		return nil, errors.New("repository clone URL is empty")
 	}
 	if !strings.HasPrefix(req.CloneURL, "https://") && !isLoopbackHTTP(req.CloneURL) {
-		return prgate.Report{}, errors.New("refusing non-HTTPS repository clone URL")
+		return nil, errors.New("refusing non-HTTPS repository clone URL")
 	}
-
-	timeout := r.Timeout
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 
 	workDir, err := os.MkdirTemp("", "devcouncil-app-run-*")
 	if err != nil {
-		return prgate.Report{}, fmt.Errorf("create ephemeral workdir: %w", err)
+		return nil, fmt.Errorf("create ephemeral workdir: %w", err)
 	}
-	defer os.RemoveAll(workDir)
+	cleanupOnErr := true
+	defer func() {
+		if cleanupOnErr {
+			_ = os.RemoveAll(workDir)
+		}
+	}()
 
 	repoDir := filepath.Join(workDir, "repo")
 	homeDir := filepath.Join(workDir, "home")
 	tmpSubDir := filepath.Join(workDir, "tmp")
 	for _, d := range []string{repoDir, homeDir, tmpSubDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
-			return prgate.Report{}, err
+			return nil, err
 		}
 	}
 
@@ -107,12 +133,12 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		askpassPath = filepath.Join(workDir, "askpass.sh")
 		tokenPath = filepath.Join(workDir, "token")
 		if err := os.WriteFile(tokenPath, []byte(req.InstallToken), 0o600); err != nil {
-			return prgate.Report{}, err
+			return nil, err
 		}
 		script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n  *) cat %q ;;\nesac\n", tokenPath)
 		if err := os.WriteFile(askpassPath, []byte(script), 0o700); err != nil {
 			_ = os.Remove(tokenPath)
-			return prgate.Report{}, err
+			return nil, err
 		}
 		fetchEnv = append(fetchEnv, "GIT_ASKPASS="+askpassPath)
 	}
@@ -154,18 +180,18 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	}
 
 	if _, err := gitRun(fetchEnv, "init", "--quiet"); err != nil {
-		return prgate.Report{}, err
+		return nil, err
 	}
 	if _, err := gitRun(fetchEnv, "remote", "add", "origin", req.CloneURL); err != nil {
-		return prgate.Report{}, err
+		return nil, err
 	}
 	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.BaseSHA, req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return nil, err
 	}
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
 	// askpass helper IMMEDIATELY after `git fetch` — before checking out
-	// untrusted tree data or invoking `devcouncil pr-gate`.
+	// untrusted tree data or invoking external tools.
 	purgeAuthFiles()
 
 	noAuthGitEnv := append(append([]string(nil), baseEnv...),
@@ -174,30 +200,60 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		"GIT_CONFIG_GLOBAL=/dev/null",
 	)
 	if _, err := gitRun(noAuthGitEnv, "checkout", "--detach", "--force", req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return nil, err
 	}
 	actualHead, err := gitRun(noAuthGitEnv, "rev-parse", "HEAD")
 	if err != nil {
-		return prgate.Report{}, err
+		return nil, err
 	}
 	if actualHead != req.HeadSHA {
-		return prgate.Report{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
+		return nil, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
 	}
+
+	cleanupOnErr = false
+	return &ephemeralCheckout{
+		workDir: workDir,
+		repoDir: repoDir,
+		baseEnv: baseEnv,
+	}, nil
+}
+
+// Run performs an ephemeral shallow fetch of base and head commits (with hooks,
+// fsmonitor, global/system gitconfig, and file:// protocol disabled, strict
+// allowlisted subprocess environment, and credentials deleted immediately after
+// `git fetch` before `git checkout` or `devcouncil pr-gate` runs).
+func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
+	if strings.TrimSpace(r.DevCouncilBin) == "" {
+		return prgate.Report{}, errors.New("devcouncil binary path is not configured")
+	}
+
+	timeout := r.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	checkout, err := r.prepareCheckout(runCtx, req)
+	if err != nil {
+		return prgate.Report{}, err
+	}
+	defer checkout.cleanup()
 
 	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
 	for _, bin := range []string{r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
 		if bin == "" {
 			continue
 		}
-		if err := ensurePathOutside(repoDir, bin); err != nil {
+		if err := ensurePathOutside(checkout.repoDir, bin); err != nil {
 			return prgate.Report{}, err
 		}
 	}
 
-	jsonOut := filepath.Join(workDir, "pr-gate.json")
+	jsonOut := filepath.Join(checkout.workDir, "pr-gate.json")
 	args := []string{
 		"pr-gate",
-		"--repo", repoDir,
+		"--repo", checkout.repoDir,
 		"--base", req.BaseSHA,
 		"--head", req.HeadSHA,
 		"--mode", "enforce",
@@ -219,8 +275,8 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	cmd := exec.CommandContext(runCtx, r.DevCouncilBin, args...)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = workDir
-	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	cmd.Dir = checkout.workDir
+	cmd.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -245,6 +301,59 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		return prgate.Report{}, fmt.Errorf("decode pr-gate report: %w", err)
 	}
 	return report, nil
+}
+
+// RunReviewSlice produces an InternalReviewSlice for metered agentic review
+// workers using the pinned external `devmap` binary against an ephemeral
+// hardened checkout. Base-tier public PR Gate reports are never populated from
+// this artifact.
+func (r *CLIRunner) RunReviewSlice(ctx context.Context, req RunRequest, opts devmap.SlicePROptions) (InternalReviewSlice, error) {
+	if strings.TrimSpace(r.DevMapBin) == "" {
+		return InternalReviewSlice{}, errors.New("devmap binary path is not configured")
+	}
+
+	timeout := r.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	checkout, err := r.prepareCheckout(runCtx, req)
+	if err != nil {
+		return InternalReviewSlice{}, err
+	}
+	defer checkout.cleanup()
+
+	if err := ensurePathOutside(checkout.repoDir, r.DevMapBin); err != nil {
+		return InternalReviewSlice{}, err
+	}
+
+	client := devmap.New(r.DevMapBin, checkout.repoDir)
+	if r.BuildIndex {
+		if _, err := client.Build(runCtx, timeout); err != nil {
+			return InternalReviewSlice{}, fmt.Errorf("build devmap index for review slice: %w", err)
+		}
+	}
+
+	if strings.TrimSpace(opts.Since) == "" {
+		opts.Since = req.BaseSHA
+	}
+	opts.ExpectedHeadSHA = req.HeadSHA
+
+	slice, err := client.SlicePR(runCtx, opts)
+	if err != nil {
+		return InternalReviewSlice{}, err
+	}
+
+	return InternalReviewSlice{
+		Owner:      req.Owner,
+		Repo:       req.Repo,
+		PullNumber: req.PullNumber,
+		BaseSHA:    req.BaseSHA,
+		HeadSHA:    req.HeadSHA,
+		Slice:      slice,
+	}, nil
 }
 
 // allowlistedSubprocessEnv constructs a minimal, strict allowlist environment

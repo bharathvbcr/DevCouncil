@@ -49,6 +49,7 @@ pub(crate) mod session_report;
 pub(crate) mod shape_check;
 pub(crate) mod skeleton;
 pub(crate) mod skills;
+pub(crate) mod slice_pr;
 pub(crate) mod snapshots;
 pub(crate) mod status;
 pub(crate) mod suspects;
@@ -110,6 +111,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Skeleton(args) => skeleton::run(cli, args),
         Commands::Suspects(args) => suspects::run(cli, args),
         Commands::Blast(args) => blast::run(cli, args),
+        Commands::SlicePr(args) => slice_pr::run(cli, args),
         Commands::Explore(args) => explore::run(cli, args),
         Commands::Literals(args) => literals::run(cli, args),
         Commands::DocDrift(args) => doc_drift::run(cli, args),

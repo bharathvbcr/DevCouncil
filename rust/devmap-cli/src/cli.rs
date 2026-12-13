@@ -516,6 +516,9 @@ pub(crate) enum Commands {
     /// break. This command needs a committed post-image so the basis is a real
     /// blob rather than a worktree read that nothing can be compared against.
     Blast(commands::blast::Args),
+    /// Budgeted pull-request context slice: diff hunks, touched symbol bodies,
+    /// and distance-ranked callers and callees packed within a token cap.
+    SlicePr(commands::slice_pr::Args),
     /// Definitions matching a query, with source, callers, callees and a
     /// layered blast radius — the whole neighbourhood in one invocation.
     ///
@@ -928,6 +931,29 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             check_depth(*depth as usize)
         }
+        Commands::SlicePr(commands::slice_pr::Args {
+            since,
+            budget,
+            depth,
+            max_hunks,
+        }) => {
+            if since.trim().is_empty() {
+                return Err(
+                    "--since must name a revision: an empty one asks about the whole \
+                     history rather than a pull request diff"
+                        .to_string(),
+                );
+            }
+            check_budget(*budget)?;
+            check_depth(*depth as usize)?;
+            if *max_hunks == 0 || *max_hunks > dc_regress::MAX_SLICE_HUNKS {
+                return Err(format!(
+                    "--max-hunks must be between 1 and {}, got {max_hunks}",
+                    dc_regress::MAX_SLICE_HUNKS
+                ));
+            }
+            Ok(())
+        }
         Commands::Deps(commands::deps::Args {
             budget,
             min_confidence,
@@ -1120,6 +1146,7 @@ impl Commands {
             Commands::Skeleton(_) => "skeleton",
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
+            Commands::SlicePr(_) => "slice_pr",
             Commands::Explore(_) => "explore",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc_drift",

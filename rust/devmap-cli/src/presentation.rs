@@ -83,6 +83,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         }) => return None,
         Commands::Suspects(_) => ("Suspects", "Asking what could have caused this"),
         Commands::Blast(_) => ("Blast radius", "Following what this change reaches"),
+        Commands::SlicePr(_) => ("PR slice", "Packing budgeted review context"),
         Commands::Search(_) => ("Search", "Looking for the right thread"),
         Commands::Literals(_) => ("Literals", "Finding where a string is written"),
         Commands::DocDrift(_) => ("Doc drift", "Checking the docs against the code"),

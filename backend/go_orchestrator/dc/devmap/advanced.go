@@ -23,6 +23,8 @@ const (
 	// source, the call edges between the hits and the tests that reach them.
 	// It walks no fixed depth, so Depth must be zero for it.
 	QueryAskEvidence QueryKind = "ask_evidence"
+	// QuerySlicePR is the host-contract capability name for `devmap slice-pr`.
+	QuerySlicePR QueryKind = "slice_pr"
 )
 
 // AdvancedQuery is the bounded, typed subset of devmap's graph API exposed to
