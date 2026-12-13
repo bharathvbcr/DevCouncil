@@ -254,7 +254,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		// State chip.
 		chip, chipStyle := "idle", rowStyle(render.Style{Fg: th.FgSubtle, Bg: th.Bg})
 		switch {
-		case v.Status.BusyLabel == "closing":
+		case v.Closing():
 			chip = render.Spinner(g.Spinner, tick) + " closing"
 			chipStyle = rowStyle(render.Style{Fg: th.Status(StatusWarn).Fg, Bg: th.Bg, Attrs: render.Bold})
 		case v.Approval() != nil:
@@ -350,7 +350,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 
 	stateChip, stateStyle := "idle", th.Subtle()
 	switch {
-	case v.Status.BusyLabel == "closing":
+	case v.Closing():
 		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" closing", th.Status(StatusWarn).With(render.Bold)
 	case v.Approval() != nil:
 		stateChip, stateStyle = "blocked", th.Status(StatusWarn).With(render.Bold)

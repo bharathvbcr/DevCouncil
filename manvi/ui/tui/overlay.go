@@ -639,6 +639,9 @@ func SessionsOverlay(views []*AgentView, active int) *Overlay {
 		status := StatusPass
 		chip := "ready"
 		switch {
+		case v.Closing():
+			status = StatusWarn
+			chip = "closing"
 		case v.Approval() != nil:
 			status = StatusWarn
 			chip = "approval needed"
@@ -1059,14 +1062,11 @@ func (a *App) acceptOverlay() []Effect {
 		}
 		a.overlay = nil
 		if newTitle != "" {
-			if a.mode == ModeDashboard && len(a.views) > 0 {
-				idx := a.dashboard.Selected()
-				if idx >= 0 && idx < len(a.views) {
-					a.views[idx].SetTitle(newTitle)
-				}
-			} else if v := a.Current(); v != nil {
-				v.SetTitle(newTitle)
+			v := a.targetView()
+			if v == nil || v.Closing() {
+				return nil
 			}
+			v.SetTitle(newTitle)
 			a.setNotice("session renamed to "+newTitle, StatusInfo)
 		}
 		return nil

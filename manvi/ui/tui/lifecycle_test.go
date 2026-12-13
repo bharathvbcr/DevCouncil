@@ -26,12 +26,12 @@ func lifecycleRunner(t *testing.T, queue int, host Host) *Runner {
 	t.Cleanup(func() { _ = out.Close() })
 	tm := term.New(os.Stdin, out)
 	return &Runner{
-		cfg:     Config{Host: host},
-		term:    tm,
-		painter: render.NewPainter(10, 5, tm.Profile()),
-		actions: make(chan Action, queue),
-		cancels: map[string]context.CancelFunc{},
-		done:    make(chan struct{}),
+		cfg:      Config{Host: host},
+		term:     tm,
+		painter:  render.NewPainter(10, 5, tm.Profile()),
+		actions:  make(chan Action, queue),
+		sessions: map[string]*sessionCoordinator{},
+		done:     make(chan struct{}),
 	}
 }
 
