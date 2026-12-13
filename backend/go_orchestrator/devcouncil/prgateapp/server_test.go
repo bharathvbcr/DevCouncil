@@ -35,9 +35,57 @@ type fakeGitHub struct {
 	tokenCalls    int
 	createCalls   []CheckRunRequest
 	updateCalls   []CheckRunRequest
+	openPRs       []PullRequestSummary
+	prFiles       map[int][]PullRequestFile
+	commitPRs     map[string][]PullRequestSummary
+	listPRErr     error
+	listFilesErr  error
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
+}
+
+func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string) ([]PullRequestSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listPRErr != nil {
+		return nil, f.listPRErr
+	}
+	out := make([]PullRequestSummary, len(f.openPRs))
+	copy(out, f.openPRs)
+	return out, nil
+}
+
+func (f *fakeGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, pullNumber int) ([]PullRequestFile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listFilesErr != nil {
+		return nil, f.listFilesErr
+	}
+	files := f.prFiles[pullNumber]
+	out := make([]PullRequestFile, len(files))
+	copy(out, files)
+	return out, nil
+}
+
+func (f *fakeGitHub) ListCommitPullRequests(_ context.Context, _, _, _, commitSHA string) ([]PullRequestSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prs := f.commitPRs[strings.ToLower(strings.TrimSpace(commitSHA))]
+	out := make([]PullRequestSummary, len(prs))
+	copy(out, prs)
+	return out, nil
+}
+
+func (f *fakeGitHub) createdCheckRunByName(name string) (CheckRunRequest, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, cr := range f.createCalls {
+		if cr.Name == name {
+			return cr, true
+		}
+	}
+	return CheckRunRequest{}, false
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
@@ -282,12 +330,12 @@ func TestWebhookAsync202AcceptedAndDuplicateDeliveryReplayIgnored(t *testing.T) 
 		t.Fatalf("expected X-DevCouncil-Duplicate: true on replay, got %q", rec2.Header().Get("X-DevCouncil-Duplicate"))
 	}
 	waitIdle(t, srv)
-	if len(runner.calls) != 1 || len(gh.createCalls) != 1 || len(gh.finalCheckRuns()) != 1 {
-		t.Fatalf("expected 1 runner, 1 initial in_progress check, 1 final update; got runner=%d create=%d update=%d",
+	if len(runner.calls) != 1 || len(gh.createCalls) != 3 || len(gh.finalCheckRuns()) != 1 {
+		t.Fatalf("expected 1 runner, 3 created checks (pr-gate in_progress, pr-dedup, verify), 1 final pr-gate update; got runner=%d create=%d update=%d",
 			len(runner.calls), len(gh.createCalls), len(gh.finalCheckRuns()))
 	}
-	if gh.createCalls[0].Status != "in_progress" {
-		t.Fatalf("expected initial check run status in_progress, got %q", gh.createCalls[0].Status)
+	if gh.createCalls[0].Name != CheckRunName || gh.createCalls[0].Status != "in_progress" {
+		t.Fatalf("expected initial check run %s in_progress, got %+v", CheckRunName, gh.createCalls[0])
 	}
 	if gh.finalCheckRuns()[0].Conclusion != "success" {
 		t.Fatalf("expected final conclusion success, got %q", gh.finalCheckRuns()[0].Conclusion)

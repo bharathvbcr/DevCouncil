@@ -69,12 +69,18 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	}
 
 	var entChecker prgateapp.EntitlementChecker
+	var attClient prgateapp.AttestationClient
+	var relaySecret string
 	if strings.TrimSpace(cfg.relayURL) != "" {
-		relaySecret := strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
+		relaySecret = strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
 		if relaySecret == "" {
 			relaySecret = strings.TrimSpace(os.Getenv("DEVCOUNCIL_RELAY_TOKEN"))
 		}
 		entChecker = &prgateapp.RelayEntitlementClient{
+			BaseURL:      strings.TrimSpace(cfg.relayURL),
+			ServiceToken: relaySecret,
+		}
+		attClient = &prgateapp.RelayAttestationClient{
 			BaseURL:      strings.TrimSpace(cfg.relayURL),
 			ServiceToken: relaySecret,
 		}
@@ -102,6 +108,8 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
+		Attestations:       attClient,
+		AttestationSecret:  relaySecret,
 		Runner:             runner,
 		Scrubber:           scrubber,
 		WorkerCount:        cfg.workers,

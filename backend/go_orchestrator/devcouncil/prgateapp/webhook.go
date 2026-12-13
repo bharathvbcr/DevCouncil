@@ -56,8 +56,35 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
+// consumed by the PR Gate GitHub App (`checks_requested`).
+type MergeGroupEvent struct {
+	Action       string          `json:"action"`
+	MergeGroup   MergeGroupBody  `json:"merge_group"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// MergeGroupBody carries the merge queue group's base/head refs and commits.
+type MergeGroupBody struct {
+	HeadSHA      string            `json:"head_sha"`
+	HeadRef      string            `json:"head_ref"`
+	BaseSHA      string            `json:"base_sha"`
+	BaseRef      string            `json:"base_ref"`
+	HeadCommit   *MergeGroupCommit `json:"head_commit,omitempty"`
+	PullRequests []PullRequestBody `json:"pull_requests,omitempty"`
+}
+
+// MergeGroupCommit holds the head commit metadata from a merge_group payload.
+type MergeGroupCommit struct {
+	ID      string `json:"id"`
+	TreeID  string `json:"tree_id,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// GitCommitRef identifies a commit SHA, branch ref, and its repository.
 type GitCommitRef struct {
+	Ref  string          `json:"ref,omitempty"`
 	SHA  string          `json:"sha"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
 }
