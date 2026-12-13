@@ -62,6 +62,8 @@ mod commonjs_require_bindings;
 #[cfg(feature = "parse")]
 mod cpp_using_routing;
 #[cfg(feature = "parse")]
+mod cross_language_seams;
+#[cfg(feature = "parse")]
 mod csharp_using_routing;
 #[cfg(feature = "parse")]
 mod cstyle_family_split;

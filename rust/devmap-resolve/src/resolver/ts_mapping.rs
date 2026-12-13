@@ -41,6 +41,8 @@ impl Resolver {
         });
         self.ts_projects = projects;
         self.ts_workspaces = manifests.ts_workspaces.clone();
+        self.workspace_binaries = manifests.workspace_binaries.clone();
+        self.asset_bundles = manifests.asset_bundles.clone();
         self.ts_projects_fresh = true;
     }
 

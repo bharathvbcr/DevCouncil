@@ -73,6 +73,10 @@ pub(super) fn unparsed_extraction(
         csharp_usings: Vec::new(),
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
+        process_invocations: Vec::new(),
+        go_binary_hints: Vec::new(),
+        embedded_assets: Vec::new(),
+        http_client_calls: Vec::new(),
     }
 }
 
@@ -333,6 +337,10 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         csharp_usings: Vec::new(),
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
+        process_invocations: Vec::new(),
+        go_binary_hints: Vec::new(),
+        embedded_assets: Vec::new(),
+        http_client_calls: Vec::new(),
     }
 }
 

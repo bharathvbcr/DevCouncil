@@ -1485,6 +1485,10 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_usings: csharp_using_extraction.usings,
                     csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
                     csharp_using_extracted,
+                    process_invocations: Vec::new(),
+                    go_binary_hints: Vec::new(),
+                    embedded_assets: Vec::new(),
+                    http_client_calls: Vec::new(),
                 };
                 if lang == "java" {
                     extraction.java_facts =
@@ -1605,6 +1609,12 @@ pub(super) fn extract_treesitter_before_deadline(
                 // replacing the list would drop them again.
                 extraction.literals.extend(literals);
                 crate::literals::dedup_sort(&mut extraction.literals);
+                let seams =
+                    crate::seams::extract_seams(root, source, effective_lang, &extraction.symbols);
+                extraction.process_invocations = seams.process_invocations;
+                extraction.go_binary_hints = seams.go_binary_hints;
+                extraction.embedded_assets = seams.embedded_assets;
+                extraction.http_client_calls = seams.http_client_calls;
                 extraction.diagnostics.append(&mut notes);
                 extraction.diagnostics.extend(take_nesting_cap_notes());
                 extraction

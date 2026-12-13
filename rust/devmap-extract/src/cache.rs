@@ -957,7 +957,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+/// v110 adds durable cross-language seam facts on `Extraction`:
+/// `process_invocations`, `go_binary_hints`, `embedded_assets`, and
+/// `http_client_calls`. A v109 payload carries none of these, so a cached build
+/// would omit cross-language `WiredTo` seam edges.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

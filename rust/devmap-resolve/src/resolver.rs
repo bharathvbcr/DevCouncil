@@ -881,6 +881,12 @@ pub struct Resolver {
     /// Corpus-wide C# namespace, type, and member index for `using` / `using static`
     /// / `using Alias = ...` / enclosing-namespace lookup (`csharp_using.rs`).
     csharp_index: csharp_using::CSharpIndex,
+    /// Workspace executable binaries collected from `Cargo.toml` and Go `cmd/`
+    /// entry packages, used by the post-resolution seam pass (`seams.rs`).
+    workspace_binaries: Vec<devmap_extract::WorkspaceBinary>,
+    /// Deterministic asset-bundle output -> source-entry mappings collected
+    /// from workspace build manifests, used by the post-resolution seam pass.
+    asset_bundles: Vec<devmap_extract::AssetBundleMapping>,
 }
 
 impl Default for Resolver {
@@ -1092,6 +1098,8 @@ impl Resolver {
             unique_basename: BTreeMap::new(),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
+            workspace_binaries: Vec::new(),
+            asset_bundles: Vec::new(),
         }
     }
 }
@@ -1159,6 +1167,8 @@ mod go_variants;
 mod imports;
 
 mod references;
+
+mod seams;
 
 mod import_path;
 

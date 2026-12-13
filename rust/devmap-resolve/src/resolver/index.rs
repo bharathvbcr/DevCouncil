@@ -159,6 +159,8 @@ impl Resolver {
         if !std::mem::take(&mut self.ts_projects_fresh) {
             self.ts_projects.clear();
             self.ts_workspaces.clear();
+            self.workspace_binaries.clear();
+            self.asset_bundles.clear();
         }
 
         // Pass one establishes the complete file/symbol universe. Import

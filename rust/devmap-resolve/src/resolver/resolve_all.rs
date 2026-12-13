@@ -44,7 +44,10 @@ use super::*;
 /// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
 /// call the wrapper answers itself (`Arc::clone`), and a local bound by a
 /// clone has the type of what it cloned.
-pub const RESOLUTION_REUSE_EPOCH: &str = "9";
+/// 10: post-resolution cross-language seam pass emits deterministic
+/// `EdgeKind::WiredTo` edges (`Resolution::UniqueNamespaced`) for process
+/// invocations, embedded asset bundles, and static HTTP client-to-route links.
+pub const RESOLUTION_REUSE_EPOCH: &str = "10";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -3100,6 +3103,10 @@ impl Resolver {
                 }
             }
         }
+
+        // Post-resolution cross-language seam pass (process spawns, embedded
+        // asset bundles, and static HTTP client-to-route links).
+        edges.extend(self.resolve_cross_language_seams(extractions));
 
         // R4: emission order must not depend on input iteration order. See
         // `edge_order` for the comparator and why the sort must stay stable.

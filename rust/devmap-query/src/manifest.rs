@@ -1336,11 +1336,14 @@ struct AreaCoupling<'edges> {
 /// more honest.
 ///
 /// The remaining kinds are deliberately not listed. `Instantiates`,
-/// `SubscribesTo`, `Registers`, `WiredTo`, `DependsOn` and `TaintFlow` are each
+/// `SubscribesTo`, `Registers`, `DependsOn` and `TaintFlow` are each
 /// arguably a coupling, but this relation is read by a write gate to *widen* what a task
 /// may touch, and each one needs its own evidence that it is a dependency and
-/// not a coincidence before it earns that. They are a separate question, not
-/// an oversight.
+/// not a coincidence before it earns that. `WiredTo` carries deterministic
+/// cross-language seam edges (process spawns, embedded asset bundles, and
+/// static HTTP route-to-client bindings) and is admitted at `extracted`
+/// confidence so polyglot subsystems connect in `neighbors` and
+/// `handoff_paths`.
 pub(crate) fn is_area_coupling(kind: EdgeKind) -> bool {
     matches!(
         kind,
@@ -1350,6 +1353,7 @@ pub(crate) fn is_area_coupling(kind: EdgeKind) -> bool {
             | EdgeKind::Extends
             | EdgeKind::Implements
             | EdgeKind::HandlesRoute
+            | EdgeKind::WiredTo
     )
 }
 
@@ -1547,7 +1551,7 @@ fn build_dependents(
 ) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, usize>) {
     let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for edge in edges {
-        if edge.edge_kind != EdgeKind::Imports {
+        if !matches!(edge.edge_kind, EdgeKind::Imports | EdgeKind::WiredTo) {
             continue;
         }
         if edge.source_file == edge.target_file {
@@ -2073,5 +2077,70 @@ mod tests {
         for path in [ours, theirs, unmarked, broken] {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn wired_to_seam_edges_couple_subsystems_neighbors_handoffs_and_dependents() {
+        assert!(is_area_coupling(EdgeKind::WiredTo));
+
+        let edges = vec![devmap_resolve::model::ResolvedEdge::resolved(
+            "backend/dc/devmap/devmap.go".into(),
+            "rust/devmap-cli/src/main.rs".into(),
+            "backend/dc/devmap/devmap.go::Invoke".into(),
+            "rust/devmap-cli/src/main.rs".into(),
+            EdgeKind::WiredTo,
+            std::sync::Arc::new(devmap_resolve::model::Resolution::UniqueNamespaced {
+                target_symbol: "rust/devmap-cli/src/main.rs".into(),
+                target_file: "rust/devmap-cli/src/main.rs".into(),
+            }),
+            Some("process_invocation:devmap".into()),
+        )];
+
+        let (deps, _) = build_dependents(&edges);
+        assert_eq!(
+            deps.get("rust/devmap-cli/src/main.rs"),
+            Some(&vec!["backend/dc/devmap/devmap.go".to_string()]),
+            "build_dependents must include EdgeKind::WiredTo callers"
+        );
+
+        let lookup_areas = vec![
+            "backend/dc/devmap".to_string(),
+            "rust/devmap-cli/src".to_string(),
+        ];
+        let file_paths: BTreeSet<&str> =
+            ["backend/dc/devmap/devmap.go", "rust/devmap-cli/src/main.rs"]
+                .into_iter()
+                .collect();
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges);
+        assert_eq!(
+            coupling
+                .adjacency
+                .get("backend/dc/devmap")
+                .and_then(|m| m.get("rust/devmap-cli/src"))
+                .copied(),
+            Some(1),
+            "WiredTo seam edge must couple Go and Rust areas symmetrically: {:?}",
+            coupling.adjacency
+        );
+        assert_eq!(
+            coupling
+                .adjacency
+                .get("rust/devmap-cli/src")
+                .and_then(|m| m.get("backend/dc/devmap"))
+                .copied(),
+            Some(1),
+            "WiredTo seam edge must couple Rust and Go areas symmetrically: {:?}",
+            coupling.adjacency
+        );
+        assert_eq!(
+            coupling
+                .handoffs
+                .get("backend/dc/devmap")
+                .and_then(|m| m.get(&("backend/dc/devmap/devmap.go", "rust/devmap-cli/src/main.rs")))
+                .copied(),
+            Some(1),
+            "WiredTo seam edge must record directed file handoff: {:?}",
+            coupling.handoffs
+        );
     }
 }
