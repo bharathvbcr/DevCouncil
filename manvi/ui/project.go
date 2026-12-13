@@ -82,8 +82,19 @@ func Project(e session.Event) []Event {
 		return nil
 
 	case session.AssistantMessage:
-		// The chunks already rendered this. Emitting it again would double
-		// every response in the transcript.
+		// The chunks already rendered model replies, and harness-origin
+		// assistant placeholders exist only to preserve alternating roles in
+		// the durable history (session.MalformedToolCall and the follow-up
+		// OriginHarness UserMessage already report the malformed call).
+		if len(e.Data) > 0 {
+			var data session.MessageData
+			if err := json.Unmarshal(e.Data, &data); err != nil {
+				return []Event{decodeFailure(e, err)}
+			}
+			if data.Origin == session.OriginHarness {
+				return nil
+			}
+		}
 		return nil
 
 	case session.ToolCall:
