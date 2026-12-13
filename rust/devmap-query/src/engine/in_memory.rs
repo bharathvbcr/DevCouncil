@@ -264,11 +264,11 @@ impl<'a> QueryEngine<'a> {
                 }
                 if named.is_empty() {
                     let candidates = near_edge_symbol_candidates(&self.resolution.edges, target);
-                    // Refusals name what the caller asked for, not the normalized form.
-                    let label = if raw_query.trim().is_empty() {
+                    // The normalized target, as the store-backed engine names it.
+                    let label = if target.is_empty() {
                         raw_query.as_str()
                     } else {
-                        raw_query.trim()
+                        target
                     };
                     return unavailable_response(ResolutionAvailability::Unavailable {
                         reason: symbol_not_indexed_reason(label, &candidates),

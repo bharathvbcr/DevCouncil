@@ -4826,7 +4826,7 @@ impl<'a> StoreQueryEngine<'a> {
                 new_by_name.insert(symbol.qualified_name.as_str(), symbol);
             }
 
-            let withheld = devmap_extract::secret::is_secret_path(path)
+            let withheld = devmap_extract::secret::is_secret_path(canonical_path)
                 .then(|| devmap_extract::secret::WITHHELD_SECRET_PATH.to_string());
 
             let mut symbols: Vec<PreviewSymbol> = Vec::new();
@@ -4834,7 +4834,7 @@ impl<'a> StoreQueryEngine<'a> {
             for (qualified, now) in &new_by_name {
                 match old_by_name.get(qualified) {
                     None => symbols.push(PreviewSymbol {
-                        file_path: path.to_string(),
+                        file_path: canonical_path.to_string(),
                         symbol_name: now.name.clone(),
                         qualified_name: now.qualified_name.clone(),
                         kind: now.kind.as_str().to_string(),
@@ -4883,7 +4883,7 @@ impl<'a> StoreQueryEngine<'a> {
                             },
                         };
                         symbols.push(PreviewSymbol {
-                            file_path: path.to_string(),
+                            file_path: canonical_path.to_string(),
                             symbol_name: now.name.clone(),
                             qualified_name: now.qualified_name.clone(),
                             kind: now.kind.as_str().to_string(),
@@ -4904,7 +4904,7 @@ impl<'a> StoreQueryEngine<'a> {
                     continue;
                 }
                 symbols.push(PreviewSymbol {
-                    file_path: path.to_string(),
+                    file_path: canonical_path.to_string(),
                     symbol_name: was.name.clone(),
                     qualified_name: was.qualified_name.clone(),
                     kind: was.kind.as_str().to_string(),
