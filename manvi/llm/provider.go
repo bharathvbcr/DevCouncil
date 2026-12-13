@@ -67,6 +67,10 @@ type Request struct {
 	// control ignores it; the loop refuses a call outside the offered set
 	// either way.
 	NoToolCalls bool `json:"no_tool_calls,omitempty"`
+	// ServiceTier selects a cost-tiered execution class on providers that
+	// support it (e.g. "flex" or "batch" on AWS Bedrock). Empty means the
+	// provider's default tier.
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 // Capability describes what a model can actually do, so an impossible request
