@@ -852,11 +852,22 @@
             "minimum": 1,
             "type": "integer"
           },
+          "cross_file_only": {
+            "default": false,
+            "description": "Restrict results to clone groups whose members span multiple files.",
+            "type": "boolean"
+          },
+          "include_tests": {
+            "default": false,
+            "description": "Include symbols from test files (excluded by default via is_test_path).",
+            "type": "boolean"
+          },
           "kind": {
-            "description": "Restrict to one clone kind. Omit for both.",
+            "description": "Restrict to one clone kind. Omit for all.",
             "enum": [
               "exact",
-              "structural"
+              "structural",
+              "near"
             ],
             "type": "string"
           },
@@ -864,6 +875,12 @@
             "description": "Ignore groups whose members are smaller than this AST node count.",
             "minimum": 1,
             "type": "integer"
+          },
+          "min_similarity": {
+            "description": "Minimum MinHash Jaccard similarity for near-clone groups (default 0.75, minimum 0.70).",
+            "maximum": 1.0,
+            "minimum": 0.7,
+            "type": "number"
           },
           "path": {
             "description": "Repository-relative file or directory (an absolute path under the indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is under.",
