@@ -2049,6 +2049,20 @@ pub(crate) fn dispatch_with_stacked(
                 // Same persisted object `devmap build` prints. `null` when
                 // absent — unexplained is not zero. Shared owner with the CLI.
                 "resolution_rate": store.latest_resolution_rate()?,
+                // Currency of on-disk architectural artifacts (`repo_map.json`,
+                // `code_graph.json`) relative to `generation_id`, read from the
+                // `<db>.artifacts.json` sidecar. Shared owner with CLI `status`.
+                "artifacts": devmap_query::ArtifactCurrency::of(
+                    store
+                        .path()
+                        .and_then(|db| {
+                            devmap_query::ArtifactStamp::read(&devmap_query::artifact_stamp_path(
+                                db,
+                            ))
+                        })
+                        .as_ref(),
+                    status.latest_generation,
+                ),
             }))
         }
         IpcCommand::Search {

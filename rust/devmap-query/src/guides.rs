@@ -1187,6 +1187,88 @@ pub fn agent_guides(
     prepared.into_iter().map(|plan| plan.apply(pass)).collect()
 }
 
+/// Whether any guide or agent reference file already exists on disk under
+/// `repo_root`. Used by background refreshes to skip generating an early
+/// manifest when no guide file exists to update.
+pub fn has_existing_guides(repo_root: &Path, map_rel: &str) -> bool {
+    if GUIDE_FILENAMES
+        .iter()
+        .any(|filename| std::fs::symlink_metadata(repo_root.join(filename)).is_ok())
+    {
+        return true;
+    }
+    std::fs::symlink_metadata(repo_root.join(CURSOR_RULE_REL)).is_ok()
+        || std::fs::symlink_metadata(repo_root.join(agent_reference_rel(map_rel))).is_ok()
+}
+
+/// Refresh only guide / reference files that already exist on disk and carry a
+/// DevMap marker. Never creates new `AGENTS.md`, `CLAUDE.md`, Cursor rule, or
+/// `agent_reference.md` files.
+pub fn refresh_existing_agent_guides(
+    repo_root: &Path,
+    map: &Value,
+    map_rel: &str,
+    graph_rel: &str,
+    store_rel: &str,
+    pass: GuidePass,
+) -> std::io::Result<Vec<GuideOutcome>> {
+    let body = agent_guide_body(map, map_rel, graph_rel, store_rel);
+    let whole = format!("{AGENT_GUIDE_MARKER}\n\n{body}\n");
+    let rule_text = cursor_rule_text(map_rel);
+    let reference_text = agent_reference_text(map, map_rel, graph_rel, store_rel);
+    let mut prepared = Vec::with_capacity(GUIDE_FILENAMES.len() + 2);
+
+    for filename in GUIDE_FILENAMES {
+        let path = repo_root.join(filename);
+        if std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        if let Some(sibling) = linked_sibling(repo_root, &path) {
+            prepared.push(Prepared {
+                path,
+                disposition: GuideDisposition::Linked(sibling),
+                block: false,
+                step: Step::Leave,
+            });
+            continue;
+        }
+        prepared.push(prepare_destination(path, pass, &whole, |existing| {
+            decide_guide(existing, &whole, &body, HandWrittenGuides::Preserve)
+        })?);
+    }
+
+    let cursor_path = repo_root.join(CURSOR_RULE_REL);
+    if std::fs::symlink_metadata(&cursor_path).is_ok() {
+        prepared.push(prepare_destination(
+            cursor_path,
+            pass,
+            &rule_text,
+            |existing| Decision::compare(existing, rule_text.clone(), false),
+        )?);
+    }
+
+    let reference_path = repo_root.join(agent_reference_rel(map_rel));
+    if std::fs::symlink_metadata(&reference_path).is_ok() {
+        prepared.push(prepare_destination(
+            reference_path,
+            pass,
+            &reference_text,
+            |existing| {
+                let is_marked = existing.contains(AGENT_REFERENCE_MARKER)
+                    || existing.contains(AGENT_GUIDE_MARKER)
+                    || existing.contains(LEGACY_AGENT_GUIDE_MARKER);
+                if is_marked {
+                    Decision::compare(existing, reference_text.clone(), false)
+                } else {
+                    Decision::leave(GuideDisposition::NotOurs, false)
+                }
+            },
+        )?);
+    }
+
+    prepared.into_iter().map(|plan| plan.apply(pass)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2542,5 +2624,84 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn refresh_existing_agent_guides_never_creates_absent_files_and_guards_markers() {
+        let dir = scratch("existing-only-guides");
+        std::fs::create_dir_all(dir.join(".devmap")).unwrap();
+
+        // Empty repo: nothing is created.
+        assert!(!has_existing_guides(&dir, ".devmap/repo_map.json"));
+        let outcomes = refresh_existing_agent_guides(
+            &dir,
+            &computed_map(),
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            GuidePass::Write,
+        )
+        .unwrap();
+        assert!(outcomes.is_empty());
+        assert!(!dir.join("AGENTS.md").exists());
+        assert!(!dir.join("CLAUDE.md").exists());
+        assert!(!dir.join(".devmap/agent_reference.md").exists());
+
+        // Seed a marker-guarded agent_reference.md and a hand-written CLAUDE.md.
+        let reference = dir.join(".devmap/agent_reference.md");
+        std::fs::write(&reference, format!("{AGENT_REFERENCE_MARKER}\nold body\n")).unwrap();
+        let claude = dir.join("CLAUDE.md");
+        std::fs::write(&claude, "# Hand-written notes\n").unwrap();
+
+        assert!(has_existing_guides(&dir, ".devmap/repo_map.json"));
+        let outcomes = refresh_existing_agent_guides(
+            &dir,
+            &computed_map(),
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            GuidePass::Write,
+        )
+        .unwrap();
+        assert!(
+            !dir.join("AGENTS.md").exists(),
+            "must not create absent AGENTS.md"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&claude).unwrap(),
+            "# Hand-written notes\n",
+            "must preserve hand-written CLAUDE.md"
+        );
+        let ref_outcome = outcomes
+            .iter()
+            .find(|o| o.path == reference)
+            .expect("agent_reference.md outcome");
+        assert_eq!(ref_outcome.disposition, GuideDisposition::Updated);
+        assert!(std::fs::read_to_string(&reference)
+            .unwrap()
+            .contains("# DevMap agent reference"));
+
+        // Hand-written agent_reference.md without marker is left untouched.
+        std::fs::write(&reference, "# Custom user reference\n").unwrap();
+        let outcomes = refresh_existing_agent_guides(
+            &dir,
+            &computed_map(),
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            GuidePass::Write,
+        )
+        .unwrap();
+        let ref_outcome = outcomes
+            .iter()
+            .find(|o| o.path == reference)
+            .expect("agent_reference.md outcome");
+        assert_eq!(ref_outcome.disposition, GuideDisposition::NotOurs);
+        assert_eq!(
+            std::fs::read_to_string(&reference).unwrap(),
+            "# Custom user reference\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

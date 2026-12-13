@@ -1298,6 +1298,25 @@ fn summarize_status(raw: &str) -> String {
         }
         _ => {}
     }
+    if let Some(artifacts) = status.get("artifacts").and_then(Value::as_object) {
+        if artifacts.get("current").and_then(Value::as_bool) == Some(false) {
+            let lag = artifacts.get("lag_generations").and_then(Value::as_u64);
+            let written = artifacts
+                .get("written_from_generation")
+                .and_then(Value::as_u64);
+            match (lag, written) {
+                (Some(n), _) if n > 0 => {
+                    clause.push_str(&format!("; artifacts {n} gen behind"));
+                }
+                (_, None) => {
+                    clause.push_str("; artifacts not written");
+                }
+                _ => {
+                    clause.push_str("; artifacts stale");
+                }
+            }
+        }
+    }
     clause
 }
 
@@ -3438,10 +3457,16 @@ fn acquire_or_mark_dirty(root: &Path, lock_dir: &Path) -> anyhow::Result<bool> {
     try_acquire_lock_dir(lock_dir)
 }
 
-/// `build`'s argument vector; `--seed-from` is present exactly when a main
-/// checkout was named.
+/// `build`'s argument vector; `--repo-map` keeps `repo_map.json` and
+/// `<db>.artifacts.json` current on detached hook builds, and `--seed-from`
+/// is present exactly when a main checkout was named.
 fn build_args(root: &Path, seed_from: Option<&Path>) -> Vec<std::ffi::OsString> {
-    let mut args = vec!["--root".into(), root.as_os_str().to_owned(), "build".into()];
+    let mut args = vec![
+        "--root".into(),
+        root.as_os_str().to_owned(),
+        "build".into(),
+        "--repo-map".into(),
+    ];
     if let Some(main) = seed_from {
         args.push("--seed-from".into());
         args.push(main.as_os_str().to_owned());
@@ -5490,7 +5515,7 @@ mod tests {
             outcome.stderr_line
         );
         let expected = format!(
-            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
             lane.lane.display(),
             lane.main.display()
         );
@@ -5702,7 +5727,7 @@ mod tests {
                 lane.main_lock().is_dir(),
                 "{case}: no rebuild was started: {text:?}"
             );
-            let expected = format!("--root\n{}\nbuild\n", lane.main.display());
+            let expected = format!("--root\n{}\nbuild\n--repo-map\n", lane.main.display());
             assert!(
                 eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
                 "{case}: the rebuild was not an incremental build of the root: {:?}",
@@ -5838,7 +5863,7 @@ mod tests {
     #[cfg(unix)]
     fn expected_seed_args(root: &Path, main: &Path) -> String {
         format!(
-            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
             root.display(),
             main.display()
         )
@@ -6104,7 +6129,7 @@ mod tests {
         assert_eq!(outcome.exit_code, 0, "{:?}", outcome.stderr_line);
         assert!(lane.main_lock().is_dir(), "main was not rebuilt");
         assert!(!lane.lock().exists(), "the cwd worktree was seeded");
-        let expected = format!("--root\n{}\nbuild\n", lane.main.display());
+        let expected = format!("--root\n{}\nbuild\n--repo-map\n", lane.main.display());
         assert!(
             eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
             "{:?}",
@@ -6335,7 +6360,7 @@ mod tests {
                 lane.main_lock().is_dir(),
                 "{command}: no build was scheduled"
             );
-            let expected = format!("--root\n{}\nbuild\n", lane.main.display());
+            let expected = format!("--root\n{}\nbuild\n--repo-map\n", lane.main.display());
             assert!(
                 eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
                 "{command}: wrong build: {:?}",
@@ -7828,6 +7853,72 @@ mod tests {
         assert!(summary.starts_with("ready"), "{summary}");
         assert!(summary.contains("10824 symbols/35518 edges"), "{summary}");
         assert!(summary.contains("gen 2248"), "{summary}");
+    }
+
+    #[test]
+    fn status_summary_surfaces_artifact_lag_when_artifacts_are_not_current() {
+        let lagging = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": true,
+            "rebuild_required": false,
+            "node_count": 42,
+            "edge_count": 84,
+            "generation_id": 7,
+            "artifacts": {
+                "current": false,
+                "written_from_generation": 4,
+                "store_generation": 7,
+                "lag_generations": 3,
+                "reason": "artifacts lag behind store",
+                "outputs": {"repo_map": true},
+                "output_generations": {"repo_map": 4}
+            }
+        })
+        .to_string();
+        let summary = summarize_status(&lagging);
+        assert!(summary.contains("artifacts 3 gen behind"), "{summary}");
+
+        let missing = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": true,
+            "rebuild_required": false,
+            "node_count": 42,
+            "edge_count": 84,
+            "generation_id": 7,
+            "artifacts": {
+                "current": false,
+                "written_from_generation": null,
+                "store_generation": 7,
+                "lag_generations": null,
+                "reason": "no artifact stamp",
+                "outputs": {},
+                "output_generations": {}
+            }
+        })
+        .to_string();
+        let summary = summarize_status(&missing);
+        assert!(summary.contains("artifacts not written"), "{summary}");
+
+        let current = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": true,
+            "rebuild_required": false,
+            "node_count": 42,
+            "edge_count": 84,
+            "generation_id": 7,
+            "artifacts": {
+                "current": true,
+                "written_from_generation": 7,
+                "store_generation": 7,
+                "lag_generations": 0,
+                "reason": null,
+                "outputs": {"repo_map": true},
+                "output_generations": {"repo_map": 7}
+            }
+        })
+        .to_string();
+        let summary = summarize_status(&current);
+        assert!(!summary.contains("artifacts"), "{summary}");
     }
 
     #[test]
@@ -9923,7 +10014,7 @@ mod tests {
             "the linked worktree's earlier window should still be open"
         );
         let expected = format!(
-            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
             lane.lane.display(),
             lane.main.display()
         );
@@ -12084,6 +12175,7 @@ mod lock_tests {
                 "--root".to_string(),
                 fx.lane.display().to_string(),
                 "build".to_string(),
+                "--repo-map".to_string(),
                 "--seed-from".to_string(),
                 fx.main.display().to_string(),
             ]
@@ -12102,10 +12194,11 @@ mod lock_tests {
             vec![
                 "--root".to_string(),
                 fx.lane.display().to_string(),
-                "build".to_string()
+                "build".to_string(),
+                "--repo-map".to_string(),
             ]
         );
-        assert_eq!(build_args(&fx.lane, None).len(), 3);
+        assert_eq!(build_args(&fx.lane, None).len(), 4);
     }
 
     /// Not opted in (the main checkout has no store): nothing is started.
