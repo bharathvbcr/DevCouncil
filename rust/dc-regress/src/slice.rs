@@ -208,7 +208,9 @@ struct FileCache<'a, G: CodeGraph> {
     graph: &'a G,
     blobs: &'a BlobReader,
     until: &'a str,
-    files: HashMap<String, Option<LoadedFile>>,
+    files: HashMap<String, Result<LoadedFile, String>>,
+    reported_files: BTreeSet<String>,
+    unavailable: Vec<Unavailable>,
 }
 
 impl<'a, G: CodeGraph> FileCache<'a, G> {
@@ -218,7 +220,13 @@ impl<'a, G: CodeGraph> FileCache<'a, G> {
             blobs,
             until,
             files: HashMap::new(),
+            reported_files: BTreeSet::new(),
+            unavailable: Vec::new(),
         }
+    }
+
+    fn into_unavailable(self) -> Vec<Unavailable> {
+        self.unavailable
     }
 
     fn symbol_body(&mut self, file_path: &str, qualified_name: &str) -> Option<(u32, u32, String)> {
@@ -226,14 +234,43 @@ impl<'a, G: CodeGraph> FileCache<'a, G> {
             let loaded = self.load_file(file_path);
             self.files.insert(file_path.to_string(), loaded);
         }
-        let file = self.files.get(file_path)?.as_ref()?;
+        let file = match self.files.get(file_path)? {
+            Ok(file) => file,
+            Err(reason) => {
+                if self.reported_files.insert(file_path.to_string()) {
+                    self.unavailable.push(Unavailable::ChangeUnreadable {
+                        reason: format!("could not load source for `{file_path}`: {reason}"),
+                    });
+                }
+                return None;
+            }
+        };
         if !file.spans_basis.comparable_with(&file.identity) {
+            if self.reported_files.insert(file_path.to_string()) {
+                self.unavailable.push(Unavailable::BlobMismatch {
+                    path: file_path.to_string(),
+                    spans_taken_against: file.spans_basis.describe(),
+                    lines_built_from: file.identity.describe(),
+                });
+            }
             return None;
         }
-        let sym = file.symbols.get(qualified_name)?;
+        let Some(sym) = file.symbols.get(qualified_name) else {
+            self.unavailable.push(Unavailable::ChangeUnreadable {
+                reason: format!(
+                    "symbol `{qualified_name}` missing from indexed spans of `{file_path}`"
+                ),
+            });
+            return None;
+        };
         let start = sym.span_start.min(file.text.len());
         let end = sym.span_end.min(file.text.len());
         if start >= end || !file.text.is_char_boundary(start) || !file.text.is_char_boundary(end) {
+            self.unavailable.push(Unavailable::ChangeUnreadable {
+                reason: format!(
+                    "symbol `{qualified_name}` in `{file_path}` has invalid byte span {start}..{end}"
+                ),
+            });
             return None;
         }
         let body = file.text[start..end].to_string();
@@ -242,19 +279,22 @@ impl<'a, G: CodeGraph> FileCache<'a, G> {
         Some((start_line, end_line, body))
     }
 
-    fn load_file(&self, file_path: &str) -> Option<LoadedFile> {
+    fn load_file(&self, file_path: &str) -> Result<LoadedFile, String> {
         let (syms, spans_basis) = self.graph.symbols_in(file_path);
         if syms.is_empty() {
-            return None;
+            return Err("no indexed symbols in file".to_string());
         }
-        let resolved = self.blobs.read(self.until, file_path).ok()?;
+        let resolved = self
+            .blobs
+            .read(self.until, file_path)
+            .map_err(|err| format!("{err:?}"))?;
         let text = resolved.content;
         let lines = LineIndex::new(&text);
         let mut symbols = HashMap::with_capacity(syms.len());
         for s in syms {
             symbols.insert(s.qualified_name.clone(), s);
         }
-        Some(LoadedFile {
+        Ok(LoadedFile {
             identity: resolved.identity,
             text,
             lines,
@@ -462,6 +502,7 @@ pub fn slice_pr_with_program<G: CodeGraph>(
             .then(a.file_path.cmp(&b.file_path))
             .then(a.qualified_name.cmp(&b.qualified_name))
     });
+    unavailable.extend(cache.into_unavailable());
 
     // Interleave callers and callees by distance band (callers before callees at same distance).
     #[derive(Clone)]

@@ -144,11 +144,15 @@ fn sanitize_report(report: &mut SlicePrReport) {
     report.enforce_budget_invariants();
 }
 
+fn format_unattributed_line(path: &str, reason: &str) -> String {
+    format!("  - {}: {}", bounded_reason(path), bounded_reason(reason))
+}
+
 fn emit_slice_pr(report: &SlicePrReport) {
     outln!(
         "slice-pr {} (head {}, tokens {}/{}, shown {}/{}, hidden {}, truncated {})",
-        report.change,
-        report.head_sha,
+        bounded_reason(&report.change),
+        bounded_reason(&report.head_sha),
         report.tokens_used,
         report.budget,
         report.shown,
@@ -165,7 +169,10 @@ fn emit_slice_pr(report: &SlicePrReport) {
     if !report.unattributed.is_empty() {
         outln!("unattributed ({}):", report.unattributed.len());
         for u in &report.unattributed {
-            outln!("  - {}: {}", u.path, bounded_reason(&u.reason.describe()));
+            outln!(
+                "{}",
+                format_unattributed_line(&u.path, &u.reason.describe())
+            );
         }
     }
     outln!(
@@ -190,5 +197,13 @@ mod tests {
         assert!(!clean.contains('\u{202e}'), "bidi override must be escaped");
         assert!(clean.contains("\\u{1b}"));
         assert!(clean.contains("\\u{202e}"));
+    }
+
+    #[test]
+    fn format_unattributed_line_escapes_terminal_control_sequences() {
+        let line = format_unattributed_line("src/\u{1b}[31mevil\u{202e}.rs", "unindexed");
+        assert!(!line.contains('\u{1b}'), "ESC in path must be escaped");
+        assert!(!line.contains('\u{202e}'), "bidi in path must be escaped");
+        assert!(line.contains("\\u{1b}"));
     }
 }

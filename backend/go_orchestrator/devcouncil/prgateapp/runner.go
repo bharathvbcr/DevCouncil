@@ -48,12 +48,12 @@ type Runner interface {
 // agentic review workers and MUST NEVER be serialized into public
 // prgate.Report, GitHub PR comments, SARIF output, or workflow annotations.
 type InternalReviewSlice struct {
-	Owner      string
-	Repo       string
-	PullNumber int
-	BaseSHA    string
-	HeadSHA    string
-	Slice      *devmap.SlicePRResult
+	Owner      string                `json:"owner"`
+	Repo       string                `json:"repo"`
+	PullNumber int                   `json:"pull_number"`
+	BaseSHA    string                `json:"base_sha"`
+	HeadSHA    string                `json:"head_sha"`
+	Slice      *devmap.SlicePRResult `json:"-"`
 }
 
 // ReviewSliceRunner produces an InternalReviewSlice for metered review workers,
@@ -330,7 +330,16 @@ func (r *CLIRunner) RunReviewSlice(ctx context.Context, req RunRequest, opts dev
 	}
 
 	client := devmap.New(r.DevMapBin, checkout.repoDir)
-	if r.BuildIndex {
+	client.Timeout = timeout
+	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
+
+	needBuild := r.BuildIndex
+	if !needBuild {
+		if st, err := client.Status(runCtx); err != nil || !st.QueryReady {
+			needBuild = true
+		}
+	}
+	if needBuild {
 		if _, err := client.Build(runCtx, timeout); err != nil {
 			return InternalReviewSlice{}, fmt.Errorf("build devmap index for review slice: %w", err)
 		}

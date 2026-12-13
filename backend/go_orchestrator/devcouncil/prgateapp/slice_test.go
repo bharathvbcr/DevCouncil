@@ -2,6 +2,7 @@ package prgateapp
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -89,6 +90,16 @@ func TestPublicPRGateReportRemainsSourceFreeFromInternalReviewSlice(t *testing.T
 		}
 		if strings.Contains(sarif, leaked) {
 			t.Errorf("public PR Gate SARIF leaked %q", leaked)
+		}
+	}
+
+	rawSliceJSON, err := json.Marshal(sliceArtifact)
+	if err != nil {
+		t.Fatalf("json.Marshal(InternalReviewSlice) failed: %v", err)
+	}
+	for _, leaked := range []string{secretBody, secretSymbol, "secretBillingFormula"} {
+		if strings.Contains(string(rawSliceJSON), leaked) {
+			t.Errorf("json.Marshal(InternalReviewSlice) leaked %q: %s", leaked, string(rawSliceJSON))
 		}
 	}
 }

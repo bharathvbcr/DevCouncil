@@ -311,7 +311,7 @@ func (c *Client) SlicePR(ctx context.Context, opts SlicePROptions) (*SlicePRResu
 	defer cancel()
 
 	statusCtx := withCLIStatus(ctx)
-	before, err := c.Status(statusCtx)
+	before, err := c.readStatus(statusCtx)
 	if err != nil {
 		return nil, fmt.Errorf("check slice_pr readiness: %w", err)
 	}
@@ -350,7 +350,7 @@ func (c *Client) SlicePR(ctx context.Context, opts SlicePROptions) (*SlicePRResu
 		return nil, fmt.Errorf("devmap slice-pr head_sha mismatch: got %s, expected %s", res.HeadSHA, opts.ExpectedHeadSHA)
 	}
 
-	after, err := c.Status(statusCtx)
+	after, err := c.readStatus(statusCtx)
 	if err != nil {
 		return nil, fmt.Errorf("qualify slice_pr result with index status: %w", err)
 	}

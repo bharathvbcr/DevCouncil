@@ -189,4 +189,56 @@ esac`, counterFile, counterFile, statusJSON(7, true), statusJSON(8, true), strin
 			t.Fatalf("expected generation drift error, got %v", err)
 		}
 	})
+
+	t.Run("rejects_generation_id_drift_even_inside_WithCall", func(t *testing.T) {
+		counterFile := filepath.Join(t.TempDir(), "count-call")
+		bin := writeFakeSliceDevmap(t, fmt.Sprintf(`
+case "$*" in
+  *status*)
+    if [ ! -f %q ]; then
+      echo 1 > %q
+      printf '%%s\n' '%s'
+    else
+      printf '%%s\n' '%s'
+    fi
+    ;;
+  *slice-pr*) printf '%%s\n' '%s' ;;
+esac`, counterFile, counterFile, statusJSON(7, true), statusJSON(8, true), strings.ReplaceAll(validSlice, "\n", " ")))
+		c := New(bin, t.TempDir())
+		_, err := c.SlicePR(WithCall(context.Background()), SlicePROptions{
+			Since:           "HEAD~1",
+			ExpectedHeadSHA: sliceTestHead,
+			Budget:          8000,
+		})
+		if err == nil || !strings.Contains(err.Error(), "devmap index changed during slice_pr") {
+			t.Fatalf("expected generation drift error inside WithCall, got %v", err)
+		}
+	})
+
+	t.Run("respects_explicit_Env_allowlist", func(t *testing.T) {
+		t.Setenv("DEVCOUNCIL_TEST_SECRET", "super-secret-value")
+		leakFile := filepath.Join(t.TempDir(), "env.txt")
+		bin := writeFakeSliceDevmap(t, fmt.Sprintf(`
+printf '%%s' "${DEVCOUNCIL_TEST_SECRET:-}" >> %q
+case "$*" in
+  *status*) printf '%%s\n' '%s' ;;
+  *slice-pr*) printf '%%s\n' '%s' ;;
+esac`, leakFile, statusJSON(7, true), strings.ReplaceAll(validSlice, "\n", " ")))
+		c := New(bin, t.TempDir())
+		c.Env = []string{"PATH=" + os.Getenv("PATH")}
+		if _, err := c.SlicePR(context.Background(), SlicePROptions{
+			Since:           "HEAD~1",
+			ExpectedHeadSHA: sliceTestHead,
+			Budget:          8000,
+		}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		leaked, err := os.ReadFile(leakFile)
+		if err != nil {
+			t.Fatalf("read leak file: %v", err)
+		}
+		if len(leaked) != 0 {
+			t.Fatalf("subprocess inherited secret env var: %q", string(leaked))
+		}
+	})
 }

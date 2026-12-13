@@ -27,13 +27,39 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
 BYTES_PER_TOKEN = 4
+_UNSAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def validate_devmap_binary(path: Path) -> Path:
+    resolved = path.resolve()
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise SystemExit(f"--devmap must point to an executable file: {resolved}")
+    return resolved
+
+
+def safe_case_slug(name: str) -> str:
+    cleaned = _UNSAFE_SLUG_RE.sub("_", name).strip("_") or "case"
+    cleaned = cleaned[:48]
+    if cleaned != name:
+        suffix = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+        return f"{cleaned}-{suffix}"
+    return cleaned
+
+
+def safe_scratch_path(scratch: Path, *parts: str) -> Path:
+    scratch_root = scratch.resolve()
+    candidate = (scratch_root.joinpath(*parts)).resolve()
+    if not candidate.is_relative_to(scratch_root) or candidate == scratch_root:
+        raise ValueError(f"benchmark path escapes scratch directory: {candidate}")
+    return candidate
 
 
 def sha256_file(path: Path) -> str:
@@ -104,6 +130,7 @@ def baseline_full_files(repo: Path, base_sha: str, head_sha: str) -> tuple[list[
     for rel in paths:
         proc = subprocess.run(
             ["git", "-C", str(repo), "cat-file", "-s", f"{head_sha}:{rel}"],
+            check=False,
             capture_output=True,
             text=True,
             env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"},
@@ -213,25 +240,30 @@ def benchmark_case(
     base_sha = case["base_sha"]
     head_sha = case["head_sha"]
     repo_head = run_git(repo, "rev-parse", "HEAD").decode().strip()
+    slug = safe_case_slug(str(case["name"]))
 
     worktree_dir: Path | None = None
+    worktree_added = False
     target_repo = repo
-    if head_sha != repo_head:
-        worktree_dir = scratch / f"wt-{case['name']}-{head_sha[:8]}"
-        subprocess.run(
-            ["git", "-C", str(repo), "worktree", "add", "--detach", "--quiet", str(worktree_dir), head_sha],
-            check=True,
-            capture_output=True,
-        )
-        target_repo = worktree_dir
-
-    db_path = scratch / f"store-{case['name']}-{head_sha[:8]}" / "devmap.sqlite"
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path = safe_scratch_path(scratch, f"store-{slug}-{head_sha[:8]}", "devmap.sqlite")
     env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
 
     try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if head_sha != repo_head:
+            worktree_dir = safe_scratch_path(scratch, f"wt-{slug}-{head_sha[:8]}")
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", "--detach", "--quiet", str(worktree_dir), head_sha],
+                check=True,
+                capture_output=True,
+            )
+            worktree_added = True
+            target_repo = worktree_dir
+
         build_proc = subprocess.run(
-            [str(devmap_bin), "--db", str(db_path), "--progress", "never", "build", "--full", str(target_repo)],
+            ["devmap", "--db", str(db_path), "--progress", "never", "build", "--full", str(target_repo)],
+            check=False,
+            executable=str(devmap_bin),
             capture_output=True,
             env=env,
         )
@@ -249,7 +281,7 @@ def benchmark_case(
             t0 = time.perf_counter()
             proc = subprocess.run(
                 [
-                    str(devmap_bin),
+                    "devmap",
                     "--db", str(db_path),
                     "--root", str(target_repo),
                     "--json",
@@ -260,6 +292,8 @@ def benchmark_case(
                     "--depth", str(depth),
                     "--max-hunks", str(max_hunks),
                 ],
+                executable=str(devmap_bin),
+                check=False,
                 capture_output=True,
                 env=env,
             )
@@ -306,11 +340,23 @@ def benchmark_case(
             "samples_s": [round(s, 6) for s in samples_s],
         }
     finally:
-        if worktree_dir is not None:
+        if worktree_added and worktree_dir is not None:
             subprocess.run(
                 ["git", "-C", str(repo), "worktree", "remove", "--force", str(worktree_dir)],
+                check=False,
                 capture_output=True,
             )
+
+
+def _parity_summary(values: list[float]) -> dict[str, Any] | None:
+    if not values:
+        return None
+    return {
+        "cases": len(values),
+        "min": round(min(values), 6),
+        "p50": round(percentile(values, 50.0), 6),
+        "mean": round(sum(values) / len(values), 6),
+    }
 
 
 def aggregate_summary(
@@ -326,7 +372,16 @@ def aggregate_summary(
     tot_full_file = sum(r["full_file_tokens"] for r in records)
     tot_full_diff = sum(r["full_diff_tokens"] for r in records)
     tot_slice = sum(r["slice_pr_tokens"] for r in records)
-    recalls = [r["defect_recall"]["parity_ratio"] for r in records]
+    explicit_recalls = [
+        r["defect_recall"]["parity_ratio"]
+        for r in records
+        if r["defect_recall"]["mode"] == "explicit_defect_markers"
+    ]
+    coverage_parities = [
+        r["defect_recall"]["parity_ratio"]
+        for r in records
+        if r["defect_recall"]["mode"] == "changed_file_coverage"
+    ]
     return {
         "devmap": {"path": str(devmap_bin), "sha256": sha256_file(devmap_bin)},
         "repo": str(repo),
@@ -342,11 +397,8 @@ def aggregate_summary(
             "reduction_vs_full_file": reduction_ratio(tot_slice, tot_full_file),
             "reduction_vs_full_diff": reduction_ratio(tot_slice, tot_full_diff),
         },
-        "defect_recall_parity": {
-            "min": round(min(recalls), 6) if recalls else 1.0,
-            "p50": round(percentile(recalls, 50.0), 6) if recalls else 1.0,
-            "mean": round(sum(recalls) / len(recalls), 6) if recalls else 1.0,
-        },
+        "defect_recall_parity": _parity_summary(explicit_recalls),
+        "changed_file_coverage_parity": _parity_summary(coverage_parities),
         "latency": latency_summary(all_samples),
     }
 
@@ -365,7 +417,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True, help="Output directory (must not exist)")
     args = parser.parse_args()
 
-    devmap_bin = args.devmap.resolve()
+    devmap_bin = validate_devmap_binary(args.devmap)
     repo = args.repo.resolve()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
