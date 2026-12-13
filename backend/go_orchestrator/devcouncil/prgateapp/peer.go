@@ -74,17 +74,17 @@ func ComputeCanonicalPatchID(ctx context.Context, repoDir string, env []string, 
 		return "", false, errors.New("invalid base or head commit SHA for patch-id")
 	}
 
-	diffCmd := exec.CommandContext(ctx, "git", hardenedGitArgs(
+	cmd := exec.CommandContext(ctx, "git", hardenedGitArgs(
 		"diff", "--no-ext-diff", "--no-textconv", "--binary", baseSHA, headSHA,
 	)...)
-	proc.ConfigureGroup(diffCmd)
-	diffCmd.WaitDelay = subprocessWaitDelay
-	diffCmd.Dir = repoDir
-	diffCmd.Env = env
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Dir = repoDir
+	cmd.Env = env
 	var diffOut, diffErr bytes.Buffer
-	diffCmd.Stdout = &diffOut
-	diffCmd.Stderr = &diffErr
-	err, timedOut := proc.RunBounded(ctx, diffCmd.Run)
+	cmd.Stdout = &diffOut
+	cmd.Stderr = &diffErr
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	if timedOut {
 		return "", false, errors.New("git diff did not finish within deadline")
 	}
@@ -95,16 +95,16 @@ func ComputeCanonicalPatchID(ctx context.Context, repoDir string, env []string, 
 		return "empty", true, nil
 	}
 
-	pidCmd := exec.CommandContext(ctx, "git", hardenedGitArgs("patch-id", "--stable")...)
-	proc.ConfigureGroup(pidCmd)
-	pidCmd.WaitDelay = subprocessWaitDelay
-	pidCmd.Dir = repoDir
-	pidCmd.Env = env
-	pidCmd.Stdin = bytes.NewReader(diffOut.Bytes())
+	cmd = exec.CommandContext(ctx, "git", hardenedGitArgs("patch-id", "--stable")...)
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Dir = repoDir
+	cmd.Env = env
+	cmd.Stdin = bytes.NewReader(diffOut.Bytes())
 	var pidOut, pidErr bytes.Buffer
-	pidCmd.Stdout = &pidOut
-	pidCmd.Stderr = &pidErr
-	err, timedOut = proc.RunBounded(ctx, pidCmd.Run)
+	cmd.Stdout = &pidOut
+	cmd.Stderr = &pidErr
+	err, timedOut = proc.RunBounded(ctx, cmd.Run)
 	if timedOut {
 		return "", false, errors.New("git patch-id --stable did not finish within deadline")
 	}
