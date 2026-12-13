@@ -2,14 +2,37 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import stat
 import tempfile
 import unittest
+from pathlib import Path
 
 import pr_slice_bench
 
 
 class PRSliceBenchTests(unittest.TestCase):
+    def test_validate_devmap_binary_enforces_outside_repo_and_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            in_repo_bin = repo / "devmap"
+            in_repo_bin.write_text("#!/bin/sh\nexit 0\n")
+            in_repo_bin.chmod(in_repo_bin.stat().st_mode | stat.S_IXUSR)
+            with self.assertRaises(ValueError):
+                pr_slice_bench._validate_devmap_binary(repo, in_repo_bin)
+
+            ext_non_exec = root / "devmap_noexec"
+            ext_non_exec.write_text("#!/bin/sh\nexit 0\n")
+            ext_non_exec.chmod(0o644)
+            with self.assertRaises(ValueError):
+                pr_slice_bench._validate_devmap_binary(repo, ext_non_exec)
+
+            ext_bin = root / "devmap"
+            ext_bin.write_text("#!/bin/sh\nexit 0\n")
+            ext_bin.chmod(ext_bin.stat().st_mode | stat.S_IXUSR)
+            self.assertEqual(pr_slice_bench._validate_devmap_binary(repo, ext_bin), ext_bin.resolve())
+
     def test_estimate_tokens_matches_go_formula(self) -> None:
         self.assertEqual(pr_slice_bench.estimate_tokens(""), 0)
         self.assertEqual(pr_slice_bench.estimate_tokens("a"), 1)

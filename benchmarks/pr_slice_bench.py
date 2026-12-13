@@ -16,16 +16,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
 import json
-import math
 import os
-from pathlib import Path
 import statistics
 import subprocess
 import sys
-import tempfile
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 
 BYTES_PER_TOKEN = 4
 HUNK_OVERHEAD_TOKENS = 8
@@ -340,26 +338,34 @@ def measure_explore_overhead(query_count: int, rounds: int) -> dict:
     cold_ms: list[float] = []
     warm_ms: list[float] = []
 
-    worker_code = (
-        "import sys, json\n"
-        "for line in sys.stdin:\n"
-        "    req = json.loads(line)\n"
-        "    sys.stdout.write(json.dumps({'id': req['id'], 'ok': True}) + '\\n')\n"
-        "    sys.stdout.flush()\n"
-    )
-    oneshot_code = "import json; print(json.dumps({'ok': True}))"
-
     for _ in range(rounds):
         # Cold: N separate subprocess spawns.
         t0 = time.perf_counter()
         for _ in range(query_count):
-            subprocess.run([sys.executable, "-c", oneshot_code], capture_output=True, check=True)
+            subprocess.run(
+                ["python3", "-c", "import json; print(json.dumps({'ok': True}))"],
+                executable=sys.executable,
+                capture_output=True,
+                check=True,
+            )
         cold_ms.append((time.perf_counter() - t0) * 1000.0)
 
         # Warm: 1 persistent stdio subprocess answering N queries.
         t1 = time.perf_counter()
         with subprocess.Popen(
-            [sys.executable, "-u", "-c", worker_code],
+            [
+                "python3",
+                "-u",
+                "-c",
+                (
+                    "import sys, json\n"
+                    "for line in sys.stdin:\n"
+                    "    req = json.loads(line)\n"
+                    "    sys.stdout.write(json.dumps({'id': req['id'], 'ok': True}) + '\\n')\n"
+                    "    sys.stdout.flush()\n"
+                ),
+            ],
+            executable=sys.executable,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -387,9 +393,23 @@ def measure_explore_overhead(query_count: int, rounds: int) -> dict:
     }
 
 
+def _validate_devmap_binary(repo: Path, devmap_bin: Path) -> Path:
+    """Resolve and validate that devmap_bin is an executable outside the target repository."""
+    resolved_repo = repo.resolve()
+    resolved_bin = devmap_bin.resolve()
+    if resolved_bin == resolved_repo or resolved_repo in resolved_bin.parents:
+        raise ValueError(f"devmap binary {resolved_bin} must reside outside repo {resolved_repo}")
+    if not resolved_bin.is_file() or not os.access(resolved_bin, os.X_OK):
+        raise ValueError(f"devmap binary {resolved_bin} is not an executable file")
+    return resolved_bin
+
+
 def run_repo_mode(repo: Path, since: str, devmap_bin: Path, budget: int, max_explore: int) -> dict:
     """Measure full-file & full-diff baselines on a real git repo and invoke devmap blast."""
+    if not since or since.startswith("-"):
+        raise ValueError(f"invalid git revision: {since!r}")
     repo = repo.resolve()
+    resolved_devmap = _validate_devmap_binary(repo, devmap_bin)
     head_sha = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"],
         capture_output=True,
@@ -429,7 +449,8 @@ def run_repo_mode(repo: Path, since: str, devmap_bin: Path, budget: int, max_exp
 
     t0 = time.perf_counter()
     blast_proc = subprocess.run(
-        [str(devmap_bin.resolve()), "--root", str(repo), "--json", "blast", "--since", base_sha],
+        ["devmap", "--root", str(repo), "--json", "blast", "--since", base_sha],
+        executable=str(resolved_devmap),
         capture_output=True,
         text=True,
         check=True,
