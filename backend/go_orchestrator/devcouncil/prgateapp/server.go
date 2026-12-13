@@ -3,6 +3,7 @@ package prgateapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -357,8 +358,11 @@ func (s *Server) processJob(job prGateJob) {
 	//   - Public repositories ALWAYS run free and never consult the relay.
 	//   - Private / internal repositories require server-side HMAC-authenticated
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
+	var entRes EntitlementResult
 	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
+		var deniedCheck *CheckRunRequest
+		entRes, deniedCheck = s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName)
+		if deniedCheck != nil {
 			publishFinal(*deniedCheck)
 			return
 		}
@@ -377,7 +381,7 @@ func (s *Server) processJob(job prGateJob) {
 		if cloneURL == "" {
 			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
+		runReq := RunRequest{
 			Owner:        job.owner,
 			Repo:         job.repoName,
 			CloneURL:     cloneURL,
@@ -386,8 +390,20 @@ func (s *Server) processJob(job prGateJob) {
 			HeadSHA:      ev.PullRequest.Head.SHA,
 			PullNumber:   prNum,
 			Private:      !ev.Repository.IsPublic(),
-		})
-		if runErr != nil {
+		}
+		if runReq.Private && entRes.Allowed && (entRes.AgenticReviewsAllowed || entRes.AutofixCommitsAllowed) {
+			runReq.AgenticReviewsAllowed = entRes.AgenticReviewsAllowed
+			runReq.AutofixCommitsAllowed = entRes.AutofixCommitsAllowed
+			runReq.InferenceProxyURL = entRes.InferenceProxyURL
+			runReq.InferenceProxyToken = entRes.InferenceProxyToken
+		}
+		report, runErr := s.cfg.Runner.Run(ctx, runReq)
+		var capErr *AgenticCapReachedError
+		if runErr != nil && errors.As(runErr, &capErr) && report.Schema != "" {
+			// Balance exhausted mid-review: preserve completed deterministic static
+			// findings and emit an action_required notice for the remaining agentic step.
+			checkReq = s.buildReportCheckRunWithAgenticCapNotice(ctx, ev.PullRequest.Head.SHA, report, capErr)
+		} else if runErr != nil {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
 			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
@@ -397,7 +413,7 @@ func (s *Server) processJob(job prGateJob) {
 	publishFinal(checkReq)
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
+func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) (EntitlementResult, *CheckRunRequest) {
 	headSHA := ev.PullRequest.Head.SHA
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
@@ -410,7 +426,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 				Summary: "Private repository verification requires server-side entitlement verification via GitPulse Relay. Entitlement checking is not configured on this app instance; failing closed.",
 			},
 		}
-		return &req
+		return EntitlementResult{}, &req
 	}
 
 	entReq := EntitlementRequest{
@@ -423,7 +439,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 	}
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
 	if err == nil && res.Allowed {
-		return nil
+		return res, nil
 	}
 
 	conclusion := "failure"
@@ -455,7 +471,29 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 			Summary: summary,
 		},
 	}
-	return &req
+	return res, &req
+}
+
+func (s *Server) buildReportCheckRunWithAgenticCapNotice(ctx context.Context, headSHA string, report prgate.Report, capErr *AgenticCapReachedError) CheckRunRequest {
+	checkReq := s.buildReportCheckRun(ctx, headSHA, report)
+	code := sanitizeCode(capErr.ReasonCode)
+	if code == "" {
+		code = ReasonCodeAgenticCapReached
+	}
+	notice := "\n\n---\n**Action required — Agentic PR Gate balance exhausted (`" + code + "`)**\n\n" +
+		"Deterministic static findings above were preserved, and agentic execution was halted immediately " +
+		"when `gitpulse-relay` enforced the account hard spend cap. Top up your PR Gate agentic balance " +
+		"in Waylode Settings to resume remaining agentic review or auto-fix steps."
+	if len(checkReq.Output.Summary)+len(notice) <= MaxCheckRunSummaryBytes {
+		checkReq.Output.Summary += notice
+	}
+	// Preserve failure when static findings or degradation already failed the check;
+	// otherwise mark action_required for the halted agentic step.
+	if checkReq.Conclusion == "success" {
+		checkReq.Conclusion = "action_required"
+		checkReq.Output.Title = "DevCouncil PR Gate: static checks passed; agentic balance exhausted"
+	}
+	return checkReq
 }
 
 func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {

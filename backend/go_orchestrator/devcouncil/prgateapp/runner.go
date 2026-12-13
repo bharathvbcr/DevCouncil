@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,16 +24,48 @@ import (
 // the run alive (the group kill reaches it; this bounds the reap).
 const subprocessWaitDelay = 5 * time.Second
 
+const (
+	// ReasonCodeAgenticCapReached matches gitpulse-relay HTTP 402 error code.
+	ReasonCodeAgenticCapReached = "pr_gate_agentic_cap_reached"
+)
+
+// AgenticCapReachedError signals that gitpulse-relay rejected a proxied agentic
+// inference call with HTTP 402 because the PR Gate agentic spend cap reached zero.
+// Workers must stop agentic execution immediately while preserving completed
+// deterministic static findings.
+type AgenticCapReachedError struct {
+	ReasonCode string
+	Step       string
+	Message    string
+}
+
+func (e *AgenticCapReachedError) Error() string {
+	code := e.ReasonCode
+	if code == "" {
+		code = ReasonCodeAgenticCapReached
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("%s: %s", code, e.Message)
+	}
+	return code
+}
+
 // RunRequest carries the validated PR parameters handed to a gate Runner.
+// Hosted agentic inference is routed strictly through InferenceProxyURL using
+// the relay-issued short-lived InferenceProxyToken — never direct Bedrock keys.
 type RunRequest struct {
-	Owner        string
-	Repo         string
-	CloneURL     string
-	InstallToken string
-	BaseSHA      string
-	HeadSHA      string
-	PullNumber   int
-	Private      bool
+	Owner                 string
+	Repo                  string
+	CloneURL              string
+	InstallToken          string
+	BaseSHA               string
+	HeadSHA               string
+	PullNumber            int
+	Private               bool
+	AgenticReviewsAllowed bool
+	AutofixCommitsAllowed bool
+	InferenceProxyURL     string
+	InferenceProxyToken   string
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -220,7 +254,18 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = workDir
-	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	cmdEnv := append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	if req.Private && (req.AgenticReviewsAllowed || req.AutofixCommitsAllowed) &&
+		strings.TrimSpace(req.InferenceProxyURL) != "" &&
+		strings.TrimSpace(req.InferenceProxyToken) != "" {
+		cmdEnv = append(cmdEnv,
+			"DEVCOUNCIL_PR_GATE_PROXY_URL="+strings.TrimSpace(req.InferenceProxyURL),
+			"DEVCOUNCIL_PR_GATE_PROXY_TOKEN="+strings.TrimSpace(req.InferenceProxyToken),
+			fmt.Sprintf("DEVCOUNCIL_PR_GATE_AGENTIC_REVIEWS=%t", req.AgenticReviewsAllowed),
+			fmt.Sprintf("DEVCOUNCIL_PR_GATE_AUTOFIX_COMMITS=%t", req.AutofixCommitsAllowed),
+		)
+	}
+	cmd.Env = cmdEnv
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -260,6 +305,104 @@ func allowlistedSubprocessEnv(homeDir, tmpDir string) []string {
 		}
 	}
 	return env
+}
+
+// ProxyInferenceRequest is sent by a worker to gitpulse-relay /v1/pr-gate/inference-proxy.
+// Zero pricing or billing fields exist here; all metering is owned by gitpulse-relay.
+type ProxyInferenceRequest struct {
+	Capability     string          `json:"capability"`
+	Mode           string          `json:"mode"` // "flex" or "batch"
+	ModelID        string          `json:"model_id"`
+	EgressRedacted bool            `json:"egress_redacted"`
+	Payload        json.RawMessage `json:"payload"`
+}
+
+// ProxyInferenceResponse is the metered response returned by gitpulse-relay.
+type ProxyInferenceResponse struct {
+	RequestID  string          `json:"request_id"`
+	ModelID    string          `json:"model_id"`
+	Mode       string          `json:"mode"`
+	Output     json.RawMessage `json:"output"`
+	CapReached bool            `json:"cap_reached"`
+}
+
+// InvokeRelayInferenceProxy sends a single egress-redacted agentic inference
+// request to the relay proxy using the short-lived scoped Bearer token.
+// On HTTP 402 (pr_gate_agentic_cap_reached), it returns *AgenticCapReachedError
+// so the caller halts agentic work immediately and preserves static findings.
+func InvokeRelayInferenceProxy(
+	ctx context.Context,
+	httpClient *http.Client,
+	proxyURL string,
+	scopedToken string,
+	req ProxyInferenceRequest,
+) (ProxyInferenceResponse, error) {
+	endpoint := strings.TrimSpace(proxyURL)
+	token := strings.TrimSpace(scopedToken)
+	if endpoint == "" || token == "" {
+		return ProxyInferenceResponse{}, errors.New("relay inference proxy endpoint and scoped token are required")
+	}
+	if !strings.HasPrefix(endpoint, "https://") && !isLoopbackHTTP(endpoint) {
+		return ProxyInferenceResponse{}, errors.New("relay inference proxy URL must use https://")
+	}
+	if !req.EgressRedacted {
+		return ProxyInferenceResponse{}, errors.New("inference payload must be egress-redacted before proxying")
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return ProxyInferenceResponse{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return ProxyInferenceResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	client := httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return ProxyInferenceResponse{}, fmt.Errorf("relay inference proxy unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return ProxyInferenceResponse{}, err
+	}
+	if resp.StatusCode == http.StatusPaymentRequired {
+		var errBody struct {
+			Code    string `json:"code"`
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(respBytes, &errBody)
+		code := sanitizeCode(errBody.Code)
+		if code == "" {
+			code = sanitizeCode(errBody.Error)
+		}
+		if code == "" {
+			code = ReasonCodeAgenticCapReached
+		}
+		return ProxyInferenceResponse{}, &AgenticCapReachedError{
+			ReasonCode: code,
+			Step:       req.Capability,
+			Message:    errBody.Message,
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ProxyInferenceResponse{}, fmt.Errorf("relay inference proxy rejected request with HTTP %d", resp.StatusCode)
+	}
+	var out ProxyInferenceResponse
+	if err := json.Unmarshal(respBytes, &out); err != nil {
+		return ProxyInferenceResponse{}, fmt.Errorf("decode relay inference proxy response: %w", err)
+	}
+	return out, nil
 }
 
 func ensurePathOutside(root, candidate string) error {

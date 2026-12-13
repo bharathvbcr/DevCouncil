@@ -29,26 +29,36 @@ const (
 // EntitlementRequest describes the private/internal repository being checked
 // server-side against `gitpulse-relay` (keyed on immutable GitHub IDs).
 type EntitlementRequest struct {
-	HeadSHA              string `json:"head_sha"`
-	InstallationID       int64  `json:"installation_id"`
-	RepositoryID         string `json:"repository_id"`
-	RepositoryName       string `json:"repository_name"`
-	RepositoryOwnerID    int64  `json:"repository_owner_id"`
-	RepositoryVisibility string `json:"repository_visibility"`
+	HeadSHA               string   `json:"head_sha"`
+	InstallationID        int64    `json:"installation_id"`
+	RepositoryID          string   `json:"repository_id"`
+	RepositoryName        string   `json:"repository_name"`
+	RepositoryOwnerID     int64    `json:"repository_owner_id"`
+	RepositoryVisibility  string   `json:"repository_visibility"`
+	RequestedCapabilities []string `json:"requested_capabilities,omitempty"`
 }
 
 // EntitlementResult is the fail-closed entitlement decision returned by the
-// relay or an injected test double.
+// relay or an injected test double. Workers hold zero billing or pricing logic;
+// all spend caps and scoped proxy tokens are issued strictly by gitpulse-relay.
 type EntitlementResult struct {
-	Allowed      bool   `json:"allowed"`
-	Tier         string `json:"tier,omitempty"`
-	ReposUsed    int    `json:"repos_used,omitempty"`
-	MaxRepos     int    `json:"max_repos,omitempty"`
-	Unlimited    bool   `json:"unlimited,omitempty"`
-	ReasonCode   string `json:"code,omitempty"`
-	QuotaLimited bool   `json:"quota_limited,omitempty"`
-	TierRequired bool   `json:"tier_required,omitempty"`
-	Message      string `json:"message,omitempty"`
+	Allowed                 bool     `json:"allowed"`
+	Tier                    string   `json:"tier,omitempty"`
+	ReposUsed               int      `json:"repos_used,omitempty"`
+	MaxRepos                int      `json:"max_repos,omitempty"`
+	Unlimited               bool     `json:"unlimited,omitempty"`
+	Capabilities            []string `json:"capabilities,omitempty"`
+	AgenticReviewsAllowed   bool     `json:"agentic_reviews_allowed,omitempty"`
+	AutofixCommitsAllowed   bool     `json:"autofix_commits_allowed,omitempty"`
+	InferenceProxyURL       string   `json:"inference_proxy_url,omitempty"`
+	InferenceProxyToken     string   `json:"inference_proxy_token,omitempty"`
+	InferenceProxyExpiresAt int64    `json:"inference_proxy_expires_at,omitempty"`
+	AgenticCapReached       bool     `json:"agentic_cap_reached,omitempty"`
+	MeteredConsentRequired  bool     `json:"metered_consent_required,omitempty"`
+	ReasonCode              string   `json:"code,omitempty"`
+	QuotaLimited            bool     `json:"quota_limited,omitempty"`
+	TierRequired            bool     `json:"tier_required,omitempty"`
+	Message                 string   `json:"message,omitempty"`
 }
 
 // EntitlementChecker verifies whether a private/internal repository is
@@ -177,18 +187,26 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 	}
 
 	var parsed struct {
-		Allowed      bool   `json:"allowed"`
-		Tier         string `json:"tier"`
-		Plan         string `json:"plan"`
-		ReposUsed    int    `json:"repos_used"`
-		MaxRepos     int    `json:"max_repos"`
-		Unlimited    bool   `json:"unlimited"`
-		Reason       string `json:"reason"`
-		Error        string `json:"error"`
-		Code         string `json:"code"`
-		Message      string `json:"message"`
-		QuotaLimited bool   `json:"quota_limited"`
-		TierRequired bool   `json:"tier_required"`
+		Allowed                 bool     `json:"allowed"`
+		Tier                    string   `json:"tier"`
+		Plan                    string   `json:"plan"`
+		ReposUsed               int      `json:"repos_used"`
+		MaxRepos                int      `json:"max_repos"`
+		Unlimited               bool     `json:"unlimited"`
+		Capabilities            []string `json:"capabilities"`
+		AgenticReviewsAllowed   bool     `json:"agentic_reviews_allowed"`
+		AutofixCommitsAllowed   bool     `json:"autofix_commits_allowed"`
+		InferenceProxyURL       string   `json:"inference_proxy_url"`
+		InferenceProxyToken     string   `json:"inference_proxy_token"`
+		InferenceProxyExpiresAt int64    `json:"inference_proxy_expires_at"`
+		AgenticCapReached       bool     `json:"agentic_cap_reached"`
+		MeteredConsentRequired  bool     `json:"metered_consent_required"`
+		Reason                  string   `json:"reason"`
+		Error                   string   `json:"error"`
+		Code                    string   `json:"code"`
+		Message                 string   `json:"message"`
+		QuotaLimited            bool     `json:"quota_limited"`
+		TierRequired            bool     `json:"tier_required"`
 	}
 	_ = json.Unmarshal(body, &parsed)
 
@@ -248,12 +266,32 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 			TierRequired: parsed.TierRequired || strings.Contains(code, "tier") || strings.Contains(code, "feature"),
 		}, nil
 	}
+	proxyURL := strings.TrimSpace(parsed.InferenceProxyURL)
+	proxyToken := strings.TrimSpace(parsed.InferenceProxyToken)
+	agenticReviews := parsed.AgenticReviewsAllowed
+	autofixCommits := parsed.AutofixCommitsAllowed
+	// Fail closed for agentic execution unless relay returned a valid HTTPS (or loopback)
+	// proxy URL and a non-empty scoped proxy token.
+	if proxyToken == "" || (!strings.HasPrefix(proxyURL, "https://") && !isLoopbackHTTP(proxyURL)) {
+		agenticReviews = false
+		autofixCommits = false
+		proxyURL = ""
+		proxyToken = ""
+	}
 	return EntitlementResult{
-		Allowed:   true,
-		Tier:      tier,
-		ReposUsed: parsed.ReposUsed,
-		MaxRepos:  parsed.MaxRepos,
-		Unlimited: parsed.Unlimited,
+		Allowed:                 true,
+		Tier:                    tier,
+		ReposUsed:               parsed.ReposUsed,
+		MaxRepos:                parsed.MaxRepos,
+		Unlimited:               parsed.Unlimited,
+		Capabilities:            parsed.Capabilities,
+		AgenticReviewsAllowed:   agenticReviews,
+		AutofixCommitsAllowed:   autofixCommits,
+		InferenceProxyURL:       proxyURL,
+		InferenceProxyToken:     proxyToken,
+		InferenceProxyExpiresAt: parsed.InferenceProxyExpiresAt,
+		AgenticCapReached:       parsed.AgenticCapReached,
+		MeteredConsentRequired:  parsed.MeteredConsentRequired,
 	}, nil
 }
 
