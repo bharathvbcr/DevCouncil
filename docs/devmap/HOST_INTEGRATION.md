@@ -133,6 +133,8 @@ has these compatibility fields:
 | `analyzer_freshness` | Stored parser/analyzer identity matches this binary; `null` for a reader unable to compare it. |
 | `degraded_reason` | Coverage, freshness, or compatibility problem; `null` only when none is known. |
 | `capabilities` | Operations and flags derived from the executable's command parser. |
+| `content_bearing_keys` | Additive v1 array of JSON keys (`devmap_query::model::CONTENT_BEARING_KEYS`) whose string values carry repository file text. |
+| `path_keys` | Additive v1 array of JSON keys (`devmap_query::model::PATH_KEYS`) under which content-bearing objects name their repository-relative file path locally. |
 
 Proceed only when `host_contract_version == 2`, `reader_ready == true`, the
 required capability is `true`, and `query_ready == true` for a query. Treat an
@@ -228,12 +230,19 @@ list is `devmap_query::model::CONTENT_BEARING_KEYS`:
 | `signature` | `skeleton` items | Declaration text. |
 | `value` | `literals` sites | The constant as the file writes it. |
 | `receiver` | `impact` `unresolved_namesakes.sites` | The expression an unresolved call was made on, as the file writes it (at most 64 characters, one line). |
-| `was` | `preview` symbols | On-disk declaration text being diffed against (caller-supplied `now` is not on-disk content). |
+| `was` | `preview` symbols | The on-disk declaration text prior to the candidate edit. |
 
 Receiver text is published only under `receiver`. No prose field (`walk_incomplete`,
 `coverage_gap`, `note`, `notes`) embeds it: the unresolved-call samples there name
 the callee only. A site in a secret path keeps `receiver` as `""` and carries
 `"withheld": "secret_path"`, like every other content key.
+
+Every object carrying a key from `CONTENT_BEARING_KEYS` also carries a local
+path key from `devmap_query::model::PATH_KEYS` (`file_path`, `path`,
+`source_file`, `file`) on the same object, so a host read gate can attribute
+and judge each item locally without traversing parent objects. `devmap --json
+status` publishes both `content_bearing_keys` and `path_keys` as additive v1
+fields so hosts stay synchronized across binary upgrades.
 
 Every other string is metadata: names, paths, reasons, and provenance. Match on
 the path, not the bare key name: `devmap_query::model::is_content_bearing_path`
@@ -245,7 +254,7 @@ text is added to the list in the same change; the contract test
 `rust/devmap-cli/tests/content_bearing_keys_are_published.rs` walks real
 `explore`, `impact`, `trace`, `affected`, `ask --evidence`, `search`,
 `skeleton`, `literals` and `preview` output and fails when file text shows up
-under any other key or without an attributable file path.
+under any other key or without a local path key on the same object.
 
 A file under a secret path is located but not read out. The content key stays
 and its value is empty, and a sibling `"withheld": "secret_path"` says that

@@ -30,7 +30,8 @@ pub(super) fn skeleton_symbol_tokens(item: &SkeletonSymbol) -> u32 {
         .as_deref()
         .or(item.signature_note.as_deref())
         .unwrap_or("");
-    let bytes = item.qualified_name.len() + item.kind.len() + body.len() + 24;
+    let bytes =
+        item.file_path.len() + item.qualified_name.len() + item.kind.len() + body.len() + 38;
     u32::try_from(bytes / BYTES_PER_TOKEN as usize)
         .unwrap_or(u32::MAX)
         .saturating_add(8)

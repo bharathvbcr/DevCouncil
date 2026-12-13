@@ -340,6 +340,8 @@ type Status struct {
 	ReaderReady           bool           `json:"reader_ready"`
 	QueryReady            bool           `json:"query_ready"`
 	CoverageGaps          map[string]any `json:"coverage_gaps,omitempty"`
+	ContentBearingKeys    []string       `json:"content_bearing_keys,omitempty"`
+	PathKeys              []string       `json:"path_keys,omitempty"`
 }
 
 // Symbol is one search hit.

@@ -3345,6 +3345,7 @@ impl<'a> StoreQueryEngine<'a> {
                         _ => (None, Some("not extracted".to_string())),
                     };
                     SkeletonSymbol {
+                        file_path: path.clone(),
                         qualified_name: sym.qualified_name.clone(),
                         kind: sym.kind.as_str().to_string(),
                         start_line,
@@ -4655,6 +4656,7 @@ impl<'a> StoreQueryEngine<'a> {
             for (qualified, now) in &new_by_name {
                 match old_by_name.get(qualified) {
                     None => symbols.push(PreviewSymbol {
+                        file_path: path.to_string(),
                         symbol_name: now.name.clone(),
                         qualified_name: now.qualified_name.clone(),
                         kind: now.kind.as_str().to_string(),
@@ -4703,6 +4705,7 @@ impl<'a> StoreQueryEngine<'a> {
                             },
                         };
                         symbols.push(PreviewSymbol {
+                            file_path: path.to_string(),
                             symbol_name: now.name.clone(),
                             qualified_name: now.qualified_name.clone(),
                             kind: now.kind.as_str().to_string(),
@@ -4723,6 +4726,7 @@ impl<'a> StoreQueryEngine<'a> {
                     continue;
                 }
                 symbols.push(PreviewSymbol {
+                    file_path: path.to_string(),
                     symbol_name: was.name.clone(),
                     qualified_name: was.qualified_name.clone(),
                     kind: was.kind.as_str().to_string(),
