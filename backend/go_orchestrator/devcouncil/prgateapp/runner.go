@@ -459,10 +459,10 @@ func (r *CLIAutoFixRunner) RunAutoFix(ctx context.Context, req AutoFixRequest) (
 		"--branch", headRef,
 		"--result-out", resultOut,
 	}
-	manviCmd := exec.CommandContext(runCtx, r.ManviBin, manviArgs...)
-	proc.ConfigureGroup(manviCmd)
-	manviCmd.WaitDelay = subprocessWaitDelay
-	manviCmd.Dir = workDir
+	cmd := exec.CommandContext(runCtx, r.ManviBin, manviArgs...)
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Dir = workDir
 	manviEnv := append(append([]string(nil), baseEnv...),
 		"GOTOOLCHAIN=local",
 		"WAYLODE_ALLOWED_PUSH_BRANCH="+headRef,
@@ -471,11 +471,11 @@ func (r *CLIAutoFixRunner) RunAutoFix(ctx context.Context, req AutoFixRequest) (
 	if strings.TrimSpace(req.BudgetEnvelope) != "" {
 		manviEnv = append(manviEnv, "WAYLODE_BUDGET_ENVELOPE="+strings.TrimSpace(req.BudgetEnvelope))
 	}
-	manviCmd.Env = manviEnv
+	cmd.Env = manviEnv
 	var stdout, stderr bytes.Buffer
-	manviCmd.Stdout = &stdout
-	manviCmd.Stderr = &stderr
-	manviErr, timedOut := proc.RunBounded(runCtx, manviCmd.Run)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	manviErr, timedOut := proc.RunBounded(runCtx, cmd.Run)
 
 	var res AutoFixResult
 	if rawRes, readErr := os.ReadFile(resultOut); readErr == nil {
@@ -523,12 +523,12 @@ func (r *CLIAutoFixRunner) RunAutoFix(ctx context.Context, req AutoFixRequest) (
 		if r.DCRedactBin != "" {
 			verifyArgs = append(verifyArgs, "--dcredact", r.DCRedactBin)
 		}
-		vCmd := exec.CommandContext(runCtx, r.DevCouncilBin, verifyArgs...)
-		proc.ConfigureGroup(vCmd)
-		vCmd.WaitDelay = subprocessWaitDelay
-		vCmd.Dir = workDir
-		vCmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
-		vErr, vTimedOut := proc.RunBounded(runCtx, vCmd.Run)
+		cmd := exec.CommandContext(runCtx, r.DevCouncilBin, verifyArgs...)
+		proc.ConfigureGroup(cmd)
+		cmd.WaitDelay = subprocessWaitDelay
+		cmd.Dir = workDir
+		cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+		vErr, vTimedOut := proc.RunBounded(runCtx, cmd.Run)
 		if vTimedOut {
 			return res, fmt.Errorf("autofix verification did not finish within %s", timeout)
 		}
