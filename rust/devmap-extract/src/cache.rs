@@ -1031,7 +1031,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// constructor parameter beside its class-scoped field ref. A v117 row carries
 /// none of the namespace facts, so the index would treat every PHP class as
 /// global. (Its branch did not bump; the merge takes 118.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "118";
+///
+/// v119 adds `module_docstring`: the first plain-text sentence of a file's
+/// module-level doc comment or docstring (`//!`/`/*!` in Rust, module
+/// docstring in Python, package comment in Go, leading JSDoc in TS/JS). A
+/// v118 payload omits the field, which `serde(default)` reads back as `None`,
+/// so reusing cached rows would mix partial docstring coverage across
+/// subsystems.
+/// (Its branch stamped 110; the merge takes 119.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "119";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -409,6 +409,36 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
             json!(string_list(sub, "handoff_paths", usize::MAX)),
         );
         entry.insert("role_files".into(), Value::Object(roles));
+        if let Some(counts) = sub.get("role_file_counts").and_then(Value::as_object) {
+            entry.insert("role_file_counts".into(), Value::Object(counts.clone()));
+        }
+        if let Some(layer) = sub.get("layer").and_then(Value::as_str) {
+            entry.insert("layer".into(), json!(layer));
+        }
+        if let Some(depth) = sub.get("topological_depth").and_then(Value::as_u64) {
+            entry.insert("topological_depth".into(), json!(depth));
+        }
+        if let Some(in_cycle) = sub.get("in_cycle").and_then(Value::as_bool) {
+            entry.insert("in_cycle".into(), json!(in_cycle));
+        }
+        if sub.get("upstream").is_some() {
+            entry.insert(
+                "upstream".into(),
+                json!(string_list(sub, "upstream", usize::MAX)),
+            );
+        }
+        if sub.get("downstream").is_some() {
+            entry.insert(
+                "downstream".into(),
+                json!(string_list(sub, "downstream", usize::MAX)),
+            );
+        }
+        if sub.get("key_exports").is_some() {
+            entry.insert(
+                "key_exports".into(),
+                json!(string_list(sub, "key_exports", ENTRY_CRITICAL_CAP)),
+            );
+        }
         subsystems.push(entry);
     }
 
@@ -443,7 +473,7 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
             let neighbors = s["neighbors"].as_array().map(Vec::len).unwrap_or(0);
             let handoffs = s["handoff_paths"].as_array().map(Vec::len).unwrap_or(0);
             let entries = s["entry_points"].as_array().map(Vec::len).unwrap_or(0);
-            json!({
+            let mut node = json!({
                 "id": s["id"],
                 "name": s["name"],
                 "area": s["area"],
@@ -453,7 +483,19 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
                 "lang": s["primary_language"],
                 "documentation": s["documentation"],
                 "entry": entries > 0,
-            })
+            });
+            if let Some(obj) = node.as_object_mut() {
+                if let Some(layer) = s.get("layer") {
+                    obj.insert("layer".into(), layer.clone());
+                }
+                if let Some(depth) = s.get("topological_depth") {
+                    obj.insert("topological_depth".into(), depth.clone());
+                }
+                if let Some(in_cycle) = s.get("in_cycle") {
+                    obj.insert("in_cycle".into(), in_cycle.clone());
+                }
+            }
+            node
         })
         .collect();
 

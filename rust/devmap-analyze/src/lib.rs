@@ -1,3 +1,4 @@
+pub mod architecture;
 pub mod clones;
 pub mod clustering;
 pub mod dead_clusters;
@@ -19,6 +20,10 @@ pub mod traversal;
 
 pub use scoping::*;
 
+pub use architecture::{
+    analyze_architecture, classify_file_role, condense_and_layer, ArchitectureSummary, LayerTier,
+    SubsystemArchitecture, KEY_EXPORTS_CAP, SUBSYSTEM_AREA_CAP,
+};
 pub use clones::{
     candidates_from_extractions, clone_coverage, clone_signatures_under, group_clones,
     path_is_under, CloneCandidate, CloneCoverage, CloneGroup, CloneKind, CloneMember, CloneSummary,
@@ -103,6 +108,11 @@ pub fn analyze_with_discovery(
     });
 
     let total_symbols = extractions.iter().map(|e| e.symbols.len()).sum();
+    let architecture = crate::architecture::analyze_architecture(
+        extractions,
+        &resolution.edges,
+        &detection.communities,
+    );
 
     AnalysisSummary {
         total_files: extractions.len(),
@@ -187,6 +197,7 @@ pub fn analyze_with_discovery(
             }
             scan
         },
+        architecture,
     }
 }
 

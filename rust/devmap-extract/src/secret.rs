@@ -87,8 +87,13 @@ pub fn withhold_secret_values(extraction: &mut Extraction) {
         ) || !(secret || dc_redact::contains_secret(&reference.name))
     });
     if secret {
+        extraction.module_docstring = None;
         for symbol in &mut extraction.symbols {
             symbol.docstring = None;
+        }
+    } else if let Some(doc) = &mut extraction.module_docstring {
+        if dc_redact::contains_secret(doc) {
+            *doc = dc_redact::redact_secrets(doc);
         }
     }
 }
@@ -114,6 +119,13 @@ pub fn withhold_secret_values_json(path: &str, payload: &mut serde_json::Value) 
                     *value = serde_json::Value::from(WITHHELD_LITERAL_VALUE);
                     changed = true;
                 }
+            }
+        }
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(doc) = obj.remove("module_docstring") {
+            if !doc.is_null() {
+                changed = true;
             }
         }
     }
@@ -154,7 +166,8 @@ mod tests {
         "hunter2",
     ];
 
-    const SOURCE: &str = r#"AWS_KEY = "AKIAIOSFODNN7EXAMPLQ"
+    const SOURCE: &str = r#""""Database credentials for prod; password is hunter2."""
+AWS_KEY = "AKIAIOSFODNN7EXAMPLQ"
 GH_TOKEN = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
 
 
@@ -190,6 +203,10 @@ def slack():
             for literal in &extraction.literals {
                 assert_eq!(literal.value, WITHHELD_LITERAL_VALUE, "{path}");
             }
+            assert_eq!(
+                extraction.module_docstring, None,
+                "{path}: module_docstring must be cleared on secret paths"
+            );
             assert!(extraction.symbols.iter().all(|s| s.docstring.is_none()));
             assert!(!extraction.references.iter().any(|reference| matches!(
                 reference.kind,
@@ -259,7 +276,7 @@ def slack():
         withhold_secret_values(&mut raw);
         let structured = serde_json::to_value(&raw).unwrap();
         let empty = serde_json::Value::Array(Vec::new());
-        for field in ["literals", "symbols", "references"] {
+        for field in ["literals", "symbols", "references", "module_docstring"] {
             assert_eq!(
                 json.get(field).unwrap_or(&empty),
                 structured.get(field).unwrap_or(&empty),

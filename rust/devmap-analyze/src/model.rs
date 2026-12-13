@@ -308,6 +308,14 @@ pub struct AnalysisSummary {
     /// this existed, which reads as "not computed" and is the truth about them.
     #[serde(default)]
     pub dead_clusters: crate::dead_clusters::DeadClusterScan,
+    /// Shared architectural classification (file roles, subsystem topological
+    /// layers, and cycle memberships) computed once per generation so
+    /// `repo_map.json`, `code_graph.json`, and preview payloads agree.
+    ///
+    /// `serde(default)` yields `computed: false` for generations written before
+    /// this pass existed.
+    #[serde(default)]
+    pub architecture: crate::architecture::ArchitectureSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

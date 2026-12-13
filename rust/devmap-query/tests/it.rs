@@ -52,6 +52,8 @@ mod ambiguous_impact_seeds;
 mod an_import_must_reach_the_defining_package;
 #[cfg(feature = "parse")]
 mod answers_agree_with_each_other;
+#[cfg(feature = "parse")]
+mod architecture_layers_and_grounded_summaries;
 mod artifacts_sidecar_adversarial;
 #[cfg(feature = "parse")]
 mod ask_evidence;
