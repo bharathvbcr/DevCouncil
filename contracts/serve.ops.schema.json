@@ -544,6 +544,11 @@
             "required": false
           }
         },
+        "allowed_push_branch": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "command": {
           "type": "string",
           "required": true
@@ -1739,6 +1744,11 @@
         },
         "budget_group": {
           "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "estimated_cost_nano": {
+          "type": "integer",
           "required": false,
           "omitempty": true
         },
@@ -5070,6 +5080,11 @@
         },
         "budget_envelope": {
           "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "estimated_cost_nano": {
+          "type": "integer",
           "required": false,
           "omitempty": true
         },
