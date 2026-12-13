@@ -55,7 +55,7 @@ func TestWorkbenchRefusesSignalsRecordBeforeSpawn(t *testing.T) {
 
 // TestWorkbenchMethodsMatchRustDispatcher prevents drift between Go's static
 // WorkbenchMethods() allowlist and Rust's workbench_request() dispatch table
-// (except the two intentionally excluded host-boundary methods).
+// (except the intentionally excluded host-boundary methods).
 func TestWorkbenchMethodsMatchRustDispatcher(t *testing.T) {
 	modPath := filepath.Join("..", "..", "..", "..", "rust", "dc-store", "src", "workbench", "mod.rs")
 	raw, err := os.ReadFile(modPath)
@@ -85,6 +85,12 @@ func TestWorkbenchMethodsMatchRustDispatcher(t *testing.T) {
 	excluded := map[string]bool{
 		"signals.record": true,
 		"store.vacuum":   true,
+		// Host-internal continuation receipts: the Go client calls them through
+		// RecordContinueReceipt/GetContinueReceipt (workbench_continue.go), never
+		// through the WorkbenchMethods allowlist exposed to serve clients
+		// (TestWorkbenchMethodsExcludeContinueReceipts).
+		"runs.continue_receipt.get": true,
+		"runs.continue_receipt.put": true,
 	}
 	var want []string
 	for method := range rustMethods {
