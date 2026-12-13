@@ -892,6 +892,87 @@
             "minimum": 1,
             "type": "integer"
           },
+          "min_bytes": {
+            "description": "Override the minimum byte-span threshold for oversized symbols.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_nodes": {
+            "description": "Override the minimum AST body_nodes threshold for oversized symbols.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_bloat"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "Restrict to one intelligence section. Omit for all three.",
+            "enum": [
+              "god_nodes",
+              "circular_imports",
+              "hotspots"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_intel"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "content": {
             "description": "Proposed full replacement content for that file.",
             "type": "string"
@@ -1476,6 +1557,50 @@
         "type": "object"
       },
       "name": "devmap_federate_impact"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "base_ref": {
+            "description": "Optional base commit or ref to diff against (defaults to the indexed generation's HEAD SHA).",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "limit": {
+            "default": 16,
+            "description": "Maximum symbol diagnostic entries returned per category.",
+            "maximum": 128,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target_a": {
+            "description": "First branch/revision name or worktree directory path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target_b": {
+            "description": "Second branch/revision name or worktree directory path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_a",
+          "target_b",
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_semantic_conflicts"
     }
   ]
 }

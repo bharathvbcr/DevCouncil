@@ -3861,6 +3861,7 @@ Routing:\n\
 - Reverse callers / blast radius -> `devmap_impact`\n\
 - Call path from->to -> `devmap_trace`\n\
 - Tests for a change -> `devmap_affected_tests`\n\
+- Dead code / duplicates -> `devmap_dead_symbols`, `devmap_clones`\n\
 - Index health -> `devmap_status`";
 
 const ALL_INSTRUCTIONS: &str = "\
@@ -3874,9 +3875,10 @@ Routing:\n\
 - Reverse callers / blast radius -> `devmap_impact` (one symbol), `devmap_neighbors` (batch callers/callees <=16), or `devmap_blast` (git diff or file:line)\n\
 - Outbound callees / paths -> `devmap_dependencies` (single-endpoint outbound) or `devmap_trace` (paths from->to)\n\
 - Tests / edits / blame -> `devmap_affected_tests`, `devmap_preview` (uncommitted edit), `devmap_suspects` (blamed commits)\n\
-- File & hygiene -> `devmap_skeleton` (signatures), `devmap_literals` (strings), `devmap_dead_symbols`, `devmap_clones`, `devmap_doc_drift`\n\
+- File & hygiene -> `devmap_skeleton` (signatures), `devmap_literals` (strings), `devmap_dead_symbols`, `devmap_clones`, `devmap_doc_drift`, `devmap_bloat` (oversized symbols, god files), `devmap_intel` (god nodes, import cycles, hotspots)\n\
 - API & graph -> `devmap_routes`, `devmap_api_impact`, `devmap_cypher`\n\
 - Multi-repo workspace -> `devmap_workspace_search`, `devmap_workspace_links`, `devmap_federate_impact`\n\
+- Branch/worktree overlap -> `devmap_semantic_conflicts` (hunk-scoped conflicts between two branches or worktrees)\n\
 - Index health -> `devmap_status`";
 
 /// Run one JSON-RPC method against the store.
@@ -7482,7 +7484,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 17, "expected 17 non-core tools");
+        assert_eq!(non_core.len(), 18, "expected 18 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)

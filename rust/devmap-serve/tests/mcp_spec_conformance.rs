@@ -617,6 +617,11 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
             ("devmap_blast", json!({"since": base})),
             ("devmap_routes", json!({})),
             ("devmap_api_impact", json!({"route": "/api/items"})),
+            // Compares two refs of the checkout against its shared base graph.
+            (
+                "devmap_semantic_conflicts",
+                json!({"target_a": base, "target_b": "HEAD"}),
+            ),
         ],
         None => Vec::new(),
     };
@@ -641,7 +646,11 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
             Some(git_store)
                 if matches!(
                     *tool,
-                    "devmap_suspects" | "devmap_blast" | "devmap_routes" | "devmap_api_impact"
+                    "devmap_suspects"
+                        | "devmap_blast"
+                        | "devmap_routes"
+                        | "devmap_api_impact"
+                        | "devmap_semantic_conflicts"
                 ) =>
             {
                 git_store

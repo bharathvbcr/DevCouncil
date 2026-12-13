@@ -392,6 +392,11 @@ async fn every_published_default_is_the_default_that_is_applied() {
             // proves the MCP wiring routes to them at all.
             "devmap_suspects" => json!({"symptom": "helper", "since": "HEAD~1"}),
             "devmap_blast" => json!({"since": "HEAD~1"}),
+            // Compares two refs against the store's recorded repository root,
+            // which this in-memory corpus has none of, so both arms refuse
+            // alike. The substantive run is the devmap-serve lib test
+            // `devmap_semantic_conflicts_tool_advertised_and_detects_branch_and_worktree_conflicts`.
+            "devmap_semantic_conflicts" => json!({"target_a": "HEAD", "target_b": "HEAD~1"}),
             // The route views scan the indexed tree, and this in-memory corpus
             // recorded none, so both arms of `routes`' `budget` default refuse
             // alike — the same plain statement as for the git-joined pair. The
