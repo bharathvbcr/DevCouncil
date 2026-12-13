@@ -22,16 +22,22 @@ import (
 // the run alive (the group kill reaches it; this bounds the reap).
 const subprocessWaitDelay = 5 * time.Second
 
-// RunRequest carries the validated PR parameters handed to a gate Runner.
+// RunRequest carries the validated PR or merge_group parameters handed to a
+// gate Runner.
 type RunRequest struct {
-	Owner        string
-	Repo         string
-	CloneURL     string
-	InstallToken string
-	BaseSHA      string
-	HeadSHA      string
-	PullNumber   int
-	Private      bool
+	EventType      string
+	Owner          string
+	Repo           string
+	CloneURL       string
+	InstallToken   string
+	BaseRef        string
+	BaseSHA        string
+	HeadSHA        string
+	PullNumber     int
+	Private        bool
+	Peers          []PeerPullRequest
+	PeersTruncated bool
+	MaxPeers       int
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -163,6 +169,29 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		return prgate.Report{}, err
 	}
 
+	// Fetch peer PR commit SHAs on demand BEFORE purging credentials so all
+	// subsequent patch-id and merge-tree evaluations run completely offline with
+	// zero credentials on disk or in the environment.
+	if peerSHAs := collectPeerFetchSHAs(req); len(peerSHAs) > 0 {
+		fetchArgs := append([]string{"fetch", "--no-tags", "--depth=1", "origin"}, peerSHAs...)
+		if _, err := gitRun(fetchEnv, fetchArgs...); err != nil {
+			// Batch fetch can fail if a single peer SHA belongs to a deleted fork;
+			// retry per peer so valid peers on origin are still fetched.
+			for _, peer := range req.Peers {
+				var shas []string
+				if gitrev.IsSHA40(peer.BaseSHA) && peer.BaseSHA != req.BaseSHA && peer.BaseSHA != req.HeadSHA {
+					shas = append(shas, peer.BaseSHA)
+				}
+				if gitrev.IsSHA40(peer.HeadSHA) && peer.HeadSHA != req.BaseSHA && peer.HeadSHA != req.HeadSHA {
+					shas = append(shas, peer.HeadSHA)
+				}
+				if len(shas) > 0 {
+					_, _ = gitRun(fetchEnv, append([]string{"fetch", "--no-tags", "--depth=1", "origin"}, shas...)...)
+				}
+			}
+		}
+	}
+
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
 	// askpass helper IMMEDIATELY after `git fetch` — before checking out
 	// untrusted tree data or invoking `devcouncil pr-gate`.
@@ -244,7 +273,35 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	if err := json.Unmarshal(reportBytes, &report); err != nil {
 		return prgate.Report{}, fmt.Errorf("decode pr-gate report: %w", err)
 	}
+
+	// Run stateless peer evaluation (patch-id dedup for pull_request; merge-tree
+	// conflicts and DevMap/diff file collisions for merge_group) using noAuthGitEnv.
+	evaluatePeersInRepo(runCtx, repoDir, noAuthGitEnv, r.DevMapBin, req, &report)
+
 	return report, nil
+}
+
+func collectPeerFetchSHAs(req RunRequest) []string {
+	if len(req.Peers) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{
+		req.BaseSHA: {},
+		req.HeadSHA: {},
+	}
+	var out []string
+	for _, peer := range req.Peers {
+		for _, sha := range []string{peer.BaseSHA, peer.HeadSHA} {
+			if !gitrev.IsSHA40(sha) {
+				continue
+			}
+			if _, ok := seen[sha]; !ok {
+				seen[sha] = struct{}{}
+				out = append(out, sha)
+			}
+		}
+	}
+	return out
 }
 
 // allowlistedSubprocessEnv constructs a minimal, strict allowlist environment
