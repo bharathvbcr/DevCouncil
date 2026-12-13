@@ -1888,10 +1888,12 @@ async fn mcp_dead_over_a_lane_drops_the_cluster_scan_when_the_delta_deletes_the_
         !structured(&after).to_string().contains("cyc_one"),
         "the deleted cycle is still listed: {after}"
     );
+    // Since #298 a dirty lane recomputes the cluster scan over the merged
+    // graph instead of dropping the base's scan with a reason, so the deleted
+    // cycle is answered as a completed pass that found none, not as missing.
+    assert_eq!(structured(&after)["dead_clusters"], json!([]), "{after}");
     assert!(
-        structured(&after)["dead_clusters_incomplete"]
-            .as_str()
-            .is_some_and(|r| r.contains("delta") && r.contains("cyc.py")),
+        structured(&after).get("dead_clusters_incomplete").is_none(),
         "{after}"
     );
     let _ = std::fs::remove_dir_all(&base);
