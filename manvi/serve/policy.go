@@ -419,69 +419,7 @@ func splitShellClauses(command string) [][]string {
 }
 
 func clauseInvokesRemotePRMutation(tokens []string) bool {
-	i := 0
-	for i < len(tokens) {
-		t := tokens[i]
-		if isEnvAssignment(t) {
-			i++
-			continue
-		}
-		base := commandBasename(t)
-		if base == "env" {
-			i++
-			for i < len(tokens) && (strings.HasPrefix(tokens[i], "-") || isEnvAssignment(tokens[i])) {
-				i++
-			}
-			continue
-		}
-		if base == "command" {
-			i++
-			for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
-				i++
-			}
-			continue
-		}
-		break
-	}
-	if i+2 >= len(tokens) {
-		return false
-	}
-	prog := commandBasename(tokens[i])
-	if prog != "gh" && prog != "gh.exe" {
-		return false
-	}
-	if tokens[i+1] != "pr" {
-		return false
-	}
-	sub := tokens[i+2]
-	return sub == "merge" || sub == "close"
-}
-
-func isEnvAssignment(token string) bool {
-	eq := strings.IndexByte(token, '=')
-	if eq <= 0 {
-		return false
-	}
-	for idx := 0; idx < eq; idx++ {
-		c := token[idx]
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if idx == 0 && !isLetter {
-			return false
-		}
-		if !isLetter && !isDigit {
-			return false
-		}
-	}
-	return true
-}
-
-func commandBasename(token string) string {
-	idx := strings.LastIndexAny(token, `/\`)
-	if idx >= 0 {
-		token = token[idx+1:]
-	}
-	return strings.ToLower(token)
+	return policy.ClauseInvokesRemotePRMutation(tokens)
 }
 
 // FileCheckParams is one file-write evaluation.

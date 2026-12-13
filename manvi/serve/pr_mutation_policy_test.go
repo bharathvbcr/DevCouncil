@@ -18,6 +18,23 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 		"command gh pr close 12",
 		"echo ok && gh pr merge 12",
 		"echo $(gh pr close 12)",
+		// gh api REST merge
+		"gh api -X PUT repos/acme/gitpulse/pulls/42/merge",
+		"gh api --method=PUT repos/{owner}/{repo}/pulls/42/merge -f merge_method=squash",
+		"gh api https://api.github.com/repos/acme/gitpulse/pulls/42/merge?commit_title=x",
+		"gh -R acme/gitpulse api repos/acme/gitpulse/pulls/42/merge",
+		// gh api REST close
+		"gh api -X PATCH repos/acme/gitpulse/pulls/7 -f state=closed",
+		"gh api --method PATCH repos/{owner}/{repo}/pulls/7 -F state=closed",
+		"gh api -X POST repos/acme/gitpulse/pulls/7 --input close.json",
+		"gh api repos/acme/gitpulse/pulls/7 --input=-",
+		// gh api GraphQL mutations & fail-closed payloads
+		`gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api graphql -F query='mutation { closePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api https://api.github.com/graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		"gh api graphql --input mutation.json",
+		"gh api graphql -F query=@mutation.graphql",
+		"echo $(gh api -X PUT repos/acme/gitpulse/pulls/42/merge)",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command: cmd,
@@ -43,6 +60,11 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndAllowsExplicitAllowlis
 		"gh pr review 7 --approve",
 		"gh pr checkout 7",
 		`echo "gh pr merge 1"`,
+		"gh api repos/acme/gitpulse/pulls/7",
+		"gh api -X GET repos/acme/gitpulse/pulls/7",
+		"gh api repos/acme/gitpulse/issues",
+		"gh api -X PATCH repos/acme/gitpulse/pulls/7 -f title=updated",
+		`gh api graphql -f query='query { viewer { login } }'`,
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command: cmd,
@@ -64,36 +86,40 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndAllowsExplicitAllowlis
 }
 
 func TestPostureDemoteUnitGuard(t *testing.T) {
-	denied := policy.Decision{
-		Action:   policy.Deny,
-		Severity: policy.Soft,
-		Rule:     policy.RuleCommandNotAllowed,
-		Target:   "gh pr merge 1",
-	}
-	got := PostureHost.demote(denied, "host")
-	if got.Action != policy.Deny || got.Demoted != "" {
-		t.Fatalf("PostureHost.demote demoted gh pr merge: %+v", got)
-	}
-
-	deniedClose := policy.Decision{
-		Action:   policy.Deny,
-		Severity: policy.Soft,
-		Rule:     policy.RuleCommandNotAllowed,
-		Target:   "gh pr close 2 --delete-branch",
-	}
-	gotClose := PostureHost.demote(deniedClose, "host")
-	if gotClose.Action != policy.Deny || gotClose.Demoted != "" {
-		t.Fatalf("PostureHost.demote demoted gh pr close: %+v", gotClose)
+	for _, target := range []string{
+		"gh pr merge 1",
+		"gh pr close 2 --delete-branch",
+		"gh api -X PUT repos/acme/gitpulse/pulls/1/merge",
+		"gh api --method=PUT /repos/{owner}/{repo}/pulls/1/merge",
+		"gh api -X PATCH repos/acme/gitpulse/pulls/2 -f state=closed",
+		"gh api /graphql --input payload.json",
+	} {
+		denied := policy.Decision{
+			Action:   policy.Deny,
+			Severity: policy.Soft,
+			Rule:     policy.RuleCommandNotAllowed,
+			Target:   target,
+		}
+		got := PostureHost.demote(denied, "host")
+		if got.Action != policy.Deny || got.Demoted != "" {
+			t.Fatalf("PostureHost.demote demoted %q: %+v", target, got)
+		}
 	}
 
-	deniedOther := policy.Decision{
-		Action:   policy.Deny,
-		Severity: policy.Soft,
-		Rule:     policy.RuleCommandNotAllowed,
-		Target:   "gh pr view 2",
-	}
-	gotOther := PostureHost.demote(deniedOther, "host")
-	if gotOther.Action != policy.Allow || gotOther.Demoted != "host" {
-		t.Fatalf("PostureHost.demote should still demote gh pr view: %+v", gotOther)
+	for _, target := range []string{
+		"gh pr view 2",
+		"gh api repos/acme/gitpulse/pulls/2",
+		`gh api graphql -f query='query { viewer { login } }'`,
+	} {
+		deniedOther := policy.Decision{
+			Action:   policy.Deny,
+			Severity: policy.Soft,
+			Rule:     policy.RuleCommandNotAllowed,
+			Target:   target,
+		}
+		gotOther := PostureHost.demote(deniedOther, "host")
+		if gotOther.Action != policy.Allow || gotOther.Demoted != "host" {
+			t.Fatalf("PostureHost.demote should still demote %q: %+v", target, gotOther)
+		}
 	}
 }
