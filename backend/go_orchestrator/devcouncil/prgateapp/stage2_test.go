@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -559,8 +560,22 @@ func TestStage2SidecarFailurePreservesStage1CheckRun(t *testing.T) {
 	}
 }
 
+func shortTestSocketPath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "dc-s-*")
+	if err != nil {
+		t.Fatalf("create short socket temp dir: %v", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("chmod short socket temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "s.sock")
+}
+
 func TestUnixSocketSidecarClientRoundTrip(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "manvi.sock")
+	sockPath := shortTestSocketPath(t)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix socket: %v", err)
@@ -813,7 +828,7 @@ func TestValidatePinnedBinaryPath(t *testing.T) {
 func TestUnixSocketSidecarClientRejectsForgedOrUntrustedSignature(t *testing.T) {
 	serveResult := func(t *testing.T, res SidecarReviewResult) string {
 		t.Helper()
-		sockPath := filepath.Join(t.TempDir(), "manvi.sock")
+		sockPath := shortTestSocketPath(t)
 		ln, err := net.Listen("unix", sockPath)
 		if err != nil {
 			t.Fatalf("listen unix socket: %v", err)
@@ -1031,4 +1046,61 @@ func TestStage2HardeningBehaviors(t *testing.T) {
 			t.Fatalf("expected entitlement_check_failed in summary, got: %s", finals[0].Output.Summary)
 		}
 	})
+}
+
+func TestStartEphemeralManviSidecarPinnedBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	binDir := t.TempDir()
+	checkoutDir := t.TempDir()
+	argsFile := filepath.Join(binDir, "args.txt")
+	fakeBin := filepath.Join(binDir, "fake-manvi")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+sock=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--listen" ]; then
+    sock="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+: > "$sock"
+sleep 30
+`, argsFile)
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake manvi binary: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sockPath, cleanup, err := startEphemeralManviSidecar(ctx, fakeBin, checkoutDir)
+	if err != nil {
+		t.Fatalf("startEphemeralManviSidecar failed: %v", err)
+	}
+	if _, err := os.Stat(sockPath); err != nil {
+		cleanup()
+		t.Fatalf("expected socket path %q to exist: %v", sockPath, err)
+	}
+	cleanup()
+	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected cleanup to remove socket dir, stat err=%v", err)
+	}
+
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read recorded args: %v", err)
+	}
+	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	wantPrefix := []string{"serve", "--posture", "host", "--listen", sockPath, "--idle-exit", "2m"}
+	if len(gotArgs) != len(wantPrefix) {
+		t.Fatalf("unexpected sidecar args: got %q, want %q", gotArgs, wantPrefix)
+	}
+	for i := range wantPrefix {
+		if gotArgs[i] != wantPrefix[i] {
+			t.Fatalf("arg[%d] = %q, want %q", i, gotArgs[i], wantPrefix[i])
+		}
+	}
 }

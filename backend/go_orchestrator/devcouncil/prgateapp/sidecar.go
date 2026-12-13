@@ -375,9 +375,13 @@ func startEphemeralManviSidecar(ctx context.Context, manviBin, checkoutPath stri
 		}
 	}
 
-	// #nosec G204 -- resolvedBin is a validated pinned executable strictly outside
-	// checkoutPath; arguments are fixed literals and a mode-0700 temp socket path.
-	cmd := exec.CommandContext(ctx, resolvedBin, "serve", "--posture", "host", "--listen", sockPath, "--idle-exit", "2m")
+	// Construct the context-bound Cmd with the static "manvi" name, then pin
+	// cmd.Path and cmd.Args[0] to the canonicalized, validated executable
+	// strictly outside checkoutPath (clearing any LookPath error from PATH).
+	cmd := exec.CommandContext(ctx, "manvi", "serve", "--posture", "host", "--listen", sockPath, "--idle-exit", "2m")
+	cmd.Path = resolvedBin
+	cmd.Args[0] = resolvedBin
+	cmd.Err = nil
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = sockDir
@@ -388,7 +392,9 @@ func startEphemeralManviSidecar(ctx context.Context, manviBin, checkoutPath stri
 	}
 
 	cleanup := func() {
-		if cmd.Process != nil {
+		if cmd.Cancel != nil {
+			_ = cmd.Cancel()
+		} else if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		_ = cmd.Wait()
