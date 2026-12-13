@@ -39,7 +39,7 @@
       "php": 1000
     },
     "accuracy/python": {
-      "python": 805
+      "python": 887
     },
     "accuracy/python-hatch": {
       "python": 666
@@ -67,7 +67,7 @@
     },
     "accuracy/svelte": {
       "svelte": 1000,
-      "typescript": 1000
+      "typescript": 857
     },
     "accuracy/svelte-scope": {
       "svelte": 1000,
