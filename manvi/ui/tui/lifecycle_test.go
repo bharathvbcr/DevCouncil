@@ -166,6 +166,18 @@ func (h *ctxHost) Submit(ctx context.Context, _, _ string) error {
 	return ctx.Err()
 }
 
+func (h *ctxHost) Command(ctx context.Context, _, _, _ string) error {
+	if h.ignoreCtx != nil {
+		<-h.ignoreCtx
+		return nil
+	}
+	<-ctx.Done()
+	h.cancelled.Store(true)
+	time.Sleep(50 * time.Millisecond)
+	h.persisted.Store(true)
+	return ctx.Err()
+}
+
 // Quitting with a turn running cancels it and waits for it, so what the turn
 // does on its way out (persisting its log) finishes before Run returns and
 // before the caller releases the session's lease.
@@ -184,6 +196,30 @@ func TestShutdownCancelsRunningTurnsAndWaitsForThem(t *testing.T) {
 	}
 	if !h.persisted.Load() {
 		t.Fatal("shutdown returned before the cancelled turn finished persisting")
+	}
+}
+
+// Quitting during a slash command cancels its turn context and drains well
+// before turnDrainTimeout.
+func TestShutdownCancelsRunningSlashCommandAndWaitsForIt(t *testing.T) {
+	h := &ctxHost{}
+	r := lifecycleRunner(t, 8, h)
+	r.runEffect(context.Background(), EffectCommand{SessionID: "S1", Name: "doctor"})
+	if len(r.Busy("")) != 1 {
+		t.Fatal("the slash command turn did not start")
+	}
+	start := time.Now()
+	if err := r.shutdownTurns(turnDrainTimeout); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("shutdown took %s, expected prompt drain well before %s", took, turnDrainTimeout)
+	}
+	if !h.cancelled.Load() {
+		t.Fatal("the slash command turn's context was never cancelled")
+	}
+	if !h.persisted.Load() {
+		t.Fatal("shutdown returned before the cancelled slash command finished")
 	}
 }
 
