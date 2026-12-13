@@ -129,9 +129,10 @@ pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnap
 pub use stacked::{
     base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
     legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,
-    refuse_legacy_base_store_ref, seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest,
-    FileRecord, GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport,
-    SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+    query_semantic_conflicts, refuse_legacy_base_store_ref,
+    seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest, FileRecord, GcBasesReport,
+    StackLease, StackedStatus, StackedStore, StackedSyncReport, SyncTarget,
+    DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
 };
 pub use workspace_index::{
     sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
@@ -139,7 +140,12 @@ pub use workspace_index::{
 };
 
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
-pub use overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
+pub use overlay::{
+    compare_dirty_bitmaps_with_csr, parse_old_side_ranges, resolve_hunk_touched_symbols,
+    CsrDigestLookup, OldLineRange, OldSideHunk, OverlayEdge, RoaringBitmap,
+    SemanticConflictsReport, SemanticSymbolLink, SemanticSymbolRef, WorktreeOverlay,
+    DEFAULT_SEMANTIC_CONFLICTS_LIMIT, MAX_SEMANTIC_CONFLICTS_LIMIT,
+};
 pub use params::{
     DEFAULT_EXPLORE_LIMIT, DEFAULT_MIN_CONFIDENCE, DEFAULT_TOKEN_BUDGET, DEFAULT_WALK_DEPTH,
     MAX_EXPLORE_LIMIT, MAX_LISTED_ALTERNATIVES, NEIGHBOR_FAN_OUT_MULTIPLIER, RUNG_LABELS,
