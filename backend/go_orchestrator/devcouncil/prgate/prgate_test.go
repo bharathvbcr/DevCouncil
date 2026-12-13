@@ -794,3 +794,279 @@ func TestEvaluateTestAttestationMatrixAndMarkdownPrivacy(t *testing.T) {
 		t.Fatalf("no affected tests without attestation = %+v", repNoTests)
 	}
 }
+
+// richBlastAttestation is a passing test attestation for richBlast's affected
+// tests: since #286 enforce mode needs one whenever blast names affected tests.
+func richBlastAttestation() *verify.TestAttestation {
+	att := cleanAttestation()
+	passed := att.Targets[0]
+	att.Targets = nil
+	for _, target := range []string{"pkg/a/core_test.go", "pkg/b/service_test.go"} {
+		entry := passed
+		entry.Target = target
+		att.Targets = append(att.Targets, entry)
+	}
+	return att
+}
+
+func richBlast() *devmap.Blast {
+	depth, reached := 3, 250
+	return &devmap.Blast{
+		Change:       testBase + ".." + testHead,
+		Complete:     false,
+		ChangedFiles: []devmap.BlastChangedFile{{Path: "pkg/a/core.go", Status: "modified"}},
+		Seeds: []devmap.BlastSeed{
+			{FilePath: "pkg/a/core.go", QualifiedName: "pkg/a/core.go::Compute", StartLine: 10, EndLine: 24, ChangedLines: 6, DeletionOnly: false},
+			{FilePath: "pkg/a/core.go", QualifiedName: "pkg/a/core.go::RemovedHelper", StartLine: 30, EndLine: 32, ChangedLines: 1, DeletionOnly: true},
+		},
+		Impacted: []devmap.BlastImpact{
+			{Distance: 2, FilePath: "pkg/c/api.go", QualifiedName: "pkg/c/api.go::Endpoint"},
+			{Distance: 1, FilePath: "pkg/b/service.go", QualifiedName: "pkg/b/service.go::Handle"},
+		},
+		Files: []devmap.BlastFile{
+			{Path: "pkg/b/service.go", Symbols: 3, NearestDistance: 1, Changed: false},
+			{Path: "pkg/a/core.go", Symbols: 2, NearestDistance: 0, Changed: true},
+		},
+		Modules: []devmap.BlastModule{
+			{Path: "pkg/b", Files: 1, Symbols: 3, NearestDistance: 1, Changed: false, TestSignal: "stale"},
+			{Path: "pkg/a", Files: 1, Symbols: 2, NearestDistance: 0, Changed: true, TestSignal: "changed"},
+			{Path: ".", Files: 1, Symbols: 1, NearestDistance: 2, Changed: false, TestSignal: "none"},
+		},
+		Tests: []devmap.BlastTest{
+			{Distance: 2, Path: "pkg/b/service_test.go"},
+			{Distance: 1, Path: "pkg/a/core_test.go"},
+		},
+		Owners: []devmap.BlastOwner{
+			{Name: "Alice Private", Email: "alice.private@corp.example"},
+			{Name: "Bob Private", Email: "bob.private@corp.example"},
+		},
+		Unattributed: []devmap.BlastUnattributed{},
+		Unavailable: []devmap.BlastUnavailable{
+			{Kind: "impact_incomplete", Depth: &depth, Reached: &reached},
+		},
+	}
+}
+
+func TestTieredBlastSummaryPathsModeDefault(t *testing.T) {
+	rng := cleanRange()
+	rng.ChangedFiles = []string{"pkg/a/core.go"}
+	rep := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rng, Blast: richBlast(), Attestation: richBlastAttestation(),
+	})
+	if rep.Outcome != OutcomeSuccess {
+		t.Fatalf("outcome = %q, want success (%+v)", rep.Outcome, rep)
+	}
+	if rep.Blast.Detail != BlastDetailPaths {
+		t.Fatalf("blast detail = %q, want paths", rep.Blast.Detail)
+	}
+	if len(rep.Blast.Seeds) != 0 || len(rep.Blast.ImpactedSymbols) != 0 {
+		t.Fatalf("paths mode must not populate symbols: seeds=%+v impacted=%+v", rep.Blast.Seeds, rep.Blast.ImpactedSymbols)
+	}
+	if rep.Blast.OwnerCount != 2 {
+		t.Fatalf("owner_count = %d, want 2", rep.Blast.OwnerCount)
+	}
+	// Verify deterministic sorting by nearest_distance then path.
+	if len(rep.Blast.ImpactedModules) != 3 ||
+		rep.Blast.ImpactedModules[0].Path != "pkg/a" || rep.Blast.ImpactedModules[0].TestSignal != "changed" ||
+		rep.Blast.ImpactedModules[1].Path != "pkg/b" || rep.Blast.ImpactedModules[1].TestSignal != "stale" ||
+		rep.Blast.ImpactedModules[2].Path != "." || rep.Blast.ImpactedModules[2].TestSignal != "none" {
+		t.Fatalf("unexpected modules ordering: %+v", rep.Blast.ImpactedModules)
+	}
+	if len(rep.Blast.ImpactedFiles) != 2 || rep.Blast.ImpactedFiles[0].Path != "pkg/a/core.go" || rep.Blast.ImpactedFiles[1].Path != "pkg/b/service.go" {
+		t.Fatalf("unexpected files ordering: %+v", rep.Blast.ImpactedFiles)
+	}
+	if len(rep.Blast.AffectedTestDetails) != 2 || rep.Blast.AffectedTestDetails[0].Path != "pkg/a/core_test.go" || rep.Blast.AffectedTestDetails[0].Distance != 1 {
+		t.Fatalf("unexpected test details: %+v", rep.Blast.AffectedTestDetails)
+	}
+
+	out, err := RenderScrubbed(context.Background(), rep, nil)
+	if err != nil {
+		t.Fatalf("RenderScrubbed error: %v", err)
+	}
+	// Markdown must render blast summary counts, module test_signal, files, test paths, and impact_incomplete notice.
+	for _, want := range []string{
+		"#### Blast Radius Summary",
+		"**Changed seeds:** 2 | **Impacted symbols:** 2 | **Affected tests:** 2",
+		"`blast_impact_incomplete`",
+		"| `pkg/a` | 1 | 2 | 0 | yes | `changed` |",
+		"| `pkg/b` | 1 | 3 | 1 | no | `stale` |",
+		"| `.` | 1 | 1 | 2 | no | `none` |",
+		"| `pkg/a/core.go` | 2 | 0 | yes |",
+		"| `pkg/a/core_test.go` | 1 |",
+	} {
+		if !strings.Contains(out.Markdown, want) {
+			t.Errorf("Markdown missing %q:\n%s", want, out.Markdown)
+		}
+	}
+	// Paths mode must NEVER emit symbol names or owner emails/names on any surface.
+	for _, forbidden := range []string{
+		"Compute",
+		"RemovedHelper",
+		"Handle",
+		"Endpoint",
+		"alice.private@corp.example",
+		"bob.private@corp.example",
+		"Alice Private",
+		"Bob Private",
+	} {
+		if strings.Contains(out.Markdown, forbidden) {
+			t.Errorf("Markdown leaked %q in paths mode:\n%s", forbidden, out.Markdown)
+		}
+		if strings.Contains(string(out.JSON), forbidden) {
+			t.Errorf("JSON leaked %q in paths mode:\n%s", forbidden, out.JSON)
+		}
+		if strings.Contains(string(out.SARIF), forbidden) {
+			t.Errorf("SARIF leaked %q in paths mode:\n%s", forbidden, out.SARIF)
+		}
+		if strings.Contains(strings.Join(out.Annotations, "\n"), forbidden) {
+			t.Errorf("Annotations leaked %q in paths mode", forbidden)
+		}
+	}
+}
+
+func TestTieredBlastSummarySymbolsModeOptInAndEscaping(t *testing.T) {
+	b := richBlast()
+	b.Seeds = append(b.Seeds, devmap.BlastSeed{
+		FilePath:      "pkg/a/core.go",
+		QualifiedName: "pkg/a/core.go::@victim`<script>`|::error::pwn\nline2",
+		StartLine:     40,
+		EndLine:       40,
+		ChangedLines:  9,
+		DeletionOnly:  false,
+	})
+	rng := cleanRange()
+	rng.ChangedFiles = []string{"pkg/a/core.go"}
+
+	rep := Evaluate(EvalInput{
+		Mode: "enforce", BlastDetail: BlastDetailSymbols,
+		BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rng, Blast: b, Attestation: richBlastAttestation(),
+	})
+	if rep.Outcome != OutcomeSuccess {
+		t.Fatalf("outcome = %q, want success", rep.Outcome)
+	}
+	if rep.Blast.Detail != BlastDetailSymbols || len(rep.Blast.Seeds) != 3 || len(rep.Blast.ImpactedSymbols) != 2 {
+		t.Fatalf("unexpected symbols blast: %+v", rep.Blast)
+	}
+	// Seeds sorted by ChangedLines desc: 9, 6, 1.
+	if rep.Blast.Seeds[0].ChangedLines != 9 || rep.Blast.Seeds[1].ChangedLines != 6 || !rep.Blast.Seeds[2].DeletionOnly {
+		t.Fatalf("unexpected seed ordering: %+v", rep.Blast.Seeds)
+	}
+	// Impacted symbols sorted by Distance asc: 1, 2.
+	if rep.Blast.ImpactedSymbols[0].Distance != 1 || rep.Blast.ImpactedSymbols[1].Distance != 2 {
+		t.Fatalf("unexpected impacted symbols ordering: %+v", rep.Blast.ImpactedSymbols)
+	}
+
+	out, err := RenderScrubbed(context.Background(), rep, nil)
+	if err != nil {
+		t.Fatalf("RenderScrubbed error: %v", err)
+	}
+	for _, want := range []string{
+		"##### Changed Seed Symbols",
+		"##### Impacted Symbols",
+		"`pkg/a/core.go\\x3a\\x3aCompute`",
+		"`pkg/a/core.go\\x3a\\x3aRemovedHelper`",
+		"| yes |",
+		"`pkg/b/service.go\\x3a\\x3aHandle`",
+		"`pkg/a/core.go\\x3a\\x3a@victim\\x60\\x3cscript\\x3e\\x60\\|\\x3a\\x3aerror\\x3a\\x3apwn\\x0aline2`",
+	} {
+		if !strings.Contains(out.Markdown, want) {
+			t.Errorf("Markdown missing %q:\n%s", want, out.Markdown)
+		}
+	}
+	for _, forbidden := range []string{"<script>", "::error::pwn", "alice.private@corp.example", "bob.private@corp.example"} {
+		if strings.Contains(out.Markdown, forbidden) {
+			t.Errorf("Markdown leaked unescaped/forbidden %q:\n%s", forbidden, out.Markdown)
+		}
+	}
+}
+
+func TestBlastWithholdsSecretPathsAndCapsLargePayloads(t *testing.T) {
+	b := &devmap.Blast{
+		Change:       testBase + ".." + testHead,
+		Complete:     true,
+		ChangedFiles: []devmap.BlastChangedFile{{Path: ".env.production", Status: "modified"}},
+		Seeds: []devmap.BlastSeed{
+			{FilePath: ".env.production", QualifiedName: ".env.production::SECRET_KEY", StartLine: 1, EndLine: 2, ChangedLines: 1},
+		},
+		Impacted: []devmap.BlastImpact{
+			{Distance: 1, FilePath: "secrets/prod.pem", QualifiedName: "secrets/prod.pem::CERT"},
+		},
+		Files: []devmap.BlastFile{
+			{Path: ".env.production", Symbols: 1, NearestDistance: 0, Changed: true},
+		},
+		Modules: []devmap.BlastModule{
+			{Path: "secrets/prod.key", Files: 1, Symbols: 1, NearestDistance: 1, Changed: false, TestSignal: "none"},
+		},
+		Tests: []devmap.BlastTest{
+			{Distance: 1, Path: ".env.test"},
+		},
+		Owners:       []devmap.BlastOwner{{Name: "Sec", Email: "sec@corp.example"}},
+		Unattributed: []devmap.BlastUnattributed{},
+		Unavailable:  []devmap.BlastUnavailable{},
+	}
+	rng := cleanRange()
+	rng.ChangedFiles = []string{".env.production"}
+	rep := Evaluate(EvalInput{
+		Mode: "enforce", BlastDetail: BlastDetailSymbols,
+		BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rng, Blast: b,
+	})
+	out, err := RenderScrubbed(context.Background(), rep, nil)
+	if err != nil {
+		t.Fatalf("RenderScrubbed error: %v", err)
+	}
+	for _, secret := range []string{".env.production", "secrets/prod.pem", "secrets/prod.key", ".env.test", "SECRET_KEY", "CERT", "sec@corp.example"} {
+		if strings.Contains(out.Markdown, secret) || strings.Contains(string(out.JSON), secret) {
+			t.Errorf("leaked secret path/symbol/email %q\nMD:\n%s\nJSON:\n%s", secret, out.Markdown, out.JSON)
+		}
+	}
+
+	// Large payload caps and determinism check.
+	big := cleanBlast()
+	for i := 0; i < 60; i++ {
+		big.Modules = append(big.Modules, devmap.BlastModule{
+			Path: fmt.Sprintf("pkg/mod_%03d", i), Files: 2, Symbols: 5, NearestDistance: i % 3, TestSignal: "stale",
+		})
+		big.Files = append(big.Files, devmap.BlastFile{
+			Path: fmt.Sprintf("pkg/mod_%03d/file_%03d.go", i, i), Symbols: 5, NearestDistance: i % 3,
+		})
+		big.Tests = append(big.Tests, devmap.BlastTest{
+			Path: fmt.Sprintf("pkg/mod_%03d/file_%03d_test.go", i, i), Distance: i % 3,
+		})
+		big.Seeds = append(big.Seeds, devmap.BlastSeed{
+			FilePath: "pkg/a.go", QualifiedName: fmt.Sprintf("pkg/a.go::Seed%03d", i), StartLine: i + 1, EndLine: i + 2, ChangedLines: 1,
+		})
+		big.Impacted = append(big.Impacted, devmap.BlastImpact{
+			FilePath: "pkg/b.go", QualifiedName: fmt.Sprintf("pkg/b.go::Caller%03d", i), Distance: 1,
+		})
+	}
+	in := EvalInput{
+		Mode: "enforce", BlastDetail: BlastDetailSymbols,
+		BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: big,
+	}
+	r1 := Evaluate(in)
+	r2 := Evaluate(in)
+	if len(r1.Blast.ImpactedModules) != MaxBlastModules || len(r1.Blast.ImpactedFiles) != MaxBlastFiles ||
+		len(r1.Blast.AffectedTestDetails) != MaxBlastTests || len(r1.Blast.Seeds) != MaxBlastSymbols ||
+		len(r1.Blast.ImpactedSymbols) != MaxBlastSymbols {
+		t.Fatalf("caps not enforced: mods=%d files=%d tests=%d seeds=%d syms=%d",
+			len(r1.Blast.ImpactedModules), len(r1.Blast.ImpactedFiles), len(r1.Blast.AffectedTestDetails),
+			len(r1.Blast.Seeds), len(r1.Blast.ImpactedSymbols))
+	}
+	m1, m2 := RenderMarkdown(r1), RenderMarkdown(r2)
+	if m1 != m2 {
+		t.Fatal("RenderMarkdown with large blast is not deterministic")
+	}
+	if len(m1) >= 65536 {
+		t.Fatalf("Markdown length %d >= 65536", len(m1))
+	}
+
+	// Invalid BlastDetail must fail closed.
+	badRep := Evaluate(EvalInput{Mode: "enforce", BlastDetail: "invalid_tier", BaseSHA: testBase, HeadSHA: testHead})
+	if badRep.Outcome != OutcomeError || badRep.ExitCode != ExitError || badRep.ErrorCode != "invalid_blast_detail" {
+		t.Fatalf("invalid blast detail yielded %+v", badRep)
+	}
+}

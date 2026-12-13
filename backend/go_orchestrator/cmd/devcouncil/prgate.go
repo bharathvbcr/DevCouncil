@@ -36,6 +36,7 @@ func runPRGate(args []string) int {
 		console.Errorf(`Usage:
   devcouncil pr-gate --base SHA [--head SHA] [--repo DIR | --project-root DIR]
                      [--mode enforce|advisory|off]
+                     [--blast-detail paths|symbols]
                      [--devmap BIN] [--dcverify BIN] [--dcredact BIN]
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
@@ -76,12 +77,14 @@ Exit codes:
 		reviewRecordOut     string
 		signingKeyID        string
 		testAttestationPath string
+		blastDetailFlag     string
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
 	fs.StringVar(&repoFlag, "repo", "", "repository root directory")
 	fs.StringVar(&projectRootFlag, "project-root", "", "alias for --repo")
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off (never read from PR tree)")
+	fs.StringVar(&blastDetailFlag, "blast-detail", prgate.BlastDetailPaths, "blast summary disclosure tier: paths (default) or symbols (never read from PR tree)")
 	fs.StringVar(&devmapFlag, "devmap", "", "devmap binary path (must be outside repository)")
 	fs.StringVar(&dcverifyFlag, "dcverify", "", "dcverify binary path (must be outside repository)")
 	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path for egress scrubbing (must be outside repository)")
@@ -115,6 +118,12 @@ Exit codes:
 	}
 
 	mode, err := verify.NormalizeRangeMode(modeFlag)
+	if err != nil {
+		console.Errorf("pr-gate: %v\n", err)
+		return prgate.ExitUsage
+	}
+
+	blastDetail, err := prgate.NormalizeBlastDetail(blastDetailFlag)
 	if err != nil {
 		console.Errorf("pr-gate: %v\n", err)
 		return prgate.ExitUsage
@@ -175,9 +184,10 @@ Exit codes:
 	// and never post a commit status.
 	if mode == "off" {
 		rep := prgate.Evaluate(prgate.EvalInput{
-			Mode:    "off",
-			BaseSHA: baseFlag,
-			HeadSHA: headFlag,
+			Mode:        "off",
+			BlastDetail: blastDetail,
+			BaseSHA:     baseFlag,
+			HeadSHA:     headFlag,
 		})
 		if err := emitPRGateOutputs(ctx, rep, nil, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
 			console.Errorf("pr-gate: %v\n", err)
@@ -352,6 +362,7 @@ Exit codes:
 		ShapeCheckErr:  shapeCheckErr,
 		Attestation:    attestation,
 		AttestationErr: attestationErr,
+		BlastDetail:    blastDetail,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

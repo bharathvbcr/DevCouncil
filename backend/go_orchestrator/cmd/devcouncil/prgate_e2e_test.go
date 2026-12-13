@@ -1085,3 +1085,68 @@ func TestPRGateE2ETestAttestationFlag(t *testing.T) {
 		t.Fatalf("failing attestation: exit=%d rep=%+v", code, rep)
 	}
 }
+
+func TestPRGateE2EBlastDetailFlag(t *testing.T) {
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	devmapBin := makeFakeDevmapForPRGate(t, base, head)
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+	outDir := t.TempDir()
+	mdSymbolsPath := filepath.Join(outDir, "pr-gate-symbols.md")
+	// Since #286 an enforce run whose blast names affected tests needs a
+	// passing attestation bound to head.
+	logSHA, _, _ := verify.HashTestLogs("output", "")
+	attPath := writeTestAttestationForPRGate(t, t.TempDir(), head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
+
+	// 1. --blast-detail=symbols includes escaped seed symbols in Markdown.
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--blast-detail", "symbols",
+		"--devmap", devmapBin,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+		"--markdown-out", mdSymbolsPath,
+		"--test-attestation", attPath,
+	})
+	restoreErr()
+	restoreOut()
+	if code != prgate.ExitPass {
+		t.Fatalf("symbols mode exit=%d want 0\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
+	}
+	md := mustReadFile(t, mdSymbolsPath)
+	if !strings.Contains(md, "##### Changed Seed Symbols") || !strings.Contains(md, "`app.go\\x3a\\x3aRun`") {
+		t.Fatalf("symbols mode markdown missing seed symbol:\n%s", md)
+	}
+
+	// 2. Invalid --blast-detail returns ExitUsage (64).
+	_, restoreOut2 := swapStdout(t)
+	_, restoreErr2 := swapStderr(t)
+	badCode := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--blast-detail", "bogus",
+	})
+	restoreErr2()
+	restoreOut2()
+	if badCode != prgate.ExitUsage {
+		t.Fatalf("invalid --blast-detail exit=%d want %d", badCode, prgate.ExitUsage)
+	}
+}

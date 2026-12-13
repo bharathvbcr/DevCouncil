@@ -37,9 +37,16 @@ type Blast struct {
 	Seeds []BlastSeed
 	// Impacted is the inbound walk's reach, distance 1 being a direct caller.
 	Impacted []BlastImpact
+	// Files is the walk's reach rolled up per file.
+	Files []BlastFile
+	// Modules is the walk's reach rolled up per directory, with test_signal.
+	Modules []BlastModule
 	// Tests are paths only. A path may be a file under tests/ or a source file
 	// that holds #[cfg(test)] code; it does not name test symbols.
 	Tests []BlastTest
+	// Owners are recent authors of the changed paths (name and email).
+	// Callers emitting to external/untrusted surfaces must never forward raw emails.
+	Owners []BlastOwner
 	// Unattributed are changed lines that landed in no symbol, each with the
 	// producer's reason. A change to a module constant lives here, and has no
 	// inbound edges to walk.
@@ -62,6 +69,8 @@ type BlastSeed struct {
 	QualifiedName string `json:"qualified_name"`
 	StartLine     int    `json:"start_line"`
 	EndLine       int    `json:"end_line"`
+	ChangedLines  int    `json:"changed_lines"`
+	DeletionOnly  bool   `json:"deletion_only"`
 }
 
 // BlastImpact is one symbol the walk reached.
@@ -69,6 +78,30 @@ type BlastImpact struct {
 	Distance      int    `json:"distance"`
 	FilePath      string `json:"file_path"`
 	QualifiedName string `json:"qualified_name"`
+}
+
+// BlastFile is one file the walk reached, rolled up from its symbols.
+type BlastFile struct {
+	Path            string `json:"path"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+}
+
+// BlastModule is one directory the walk reached, rolled up from its files.
+type BlastModule struct {
+	Path            string `json:"path"`
+	Files           int    `json:"files"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+	TestSignal      string `json:"test_signal"`
+}
+
+// BlastOwner is a recent author of a changed path.
+type BlastOwner struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
 }
 
 // BlastTest is one test-bearing file the walk reached.
@@ -131,7 +164,10 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		} `json:"changed_files"`
 		Seeds        *[]BlastSeed   `json:"seeds"`
 		Impacted     *[]BlastImpact `json:"impacted"`
+		Files        []BlastFile    `json:"files"`
+		Modules      []BlastModule  `json:"modules"`
 		Tests        *[]BlastTest   `json:"tests"`
+		Owners       []BlastOwner   `json:"owners"`
 		Unattributed *[]struct {
 			Path   string `json:"path"`
 			Reason *struct {
@@ -162,7 +198,16 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		return nil, fmt.Errorf("devmap blast lacks required field(s) %s; its completeness cannot be qualified", strings.Join(missing, ", "))
 	}
 
-	b := &Blast{Change: *w.Change, Complete: *w.Complete, Seeds: *w.Seeds, Impacted: *w.Impacted, Tests: *w.Tests}
+	b := &Blast{
+		Change:   *w.Change,
+		Complete: *w.Complete,
+		Seeds:    *w.Seeds,
+		Impacted: *w.Impacted,
+		Files:    w.Files,
+		Modules:  w.Modules,
+		Tests:    *w.Tests,
+		Owners:   w.Owners,
+	}
 	for i, f := range *w.ChangedFiles {
 		if err := checkRepoPath(f.Path); err != nil {
 			return nil, fmt.Errorf("devmap blast changed_files[%d]: %w", i, err)
@@ -173,8 +218,23 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		b.ChangedFiles = append(b.ChangedFiles, BlastChangedFile{Path: f.Path, Status: f.Status.Kind, RenamedFrom: f.RenamedFrom})
 	}
 	for i, s := range b.Seeds {
-		if err := checkRepoPath(s.FilePath); err != nil || s.QualifiedName == "" {
+		if err := checkRepoPath(s.FilePath); err != nil || s.QualifiedName == "" || s.ChangedLines < 0 {
 			return nil, fmt.Errorf("devmap blast seeds[%d] is not an identified symbol: %+v", i, s)
+		}
+	}
+	for i, im := range b.Impacted {
+		if err := checkRepoPath(im.FilePath); err != nil || im.QualifiedName == "" || im.Distance < 0 {
+			return nil, fmt.Errorf("devmap blast impacted[%d] is not an identified symbol: %+v", i, im)
+		}
+	}
+	for i, f := range b.Files {
+		if err := checkRepoPath(f.Path); err != nil || f.Symbols < 0 || f.NearestDistance < 0 {
+			return nil, fmt.Errorf("devmap blast files[%d] is not a usable repository path: %+v", i, f)
+		}
+	}
+	for i, m := range b.Modules {
+		if err := checkModulePath(m.Path); err != nil || m.Files < 0 || m.Symbols < 0 || m.NearestDistance < 0 {
+			return nil, fmt.Errorf("devmap blast modules[%d] is not a usable module path: %+v", i, m)
 		}
 	}
 	for i, t := range b.Tests {
@@ -227,6 +287,16 @@ func checkRepoPath(p string) error {
 		}
 	}
 	return nil
+}
+
+// checkModulePath validates a module directory path emitted by devmap blast.
+// Root-level files roll up into "." (the repository root); every other module
+// must satisfy checkRepoPath.
+func checkModulePath(p string) error {
+	if p == "." {
+		return nil
+	}
+	return checkRepoPath(p)
 }
 
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)

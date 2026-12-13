@@ -90,6 +90,11 @@ func Evaluate(in EvalInput) Report {
 		return errorReport(in, "invalid_mode", "devcouncil pr-gate: invalid gate mode")
 	}
 
+	blastDetail, detailErr := NormalizeBlastDetail(in.BlastDetail)
+	if detailErr != nil {
+		return errorReport(in, "invalid_blast_detail", "devcouncil pr-gate: invalid blast detail level")
+	}
+
 	if mode == "off" {
 		return Report{
 			Schema:          SchemaVersion,
@@ -104,7 +109,7 @@ func Evaluate(in EvalInput) Report {
 			GatesRun:        []string{},
 			Coverage:        CoverageSummary{Measured: false, Status: "not measured"},
 			TestAttestation: TestAttestationSummary{FailedTests: []string{}, MissingTests: []string{}},
-			Blast:           BlastQualification{AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
+			Blast:           BlastQualification{Detail: blastDetail, AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
 			Findings:        []FindingItem{},
 			StubAllowed:     []StubAllowedItem{},
 			Degraded:        []DegradedItem{},
@@ -118,7 +123,7 @@ func Evaluate(in EvalInput) Report {
 		return errorReport(in, "checkout_head_mismatch", "devcouncil pr-gate: checked-out HEAD does not match PR head SHA")
 	}
 
-	blastQ := QualifyBlast(in.Blast, in.BlastErr, in.HeadSHA)
+	blastQ := QualifyBlastWithDetail(in.Blast, in.BlastErr, in.HeadSHA, blastDetail)
 
 	findings := make([]FindingItem, 0, len(in.Range.Gaps))
 	stubAllowed := make([]StubAllowedItem, 0, in.Range.StubAllowedCount)
