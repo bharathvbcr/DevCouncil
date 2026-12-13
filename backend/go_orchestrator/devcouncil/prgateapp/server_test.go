@@ -26,18 +26,26 @@ import (
 const (
 	testBaseSHA   = "1111111111111111111111111111111111111111"
 	testHeadSHA   = "2222222222222222222222222222222222222222"
+	testNextSHA   = "3333333333333333333333333333333333333333"
+	testThirdSHA  = "4444444444444444444444444444444444444444"
+	testAppID     = int64(987654)
 	testSecret    = "whsec_test_super_secret_key_12345"
 	testAppSecret = "test-pr-gate-app-secret-0123456789"
 )
 
 type fakeGitHub struct {
-	mu            sync.Mutex
-	tokenCalls    int
-	createCalls   []CheckRunRequest
-	updateCalls   []CheckRunRequest
-	tokenToReturn string
-	tokenErr      error
-	checkErr      error
+	mu             sync.Mutex
+	tokenCalls     int
+	createCalls    []CheckRunRequest
+	updateCalls    []CheckRunRequest
+	listRefCalls   []string
+	checkRunsByRef map[string][]CheckRunRecord
+	listCheckErr   error
+	commentsByPR   map[int][]IssueComment
+	listCommentErr error
+	tokenToReturn  string
+	tokenErr       error
+	checkErr       error
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
@@ -71,6 +79,25 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	}
 	f.updateCalls = append(f.updateCalls, req)
 	return &CheckRunResponse{ID: id}, nil
+}
+
+func (f *fakeGitHub) ListCheckRunsForRef(_ context.Context, _, _, _, ref, _ string) ([]CheckRunRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listRefCalls = append(f.listRefCalls, ref)
+	if f.listCheckErr != nil {
+		return nil, f.listCheckErr
+	}
+	return append([]CheckRunRecord(nil), f.checkRunsByRef[ref]...), nil
+}
+
+func (f *fakeGitHub) ListIssueComments(_ context.Context, _, _, _ string, pullNumber int) ([]IssueComment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listCommentErr != nil {
+		return nil, f.listCommentErr
+	}
+	return append([]IssueComment(nil), f.commentsByPR[pullNumber]...), nil
 }
 
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
@@ -776,5 +803,477 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	}
 	if created.ID != 55501 || updated.ID != 55501 || gotCreate.Status != "in_progress" || gotUpdate.Conclusion != "success" {
 		t.Fatalf("unexpected check run exchange: created=%+v updated=%+v create=%+v update=%+v", created, updated, gotCreate, gotUpdate)
+	}
+}
+
+func makeSyncPayload(t *testing.T, prNum int, beforeSHA, headSHA string) []byte {
+	t.Helper()
+	ev := PullRequestEvent{
+		Action: "synchronize",
+		Number: prNum,
+		Before: beforeSHA,
+		After:  headSHA,
+		PullRequest: PullRequestBody{
+			Number: prNum,
+			State:  "open",
+			Base:   GitCommitRef{SHA: testBaseSHA},
+			Head:   GitCommitRef{SHA: headSHA},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner: AccountOwner{
+				ID:    1001,
+				Login: "acme",
+				Type:  "Organization",
+			},
+		},
+		Installation: InstallationRef{ID: 777},
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal sync payload: %v", err)
+	}
+	return b
+}
+
+func TestSynchronizeRecoversLastReviewedSHAFromTrustedCheckRun(t *testing.T) {
+	marker, ok := prgate.FormatStateMarker(prgate.StateMarker{
+		Version:         1,
+		LastReviewedSHA: testHeadSHA,
+		MergeBaseSHA:    testBaseSHA,
+	})
+	if !ok {
+		t.Fatal("FormatStateMarker failed")
+	}
+
+	gh := &fakeGitHub{
+		checkRunsByRef: map[string][]CheckRunRecord{
+			testHeadSHA: {
+				// Untrusted app must be ignored even if it forges the marker.
+				{
+					ID:         1,
+					Name:       CheckRunName,
+					HeadSHA:    testHeadSHA,
+					Status:     "completed",
+					Conclusion: "success",
+					App:        CheckRunApp{ID: 111111},
+					Output:     CheckRunOutput{Summary: prgate.StickyMarker + "\n" + marker},
+				},
+				// Incomplete run from our app must be ignored.
+				{
+					ID:         2,
+					Name:       CheckRunName,
+					HeadSHA:    testHeadSHA,
+					Status:     "in_progress",
+					Conclusion: "",
+					App:        CheckRunApp{ID: testAppID},
+					Output:     CheckRunOutput{Summary: prgate.StickyMarker + "\n" + marker},
+				},
+				// Degraded/failed run from our app must be ignored.
+				{
+					ID:         3,
+					Name:       CheckRunName,
+					HeadSHA:    testHeadSHA,
+					Status:     "completed",
+					Conclusion: "failure",
+					App:        CheckRunApp{ID: testAppID},
+					Output:     CheckRunOutput{Summary: prgate.StickyMarker + "\n" + marker},
+				},
+				// Valid completed passing run from our app.
+				{
+					ID:         4,
+					Name:       CheckRunName,
+					HeadSHA:    testHeadSHA,
+					Status:     "completed",
+					Conclusion: "success",
+					App:        CheckRunApp{ID: testAppID},
+					Output:     CheckRunOutput{Summary: prgate.StickyMarker + "\n" + marker},
+				},
+			},
+		},
+	}
+	rep := passingReport()
+	rep.HeadSHA = testNextSHA
+	rep.MergeBaseSHA = testBaseSHA
+	runner := &fakeRunner{report: rep}
+	srv := NewServer(ServerConfig{
+		AppID:         testAppID,
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+	})
+	defer srv.Shutdown(context.Background())
+
+	body := makeSyncPayload(t, 42, testHeadSHA, testNextSHA)
+	sig := ComputeWebhookSignature(testSecret, body)
+	rec := postWebhook(srv.Handler(), body, sig, "sync-recover-1", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	waitIdle(t, srv)
+
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected 1 runner call, got %d", len(runner.calls))
+	}
+	if runner.calls[0].LastReviewedSHA != testHeadSHA {
+		t.Fatalf("expected LastReviewedSHA=%s, got %q", testHeadSHA, runner.calls[0].LastReviewedSHA)
+	}
+	finals := gh.finalCheckRuns()
+	if len(finals) != 1 {
+		t.Fatalf("expected 1 final check run, got %d", len(finals))
+	}
+	if m, ok := ParseCheckRunExternalID(finals[0].ExternalID); !ok || m.LastReviewedSHA != testNextSHA || m.MergeBaseSHA != testBaseSHA {
+		t.Fatalf("expected final check run ExternalID to carry next SHA, got %q", finals[0].ExternalID)
+	}
+	if m, ok := prgate.ParseStateMarker(finals[0].Output.Summary); !ok || m.LastReviewedSHA != testNextSHA {
+		t.Fatalf("expected final check run summary to carry state marker, got:\n%s", finals[0].Output.Summary)
+	}
+}
+
+func TestSynchronizeIgnoresUntrustedCheckRunsAndUserCommentsAndFallsBackCleanly(t *testing.T) {
+	marker, _ := prgate.FormatStateMarker(prgate.StateMarker{
+		Version:         1,
+		LastReviewedSHA: testHeadSHA,
+		MergeBaseSHA:    testBaseSHA,
+	})
+
+	cases := []struct {
+		name             string
+		checkRuns        []CheckRunRecord
+		listCheckErr     error
+		comments         []IssueComment
+		wantLastReviewed string
+	}{
+		{
+			name: "other_app_check_run_ignored_and_user_comment_ignored",
+			checkRuns: []CheckRunRecord{{
+				ID:         10,
+				Name:       CheckRunName,
+				HeadSHA:    testHeadSHA,
+				Status:     "completed",
+				Conclusion: "success",
+				App:        CheckRunApp{ID: 555555},
+				Output:     CheckRunOutput{Summary: prgate.StickyMarker + "\n" + marker},
+			}},
+			comments: []IssueComment{{
+				ID:   99,
+				User: IssueCommentUser{Login: "attacker", Type: "User"},
+				Body: prgate.StickyMarker + "\n" + marker,
+			}},
+			wantLastReviewed: "",
+		},
+		{
+			name: "bot_sticky_comment_fallback_when_before_has_no_check_run",
+			comments: []IssueComment{
+				{
+					ID:   100,
+					User: IssueCommentUser{Login: "devcouncil[bot]", Type: "Bot"},
+					Body: prgate.StickyMarker + "\n" + marker,
+				},
+				{
+					ID:   101,
+					User: IssueCommentUser{Login: "attacker", Type: "User"},
+					Body: prgate.StickyMarker + "\n<!-- devcouncil:pr-gate:state {\"v\":1,\"last_reviewed_sha\":\"" + testThirdSHA + "\"} -->",
+				},
+			},
+			wantLastReviewed: testHeadSHA,
+		},
+		{
+			name:             "github_read_error_falls_back_to_full_diff",
+			listCheckErr:     errors.New("github 502"),
+			wantLastReviewed: "",
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &fakeGitHub{
+				checkRunsByRef: map[string][]CheckRunRecord{testHeadSHA: tc.checkRuns},
+				listCheckErr:   tc.listCheckErr,
+				commentsByPR:   map[int][]IssueComment{42: tc.comments},
+			}
+			rep := passingReport()
+			rep.HeadSHA = testNextSHA
+			runner := &fakeRunner{report: rep}
+			srv := NewServer(ServerConfig{
+				AppID:         testAppID,
+				WebhookSecret: testSecret,
+				GitHub:        gh,
+				Runner:        runner,
+			})
+			defer srv.Shutdown(context.Background())
+
+			body := makeSyncPayload(t, 42, testHeadSHA, testNextSHA)
+			sig := ComputeWebhookSignature(testSecret, body)
+			rec := postWebhook(srv.Handler(), body, sig, "sync-fb-"+string(rune('a'+i)), "pull_request")
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("expected 202, got %d", rec.Code)
+			}
+			waitIdle(t, srv)
+			if len(runner.calls) != 1 {
+				t.Fatalf("expected 1 runner call, got %d", len(runner.calls))
+			}
+			if runner.calls[0].LastReviewedSHA != tc.wantLastReviewed {
+				t.Fatalf("LastReviewedSHA = %q, want %q", runner.calls[0].LastReviewedSHA, tc.wantLastReviewed)
+			}
+		})
+	}
+}
+
+func TestSynchronizeCancelsInFlightPRJob(t *testing.T) {
+	firstStarted := make(chan struct{})
+	firstCancelled := make(chan struct{})
+
+	var mu sync.Mutex
+	var completedHeads []string
+
+	runner := &callbackRunner{
+		fn: func(ctx context.Context, req RunRequest) (prgate.Report, error) {
+			if req.HeadSHA == testHeadSHA {
+				close(firstStarted)
+				<-ctx.Done()
+				close(firstCancelled)
+				return prgate.Report{}, ctx.Err()
+			}
+			mu.Lock()
+			completedHeads = append(completedHeads, req.HeadSHA)
+			mu.Unlock()
+			rep := passingReport()
+			rep.HeadSHA = req.HeadSHA
+			return rep, nil
+		},
+	}
+
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		AppID:         testAppID,
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		WorkerCount:   2,
+	})
+	defer srv.Shutdown(context.Background())
+
+	body1 := makePRPayload(t, false, "public")
+	rec1 := postWebhook(srv.Handler(), body1, ComputeWebhookSignature(testSecret, body1), "cancel-1", "pull_request")
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("first push expected 202, got %d", rec1.Code)
+	}
+
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first job to start")
+	}
+
+	// Second push on the same PR must cancel the in-flight first job.
+	body2 := makeSyncPayload(t, 42, testHeadSHA, testNextSHA)
+	rec2 := postWebhook(srv.Handler(), body2, ComputeWebhookSignature(testSecret, body2), "cancel-2", "pull_request")
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("second push expected 202, got %d", rec2.Code)
+	}
+
+	select {
+	case <-firstCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected synchronize webhook to cancel in-flight job for older commit")
+	}
+
+	waitIdle(t, srv)
+
+	mu.Lock()
+	gotHeads := append([]string(nil), completedHeads...)
+	mu.Unlock()
+	if len(gotHeads) != 1 || gotHeads[0] != testNextSHA {
+		t.Fatalf("expected only second commit %s to complete, got %v", testNextSHA, gotHeads)
+	}
+	finals := gh.finalCheckRuns()
+	if len(finals) != 1 || finals[0].HeadSHA != testNextSHA || finals[0].Conclusion != "success" {
+		t.Fatalf("superseded job must not publish failure; expected only final success for %s, got %+v", testNextSHA, finals)
+	}
+}
+
+func TestWebhookRejectsMalformedBeforeAfterSHAs(t *testing.T) {
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		AppID:         testAppID,
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        &fakeRunner{report: passingReport()},
+	})
+	defer srv.Shutdown(context.Background())
+
+	body := makeSyncPayload(t, 42, "not-a-valid-sha", testNextSHA)
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "bad-before-1", "pull_request")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed before SHA, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	body2 := makeSyncPayload(t, 42, testHeadSHA, "--option-injection")
+	rec2 := postWebhook(srv.Handler(), body2, ComputeWebhookSignature(testSecret, body2), "bad-after-1", "pull_request")
+	if rec2.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed after SHA, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestDegradedCheckRunNeverEmitsStateMarker(t *testing.T) {
+	gh := &fakeGitHub{}
+	degReport := prgate.Report{
+		Schema:  prgate.SchemaVersion,
+		Outcome: prgate.OutcomeError,
+		Mode:    "enforce",
+		BaseSHA: testBaseSHA,
+		HeadSHA: testHeadSHA,
+		Summary: prgate.SummaryCounts{Degraded: 1},
+		Degraded: []prgate.DegradedItem{
+			{Code: "blast_incomplete", Message: "incomplete"},
+		},
+	}
+	srv := NewServer(ServerConfig{
+		AppID:         testAppID,
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        &fakeRunner{report: degReport},
+	})
+	defer srv.Shutdown(context.Background())
+
+	body := makePRPayload(t, false, "public")
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "deg-no-marker", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+	finals := gh.finalCheckRuns()
+	if len(finals) != 1 || finals[0].Conclusion != "failure" {
+		t.Fatalf("expected failure conclusion, got %+v", finals)
+	}
+	if finals[0].ExternalID != "" {
+		t.Fatalf("degraded check run must NOT set ExternalID, got %q", finals[0].ExternalID)
+	}
+	if _, ok := prgate.ParseStateMarker(finals[0].Output.Summary); ok {
+		t.Fatalf("degraded check run summary must NOT contain a state marker:\n%s", finals[0].Output.Summary)
+	}
+}
+
+func TestHTTPGitHubClientListCheckRunsAndComments(t *testing.T) {
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/"+testHeadSHA+"/check-runs":
+			if r.URL.Query().Get("check_name") != CheckRunName || r.URL.Query().Get("status") != "completed" {
+				t.Errorf("unexpected query params: %s", r.URL.RawQuery)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"total_count":1,"check_runs":[{"id":901,"name":"devcouncil/pr-gate","head_sha":"` + testHeadSHA + `","status":"completed","conclusion":"success","external_id":"devcouncil:pr-gate:v1:` + testHeadSHA + `","app":{"id":987654,"slug":"devcouncil"},"output":{"title":"Passed","summary":"ok"}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/issues/42/comments":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":77,"user":{"login":"devcouncil[bot]","type":"Bot"},"body":"<!-- devcouncil:pr-gate -->"}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	client := &HTTPGitHubClient{APIBase: ghSrv.URL}
+	runs, err := client.ListCheckRunsForRef(context.Background(), "ghs_tok", "acme", "widget", testHeadSHA, CheckRunName)
+	if err != nil {
+		t.Fatalf("ListCheckRunsForRef: %v", err)
+	}
+	if len(runs) != 1 || runs[0].ID != 901 || runs[0].App.ID != testAppID {
+		t.Fatalf("unexpected check runs: %+v", runs)
+	}
+	comments, err := client.ListIssueComments(context.Background(), "ghs_tok", "acme", "widget", 42)
+	if err != nil {
+		t.Fatalf("ListIssueComments: %v", err)
+	}
+	if len(comments) != 1 || comments[0].User.Login != "devcouncil[bot]" || comments[0].User.Type != "Bot" {
+		t.Fatalf("unexpected comments: %+v", comments)
+	}
+}
+
+type callbackRunner struct {
+	fn func(ctx context.Context, req RunRequest) (prgate.Report, error)
+}
+
+func (r *callbackRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
+	return r.fn(ctx, req)
+}
+
+func TestSynchronizeSkipsSupersededQueuedJob(t *testing.T) {
+	blocker := make(chan struct{})
+	firstEntered := make(chan struct{})
+
+	var mu sync.Mutex
+	var ranHeads []string
+
+	runner := &callbackRunner{
+		fn: func(ctx context.Context, req RunRequest) (prgate.Report, error) {
+			mu.Lock()
+			ranHeads = append(ranHeads, req.HeadSHA)
+			mu.Unlock()
+			if req.PullNumber == 1 {
+				close(firstEntered)
+				<-blocker
+			}
+			rep := passingReport()
+			rep.HeadSHA = req.HeadSHA
+			return rep, nil
+		},
+	}
+
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		AppID:         testAppID,
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		WorkerCount:   1,
+		QueueCapacity: 4,
+	})
+	defer srv.Shutdown(context.Background())
+
+	// Occupy the single worker with PR #1.
+	pr1Body := makeSyncPayload(t, 1, testBaseSHA, testHeadSHA)
+	if rec := postWebhook(srv.Handler(), pr1Body, ComputeWebhookSignature(testSecret, pr1Body), "qskip-1", "pull_request"); rec.Code != http.StatusAccepted {
+		t.Fatalf("pr1 expected 202, got %d", rec.Code)
+	}
+	<-firstEntered
+
+	// Enqueue two pushes for PR #42 while worker is busy: the older queued one
+	// (testNextSHA) must be skipped when dequeued after testThirdSHA supersedes it.
+	pr42Old := makeSyncPayload(t, 42, testHeadSHA, testNextSHA)
+	pr42New := makeSyncPayload(t, 42, testNextSHA, testThirdSHA)
+	if rec := postWebhook(srv.Handler(), pr42Old, ComputeWebhookSignature(testSecret, pr42Old), "qskip-2", "pull_request"); rec.Code != http.StatusAccepted {
+		t.Fatalf("pr42 old expected 202, got %d", rec.Code)
+	}
+	if rec := postWebhook(srv.Handler(), pr42New, ComputeWebhookSignature(testSecret, pr42New), "qskip-3", "pull_request"); rec.Code != http.StatusAccepted {
+		t.Fatalf("pr42 new expected 202, got %d", rec.Code)
+	}
+
+	close(blocker)
+	waitIdle(t, srv)
+
+	mu.Lock()
+	got := append([]string(nil), ranHeads...)
+	mu.Unlock()
+	for _, h := range got {
+		if h == testNextSHA {
+			t.Fatalf("superseded queued commit %s should have been skipped, ran=%v", testNextSHA, got)
+		}
+	}
+	foundNewest := false
+	for _, h := range got {
+		if h == testThirdSHA {
+			foundNewest = true
+		}
+	}
+	if !foundNewest {
+		t.Fatalf("expected newest commit %s to run, ran=%v", testThirdSHA, got)
 	}
 }

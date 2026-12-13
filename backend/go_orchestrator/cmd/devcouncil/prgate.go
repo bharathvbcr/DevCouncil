@@ -29,7 +29,8 @@ func runPRGate(args []string) int {
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
 		console.Errorf(`Usage:
-  devcouncil pr-gate --base SHA [--head SHA] [--repo DIR | --project-root DIR]
+  devcouncil pr-gate --base SHA [--head SHA] [--last-reviewed-sha SHA]
+                     [--repo DIR | --project-root DIR]
                      [--mode enforce|advisory|off]
                      [--devmap BIN] [--dcverify BIN] [--dcredact BIN]
                      [--format json|markdown|sarif|annotations]
@@ -46,25 +47,27 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
-		emitAnnotations bool
-		buildIndex      bool
-		coveragePath    string
-		timeout         time.Duration
+		baseFlag         string
+		headFlag         string
+		lastReviewedFlag string
+		repoFlag         string
+		projectRootFlag  string
+		modeFlag         string
+		devmapFlag       string
+		dcverifyFlag     string
+		dcredactFlag     string
+		formatFlag       string
+		jsonOut          string
+		markdownOut      string
+		sarifOut         string
+		emitAnnotations  bool
+		buildIndex       bool
+		coveragePath     string
+		timeout          time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
+	fs.StringVar(&lastReviewedFlag, "last-reviewed-sha", "", "optional prior reviewed commit SHA (40-hex) for incremental or range-diff verification")
 	fs.StringVar(&repoFlag, "repo", "", "repository root directory")
 	fs.StringVar(&projectRootFlag, "project-root", "", "alias for --repo")
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off (never read from PR tree)")
@@ -161,6 +164,10 @@ Exit codes:
 		console.Errorf("pr-gate: --head must be a 40-character lowercase hex commit SHA (got %q)\n", headFlag)
 		return prgate.ExitUsage
 	}
+	if lastReviewedFlag != "" && !gitrev.IsSHA40(lastReviewedFlag) {
+		console.Errorf("pr-gate: --last-reviewed-sha must be a 40-character lowercase hex commit SHA (got %q)\n", lastReviewedFlag)
+		return prgate.ExitUsage
+	}
 
 	// Resolve optional dcredact egress scrubber outside repository.
 	// If --dcredact (or DCREDACT_BIN) is explicitly passed and missing, inside
@@ -233,12 +240,17 @@ Exit codes:
 
 	mergeBaseSHA, mbErr := gitrev.MergeBaseSession(ctx, git, baseFlag, headSHA)
 
+	diffBaseSHA := mergeBaseSHA
+	diffMode := prgate.DiffModeFull
+	effectiveLastReviewed := ""
+
 	var state verify.RangeState
 	var rangeGitErr error
 	if mbErr != nil {
 		rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", baseFlag, headSHA, mbErr)
 	} else {
-		state, rangeGitErr = verify.CollectRangeState(ctx, root, mergeBaseSHA, headSHA)
+		diffBaseSHA, diffMode, effectiveLastReviewed = resolvePRGateDiffBase(ctx, git, baseFlag, headSHA, mergeBaseSHA, lastReviewedFlag)
+		state, rangeGitErr = verify.CollectRangeState(ctx, root, diffBaseSHA, headSHA)
 	}
 
 	// Resolve dcverify strictly outside the repository under analysis.
@@ -251,7 +263,7 @@ Exit codes:
 
 	rangeRes := verify.RunRange(ctx, verify.RangeInput{
 		Root:         root,
-		BaseSHA:      mergeBaseSHA,
+		BaseSHA:      diffBaseSHA,
 		HeadSHA:      headSHA,
 		GateMode:     mode,
 		State:        state,
@@ -263,7 +275,7 @@ Exit codes:
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast on mergeBase..headSHA.
+	// Run DevMap build (if requested) + blast on diffBaseSHA..headSHA.
 	var blast *devmap.Blast
 	var blastErr error
 	if rangeGitErr != nil {
@@ -281,19 +293,21 @@ Exit codes:
 				}
 			}
 			if blastErr == nil {
-				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
+				blast, blastErr = dm.Blast(ctx, diffBaseSHA)
 			}
 		}
 	}
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:         mode,
-		BaseSHA:      baseFlag,
-		HeadSHA:      headSHA,
-		MergeBaseSHA: mergeBaseSHA,
-		Range:        rangeRes,
-		Blast:        blast,
-		BlastErr:     blastErr,
+		Mode:            mode,
+		BaseSHA:         baseFlag,
+		HeadSHA:         headSHA,
+		MergeBaseSHA:    mergeBaseSHA,
+		LastReviewedSHA: effectiveLastReviewed,
+		DiffMode:        diffMode,
+		Range:           rangeRes,
+		Blast:           blast,
+		BlastErr:        blastErr,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
@@ -301,6 +315,108 @@ Exit codes:
 		return prgate.ExitError
 	}
 	return rep.ExitCode
+}
+
+const prGateRangeDiffLimit = 256 << 10
+
+// resolvePRGateDiffBase determines the effective diff start SHA and diff mode
+// for `devcouncil pr-gate`.
+//
+//   - If lastReviewedSHA is empty, zero, or not present in the local git object
+//     store, it falls back cleanly to full `mergeBaseSHA..headSHA`.
+//   - If `mergeBaseSHA <= lastReviewedSHA <= headSHA` (fast-forward push on the
+//     same merge base), it returns `(lastReviewedSHA, "incremental")`.
+//   - Otherwise (force-push or rebase), it runs guarded `git range-diff` on
+//     `oldBase..lastReviewedSHA` vs `mergeBaseSHA..headSHA` to skip any leading
+//     unchanged (`=`) commits, falling back safely to `mergeBaseSHA..headSHA`
+//     whenever `range-diff` cannot run or cannot narrow the range.
+func resolvePRGateDiffBase(ctx context.Context, git *proc.GitSession, baseSHA, headSHA, mergeBaseSHA, lastReviewedSHA string) (string, string, string) {
+	if lastReviewedSHA == "" || gitrev.IsZeroSHA(lastReviewedSHA) {
+		return mergeBaseSHA, prgate.DiffModeFull, ""
+	}
+	resolvedLast, err := gitrev.ResolveRevSession(ctx, git, lastReviewedSHA)
+	if err != nil || resolvedLast != lastReviewedSHA {
+		return mergeBaseSHA, prgate.DiffModeFull, ""
+	}
+
+	// Fast-forward incremental path: mergeBaseSHA is an ancestor of
+	// lastReviewedSHA, and lastReviewedSHA is an ancestor of headSHA.
+	if gitIsAncestor(ctx, git, lastReviewedSHA, headSHA) && gitIsAncestor(ctx, git, mergeBaseSHA, lastReviewedSHA) {
+		return lastReviewedSHA, prgate.DiffModeIncremental, lastReviewedSHA
+	}
+
+	// Force-push / rebase path: use guarded `git range-diff` to identify any
+	// leading unchanged (`=`) commits in the rewritten patch series.
+	oldBase, mbErr := gitrev.MergeBaseSession(ctx, git, baseSHA, lastReviewedSHA)
+	if mbErr != nil {
+		return mergeBaseSHA, prgate.DiffModeFull, ""
+	}
+	res, rdErr := git.Run(ctx, prGateRangeDiffLimit,
+		"range-diff", "--no-patch", "--no-color", "--abbrev=40",
+		oldBase+".."+lastReviewedSHA,
+		mergeBaseSHA+".."+headSHA,
+	)
+	if rdErr != nil || res.Truncated {
+		return mergeBaseSHA, prgate.DiffModeFull, ""
+	}
+	prefixSHA, ok := parseRangeDiffUnchangedPrefix(string(res.Stdout))
+	if !ok {
+		return mergeBaseSHA, prgate.DiffModeFull, ""
+	}
+	if prefixSHA != "" && gitIsAncestor(ctx, git, prefixSHA, headSHA) {
+		return prefixSHA, prgate.DiffModeRangeDiff, lastReviewedSHA
+	}
+	return mergeBaseSHA, prgate.DiffModeRangeDiff, lastReviewedSHA
+}
+
+func gitIsAncestor(ctx context.Context, git *proc.GitSession, ancestor, descendant string) bool {
+	if !gitrev.IsFullSHA(ancestor) || !gitrev.IsFullSHA(descendant) {
+		return false
+	}
+	_, err := git.Run(ctx, 4096, "merge-base", "--is-ancestor", ancestor, descendant)
+	return err == nil
+}
+
+// parseRangeDiffUnchangedPrefix parses `git range-diff --no-patch --no-color --abbrev=40`
+// summary lines and returns the new commit SHA of the longest leading sequence
+// of unchanged (`=`) commits. Returns ("", true) when range-diff output is
+// valid but the first commit changed (`!`, `>`, or `<`), and ("", false) when
+// output is empty or unparseable.
+func parseRangeDiffUnchangedPrefix(out string) (string, bool) {
+	sawAny := false
+	prefixOpen := true
+	prefixSHA := ""
+
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			return "", false
+		}
+		op := fields[2]
+		switch op {
+		case "=":
+			sawAny = true
+			if prefixOpen {
+				if !gitrev.IsSHA40(fields[4]) {
+					return "", false
+				}
+				prefixSHA = fields[4]
+			}
+		case "!", ">", "<":
+			sawAny = true
+			prefixOpen = false
+		default:
+			return "", false
+		}
+	}
+	if !sawAny {
+		return "", false
+	}
+	return prefixSHA, true
 }
 
 func resolvePRGateDCRedact(root, flagPath string) (*redact.Scrubber, error) {

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -46,8 +47,13 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	if webhookSecret == "" {
 		return nil, errors.New("DEVCOUNCIL_WEBHOOK_SECRET environment variable must be set (fail-closed)")
 	}
-	if strings.TrimSpace(cfg.appID) == "" {
+	appIDTrimmed := strings.TrimSpace(cfg.appID)
+	if appIDTrimmed == "" {
 		return nil, errors.New("--app-id (or DEVCOUNCIL_APP_ID) is required")
+	}
+	parsedAppID, err := strconv.ParseInt(appIDTrimmed, 10, 64)
+	if err != nil || parsedAppID <= 0 {
+		return nil, fmt.Errorf("invalid --app-id %q: expected positive integer GitHub App ID", appIDTrimmed)
 	}
 	keyFile := strings.TrimSpace(cfg.privateKeyFile)
 	if keyFile == "" {
@@ -99,6 +105,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	}
 
 	return prgateapp.NewServer(prgateapp.ServerConfig{
+		AppID:              parsedAppID,
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,

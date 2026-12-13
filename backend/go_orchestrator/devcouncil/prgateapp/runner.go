@@ -24,14 +24,15 @@ const subprocessWaitDelay = 5 * time.Second
 
 // RunRequest carries the validated PR parameters handed to a gate Runner.
 type RunRequest struct {
-	Owner        string
-	Repo         string
-	CloneURL     string
-	InstallToken string
-	BaseSHA      string
-	HeadSHA      string
-	PullNumber   int
-	Private      bool
+	Owner           string
+	Repo            string
+	CloneURL        string
+	InstallToken    string
+	BaseSHA         string
+	HeadSHA         string
+	LastReviewedSHA string
+	PullNumber      int
+	Private         bool
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -59,6 +60,15 @@ type CLIRunner struct {
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
 		return prgate.Report{}, errors.New("invalid base or head commit SHA")
+	}
+	lastReviewedSHA := strings.TrimSpace(req.LastReviewedSHA)
+	if lastReviewedSHA != "" {
+		if !gitrev.IsSHA40(lastReviewedSHA) {
+			return prgate.Report{}, errors.New("invalid last_reviewed_sha")
+		}
+		if gitrev.IsZeroSHA(lastReviewedSHA) {
+			lastReviewedSHA = ""
+		}
 	}
 	if strings.TrimSpace(r.DevCouncilBin) == "" {
 		return prgate.Report{}, errors.New("devcouncil binary path is not configured")
@@ -159,8 +169,22 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	if _, err := gitRun(fetchEnv, "remote", "add", "origin", req.CloneURL); err != nil {
 		return prgate.Report{}, err
 	}
-	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.BaseSHA, req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+	if lastReviewedSHA != "" {
+		// Fetch full commit ancestry for BaseSHA, HeadSHA, and LastReviewedSHA
+		// so `devcouncil pr-gate` can compute merge-base, fast-forward ancestry,
+		// and `git range-diff` on force-pushes. If LastReviewedSHA was GC'd or
+		// is unreachable on the remote, fall back cleanly to a shallow fetch of
+		// BaseSHA and HeadSHA for full-diff verification.
+		if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "origin", req.BaseSHA, req.HeadSHA, lastReviewedSHA); err != nil {
+			lastReviewedSHA = ""
+			if _, fallbackErr := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.BaseSHA, req.HeadSHA); fallbackErr != nil {
+				return prgate.Report{}, fallbackErr
+			}
+		}
+	} else {
+		if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.BaseSHA, req.HeadSHA); err != nil {
+			return prgate.Report{}, err
+		}
 	}
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
@@ -205,6 +229,9 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		"--json-out", jsonOut,
 		fmt.Sprintf("--build-index=%t", r.BuildIndex),
 		"--timeout", timeout.String(),
+	}
+	if lastReviewedSHA != "" {
+		args = append(args, "--last-reviewed-sha", lastReviewedSHA)
 	}
 	if r.DevMapBin != "" {
 		args = append(args, "--devmap", r.DevMapBin)

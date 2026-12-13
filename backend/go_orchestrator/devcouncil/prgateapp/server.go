@@ -28,6 +28,14 @@ const (
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
+	// AppID is the numeric GitHub App ID of this DevCouncil PR Gate instance.
+	// State markers from prior Check Runs are trusted ONLY when the Check Run's
+	// `app.id` equals AppID (fail-closed when unset).
+	AppID int64
+	// AllowedBotLogins optionally restricts which bot logins may supply sticky
+	// PR comment state markers during fallback recovery. Defaults to
+	// `devcouncil[bot]` and `github-actions[bot]` when empty.
+	AllowedBotLogins   []string
 	WebhookSecret      string
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
@@ -41,11 +49,25 @@ type ServerConfig struct {
 	RateLimitPerMinute int
 }
 
+type prKey struct {
+	owner      string
+	repo       string
+	pullNumber int
+}
+
+type activePRJob struct {
+	seq    uint64
+	head   string
+	cancel context.CancelFunc
+}
+
 type prGateJob struct {
 	deliveryID string
 	event      PullRequestEvent
 	owner      string
 	repoName   string
+	pullNumber int
+	seq        uint64
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -63,6 +85,10 @@ type Server struct {
 	inFlight sync.WaitGroup
 	baseCtx  context.Context
 	cancel   context.CancelFunc
+
+	activeMu  sync.Mutex
+	activeSeq uint64
+	active    map[prKey]*activePRJob
 }
 
 // NewServer constructs a Server and starts its bounded worker pool.
@@ -102,6 +128,7 @@ func NewServer(cfg ServerConfig) *Server {
 		jobs:       make(chan prGateJob, queueCap),
 		baseCtx:    baseCtx,
 		cancel:     cancel,
+		active:     make(map[prKey]*activePRJob),
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
@@ -244,6 +271,14 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
 		return
 	}
+	if ev.Before != "" && !gitrev.IsSHA40(ev.Before) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+		return
+	}
+	if ev.After != "" && !gitrev.IsSHA40(ev.After) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+		return
+	}
 	if s.cfg.GitHub == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github_client_unconfigured"})
 		return
@@ -270,12 +305,18 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
 	if !s.enqueue(prGateJob{
 		deliveryID: deliveryID,
 		event:      ev,
 		owner:      owner,
 		repoName:   repoName,
+		pullNumber: prNum,
 	}) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
@@ -289,19 +330,115 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) jobPRKey(job prGateJob) (prKey, bool) {
+	if job.pullNumber <= 0 {
+		return prKey{}, false
+	}
+	return prKey{
+		owner:      strings.ToLower(job.owner),
+		repo:       strings.ToLower(job.repoName),
+		pullNumber: job.pullNumber,
+	}, true
+}
+
 func (s *Server) enqueue(job prGateJob) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
 		return false
 	}
+
+	key, hasKey := s.jobPRKey(job)
+	var prevCancel context.CancelFunc
+	var prevEntry *activePRJob
+	var registered bool
+
+	s.activeMu.Lock()
+	if hasKey {
+		if s.active == nil {
+			s.active = make(map[prKey]*activePRJob)
+		}
+		prevEntry = s.active[key]
+		// Supersede an existing in-flight or queued job for the same PR on
+		// `synchronize` or when a newer commit SHA arrives.
+		if prevEntry == nil || job.event.Action == "synchronize" || prevEntry.head != job.event.PullRequest.Head.SHA {
+			s.activeSeq++
+			job.seq = s.activeSeq
+			s.active[key] = &activePRJob{
+				seq:  job.seq,
+				head: job.event.PullRequest.Head.SHA,
+			}
+			registered = true
+			if prevEntry != nil {
+				prevCancel = prevEntry.cancel
+			}
+		}
+	}
+
 	s.inFlight.Add(1)
 	select {
 	case s.jobs <- job:
+		s.activeMu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
 		return true
 	default:
+		if registered {
+			if prevEntry != nil {
+				s.active[key] = prevEntry
+			} else {
+				delete(s.active, key)
+			}
+		}
+		s.activeMu.Unlock()
 		s.inFlight.Done()
 		return false
+	}
+}
+
+func (s *Server) startPRJob(job prGateJob) (context.Context, context.CancelFunc, bool) {
+	key, hasKey := s.jobPRKey(job)
+	if !hasKey || job.seq == 0 {
+		ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
+		return ctx, cancel, true
+	}
+
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	cur := s.active[key]
+	if cur == nil || cur.seq != job.seq {
+		// Superseded by a newer synchronize/commit before a worker started it.
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
+	cur.cancel = cancel
+	return ctx, cancel, true
+}
+
+func (s *Server) isSuperseded(job prGateJob) bool {
+	key, hasKey := s.jobPRKey(job)
+	if !hasKey || job.seq == 0 {
+		return false
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	cur := s.active[key]
+	return cur != nil && cur.seq != job.seq
+}
+
+func (s *Server) finishPRJob(job prGateJob, cancel context.CancelFunc) {
+	if cancel != nil {
+		cancel()
+	}
+	key, hasKey := s.jobPRKey(job)
+	if !hasKey || job.seq == 0 {
+		return
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if cur := s.active[key]; cur != nil && cur.seq == job.seq {
+		delete(s.active, key)
 	}
 }
 
@@ -314,12 +451,18 @@ func (s *Server) workerLoop() {
 }
 
 func (s *Server) processJob(job prGateJob) {
-	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
-	defer cancel()
+	ctx, cancel, ok := s.startPRJob(job)
+	if !ok {
+		return
+	}
+	defer s.finishPRJob(job, cancel)
 
 	ev := job.event
 	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
 	if err != nil {
+		if s.isSuperseded(job) {
+			return
+		}
 		// Transient GitHub auth failure: clear delivery ID so redelivery retries (C4).
 		s.deliveries.Remove(job.deliveryID)
 		return
@@ -359,9 +502,20 @@ func (s *Server) processJob(job prGateJob) {
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
 	if !ev.Repository.IsPublic() {
 		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
+			if s.isSuperseded(job) {
+				return
+			}
 			publishFinal(*deniedCheck)
 			return
 		}
+	}
+
+	// Recover prior reviewed commit SHA on `synchronize` from GitHub Check Runs
+	// owned by this GitHub App (falling back to bot-authored sticky comment, or
+	// empty string for full merge_base..head_sha verification).
+	lastReviewedSHA := s.resolveLastReviewedSHA(ctx, installToken, job)
+	if s.isSuperseded(job) {
+		return
 	}
 
 	// Dispatch pluggable PR Gate runner.
@@ -369,24 +523,24 @@ func (s *Server) processJob(job prGateJob) {
 	if s.cfg.Runner == nil {
 		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
 	} else {
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
-		}
 		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
 		if cloneURL == "" {
 			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 		}
 		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-			Owner:        job.owner,
-			Repo:         job.repoName,
-			CloneURL:     cloneURL,
-			InstallToken: installToken,
-			BaseSHA:      ev.PullRequest.Base.SHA,
-			HeadSHA:      ev.PullRequest.Head.SHA,
-			PullNumber:   prNum,
-			Private:      !ev.Repository.IsPublic(),
+			Owner:           job.owner,
+			Repo:            job.repoName,
+			CloneURL:        cloneURL,
+			InstallToken:    installToken,
+			BaseSHA:         ev.PullRequest.Base.SHA,
+			HeadSHA:         ev.PullRequest.Head.SHA,
+			LastReviewedSHA: lastReviewedSHA,
+			PullNumber:      job.pullNumber,
+			Private:         !ev.Repository.IsPublic(),
 		})
+		if s.isSuperseded(job) && ctx.Err() != nil {
+			return
+		}
 		if runErr != nil {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
@@ -394,7 +548,91 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
+	if s.isSuperseded(job) {
+		return
+	}
 	publishFinal(checkReq)
+}
+
+func (s *Server) resolveLastReviewedSHA(ctx context.Context, token string, job prGateJob) string {
+	ev := job.event
+	if ev.Action != "synchronize" {
+		return ""
+	}
+	headSHA := ev.PullRequest.Head.SHA
+
+	// 1. Primary path: query completed `devcouncil/pr-gate` Check Runs on `before`
+	// and trust the marker ONLY if the Check Run belongs to this GitHub App.
+	if s.cfg.AppID > 0 && gitrev.IsSHA40(ev.Before) && !gitrev.IsZeroSHA(ev.Before) && ev.Before != headSHA {
+		runs, err := s.cfg.GitHub.ListCheckRunsForRef(ctx, token, job.owner, job.repoName, ev.Before, CheckRunName)
+		if err == nil {
+			for _, cr := range runs {
+				if cr.Name != CheckRunName || cr.Status != "completed" || cr.Conclusion != "success" {
+					continue
+				}
+				if cr.App.ID != s.cfg.AppID {
+					continue
+				}
+				if cr.HeadSHA != "" && cr.HeadSHA != ev.Before {
+					continue
+				}
+				if m, ok := extractCheckRunState(cr); ok && m.LastReviewedSHA == ev.Before && m.LastReviewedSHA != headSHA {
+					return m.LastReviewedSHA
+				}
+			}
+		}
+	}
+
+	// 2. Fallback path: when `before` had no completed Check Run (e.g. a prior
+	// push was cancelled before finishing), check bot-authored sticky PR
+	// comments carrying StickyMarker + StateMarker. Never trust user-authored
+	// comments.
+	if lister, ok := s.cfg.GitHub.(IssueCommentLister); ok && job.pullNumber > 0 {
+		comments, err := lister.ListIssueComments(ctx, token, job.owner, job.repoName, job.pullNumber)
+		if err == nil {
+			for i := len(comments) - 1; i >= 0; i-- {
+				c := comments[i]
+				if !s.isTrustedBotAuthor(c.User) {
+					continue
+				}
+				if !strings.Contains(c.Body, prgate.StickyMarker) {
+					continue
+				}
+				if m, ok := prgate.ParseStateMarker(c.Body); ok && m.LastReviewedSHA != headSHA {
+					return m.LastReviewedSHA
+				}
+			}
+		}
+	}
+
+	return ""
+}
+
+func extractCheckRunState(cr CheckRunRecord) (prgate.StateMarker, bool) {
+	if m, ok := ParseCheckRunExternalID(cr.ExternalID); ok {
+		return m, true
+	}
+	return prgate.ParseStateMarker(cr.Output.Summary)
+}
+
+func (s *Server) isTrustedBotAuthor(user IssueCommentUser) bool {
+	if !strings.EqualFold(strings.TrimSpace(user.Type), "Bot") {
+		return false
+	}
+	login := strings.ToLower(strings.TrimSpace(user.Login))
+	if login == "" {
+		return false
+	}
+	allowed := s.cfg.AllowedBotLogins
+	if len(allowed) == 0 {
+		allowed = []string{"devcouncil[bot]", "github-actions[bot]"}
+	}
+	for _, a := range allowed {
+		if strings.ToLower(strings.TrimSpace(a)) == login {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
@@ -490,11 +728,28 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 
 	annotations := buildCheckAnnotations(report)
 
+	// Embed structured state marker ONLY on clean passing runs (NEVER on
+	// degraded or failed evaluations).
+	var externalID string
+	if conclusion == "success" {
+		if marker, ok := report.StateMarkerForReport(); ok {
+			if formatted, ok := FormatCheckRunExternalID(marker); ok {
+				externalID = formatted
+			}
+		} else if gitrev.IsSHA40(headSHA) && !gitrev.IsZeroSHA(headSHA) {
+			m := prgate.StateMarker{Version: 1, LastReviewedSHA: headSHA, MergeBaseSHA: report.MergeBaseSHA}
+			if formatted, ok := FormatCheckRunExternalID(m); ok {
+				externalID = formatted
+			}
+		}
+	}
+
 	return CheckRunRequest{
 		Name:       CheckRunName,
 		HeadSHA:    headSHA,
 		Status:     "completed",
 		Conclusion: conclusion,
+		ExternalID: externalID,
 		Output: CheckRunOutput{
 			Title:       title,
 			Summary:     summary,

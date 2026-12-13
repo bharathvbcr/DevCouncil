@@ -95,6 +95,12 @@ func EscapeMarkdownLocation(p string, line int, tableCell bool) string {
 func RenderMarkdown(r Report) string {
 	var b strings.Builder
 	b.WriteString(StickyMarker)
+	if marker, ok := r.StateMarkerForReport(); ok {
+		if encoded, ok := FormatStateMarker(marker); ok {
+			b.WriteByte('\n')
+			b.WriteString(encoded)
+		}
+	}
 	b.WriteString("\n### DevCouncil PR Gate: ")
 	b.WriteString(outcomeHeadline(r.Outcome))
 	b.WriteString("\n\n")
@@ -110,6 +116,9 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "- **Commit:** `%s`\n", shortHead)
 	}
 	fmt.Fprintf(&b, "- **Mode:** `%s`\n", safeWord(r.Mode))
+	if r.DiffMode != "" {
+		fmt.Fprintf(&b, "- **Diff mode:** `%s`\n", safeWord(r.DiffMode))
+	}
 	if r.ErrorCode != "" {
 		fmt.Fprintf(&b, "- **Error code:** `%s`\n", safeWord(r.ErrorCode))
 	}

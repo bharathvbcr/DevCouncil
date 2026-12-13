@@ -18,6 +18,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
 const (
@@ -55,6 +58,7 @@ type CheckRunRequest struct {
 	HeadSHA    string         `json:"head_sha,omitempty"`
 	Status     string         `json:"status"`               // queued | in_progress | completed
 	Conclusion string         `json:"conclusion,omitempty"` // success | failure | action_required (NEVER neutral on degraded)
+	ExternalID string         `json:"external_id,omitempty"`
 	Output     CheckRunOutput `json:"output"`
 }
 
@@ -64,12 +68,93 @@ type CheckRunResponse struct {
 	HTMLURL string `json:"html_url,omitempty"`
 }
 
+// CheckRunApp identifies the GitHub App that owns a Check Run.
+type CheckRunApp struct {
+	ID   int64  `json:"id"`
+	Slug string `json:"slug,omitempty"`
+}
+
+// CheckRunRecord holds the subset of fields returned by GitHub's
+// `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` endpoint.
+type CheckRunRecord struct {
+	ID         int64          `json:"id"`
+	Name       string         `json:"name"`
+	HeadSHA    string         `json:"head_sha"`
+	Status     string         `json:"status"`
+	Conclusion string         `json:"conclusion"`
+	ExternalID string         `json:"external_id,omitempty"`
+	Output     CheckRunOutput `json:"output"`
+	App        CheckRunApp    `json:"app"`
+}
+
+// IssueCommentUser identifies the author of a PR issue comment.
+type IssueCommentUser struct {
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+
+// IssueComment holds the subset of fields returned by GitHub's
+// `GET /repos/{owner}/{repo}/issues/{issue_number}/comments` endpoint.
+type IssueComment struct {
+	ID   int64            `json:"id"`
+	User IssueCommentUser `json:"user"`
+	Body string           `json:"body"`
+}
+
 // GitHubClient abstracts GitHub App token exchange and Checks API publishing
 // so unit tests can inject a mock or `httptest` server.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
+	ListCheckRunsForRef(ctx context.Context, token, owner, repo, ref, checkName string) ([]CheckRunRecord, error)
+}
+
+// IssueCommentLister is an optional GitHubClient capability used as a fallback
+// to recover the bot-authored sticky PR comment state marker when the `before`
+// commit has no completed Check Run (for example, after a cancelled push).
+type IssueCommentLister interface {
+	ListIssueComments(ctx context.Context, token, owner, repo string, pullNumber int) ([]IssueComment, error)
+}
+
+const checkRunExternalIDPrefix = "devcouncil:pr-gate:v1:"
+
+// FormatCheckRunExternalID encodes a validated prgate.StateMarker into a
+// compact, privacy-safe GitHub Check Run `external_id` string.
+func FormatCheckRunExternalID(m prgate.StateMarker) (string, bool) {
+	if !gitrev.IsSHA40(m.LastReviewedSHA) || gitrev.IsZeroSHA(m.LastReviewedSHA) {
+		return "", false
+	}
+	if m.MergeBaseSHA != "" {
+		if !gitrev.IsSHA40(m.MergeBaseSHA) || gitrev.IsZeroSHA(m.MergeBaseSHA) {
+			return "", false
+		}
+		return checkRunExternalIDPrefix + m.LastReviewedSHA + ":" + m.MergeBaseSHA, true
+	}
+	return checkRunExternalIDPrefix + m.LastReviewedSHA, true
+}
+
+// ParseCheckRunExternalID decodes a Check Run `external_id` encoded by
+// FormatCheckRunExternalID.
+func ParseCheckRunExternalID(externalID string) (prgate.StateMarker, bool) {
+	if !strings.HasPrefix(externalID, checkRunExternalIDPrefix) {
+		return prgate.StateMarker{}, false
+	}
+	rest := strings.TrimPrefix(externalID, checkRunExternalIDPrefix)
+	lastSHA, mergeBase, hasMergeBase := strings.Cut(rest, ":")
+	if !gitrev.IsSHA40(lastSHA) || gitrev.IsZeroSHA(lastSHA) {
+		return prgate.StateMarker{}, false
+	}
+	if hasMergeBase {
+		if !gitrev.IsSHA40(mergeBase) || gitrev.IsZeroSHA(mergeBase) {
+			return prgate.StateMarker{}, false
+		}
+	}
+	return prgate.StateMarker{
+		Version:         1,
+		LastReviewedSHA: lastSHA,
+		MergeBaseSHA:    mergeBase,
+	}, true
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -272,4 +357,101 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 		return nil, fmt.Errorf("decode check run response: %w", err)
 	}
 	return &out, nil
+}
+
+// ListCheckRunsForRef queries GitHub's Checks API for completed Check Runs
+// matching `checkName` on `ref` (`GET /repos/{owner}/{repo}/commits/{ref}/check-runs`).
+func (c *HTTPGitHubClient) ListCheckRunsForRef(ctx context.Context, token, owner, repo, ref, checkName string) ([]CheckRunRecord, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if !gitrev.IsSHA40(ref) {
+		return nil, fmt.Errorf("invalid commit ref: %q", ref)
+	}
+	q := url.Values{}
+	if strings.TrimSpace(checkName) != "" {
+		q.Set("check_name", strings.TrimSpace(checkName))
+	}
+	q.Set("status", "completed")
+	q.Set("filter", "latest")
+	q.Set("per_page", "10")
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/commits/%s/check-runs?%s",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(ref), q.Encode())
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("list check runs: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read check runs response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github list check runs failed (HTTP %d)", resp.StatusCode)
+	}
+	var parsed struct {
+		CheckRuns []CheckRunRecord `json:"check_runs"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode check runs response: %w", err)
+	}
+	return parsed.CheckRuns, nil
+}
+
+// ListIssueComments queries recent comments on a pull request to locate a
+// bot-authored sticky PR Gate comment when no Check Run exists for `before`.
+func (c *HTTPGitHubClient) ListIssueComments(ctx context.Context, token, owner, repo string, pullNumber int) ([]IssueComment, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull number: %d", pullNumber)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=100",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("list issue comments: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read issue comments response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github list issue comments failed (HTTP %d)", resp.StatusCode)
+	}
+	var comments []IssueComment
+	if err := json.Unmarshal(body, &comments); err != nil {
+		return nil, fmt.Errorf("decode issue comments response: %w", err)
+	}
+	return comments, nil
 }

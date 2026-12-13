@@ -477,3 +477,91 @@ func TestRenderScrubbedCatchesPlantedTokensAndFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestStateMarkerRoundTripAndFailClosedEligibility(t *testing.T) {
+	// 1. Clean passing report emits StickyMarker on line 1 and StateMarker on line 2.
+	passRep := Evaluate(EvalInput{
+		Mode:            "enforce",
+		BaseSHA:         testBase,
+		HeadSHA:         testHead,
+		MergeBaseSHA:    testBase,
+		LastReviewedSHA: testBase,
+		DiffMode:        DiffModeIncremental,
+		Range:           cleanRange(),
+		Blast:           cleanBlast(),
+	})
+	if !passRep.CanEmitStateMarker() {
+		t.Fatalf("clean passing report must be eligible to emit state marker")
+	}
+	md := RenderMarkdown(passRep)
+	lines := strings.Split(md, "\n")
+	if len(lines) < 2 || lines[0] != StickyMarker {
+		t.Fatalf("line 1 must remain StickyMarker, got:\n%s", md)
+	}
+	parsed, ok := ParseStateMarker(md)
+	if !ok {
+		t.Fatalf("ParseStateMarker failed on rendered passing markdown:\n%s", md)
+	}
+	if parsed.Version != 1 || parsed.LastReviewedSHA != testHead || parsed.MergeBaseSHA != testBase {
+		t.Fatalf("unexpected parsed state marker: %+v", parsed)
+	}
+	if !strings.Contains(md, "- **Diff mode:** `incremental`\n") {
+		t.Fatalf("expected diff mode bullet in markdown:\n%s", md)
+	}
+	// RenderScrubbed must preserve both StickyMarker and StateMarker.
+	scrubbed, err := RenderScrubbed(context.Background(), passRep, nil)
+	if err != nil {
+		t.Fatalf("RenderScrubbed: %v", err)
+	}
+	if m2, ok := ParseStateMarker(scrubbed.Markdown); !ok || m2.LastReviewedSHA != testHead {
+		t.Fatalf("RenderScrubbed altered or dropped state marker: %+v ok=%t\n%s", m2, ok, scrubbed.Markdown)
+	}
+
+	// 2. Degraded, blocked, error, and skipped reports must NEVER emit a state marker.
+	rngDeg := cleanRange()
+	rngDeg.Status = "degraded"
+	rngDeg.Passed = false
+	rngDeg.Degraded = []verify.RangeDegraded{{Code: verify.DegradedSensitivePathChanged, Path: ".gitattributes"}}
+	degRep := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rngDeg, Blast: cleanBlast(),
+	})
+	if degRep.CanEmitStateMarker() {
+		t.Fatalf("degraded report must NEVER emit state marker")
+	}
+	if _, ok := ParseStateMarker(RenderMarkdown(degRep)); ok {
+		t.Fatalf("degraded markdown must not contain a state marker")
+	}
+
+	f := "pkg/a.go"
+	ln := 10
+	rngFail := cleanRange()
+	rngFail.Status = "blocked"
+	rngFail.Passed = false
+	rngFail.Gaps = []verify.Gap{{
+		ID: "GAP-1", Severity: "high", GapType: "stub_detected", Blocking: true, File: &f, Line: &ln,
+	}}
+	failRep := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rngFail, Blast: cleanBlast(),
+	})
+	if failRep.CanEmitStateMarker() {
+		t.Fatalf("blocked report must NEVER emit state marker")
+	}
+	if _, ok := ParseStateMarker(RenderMarkdown(failRep)); ok {
+		t.Fatalf("blocked markdown must not contain a state marker")
+	}
+
+	// 3. Reject malformed, wrong-version, zero-SHA, or non-40-hex markers.
+	for _, bad := range []string{
+		"no marker here",
+		StateMarkerPrefix + `{"v":2,"last_reviewed_sha":"` + testHead + `"}` + StateMarkerSuffix,
+		StateMarkerPrefix + `{"v":1,"last_reviewed_sha":"` + strings.Repeat("0", 40) + `"}` + StateMarkerSuffix,
+		StateMarkerPrefix + `{"v":1,"last_reviewed_sha":"not-a-sha"}` + StateMarkerSuffix,
+		StateMarkerPrefix + `{"v":1,"last_reviewed_sha":"` + testHead + `","merge_base_sha":"bad"}` + StateMarkerSuffix,
+	} {
+		if _, ok := ParseStateMarker(bad); ok {
+			t.Errorf("ParseStateMarker accepted invalid input: %q", bad)
+		}
+	}
+}

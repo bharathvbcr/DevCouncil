@@ -30,6 +30,17 @@ const (
 	// Callers must match BOTH this marker AND the bot author when updating comments.
 	StickyMarker = "<!-- devcouncil:pr-gate -->"
 
+	// StateMarkerPrefix and StateMarkerSuffix delimit the hidden HTML comment
+	// carrying privacy-safe PR Gate incremental review state in Check Run
+	// summaries and sticky PR comments.
+	StateMarkerPrefix = "<!-- devcouncil:pr-gate:state "
+	StateMarkerSuffix = " -->"
+
+	// DiffMode values describe how the PR diff range was computed.
+	DiffModeFull        = "full"
+	DiffModeIncremental = "incremental"
+	DiffModeRangeDiff   = "range_diff"
+
 	OutcomeSuccess = "success"
 	OutcomeFailure = "failure"
 	OutcomeError   = "error"
@@ -47,15 +58,26 @@ const (
 	MaxMarkdownRows      = 100
 )
 
+// StateMarker is the structured, privacy-safe state embedded in completed
+// passing PR Gate Check Runs and sticky PR comments. It contains ONLY
+// validated 40-hex commit SHAs and a schema version.
+type StateMarker struct {
+	Version         int    `json:"v"`
+	LastReviewedSHA string `json:"last_reviewed_sha"`
+	MergeBaseSHA    string `json:"merge_base_sha,omitempty"`
+}
+
 // EvalInput holds the pre-collected verification and blast inputs for Evaluate.
 type EvalInput struct {
-	Mode         string
-	BaseSHA      string
-	HeadSHA      string
-	MergeBaseSHA string
-	Range        verify.RangeResult
-	Blast        *devmap.Blast
-	BlastErr     error
+	Mode            string
+	BaseSHA         string
+	HeadSHA         string
+	MergeBaseSHA    string
+	LastReviewedSHA string
+	DiffMode        string
+	Range           verify.RangeResult
+	Blast           *devmap.Blast
+	BlastErr        error
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }
@@ -143,6 +165,8 @@ type Report struct {
 	BaseSHA           string             `json:"base_sha,omitempty"`
 	HeadSHA           string             `json:"head_sha,omitempty"`
 	MergeBaseSHA      string             `json:"merge_base_sha,omitempty"`
+	LastReviewedSHA   string             `json:"last_reviewed_sha,omitempty"`
+	DiffMode          string             `json:"diff_mode,omitempty"`
 	ErrorCode         string             `json:"error_code,omitempty"`
 	Summary           SummaryCounts      `json:"summary"`
 	GatesRun          []string           `json:"gates_run"`

@@ -810,6 +810,197 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	}
 }
 
+func TestPRGateE2EIncrementalFastForwardRangeDiffAndFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+
+	makeDynamicDevmap := func(t *testing.T) (string, string) {
+		t.Helper()
+		binDir := t.TempDir()
+		bin := filepath.Join(binDir, "devmap")
+		logFile := filepath.Join(binDir, "blast-base.log")
+		script := `#!/bin/sh
+if [ "$1" = "--json" ]; then shift; fi
+case "$1" in
+  manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
+  build) echo '{"nodes":2,"edges":1}'; exit 0 ;;
+  status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
+  blast)
+    shift
+    base=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --since=*) base="${1#--since=}"; shift ;;
+        --since|--base) base="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s\n' "$base" > ` + logFile + `
+    head="$(git rev-parse HEAD)"
+    files="$(git diff --name-only --no-renames "$base" "$head" | awk 'BEGIN{ORS=""; first=1} NF{if(!first) printf ","; first=0; printf "{\"path\":\"%s\",\"status\":{\"kind\":\"modified\"}}", $0}')"
+    printf '{"change":"%s..%s","complete":true,"changed_files":[%s],"seeds":[],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]}\n' "$base" "$head" "$files"
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+`
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return bin, logFile
+	}
+
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 1 }\n")
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	// Commit 1 on PR branch modifies a.go.
+	git("checkout", "-b", "feature")
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 1: update a.go")
+	c1 := git("rev-parse", "HEAD")
+
+	// Commit 2 on PR branch (fast-forward) modifies b.go.
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 2: update b.go")
+	c2 := git("rev-parse", "HEAD")
+
+	devmapBin, blastLog := makeDynamicDevmap(t)
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+
+	// 1. Incremental fast-forward: --last-reviewed-sha=c1 must diff only c1..c2 (1 file: b.go).
+	mdOut := filepath.Join(t.TempDir(), "inc.md")
+	stdout1, restoreOut1 := swapStdout(t)
+	stderr1, restoreErr1 := swapStderr(t)
+	code1 := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", c2,
+		"--last-reviewed-sha", c1,
+		"--devmap", devmapBin,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+		"--markdown-out", mdOut,
+	})
+	restoreErr1()
+	restoreOut1()
+	if code1 != prgate.ExitPass {
+		t.Fatalf("incremental exit=%d want 0\nstderr=%s\nstdout=%s", code1, stderr1.String(), stdout1.String())
+	}
+	var rep1 prgate.Report
+	if err := json.Unmarshal(stdout1.Bytes(), &rep1); err != nil {
+		t.Fatal(err)
+	}
+	if rep1.DiffMode != prgate.DiffModeIncremental || rep1.LastReviewedSHA != c1 || rep1.Summary.ChangedFiles != 1 {
+		t.Fatalf("expected incremental diff of 1 file from %s, got mode=%q last=%q files=%d", c1, rep1.DiffMode, rep1.LastReviewedSHA, rep1.Summary.ChangedFiles)
+	}
+	if gotBlastBase := strings.TrimSpace(mustReadFile(t, blastLog)); gotBlastBase != c1 {
+		t.Fatalf("expected devmap blast --base %s, got %s", c1, gotBlastBase)
+	}
+	if m, ok := prgate.ParseStateMarker(mustReadFile(t, mdOut)); !ok || m.LastReviewedSHA != c2 || m.MergeBaseSHA != base {
+		t.Fatalf("expected state marker for %s in markdown, got %+v ok=%t", c2, m, ok)
+	}
+
+	// 2. Force-push / rebase: rewrite commit 2 while keeping commit 1 identical (`=`),
+	// rebased onto a new main commit. git range-diff must skip unchanged commit 1
+	// and diff only newC1..newC2 (1 file: b.go).
+	git("checkout", "main")
+	writeRepoFile(t, repo, "main_only.go", "package app\nfunc MainOnly() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "advance main")
+	newBase := git("rev-parse", "HEAD")
+
+	git("checkout", "-b", "feature-rebased", newBase)
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 1: update a.go")
+	newC1 := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 3 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 2: update b.go again")
+	newC2 := git("rev-parse", "HEAD")
+
+	stdout2, restoreOut2 := swapStdout(t)
+	stderr2, restoreErr2 := swapStderr(t)
+	code2 := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", newBase,
+		"--head", newC2,
+		"--last-reviewed-sha", c2,
+		"--devmap", devmapBin,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+	})
+	restoreErr2()
+	restoreOut2()
+	if code2 != prgate.ExitPass {
+		t.Fatalf("range-diff exit=%d want 0\nstderr=%s\nstdout=%s", code2, stderr2.String(), stdout2.String())
+	}
+	var rep2 prgate.Report
+	if err := json.Unmarshal(stdout2.Bytes(), &rep2); err != nil {
+		t.Fatal(err)
+	}
+	if rep2.DiffMode != prgate.DiffModeRangeDiff || rep2.LastReviewedSHA != c2 || rep2.Summary.ChangedFiles != 1 {
+		t.Fatalf("expected range_diff of 1 rewritten file, got mode=%q last=%q files=%d", rep2.DiffMode, rep2.LastReviewedSHA, rep2.Summary.ChangedFiles)
+	}
+	if gotBlastBase := strings.TrimSpace(mustReadFile(t, blastLog)); gotBlastBase != newC1 {
+		t.Fatalf("expected range-diff devmap blast --base %s (unchanged prefix), got %s", newC1, gotBlastBase)
+	}
+
+	// 3. Full-diff fallback when --last-reviewed-sha does not exist in local git history.
+	missingSHA := strings.Repeat("a", 40)
+	stdout3, restoreOut3 := swapStdout(t)
+	stderr3, restoreErr3 := swapStderr(t)
+	code3 := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", newBase,
+		"--head", newC2,
+		"--last-reviewed-sha", missingSHA,
+		"--devmap", devmapBin,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+	})
+	restoreErr3()
+	restoreOut3()
+	if code3 != prgate.ExitPass {
+		t.Fatalf("fallback exit=%d want 0\nstderr=%s\nstdout=%s", code3, stderr3.String(), stdout3.String())
+	}
+	var rep3 prgate.Report
+	if err := json.Unmarshal(stdout3.Bytes(), &rep3); err != nil {
+		t.Fatal(err)
+	}
+	if rep3.DiffMode != prgate.DiffModeFull || rep3.LastReviewedSHA != "" || rep3.Summary.ChangedFiles != 2 {
+		t.Fatalf("expected full-diff fallback with 2 files, got mode=%q last=%q files=%d", rep3.DiffMode, rep3.LastReviewedSHA, rep3.Summary.ChangedFiles)
+	}
+	if gotBlastBase := strings.TrimSpace(mustReadFile(t, blastLog)); gotBlastBase != newBase {
+		t.Fatalf("expected fallback devmap blast --base %s, got %s", newBase, gotBlastBase)
+	}
+
+	// 4. Malformed --last-reviewed-sha -> exit 64 (usage error).
+	_, restoreErr4 := swapStderr(t)
+	code4 := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", newBase,
+		"--head", newC2,
+		"--last-reviewed-sha", "not-a-sha",
+	})
+	restoreErr4()
+	if code4 != prgate.ExitUsage {
+		t.Fatalf("bad --last-reviewed-sha exit=%d want 64", code4)
+	}
+}
+
 func mustReadFile(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
