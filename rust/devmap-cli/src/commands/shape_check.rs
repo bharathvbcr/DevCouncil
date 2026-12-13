@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::commands::routes::{repo_root_for, report_scan, scan_budget};
-use crate::output::{emit_json, open_for_read};
+use crate::output::{emit_json, open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "ShapeCheck")]
@@ -25,19 +25,33 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_files,
         max_file_bytes,
     } = args;
-    let store = open_for_read(cli)?.require_plain()?;
+    let read_store = open_for_read(cli)?;
     let budget = scan_budget(*max_files, *max_file_bytes);
-    let root = repo_root_for(&store, path)?;
-    let checked = devmap_query::api_routes::shape_check_from_store(
-        &root,
-        &store,
-        &budget,
-        filter.as_deref(),
-    )?;
-    if cli.json {
-        emit_json(cli, &checked)?;
-    } else {
-        report_shape_check(&checked);
+    let checked = match &read_store {
+        ReadStore::Plain(store) => {
+            let root = repo_root_for(store, path)?;
+            devmap_query::api_routes::shape_check_from_store(
+                &root,
+                store,
+                &budget,
+                filter.as_deref(),
+            )?
+        }
+        // A lane has no standalone store to stream from, so its route view is
+        // built from the base merged with the lane's delta.
+        ReadStore::Stacked(stacked) => {
+            let root = stacked.worktree_root().to_path_buf();
+            let graph = devmap_query::graph_core_for_stacked(stacked)?;
+            devmap_query::api_routes::shape_check(&root, &graph, &budget, filter.as_deref())
+        }
+    };
+    match &read_store {
+        ReadStore::Plain(_) if cli.json => emit_json(cli, &checked)?,
+        _ if cli.json => read_store.emit_answer(cli, checked)?,
+        _ => {
+            report_shape_check(&checked);
+            read_store.warn_incomplete()?;
+        }
     }
     Ok(())
 }

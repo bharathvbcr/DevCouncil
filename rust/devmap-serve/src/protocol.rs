@@ -336,7 +336,13 @@ fn default_cone_depth() -> u32 {
 /// would scan a different tree or nothing — and a scan of nothing reports every
 /// route as uncalled. The CLI falls back to its path argument; a socket or MCP
 /// request has no path argument to fall back to, so it refuses.
-fn route_scan_root(store: &Store) -> anyhow::Result<std::path::PathBuf> {
+fn route_scan_root(
+    store: &Store,
+    stacked: Option<&devmap_query::stacked::StackedStore>,
+) -> anyhow::Result<std::path::PathBuf> {
+    if let Some(stacked) = stacked {
+        return Ok(stacked.worktree_root().to_path_buf());
+    }
     store
         .latest_repo_root()?
         .map(std::path::PathBuf::from)
@@ -356,17 +362,6 @@ fn git_joined_graph<'a>(
         Some(stacked) => dc_regress_store::StoreGraph::from_stacked(stacked),
         None => dc_regress_store::StoreGraph::for_indexed_repo(store),
     }
-}
-
-fn refuse_stacked_route_command(
-    command: &str,
-    stacked: &devmap_query::stacked::StackedStore,
-) -> anyhow::Result<()> {
-    anyhow::bail!(
-        "worktree at {} uses a stacked delta store (no standalone devmap.sqlite); \
-         `{command}` requires a standalone store, so run `devmap build` in that worktree first",
-        stacked.worktree_root().display()
-    )
 }
 
 /// Which of `blast`'s two selectors was given, refusing neither and both.
@@ -1820,11 +1815,10 @@ pub(crate) fn dispatch(
     dispatch_with_stacked(store, None, request, cancel, unapplied)
 }
 
-/// [`dispatch`] over a stacked worktree: `stacked` carries the lane's delta,
-/// and the engine and git-joined commands (`blast`, `suspects`) answer from the
-/// base merged with it. `store` must be the stacked store's own base
-/// (`StackedStore::base_store`); route commands (`routes`, `api_impact`) fail
-/// closed on stacked lanes until stacked `graph_core` construction exists.
+/// [`dispatch`] over a stacked worktree: `stacked` carries the lane's delta, and
+/// the engine, git-joined commands (`blast`, `suspects`), and route views
+/// (`routes`, `api_impact`) answer from the base merged with it. `store` must
+/// be the stacked store's own base (`StackedStore::base_store`).
 pub(crate) fn dispatch_with_stacked(
     store: &Store,
     stacked: Option<&devmap_query::stacked::StackedStore>,
@@ -2239,16 +2233,29 @@ pub(crate) fn dispatch_with_stacked(
             Ok(serde_json::to_value(report)?)
         }
         IpcCommand::Routes { filter, budget } => {
-            if let Some(stacked) = stacked {
-                refuse_stacked_route_command("devmap_routes", stacked)?;
-            }
-            let root = route_scan_root(store)?;
-            let mut mapped = devmap_query::api_routes::route_map_from_store(
-                &root,
-                store,
-                &route_scan_budget(cancel),
-                filter.as_deref(),
-            )?;
+            let root = route_scan_root(store, stacked)?;
+            let mut mapped = match stacked {
+                // A lane has no standalone store to stream from, so its route
+                // view is built from the base merged with the lane's delta.
+                Some(stacked) => {
+                    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
+                    let mut mapped = devmap_query::api_routes::route_map(
+                        &root,
+                        &graph,
+                        &route_scan_budget(cancel),
+                    );
+                    if let Some(filter) = filter.as_deref() {
+                        devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
+                    }
+                    mapped
+                }
+                None => devmap_query::api_routes::route_map_from_store(
+                    &root,
+                    store,
+                    &route_scan_budget(cancel),
+                    filter.as_deref(),
+                )?,
+            };
             // A scan the caller abandoned says so in `scan.cancelled`, but the
             // dispatcher's contract is the engine arms': a cancelled request
             // answers with `QueryCancelled`, never a value that could be read
@@ -2259,16 +2266,23 @@ pub(crate) fn dispatch_with_stacked(
             Ok(mapped)
         }
         IpcCommand::ApiImpact { route } => {
-            if let Some(stacked) = stacked {
-                refuse_stacked_route_command("devmap_api_impact", stacked)?;
-            }
-            let root = route_scan_root(store)?;
-            let impact = devmap_query::api_routes::api_impact_from_store(
-                &root,
-                store,
-                &route_scan_budget(cancel),
-                &route,
-            )?;
+            let root = route_scan_root(store, stacked)?;
+            let impact = if let Some(stacked) = stacked {
+                let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
+                devmap_query::api_routes::api_impact(
+                    &root,
+                    &graph,
+                    &route_scan_budget(cancel),
+                    &route,
+                )
+            } else {
+                devmap_query::api_routes::api_impact_from_store(
+                    &root,
+                    store,
+                    &route_scan_budget(cancel),
+                    &route,
+                )?
+            };
             cancel.check()?;
             Ok(impact)
         }

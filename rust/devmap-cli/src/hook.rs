@@ -10342,6 +10342,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn post_tool_use_blast_on_stacked_lane_includes_delta_callers() {
+        let (base, _main, lane) = stacked_lane_fixture("stacked-blast-delta");
+        // Add a new caller in the stacked worktree and sync delta.sqlite.
+        std::fs::write(
+            lane.join("delta_caller.rs"),
+            "use crate::lib::base_only;\npub fn stacked_hook_caller() {\n    base_only();\n}\n",
+        )
+        .unwrap();
+        {
+            let mut stacked = devmap_query::StackedStore::open(&lane).expect("open lane");
+            stacked.sync_worktree().expect("sync delta");
+        }
+        let payload = json!({
+            "file_path": lane.join("lib.rs").to_str().unwrap(),
+            "old_string": "pub fn base_only()",
+            "new_string": "pub fn base_only() /* edited */"
+        });
+        let note = compose_write_blast(&lane, &payload, Duration::from_secs(10))
+            .expect("stacked lane blast must produce a note");
+        assert!(
+            note.contains("stacked_hook_caller"),
+            "PostToolUse blast hook must use StoreGraph::from_stacked and include delta callers: {note}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A writer holding the lane's delta past the hook's budget is "could not
     /// look (delta busy)", within the budget: never an empty or clean blast, and
     /// never the generic "could not be opened" (card ft-983bd7bc).
