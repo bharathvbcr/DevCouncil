@@ -13,6 +13,11 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v35's payload-bucketed literal index, back to the unpartitioned v34 one.
+#[allow(dead_code)]
+pub const REDUCE_V35_TO_V34: &str = "DROP INDEX IF EXISTS idx_payload_literals_bucket_value;
+     CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON payload_literals (value);";
+
 /// v34's `payload_routes` table.
 #[allow(dead_code)]
 pub const REDUCE_V34_TO_V33: &str = "DROP TABLE IF EXISTS payload_routes;";

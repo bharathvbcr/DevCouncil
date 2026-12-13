@@ -1358,7 +1358,7 @@ impl Store {
             };
             let inserted = (|| -> Result<()> {
                 // On a cold write into an empty `payload_literals` table, drop
-                // `idx_payload_literals_value` before the bulk insert loop and
+                // `idx_payload_literals_bucket_value` before the bulk insert loop and
                 // rebuild it once afterwards so SQLite sorts the index entries
                 // in one pass instead of doing random B-tree inserts per row.
                 //
@@ -1385,7 +1385,9 @@ impl Store {
                         )?;
                         if literals_table_empty {
                             tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
-                            tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
+                            tx.execute_batch(
+                                "DROP INDEX IF EXISTS idx_payload_literals_bucket_value",
+                            )?;
                             true
                         } else {
                             false
@@ -1483,8 +1485,11 @@ impl Store {
                         .map(|stmt| stmt.discard());
                     if loop_result.is_ok() {
                         tx.execute_batch(
-                            "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                                ON payload_literals (value)",
+                            // The same index, expression included, that
+                            // `MIGRATION_V34_TO_V35` creates: exact literal
+                            // search probes it by `payload_id / 64`.
+                            "CREATE INDEX IF NOT EXISTS idx_payload_literals_bucket_value
+                                ON payload_literals (payload_id / 64, value)",
                         )?;
                     }
                 }

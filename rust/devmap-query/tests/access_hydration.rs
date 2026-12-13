@@ -88,14 +88,14 @@ fn make_ref_edge(
 
 /// `access_mode` is payload-only and bumps neither the store schema nor the
 /// extraction schema. The PR pinned the numbers of its base (store 30,
-/// extraction 109); the branch has since moved the store ladder to 34 and the
-/// extraction schema to 120 through other changes, while the minimum reader
-/// stays 30, which is what lets an older reader open a payload carrying
-/// `access_mode`.
+/// extraction 109); the branch has since moved the store ladder to 35 and the
+/// extraction schema to 120 through other changes. The minimum reader is 35
+/// since v35 replaced the literal value index (an older reader's schema gate
+/// would demand the dropped one); `access_mode` itself raised neither.
 #[test]
 fn schema_constants_remain_unchanged() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 34);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
     assert_eq!(EXTRACTION_SCHEMA_VERSION, "120");
 }
 

@@ -58,7 +58,7 @@ fn write_sample_store(db: &Path, docstring: &str) {
 }
 
 #[test]
-fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
+fn v31_to_v32_migration_backfills_ask_fts_and_stamps_the_current_reader_floor() {
     let dir = temp_dir("migrate");
     let db = dir.join("devmap.sqlite");
     write_sample_store(&db, "evicts stale LLMCache entries after timeout");
@@ -74,10 +74,10 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
         .unwrap();
     }
 
-    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts), migrate_to_v33 and migrate_to_v34.
+    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts), migrate_to_v33, migrate_to_v34 and migrate_to_v35.
     let store = Store::open(&db).unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 34);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let version: i32 = conn
@@ -88,8 +88,11 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 34);
-    assert_eq!(floor, 30, "v30 read-only readers must still be admitted");
+    assert_eq!(version, 35);
+    // v32-v34 kept the floor at 30; v35 raised it (the literal value index
+    // an older reader's schema gate demands is gone), and a writer open
+    // stamps the floor of the binary that wrote it.
+    assert_eq!(floor, MIN_READER_SCHEMA_VERSION);
 
     // Querying by camelCase-split docstring terms ("llm", "cache", "timeout")
     // and symbol name terms ("http", "response") must find parseHTTPResponse.

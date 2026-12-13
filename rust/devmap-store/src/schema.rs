@@ -1417,6 +1417,19 @@ pub const INDEXES_REMOVED_BY_V28: &[&str] = &[
     "idx_file_payloads_identity",
 ];
 
+/// Indexes removed by v35 (`MIGRATION_V34_TO_V35`) whose `CREATE INDEX` is
+/// still in an earlier batch of [`FRESH_SCHEMA_BATCHES`].
+pub const INDEXES_REMOVED_BY_V35: &[&str] = &["idx_payload_literals_value"];
+
+/// Bucket width (in `payload_id`s) for `idx_payload_literals_bucket_value`.
+///
+/// Partitioning the literal-value index by `payload_id / LITERAL_VALUE_BUCKET_SIZE`
+/// confines incremental writes on `Copy`-seeded lanes to the rightmost 1–2
+/// buckets instead of scattering B-tree page dirties across the entire literal
+/// keyspace (~16.8 MiB per 20-file edit on the unpartitioned index). Exact
+/// literal queries probe each active generation bucket with a B-tree seek.
+pub const LITERAL_VALUE_BUCKET_SIZE: i64 = 64;
+
 /// v28: symbols, literals and full-text rows belong to a *payload*, and a
 /// file's membership and digests live for a *range* of generations.
 ///
@@ -1914,7 +1927,24 @@ CREATE TABLE IF NOT EXISTS payload_routes (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 34;
+/// v35: replace the global `idx_payload_literals_value(value)` B-tree with a
+/// payload-bucketed index `(payload_id / 64, value)`.
+///
+/// On `Copy`-seeded worktree lanes, a 20-file incremental build inserts new
+/// monotonically increasing `payload_id`s whose string literals span the entire
+/// alphabetical keyspace. With an unpartitioned `(value)` index, those inserts
+/// dirty ~1,075 distinct 16 KiB pages (16.8 MiB of 28.7 MiB total divergence).
+/// Leading with `payload_id / 64` confines incremental writes to the rightmost
+/// 1–2 buckets while exact literal queries still use indexed B-tree seeks per
+/// active bucket.
+pub const MIGRATION_V34_TO_V35: &str = r#"
+DROP INDEX IF EXISTS idx_payload_literals_value;
+
+CREATE INDEX IF NOT EXISTS idx_payload_literals_bucket_value
+    ON payload_literals (payload_id / 64, value);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 35;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1942,11 +1972,14 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 34;
 ///   joining it by `rowid & 4294967295` would resolve a payload's symbols to
 ///   the wrong rows and answer without an error. v29 is this as well: it
 ///   changes the storage class of `file_payloads.extraction_json` from `TEXT`
-///   to a compressed `BLOB`, which no earlier binary can decode.
+///   to a compressed `BLOB`, which no earlier binary can decode. v35 is this
+///   too: it drops `idx_payload_literals_value`, which an older reader's
+///   schema gate (`declared_index_names`) still demands, so that reader would
+///   refuse the store as damaged rather than read it.
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 35;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -1962,6 +1995,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (32, 30),
     (33, 30),
     (34, 30),
+    (35, 35),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2050,6 +2084,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V32_TO_V33,
     // v34 adds `payload_routes` for direct indexed route queries.
     MIGRATION_V33_TO_V34,
+    // v35 replaces `idx_payload_literals_value` with `idx_payload_literals_bucket_value`.
+    MIGRATION_V34_TO_V35,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2142,9 +2178,9 @@ pub fn declared_index_statements() -> Vec<String> {
                 continue;
             };
             let statement = format!("CREATE {};", chunk[..end].trim());
-            if INDEXES_REMOVED_BY_V28
-                .iter()
-                .any(|removed| index_name_of(body) == *removed)
+            let idx_name = index_name_of(body);
+            if INDEXES_REMOVED_BY_V28.contains(&idx_name)
+                || INDEXES_REMOVED_BY_V35.contains(&idx_name)
             {
                 continue;
             }
@@ -2175,7 +2211,10 @@ pub fn declared_index_names() -> Vec<String> {
                 .chars()
                 .take_while(|c| !c.is_whitespace() && *c != '(' && *c != ';')
                 .collect();
-            if !name.is_empty() && !INDEXES_REMOVED_BY_V28.contains(&name.as_str()) {
+            if !name.is_empty()
+                && !INDEXES_REMOVED_BY_V28.contains(&name.as_str())
+                && !INDEXES_REMOVED_BY_V35.contains(&name.as_str())
+            {
                 names.push(name);
             }
         }

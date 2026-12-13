@@ -224,3 +224,8 @@ required-features = ["parse"]
 [[test]]
 name = "v31_edge_snapshot_and_status_summary"
 required-features = ["parse"]
+
+# Builds its generations from extracted source (`extract_file`).
+[[test]]
+name = "v35_literal_bucket_index"
+required-features = ["parse"]

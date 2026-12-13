@@ -1222,7 +1222,9 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected unresolved_texts lookup to use its UNIQUE(text) autoindex, got: {text_lookup_plan}"
     );
 
-    // Confirm a v31+ store maintains the v30 reader compatibility floor.
+    // The store is stamped at the current schema with the current reader
+    // floor. (This pinned 33/30 while the ladder had moved on to 34; v35
+    // raised the floor to 35 when it replaced the literal value index.)
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
@@ -1233,8 +1235,8 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, 33);
-    assert_eq!(floor, 30);
+    assert_eq!(version, devmap_store::CURRENT_SCHEMA_VERSION);
+    assert_eq!(floor, devmap_store::MIN_READER_SCHEMA_VERSION);
 
     let _ = fs::remove_dir_all(&dir);
 }
