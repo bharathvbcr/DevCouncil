@@ -619,7 +619,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	if m := sessionMargin(area.W); m > 0 {
 		area = area.Pad(0, m, 0, m)
 	}
-	if drawerRect.Empty() && v.Focus == CtxInspector {
+	if drawerRect.Empty() && v.Focus == CtxInspector && (v.Inspector == nil || !v.Inspector.modal || area.W < inspectorModalMinWidth) {
 		v.Focus = CtxPrompt
 	}
 

@@ -112,10 +112,14 @@ func TestResponsiveLiveThoughtFallbackAndInspectorToggle(t *testing.T) {
 		Event:     ui.Event{Kind: ui.KindReasoning, Text: "evaluating narrow layout fallback"},
 	})
 
-	// At 100 columns (< inspectorMinWidth=116), drawerRect is empty so the
-	// compact liveThoughtPreview strip must appear, while Inspector.Open stays true.
+	// At 100 columns (< inspectorMinWidth=116), drawerRect is empty and modal
+	// is NOT auto-opened, so the compact liveThoughtPreview strip must appear
+	// unobstructed while Inspector.Open stays true.
 	buf := drawAt(a, 100, 24)
 	frame := bufferString(buf)
+	if !a.overlayRect.Empty() || !v.Inspector.rect.Empty() {
+		t.Fatalf("100 cols: must not auto-open modal on narrow draw, overlay=%+v ins=%+v", a.overlayRect, v.Inspector.rect)
+	}
 	if !strings.Contains(frame, "evaluating narrow layout fallback") {
 		t.Fatalf("100 cols: expected liveThoughtPreview strip when drawer is hidden:\n%s", frame)
 	}
@@ -123,12 +127,15 @@ func TestResponsiveLiveThoughtFallbackAndInspectorToggle(t *testing.T) {
 		t.Fatal("100 cols: AgentView.Draw must keep v.Inspector.Open unchanged")
 	}
 
-	// Pressing ctrl+b at 100 columns with the Inspector open closes it, says
-	// so, and must not silence live reasoning. (It used to claim a 116-column
-	// minimum while toggling, which described a drawer that was never drawn.)
+	// Pressing ctrl+b at 100 columns explicitly opens the modal overlay; a
+	// second ctrl+b closes it and keeps live reasoning visible.
 	key(a, "ctrl+b")
-	if v.Inspector.Open || a.notice != "inspector closed" {
-		t.Fatalf("ctrl+b at 100 cols: open=%v notice=%q, want closed with \"inspector closed\"", v.Inspector.Open, a.notice)
+	if !v.Inspector.Open || !v.Inspector.modal || !strings.Contains(a.notice, "modal") {
+		t.Fatalf("first ctrl+b at 100 cols: open=%v modal=%v notice=%q, want modal open", v.Inspector.Open, v.Inspector.modal, a.notice)
+	}
+	key(a, "ctrl+b")
+	if v.Inspector.Open || v.Inspector.modal || a.notice != "inspector closed" {
+		t.Fatalf("second ctrl+b at 100 cols: open=%v modal=%v notice=%q, want closed with \"inspector closed\"", v.Inspector.Open, v.Inspector.modal, a.notice)
 	}
 	buf = drawAt(a, 100, 24)
 	frame = bufferString(buf)
