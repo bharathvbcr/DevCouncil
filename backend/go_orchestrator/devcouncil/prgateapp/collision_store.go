@@ -740,12 +740,12 @@ func (s *SQLiteCollisionStore) execSQL(ctx context.Context, query string, jsonMo
 	if runCtx == nil {
 		runCtx = context.Background()
 	}
-	var cmd *exec.Cmd
+	args := []string{"-safe", "-batch", "-cmd", ".timeout 5000"}
 	if jsonMode {
-		cmd = exec.CommandContext(runCtx, "sqlite3", "-safe", "-batch", "-cmd", ".timeout 5000", "-json", s.dbPath)
-	} else {
-		cmd = exec.CommandContext(runCtx, "sqlite3", "-safe", "-batch", "-cmd", ".timeout 5000", s.dbPath)
+		args = append(args, "-json")
 	}
+	args = append(args, s.dbPath)
+	cmd := exec.CommandContext(runCtx, "sqlite3", args...)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Env = sqliteSubprocessEnv()

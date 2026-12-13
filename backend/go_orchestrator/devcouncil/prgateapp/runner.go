@@ -316,29 +316,6 @@ const (
 	maxVerifyOutputBytes = 1 << 20  // 1 MiB cap for manvi verify stdout/stderr
 )
 
-type cappedBuffer struct {
-	buf      bytes.Buffer
-	limit    int
-	overflow bool
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	if c.limit <= 0 {
-		return len(p), nil
-	}
-	remaining := c.limit - c.buf.Len()
-	if remaining <= 0 {
-		c.overflow = true
-		return len(p), nil
-	}
-	if len(p) > remaining {
-		_, _ = c.buf.Write(p[:remaining])
-		c.overflow = true
-		return len(p), nil
-	}
-	return c.buf.Write(p)
-}
-
 func extractChangedFiles(gitRun func([]string, ...string) (string, error), env []string, baseSHA, headSHA string) []string {
 	out, err := gitRun(env, "diff", "--name-only", baseSHA, headSHA)
 	if err != nil || out == "" {
@@ -357,34 +334,34 @@ func extractStablePatchIDs(ctx context.Context, repoDir string, env []string, ba
 	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
 		return nil, errors.New("invalid base or head commit SHA")
 	}
-	diffCmd := exec.CommandContext(ctx, "git",
+	newIsolatedGitCmd := func(args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		proc.ConfigureGroup(cmd)
+		cmd.WaitDelay = subprocessWaitDelay
+		cmd.Dir = repoDir
+		cmd.Env = env
+		return cmd
+	}
+	diffCmd := newIsolatedGitCmd(
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
 		"-c", "protocol.file.allow=never",
 		"-c", "submodule.recurse=false",
 		"diff", "--no-ext-diff", "--binary", baseSHA, headSHA,
 	)
-	proc.ConfigureGroup(diffCmd)
-	diffCmd.WaitDelay = subprocessWaitDelay
-	diffCmd.Dir = repoDir
-	diffCmd.Env = env
 	diffPipe, err := diffCmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("open git diff pipe: %w", err)
 	}
 
-	pidCmd := exec.CommandContext(ctx, "git",
+	pidCmd := newIsolatedGitCmd(
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.fsmonitor=false",
 		"patch-id", "--stable",
 	)
-	proc.ConfigureGroup(pidCmd)
-	pidCmd.WaitDelay = subprocessWaitDelay
-	pidCmd.Dir = repoDir
-	pidCmd.Env = env
 	limitedReader := &io.LimitedReader{R: diffPipe, N: maxPatchDiffBytes + 1}
 	pidCmd.Stdin = limitedReader
-	pidOut := &cappedBuffer{limit: maxVerifyOutputBytes}
+	pidOut := &proc.CappedBuffer{Limit: maxVerifyOutputBytes}
 	pidCmd.Stdout = pidOut
 
 	if err := diffCmd.Start(); err != nil {
@@ -414,9 +391,12 @@ func extractStablePatchIDs(ctx context.Context, repoDir string, env []string, ba
 	if pidErr != nil {
 		return nil, fmt.Errorf("git patch-id failed: %w", pidErr)
 	}
+	if pidOut.Overflowed() {
+		return nil, errors.New("git patch-id output exceeded maximum allowed size")
+	}
 
 	var ids []string
-	for _, line := range strings.Split(strings.TrimSpace(pidOut.buf.String()), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(pidOut.String()), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) > 0 && fields[0] != "" {
 			ids = append(ids, fields[0])
@@ -488,8 +468,8 @@ func runManviVerify(ctx context.Context, manviBin, repoDir, workDir string, base
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = workDir
 	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
-	stdout := &cappedBuffer{limit: maxVerifyOutputBytes}
-	stderr := &cappedBuffer{limit: maxVerifyOutputBytes}
+	stdout := &proc.CappedBuffer{Limit: maxVerifyOutputBytes}
+	stderr := &proc.CappedBuffer{Limit: maxVerifyOutputBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	runErr, timedOut := proc.RunBounded(ctx, cmd.Run)
@@ -501,7 +481,7 @@ func runManviVerify(ctx context.Context, manviBin, repoDir, workDir string, base
 			Summary:   fmt.Sprintf("Manvi verification did not finish within %s; failing closed.", timeout),
 		}
 	}
-	if stdout.overflow {
+	if stdout.Overflowed() {
 		return VerifyReport{
 			Passed:    false,
 			Degraded:  true,
@@ -516,7 +496,7 @@ func runManviVerify(ctx context.Context, manviBin, repoDir, workDir string, base
 		ErrorCode string `json:"error_code"`
 		Summary   string `json:"summary"`
 	}
-	rawOut := bytes.TrimSpace(stdout.buf.Bytes())
+	rawOut := bytes.TrimSpace(stdout.Bytes())
 	if len(rawOut) > 0 && json.Unmarshal(rawOut, &parsed) == nil && (parsed.Passed != nil || parsed.Status != "") {
 		passed := false
 		if parsed.Passed != nil {
