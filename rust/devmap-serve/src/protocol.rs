@@ -677,6 +677,27 @@ pub enum IpcCommand {
         #[serde(default = "default_workspace_rows")]
         limit: u32,
     },
+    /// Cross-repository exact and structural clone grouping over the calling
+    /// repository's own workspace registry.
+    WorkspaceClones {
+        /// `exact`, `structural`, or absent for both.
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        min_nodes: u32,
+        #[serde(default)]
+        cross_repo_only: bool,
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
+    /// Cross-repository exported dead-symbol analysis over the calling
+    /// repository's own workspace registry.
+    WorkspaceDead {
+        #[serde(default)]
+        source_repo: Option<String>,
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
     Preview {
         /// Repository-relative path the buffer would be written to.
         file: String,
@@ -995,6 +1016,32 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             if symbol.len() > MAX_QUERY_BYTES {
                 return Err(format!("symbol exceeds {MAX_QUERY_BYTES} bytes"));
             }
+            if source_repo
+                .as_ref()
+                .is_some_and(|repo| repo.len() > MAX_QUERY_BYTES)
+            {
+                return Err(format!("source_repo exceeds {MAX_QUERY_BYTES} bytes"));
+            }
+            check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::WorkspaceClones {
+            kind,
+            min_nodes: _,
+            cross_repo_only: _,
+            limit,
+        } => {
+            if let Some(raw) = kind.as_deref() {
+                if devmap_query::parse_clone_kind(raw).is_none() {
+                    return Err(format!(
+                        "unknown clone kind {raw:?}: expected `exact` or `structural`"
+                    ));
+                }
+            }
+            check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::WorkspaceDead { source_repo, limit } => {
             if source_repo
                 .as_ref()
                 .is_some_and(|repo| repo.len() > MAX_QUERY_BYTES)
@@ -2018,7 +2065,9 @@ pub(crate) fn dispatch_with_stacked(
         }
         IpcCommand::WorkspaceSearch { .. }
         | IpcCommand::WorkspaceLinks { .. }
-        | IpcCommand::FederateImpact { .. } => {
+        | IpcCommand::FederateImpact { .. }
+        | IpcCommand::WorkspaceClones { .. }
+        | IpcCommand::WorkspaceDead { .. } => {
             // Refused here rather than answered from the root this store
             // recorded: a store can be copied between checkouts, and the
             // registry these read decides which other repositories are opened.
