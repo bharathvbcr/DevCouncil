@@ -1904,3 +1904,19 @@ func (r *Registry) Has(name string) bool {
 	_, ok := r.tools[name]
 	return ok
 }
+
+// Schema returns a read-only copy of the registered schema for name, or false
+// if no tool with that name is registered.
+func (r *Registry) Schema(name string) (llm.ToolSchema, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.tools[name]
+	if !ok {
+		return llm.ToolSchema{}, false
+	}
+	s := t.Schema
+	if len(s.InputSchema) > 0 {
+		s.InputSchema = slices.Clone(s.InputSchema)
+	}
+	return s, true
+}
