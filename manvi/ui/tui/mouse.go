@@ -169,6 +169,10 @@ func (a *App) click(t ActionClick) []Effect {
 			if tab.IsNewButton {
 				return []Effect{EffectNewSession{}}
 			}
+			if tab.SessionIndex >= 0 && tab.SessionIndex < len(a.views) && a.views[tab.SessionIndex].Closing() {
+				a.setNotice("session "+a.views[tab.SessionIndex].Title+" is closing", StatusInfo)
+				return nil
+			}
 			if tab.SessionIndex != a.active {
 				a.setActive(tab.SessionIndex)
 			}

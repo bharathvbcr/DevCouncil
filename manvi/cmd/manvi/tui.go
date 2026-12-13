@@ -330,6 +330,55 @@ type tuiSession struct {
 	roster agents.Roster
 	// fallbacks are the tiers' fallbacks, resolved at attach with the tiers.
 	fallbacks map[agents.Tier]agents.TierSpec
+
+	// lifeMu serializes turn execution against CloseSession so no Submit or
+	// Command starts once closing begins and devcouncil_release_task never
+	// runs concurrently with an active turn.
+	lifeMu      sync.Mutex
+	closing     bool
+	activeTurns int
+	turnsIdle   chan struct{}
+}
+
+func (s *tuiSession) beginTurn() error {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.closing {
+		return fmt.Errorf("session %s is closing", s.id)
+	}
+	if s.activeTurns == 0 {
+		s.turnsIdle = make(chan struct{})
+	}
+	s.activeTurns++
+	return nil
+}
+
+func (s *tuiSession) endTurn() {
+	s.lifeMu.Lock()
+	if s.activeTurns > 0 {
+		s.activeTurns--
+		if s.activeTurns == 0 && s.turnsIdle != nil {
+			close(s.turnsIdle)
+			s.turnsIdle = nil
+		}
+	}
+	s.lifeMu.Unlock()
+}
+
+func (s *tuiSession) beginClose(ctx context.Context) error {
+	s.lifeMu.Lock()
+	s.closing = true
+	waitCh := s.turnsIdle
+	s.lifeMu.Unlock()
+	if waitCh == nil {
+		return nil
+	}
+	select {
+	case <-waitCh:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("session %s still has an active turn: %w", s.id, ctx.Err())
+	}
 }
 
 type saveRequest struct {
@@ -830,9 +879,20 @@ func (h *harnessHost) describeModel(provider string) (label, unresolved string) 
 func (h *harnessHost) CloseSession(ctx context.Context, id string) error {
 	h.mu.Lock()
 	s := h.sessions[id]
-	delete(h.sessions, id)
 	h.mu.Unlock()
 	if s == nil {
+		return nil
+	}
+	if err := s.beginClose(ctx); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	owned := h.sessions[id] == s
+	if owned {
+		delete(h.sessions, id)
+	}
+	h.mu.Unlock()
+	if !owned {
 		return nil
 	}
 	h.flushSession(s)
@@ -845,7 +905,7 @@ func (h *harnessHost) CloseSession(ctx context.Context, id string) error {
 // store, so shutdown exercises the same path — including its policy checks —
 // that a release during a turn does.
 func (s *tuiSession) release(ctx context.Context) error {
-	if s.native.Session().TaskID == "" {
+	if s.native == nil || s.native.Session().TaskID == "" {
 		return nil
 	}
 	result := s.pipeline.Run(ctx, tools.Call{
@@ -868,6 +928,10 @@ func (h *harnessHost) releaseAll(ctx context.Context) error {
 
 	var failures []string
 	for _, s := range sessions {
+		if err := s.beginClose(ctx); err != nil {
+			failures = append(failures, s.id+": "+err.Error())
+			continue
+		}
 		if err := s.release(ctx); err != nil {
 			failures = append(failures, s.id+": "+err.Error())
 		}
@@ -939,6 +1003,10 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 	if err != nil {
 		return err
 	}
+	if err := s.beginTurn(); err != nil {
+		return err
+	}
+	defer s.endTurn()
 	sink := h.sinkFor(sessionID)
 	sink.Emit(ui.Event{
 		Kind: ui.KindToolStart, At: time.Now().UTC(),
@@ -1442,6 +1510,10 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	if err != nil {
 		return err
 	}
+	if err := s.beginTurn(); err != nil {
+		return err
+	}
+	defer s.endTurn()
 	if s.attachment().provider == nil {
 		if err := h.attachProvider(ctx, s); err != nil {
 			// Returned rather than swallowed. A harness that accepts a prompt
