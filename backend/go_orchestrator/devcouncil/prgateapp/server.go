@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
@@ -70,6 +71,7 @@ type ServerConfig struct {
 	Reviewer           Stage2Reviewer
 	AutoFixPusher      AutoFixPusher
 	Notifier           RelayNotifier
+	StateStore         PRStateStore
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -79,11 +81,26 @@ type ServerConfig struct {
 	RateLimitPerMinute int
 }
 
+type activeJob struct {
+	seq        uint64
+	headSHA    string
+	cancel     context.CancelFunc
+	superseded atomic.Bool
+}
+
 type prGateJob struct {
 	deliveryID string
 	event      PullRequestEvent
 	owner      string
 	repoName   string
+	prKey      PRKey
+	seq        uint64
+	ctx        context.Context
+	entry      *activeJob
+}
+
+func (j prGateJob) isSuperseded() bool {
+	return j.entry != nil && j.entry.superseded.Load()
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -92,6 +109,7 @@ type Server struct {
 	cfg        ServerConfig
 	deliveries *DeliveryCache
 	limiter    *KeyedRateLimiter
+	stateStore PRStateStore
 	jobTimeout time.Duration
 
 	mu           sync.RWMutex
@@ -103,6 +121,9 @@ type Server struct {
 	cancel       context.CancelFunc
 	lastHeadMu   sync.Mutex
 	lastHeadSHAs map[string]string
+	activeMu     sync.Mutex
+	nextSeq      uint64
+	activeJobs   map[PRKey][]*activeJob
 }
 
 // NewServer constructs a Server and starts its bounded worker pool.
@@ -133,6 +154,11 @@ func NewServer(cfg ServerConfig) *Server {
 		jobTimeout = DefaultJobTimeout
 	}
 
+	stateStore := cfg.StateStore
+	if stateStore == nil {
+		stateStore = NewMemoryPRStateStore()
+	}
+
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:          cfg,
@@ -143,6 +169,8 @@ func NewServer(cfg ServerConfig) *Server {
 		baseCtx:      baseCtx,
 		cancel:       cancel,
 		lastHeadSHAs: make(map[string]string),
+		stateStore:   stateStore,
+		activeJobs:   make(map[PRKey][]*activeJob),
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
@@ -285,6 +313,14 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
 		return
 	}
+	if ev.Before != "" && !gitrev.IsSHA40(ev.Before) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+		return
+	}
+	if ev.After != "" && !gitrev.IsSHA40(ev.After) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+		return
+	}
 	if s.cfg.GitHub == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github_client_unconfigured"})
 		return
@@ -312,11 +348,17 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
+	prNum := prNumber(ev)
 	if !s.enqueue(prGateJob{
 		deliveryID: deliveryID,
 		event:      ev,
 		owner:      owner,
 		repoName:   repoName,
+		prKey: PRKey{
+			Owner:      owner,
+			Repo:       repoName,
+			PullNumber: prNum,
+		},
 	}) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
@@ -330,18 +372,53 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func prNumber(ev PullRequestEvent) int {
+	if ev.PullRequest.Number > 0 {
+		return ev.PullRequest.Number
+	}
+	return ev.Number
+}
+
 func (s *Server) enqueue(job prGateJob) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
 		return false
 	}
+
+	s.activeMu.Lock()
+	s.nextSeq++
+	seq := s.nextSeq
+	jobCtx, jobCancel := context.WithCancel(s.baseCtx)
+	entry := &activeJob{
+		seq:     seq,
+		headSHA: job.event.PullRequest.Head.SHA,
+		cancel:  jobCancel,
+	}
+	job.seq = seq
+	job.ctx = jobCtx
+	job.entry = entry
+
 	s.inFlight.Add(1)
 	select {
 	case s.jobs <- job:
+		if job.prKey.valid() {
+			if job.event.Action == "synchronize" {
+				for _, prev := range s.activeJobs[job.prKey] {
+					prev.superseded.Store(true)
+					prev.cancel()
+				}
+				s.activeJobs[job.prKey] = []*activeJob{entry}
+			} else {
+				s.activeJobs[job.prKey] = append(s.activeJobs[job.prKey], entry)
+			}
+		}
+		s.activeMu.Unlock()
 		return true
 	default:
 		s.inFlight.Done()
+		s.activeMu.Unlock()
+		jobCancel()
 		return false
 	}
 }
@@ -355,14 +432,51 @@ func (s *Server) workerLoop() {
 }
 
 func (s *Server) processJob(job prGateJob) {
-	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
+	defer func() {
+		if job.entry != nil {
+			job.entry.cancel()
+			if job.prKey.valid() {
+				s.activeMu.Lock()
+				entries := s.activeJobs[job.prKey]
+				kept := entries[:0]
+				for _, e := range entries {
+					if e != job.entry {
+						kept = append(kept, e)
+					}
+				}
+				if len(kept) == 0 {
+					delete(s.activeJobs, job.prKey)
+				} else {
+					s.activeJobs[job.prKey] = kept
+				}
+				s.activeMu.Unlock()
+			}
+		}
+	}()
+
+	// Discard stale jobs superseded while waiting in s.jobs before doing any work.
+	if job.isSuperseded() {
+		return
+	}
+
+	parentCtx := job.ctx
+	if parentCtx == nil {
+		parentCtx = s.baseCtx
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, s.jobTimeout)
 	defer cancel()
 
 	ev := job.event
 	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
 	if err != nil {
+		if job.isSuperseded() {
+			return
+		}
 		// Transient GitHub auth failure: clear delivery ID so redelivery retries (C4).
 		s.deliveries.Remove(job.deliveryID)
+		return
+	}
+	if job.isSuperseded() {
 		return
 	}
 
@@ -380,18 +494,28 @@ func (s *Server) processJob(job prGateJob) {
 	}); initErr == nil && initialResp != nil {
 		checkRunID = initialResp.ID
 	}
+	if job.isSuperseded() {
+		return
+	}
 
-	publishFinal := func(req CheckRunRequest) {
+	publishFinal := func(req CheckRunRequest) (int64, error) {
+		var resp *CheckRunResponse
 		var postErr error
 		if checkRunID > 0 {
-			_, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
+			resp, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
 		} else {
-			_, postErr = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req)
+			resp, postErr = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req)
 		}
 		if postErr != nil {
 			// Clear delivery ID on upstream GitHub failure so redelivery can retry (C4).
 			s.deliveries.Remove(job.deliveryID)
+			return checkRunID, postErr
 		}
+		finalID := checkRunID
+		if resp != nil && resp.ID > 0 {
+			finalID = resp.ID
+		}
+		return finalID, nil
 	}
 
 	// Stage 1: Unlimited deterministic static checks (public repos always run
@@ -401,12 +525,30 @@ func (s *Server) processJob(job prGateJob) {
 		var deniedCheck *CheckRunRequest
 		ent, deniedCheck = s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName)
 		if deniedCheck != nil {
-			publishFinal(*deniedCheck)
+			if job.isSuperseded() {
+				return
+			}
+			_, _ = publishFinal(*deniedCheck)
 			return
 		}
 	}
+	if job.isSuperseded() {
+		return
+	}
 
-	report, checkReq, ok := s.runStage1StaticChecks(ctx, installToken, job)
+	var lastReviewedSHA string
+	if s.stateStore != nil && job.prKey.valid() {
+		if st, ok, stateErr := s.stateStore.Get(ctx, job.prKey); stateErr == nil && ok && gitrev.IsSHA40(st.LastReviewedSHA) {
+			lastReviewedSHA = st.LastReviewedSHA
+		}
+	}
+
+	report, checkReq, ok, nonDegraded := s.runStage1StaticChecks(ctx, installToken, job, lastReviewedSHA)
+	if job.isSuperseded() {
+		// Superseded commit: exit cleanly without publishing a degraded
+		// failure Check Run or advancing PRStateStore.
+		return
+	}
 	var runReport *prgate.Report
 	if ok {
 		reportCopy := report
@@ -420,7 +562,7 @@ func (s *Server) processJob(job prGateJob) {
 		intent = &built
 	}
 
-	publishFinal(checkReq)
+	finalCheckRunID, postErr := publishFinal(checkReq)
 
 	if intent != nil && s.cfg.Notifier != nil {
 		// Best-effort relay notification: never fail Check Run delivery if the
@@ -429,7 +571,19 @@ func (s *Server) processJob(job prGateJob) {
 		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
 		notifyCancel()
 	}
-	if !ok {
+	if postErr == nil && nonDegraded && !job.isSuperseded() && s.stateStore != nil && job.prKey.valid() {
+		mergeBase := report.MergeBaseSHA
+		if !gitrev.IsSHA40(mergeBase) {
+			mergeBase = ""
+		}
+		_ = s.stateStore.Put(ctx, job.prKey, PRState{
+			LastReviewedSHA:  ev.PullRequest.Head.SHA,
+			LastMergeBaseSHA: mergeBase,
+			LastCheckRunID:   finalCheckRunID,
+			UpdatedAt:        time.Now().UTC(),
+		})
+	}
+	if !ok || job.isSuperseded() {
 		return
 	}
 
@@ -447,33 +601,36 @@ func (s *Server) processJob(job prGateJob) {
 	s.runStage2MeteredReview(ctx, installToken, job, ent, report)
 }
 
-func (s *Server) runStage1StaticChecks(ctx context.Context, installToken string, job prGateJob) (prgate.Report, CheckRunRequest, bool) {
+// runStage1StaticChecks runs the deterministic PR Gate. ok reports that the
+// runner produced a report; nonDegraded reports that the resulting Check Run is
+// a real verdict, which is the condition for advancing PRStateStore.
+func (s *Server) runStage1StaticChecks(ctx context.Context, installToken string, job prGateJob, lastReviewedSHA string) (report prgate.Report, checkReq CheckRunRequest, ok bool, nonDegraded bool) {
 	ev := job.event
 	if s.cfg.Runner == nil {
-		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured"), false
+		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured"), false, false
 	}
-	prNum := ev.PullRequest.Number
-	if prNum == 0 {
-		prNum = ev.Number
-	}
+	prNum := prNumber(ev)
 	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
 	if cloneURL == "" {
 		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 	}
 	report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-		Owner:        job.owner,
-		Repo:         job.repoName,
-		CloneURL:     cloneURL,
-		InstallToken: installToken,
-		BaseSHA:      ev.PullRequest.Base.SHA,
-		HeadSHA:      ev.PullRequest.Head.SHA,
-		PullNumber:   prNum,
-		Private:      !ev.Repository.IsPublic(),
+		Owner:           job.owner,
+		Repo:            job.repoName,
+		CloneURL:        cloneURL,
+		InstallToken:    installToken,
+		BaseSHA:         ev.PullRequest.Base.SHA,
+		HeadSHA:         ev.PullRequest.Head.SHA,
+		LastReviewedSHA: lastReviewedSHA,
+		BeforeSHA:       ev.Before,
+		PullNumber:      prNum,
+		Private:         !ev.Repository.IsPublic(),
 	})
 	if runErr != nil {
-		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed"), false
+		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed"), false, false
 	}
-	return report, s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report), true
+	checkReq, nonDegraded = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+	return report, checkReq, true, nonDegraded
 }
 
 func (s *Server) runStage2MeteredReview(ctx context.Context, installToken string, job prGateJob, ent EntitlementResult, staticReport prgate.Report) {
@@ -623,7 +780,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 	return res, &req
 }
 
-func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {
+func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) (CheckRunRequest, bool) {
 	isDegraded := len(report.Degraded) > 0 ||
 		report.Summary.Degraded > 0 ||
 		len(report.Blast.Degraded) > 0 ||
@@ -643,6 +800,7 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 	if err != nil {
 		// Fail closed if egress scrubbing itself fails: never leak unscrubbed output
 		// and never report success when egress scrubbing failed.
+		isDegraded = true
 		conclusion = "failure"
 		title = "DevCouncil PR Gate: egress scrubbing failed (failing closed)"
 		summary = "Egress redaction failed while rendering the PR Gate summary; failing closed."
@@ -665,7 +823,7 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 			Summary:     summary,
 			Annotations: annotations,
 		},
-	}
+	}, !isDegraded
 }
 
 func buildDegradedCheckRun(headSHA, summary string) CheckRunRequest {

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"regexp"
 	"strings"
 
@@ -56,7 +57,10 @@ func (r SessionRunner) Output(ctx context.Context, _ string, argv ...string) ([]
 	if limit <= 0 {
 		limit = defaultGitRevLimit
 	}
-	res, err := r.Session.Run(ctx, limit, args...)
+	guarded := make([]string, 0, len(args)+2)
+	guarded = append(guarded, "-c", "protocol.file.allow=never")
+	guarded = append(guarded, args...)
+	res, err := r.Session.Run(ctx, limit, guarded...)
 	if err != nil {
 		return nil, err
 	}
@@ -146,6 +150,69 @@ func MergeBaseSession(ctx context.Context, git *proc.GitSession, baseRev, headRe
 		return "", errors.New("git session is nil")
 	}
 	return MergeBase(ctx, SessionRunner{Session: git}, git.Root(), baseRev, headRev)
+}
+
+// IsAncestor reports whether ancestorRev is an ancestor of descendantRev using
+// `git merge-base --is-ancestor`, refusing option-like arguments.
+func IsAncestor(ctx context.Context, run Runner, repo, ancestorRev, descendantRev string) (bool, error) {
+	if !IsRefToken(ancestorRev) {
+		return false, fmt.Errorf("%q is not a usable ancestor revision", ancestorRev)
+	}
+	if !IsRefToken(descendantRev) {
+		return false, fmt.Errorf("%q is not a usable descendant revision", descendantRev)
+	}
+	_, err := run.Output(ctx, repo, "git", "merge-base", "--is-ancestor", ancestorRev, descendantRev)
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+// IsAncestorSession reports whether ancestorRev is an ancestor of descendantRev
+// using a guarded proc.GitSession.
+func IsAncestorSession(ctx context.Context, git *proc.GitSession, ancestorRev, descendantRev string) (bool, error) {
+	if git == nil {
+		return false, errors.New("git session is nil")
+	}
+	return IsAncestor(ctx, SessionRunner{Session: git}, git.Root(), ancestorRev, descendantRev)
+}
+
+const rangeDiffLimit = 2 << 20 // 2 MiB cap for guarded range-diff output
+
+// RangeDiff runs `git range-diff --no-color` between oldRange and newRange,
+// validating that both range arguments are strict `<sha>..<sha>` commit ranges.
+func RangeDiff(ctx context.Context, run Runner, repo, oldRange, newRange string) (string, error) {
+	if !isSHARange(oldRange) {
+		return "", fmt.Errorf("%q is not a valid commit SHA range", oldRange)
+	}
+	if !isSHARange(newRange) {
+		return "", fmt.Errorf("%q is not a valid commit SHA range", newRange)
+	}
+	out, err := run.Output(ctx, repo, "git", "range-diff", "--no-color", "--no-ext-diff", "--no-textconv", oldRange, newRange)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// RangeDiffSession runs a guarded `git range-diff` using proc.GitSession.
+func RangeDiffSession(ctx context.Context, git *proc.GitSession, oldRange, newRange string) (string, error) {
+	if git == nil {
+		return "", errors.New("git session is nil")
+	}
+	return RangeDiff(ctx, SessionRunner{Session: git, Limit: rangeDiffLimit}, git.Root(), oldRange, newRange)
+}
+
+func isSHARange(r string) bool {
+	left, right, ok := strings.Cut(r, "..")
+	if !ok || strings.Contains(right, "..") {
+		return false
+	}
+	return IsFullSHA(left) && IsFullSHA(right)
 }
 
 // CheckRepoPath accepts a normalised slash-separated path contained inside a

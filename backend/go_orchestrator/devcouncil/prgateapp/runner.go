@@ -37,14 +37,16 @@ const (
 
 // RunRequest carries the validated PR parameters handed to a gate Runner.
 type RunRequest struct {
-	Owner        string
-	Repo         string
-	CloneURL     string
-	InstallToken string
-	BaseSHA      string
-	HeadSHA      string
-	PullNumber   int
-	Private      bool
+	Owner           string
+	Repo            string
+	CloneURL        string
+	InstallToken    string
+	BaseSHA         string
+	HeadSHA         string
+	LastReviewedSHA string
+	BeforeSHA       string
+	PullNumber      int
+	Private         bool
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -76,6 +78,12 @@ type CLIRunner struct {
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
 		return prgate.Report{}, errors.New("invalid base or head commit SHA")
+	}
+	if req.LastReviewedSHA != "" && !gitrev.IsSHA40(req.LastReviewedSHA) {
+		return prgate.Report{}, errors.New("invalid last reviewed commit SHA")
+	}
+	if req.BeforeSHA != "" && !gitrev.IsSHA40(req.BeforeSHA) {
+		return prgate.Report{}, errors.New("invalid before commit SHA")
 	}
 	if strings.TrimSpace(r.DevCouncilBin) == "" {
 		return prgate.Report{}, errors.New("devcouncil binary path is not configured")
@@ -162,6 +170,9 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		cmd.Stderr = &stderr
 		err, timedOut := proc.RunBounded(runCtx, cmd.Run)
 		if timedOut {
+			if ctx.Err() != nil {
+				return "", fmt.Errorf("git %s canceled: %w", args[0], ctx.Err())
+			}
 			return "", fmt.Errorf("git %s did not finish within the run's deadline", args[0])
 		}
 		if err != nil {
@@ -203,6 +214,14 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	// breaking private repositories after purgeAuthFiles() deletes the token.
 	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", req.BaseSHA, req.HeadSHA); err != nil {
 		return prgate.Report{}, err
+	}
+	// Best-effort fetch of the last reviewed commit so incremental diffs and
+	// force-push `git range-diff` can resolve its history. If the prior commit
+	// was garbage-collected after a force-push, ignore the fetch error and let
+	// `devcouncil pr-gate` fall back safely to full `merge_base..head_sha`.
+	// Bounded to the same shallow depth as the base/head fetch.
+	if req.LastReviewedSHA != "" && req.LastReviewedSHA != req.BaseSHA && req.LastReviewedSHA != req.HeadSHA {
+		_, _ = gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", req.LastReviewedSHA)
 	}
 
 	shallowPath := filepath.Join(repoDir, ".git", "shallow")
@@ -283,6 +302,9 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		fmt.Sprintf("--build-index=%t", r.BuildIndex),
 		"--timeout", timeout.String(),
 	}
+	if req.LastReviewedSHA != "" {
+		args = append(args, "--last-reviewed-sha", req.LastReviewedSHA)
+	}
 	if r.DevMapBin != "" {
 		args = append(args, "--devmap", r.DevMapBin)
 	}
@@ -302,9 +324,12 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	runErr, timedOut := proc.RunBounded(runCtx, cmd.Run)
-	// A run cut off at its deadline is not a verdict, whatever it left in
-	// --json-out: the report may be one the killed process was still writing.
+	// A run cut off at its deadline or canceled due to supersession is not a
+	// verdict, whatever it left in --json-out: the report may be incomplete.
 	if timedOut {
+		if ctx.Err() != nil {
+			return prgate.Report{}, fmt.Errorf("devcouncil pr-gate canceled: %w", ctx.Err())
+		}
 		return prgate.Report{}, fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
 	}
 
