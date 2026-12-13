@@ -39,6 +39,8 @@ type appConfig struct {
 	workers            int
 	queueCapacity      int
 	rateLimitPerMinute int
+	indexStorePath     string
+	indexTTL           time.Duration
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -98,12 +100,22 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	var indexStore prgateapp.PRIndexStore
+	if p := strings.TrimSpace(cfg.indexStorePath); p != "" {
+		store, err := prgateapp.NewFilePRIndexStore(p, cfg.indexTTL)
+		if err != nil {
+			return nil, fmt.Errorf("init PR index store %q: %w", p, err)
+		}
+		indexStore = store
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
 		Runner:             runner,
 		Scrubber:           scrubber,
+		IndexStore:         indexStore,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
 		JobTimeout:         cfg.gateTimeout,
@@ -128,6 +140,8 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.StringVar(&cfg.indexStorePath, "index-store-path", os.Getenv("DEVCOUNCIL_INDEX_STORE_PATH"), "Optional path to atomic JSON snapshot file for PR patch-id and DevMap symbol index")
+	fs.DurationVar(&cfg.indexTTL, "index-ttl", prgateapp.DefaultIndexTTL, "TTL for persisted PR and merge_group index entries")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

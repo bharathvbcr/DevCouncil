@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,7 @@ type ServerConfig struct {
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
+	IndexStore         PRIndexStore
 	WorkerCount        int
 	QueueCapacity      int
 	JobTimeout         time.Duration
@@ -42,8 +44,10 @@ type ServerConfig struct {
 }
 
 type prGateJob struct {
+	kind       string // IndexKindPullRequest or IndexKindMergeGroup
 	deliveryID string
 	event      PullRequestEvent
+	mergeGroup MergeGroupEvent
 	owner      string
 	repoName   string
 }
@@ -54,6 +58,7 @@ type Server struct {
 	cfg        ServerConfig
 	deliveries *DeliveryCache
 	limiter    *KeyedRateLimiter
+	indexStore PRIndexStore
 	jobTimeout time.Duration
 
 	mu       sync.RWMutex
@@ -80,6 +85,10 @@ func NewServer(cfg ServerConfig) *Server {
 		}
 		limiter = NewKeyedRateLimiter(rpm, rpm)
 	}
+	indexStore := cfg.IndexStore
+	if indexStore == nil {
+		indexStore, _ = NewFilePRIndexStore("", DefaultIndexTTL)
+	}
 	workers := cfg.WorkerCount
 	if workers <= 0 {
 		workers = DefaultWorkerCount
@@ -98,6 +107,7 @@ func NewServer(cfg ServerConfig) *Server {
 		cfg:        cfg,
 		deliveries: deliveries,
 		limiter:    limiter,
+		indexStore: indexStore,
 		jobTimeout: jobTimeout,
 		jobs:       make(chan prGateJob, queueCap),
 		baseCtx:    baseCtx,
@@ -205,15 +215,23 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	eventType := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
-	if eventType == "ping" {
+	switch eventType {
+	case "ping":
 		writeJSON(w, http.StatusOK, map[string]string{"status": "pong"})
 		return
-	}
-	if eventType != "pull_request" {
+	case "pull_request":
+		s.handlePullRequestWebhook(w, r, body, deliveryID)
+		return
+	case "merge_group":
+		s.handleMergeGroupWebhook(w, r, body, deliveryID)
+		return
+	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
 		return
 	}
+}
 
+func (s *Server) handlePullRequestWebhook(w http.ResponseWriter, r *http.Request, body []byte, deliveryID string) {
 	var ev PullRequestEvent
 	if err := json.Unmarshal(body, &ev); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
@@ -221,18 +239,14 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch ev.Action {
-	case "opened", "synchronize", "reopened":
+	case "opened", "synchronize", "reopened", "closed":
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
 		return
 	}
 
-	owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
+	owner, repoName, ok := resolveOwnerRepo(ev.Repository)
 	if !ok {
-		owner = strings.TrimSpace(ev.Repository.Owner.Login)
-		repoName = strings.TrimSpace(ev.Repository.Name)
-	}
-	if owner == "" || repoName == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
 		return
 	}
@@ -240,6 +254,40 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
 		return
 	}
+
+	if ev.Action == "closed" {
+		prNum := ev.PullRequest.Number
+		if prNum == 0 {
+			prNum = ev.Number
+		}
+		if prNum <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_pr_number"})
+			return
+		}
+		if s.deliveries.SeenOrRecord(deliveryID) {
+			w.Header().Set("X-DevCouncil-Duplicate", "true")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":      "duplicate_ignored",
+				"duplicate":   true,
+				"delivery_id": deliveryID,
+			})
+			return
+		}
+		if s.indexStore != nil {
+			if err := s.indexStore.DeletePR(r.Context(), ev.Repository.ID, prNum); err != nil {
+				s.deliveries.Remove(deliveryID)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "index_evict_failed"})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":      "evicted",
+			"delivery_id": deliveryID,
+			"pr_number":   prNum,
+		})
+		return
+	}
+
 	if !gitrev.IsSHA40(ev.PullRequest.Base.SHA) || !gitrev.IsSHA40(ev.PullRequest.Head.SHA) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
 		return
@@ -272,6 +320,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
 	if !s.enqueue(prGateJob{
+		kind:       IndexKindPullRequest,
 		deliveryID: deliveryID,
 		event:      ev,
 		owner:      owner,
@@ -287,6 +336,117 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		"status":      "accepted",
 		"delivery_id": deliveryID,
 	})
+}
+
+func (s *Server) handleMergeGroupWebhook(w http.ResponseWriter, r *http.Request, body []byte, deliveryID string) {
+	var ev MergeGroupEvent
+	if err := json.Unmarshal(body, &ev); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+		return
+	}
+
+	switch ev.Action {
+	case "checks_requested", "destroyed":
+	default:
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+		return
+	}
+
+	owner, repoName, ok := resolveOwnerRepo(ev.Repository)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+		return
+	}
+	if ev.Installation.ID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
+		return
+	}
+
+	if ev.Action == "destroyed" {
+		if !gitrev.IsSHA40(ev.MergeGroup.HeadSHA) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+			return
+		}
+		if s.deliveries.SeenOrRecord(deliveryID) {
+			w.Header().Set("X-DevCouncil-Duplicate", "true")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":      "duplicate_ignored",
+				"duplicate":   true,
+				"delivery_id": deliveryID,
+			})
+			return
+		}
+		if s.indexStore != nil {
+			if err := s.indexStore.DeleteMergeGroup(r.Context(), ev.Repository.ID, ev.MergeGroup.HeadSHA); err != nil {
+				s.deliveries.Remove(deliveryID)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "index_evict_failed"})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":      "evicted",
+			"delivery_id": deliveryID,
+			"head_sha":    ev.MergeGroup.HeadSHA,
+		})
+		return
+	}
+
+	if !gitrev.IsSHA40(ev.MergeGroup.BaseSHA) || !gitrev.IsSHA40(ev.MergeGroup.HeadSHA) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
+		return
+	}
+	if s.cfg.GitHub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github_client_unconfigured"})
+		return
+	}
+
+	if s.deliveries.SeenOrRecord(deliveryID) {
+		w.Header().Set("X-DevCouncil-Duplicate", "true")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":      "duplicate_ignored",
+			"duplicate":   true,
+			"delivery_id": deliveryID,
+		})
+		return
+	}
+
+	rateKey := fmt.Sprintf("%d:%s/%s", ev.Installation.ID, owner, repoName)
+	if !s.limiter.Allow(rateKey) {
+		s.deliveries.Remove(deliveryID)
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
+
+	if !s.enqueue(prGateJob{
+		kind:       IndexKindMergeGroup,
+		deliveryID: deliveryID,
+		mergeGroup: ev,
+		owner:      owner,
+		repoName:   repoName,
+	}) {
+		s.deliveries.Remove(deliveryID)
+		w.Header().Set("Retry-After", "30")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker_queue_full"})
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":      "accepted",
+		"delivery_id": deliveryID,
+	})
+}
+
+func resolveOwnerRepo(repo RepositoryBody) (string, string, bool) {
+	owner, repoName, ok := splitOwnerRepo(repo.FullName)
+	if !ok {
+		owner = strings.TrimSpace(repo.Owner.Login)
+		repoName = strings.TrimSpace(repo.Name)
+	}
+	if owner == "" || repoName == "" {
+		return "", "", false
+	}
+	return owner, repoName, true
 }
 
 func (s *Server) enqueue(job prGateJob) bool {
@@ -317,8 +477,31 @@ func (s *Server) processJob(job prGateJob) {
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
-	ev := job.event
-	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
+	var (
+		repo         RepositoryBody
+		installID    int64
+		headSHA      string
+		baseRef      string
+		prNum        int
+		isMergeGroup = job.kind == IndexKindMergeGroup
+	)
+	if isMergeGroup {
+		repo = job.mergeGroup.Repository
+		installID = job.mergeGroup.Installation.ID
+		headSHA = job.mergeGroup.MergeGroup.HeadSHA
+		baseRef = normalizeBaseRef(job.mergeGroup.MergeGroup.BaseRef)
+	} else {
+		repo = job.event.Repository
+		installID = job.event.Installation.ID
+		headSHA = job.event.PullRequest.Head.SHA
+		baseRef = normalizeBaseRef(job.event.PullRequest.Base.Ref)
+		prNum = job.event.PullRequest.Number
+		if prNum == 0 {
+			prNum = job.event.Number
+		}
+	}
+
+	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, installID, job.repoName)
 	if err != nil {
 		// Transient GitHub auth failure: clear delivery ID so redelivery retries (C4).
 		s.deliveries.Remove(job.deliveryID)
@@ -327,14 +510,20 @@ func (s *Server) processJob(job prGateJob) {
 
 	// Post initial `in_progress` Check Run so GitHub displays live progress while
 	// analysis runs asynchronously (C1).
+	inProgressTitle := "DevCouncil PR Gate: running verification"
+	inProgressSummary := "Static verification (secret scan, anti-stub rigor, DevMap blast qualification) is in progress."
+	if isMergeGroup {
+		inProgressTitle = "DevCouncil PR Gate: running merge queue verification"
+		inProgressSummary = "Merge queue verification (static gate, merge-tree conflict check, DevMap symbol collision gate) is in progress."
+	}
 	var checkRunID int64
 	if initialResp, initErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, CheckRunRequest{
 		Name:    CheckRunName,
-		HeadSHA: ev.PullRequest.Head.SHA,
+		HeadSHA: headSHA,
 		Status:  "in_progress",
 		Output: CheckRunOutput{
-			Title:   "DevCouncil PR Gate: running verification",
-			Summary: "Static verification (secret scan, anti-stub rigor, DevMap blast qualification) is in progress.",
+			Title:   inProgressTitle,
+			Summary: inProgressSummary,
 		},
 	}); initErr == nil && initialResp != nil {
 		checkRunID = initialResp.ID
@@ -357,48 +546,402 @@ func (s *Server) processJob(job prGateJob) {
 	//   - Public repositories ALWAYS run free and never consult the relay.
 	//   - Private / internal repositories require server-side HMAC-authenticated
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
-	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
+	if !repo.IsPublic() {
+		if deniedCheck := s.checkPrivateEntitlement(ctx, headSHA, installID, repo, job.owner, job.repoName); deniedCheck != nil {
 			publishFinal(*deniedCheck)
 			return
 		}
 	}
 
-	// Dispatch pluggable PR Gate runner.
-	var checkReq CheckRunRequest
 	if s.cfg.Runner == nil {
-		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
-	} else {
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
+		publishFinal(buildDegradedCheckRun(headSHA, "DevCouncil PR Gate runner is not configured"))
+		return
+	}
+
+	cloneURL := strings.TrimSpace(repo.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+	}
+
+	if isMergeGroup {
+		s.processMergeGroupJob(ctx, job, installToken, cloneURL, baseRef, publishFinal)
+		return
+	}
+	s.processPullRequestJob(ctx, job, installToken, cloneURL, baseRef, prNum, publishFinal)
+}
+
+func executeRunner(ctx context.Context, r Runner, req RunRequest) (RunResult, error) {
+	if ext, ok := r.(ExtendedRunner); ok {
+		return ext.RunExtended(ctx, req)
+	}
+	report, err := r.Run(ctx, req)
+	if err != nil {
+		return RunResult{}, err
+	}
+	return RunResult{Report: report}, nil
+}
+
+func (s *Server) processPullRequestJob(
+	ctx context.Context,
+	job prGateJob,
+	installToken, cloneURL, baseRef string,
+	prNum int,
+	publishFinal func(CheckRunRequest),
+) {
+	ev := job.event
+	headSHA := ev.PullRequest.Head.SHA
+	baseSHA := ev.PullRequest.Base.SHA
+
+	res, runErr := executeRunner(ctx, s.cfg.Runner, RunRequest{
+		Owner:        job.owner,
+		Repo:         job.repoName,
+		CloneURL:     cloneURL,
+		InstallToken: installToken,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		BaseRef:      baseRef,
+		PullNumber:   prNum,
+		Private:      !ev.Repository.IsPublic(),
+		EventKind:    IndexKindPullRequest,
+	})
+	if runErr != nil || res.AnalysisErr != nil {
+		publishFinal(buildDegradedCheckRun(headSHA, "PR Gate evaluation failed to complete cleanly; failing closed"))
+		return
+	}
+
+	report := res.Report
+	if s.indexStore != nil {
+		if res.PatchID != "" && !res.EmptyDiff {
+			if matches, findErr := s.indexStore.FindByPatchID(ctx, ev.Repository.ID, baseRef, res.PatchID); findErr == nil {
+				canonicalPR := 0
+				for _, m := range matches {
+					if m.PRNumber > 0 && m.PRNumber < prNum {
+						if canonicalPR == 0 || m.PRNumber < canonicalPR {
+							canonicalPR = m.PRNumber
+						}
+					}
+				}
+				if canonicalPR > 0 {
+					report.Notices = append(report.Notices, prgate.NoticeItem{
+						Code:    "duplicate_patch_id",
+						Message: fmt.Sprintf("Advisory: identical canonical patch-id matches open PR #%d (canonical). No pull requests are closed automatically.", canonicalPR),
+					})
+					report.Summary.Notices = len(report.Notices)
+				}
+			}
 		}
-		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
-		if cloneURL == "" {
-			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
-		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-			Owner:        job.owner,
-			Repo:         job.repoName,
-			CloneURL:     cloneURL,
-			InstallToken: installToken,
-			BaseSHA:      ev.PullRequest.Base.SHA,
-			HeadSHA:      ev.PullRequest.Head.SHA,
-			PullNumber:   prNum,
-			Private:      !ev.Repository.IsPublic(),
-		})
-		if runErr != nil {
-			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
-		} else {
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+
+		if prNum > 0 {
+			_ = s.indexStore.Upsert(ctx, PRIndexEntry{
+				RepoID:          ev.Repository.ID,
+				Kind:            IndexKindPullRequest,
+				PRNumber:        prNum,
+				BaseRef:         baseRef,
+				BaseSHA:         baseSHA,
+				HeadSHA:         headSHA,
+				PatchID:         res.PatchID,
+				ChangedFiles:    res.ChangedFiles,
+				HashedSymbolIDs: res.HashedSymbolIDs,
+				SymbolFiles:     res.SymbolFiles,
+				UpdatedAt:       time.Now().UTC(),
+			})
 		}
 	}
 
+	publishFinal(s.buildReportCheckRun(ctx, headSHA, report))
+}
+
+type symbolCollision struct {
+	PeerPRNumber int
+	PeerKind     string
+	PeerHeadSHA  string
+	OverlapCount int
+	Files        []string
+}
+
+func (s *Server) processMergeGroupJob(
+	ctx context.Context,
+	job prGateJob,
+	installToken, cloneURL, baseRef string,
+	publishFinal func(CheckRunRequest),
+) {
+	ev := job.mergeGroup
+	headSHA := ev.MergeGroup.HeadSHA
+	baseSHA := ev.MergeGroup.BaseSHA
+	selfPRNum := extractMergeGroupPRNumber(ev.MergeGroup.HeadRef)
+
+	var activePeers []PRIndexEntry
+	var peerHeadSHAs []string
+	if s.indexStore != nil {
+		entries, listErr := s.indexStore.ListActive(ctx, ev.Repository.ID, baseRef)
+		if listErr != nil {
+			publishFinal(buildDegradedCheckRun(headSHA, "Merge queue index lookup failed; failing closed"))
+			return
+		}
+		for _, e := range entries {
+			if e.HeadSHA == headSHA {
+				continue
+			}
+			if selfPRNum > 0 && e.Kind == IndexKindPullRequest && e.PRNumber == selfPRNum {
+				continue
+			}
+			activePeers = append(activePeers, e)
+			if gitrev.IsSHA40(e.HeadSHA) {
+				peerHeadSHAs = append(peerHeadSHAs, e.HeadSHA)
+			}
+		}
+	}
+
+	res, runErr := executeRunner(ctx, s.cfg.Runner, RunRequest{
+		Owner:        job.owner,
+		Repo:         job.repoName,
+		CloneURL:     cloneURL,
+		InstallToken: installToken,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		BaseRef:      baseRef,
+		PullNumber:   selfPRNum,
+		Private:      !ev.Repository.IsPublic(),
+		EventKind:    IndexKindMergeGroup,
+		PeerHeadSHAs: peerHeadSHAs,
+	})
+	if runErr != nil || res.AnalysisErr != nil {
+		publishFinal(buildDegradedCheckRun(headSHA, "Merge queue verification failed to complete cleanly; failing closed"))
+		return
+	}
+
+	if s.indexStore != nil {
+		_ = s.indexStore.Upsert(ctx, PRIndexEntry{
+			RepoID:          ev.Repository.ID,
+			Kind:            IndexKindMergeGroup,
+			PRNumber:        selfPRNum,
+			BaseRef:         baseRef,
+			BaseSHA:         baseSHA,
+			HeadSHA:         headSHA,
+			PatchID:         res.PatchID,
+			ChangedFiles:    res.ChangedFiles,
+			HashedSymbolIDs: res.HashedSymbolIDs,
+			SymbolFiles:     res.SymbolFiles,
+			UpdatedAt:       time.Now().UTC(),
+		})
+	}
+
+	symCollisions := findSymbolCollisions(res.HashedSymbolIDs, res.SymbolFiles, res.ChangedFiles, activePeers)
+	checkReq := s.buildMergeGroupCheckRun(ctx, headSHA, res, activePeers, symCollisions)
 	publishFinal(checkReq)
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
-	headSHA := ev.PullRequest.Head.SHA
+func findSymbolCollisions(
+	currentHashes []string,
+	currentSymbolFiles map[string]string,
+	currentChangedFiles []string,
+	peers []PRIndexEntry,
+) []symbolCollision {
+	if len(currentHashes) == 0 || len(peers) == 0 {
+		return nil
+	}
+	curSet := make(map[string]struct{}, len(currentHashes))
+	for _, h := range currentHashes {
+		if h != "" {
+			curSet[h] = struct{}{}
+		}
+	}
+	if len(curSet) == 0 {
+		return nil
+	}
+
+	var collisions []symbolCollision
+	for _, peer := range peers {
+		if len(peer.HashedSymbolIDs) == 0 {
+			continue
+		}
+		overlap := 0
+		fileSet := make(map[string]struct{})
+		for _, ph := range peer.HashedSymbolIDs {
+			if _, ok := curSet[ph]; !ok {
+				continue
+			}
+			overlap++
+			if p, ok := currentSymbolFiles[ph]; ok && gitrev.CheckRepoPath(p) == nil {
+				fileSet[p] = struct{}{}
+			}
+			if p, ok := peer.SymbolFiles[ph]; ok && gitrev.CheckRepoPath(p) == nil {
+				fileSet[p] = struct{}{}
+			}
+		}
+		if overlap == 0 {
+			continue
+		}
+		if len(fileSet) == 0 {
+			curFiles := make(map[string]struct{}, len(currentChangedFiles))
+			for _, f := range currentChangedFiles {
+				if gitrev.CheckRepoPath(f) == nil {
+					curFiles[f] = struct{}{}
+				}
+			}
+			for _, f := range peer.ChangedFiles {
+				if _, ok := curFiles[f]; ok {
+					fileSet[f] = struct{}{}
+				}
+			}
+			if len(fileSet) == 0 {
+				for _, f := range peer.ChangedFiles {
+					if gitrev.CheckRepoPath(f) == nil {
+						fileSet[f] = struct{}{}
+					}
+				}
+			}
+		}
+		files := make([]string, 0, len(fileSet))
+		for f := range fileSet {
+			files = append(files, f)
+		}
+		sort.Strings(files)
+		collisions = append(collisions, symbolCollision{
+			PeerPRNumber: peer.PRNumber,
+			PeerKind:     peer.Kind,
+			PeerHeadSHA:  peer.HeadSHA,
+			OverlapCount: overlap,
+			Files:        files,
+		})
+	}
+	sort.Slice(collisions, func(i, j int) bool {
+		if collisions[i].PeerPRNumber != collisions[j].PeerPRNumber {
+			return collisions[i].PeerPRNumber < collisions[j].PeerPRNumber
+		}
+		return collisions[i].PeerHeadSHA < collisions[j].PeerHeadSHA
+	})
+	return collisions
+}
+
+func (s *Server) buildMergeGroupCheckRun(
+	ctx context.Context,
+	headSHA string,
+	res RunResult,
+	peers []PRIndexEntry,
+	symCollisions []symbolCollision,
+) CheckRunRequest {
+	checkReq := s.buildReportCheckRun(ctx, headSHA, res.Report)
+	if len(res.MergeConflicts) == 0 && len(symCollisions) == 0 {
+		return checkReq
+	}
+
+	peerPRByHead := make(map[string]int, len(peers))
+	for _, p := range peers {
+		if p.HeadSHA != "" && p.PRNumber > 0 {
+			peerPRByHead[p.HeadSHA] = p.PRNumber
+		}
+	}
+
+	var section strings.Builder
+	section.WriteString("\n\n#### Merge Queue Collision Gate\n")
+
+	if len(res.MergeConflicts) > 0 {
+		section.WriteString("\n**Textual merge conflicts (`git merge-tree`):**\n")
+		for _, c := range res.MergeConflicts {
+			peerLabel := formatPeerLabel(peerPRByHead[c.PeerHeadSHA], c.PeerHeadSHA)
+			if len(c.Files) == 0 {
+				fmt.Fprintf(&section, "- Conflict with %s\n", peerLabel)
+			} else {
+				escaped := make([]string, 0, len(c.Files))
+				for _, f := range c.Files {
+					escaped = append(escaped, prgate.EscapeMarkdownPath(f))
+				}
+				fmt.Fprintf(&section, "- Conflict with %s on %s\n", peerLabel, strings.Join(escaped, ", "))
+			}
+		}
+	}
+
+	if len(symCollisions) > 0 {
+		section.WriteString("\n**DevMap hashed symbol collisions:**\n")
+		for _, c := range symCollisions {
+			peerLabel := formatPeerLabel(c.PeerPRNumber, c.PeerHeadSHA)
+			if len(c.Files) == 0 {
+				fmt.Fprintf(&section, "- %d overlapping hashed symbol fingerprint(s) with %s\n", c.OverlapCount, peerLabel)
+			} else {
+				escaped := make([]string, 0, len(c.Files))
+				for _, f := range c.Files {
+					escaped = append(escaped, prgate.EscapeMarkdownPath(f))
+				}
+				fmt.Fprintf(&section, "- %d overlapping hashed symbol fingerprint(s) with %s in %s\n", c.OverlapCount, peerLabel, strings.Join(escaped, ", "))
+			}
+		}
+	}
+
+	// Fail closed on textual merge conflicts or semantic symbol collisions.
+	checkReq.Conclusion = "failure"
+	switch {
+	case len(res.MergeConflicts) > 0 && len(symCollisions) > 0:
+		checkReq.Output.Title = fmt.Sprintf("DevCouncil PR Gate: merge queue blocked (%d merge conflict(s), %d symbol collision(s))", len(res.MergeConflicts), len(symCollisions))
+	case len(res.MergeConflicts) > 0:
+		checkReq.Output.Title = fmt.Sprintf("DevCouncil PR Gate: merge queue blocked (%d textual merge conflict(s))", len(res.MergeConflicts))
+	default:
+		checkReq.Output.Title = fmt.Sprintf("DevCouncil PR Gate: merge queue blocked (%d DevMap symbol collision(s))", len(symCollisions))
+	}
+
+	combined := checkReq.Output.Summary + section.String()
+	scrubbed, scrubErr := prgate.ScrubMarkdown(ctx, combined, s.cfg.Scrubber)
+	if scrubErr != nil {
+		checkReq.Conclusion = "failure"
+		checkReq.Output.Title = "DevCouncil PR Gate: egress scrubbing failed (failing closed)"
+		checkReq.Output.Summary = "Egress redaction failed while rendering the merge queue collision summary; failing closed."
+		return checkReq
+	}
+	if len(scrubbed) > MaxCheckRunSummaryBytes {
+		scrubbed = scrubbed[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
+	}
+	checkReq.Output.Summary = scrubbed
+
+	// Add privacy-safe file annotations for conflicted/colliding paths.
+	seenAnn := make(map[string]struct{})
+	addAnn := func(path, title, msg string) {
+		if len(checkReq.Output.Annotations) >= MaxCheckRunAnnotations {
+			return
+		}
+		if path == "" || gitrev.CheckRepoPath(path) != nil {
+			return
+		}
+		key := title + "\x00" + path
+		if _, dup := seenAnn[key]; dup {
+			return
+		}
+		seenAnn[key] = struct{}{}
+		checkReq.Output.Annotations = append(checkReq.Output.Annotations, CheckRunAnnotation{
+			Path:            path,
+			StartLine:       1,
+			EndLine:         1,
+			AnnotationLevel: "failure",
+			Title:           title,
+			Message:         sanitizeAnnotationText(msg),
+		})
+	}
+	for _, c := range res.MergeConflicts {
+		peerLabel := formatPeerLabel(peerPRByHead[c.PeerHeadSHA], c.PeerHeadSHA)
+		for _, f := range c.Files {
+			addAnn(f, "devcouncil/merge-conflict", fmt.Sprintf("Textual merge conflict with %s", peerLabel))
+		}
+	}
+	for _, c := range symCollisions {
+		peerLabel := formatPeerLabel(c.PeerPRNumber, c.PeerHeadSHA)
+		for _, f := range c.Files {
+			addAnn(f, "devcouncil/symbol-collision", fmt.Sprintf("DevMap hashed symbol collision (%d fingerprint(s)) with %s", c.OverlapCount, peerLabel))
+		}
+	}
+
+	return checkReq
+}
+
+func formatPeerLabel(prNumber int, headSHA string) string {
+	if prNumber > 0 {
+		return fmt.Sprintf("PR #%d", prNumber)
+	}
+	if len(headSHA) >= 12 {
+		return fmt.Sprintf("merge queue commit `%s`", headSHA[:12])
+	}
+	return "active merge queue peer"
+}
+
+func (s *Server) checkPrivateEntitlement(ctx context.Context, headSHA string, installID int64, repo RepositoryBody, owner, repoName string) *CheckRunRequest {
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
 			Name:       CheckRunName,
@@ -415,11 +958,11 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 
 	entReq := EntitlementRequest{
 		HeadSHA:              headSHA,
-		InstallationID:       ev.Installation.ID,
-		RepositoryID:         fmt.Sprintf("%d", ev.Repository.ID),
+		InstallationID:       installID,
+		RepositoryID:         fmt.Sprintf("%d", repo.ID),
 		RepositoryName:       owner + "/" + repoName,
-		RepositoryOwnerID:    ev.Repository.Owner.ID,
-		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
+		RepositoryOwnerID:    repo.Owner.ID,
+		RepositoryVisibility: repo.NormalizedVisibility(),
 	}
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
 	if err == nil && res.Allowed {

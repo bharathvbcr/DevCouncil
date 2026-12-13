@@ -43,6 +43,7 @@ func TestBuildServerLoadsKeyAndServesHealthz(t *testing.T) {
 		appID:          "999",
 		privateKeyFile: keyPath,
 		relayURL:       "https://relay.example.com",
+		indexStorePath: filepath.Join(t.TempDir(), "pr-index.json"),
 	})
 	if err != nil {
 		t.Fatalf("buildServerFromEnv: %v", err)

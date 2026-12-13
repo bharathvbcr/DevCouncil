@@ -48,6 +48,24 @@ type PullRequestEvent struct {
 	Installation InstallationRef `json:"installation"`
 }
 
+// MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
+// consumed by the PR Gate GitHub App.
+type MergeGroupEvent struct {
+	Action       string          `json:"action"`
+	Reason       string          `json:"reason,omitempty"`
+	MergeGroup   MergeGroupBody  `json:"merge_group"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// MergeGroupBody carries the merge queue base and head refs/SHAs.
+type MergeGroupBody struct {
+	HeadSHA string `json:"head_sha"`
+	HeadRef string `json:"head_ref"`
+	BaseSHA string `json:"base_sha"`
+	BaseRef string `json:"base_ref"`
+}
+
 // PullRequestBody carries the PR base and head commits.
 type PullRequestBody struct {
 	Number int          `json:"number"`
@@ -56,10 +74,55 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// GitCommitRef identifies a commit SHA, branch ref, and its repository.
 type GitCommitRef struct {
+	Ref  string          `json:"ref,omitempty"`
 	SHA  string          `json:"sha"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// normalizeBaseRef normalizes GitHub branch refs (e.g. `refs/heads/main` -> `main`)
+// so pull_request base.ref and merge_group base_ref compare consistently.
+func normalizeBaseRef(ref string) string {
+	ref = strings.TrimSpace(ref)
+	return strings.TrimPrefix(ref, "refs/heads/")
+}
+
+// extractMergeGroupPRNumber extracts the PR number from a GitHub merge queue
+// head_ref such as `refs/heads/gh-readonly-queue/main/pr-42-<sha>`. Returns 0
+// when no PR number segment is present.
+func extractMergeGroupPRNumber(headRef string) int {
+	ref := strings.TrimSpace(headRef)
+	idx := strings.LastIndex(ref, "/pr-")
+	if idx < 0 {
+		if strings.HasPrefix(ref, "pr-") {
+			idx = -1
+		} else {
+			return 0
+		}
+	}
+	rest := ref[idx+4:]
+	n := 0
+	digits := 0
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c >= '0' && c <= '9' {
+			n = n*10 + int(c-'0')
+			digits++
+			if digits > 9 {
+				return 0
+			}
+			continue
+		}
+		if c == '-' && digits > 0 {
+			return n
+		}
+		return 0
+	}
+	if digits > 0 {
+		return n
+	}
+	return 0
 }
 
 // RepositoryBody identifies the target repository and its visibility.
