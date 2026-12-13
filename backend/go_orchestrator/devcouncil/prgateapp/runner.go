@@ -407,8 +407,12 @@ func (r *CLIRunner) RunAutoFixPatch(ctx context.Context, req AutoFixPatchRequest
 		return AutoFixPatchResult{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", strings.TrimSpace(actualHead), req.HeadSHA)
 	}
 
+	manviBin, err := resolveBinaryPath(r.ManviBin)
+	if err != nil {
+		return AutoFixPatchResult{}, fmt.Errorf("resolve manvi binary: %w", err)
+	}
 	// Ensure Manvi and any supporting binaries live strictly outside the untrusted checkout.
-	for _, bin := range []string{r.ManviBin, r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
+	for _, bin := range []string{manviBin, r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
 		if bin == "" {
 			continue
 		}
@@ -425,7 +429,7 @@ func (r *CLIRunner) RunAutoFixPatch(ctx context.Context, req AutoFixPatchRequest
 		"--head", req.HeadSHA,
 		"--commit-message-out", commitMsgPath,
 	}
-	cmd := exec.CommandContext(runCtx, r.ManviBin, args...)
+	cmd := exec.CommandContext(runCtx, manviBin, args...)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = repoDir
@@ -561,6 +565,29 @@ func allowlistedSubprocessEnv(homeDir, tmpDir string) []string {
 		}
 	}
 	return env
+}
+
+func resolveBinaryPath(bin string) (string, error) {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		return "", errors.New("binary path is empty")
+	}
+	resolved := bin
+	if filepath.Base(bin) == bin {
+		lookedUp, err := exec.LookPath(bin)
+		if err != nil {
+			return "", fmt.Errorf("resolve binary %q on PATH: %w", bin, err)
+		}
+		resolved = lookedUp
+	}
+	absPath, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute binary path %q: %w", bin, err)
+	}
+	if evalPath, err := filepath.EvalSymlinks(absPath); err == nil {
+		return evalPath, nil
+	}
+	return absPath, nil
 }
 
 func ensurePathOutside(root, candidate string) error {

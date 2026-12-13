@@ -394,3 +394,52 @@ func TestCollectValidatedWorkingTreeChangesRejectsSymlinkEscapeAndBinary(t *test
 		t.Fatalf("expected ErrPatchRejected for symlink, got %v", err)
 	}
 }
+
+func TestResolveBinaryPathAbsAndOutsideCheckout(t *testing.T) {
+	base := t.TempDir()
+	binDir := filepath.Join(base, "bin")
+	repoDir := filepath.Join(base, "repo")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostBin := filepath.Join(binDir, "manvi")
+	if err := os.WriteFile(hostBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Resolve relative path from base directory to an absolute path outside repoDir.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+	if err := os.Chdir(base); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := resolveBinaryPath("./bin/manvi")
+	if err != nil {
+		t.Fatalf("resolveBinaryPath relative: %v", err)
+	}
+	if !filepath.IsAbs(resolved) {
+		t.Fatalf("expected absolute path, got %q", resolved)
+	}
+	if err := ensurePathOutside(repoDir, resolved); err != nil {
+		t.Fatalf("expected resolved host binary outside repoDir, got %v", err)
+	}
+
+	// A binary inside repoDir must be rejected even when given as a relative path.
+	repoBin := filepath.Join(repoDir, "manvi")
+	if err := os.WriteFile(repoBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolvedInside, err := resolveBinaryPath("./repo/manvi")
+	if err != nil {
+		t.Fatalf("resolveBinaryPath inside repo: %v", err)
+	}
+	if err := ensurePathOutside(repoDir, resolvedInside); err == nil {
+		t.Fatalf("expected ensurePathOutside to reject binary inside checkout: %q", resolvedInside)
+	}
+}
