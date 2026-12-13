@@ -1828,3 +1828,124 @@ func TestATerminalFlagDoesNotSurviveIntoALaterStep(t *testing.T) {
 			"the summary would say the last response carried nothing, about a response that made a tool call")
 	}
 }
+
+func TestMutationResetsOtherRepeatCounts(t *testing.T) {
+	const cycles = RepeatLimit + 2
+	var turns []replay.Turn
+	for i := 0; i < cycles; i++ {
+		turns = append(turns,
+			toolTurn(fmt.Sprintf("e%d", i), "edit_file", fmt.Sprintf(`{"path":"main.go","version":%d}`, i)),
+			toolTurn(fmt.Sprintf("t%d", i), "devcouncil_exec", `{"cmd":"go test ./..."}`),
+		)
+	}
+	turns = append(turns, textTurn("done"))
+
+	h := buildOn(t, localLadder(), turns, func(c *Config) {
+		c.Effort, c.EffortCeiling, c.MaxSteps = "low", "medium", 100
+	})
+	var editRan, execRan int
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name: "edit_file", Description: "edit_file",
+			InputSchema: []byte(`{"type":"object","properties":{}}`),
+		},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			editRan++
+			return tools.Result{Text: "edited", Wrote: []string{"main.go"}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name: "devcouncil_exec", Description: "devcouncil_exec",
+			InputSchema: []byte(`{"type":"object","properties":{}}`),
+		},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			execRan++
+			if execRan < cycles {
+				return tools.Result{IsError: true, Text: fmt.Sprintf("FAIL: case %d", execRan)}
+			}
+			return tools.Result{Text: "PASS"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMessage("fix the tests"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if editRan != cycles || execRan != cycles {
+		t.Fatalf("ran edit=%d exec=%d, want %d each", editRan, execRan, cycles)
+	}
+	if out.Repeated != 0 {
+		t.Fatalf("Repeated = %d, want 0 after workspace mutations", out.Repeated)
+	}
+	if out.EffortRaised != 0 || out.EffortTo != "low" {
+		t.Fatalf("EffortRaised = %d (to %q), want 0 (stay low)", out.EffortRaised, out.EffortTo)
+	}
+	if out.BudgetSpent != len(turns) {
+		t.Fatalf("BudgetSpent = %d, want baseline %d (no StallCost)", out.BudgetSpent, len(turns))
+	}
+}
+
+func TestConsecutiveIdenticalMutatingCallsStillHitRepeatLimit(t *testing.T) {
+	cases := []struct {
+		name  string
+		args  string
+		wrote []string
+	}{
+		{name: "devcouncil_exec", args: `{"cmd":"echo ok"}`},
+		{name: "write_file", args: `{"path":"main.go","content":"package main"}`, wrote: []string{"main.go"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const attempts = RepeatLimit + 1
+			var turns []replay.Turn
+			for i := 0; i < attempts; i++ {
+				turns = append(turns, toolTurn(fmt.Sprintf("c%d", i), tc.name, tc.args))
+			}
+			turns = append(turns, textTurn("done"))
+
+			h := buildOn(t, localLadder(), turns, func(c *Config) {
+				c.Effort, c.EffortCeiling, c.MaxSteps = "low", "medium", 100
+			})
+			var ran int
+			if err := h.tools.Register(tools.Tool{
+				Schema: llm.ToolSchema{
+					Name: tc.name, Description: tc.name,
+					InputSchema: []byte(`{"type":"object","properties":{}}`),
+				},
+				Handler: func(context.Context, tools.Call) tools.Result {
+					ran++
+					return tools.Result{Text: "ok", Wrote: tc.wrote}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := h.loop.Run(context.Background(), userMessage("go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ran != RepeatLimit {
+				t.Fatalf("ran = %d, want %d", ran, RepeatLimit)
+			}
+			if out.Repeated != 1 {
+				t.Fatalf("Repeated = %d, want 1", out.Repeated)
+			}
+			if out.Denied != 0 {
+				t.Fatalf("Denied = %d, want 0 (repeat refusal is not a policy denial)", out.Denied)
+			}
+			if out.EffortRaised != 1 {
+				t.Fatalf("EffortRaised = %d, want 1", out.EffortRaised)
+			}
+			refusal := toolResults(t, h)[llm.CallID(fmt.Sprintf("c%d", RepeatLimit))]
+			if !strings.Contains(refusal, "since the last workspace change") {
+				t.Fatalf("refusal text %q does not mention workspace change", refusal)
+			}
+		})
+	}
+}
+
