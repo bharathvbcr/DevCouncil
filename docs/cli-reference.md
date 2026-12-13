@@ -469,7 +469,7 @@ dcstore --db <PATH> handoff-get --id <HANDOFF_ID>
 dcstore --db <PATH> work
 ```
 
-`review-append` and `reviews` store the [independent review](#independent-reviews-llm_review) record (dc-store schema 11), while `work` serves the workbench profile store (workbench schema 17). `review-append` refuses an unknown task, a subject hash outside `a-z0-9:-`, and a record that is not one JSON object; `reviews` embeds each record as the object it was stored as, or `null` beside a `record_error`.
+`review-append` and `reviews` store the [independent review](#independent-reviews-llm_review) record (dc-store schema 11), while `work` serves the workbench profile store (workbench schema 19). `review-append` refuses an unknown task, a subject hash outside `a-z0-9:-`, and a record that is not one JSON object; `reviews` embeds each record as the object it was stored as, or `null` beside a `record_error`.
 
 ### Deterministic Verifier (`dcverify`, `dcjsoncheck`)
 

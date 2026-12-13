@@ -334,11 +334,14 @@ fn v32_store_migrates_cleanly_to_v33_and_stamps_the_current_reader_floor() {
         conn.execute_batch("PRAGMA user_version = 32;").unwrap();
     }
 
-    // Read-only open on an unmigrated v32 store reports typed UnsupportedSchema(32, 35).
+    // Read-only open on an unmigrated v32 store reports typed UnsupportedSchema(32, CURRENT_SCHEMA_VERSION).
     let ro_err = Store::open_read_only(&db)
         .err()
         .expect("read-only open of unmigrated v32 store must report UnsupportedSchema");
-    assert_eq!(Store::unsupported_schema_versions(&ro_err), Some((32, 35)));
+    assert_eq!(
+        Store::unsupported_schema_versions(&ro_err),
+        Some((32, CURRENT_SCHEMA_VERSION))
+    );
 
     // Read-write open migrates v32 -> v33 -> v34 -> v35 cleanly and preserves full queryability.
     let rw = Store::open(&db).expect("v32 migrates to v35");
@@ -354,7 +357,7 @@ fn v32_store_migrates_cleanly_to_v33_and_stamps_the_current_reader_floor() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 35);
+    assert_eq!(version, CURRENT_SCHEMA_VERSION);
 
     let _ = fs::remove_dir_all(&dir);
 }

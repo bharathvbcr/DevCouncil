@@ -449,7 +449,7 @@ fn schema_twelve_upgrades_eleven_and_refuses_what_is_newer() {
     assert_eq!(version(), 19);
     assert_eq!(dc_store::workbench::WORKBENCH_SCHEMA, 19);
     s.connection()
-        .execute_batch("UPDATE work_meta SET version=19 WHERE id=1")
+        .execute_batch("UPDATE work_meta SET version=20 WHERE id=1")
         .unwrap();
     refuse(&s, "enhancements.list", "{}", "schema_unsupported");
 }

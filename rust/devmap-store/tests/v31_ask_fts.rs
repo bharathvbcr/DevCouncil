@@ -88,7 +88,7 @@ fn v31_to_v32_migration_backfills_ask_fts_and_stamps_the_current_reader_floor() 
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 35);
+    assert_eq!(version, CURRENT_SCHEMA_VERSION);
     // v32-v34 kept the floor at 30; v35 raised it (the literal value index
     // an older reader's schema gate demands is gone), and a writer open
     // stamps the floor of the binary that wrote it.
