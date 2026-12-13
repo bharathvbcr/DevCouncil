@@ -406,16 +406,8 @@ const IMPORTS_THING: &str = "from app.thing import thing\n\n\ndef use():\n    re
 #[test]
 fn a_vendored_or_generated_importer_leaves_the_module_unwired() {
     // The control, and the fixture assumption under every row: an ordinary
-    // production import from a live entry root resolves, and resolving is what
-    // clears the module.
-    let mut production = importer_corpus(("app/use.py", IMPORTS_THING));
-    production[1]
-        .wiring
-        .push(devmap_extract::model::WiringAnnotation {
-            kind: WiringKind::ScriptEntry,
-            target_symbol: "app/use.py".to_string(),
-            details: "entry".to_string(),
-        });
+    // production import resolves, and resolving is what clears the module.
+    let production = importer_corpus(("app/use.py", IMPORTS_THING));
     assert!(
         production[1].wiring.is_empty()
             || production[1].wiring.iter().all(|w| !matches!(

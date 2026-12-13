@@ -42,8 +42,7 @@ pub use liveness::{
     EXPORTED_UNREFERENCED, EXTERNAL_SUPERTYPE, FILE_EXEMPT_REASON, GO_BUILD_VARIANT_REASON,
     GO_STD_INTERFACE_REASON, GO_TYPE_MENTION_REASON, GO_VALUE_MENTION_REASON,
     HIGHEST_DEGRADED_CONFIDENCE, NAMESPACE_READ_UNEXTRACTED, OBJECT_LITERAL_MEMBER,
-    ONLY_DEAD_CALLERS_REASON, TRANSITIVE_DEAD_CONFIDENCE, UNPROVEN_TIER_CONFIDENCE,
-    UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
+    UNPROVEN_TIER_CONFIDENCE, UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
 };
 pub use model::*;
 pub use pdg::*;
@@ -160,12 +159,11 @@ pub fn analyze_with_discovery(
         // cluster in a five-percent-blind corpus is no longer priced the same
         // as a two-symbol cluster in a corpus that is one file short.
         dead_clusters: {
-            let mut scan = crate::dead_clusters::dead_clusters_with_peeled(
+            let mut scan = crate::dead_clusters::dead_clusters_with(
                 extractions,
                 resolution,
                 &liveness.exempt_names,
                 &liveness.unresolved_names,
-                &liveness.peeled_dead_names,
             );
             let degraded = !liveness.coverage.is_complete();
             for cluster in &mut scan.clusters {
