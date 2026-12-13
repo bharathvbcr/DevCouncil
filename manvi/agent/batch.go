@@ -166,7 +166,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		}
 		if slot.ran {
 			out.ToolCalls++
-			l.account(out, tally, slot.item.Tool, slot.result)
+			l.account(out, tally, slot.item.Tool, []byte(slot.item.Args), slot.result)
 			if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
 				return tools.Errorf("recording batch call %d: %v", i+1, err)
 			}
@@ -285,8 +285,8 @@ func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Val
 	// The same ledger a top-level call is counted in, so a container is not a
 	// way round the repeat refusal.
 	if repeat := l.repeats.seen(name, []byte(args)); repeat > RepeatLimit {
-		return args, fmt.Sprintf("this exact call to %s was already made %d times in this turn with the same "+
-			"arguments, so it was not run again", name, repeat-1)
+		return args, fmt.Sprintf("this exact call to %s was already made %d times since the last "+
+			"workspace change with the same arguments, so it was not run again", name, repeat-1)
 	}
 	return args, ""
 }

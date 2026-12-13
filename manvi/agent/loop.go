@@ -381,13 +381,32 @@ func (r *repeatTracker) Reset() {
 	clear(r.counts)
 }
 
+func repeatKey(name string, args []byte) string {
+	return name + ":" + string(args)
+}
+
 func (r *repeatTracker) seen(name string, args []byte) int {
 	if r == nil {
 		return 1
 	}
-	key := name + ":" + string(args)
+	key := repeatKey(name, args)
 	r.counts[key]++
 	return r.counts[key]
+}
+
+// resetExcept clears repeat counts for every call other than (name, args).
+// Preserving the mutating call's own count stops an unchanged mutating call
+// from clearing its own ledger and spinning forever.
+func (r *repeatTracker) resetExcept(name string, args []byte) {
+	if r == nil {
+		return
+	}
+	keep := repeatKey(name, args)
+	count, ok := r.counts[keep]
+	clear(r.counts)
+	if ok {
+		r.counts[keep] = count
+	}
 }
 
 // Loop is the default turn/step driver.
@@ -1862,9 +1881,9 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		result = tools.Result{
 			IsError: true,
 			Text: fmt.Sprintf(
-				"this exact call to %s was already made %d times in this turn with the same "+
-					"arguments, so it was not run again — an identical call cannot return a "+
-					"different answer. Use what the earlier result told you, call it with "+
+				"this exact call to %s was already made %d times since the last workspace change "+
+					"with the same arguments, so it was not run again — an identical call cannot "+
+					"return a different answer. Use what the earlier result told you, call it with "+
 					"different arguments, or take the next action the task actually needs.",
 				call.Name, repeat-1),
 		}
@@ -1918,7 +1937,7 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		result = l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
-		l.account(out, tally, call.Name, result)
+		l.account(out, tally, call.Name, call.Arguments, result)
 	}
 	return result
 }
@@ -1926,7 +1945,7 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 // account folds one call that actually ran into the step's tally and the
 // turn's outcome. Shared by top-level calls and the calls inside a batch, so
 // the two cannot disagree about what counts as progress or as a mutation.
-func (l *Loop) account(out *Outcome, tally *stepTally, name string, result tools.Result) {
+func (l *Loop) account(out *Outcome, tally *stepTally, name string, args []byte, result tools.Result) {
 	tally.ran++
 	if l.progress.observe(name, result) {
 		tally.progressed = true
@@ -1937,6 +1956,7 @@ func (l *Loop) account(out *Outcome, tally *stepTally, name string, result tools
 	if l.progress.mutated(name, result) {
 		out.Mutated = true
 		l.unchecked = true
+		l.repeats.resetExcept(name, args)
 		// A call that changed something and named no path leaves
 		// effects nothing downstream can enumerate. Recorded here,
 		// beside Mutated, because this is the only place that knows

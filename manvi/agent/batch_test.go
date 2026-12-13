@@ -592,3 +592,77 @@ func TestBatchRepeatLedgerNormalizesStringifiedArgs(t *testing.T) {
 		t.Error("expected repeat refusal in batch result")
 	}
 }
+
+func TestBatchRepeatCountResetsAfterWorkspaceMutation(t *testing.T) {
+	const cycles = RepeatLimit + 2
+	batchArgs := `{"calls":[{"tool":"read_file","args":{"path":"main.go"}}]}`
+	var turns []replay.Turn
+	for i := 0; i < cycles; i++ {
+		turns = append(turns,
+			toolTurn(fmt.Sprintf("e%d", i), "edit_file", fmt.Sprintf(`{"path":"main.go","version":%d}`, i)),
+			toolTurn(fmt.Sprintf("b%d", i), tools.BatchToolName, batchArgs),
+		)
+	}
+	turns = append(turns, textTurn("done"))
+
+	h := build(t, turns, func(c *Config) { c.MaxSteps = 100 })
+	withBatch(t, h)
+	var editRan int
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name: "edit_file", Description: "edit_file",
+			InputSchema: []byte(`{"type":"object","properties":{}}`),
+		},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			editRan++
+			return tools.Result{Text: "edited", Wrote: []string{"main.go"}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var readRan atomic.Int32
+	registerBatchable(t, h, "read_file", func(context.Context, tools.Call) tools.Result {
+		n := readRan.Add(1)
+		return tools.Result{Text: fmt.Sprintf("version %d\n", n)}
+	})
+
+	out, err := h.loop.Run(context.Background(), userMsg("edit and inspect"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if editRan != cycles {
+		t.Fatalf("edit_file ran %d times, want %d", editRan, cycles)
+	}
+	if got := int(readRan.Load()); got != cycles {
+		t.Fatalf("read_file inside batch ran %d times, want %d", got, cycles)
+	}
+	if out.Repeated != 0 {
+		t.Fatalf("Repeated = %d, want 0", out.Repeated)
+	}
+	results := toolResults(t, h)
+	for i := 0; i < cycles; i++ {
+		text := results[llm.CallID(fmt.Sprintf("b%d", i))]
+		if strings.Contains(text, "refused, not run") || strings.Contains(text, "already made") {
+			t.Fatalf("batch b%d unexpectedly refused:\n%s", i, text)
+		}
+	}
+}
+
+func TestBatchRepeatRefusalMentionsWorkspaceChange(t *testing.T) {
+	call := `{"tool":"probe"}`
+	h := build(t, []replay.Turn{
+		toolTurn("b1", tools.BatchToolName, fmt.Sprintf(`{"calls":[%s,%s,%s,%s]}`, call, call, call, call)),
+		textTurn("done"),
+	}, nil)
+	withBatch(t, h)
+	registerBatchable(t, h, "probe", func(context.Context, tools.Call) tools.Result {
+		return tools.Result{Text: "same"}
+	})
+	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+		t.Fatal(err)
+	}
+	if text := toolResults(t, h)["b1"]; !strings.Contains(text, "since the last workspace change") {
+		t.Fatalf("expected batch repeat refusal to mention workspace change:\n%s", text)
+	}
+}
+
