@@ -23,6 +23,8 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- Context compaction and overflow recovery (`manvi/agent`, `manvi/session`): added Tier 2 protected-tail relaxation (compacting older tail results and re-compacting wide/medium results down to `compactFloorTight` before touching the newest tool result), Tier 3 durable exchange eviction via a new `session.HistoryEvicted` event replayed deterministically by `session.Log.DeriveMessages` without splitting tool call/result pairs, bounded per-step HTTP 400 context-length recovery (at most 2 retries with calibrator tightening) in `Loop.Run`, and `out.ContextOverflowed` propagation in `Loop.endedByError`.
+
 - `manvi serve` daemon reliability (`manvi/serve`): consumed armed follow-ups are now deleted immediately after `r.factory` succeeds or fails ambiguously (preventing 128 KiB leaks and lingering `"launching"` state), untaken `r.follows` entries now record `armedAt` and enforce bounded TTL and oldest-first cap eviction, finished jobs now archive compact post-run receipts into a bounded LRU+TTL `r.history` map so `work.runs.managed.continue` retries (including `E_CONTINUE_UNRESOLVED`) and unkept follow-up diagnostics survive unrelated `work.runs.managed.prepare` sweeps without retaining `job.output`, `callbacks`, or `provider` references or blocking `watchIdle`, `work.runs.managed.stop` now consistently returns typed `E_RUN_ENDED` for ended and unknown runs, and `serve.status` additively exposes optional `armed_follows` (omitting message bodies) and `blocked_checkouts` summaries within protocol version 1 (`contracts/serve.ops.schema.json`).
 
 - `serve` assist and enhancement results no longer trust a raw `stop` at the

@@ -660,12 +660,17 @@ func (l *Loop) toolResultCapBytes() int {
 // the last message is a tool result. The edit is then followed by the strip in
 // assembleRequest.
 func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
+	out, _, err := l.compactWithStatus(messages)
+	return out, err
+}
+
+func (l *Loop) compactWithStatus(messages []llm.Message) ([]llm.Message, bool, error) {
 	schemas := l.wireSchemas()
 	if ServerSideClearing(l.cfg.Provider, schemas) {
-		return messages, l.reportServerSideOverflow(messages, schemas)
+		return messages, false, l.reportServerSideOverflow(messages, schemas)
 	}
 	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
-		return messages, nil
+		return messages, false, nil
 	}
 	// The ledger of what is already compacted is read from the log, not held
 	// on the Loop. A Loop lasts one turn; the log lasts the session, and a
@@ -681,59 +686,99 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	// projection: the owner is the log, not the stage that changed the messages.
 	holds, err := l.log.HoldsResults(messages)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	planned := messages
 	if !holds {
 		if planned, err = l.log.DeriveMessagesView(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	already, err := l.log.CompactedCalls()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	done, err := l.log.CompactedResults()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	planned, err = l.projectForWire(planned)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
+	budget := l.Budget()
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	plan := PlanCompactionFor(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, &l.calib, target, done...)
-	if plan.Empty() {
-		if plan.Insufficient {
-			if err := l.reportOverflow(plan); err != nil {
-				return nil, err
+	plan := PlanCompactionFor(planned, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
+	changed := false
+	if !plan.Empty() {
+		// Apply writes a ToolResultCompacted event per step, which *is* the ledger:
+		// the next call reads it back through CompactedCalls. There is deliberately
+		// no second copy held on the Loop — that copy was the bug, because it did
+		// not survive the turn boundary the log does.
+		if err := plan.Apply(l.log); err != nil {
+			return nil, false, err
+		}
+		if len(l.pendingShown) > 0 {
+			l.dropCompactedShown(plan)
+		}
+		changed = true
+	}
+
+	// Tier 3 (durable exchange eviction): when Tier 1 and Tier 2 still leave
+	// history above budget.Threshold(), evict the oldest complete exchanges
+	// via a durable HistoryEvicted event before re-deriving.
+	if plan.Insufficient {
+		spans, err := l.log.DeriveMessageSpans()
+		if err != nil {
+			return nil, false, err
+		}
+		if len(spans) > 0 {
+			evPlan := PlanEvictionFor(spans, l.cfg.SystemPrompt, schemas, budget, &l.calib, target)
+			if !evPlan.Empty() {
+				if err := evPlan.Apply(l.log); err != nil {
+					return nil, false, err
+				}
+				if len(l.pendingShown) > 0 {
+					l.dropEvictedShown(evPlan)
+				}
+				changed = true
+				plan.After = evPlan.After
+				plan.Insufficient = evPlan.Insufficient
 			}
 		}
-		return messages, nil
 	}
 
-	// Apply writes a ToolResultCompacted event per step, which *is* the ledger:
-	// the next call reads it back through CompactedCalls. There is deliberately
-	// no second copy held on the Loop — that copy was the bug, because it did
-	// not survive the turn boundary the log does.
-	if err := plan.Apply(l.log); err != nil {
-		return nil, err
-	}
-	if len(l.pendingShown) > 0 {
-		l.dropCompactedShown(plan)
-	}
 	if plan.Insufficient {
 		if err := l.reportOverflow(plan); err != nil {
-			return nil, err
+			return nil, false, err
 		}
+	}
+
+	if !changed {
+		return messages, false, nil
 	}
 
 	// Re-derive rather than patching in place. The projection is the only
-	// thing that decides what a compaction means, and reading it back here is
-	// what guarantees the request and the log cannot disagree.
-	return l.log.DeriveMessagesView()
+	// thing that decides what a compaction or eviction means, and reading it
+	// back here is what guarantees the request and the log cannot disagree.
+	derived, err := l.log.DeriveMessagesView()
+	return derived, true, err
+}
+
+// recoverFromOverflow tightens the token calibrator after a server
+// context-length refusal and runs emergency tiered compaction once.
+func (l *Loop) recoverFromOverflow(messages []llm.Message) ([]llm.Message, bool, error) {
+	schemas := l.wireSchemas()
+	if ServerSideClearing(l.cfg.Provider, schemas) {
+		return messages, false, nil
+	}
+	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
+		return messages, false, nil
+	}
+	l.calib.Tighten(l.lastEstimate, l.Budget().Threshold())
+	return l.compactWithStatus(messages)
 }
 
 // projectForWire applies the read-only history filters that assembleRequest
@@ -795,6 +840,25 @@ func (l *Loop) dropCompactedShown(plan CompactionPlan) {
 			continue
 		}
 		kept = append(kept, p)
+	}
+	l.pendingShown = kept
+}
+
+// dropEvictedShown removes pending OnShown callbacks for any tool result
+// omitted by a Tier 3 eviction before the model ever saw it.
+func (l *Loop) dropEvictedShown(plan EvictionPlan) {
+	kept := l.pendingShown[:0]
+	for _, p := range l.pendingShown {
+		evicted := false
+		for _, ev := range plan.Evictions {
+			if p.seq >= ev.FromSeq && p.seq <= ev.ThroughSeq {
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			kept = append(kept, p)
+		}
 	}
 	l.pendingShown = kept
 }
@@ -1257,12 +1321,37 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			return l.endedByError(ctx, &out, err)
 		}
 
-		response, err := l.step(ctx, messages)
-		if err != nil {
+		var response llm.Response
+		for overflowRetries := 0; ; overflowRetries++ {
+			response, err = l.step(ctx, messages)
+			if err == nil {
+				break
+			}
 			if hasUsage(response.Usage) {
 				l.recordUsage(&out, step, response.Usage)
 			}
-			return l.endedByError(ctx, &out, err)
+			if !isContextLengthError(err) {
+				return l.endedByError(ctx, &out, err)
+			}
+			if overflowRetries >= maxOverflowRetries {
+				if !l.overflowed {
+					est := l.calib.Calibrated(l.lastEstimate)
+					_ = l.reportOverflow(CompactionPlan{Before: est, After: est, Insufficient: true})
+				}
+				return l.endedByError(ctx, &out, err)
+			}
+			nextMessages, recovered, compactErr := l.recoverFromOverflow(messages)
+			if compactErr != nil {
+				return l.endedByError(ctx, &out, compactErr)
+			}
+			if !recovered {
+				if !l.overflowed {
+					est := l.calib.Calibrated(l.lastEstimate)
+					_ = l.reportOverflow(CompactionPlan{Before: est, After: est, Insufficient: true})
+				}
+				return l.endedByError(ctx, &out, err)
+			}
+			messages = nextMessages
 		}
 		l.recordUsage(&out, step, response.Usage)
 		if err := l.appendAssistantMessage(response); err != nil {
@@ -2289,6 +2378,7 @@ func (l *Loop) markCheckpointMissed(out *Outcome) {
 // before its checkpoint, having changed something, is marked interrupted like
 // one that hit the step ceiling; the error it returns is untouched.
 func (l *Loop) endedByError(ctx context.Context, out *Outcome, err error) (Outcome, error) {
+	out.ContextOverflowed = l.overflowed
 	if ctx.Err() != nil {
 		l.markCheckpointMissed(out)
 	}
@@ -2393,6 +2483,10 @@ func (l *Loop) sealUnchecked(ctx context.Context, out *Outcome, runErr *error) {
 		*runErr = err
 	}
 }
+
+// maxOverflowRetries bounds how many times a single step retries after a
+// server context-length refusal with emergency compaction.
+const maxOverflowRetries = 2
 
 // maxNullRetries bounds how many times a turn will re-ask for a response that
 // carried nothing. Three, because the condition is transient and uncorrelated

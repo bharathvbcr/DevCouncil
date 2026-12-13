@@ -331,6 +331,18 @@ func Project(e session.Event) []Event {
 			Text:  "compacting context",
 		})
 
+	case session.HistoryEvicted:
+		var data session.EvictionData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		return append(diagnostic(e, base, data), Event{
+			Kind:  KindStatus,
+			At:    e.At,
+			Phase: "compacting",
+			Text:  "compacting context",
+		})
+
 	case session.MalformedToolCall:
 		var data session.MalformedCallData
 		if err := json.Unmarshal(e.Data, &data); err != nil {
