@@ -5423,7 +5423,9 @@ continued for {seen} bytes in total before terminating"
         tasks.spawn(async move {
             let _admitted = admitted;
             if let Some(frame) = handle_line_in(&session, &text).await {
-                write_frame(&writer, &frame).await?;
+                // By value, so the parsed tree is gone before this task queues
+                // for the writer; see `write_owned_frame`.
+                write_owned_frame(&writer, frame).await?;
             }
             // After the host finishes the handshake, push tools/list_changed so
             // a cached schema from a previous binary is dropped, then ask for
@@ -5466,6 +5468,34 @@ where
     write_frame_within(writer, frame, RESPONSE_WRITE_TIMEOUT).await
 }
 
+/// Write a response the caller no longer needs, releasing it before the wait.
+///
+/// A reply waits for the writer's lock behind every reply ahead of it, and on
+/// stdio there may be up to the admission ceiling of them, or more when the
+/// caller widened it. Borrowed, the parsed `Value` lived in the waiting task
+/// next to its own serialized copy, and a `Value` costs several times the bytes
+/// it encodes to: a queue of ten thousand `tools/list` answers (120 KB each)
+/// held gigabytes of trees that nothing would read again. Encoded first and
+/// dropped, each waiting reply holds only the bytes it will write.
+async fn write_owned_frame<W>(
+    writer: &tokio::sync::Mutex<ResponseWriter<W>>,
+    frame: Value,
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let payload = encode_frame(&frame)?;
+    drop(frame);
+    write_payload_within(writer, payload, RESPONSE_WRITE_TIMEOUT).await
+}
+
+/// One frame as it goes on the wire: compact JSON and the line terminator.
+fn encode_frame(frame: &Value) -> anyhow::Result<Vec<u8>> {
+    let mut payload = serde_json::to_vec(frame)?;
+    payload.push(b'\n');
+    Ok(payload)
+}
+
 async fn write_frame_within<W>(
     writer: &tokio::sync::Mutex<ResponseWriter<W>>,
     frame: &Value,
@@ -5474,8 +5504,17 @@ async fn write_frame_within<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let mut payload = serde_json::to_vec(frame)?;
-    payload.push(b'\n');
+    write_payload_within(writer, encode_frame(frame)?, bound).await
+}
+
+async fn write_payload_within<W>(
+    writer: &tokio::sync::Mutex<ResponseWriter<W>>,
+    payload: Vec<u8>,
+    bound: Duration,
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     // The lock spans the write and the flush, so two concurrent responses cannot
     // interleave their bytes into one unparseable line.
     let mut writer = writer.lock().await;
