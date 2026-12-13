@@ -1222,6 +1222,20 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected unresolved_texts lookup to use its UNIQUE(text) autoindex, got: {text_lookup_plan}"
     );
 
+    // v34 added `payload_routes`, and an incremental build counts a reused
+    // payload's routes once per unchanged file to decide whether its rows can
+    // stay; that count must be a primary-key search on the payload, not a scan.
+    let reused_routes_plan = explain_plan(
+        &conn,
+        "SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1",
+        &[&1i64],
+    );
+    assert!(
+        reused_routes_plan.contains("SEARCH payload_routes")
+            && !reused_routes_plan.contains("SCAN"),
+        "expected the reused-payload route count to search payload_routes by payload_id, got: {reused_routes_plan}"
+    );
+
     // The store is stamped at the current schema with the current reader
     // floor. (This pinned 33/30 while the ladder had moved on to 34; v35
     // raised the floor to 35 when it replaced the literal value index.)

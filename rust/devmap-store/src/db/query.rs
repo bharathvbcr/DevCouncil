@@ -1732,6 +1732,10 @@ impl Store {
     /// absent (e.g., an upgraded store whose generation predates v33), or when
     /// the stored blob fails format/integrity validation — in all such cases
     /// the caller falls back cleanly to [`Self::latest_edge_index_uncached`].
+    ///
+    /// Refuses, rather than falling back, when the snapshot names a file that
+    /// has no `paths` row: the SQL read refuses that store too, and serving the
+    /// snapshot would answer a damaged store as a healthy one.
     fn latest_edge_snapshot_uncached(&self) -> Result<Option<(u32, GenerationEdges)>> {
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
@@ -1775,10 +1779,46 @@ impl Store {
             return Ok(None);
         }
         let analysis = Self::analysis_disclosure_in(&snapshot, gen)?;
-        match GenerationEdges::decode_snapshot(&blob, gen, analysis) {
-            Ok(index) if index.len() as i64 == stored_edge_count => Ok(Some((gen, index))),
-            _ => Ok(None),
+        let index = match GenerationEdges::decode_snapshot(&blob, gen, analysis) {
+            Ok(index) if index.len() as i64 == stored_edge_count => index,
+            _ => return Ok(None),
+        };
+        // The blob carries each edge's file paths as text, so decoding it never
+        // touches `paths`. The SQL read refuses an edge whose `paths` row is
+        // gone (`PathRanks::rank_of`); without the same check here a damaged
+        // store would be answered from the snapshot with every edge intact
+        // under a successful status, and the two reads would disagree about
+        // whether the store is readable at all. One keyed lookup per distinct
+        // file the snapshot names keeps the check proportional to the files,
+        // not to the edges.
+        Self::refuse_snapshot_files_missing_from_paths(&snapshot, gen, &index)?;
+        Ok(Some((gen, index)))
+    }
+
+    /// Refuse a decoded edge snapshot that names a file with no `paths` row.
+    fn refuse_snapshot_files_missing_from_paths(
+        snapshot: &Connection,
+        gen: u32,
+        index: &GenerationEdges,
+    ) -> Result<()> {
+        let files: BTreeSet<&str> = index
+            .files(false)
+            .chain(index.files(true))
+            .map(|(file, _)| file)
+            .collect();
+        let mut present =
+            snapshot.prepare_cached("SELECT EXISTS(SELECT 1 FROM paths WHERE path = ?1)")?;
+        for file in files {
+            let exists: bool = present.query_row(params![file], |row| row.get(0))?;
+            if !exists {
+                return Err(refusal(format!(
+                    "generation {gen} has an edge on {file:?}, which is not in `paths`; \
+                     the store is inconsistent and answering over the edges that \
+                     remain would be a wrong answer rather than a partial one"
+                )));
+            }
         }
+        Ok(())
     }
 
     /// Materialize and atomically write the `<db_path>.csr` zero-copy mmap sidecar
