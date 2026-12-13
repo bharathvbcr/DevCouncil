@@ -264,11 +264,14 @@ Exit codes:
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast + diff-check on mergeBase..headSHA.
+	// Run DevMap build (if requested) + blast + diff-check on mergeBase..headSHA,
+	// plus advisory multi-query structural diagnostics scoped to changed files.
 	var blast *devmap.Blast
 	var blastErr error
 	var diffCheck *devmap.DiffCheck
 	var diffCheckErr error
+	var structuralGaps []verify.Gap
+	var structuralReport *verify.StructuralReport
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
 		diffCheckErr = rangeGitErr
@@ -290,22 +293,31 @@ Exit codes:
 				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
 				diffCheck, diffCheckErr = dm.DiffCheck(ctx, mergeBaseSHA)
 			}
+			if blastErr == nil && len(rangeRes.ChangedFiles) > 0 {
+				gaps, srep := verify.EvaluateStructural(ctx, dm, "", rangeRes.ChangedFiles, verify.StructuralOptions{
+					Advisory: true,
+				})
+				structuralGaps = gaps
+				structuralReport = &srep
+			}
 		}
 	}
 
 	repoMap, _ := repomap.LoadForRoot(root)
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:         mode,
-		BaseSHA:      baseFlag,
-		HeadSHA:      headSHA,
-		MergeBaseSHA: mergeBaseSHA,
-		Range:        rangeRes,
-		Blast:        blast,
-		BlastErr:     blastErr,
-		DiffCheck:    diffCheck,
-		DiffCheckErr: diffCheckErr,
-		RepoMap:      repoMap,
+		Mode:           mode,
+		BaseSHA:        baseFlag,
+		HeadSHA:        headSHA,
+		MergeBaseSHA:   mergeBaseSHA,
+		Range:          rangeRes,
+		Blast:          blast,
+		BlastErr:       blastErr,
+		DiffCheck:      diffCheck,
+		DiffCheckErr:   diffCheckErr,
+		RepoMap:        repoMap,
+		StructuralGaps: structuralGaps,
+		Structural:     structuralReport,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
