@@ -9,6 +9,9 @@
           "null"
         ]
       },
+      "artifacts": {
+        "type": "object"
+      },
       "budget_refused": {
         "type": [
           "object",
@@ -155,7 +158,8 @@
       "budget_refused",
       "edge_resolution_source",
       "edge_confidence_mismatches",
-      "resolution_rate"
+      "resolution_rate",
+      "artifacts"
     ],
     "type": "object"
   },

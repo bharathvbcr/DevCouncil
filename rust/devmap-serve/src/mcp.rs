@@ -2664,6 +2664,9 @@ fn describe_output(cmd: &str) -> Value {
                 "edge_count",
                 "quarantined_count",
                 "coverage_gaps",
+                // Emitted on every IPC status since #345; the contract test
+                // below pins required to the live keys 1-to-1.
+                "artifacts",
             ],
         ),
         "search" => with_scope_output(budgeted_envelope(
@@ -3317,7 +3320,8 @@ pub fn mcp_contract_json() -> Value {
                 "budget_refused",
                 "edge_resolution_source",
                 "edge_confidence_mismatches",
-                "resolution_rate"
+                "resolution_rate",
+                "artifacts"
             ],
             "properties": {
                 "generation_id": {"type": ["integer", "null"]},
@@ -3347,7 +3351,8 @@ pub fn mcp_contract_json() -> Value {
                 "budget_refused": {"type": ["object", "null"]},
                 "edge_resolution_source": {"type": ["string", "null"]},
                 "edge_confidence_mismatches": {"type": ["integer", "null"]},
-                "resolution_rate": {"type": ["object", "null"]}
+                "resolution_rate": {"type": ["object", "null"]},
+                "artifacts": {"type": "object"}
             }
         }
     })
@@ -7570,7 +7575,8 @@ mod cache_open_stat_and_poison_tests {
             contract_path.display()
         );
 
-        // Verify the 28-field status_output contract matches live IpcCommand::Status output.
+        // Verify the 29-field status_output contract matches live IpcCommand::Status output
+        // (28 before #345 added `artifacts`, the artifact currency every status emits).
         let scratch_dir = scratch("mcp-contract-status");
         let root = scratch_dir.0.canonicalize().unwrap();
         let db = build_generations(&root, 1);
@@ -7606,7 +7612,7 @@ mod cache_open_stat_and_poison_tests {
             live_keys, contract_keys,
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
-        assert_eq!(contract_keys.len(), 28);
+        assert_eq!(contract_keys.len(), 29);
     }
 
     #[tokio::test]

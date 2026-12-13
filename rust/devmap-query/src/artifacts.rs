@@ -1146,6 +1146,10 @@ fn check_artifact_cancel(request: &ConsumerArtifactRequest<'_>) -> anyhow::Resul
 }
 
 fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
+    // Refuses a linked ancestor, or a managed file that is not a regular file,
+    // before anything is created: `create_dir_all` follows links. Same check as
+    // the CLI's `output::ensure_parent`, which this writer replaced (#345).
+    devmap_extract::safe_fs::preflight_write(path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
