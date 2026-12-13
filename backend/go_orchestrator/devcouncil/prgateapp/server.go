@@ -134,10 +134,10 @@ func NewServer(cfg ServerConfig) *Server {
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:        cfg,
-		deliveries: deliveries,
-		limiter:    limiter,
-		jobTimeout: jobTimeout,
+		cfg:          cfg,
+		deliveries:   deliveries,
+		limiter:      limiter,
+		jobTimeout:   jobTimeout,
 		jobs:         make(chan prGateJob, queueCap),
 		baseCtx:      baseCtx,
 		cancel:       cancel,

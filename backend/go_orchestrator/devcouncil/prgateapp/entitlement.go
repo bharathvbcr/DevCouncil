@@ -180,16 +180,16 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 	}
 
 	var parsed struct {
-		Allowed      bool   `json:"allowed"`
-		Tier         string `json:"tier"`
-		Plan         string `json:"plan"`
-		ReposUsed    int    `json:"repos_used"`
-		MaxRepos     int    `json:"max_repos"`
-		Unlimited    bool   `json:"unlimited"`
-		Reason       string `json:"reason"`
-		Error        string `json:"error"`
-		Code         string `json:"code"`
-		Message      string `json:"message"`
+		Allowed              bool   `json:"allowed"`
+		Tier                 string `json:"tier"`
+		Plan                 string `json:"plan"`
+		ReposUsed            int    `json:"repos_used"`
+		MaxRepos             int    `json:"max_repos"`
+		Unlimited            bool   `json:"unlimited"`
+		Reason               string `json:"reason"`
+		Error                string `json:"error"`
+		Code                 string `json:"code"`
+		Message              string `json:"message"`
 		QuotaLimited         bool   `json:"quota_limited"`
 		TierRequired         bool   `json:"tier_required"`
 		MeteredReviewAllowed bool   `json:"metered_review_allowed"`
