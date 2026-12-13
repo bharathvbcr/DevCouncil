@@ -283,8 +283,6 @@ func (r *CLIRunner) RunExtended(ctx context.Context, req RunRequest) (RunResult,
 	if err != nil {
 		return RunResult{}, err
 	}
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = workDir
 	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
 	stdout := &proc.CappedBuffer{Limit: maxDevCouncilStdoutBytes}
@@ -382,12 +380,17 @@ func hardenedGitConfigEnv(env []string) []string {
 	)
 }
 
-func runHardenedGit(ctx context.Context, repoDir string, env []string, stdin []byte, args ...string) ([]byte, error) {
+func newHardenedGitCmd(ctx context.Context, repoDir string, env []string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", hardenedGitArgs(args...)...)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = repoDir
 	cmd.Env = env
+	return cmd
+}
+
+func runHardenedGit(ctx context.Context, repoDir string, env []string, stdin []byte, args ...string) ([]byte, error) {
+	cmd := newHardenedGitCmd(ctx, repoDir, env, args...)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -428,13 +431,9 @@ func computeCanonicalPatchID(ctx context.Context, repoDir string, env []string, 
 	pipeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	diffCmd := exec.CommandContext(pipeCtx, "git", hardenedGitArgs(
+	diffCmd := newHardenedGitCmd(pipeCtx, repoDir, env,
 		"diff", "--no-ext-diff", "--no-textconv", "--binary", baseSHA, headSHA,
-	)...)
-	proc.ConfigureGroup(diffCmd)
-	diffCmd.WaitDelay = subprocessWaitDelay
-	diffCmd.Dir = repoDir
-	diffCmd.Env = env
+	)
 	diffStderr := &proc.CappedBuffer{Limit: maxSubprocessStderrBytes}
 	diffCmd.Stderr = diffStderr
 
@@ -443,11 +442,7 @@ func computeCanonicalPatchID(ctx context.Context, repoDir string, env []string, 
 		return "", false, fmt.Errorf("git diff pipe: %w", err)
 	}
 
-	patchCmd := exec.CommandContext(pipeCtx, "git", hardenedGitArgs("patch-id", "--stable")...)
-	proc.ConfigureGroup(patchCmd)
-	patchCmd.WaitDelay = subprocessWaitDelay
-	patchCmd.Dir = repoDir
-	patchCmd.Env = env
+	patchCmd := newHardenedGitCmd(pipeCtx, repoDir, env, "patch-id", "--stable")
 	counter := &countingReader{r: diffOut}
 	patchCmd.Stdin = counter
 	patchStdout := &proc.CappedBuffer{Limit: 4096}
@@ -536,11 +531,7 @@ func simulateMergeConflicts(ctx context.Context, repoDir string, env []string, b
 	}
 	args = append(args, headSHA, peerHeadSHA)
 
-	cmd := exec.CommandContext(ctx, "git", hardenedGitArgs(args...)...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = repoDir
-	cmd.Env = env
+	cmd := newHardenedGitCmd(ctx, repoDir, env, args...)
 	stdout := &proc.CappedBuffer{Limit: maxGitStdoutBytes}
 	stderr := &proc.CappedBuffer{Limit: maxSubprocessStderrBytes}
 	cmd.Stdout = stdout
@@ -594,8 +585,6 @@ func runDevMapBlast(ctx context.Context, devmapBin, workDir, repoDir string, noA
 	if err != nil {
 		return nil, err
 	}
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = subprocessWaitDelay
 	if strings.TrimSpace(workDir) != "" {
 		cmd.Dir = workDir
 	}
@@ -661,6 +650,8 @@ func commandForPinnedBinary(ctx context.Context, repoDir, candidate string, args
 	// Construct a context-bound Cmd using a static placeholder so os/exec does
 	// not perform a secondary PATH lookup, then bind the validated absolute path.
 	cmd := exec.CommandContext(ctx, "./pinned", args...)
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Path = resolvedAbsBin
 	cmd.Args[0] = resolvedAbsBin
 	return cmd, nil
