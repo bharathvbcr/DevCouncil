@@ -123,9 +123,14 @@ fn each_filter_selects_exactly_the_namesakes_that_pass_it() {
         ("left/a.go".to_string(), "Function:record".to_string()),
         ("right/b.go".to_string(), "Function:record".to_string()),
         ("right/b.go".to_string(), "Struct:record".to_string()),
+        // Since extraction v120 (#332) a Go struct field is a `Field` symbol
+        // qualified under its type (`right/b.go::record.n`), and an unfiltered
+        // search for the type's name finds it too; the kind filter below
+        // still selects only the struct.
+        ("right/b.go".to_string(), "Field:n".to_string()),
     ]);
     assert_eq!(all, expect_all, "unfiltered namesakes");
-    assert_eq!(all_total, 5);
+    assert_eq!(all_total, 6);
 
     let left = filter(&["left"], &[], &[]);
     let (left_total, left_found) = names(&engine, "record", Some(&left));
