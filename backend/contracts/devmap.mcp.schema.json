@@ -1605,6 +1605,85 @@
         "type": "object"
       },
       "name": "devmap_semantic_conflicts"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cross_repo_only": {
+            "default": false,
+            "description": "When true, return only clone groups spanning two or more repositories.",
+            "type": "boolean"
+          },
+          "kind": {
+            "description": "Report only exact or structural clones. Omit for both.",
+            "enum": [
+              "exact",
+              "structural"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Clone groups to return; `total` still counts all of them.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_nodes": {
+            "default": 0,
+            "description": "Drop groups whose smallest body is under this many parse nodes.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_clones"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 100,
+            "description": "Exported symbols to return; `total` still counts all of them.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Filter exported candidates to one declared repository. All repositories are still scanned for consumers.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "unconsumed_only": {
+            "default": false,
+            "description": "When true, return only exported symbols with zero direct cross-repo consumers.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_dead"
     }
   ]
 }
