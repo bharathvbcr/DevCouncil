@@ -423,3 +423,161 @@ func TestAnimationIsAbsentUnderThePlainTheme(t *testing.T) {
 		t.Fatal("the plain theme chose no animation, but the frame moved between ticks")
 	}
 }
+
+func TestScrolledDashboardHoverAndClicksTargetVisibleSessions(t *testing.T) {
+	a, _ := newTestApp()
+	a.Dispatch(ActionResize{W: 100, H: 12})
+	for i := 1; i < 12; i++ {
+		a.AddSession("S"+itoa(i+1), "session "+itoa(i+1))
+	}
+	key(a, "ctrl+g")
+	// Select a session far enough down that the list scrolls with rows both
+	// above and below the visible window.
+	a.dashboard.Select(8)
+	frame := strings.Join(screen(a, 100, 12), "\n")
+	if a.dashboard.top <= 0 {
+		t.Fatalf("expected scrolled dashboard with top > 0, got top=%d", a.dashboard.top)
+	}
+	if len(a.dashboard.rows) < 2 {
+		t.Fatalf("expected at least 2 visible rows, got %d", len(a.dashboard.rows))
+	}
+	top := a.dashboard.top
+
+	// Hovering visible row 0 must highlight session top (hover == top+1), not 0.
+	firstRow := a.dashboard.rows[0]
+	a.Dispatch(ActionMotion{X: firstRow.X + 2, Y: firstRow.Y, Button: 0})
+	if a.dashboard.hover != top+1 {
+		t.Fatalf("hover on first visible row = %d, want %d (session %d)", a.dashboard.hover, top+1, top)
+	}
+
+	// Hovering and clicking overflow indicators ("above" / "more") must miss.
+	for rowY, line := range strings.Split(frame, "\n") {
+		if strings.Contains(line, "above") || strings.Contains(line, "more") {
+			if got := a.dashboard.HitTest(firstRow.X+2, rowY); got != -1 {
+				t.Fatalf("HitTest on overflow line %q returned %d, want -1", strings.TrimSpace(line), got)
+			}
+			a.Dispatch(ActionMotion{X: firstRow.X + 2, Y: rowY, Button: 0})
+			if a.dashboard.hover != 0 {
+				t.Fatalf("hover on overflow line %q = %d, want 0", strings.TrimSpace(line), a.dashboard.hover)
+			}
+			a.Dispatch(ActionClick{X: firstRow.X + 2, Y: rowY, Button: 1})
+			if a.dashboard.Selected() != 8 {
+				t.Fatalf("click on overflow line %q changed selection to %d", strings.TrimSpace(line), a.dashboard.Selected())
+			}
+		}
+	}
+
+	// Single-click on visible row 0 selects session top, staying in dashboard.
+	a.Dispatch(ActionClick{X: firstRow.X + 2, Y: firstRow.Y, Button: 1})
+	if a.dashboard.Selected() != top {
+		t.Fatalf("single-click on first visible row selected %d, want %d", a.dashboard.Selected(), top)
+	}
+	if a.mode != ModeDashboard {
+		t.Fatal("single-click opened the session instead of selecting it")
+	}
+
+	// Second click on the same cell opens that exact session.
+	a.Dispatch(ActionClick{X: firstRow.X + 2, Y: firstRow.Y, Button: 1})
+	if a.mode != ModeSession || a.active != top {
+		t.Fatalf("double-click left mode=%v active=%d, want ModeSession active=%d", a.mode, a.active, top)
+	}
+
+	// Invalidate and empty renders clear the stored scroll offset.
+	a.dashboard.Invalidate()
+	if a.dashboard.top != 0 || len(a.dashboard.rows) != 0 || a.dashboard.hover != 0 {
+		t.Fatalf("Invalidate left top=%d rows=%d hover=%d", a.dashboard.top, len(a.dashboard.rows), a.dashboard.hover)
+	}
+	a.dashboard.top = 5
+	a.dashboard.Draw(render.NewBuffer(100, 12), render.Rect{W: 100, H: 12}, Dark(), nil, "", 0, false)
+	if a.dashboard.top != 0 {
+		t.Fatalf("empty Draw left top=%d, want 0", a.dashboard.top)
+	}
+}
+
+func TestScrolledComposerClickPlacesCaretOnVisibleLine(t *testing.T) {
+	a, _ := newTestApp()
+	v := a.Current()
+	lines := []string{
+		"line00", "line01", "line02", "line03", "line04",
+		"line05", "line06", "line07", "line08", "line09",
+	}
+	v.Prompt.SetValue(strings.Join(lines, "\n"))
+	drawAt(a, 80, 24)
+	if v.promptRect.Empty() {
+		t.Fatal("the composer recorded no geometry")
+	}
+	if v.Prompt.top <= 0 {
+		t.Fatalf("expected scrolled composer with top > 0, got top=%d (promptRect=%+v)", v.Prompt.top, v.promptRect)
+	}
+	top := v.Prompt.top
+
+	// Each line is 6 chars + '\n' = 7 runes. Clicking the first visible row
+	// at column 3 must place the caret on lines[top], not lines[0].
+	a.Dispatch(ActionClick{X: v.promptRect.X + 3, Y: v.promptRect.Y, Button: 1})
+	wantFirst := top*7 + 3
+	if got := v.Prompt.cursor; got != wantFirst {
+		t.Fatalf("click on top visible row placed caret at %d, want %d (top=%d)", got, wantFirst, top)
+	}
+
+	// Clicking the last visible row at column 2 lands on lines[top+H-1].
+	lastVisRow := v.promptRect.H - 1
+	a.Dispatch(ActionClick{X: v.promptRect.X + 2, Y: v.promptRect.Y + lastVisRow, Button: 1})
+	wantLast := (top+lastVisRow)*7 + 2
+	if got := v.Prompt.cursor; got != wantLast {
+		t.Fatalf("click on last visible row placed caret at %d, want %d (top=%d, h=%d)", got, wantLast, top, v.promptRect.H)
+	}
+
+	// Clearing resets the stored scroll offset so subsequent un-scrolled calls start at 0.
+	v.Prompt.Clear()
+	if v.Prompt.top != 0 {
+		t.Fatalf("Clear left prompt top=%d, want 0", v.Prompt.top)
+	}
+	v.Prompt.top = 3
+	v.Prompt.Draw(render.NewBuffer(40, 2), render.Rect{W: 40, H: 2}, Dark(), true)
+	if v.Prompt.top != 0 {
+		t.Fatalf("empty Draw left prompt top=%d, want 0", v.Prompt.top)
+	}
+}
+
+func TestScrolledApprovalReasonClickPlacesCaretOnVisibleWrappedLine(t *testing.T) {
+	a, _ := newTestApp()
+	raiseApproval(a, true)
+	drawAt(a, 100, 30)
+	card := a.Current().Approval()
+	allow := card.optionRows[1]
+
+	// Move highlight to Allow and enter the reason stage.
+	a.Dispatch(ActionClick{X: allow.X + 3, Y: allow.Y, Button: 1})
+	a.Dispatch(ActionClick{X: allow.X + 3, Y: allow.Y, Button: 1})
+	drawAt(a, 100, 30)
+	if card.reasonRect.Empty() || card.reasonRect.H != 1 {
+		t.Fatalf("unexpected reasonRect: %+v", card.reasonRect)
+	}
+
+	w := card.reasonRect.W
+	// Three wrapped lines in a 1-row reason field: top must scroll to row 2.
+	reason := strings.Repeat("a", w) + strings.Repeat("b", w) + "hello world"
+	card.reason.SetValue(reason)
+	drawAt(a, 100, 30)
+	if card.reason.top != 2 {
+		t.Fatalf("reason.top = %d, want 2 (width=%d)", card.reason.top, w)
+	}
+
+	// Clicking column 0 of the single visible row lands on 'h' (index 2*w), not 0.
+	a.Dispatch(ActionClick{X: card.reasonRect.X, Y: card.reasonRect.Y, Button: 1})
+	if got := card.reason.cursor; got != 2*w {
+		t.Fatalf("click at col 0 placed caret at %d, want %d", got, 2*w)
+	}
+
+	// Clicking column 4 of the visible row lands on 'o' (index 2*w + 4), not 4.
+	a.Dispatch(ActionClick{X: card.reasonRect.X + 4, Y: card.reasonRect.Y, Button: 1})
+	if got := card.reason.cursor; got != 2*w+4 {
+		t.Fatalf("click at col 4 placed caret at %d, want %d", got, 2*w+4)
+	}
+
+	// Clicking past the end of the visible wrapped line lands at the end of the buffer.
+	a.Dispatch(ActionClick{X: card.reasonRect.Right() - 1, Y: card.reasonRect.Y, Button: 1})
+	if got := card.reason.cursor; got != len(reason) {
+		t.Fatalf("click past end placed caret at %d, want %d", got, len(reason))
+	}
+}
