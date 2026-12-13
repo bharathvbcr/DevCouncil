@@ -50,6 +50,8 @@ type prGateJob struct {
 	mergeGroup MergeGroupEvent
 	owner      string
 	repoName   string
+	entryKey   string
+	entryGen   uint64
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -68,6 +70,12 @@ type Server struct {
 	inFlight sync.WaitGroup
 	baseCtx  context.Context
 	cancel   context.CancelFunc
+
+	genMu    sync.Mutex
+	entryGen map[string]uint64
+
+	branchMu    sync.Mutex
+	branchLocks map[string]*sync.Mutex
 }
 
 // NewServer constructs a Server and starts its bounded worker pool.
@@ -104,14 +112,16 @@ func NewServer(cfg ServerConfig) *Server {
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:        cfg,
-		deliveries: deliveries,
-		limiter:    limiter,
-		indexStore: indexStore,
-		jobTimeout: jobTimeout,
-		jobs:       make(chan prGateJob, queueCap),
-		baseCtx:    baseCtx,
-		cancel:     cancel,
+		cfg:         cfg,
+		deliveries:  deliveries,
+		limiter:     limiter,
+		indexStore:  indexStore,
+		jobTimeout:  jobTimeout,
+		jobs:        make(chan prGateJob, queueCap),
+		baseCtx:     baseCtx,
+		cancel:      cancel,
+		entryGen:    make(map[string]uint64),
+		branchLocks: make(map[string]*sync.Mutex),
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
@@ -274,6 +284,7 @@ func (s *Server) handlePullRequestWebhook(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if s.indexStore != nil {
+			s.advanceEntryGen(indexEntryKey(ev.Repository.ID, IndexKindPullRequest, prNum, ""))
 			if err := s.indexStore.DeletePR(r.Context(), ev.Repository.ID, prNum); err != nil {
 				s.deliveries.Remove(deliveryID)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "index_evict_failed"})
@@ -318,6 +329,13 @@ func (s *Server) handlePullRequestWebhook(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	entryKey := indexEntryKey(ev.Repository.ID, IndexKindPullRequest, prNum, ev.PullRequest.Head.SHA)
+	entryGen := s.advanceEntryGen(entryKey)
+
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
 	if !s.enqueue(prGateJob{
 		kind:       IndexKindPullRequest,
@@ -325,6 +343,8 @@ func (s *Server) handlePullRequestWebhook(w http.ResponseWriter, r *http.Request
 		event:      ev,
 		owner:      owner,
 		repoName:   repoName,
+		entryKey:   entryKey,
+		entryGen:   entryGen,
 	}) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
@@ -377,6 +397,7 @@ func (s *Server) handleMergeGroupWebhook(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if s.indexStore != nil {
+			s.advanceEntryGen(indexEntryKey(ev.Repository.ID, IndexKindMergeGroup, 0, ev.MergeGroup.HeadSHA))
 			if err := s.indexStore.DeleteMergeGroup(r.Context(), ev.Repository.ID, ev.MergeGroup.HeadSHA); err != nil {
 				s.deliveries.Remove(deliveryID)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "index_evict_failed"})
@@ -418,12 +439,17 @@ func (s *Server) handleMergeGroupWebhook(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	entryKey := indexEntryKey(ev.Repository.ID, IndexKindMergeGroup, 0, ev.MergeGroup.HeadSHA)
+	entryGen := s.advanceEntryGen(entryKey)
+
 	if !s.enqueue(prGateJob{
 		kind:       IndexKindMergeGroup,
 		deliveryID: deliveryID,
 		mergeGroup: ev,
 		owner:      owner,
 		repoName:   repoName,
+		entryKey:   entryKey,
+		entryGen:   entryGen,
 	}) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
@@ -581,6 +607,36 @@ func executeRunner(ctx context.Context, r Runner, req RunRequest) (RunResult, er
 	return RunResult{Report: report}, nil
 }
 
+func (s *Server) advanceEntryGen(key string) uint64 {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	next := s.entryGen[key] + 1
+	s.entryGen[key] = next
+	return next
+}
+
+func (s *Server) isCurrentEntryGen(key string, gen uint64) bool {
+	if key == "" || gen == 0 {
+		return true
+	}
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	return s.entryGen[key] == gen
+}
+
+func (s *Server) lockBranch(repoID int64, baseRef string) func() {
+	key := fmt.Sprintf("%d:%s", repoID, normalizeBaseRef(baseRef))
+	s.branchMu.Lock()
+	mu, ok := s.branchLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.branchLocks[key] = mu
+	}
+	s.branchMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (s *Server) processPullRequestJob(
 	ctx context.Context,
 	job prGateJob,
@@ -611,14 +667,21 @@ func (s *Server) processPullRequestJob(
 
 	report := res.Report
 	if s.indexStore != nil {
+		unlock := s.lockBranch(ev.Repository.ID, baseRef)
+		var upsertErr error
 		if res.PatchID != "" && !res.EmptyDiff {
 			if matches, findErr := s.indexStore.FindByPatchID(ctx, ev.Repository.ID, baseRef, res.PatchID); findErr == nil {
 				canonicalPR := 0
+				otherPR := 0
 				for _, m := range matches {
-					if m.PRNumber > 0 && m.PRNumber < prNum {
-						if canonicalPR == 0 || m.PRNumber < canonicalPR {
-							canonicalPR = m.PRNumber
-						}
+					if m.PRNumber <= 0 || m.PRNumber == prNum {
+						continue
+					}
+					if otherPR == 0 || m.PRNumber < otherPR {
+						otherPR = m.PRNumber
+					}
+					if m.PRNumber < prNum && (canonicalPR == 0 || m.PRNumber < canonicalPR) {
+						canonicalPR = m.PRNumber
 					}
 				}
 				if canonicalPR > 0 {
@@ -627,12 +690,18 @@ func (s *Server) processPullRequestJob(
 						Message: fmt.Sprintf("Advisory: identical canonical patch-id matches open PR #%d (canonical). No pull requests are closed automatically.", canonicalPR),
 					})
 					report.Summary.Notices = len(report.Notices)
+				} else if otherPR > 0 {
+					report.Notices = append(report.Notices, prgate.NoticeItem{
+						Code:    "duplicate_patch_id",
+						Message: fmt.Sprintf("Advisory: identical canonical patch-id matches open PR #%d (PR #%d is canonical). No pull requests are closed automatically.", otherPR, prNum),
+					})
+					report.Summary.Notices = len(report.Notices)
 				}
 			}
 		}
 
-		if prNum > 0 {
-			_ = s.indexStore.Upsert(ctx, PRIndexEntry{
+		if prNum > 0 && s.isCurrentEntryGen(job.entryKey, job.entryGen) {
+			upsertErr = s.indexStore.Upsert(ctx, PRIndexEntry{
 				RepoID:          ev.Repository.ID,
 				Kind:            IndexKindPullRequest,
 				PRNumber:        prNum,
@@ -645,6 +714,11 @@ func (s *Server) processPullRequestJob(
 				SymbolFiles:     res.SymbolFiles,
 				UpdatedAt:       time.Now().UTC(),
 			})
+		}
+		unlock()
+		if upsertErr != nil {
+			publishFinal(buildDegradedCheckRun(headSHA, "PR Gate index persistence failed; failing closed"))
+			return
 		}
 	}
 
@@ -670,6 +744,17 @@ func (s *Server) processMergeGroupJob(
 	baseSHA := ev.MergeGroup.BaseSHA
 	selfPRNum := extractMergeGroupPRNumber(ev.MergeGroup.HeadRef)
 
+	extRunner, ok := s.cfg.Runner.(ExtendedRunner)
+	if !ok {
+		publishFinal(buildDegradedCheckRun(headSHA, "Merge queue verification requires an ExtendedRunner capable of conflict and symbol collision analysis; failing closed"))
+		return
+	}
+
+	// Serialize merge_group evaluations per (repo_id, base_ref) so concurrent
+	// merge groups cannot read ListActive before a sibling upserts its entry.
+	unlock := s.lockBranch(ev.Repository.ID, baseRef)
+	defer unlock()
+
 	var activePeers []PRIndexEntry
 	var peerHeadSHAs []string
 	if s.indexStore != nil {
@@ -692,7 +777,7 @@ func (s *Server) processMergeGroupJob(
 		}
 	}
 
-	res, runErr := executeRunner(ctx, s.cfg.Runner, RunRequest{
+	res, runErr := extRunner.RunExtended(ctx, RunRequest{
 		Owner:        job.owner,
 		Repo:         job.repoName,
 		CloneURL:     cloneURL,
@@ -710,8 +795,8 @@ func (s *Server) processMergeGroupJob(
 		return
 	}
 
-	if s.indexStore != nil {
-		_ = s.indexStore.Upsert(ctx, PRIndexEntry{
+	if s.indexStore != nil && s.isCurrentEntryGen(job.entryKey, job.entryGen) {
+		if err := s.indexStore.Upsert(ctx, PRIndexEntry{
 			RepoID:          ev.Repository.ID,
 			Kind:            IndexKindMergeGroup,
 			PRNumber:        selfPRNum,
@@ -723,7 +808,10 @@ func (s *Server) processMergeGroupJob(
 			HashedSymbolIDs: res.HashedSymbolIDs,
 			SymbolFiles:     res.SymbolFiles,
 			UpdatedAt:       time.Now().UTC(),
-		})
+		}); err != nil {
+			publishFinal(buildDegradedCheckRun(headSHA, "Merge queue index persistence failed; failing closed"))
+			return
+		}
 	}
 
 	symCollisions := findSymbolCollisions(res.HashedSymbolIDs, res.SymbolFiles, res.ChangedFiles, activePeers)

@@ -1414,3 +1414,292 @@ func TestNormalizeBaseRefAndExtractMergeGroupPRNumber(t *testing.T) {
 		t.Fatalf("extractMergeGroupPRNumber non-PR ref: got %d, want 0", got)
 	}
 }
+
+func TestRunDevMapBlastRejectsRelativeOrInRepoBinaryAndPassesHardenedEnv(t *testing.T) {
+	workDir := t.TempDir()
+	repoDir := filepath.Join(workDir, "repo")
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant a malicious executable inside the untrusted repo checkout.
+	planted := filepath.Join(repoDir, "devmap")
+	if err := os.WriteFile(planted, []byte("#!/bin/sh\necho PWNED >&2\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symlinkOutside := filepath.Join(t.TempDir(), "devmap-link")
+	if err := os.Symlink(planted, symlinkOutside); err != nil {
+		t.Fatal(err)
+	}
+
+	noAuthEnv := append(allowlistedSubprocessEnv(t.TempDir(), t.TempDir()),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	)
+
+	// 1. Relative path must be refused even though ./devmap exists inside repoDir.
+	if _, err := runDevMapBlast(context.Background(), "./devmap", workDir, repoDir, noAuthEnv, testBaseSHA); err == nil {
+		t.Fatalf("expected relative devmapBin ./devmap to be rejected")
+	}
+	// 2. Absolute path inside repoDir must be refused.
+	if _, err := runDevMapBlast(context.Background(), planted, workDir, repoDir, noAuthEnv, testBaseSHA); err == nil {
+		t.Fatalf("expected in-repo devmapBin %q to be rejected", planted)
+	}
+	// 3. Symlink outside repoDir pointing into repoDir must be refused.
+	if _, err := runDevMapBlast(context.Background(), symlinkOutside, workDir, repoDir, noAuthEnv, testBaseSHA); err == nil {
+		t.Fatalf("expected symlink pointing inside repoDir to be rejected")
+	}
+
+	// 4. Valid absolute binary outside repoDir runs with cmd.Dir=workDir, --root repoDir, and hardened git env.
+	binDir := t.TempDir()
+	outLog := filepath.Join(binDir, "captured.txt")
+	fakeBin := filepath.Join(binDir, "devmap")
+	script := `#!/bin/sh
+printf 'PWD=%s\nARGS=%s\nGIT_CONFIG_NOSYSTEM=%s\nGIT_CONFIG_GLOBAL=%s\nGIT_CONFIG_COUNT=%s\n' \
+  "$PWD" "$*" "$GIT_CONFIG_NOSYSTEM" "$GIT_CONFIG_GLOBAL" "$GIT_CONFIG_COUNT" > ` + outLog + `
+printf '{"change":"%s..%s","complete":true,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]}\n' "` + testBaseSHA + `" "` + testHeadSHA + `"
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	blast, err := runDevMapBlast(context.Background(), fakeBin, workDir, repoDir, noAuthEnv, testBaseSHA)
+	if err != nil {
+		t.Fatalf("runDevMapBlast with valid binary failed: %v", err)
+	}
+	if blast.Head() != testHeadSHA {
+		t.Fatalf("expected blast head %s, got %q", testHeadSHA, blast.Head())
+	}
+	capturedBytes, err := os.ReadFile(outLog)
+	if err != nil {
+		t.Fatalf("read captured env/args: %v", err)
+	}
+	captured := string(capturedBytes)
+	if !strings.Contains(captured, "PWD="+workDir+"\n") {
+		t.Fatalf("expected devmap cwd to be workDir %q (not repoDir), got:\n%s", workDir, captured)
+	}
+	if !strings.Contains(captured, "--root "+repoDir+" --json blast --since="+testBaseSHA) {
+		t.Fatalf("expected --root repoDir --json blast --since=baseSHA args, got:\n%s", captured)
+	}
+	if !strings.Contains(captured, "GIT_CONFIG_NOSYSTEM=1") || !strings.Contains(captured, "GIT_CONFIG_GLOBAL=/dev/null") || !strings.Contains(captured, "GIT_CONFIG_COUNT=4") {
+		t.Fatalf("expected hardened git config env vars, got:\n%s", captured)
+	}
+}
+
+type failingUpsertStore struct {
+	PRIndexStore
+	upsertErr error
+}
+
+func (f *failingUpsertStore) Upsert(_ context.Context, _ PRIndexEntry) error {
+	return f.upsertErr
+}
+
+type legacyOnlyRunner struct {
+	report prgate.Report
+}
+
+func (l *legacyOnlyRunner) Run(_ context.Context, _ RunRequest) (prgate.Report, error) {
+	return l.report, nil
+}
+
+func TestMergeGroupRequiresExtendedRunnerAndFailsClosedOnIndexUpsertError(t *testing.T) {
+	const mgHeadSHA = "9999999999999999999999999999999999999999"
+
+	// 1. Legacy Runner (not ExtendedRunner) must fail closed on merge_group.
+	ghLegacy := &fakeGitHub{}
+	srvLegacy := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        ghLegacy,
+		Runner:        &legacyOnlyRunner{report: passingReport()},
+	})
+	defer srvLegacy.Shutdown(context.Background())
+
+	mgBody := makeMergeGroupPayload(t, "checks_requested", "refs/heads/main", "refs/heads/gh-readonly-queue/main/pr-55-9999", testBaseSHA, mgHeadSHA, false, "public")
+	rec := postWebhook(srvLegacy.Handler(), mgBody, ComputeWebhookSignature(testSecret, mgBody), "deliv-legacy-mg", "merge_group")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srvLegacy)
+	if finals := ghLegacy.finalCheckRuns(); len(finals) != 1 || finals[0].Conclusion != "failure" {
+		t.Fatalf("legacy runner on merge_group must fail closed, got %+v", finals)
+	}
+
+	// 2. Index Upsert failure must fail closed on both pull_request and merge_group.
+	baseStore, err := NewFilePRIndexStore("", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghErr := &fakeGitHub{}
+	srvErr := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        ghErr,
+		Runner:        &fakeExtendedRunner{result: RunResult{Report: passingReport()}},
+		IndexStore:    &failingUpsertStore{PRIndexStore: baseStore, upsertErr: errors.New("disk full")},
+	})
+	defer srvErr.Shutdown(context.Background())
+
+	prBody := makePRPayloadWith(t, "opened", 91, "main", testBaseSHA, testHeadSHA, false, "public")
+	recPR := postWebhook(srvErr.Handler(), prBody, ComputeWebhookSignature(testSecret, prBody), "deliv-upsert-pr", "pull_request")
+	if recPR.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", recPR.Code)
+	}
+	recMG := postWebhook(srvErr.Handler(), mgBody, ComputeWebhookSignature(testSecret, mgBody), "deliv-upsert-mg", "merge_group")
+	if recMG.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", recMG.Code)
+	}
+	waitIdle(t, srvErr)
+	finals := ghErr.finalCheckRuns()
+	if len(finals) != 2 || finals[0].Conclusion != "failure" || finals[1].Conclusion != "failure" {
+		t.Fatalf("Upsert failure must fail closed on both PR and merge_group, got %+v", finals)
+	}
+}
+
+func TestStalePullRequestJobDoesNotRestoreClosedEntry(t *testing.T) {
+	store, err := NewFilePRIndexStore("", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	runner := &fakeExtendedRunner{
+		fn: func(_ RunRequest) (RunResult, error) {
+			close(started)
+			<-release
+			return RunResult{
+				Report:  passingReport(),
+				PatchID: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+			}, nil
+		},
+	}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        &fakeGitHub{},
+		Runner:        runner,
+		IndexStore:    store,
+	})
+	defer srv.Shutdown(context.Background())
+
+	openBody := makePRPayloadWith(t, "opened", 88, "main", testBaseSHA, testHeadSHA, false, "public")
+	recOpen := postWebhook(srv.Handler(), openBody, ComputeWebhookSignature(testSecret, openBody), "deliv-stale-open", "pull_request")
+	if recOpen.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", recOpen.Code)
+	}
+	<-started
+
+	// PR #88 closes while the earlier opened job is still running.
+	closeBody := makePRPayloadWith(t, "closed", 88, "main", testBaseSHA, testHeadSHA, false, "public")
+	recClose := postWebhook(srv.Handler(), closeBody, ComputeWebhookSignature(testSecret, closeBody), "deliv-stale-close", "pull_request")
+	if recClose.Code != http.StatusOK {
+		t.Fatalf("expected 200 on close, got %d", recClose.Code)
+	}
+
+	close(release)
+	waitIdle(t, srv)
+
+	active, err := store.ListActive(context.Background(), 42, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 0 {
+		t.Fatalf("stale PR job must not restore closed entry into index, got %+v", active)
+	}
+}
+
+func TestConcurrentMergeGroupsSerializeAndSeePeer(t *testing.T) {
+	store, err := NewFilePRIndexStore("", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		mgHead1 = "1212121212121212121212121212121212121212"
+		mgHead2 = "3434343434343434343434343434343434343434"
+	)
+	sharedHash := HashSymbolKey("pkg/shared.go", "pkg.SharedFn")
+	var mu sync.Mutex
+	var seenPeers [][]string
+	runner := &fakeExtendedRunner{
+		fn: func(req RunRequest) (RunResult, error) {
+			time.Sleep(30 * time.Millisecond)
+			mu.Lock()
+			seenPeers = append(seenPeers, append([]string(nil), req.PeerHeadSHAs...))
+			mu.Unlock()
+			return RunResult{
+				Report:          passingReport(),
+				HashedSymbolIDs: []string{sharedHash},
+				SymbolFiles:     map[string]string{sharedHash: "pkg/shared.go"},
+			}, nil
+		},
+	}
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		IndexStore:    store,
+		WorkerCount:   2,
+	})
+	defer srv.Shutdown(context.Background())
+
+	b1 := makeMergeGroupPayload(t, "checks_requested", "refs/heads/main", "refs/heads/gh-readonly-queue/main/pr-101-1212", testBaseSHA, mgHead1, false, "public")
+	b2 := makeMergeGroupPayload(t, "checks_requested", "refs/heads/main", "refs/heads/gh-readonly-queue/main/pr-102-3434", testBaseSHA, mgHead2, false, "public")
+	postWebhook(srv.Handler(), b1, ComputeWebhookSignature(testSecret, b1), "deliv-conc-mg-1", "merge_group")
+	postWebhook(srv.Handler(), b2, ComputeWebhookSignature(testSecret, b2), "deliv-conc-mg-2", "merge_group")
+	waitIdle(t, srv)
+
+	finals := gh.finalCheckRuns()
+	if len(finals) != 2 {
+		t.Fatalf("expected 2 final check runs, got %d", len(finals))
+	}
+	failures := 0
+	for _, f := range finals {
+		if f.Conclusion == "failure" {
+			failures++
+		}
+	}
+	if failures != 1 {
+		t.Fatalf("expected serialized second merge_group to detect symbol collision with first (1 failure), got %+v", finals)
+	}
+	if len(seenPeers) != 2 || len(seenPeers[1]) != 1 {
+		t.Fatalf("expected second merge_group to receive first group's head SHA as peer, got %+v", seenPeers)
+	}
+}
+
+func TestFilePRIndexStoreRollsBackOnPersistError(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "index.json")
+	store, err := NewFilePRIndexStore(storePath, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Upsert(context.Background(), PRIndexEntry{
+		RepoID:   42,
+		Kind:     IndexKindPullRequest,
+		PRNumber: 7,
+		BaseRef:  "main",
+		BaseSHA:  testBaseSHA,
+		HeadSHA:  testHeadSHA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace storePath with a non-empty directory so os.Rename fails.
+	if err := os.Remove(storePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(storePath, "blocker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.DeletePR(context.Background(), 42, 7); err == nil {
+		t.Fatalf("expected DeletePR to fail when snapshot target is a non-empty directory")
+	}
+	active, err := store.ListActive(context.Background(), 42, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].PRNumber != 7 {
+		t.Fatalf("failed DeletePR must roll back in-memory removal, got %+v", active)
+	}
+}

@@ -260,6 +260,14 @@ func (s *FilePRIndexStore) persistLocked() error {
 	return nil
 }
 
+func (s *FilePRIndexStore) snapshotEntriesLocked() map[string]PRIndexEntry {
+	cp := make(map[string]PRIndexEntry, len(s.entries))
+	for k, v := range s.entries {
+		cp[k] = v
+	}
+	return cp
+}
+
 // Upsert inserts or replaces a PR or merge-group index entry.
 func (s *FilePRIndexStore) Upsert(ctx context.Context, entry PRIndexEntry) error {
 	if err := ctx.Err(); err != nil {
@@ -268,6 +276,7 @@ func (s *FilePRIndexStore) Upsert(ctx context.Context, entry PRIndexEntry) error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	prev := s.snapshotEntriesLocked()
 	now := s.now().UTC()
 	s.pruneExpiredLocked(now)
 
@@ -284,7 +293,11 @@ func (s *FilePRIndexStore) Upsert(ctx context.Context, entry PRIndexEntry) error
 	}
 	key := indexEntryKey(entry.RepoID, entry.Kind, entry.PRNumber, entry.HeadSHA)
 	s.entries[key] = cloneIndexEntry(entry)
-	return s.persistLocked()
+	if err := s.persistLocked(); err != nil {
+		s.entries = prev
+		return err
+	}
+	return nil
 }
 
 // DeletePR evicts an open pull request record when closed.
@@ -295,6 +308,7 @@ func (s *FilePRIndexStore) DeletePR(ctx context.Context, repoID int64, prNumber 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	prev := s.snapshotEntriesLocked()
 	now := s.now().UTC()
 	pruned := s.pruneExpiredLocked(now)
 	key := indexEntryKey(repoID, IndexKindPullRequest, prNumber, "")
@@ -303,7 +317,10 @@ func (s *FilePRIndexStore) DeletePR(ctx context.Context, repoID int64, prNumber 
 		delete(s.entries, key)
 	}
 	if existed || pruned {
-		return s.persistLocked()
+		if err := s.persistLocked(); err != nil {
+			s.entries = prev
+			return err
+		}
 	}
 	return nil
 }
@@ -316,6 +333,7 @@ func (s *FilePRIndexStore) DeleteMergeGroup(ctx context.Context, repoID int64, h
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	prev := s.snapshotEntriesLocked()
 	now := s.now().UTC()
 	pruned := s.pruneExpiredLocked(now)
 	key := indexEntryKey(repoID, IndexKindMergeGroup, 0, headSHA)
@@ -324,7 +342,10 @@ func (s *FilePRIndexStore) DeleteMergeGroup(ctx context.Context, repoID int64, h
 		delete(s.entries, key)
 	}
 	if existed || pruned {
-		return s.persistLocked()
+		if err := s.persistLocked(); err != nil {
+			s.entries = prev
+			return err
+		}
 	}
 	return nil
 }

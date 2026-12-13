@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,7 +23,13 @@ import (
 // subprocessWaitDelay bounds how long a child's output pipes may stay open
 // after it is killed at the deadline, so a grandchild holding them cannot keep
 // the run alive (the group kill reaches it; this bounds the reap).
-const subprocessWaitDelay = 5 * time.Second
+const (
+	subprocessWaitDelay      = 5 * time.Second
+	maxGitStdoutBytes        = 16 << 20 // 16 MiB cap on git stdout
+	maxSubprocessStderrBytes = 1 << 20  // 1 MiB cap on subprocess stderr
+	maxDevCouncilStdoutBytes = 4 << 20  // 4 MiB cap on devcouncil stdout
+	maxDevMapBlastStdout     = 64 << 20 // 64 MiB cap matching devmap.DecodeBlast
+)
 
 // RunRequest carries the validated PR or merge_group parameters handed to a gate Runner.
 type RunRequest struct {
@@ -221,14 +228,23 @@ func (r *CLIRunner) RunExtended(ctx context.Context, req RunRequest) (RunResult,
 		return RunResult{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
 	}
 
-	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
-	for _, bin := range []string{r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
-		if bin == "" {
-			continue
-		}
-		if err := ensurePathOutside(repoDir, bin); err != nil {
-			return RunResult{}, err
-		}
+	// Resolve and validate all pinned tool binaries so they are absolute paths
+	// strictly outside the untrusted checkout before any subprocess runs.
+	devCouncilBin, err := resolveBinaryOutside(repoDir, r.DevCouncilBin)
+	if err != nil {
+		return RunResult{}, err
+	}
+	devMapBin, err := resolveOptionalBinaryOutside(repoDir, r.DevMapBin)
+	if err != nil {
+		return RunResult{}, err
+	}
+	dcVerifyBin, err := resolveOptionalBinaryOutside(repoDir, r.DCVerifyBin)
+	if err != nil {
+		return RunResult{}, err
+	}
+	dcRedactBin, err := resolveOptionalBinaryOutside(repoDir, r.DCRedactBin)
+	if err != nil {
+		return RunResult{}, err
 	}
 
 	// Compute canonical patch-id and changed files strictly after auth purge.
@@ -253,24 +269,25 @@ func (r *CLIRunner) RunExtended(ctx context.Context, req RunRequest) (RunResult,
 		fmt.Sprintf("--build-index=%t", r.BuildIndex),
 		"--timeout", timeout.String(),
 	}
-	if r.DevMapBin != "" {
-		args = append(args, "--devmap", r.DevMapBin)
+	if devMapBin != "" {
+		args = append(args, "--devmap", devMapBin)
 	}
-	if r.DCVerifyBin != "" {
-		args = append(args, "--dcverify", r.DCVerifyBin)
+	if dcVerifyBin != "" {
+		args = append(args, "--dcverify", dcVerifyBin)
 	}
-	if r.DCRedactBin != "" {
-		args = append(args, "--dcredact", r.DCRedactBin)
+	if dcRedactBin != "" {
+		args = append(args, "--dcredact", dcRedactBin)
 	}
 
-	cmd := exec.CommandContext(runCtx, r.DevCouncilBin, args...)
+	cmd := exec.CommandContext(runCtx, devCouncilBin, args...)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = workDir
 	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &proc.CappedBuffer{Limit: maxDevCouncilStdoutBytes}
+	stderr := &proc.CappedBuffer{Limit: maxSubprocessStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	runErr, timedOut := proc.RunBounded(runCtx, cmd.Run)
 	// A run cut off at its deadline is not a verdict, whatever it left in
 	// --json-out: the report may be one the killed process was still writing.
@@ -299,14 +316,22 @@ func (r *CLIRunner) RunExtended(ctx context.Context, req RunRequest) (RunResult,
 		ChangedFiles: changedFiles,
 	}
 
-	// Extract hashed DevMap Seeds and Impacted symbol fingerprints when devmap is configured.
-	if strings.TrimSpace(r.DevMapBin) != "" {
-		blast, blastErr := runDevMapBlast(runCtx, r.DevMapBin, repoDir, baseEnv, req.BaseSHA)
+	// Extract hashed DevMap Seeds and Impacted symbol fingerprints.
+	// On merge_group events, DevMap symbol analysis is required (fail closed if missing or degraded).
+	if devMapBin != "" {
+		blast, blastErr := runDevMapBlast(runCtx, devMapBin, workDir, repoDir, noAuthGitEnv, req.BaseSHA)
 		if blastErr != nil {
 			result.AnalysisErr = fmt.Errorf("devmap blast symbol extraction failed: %w", blastErr)
 		} else {
-			result.HashedSymbolIDs, result.SymbolFiles = ExtractHashedSymbols(blast)
+			qual := prgate.QualifyBlast(blast, nil, req.HeadSHA)
+			if qual.Error || len(qual.Degraded) > 0 {
+				result.AnalysisErr = fmt.Errorf("devmap blast symbol extraction degraded (error=%t code=%q degraded=%d)", qual.Error, qual.ErrorCode, len(qual.Degraded))
+			} else {
+				result.HashedSymbolIDs, result.SymbolFiles = ExtractHashedSymbols(blast)
+			}
 		}
+	} else if req.EventKind == IndexKindMergeGroup {
+		result.AnalysisErr = errors.New("devmap binary is required for merge_group symbol collision analysis")
 	}
 
 	// For merge_group checks, simulate 3-way merge conflicts against active peer heads.
@@ -340,6 +365,20 @@ func hardenedGitArgs(args ...string) []string {
 	}, args...)
 }
 
+func hardenedGitConfigEnv(env []string) []string {
+	return append(append([]string(nil), env...),
+		"GIT_CONFIG_COUNT=4",
+		"GIT_CONFIG_KEY_0=core.hooksPath",
+		"GIT_CONFIG_VALUE_0=/dev/null",
+		"GIT_CONFIG_KEY_1=core.fsmonitor",
+		"GIT_CONFIG_VALUE_1=false",
+		"GIT_CONFIG_KEY_2=protocol.file.allow",
+		"GIT_CONFIG_VALUE_2=never",
+		"GIT_CONFIG_KEY_3=submodule.recurse",
+		"GIT_CONFIG_VALUE_3=false",
+	)
+}
+
 func runHardenedGit(ctx context.Context, repoDir string, env []string, stdin []byte, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", hardenedGitArgs(args...)...)
 	proc.ConfigureGroup(cmd)
@@ -349,9 +388,10 @@ func runHardenedGit(ctx context.Context, repoDir string, env []string, stdin []b
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &proc.CappedBuffer{Limit: maxGitStdoutBytes}
+	stderr := &proc.CappedBuffer{Limit: maxSubprocessStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	if timedOut {
 		return nil, fmt.Errorf("git %s did not finish within the run's deadline", args[0])
@@ -359,27 +399,97 @@ func runHardenedGit(ctx context.Context, repoDir string, env []string, stdin []b
 	if err != nil {
 		return nil, fmt.Errorf("git %s failed: %w", args[0], err)
 	}
+	if stdout.Overflowed() {
+		return nil, fmt.Errorf("git %s output exceeded %d byte limit", args[0], maxGitStdoutBytes)
+	}
 	return stdout.Bytes(), nil
 }
 
+// countingReader wraps an io.Reader and records whether any bytes were read.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
 // computeCanonicalPatchID computes the canonical `git patch-id --stable` digest
-// over `git diff --no-ext-diff --no-textconv --binary <base> <head>`, matching
-// GitPulse-labs/src-tauri/src/github/orchestrate.rs.
+// by streaming `git diff --no-ext-diff --no-textconv --binary <base> <head>`
+// directly into `git patch-id --stable` without buffering the diff in memory,
+// matching GitPulse-labs/src-tauri/src/github/orchestrate.rs.
 func computeCanonicalPatchID(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) (string, bool, error) {
-	diffBytes, err := runHardenedGit(ctx, repoDir, env, nil,
+	pipeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	diffCmd := exec.CommandContext(pipeCtx, "git", hardenedGitArgs(
 		"diff", "--no-ext-diff", "--no-textconv", "--binary", baseSHA, headSHA,
-	)
+	)...)
+	proc.ConfigureGroup(diffCmd)
+	diffCmd.WaitDelay = subprocessWaitDelay
+	diffCmd.Dir = repoDir
+	diffCmd.Env = env
+	diffStderr := &proc.CappedBuffer{Limit: maxSubprocessStderrBytes}
+	diffCmd.Stderr = diffStderr
+
+	diffOut, err := diffCmd.StdoutPipe()
 	if err != nil {
-		return "", false, err
+		return "", false, fmt.Errorf("git diff pipe: %w", err)
 	}
-	if len(diffBytes) == 0 {
+
+	patchCmd := exec.CommandContext(pipeCtx, "git", hardenedGitArgs("patch-id", "--stable")...)
+	proc.ConfigureGroup(patchCmd)
+	patchCmd.WaitDelay = subprocessWaitDelay
+	patchCmd.Dir = repoDir
+	patchCmd.Env = env
+	counter := &countingReader{r: diffOut}
+	patchCmd.Stdin = counter
+	patchStdout := &proc.CappedBuffer{Limit: 4096}
+	patchStderr := &proc.CappedBuffer{Limit: maxSubprocessStderrBytes}
+	patchCmd.Stdout = patchStdout
+	patchCmd.Stderr = patchStderr
+
+	var diffErr, patchErr error
+	runErr, timedOut := proc.RunBounded(pipeCtx, func() error {
+		if err := diffCmd.Start(); err != nil {
+			diffErr = fmt.Errorf("start git diff: %w", err)
+			return diffErr
+		}
+		if err := patchCmd.Start(); err != nil {
+			cancel()
+			_ = diffCmd.Wait()
+			patchErr = fmt.Errorf("start git patch-id: %w", err)
+			return patchErr
+		}
+		patchErr = patchCmd.Wait()
+		if patchErr != nil {
+			cancel()
+		}
+		diffErr = diffCmd.Wait()
+		if diffErr != nil {
+			return fmt.Errorf("git diff failed: %w", diffErr)
+		}
+		if patchErr != nil {
+			return fmt.Errorf("git patch-id failed: %w", patchErr)
+		}
+		return nil
+	})
+	if timedOut {
+		return "", false, errors.New("git patch-id pipeline did not finish within the run's deadline")
+	}
+	if runErr != nil {
+		return "", false, runErr
+	}
+	if patchStdout.Overflowed() {
+		return "", false, errors.New("git patch-id output exceeded limit")
+	}
+	if counter.n == 0 {
 		return "", true, nil
 	}
-	outBytes, err := runHardenedGit(ctx, repoDir, env, diffBytes, "patch-id", "--stable")
-	if err != nil {
-		return "", false, err
-	}
-	fields := strings.Fields(string(outBytes))
+	fields := strings.Fields(patchStdout.String())
 	if len(fields) == 0 {
 		return "", true, nil
 	}
@@ -428,9 +538,10 @@ func simulateMergeConflicts(ctx context.Context, repoDir string, env []string, b
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = repoDir
 	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &proc.CappedBuffer{Limit: maxGitStdoutBytes}
+	stderr := &proc.CappedBuffer{Limit: maxSubprocessStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	if timedOut {
 		return false, nil, errors.New("git merge-tree did not finish within the run's deadline")
@@ -441,6 +552,9 @@ func simulateMergeConflicts(ctx context.Context, repoDir string, env []string, b
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 		return false, nil, fmt.Errorf("git merge-tree failed: %w", err)
+	}
+	if stdout.Overflowed() {
+		return false, nil, fmt.Errorf("git merge-tree output exceeded %d byte limit", maxGitStdoutBytes)
 	}
 
 	// Exit status 1 indicates merge conflicts; parse conflicted file paths from stdout.
@@ -466,24 +580,37 @@ func simulateMergeConflicts(ctx context.Context, repoDir string, env []string, b
 	return true, files, nil
 }
 
-func runDevMapBlast(ctx context.Context, devmapBin, repoDir string, baseEnv []string, baseSHA string) (*devmap.Blast, error) {
+// runDevMapBlast executes a pinned, validated absolute devmap binary from
+// workDir (never from the untrusted repoDir) with hardened git environment
+// variables and bounded output buffers.
+func runDevMapBlast(ctx context.Context, devmapBin, workDir, repoDir string, noAuthGitEnv []string, baseSHA string) (*devmap.Blast, error) {
 	if !gitrev.IsSHA40(baseSHA) {
 		return nil, errors.New("invalid base SHA for devmap blast")
 	}
-	cmd := exec.CommandContext(ctx, devmapBin, "blast", "--since="+baseSHA, "--json")
+	resolvedBin, err := resolveBinaryOutside(repoDir, devmapBin)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, resolvedBin, "--root", repoDir, "--json", "blast", "--since="+baseSHA)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = repoDir
-	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	if strings.TrimSpace(workDir) != "" {
+		cmd.Dir = workDir
+	}
+	cmd.Env = append(hardenedGitConfigEnv(noAuthGitEnv), "GOTOOLCHAIN=local")
+	stdout := &proc.CappedBuffer{Limit: maxDevMapBlastStdout}
+	stderr := &proc.CappedBuffer{Limit: maxSubprocessStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	if timedOut {
 		return nil, errors.New("devmap blast did not finish within the run's deadline")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("devmap blast failed: %w", err)
+	}
+	if stdout.Overflowed() {
+		return nil, fmt.Errorf("devmap blast output exceeded %d byte limit", maxDevMapBlastStdout)
 	}
 	return devmap.DecodeBlast(stdout.Bytes())
 }
@@ -519,6 +646,47 @@ func allowlistedSubprocessEnv(homeDir, tmpDir string) []string {
 		}
 	}
 	return env
+}
+
+func resolveOptionalBinaryOutside(repoDir, candidate string) (string, error) {
+	if strings.TrimSpace(candidate) == "" {
+		return "", nil
+	}
+	return resolveBinaryOutside(repoDir, candidate)
+}
+
+// resolveBinaryOutside resolves a configured tool binary to a canonical
+// absolute path strictly outside the untrusted repository checkout.
+// Bare command names are resolved via proc.LookPathOutside; relative paths
+// are rejected so exec.CommandContext with a different cmd.Dir can never
+// execute a binary planted inside the untrusted checkout.
+func resolveBinaryOutside(repoDir, candidate string) (string, error) {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return "", errors.New("binary path is empty")
+	}
+	if !filepath.IsAbs(candidate) {
+		if strings.ContainsRune(candidate, filepath.Separator) || strings.ContainsRune(candidate, '/') {
+			return "", fmt.Errorf("refusing relative binary path %q; configure an absolute path", candidate)
+		}
+		found, err := proc.LookPathOutside(candidate, repoDir)
+		if err != nil {
+			return "", fmt.Errorf("resolve binary %q outside checkout: %w", candidate, err)
+		}
+		candidate = found
+	}
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute binary path %q: %w", candidate, err)
+	}
+	resolved, err := filepath.EvalSymlinks(absCand)
+	if err != nil {
+		return "", fmt.Errorf("resolve binary symlink %q: %w", candidate, err)
+	}
+	if err := ensurePathOutside(repoDir, resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 func ensurePathOutside(root, candidate string) error {
