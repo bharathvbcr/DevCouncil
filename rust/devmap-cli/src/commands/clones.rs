@@ -1,7 +1,9 @@
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
-use crate::output::{emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET};
+use crate::output::{
+    emit_scope, emit_store_answer, emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Clones")]
@@ -16,11 +18,22 @@ pub(crate) struct Args {
     /// one signatures were computed with.
     #[arg(long, default_value_t = 0)]
     pub(crate) min_nodes: u32,
-    /// Report only the groups holding a symbol from this repository-relative
-    /// file or directory. Each group still lists every member, so the copy
-    /// elsewhere is shown.
-    #[arg(long)]
-    pub(crate) path: Option<String>,
+    /// Report only the groups holding a symbol from these repository-relative
+    /// files or directories (repeatable). Each group still lists every member,
+    /// so copies elsewhere are shown.
+    #[arg(long = "path", value_name = "PREFIX")]
+    pub(crate) paths: Vec<String>,
+    /// Report only groups holding a symbol in these languages (repeatable).
+    #[arg(long = "language", value_name = "LANGUAGE")]
+    pub(crate) languages: Vec<String>,
+    /// Base Git revision; scope to groups touching files changed between this
+    /// revision and the indexed head, classifying each group as `new`,
+    /// `expanded`, or `unchanged`.
+    #[arg(long, value_name = "REV")]
+    pub(crate) since: Option<String>,
+    /// Return only `new` and `expanded` clone groups. Requires `--since`.
+    #[arg(long, default_value_t = false)]
+    pub(crate) delta_only: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -28,17 +41,50 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         budget,
         kind,
         min_nodes,
-        path,
+        paths,
+        languages,
+        since,
+        delta_only,
     } = args;
-    // `--path` is checked by the engine (`devmap_query::clone_path_scope`),
-    // which also knows the indexed root an absolute path must lie under.
-    let store = open_for_read(cli)?;
     // `value_parser` has already rejected anything but the two names,
     // so a `None` here can only be "no filter requested".
     let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+    if let Some(rev) = since.as_deref() {
+        let store = open_for_read(cli)?.require_plain()?;
+        let cancel = devmap_query::Cancel::new();
+        let resolved = devmap_serve::diff_scope::resolve_diff_scope(&store, rev, &cancel)?;
+        let baseline =
+            devmap_serve::diff_scope::resolve_clone_baseline(&store, &resolved, &cancel)?;
+        let filter = devmap_query::ClonesQueryFilter {
+            paths: paths.clone(),
+            languages: languages.clone(),
+            diff: Some(resolved.diff_scope),
+            baseline: Some(baseline),
+            delta_only: *delta_only,
+        };
+        let engine = devmap_query::StoreQueryEngine::new(&store);
+        let report = engine.clones_filtered(*budget, wanted, *min_nodes, Some(&filter))?;
+        if cli.json {
+            emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
+        } else {
+            emit_clones(&report);
+        }
+        return Ok(());
+    }
+    // `--path` is checked by the engine (`devmap_query::clone_path_scope`),
+    // which also knows the indexed root an absolute path must lie under.
+    let store = open_for_read(cli)?;
+    let filter = devmap_query::ClonesQueryFilter {
+        paths: paths.clone(),
+        languages: languages.clone(),
+        diff: None,
+        baseline: None,
+        delta_only: *delta_only,
+    };
+    let active = (!filter.is_empty()).then_some(&filter);
     let report = store
         .engine()
-        .clones(*budget, wanted, *min_nodes, path.as_deref())?;
+        .clones_filtered(*budget, wanted, *min_nodes, active)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -53,13 +99,20 @@ fn emit_clones(report: &devmap_query::CloneReport) {
         emit_unavailable(reason);
         return;
     }
+    emit_scope(report.scope.as_ref());
     for group in &report.groups.items {
         let kind = match group.kind {
             devmap_analyze::CloneKind::Exact => "exact",
             devmap_analyze::CloneKind::Structural => "structural",
         };
+        let delta_tag = match group.delta {
+            Some(devmap_analyze::CloneDeltaStatus::New) => "  [new]",
+            Some(devmap_analyze::CloneDeltaStatus::Expanded) => "  [expanded]",
+            Some(devmap_analyze::CloneDeltaStatus::Unchanged) => "  [unchanged]",
+            None => "",
+        };
         outln!(
-            "{kind}  {} members  {} nodes  #{:016x}",
+            "{kind}  {} members  {} nodes  #{:016x}{delta_tag}",
             group.members.len(),
             group.min_nodes,
             group.signature

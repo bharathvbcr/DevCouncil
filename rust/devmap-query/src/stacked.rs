@@ -2959,16 +2959,48 @@ impl StackedStore {
         limit: usize,
         cancel: &crate::cancel::Cancel,
     ) -> Result<Option<DeadPage>> {
+        self.dead_page_filtered(limit, &devmap_store::DeadFilter::default(), cancel)
+    }
+
+    pub fn dead_page_filtered(
+        &self,
+        limit: usize,
+        filter: &devmap_store::DeadFilter,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<DeadPage>> {
+        let min_confidence = devmap_store::checked_min_confidence(filter.min_confidence)?;
         if !self.has_delta_changes() {
-            return Ok(self.base.dead_page(limit)?);
+            return Ok(self.base.dead_page_filtered(limit, filter)?);
         }
         let fetch = limit.saturating_add(self.overlay.modified_files.len() * 8 + 64);
-        let Some(mut page) = self.base.dead_page(fetch)? else {
+        let Some(mut page) = self.base.dead_page_filtered(fetch, filter)? else {
             return Ok(None);
         };
+        let min_milli = (min_confidence * 1000.0).round() as i64;
+        let changed_set: Option<HashSet<&str>> = filter
+            .changed_files
+            .as_ref()
+            .map(|files| files.iter().map(String::as_str).collect());
         let edges_opt = self.generation_edges_with_id(cancel)?.map(|(_, idx)| idx);
         let before_filter = page.rows.len();
         page.rows.retain(|row| {
+            // Mirror SQLite predicate so overlay filtering cannot admit out-of-scope rows.
+            if !filter.paths.is_empty()
+                && !filter
+                    .paths
+                    .iter()
+                    .any(|prefix| crate::scope::under_prefix(&row.file_path, prefix))
+            {
+                return false;
+            }
+            if let Some(ref changed) = changed_set {
+                if !changed.contains(row.file_path.as_str()) {
+                    return false;
+                }
+            }
+            if min_confidence > 0.0 && ((row.confidence * 1000.0).round() as i64) < min_milli {
+                return false;
+            }
             let p = Path::new(&row.file_path);
             let qn = node_id_of(&row.file_path, &row.symbol_name);
             if self.overlay.is_file_tombstoned(p)

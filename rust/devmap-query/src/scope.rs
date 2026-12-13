@@ -184,6 +184,11 @@ impl SymbolScope {
                 corpus_files: u32::try_from(files.len()).unwrap_or(u32::MAX),
                 corpus_symbols: 0,
                 related_tests_outside_scope: 0,
+                min_confidence: None,
+                since: None,
+                until: None,
+                changed_files: None,
+                delta_only: None,
             },
             files: admitted,
         })
@@ -203,6 +208,11 @@ impl ResolvedScope {
     pub fn contains(&self, path: &str) -> bool {
         self.files.contains(path)
     }
+
+    /// Borrow the in-scope file set.
+    pub fn files(&self) -> &HashSet<String> {
+        &self.files
+    }
 }
 
 /// What a scoped answer was ranked over, beside the whole corpus it was cut
@@ -211,7 +221,7 @@ impl ResolvedScope {
 /// Carried on the answer so a short list is attributable: three hits out of
 /// a 40-symbol scope is a different finding from three out of 15,000. Absent
 /// from an unscoped answer, so nothing changes for callers that never scope.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScopeReport {
     /// The path prefixes applied, repository-relative after normalisation.
     /// Empty when only languages were given.
@@ -234,6 +244,83 @@ pub struct ScopeReport {
     /// because they sit outside the scope. Zero, and omitted, everywhere else.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub related_tests_outside_scope: u32,
+    /// Minimum confidence floor applied (e.g. `dead --min-confidence`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f32>,
+    /// Base Git revision when `--since` diff scoping was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// Post-image Git revision (`indexed_head`) when `--since` diff scoping was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// Number of post-image files in the resolved `--since..until` diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u32>,
+    /// Whether clone delta-only filtering (`new` + `expanded`) was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_only: Option<bool>,
+}
+
+/// Resolved Git diff scope pinned to `indexed_head`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffScope {
+    /// The base revision supplied by the caller (`--since`).
+    pub since: String,
+    /// The post-image commit SHA (`indexed_head()`).
+    pub until: String,
+    /// Repository-relative post-image paths touched by `since..until`.
+    pub changed_files: Vec<String>,
+}
+
+/// Filter options for `StoreQueryEngine::dead_symbols_filtered`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeadQueryFilter {
+    pub paths: Vec<String>,
+    pub languages: Vec<String>,
+    pub min_confidence: f32,
+    pub diff: Option<DiffScope>,
+}
+
+impl DeadQueryFilter {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+            && self.languages.is_empty()
+            && self.min_confidence <= 0.0
+            && self.diff.is_none()
+    }
+}
+
+/// Baseline candidates at `--since` for clone delta classification.
+#[derive(Debug, Clone)]
+pub enum CloneBaseline {
+    /// Full candidate set loaded directly from a retained generation matching `since`.
+    Full(Vec<devmap_analyze::CloneCandidate>),
+    /// Delta against the current corpus: drop candidates from `replaced_post_paths`
+    /// and add `pre_candidates` extracted from `since`.
+    PreImageDelta {
+        replaced_post_paths: HashSet<String>,
+        pre_candidates: Vec<devmap_analyze::CloneCandidate>,
+    },
+}
+
+/// Filter options for `StoreQueryEngine::clones_filtered`.
+#[derive(Debug, Clone, Default)]
+pub struct ClonesQueryFilter {
+    pub paths: Vec<String>,
+    pub languages: Vec<String>,
+    pub diff: Option<DiffScope>,
+    pub baseline: Option<CloneBaseline>,
+    pub delta_only: bool,
+}
+
+impl ClonesQueryFilter {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+            && self.languages.is_empty()
+            && self.diff.is_none()
+            && self.baseline.is_none()
+            && !self.delta_only
+    }
 }
 
 fn is_zero(value: &u32) -> bool {

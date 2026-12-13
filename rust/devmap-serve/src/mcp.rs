@@ -1499,6 +1499,14 @@ fn singular_filter_prop(description: &str) -> Value {
     })
 }
 
+/// Fold `path` / `language` into the plural lists serde knows (for `dead` and `clones`,
+/// where `clones` keeps a singular `kind` property for `"exact" | "structural"`).
+fn fold_path_language_aliases(object: &mut Map<String, Value>) -> Result<(), String> {
+    fold_one_alias(object, "path", "paths")?;
+    fold_one_alias(object, "language", "languages")?;
+    Ok(())
+}
+
 /// Fold `path` / `language` / `kind` into the plural lists serde knows.
 fn fold_name_query_aliases(object: &mut Map<String, Value>) -> Result<(), String> {
     fold_one_alias(object, "path", "paths")?;
@@ -1741,7 +1749,18 @@ measured, and `dead_clusters_incomplete` says why when the pass refused. \
 `dead_clusters_truncated` counts clusters the producer's cap left out. Always pass `repo_path`.",
             json!({
                 "type": "object",
-                "properties": {"budget": budget_prop(2000)},
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
+                    "paths": scope_paths_prop("dead-symbol reporting"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("dead-symbol reporting"),
+                    "min_confidence": confidence_prop(),
+                    "since": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Base Git revision; restrict dead symbols and clusters to files changed between this revision and the indexed head."}
+                },
                 "additionalProperties": false
             }),
         ),
@@ -1774,9 +1793,17 @@ and a path the index does not contain are different envelopes (`presence`: `inde
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Repository-relative file or directory (an absolute path under the \
 indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each \
-with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
-whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
-under."}
+with every member listed. Same as a single entry of paths. Omit for the whole corpus. Refused, never \
+answered empty: a path naming the whole repository, a `..` component, an absolute path outside the root, \
+and a path no indexed file is under."},
+                    "paths": scope_paths_prop("clone groups"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("clone groups"),
+                    "since": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Base Git revision; scope to clone groups touching files changed between this revision and the indexed head, classifying each group as `new`, `expanded`, or `unchanged`."},
+                    "delta_only": {"type": "boolean", "default": false,
+                        "description": "Return only clone groups created (`new`) or expanded (`expanded`) since `since`. Requires `since`."}
                 },
                 "additionalProperties": false
             }),
@@ -2302,6 +2329,12 @@ Candidate list to verify, not a delete list.",
         refused — a graph too large to walk. Never read an absent `dead_clusters` as 'no abandoned \
         subsystems'."}),
                 );
+                properties.insert(
+                    "scope".into(),
+                    json!({"type": "object",
+                        "description": "Present when path, language, confidence, or diff filters were applied. \
+        Echoes the active filters and diff range so callers can verify what was filtered."}),
+                );
             }
             schema
         }
@@ -2340,7 +2373,10 @@ Candidate list to verify, not a delete list.",
         compared."},
                 "unsigned_symbols": {"type": "integer",
                     "description": "Symbols that could not be compared at all. `groups` empty \
-        with this large means 'we could not look', not 'there is no duplication'."}
+        with this large means 'we could not look', not 'there is no duplication'."},
+                "scope": {"type": "object",
+                    "description": "Present when path, language, diff, or delta filters were applied. \
+        Echoes the active filters and diff metadata so callers can verify what was filtered."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
             "additionalProperties": true
@@ -3058,6 +3094,10 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // declared properties, and before serde, which only knows the plural lists.
     if matches!(cmd, "search" | "explore") {
         if let Err(reason) = fold_name_query_aliases(&mut object) {
+            return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
+        }
+    } else if matches!(cmd, "dead" | "clones") {
+        if let Err(reason) = fold_path_language_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
     }

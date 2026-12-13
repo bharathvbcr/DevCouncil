@@ -29,12 +29,24 @@ use std::collections::HashMap;
 /// them a given caller sees.
 pub const MAX_GROUP_MEMBERS: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CloneKind {
     /// The same code: node kinds and leaf text both match.
     Exact,
     /// The same shape: node kinds match, names and literals differ.
     Structural,
+}
+
+/// How a clone group changed relative to a `--since` baseline revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloneDeltaStatus {
+    /// No clone group with this `(kind, signature)` existed at the base revision.
+    New,
+    /// The clone group existed at the base revision, and its total member count grew.
+    Expanded,
+    /// The clone group existed at the base revision with at least as many members.
+    Unchanged,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +71,10 @@ pub struct CloneGroup {
     /// Members beyond [`MAX_GROUP_MEMBERS`], or 0 when the list is complete.
     #[serde(default)]
     pub members_omitted: usize,
+    /// Classification relative to `--since` when a diff baseline was computed.
+    /// Omitted when no `--since` diff was requested so default responses are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<CloneDeltaStatus>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -256,12 +272,31 @@ pub fn clone_signatures_under(
     std::collections::HashSet<u64>,
     std::collections::HashSet<u64>,
 ) {
+    clone_signatures_matching(candidates, |candidate| {
+        path_is_under(&candidate.file_path, under)
+    })
+}
+
+/// The signatures of every group that holds at least one candidate satisfying
+/// `predicate`, as `(exact, structural)`.
+///
+/// Answered from the candidates, not from the grouped report, because a
+/// group's member list is capped at [`MAX_GROUP_MEMBERS`]. Structural
+/// signatures are collected only for kinds [`group_clones`] compares
+/// structurally.
+pub fn clone_signatures_matching<F>(
+    candidates: &[CloneCandidate],
+    mut predicate: F,
+) -> (
+    std::collections::HashSet<u64>,
+    std::collections::HashSet<u64>,
+)
+where
+    F: FnMut(&CloneCandidate) -> bool,
+{
     let mut exact = std::collections::HashSet::new();
     let mut structural = std::collections::HashSet::new();
-    for candidate in candidates
-        .iter()
-        .filter(|candidate| path_is_under(&candidate.file_path, under))
-    {
+    for candidate in candidates.iter().filter(|candidate| predicate(candidate)) {
         exact.insert(candidate.exact);
         if structurally_comparable(candidate.kind) {
             structural.insert(candidate.structural);
@@ -324,6 +359,7 @@ fn build_group(
         min_nodes,
         members,
         members_omitted,
+        delta: None,
     }
 }
 
@@ -395,6 +431,88 @@ mod ranking_regressions {
         assert_eq!(report.groups[0].kind, super::CloneKind::Structural);
         assert_eq!(report.groups[0].members.len(), 3);
         assert_eq!(report.groups[0].members_omitted, 0);
+    }
+
+    #[test]
+    fn clone_signatures_matching_keeps_groups_touching_predicate() {
+        let candidates = vec![
+            CloneCandidate {
+                file_path: "a/one.py".into(),
+                symbol_name: "f1".into(),
+                qualified_name: "f1".into(),
+                span_start: 0,
+                span_end: 50,
+                kind: SymbolKind::Function,
+                exact: 10,
+                structural: 10,
+                nodes: 30,
+            },
+            CloneCandidate {
+                file_path: "b/two.py".into(),
+                symbol_name: "f2".into(),
+                qualified_name: "f2".into(),
+                span_start: 0,
+                span_end: 50,
+                kind: SymbolKind::Function,
+                exact: 10,
+                structural: 10,
+                nodes: 30,
+            },
+            CloneCandidate {
+                file_path: "c/three.rs".into(),
+                symbol_name: "g1".into(),
+                qualified_name: "g1".into(),
+                span_start: 0,
+                span_end: 50,
+                kind: SymbolKind::Function,
+                exact: 20,
+                structural: 20,
+                nodes: 30,
+            },
+            CloneCandidate {
+                file_path: "d/four.rs".into(),
+                symbol_name: "g2".into(),
+                qualified_name: "g2".into(),
+                span_start: 0,
+                span_end: 50,
+                kind: SymbolKind::Function,
+                exact: 20,
+                structural: 20,
+                nodes: 30,
+            },
+        ];
+        let (exact_sigs, _struct_sigs) =
+            super::clone_signatures_matching(&candidates, |c| c.file_path.starts_with("a/"));
+        assert!(exact_sigs.contains(&10));
+        assert!(!exact_sigs.contains(&20));
+
+        let report = group_clones(&candidates, 0);
+        let filtered: Vec<_> = report
+            .groups
+            .into_iter()
+            .filter(|g| exact_sigs.contains(&g.signature))
+            .collect();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].members.len(), 2);
+        assert!(filtered[0].delta.is_none());
+        let json = serde_json::to_value(&filtered[0]).unwrap();
+        assert!(json.get("delta").is_none());
+    }
+
+    #[test]
+    fn clone_delta_status_serializes_as_snake_case() {
+        assert_eq!(
+            serde_json::to_value(super::CloneDeltaStatus::New).unwrap(),
+            serde_json::json!("new")
+        );
+        assert_eq!(
+            serde_json::to_value(super::CloneDeltaStatus::Expanded).unwrap(),
+            serde_json::json!("expanded")
+        );
+        assert_eq!(
+            serde_json::to_value(super::CloneDeltaStatus::Unchanged).unwrap(),
+            serde_json::json!("unchanged")
+        );
     }
 }
 

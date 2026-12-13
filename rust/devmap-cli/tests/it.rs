@@ -79,6 +79,7 @@ mod coverage_invariants;
 mod crash_consistency;
 mod cstyle_reuse_epoch;
 mod daemon_storm_soak;
+mod dead_and_clones_diff_filter;
 mod dead_tier_eligibility;
 mod dependencies_attack;
 mod dependencies_close_attack;

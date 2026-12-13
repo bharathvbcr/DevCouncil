@@ -571,6 +571,10 @@ pub struct CloneReport {
     /// Symbols with none: below the size floor, a kind with no comparable body,
     /// or a file no grammar parsed.
     pub unsigned_symbols: usize,
+    /// Active path, language, diff, and delta filter metadata when filtered.
+    /// Omitted on unfiltered queries so default responses are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::scope::ScopeReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

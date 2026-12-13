@@ -1062,3 +1062,72 @@ async fn a_scope_that_cannot_be_honoured_is_a_tool_error() {
         assert!(response.to_string().contains(names), "{tool}: {response}");
     }
 }
+
+#[tokio::test]
+async fn dead_and_clones_accept_plural_and_singular_filter_aliases_and_refuse_invalid_args() {
+    let store = corpus();
+
+    // Singular alias folding on devmap_dead_symbols (`path`, `language`).
+    let dead_ok = call(
+        &store,
+        "devmap_dead_symbols",
+        json!({"path": "caller.py", "language": "python", "min_confidence": 0.5}),
+    )
+    .await;
+    assert_ne!(
+        dead_ok["result"]["isError"],
+        json!(true),
+        "dead_symbols with singular aliases failed: {dead_ok}"
+    );
+    let dead_sc = &dead_ok["result"]["structuredContent"];
+    assert_eq!(dead_sc["scope"]["paths"], json!(["caller.py"]));
+    assert_eq!(dead_sc["scope"]["languages"], json!(["python"]));
+    assert_eq!(dead_sc["scope"]["min_confidence"], json!(0.5));
+
+    // Plural args on devmap_clones (`paths`, `languages`) + singular `kind` preserved.
+    let clones_ok = call(
+        &store,
+        "devmap_clones",
+        json!({"paths": ["core.py", "caller.py"], "language": "python", "kind": "exact"}),
+    )
+    .await;
+    assert_ne!(
+        clones_ok["result"]["isError"],
+        json!(true),
+        "clones with paths/language/kind failed: {clones_ok}"
+    );
+    let clones_sc = &clones_ok["result"]["structuredContent"];
+    assert_eq!(clones_sc["scope"]["paths"], json!(["core.py", "caller.py"]));
+    assert_eq!(clones_sc["scope"]["languages"], json!(["python"]));
+
+    // Invalid arguments must be refused as tool errors.
+    for (tool, arguments, expected_fragment) in [
+        (
+            "devmap_dead_symbols",
+            json!({"min_confidence": 1.5}),
+            "min_confidence",
+        ),
+        (
+            "devmap_dead_symbols",
+            json!({"since": "-bad"}),
+            "begins with '-'",
+        ),
+        ("devmap_clones", json!({"delta_only": true}), "delta_only"),
+        (
+            "devmap_clones",
+            json!({"since": "  "}),
+            "must name a revision",
+        ),
+    ] {
+        let resp = call(&store, tool, arguments.clone()).await;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "{tool} {arguments}: expected tool error, got {resp}"
+        );
+        assert!(
+            resp.to_string().contains(expected_fragment),
+            "{tool} {arguments}: expected '{expected_fragment}' in {resp}"
+        );
+    }
+}

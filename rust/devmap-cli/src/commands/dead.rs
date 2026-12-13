@@ -2,7 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+    emit_scope, emit_store_answer, emit_truncation, emit_unavailable, emit_walk_incomplete,
+    open_for_read, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -10,12 +11,57 @@ use crate::output::{
 pub(crate) struct Args {
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Dead symbols under this repository-relative path prefix (repeatable).
+    #[arg(long = "path", value_name = "PREFIX")]
+    pub(crate) paths: Vec<String>,
+    /// Dead symbols in this language, as the index labels it (repeatable).
+    #[arg(long = "language", value_name = "LANGUAGE")]
+    pub(crate) languages: Vec<String>,
+    /// Minimum confidence threshold in [0.0, 1.0].
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) min_confidence: f32,
+    /// Base Git revision; restrict dead symbols and clusters to files changed
+    /// between this revision and the indexed head.
+    #[arg(long, value_name = "REV")]
+    pub(crate) since: Option<String>,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let Args { budget } = args;
+    let Args {
+        budget,
+        paths,
+        languages,
+        min_confidence,
+        since,
+    } = args;
+    if let Some(rev) = since.as_deref() {
+        let store = open_for_read(cli)?.require_plain()?;
+        let cancel = devmap_query::Cancel::new();
+        let resolved = devmap_serve::diff_scope::resolve_diff_scope(&store, rev, &cancel)?;
+        let filter = devmap_query::DeadQueryFilter {
+            paths: paths.clone(),
+            languages: languages.clone(),
+            min_confidence: *min_confidence,
+            diff: Some(resolved.diff_scope),
+        };
+        let engine = devmap_query::StoreQueryEngine::new(&store);
+        let payload = engine.dead_symbols_filtered(*budget, Some(&filter))?;
+        if cli.json {
+            emit_store_answer(cli, &store, serde_json::to_value(&payload)?)?;
+        } else {
+            emit_dead(&payload, cli.verbose);
+        }
+        return Ok(());
+    }
     let store = open_for_read(cli)?;
-    let payload = store.engine().dead_symbols(*budget)?;
+    let filter = devmap_query::DeadQueryFilter {
+        paths: paths.clone(),
+        languages: languages.clone(),
+        min_confidence: *min_confidence,
+        diff: None,
+    };
+    let active = (!filter.is_empty()).then_some(&filter);
+    let payload = store.engine().dead_symbols_filtered(*budget, active)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&payload)?)?;
     } else {
@@ -30,6 +76,7 @@ fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, ve
         emit_unavailable(reason);
         return;
     }
+    emit_scope(resp.scope.as_ref());
     // Two tiers, named — a single undifferentiated list is how a 0.4
     // `only_ambiguous_callers` row used to read as "safe to delete".
     let (confident, unconfirmed): (Vec<_>, Vec<_>) = resp

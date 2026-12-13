@@ -873,7 +873,21 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
-        Commands::Dead(commands::dead::Args { budget }) => check_budget(*budget),
+        Commands::Dead(commands::dead::Args {
+            budget,
+            paths,
+            languages,
+            min_confidence,
+            since,
+        }) => {
+            check_budget(*budget)?;
+            check_confidence(*min_confidence)?;
+            if let Some(rev) = since.as_deref() {
+                devmap_serve::diff_scope::check_since_arg(rev)?;
+            }
+            devmap_query::SymbolScope::new(paths, languages).map_err(|err| err.to_string())?;
+            Ok(())
+        }
         Commands::Skeleton(commands::skeleton::Args { budget, .. }) => check_budget(*budget),
         Commands::Suspects(commands::suspects::Args { since, depth, .. }) => {
             // A blank revision would make the window `..HEAD`, which git reads
@@ -1025,7 +1039,52 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
-        Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
+        Commands::Clones(commands::clones::Args {
+            budget,
+            paths,
+            languages,
+            since,
+            delta_only,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            if *delta_only && since.is_none() {
+                return Err(
+                    "--delta-only requires --since <rev> to compare against a base revision"
+                        .to_string(),
+                );
+            }
+            if let Some(rev) = since.as_deref() {
+                devmap_serve::diff_scope::check_since_arg(rev)?;
+            }
+            if paths.len() > devmap_query::MAX_SCOPE_PATHS {
+                return Err(format!(
+                    "paths accepts at most {} prefixes, got {}",
+                    devmap_query::MAX_SCOPE_PATHS,
+                    paths.len()
+                ));
+            }
+            if languages.len() > devmap_query::MAX_SCOPE_LANGUAGES {
+                return Err(format!(
+                    "languages accepts at most {} entries, got {}",
+                    devmap_query::MAX_SCOPE_LANGUAGES,
+                    languages.len()
+                ));
+            }
+            for entry in paths {
+                if !std::path::Path::new(entry).is_absolute() {
+                    devmap_query::clone_path_scope(entry, None)?;
+                }
+            }
+            for raw_lang in languages {
+                if raw_lang.trim().is_empty() {
+                    return Err(format!(
+                        "languages entry {raw_lang:?} is empty; omit --language to admit every language"
+                    ));
+                }
+            }
+            Ok(())
+        }
         Commands::History(commands::history::Args { last }) => {
             if *last == 0 {
                 return Err("--last must be at least 1".to_string());

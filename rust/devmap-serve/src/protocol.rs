@@ -528,6 +528,18 @@ pub enum IpcCommand {
     Dead {
         #[serde(default = "default_budget")]
         budget: u32,
+        /// Repository-relative path prefixes to restrict dead-symbol findings.
+        #[serde(default)]
+        paths: Vec<String>,
+        /// Languages, as the extractor labels them.
+        #[serde(default)]
+        languages: Vec<String>,
+        /// Minimum confidence floor in `[0.0, 1.0]`.
+        #[serde(default)]
+        min_confidence: f32,
+        /// Base Git revision; restricts findings to files changed between `since` and `indexed_head`.
+        #[serde(default)]
+        since: Option<String>,
     },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
@@ -701,9 +713,23 @@ pub enum IpcCommand {
         #[serde(default)]
         min_nodes: u32,
         /// A repository-relative file or directory: only the groups holding a
-        /// symbol from it. Absent for every group.
+        /// symbol from it. Absent for every group. Kept for backward compatibility
+        /// alongside `paths`.
         #[serde(default)]
         path: Option<String>,
+        /// Repository-relative file or directory prefixes.
+        #[serde(default)]
+        paths: Vec<String>,
+        /// Languages, as the extractor labels them.
+        #[serde(default)]
+        languages: Vec<String>,
+        /// Base Git revision; scopes to groups touching files changed between `since` and `indexed_head`
+        /// and classifies each group as `new`, `expanded`, or `unchanged`.
+        #[serde(default)]
+        since: Option<String>,
+        /// Return only `new` and `expanded` groups. Requires `since`.
+        #[serde(default)]
+        delta_only: bool,
     },
 }
 
@@ -1087,7 +1113,32 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", *budget, *depth, Some(*min_confidence))
         }
-        IpcCommand::Dead { budget } => ("", *budget, 1, None),
+        IpcCommand::Dead {
+            budget,
+            paths,
+            languages,
+            min_confidence,
+            since,
+        } => {
+            if let Some(since) = since.as_deref() {
+                check_since(since)?;
+            }
+            for (what, list) in [("paths", paths), ("languages", languages)] {
+                if let Some(oversized) = list.iter().find(|entry| entry.len() > MAX_QUERY_BYTES) {
+                    return Err(format!(
+                        "dead {what} entry exceeds {MAX_QUERY_BYTES} bytes: {} bytes",
+                        oversized.len()
+                    ));
+                }
+            }
+            devmap_query::SymbolScope::new(paths, languages).map_err(|err| err.to_string())?;
+            (
+                since.as_deref().unwrap_or(""),
+                *budget,
+                1,
+                Some(*min_confidence),
+            )
+        }
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
         IpcCommand::Explore {
             query,
@@ -1169,7 +1220,14 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             ..
         } => (file.as_str(), *budget, 1, Some(*min_confidence)),
         IpcCommand::Clones {
-            budget, kind, path, ..
+            budget,
+            kind,
+            path,
+            paths,
+            languages,
+            since,
+            delta_only,
+            ..
         } => {
             // Asks the parser rather than re-listing the names: a third kind
             // added later must not be accepted here and then silently ignored
@@ -1182,15 +1240,63 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                     ));
                 }
             }
+            if *delta_only && since.is_none() {
+                return Err(
+                    "clones `delta_only` requires `since` to compare against a base revision"
+                        .to_string(),
+                );
+            }
+            if let Some(since) = since.as_deref() {
+                check_since(since)?;
+            }
+            let mut merged_paths = Vec::with_capacity(paths.len() + usize::from(path.is_some()));
+            if let Some(single) = path {
+                merged_paths.push(single.clone());
+            }
+            for entry in paths {
+                if !merged_paths.contains(entry) {
+                    merged_paths.push(entry.clone());
+                }
+            }
+            if merged_paths.len() > devmap_query::MAX_SCOPE_PATHS {
+                return Err(format!(
+                    "paths accepts at most {} prefixes, got {}",
+                    devmap_query::MAX_SCOPE_PATHS,
+                    merged_paths.len()
+                ));
+            }
+            if languages.len() > devmap_query::MAX_SCOPE_LANGUAGES {
+                return Err(format!(
+                    "languages accepts at most {} entries, got {}",
+                    devmap_query::MAX_SCOPE_LANGUAGES,
+                    languages.len()
+                ));
+            }
+            for (what, list) in [("paths", &merged_paths), ("languages", languages)] {
+                if let Some(oversized) = list.iter().find(|entry| entry.len() > MAX_QUERY_BYTES) {
+                    return Err(format!(
+                        "clones {what} entry exceeds {MAX_QUERY_BYTES} bytes: {} bytes",
+                        oversized.len()
+                    ));
+                }
+            }
             // Refused here when the rule can decide without the store: an
             // empty path, `.` or `/`, or a `..` component. An absolute path
             // needs the indexed root, which the engine reads.
-            if let Some(path) = path.as_deref() {
-                if !std::path::Path::new(path).is_absolute() {
-                    devmap_query::clone_path_scope(path, None)?;
+            for entry in &merged_paths {
+                if !std::path::Path::new(entry).is_absolute() {
+                    devmap_query::clone_path_scope(entry, None)?;
                 }
             }
-            (path.as_deref().unwrap_or(""), *budget, 1, None)
+            for raw_lang in languages {
+                if raw_lang.trim().is_empty() {
+                    return Err(format!(
+                        "languages entry {raw_lang:?} is empty; omit `languages` to admit every language"
+                    ));
+                }
+            }
+            let text = since.as_deref().or(path.as_deref()).unwrap_or("");
+            (text, *budget, 1, None)
         }
     };
     if text.len() > MAX_QUERY_BYTES {
@@ -1874,7 +1980,30 @@ pub(crate) fn dispatch_with_stacked(
                 parsed_min_rung(&min_rung),
             )?,
         })),
-        IpcCommand::Dead { budget } => Ok(serde_json::to_value(engine.dead_symbols(budget)?)?),
+        IpcCommand::Dead {
+            budget,
+            paths,
+            languages,
+            min_confidence,
+            since,
+        } => {
+            let diff = match since.as_deref() {
+                Some(rev) => {
+                    Some(crate::diff_scope::resolve_diff_scope(store, rev, cancel)?.diff_scope)
+                }
+                None => None,
+            };
+            let filter = devmap_query::DeadQueryFilter {
+                paths,
+                languages,
+                min_confidence,
+                diff,
+            };
+            let active = (!filter.is_empty()).then_some(&filter);
+            Ok(serde_json::to_value(
+                engine.dead_symbols_filtered(budget, active)?,
+            )?)
+        }
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
         }
@@ -2063,16 +2192,43 @@ pub(crate) fn dispatch_with_stacked(
             kind,
             min_nodes,
             path,
+            paths,
+            languages,
+            since,
+            delta_only,
         } => {
             // `validate` has already rejected any kind string that is neither
             // of the two, so `None` here means "no filter requested".
             let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-            Ok(serde_json::to_value(engine.clones(
-                budget,
-                wanted,
-                min_nodes,
-                path.as_deref(),
-            )?)?)
+            let mut merged_paths = Vec::with_capacity(paths.len() + usize::from(path.is_some()));
+            if let Some(single) = path {
+                merged_paths.push(single);
+            }
+            for entry in paths {
+                if !merged_paths.contains(&entry) {
+                    merged_paths.push(entry);
+                }
+            }
+            let (diff, baseline) = match since.as_deref() {
+                Some(rev) => {
+                    let resolved = crate::diff_scope::resolve_diff_scope(store, rev, cancel)?;
+                    let baseline =
+                        crate::diff_scope::resolve_clone_baseline(store, &resolved, cancel)?;
+                    (Some(resolved.diff_scope), Some(baseline))
+                }
+                None => (None, None),
+            };
+            let filter = devmap_query::ClonesQueryFilter {
+                paths: merged_paths,
+                languages,
+                diff,
+                baseline,
+                delta_only,
+            };
+            let active = (!filter.is_empty()).then_some(&filter);
+            Ok(serde_json::to_value(
+                engine.clones_filtered(budget, wanted, min_nodes, active)?,
+            )?)
         }
     }
 }

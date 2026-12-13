@@ -294,6 +294,11 @@ pub(super) fn scope_report_from_narrowing(
         corpus_files,
         corpus_symbols,
         related_tests_outside_scope: 0,
+        min_confidence: None,
+        since: None,
+        until: None,
+        changed_files: None,
+        delta_only: None,
     }
 }
 

@@ -1384,6 +1384,32 @@ pub struct CallersPage {
 /// disclosure could say the corpus was fully covered while the rows came from a
 /// generation that was not, which is the exact combination that promotes a
 /// finding from "look at this" to "safe to delete".
+/// Filter predicates pushed into SQLite for `dead_page_filtered`.
+///
+/// Empty paths, empty languages, `min_confidence == 0.0`, and `changed_files: None`
+/// match the unfiltered default query exactly.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeadFilter {
+    /// Repository-relative path prefixes matched at segment boundaries.
+    pub paths: Vec<String>,
+    /// Lowercased language labels matched against `generation_files.language`.
+    pub languages: Vec<String>,
+    /// Minimum confidence in `[0.0, 1.0]`, compared in milliconfidence space.
+    pub min_confidence: f32,
+    /// Exact repository-relative file paths from a `--since` diff.
+    /// `None` means no diff restriction; `Some(empty)` matches zero rows.
+    pub changed_files: Option<Vec<String>>,
+}
+
+impl DeadFilter {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+            && self.languages.is_empty()
+            && self.min_confidence <= 0.0
+            && self.changed_files.is_none()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeadPage {
     pub generation: u32,

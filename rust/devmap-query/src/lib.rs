@@ -118,8 +118,9 @@ pub use rung::{
     RungHistogram,
 };
 pub use scope::{
-    missing_kind_message, NameQueryFilter, ResolvedScope, ScopeReport, SymbolScope,
-    MAX_SCOPE_KINDS, MAX_SCOPE_LANGUAGES, MAX_SCOPE_PATHS,
+    missing_kind_message, CloneBaseline, ClonesQueryFilter, DeadQueryFilter, DiffScope,
+    NameQueryFilter, ResolvedScope, ScopeReport, SymbolScope, MAX_SCOPE_KINDS, MAX_SCOPE_LANGUAGES,
+    MAX_SCOPE_PATHS,
 };
 
 /// Human-readable JSON type label (`"null"`, `"boolean"`, `"number"`, `"string"`,

@@ -248,6 +248,19 @@ pub(crate) fn emit_scope(scope: Option<&devmap_query::ScopeReport>) {
             .map(|language| format!("[{language}]")),
     );
     named.extend(scope.kinds.iter().map(|kind| format!("kind:{kind}")));
+    if let Some(min_confidence) = scope.min_confidence {
+        named.push(format!("min_confidence>={min_confidence:.2}"));
+    }
+    if let Some(since) = scope.since.as_deref() {
+        let range = match scope.until.as_deref() {
+            Some(until) => format!("since:{since}..{until}"),
+            None => format!("since:{since}"),
+        };
+        named.push(range);
+    }
+    if scope.delta_only == Some(true) {
+        named.push("delta-only".to_string());
+    }
     outln!(
         "scope: {} ({} of {} files, {} of {} symbols)",
         named.join(" "),

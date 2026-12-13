@@ -1,10 +1,10 @@
 use super::{
     append_kinds, append_languages, append_narrowing, append_paths, checked_min_confidence,
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
-    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, CallersPage, DeadPage, EdgeSide,
-    FileEdges, IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage,
-    Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, FTS_ORD_SQL, FTS_PAYLOAD_SQL,
-    LITERAL_SITES,
+    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, CallersPage, DeadFilter, DeadPage,
+    EdgeSide, FileEdges, IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing,
+    SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, FTS_ORD_SQL,
+    FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::clones::CloneCandidate;
@@ -1546,20 +1546,102 @@ impl Store {
     /// The dead-symbol rows and the analysis that qualifies them, against one
     /// generation. See [`DeadPage`].
     pub fn dead_page(&self, limit: usize) -> Result<Option<DeadPage>> {
+        self.dead_page_filtered(limit, &DeadFilter::default())
+    }
+
+    /// The dead-symbol rows and the analysis that qualifies them, with path,
+    /// language, confidence, and changed-file predicates pushed into SQLite
+    /// before `LIMIT`.
+    pub fn dead_page_filtered(
+        &self,
+        limit: usize,
+        filter: &DeadFilter,
+    ) -> Result<Option<DeadPage>> {
+        let min_confidence = checked_min_confidence(filter.min_confidence)?;
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
         let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
         let dead_clusters = Self::dead_clusters_in(&snapshot, generation)?;
+        if filter.changed_files.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Some(DeadPage {
+                generation,
+                analysis,
+                dead_clusters,
+                rows: Vec::new(),
+                total_non_exempt: 0,
+                excluded: ExcludedPopulation::default(),
+            }));
+        }
+        let mut normalized_filter = filter.clone();
+        normalized_filter.min_confidence = min_confidence;
         Ok(Some(DeadPage {
             generation,
             analysis,
             dead_clusters,
-            rows: Self::dead_symbols_page_in(&snapshot, generation, limit)?,
-            total_non_exempt: Self::count_dead_non_exempt_in(&snapshot, generation)?,
-            excluded: Self::dead_excluded_in(&snapshot, generation)?,
+            rows: Self::dead_symbols_page_in(&snapshot, generation, limit, &normalized_filter)?,
+            total_non_exempt: Self::count_dead_non_exempt_in(
+                &snapshot,
+                generation,
+                &normalized_filter,
+            )?,
+            excluded: Self::dead_excluded_in(&snapshot, generation, &normalized_filter)?,
         }))
+    }
+
+    /// Append path, language, changed-file, and optional confidence predicates
+    /// for `generation_dead_symbols d`.
+    fn append_dead_predicates(
+        sql: &mut String,
+        params: &mut Vec<Box<dyn ToSql>>,
+        filter: &DeadFilter,
+        include_min_confidence: bool,
+    ) {
+        if !filter.paths.is_empty() {
+            sql.push_str(" AND (");
+            for (index, path) in filter.paths.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(" OR ");
+                }
+                sql.push_str(
+                    "(d.file_path = ? OR substr(d.file_path, 1, length(?) + 1) = (? || '/'))",
+                );
+                params.push(Box::new(path.clone()));
+                params.push(Box::new(path.clone()));
+                params.push(Box::new(path.clone()));
+            }
+            sql.push(')');
+        }
+        if !filter.languages.is_empty() {
+            sql.push_str(" AND lower(COALESCE(f.language, '')) IN (");
+            for (index, language) in filter.languages.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+                params.push(Box::new(language.to_ascii_lowercase()));
+            }
+            sql.push(')');
+        }
+        if let Some(changed_files) = &filter.changed_files {
+            sql.push_str(" AND d.file_path IN (");
+            for (index, path) in changed_files.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+                params.push(Box::new(path.clone()));
+            }
+            sql.push(')');
+        }
+        if include_min_confidence && filter.min_confidence > 0.0 {
+            sql.push_str(
+                " AND CAST(ROUND(d.confidence * 1000) AS INTEGER) \
+                 >= CAST(ROUND(? * 1000) AS INTEGER)",
+            );
+            params.push(Box::new(filter.min_confidence));
+        }
     }
 
     /// The ranked head of the non-exempt dead rows.
@@ -1578,28 +1660,36 @@ impl Store {
         snapshot: &Connection,
         gen: u32,
         limit: usize,
+        filter: &DeadFilter,
     ) -> Result<Vec<DeadSymbolReport>> {
-        let mut stmt = snapshot.prepare(
-            "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
-                    evidence_sites, evidence_path, evidence_byte
-             FROM generation_dead_symbols
-             WHERE generation_id = ?1 AND is_exempt = 0
-             ORDER BY confidence DESC, file_path, symbol_name, ordinal
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(
-            params![gen, i64::try_from(limit).unwrap_or(i64::MAX)],
-            |row| {
-                Ok(DeadSymbolReport {
-                    symbol_name: row.get(0)?,
-                    file_path: row.get(1)?,
-                    confidence: row.get(2)?,
-                    is_exempt: row.get::<_, i64>(3)? != 0,
-                    exemption_reason: row.get(4)?,
-                    evidence: dead_evidence_from(row, 5)?,
-                })
-            },
-        )?;
+        let mut sql = String::from(
+            "SELECT d.symbol_name, d.file_path, d.confidence, d.is_exempt, d.exemption_reason,
+                    d.evidence_sites, d.evidence_path, d.evidence_byte
+             FROM generation_dead_symbols d",
+        );
+        if !filter.languages.is_empty() {
+            sql.push_str(
+                " LEFT JOIN paths p ON p.path = d.file_path
+                  LEFT JOIN generation_files f
+                         ON f.generation_id = d.generation_id AND f.file_id = p.id",
+            );
+        }
+        sql.push_str(" WHERE d.generation_id = ? AND d.is_exempt = 0");
+        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(gen)];
+        Self::append_dead_predicates(&mut sql, &mut params, filter, true);
+        sql.push_str(" ORDER BY d.confidence DESC, d.file_path, d.symbol_name, d.ordinal LIMIT ?");
+        params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
+        let mut stmt = snapshot.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter().map(Box::as_ref)), |row| {
+            Ok(DeadSymbolReport {
+                symbol_name: row.get(0)?,
+                file_path: row.get(1)?,
+                confidence: row.get(2)?,
+                is_exempt: row.get::<_, i64>(3)? != 0,
+                exemption_reason: row.get(4)?,
+                evidence: dead_evidence_from(row, 5)?,
+            })
+        })?;
         rows.collect()
     }
 
@@ -1610,17 +1700,24 @@ impl Store {
     /// Grouped by the stored reason in SQL — the reasons are a small set of
     /// sentences per generation — and folded to tokens by
     /// [`devmap_analyze::exemption_token`], the one owner of that mapping.
-    fn dead_excluded_in(snapshot: &Connection, gen: u32) -> Result<ExcludedPopulation> {
-        let mut stmt = snapshot.prepare(
+    fn dead_excluded_in(
+        snapshot: &Connection,
+        gen: u32,
+        filter: &DeadFilter,
+    ) -> Result<ExcludedPopulation> {
+        let mut sql = String::from(
             "SELECT COALESCE(f.language, ''), d.exemption_reason, COUNT(*)
              FROM generation_dead_symbols d
              LEFT JOIN paths p ON p.path = d.file_path
              LEFT JOIN generation_files f
                     ON f.generation_id = d.generation_id AND f.file_id = p.id
-             WHERE d.generation_id = ?1 AND d.is_exempt = 1
-             GROUP BY 1, 2",
-        )?;
-        let rows = stmt.query_map(params![gen], |row| {
+             WHERE d.generation_id = ? AND d.is_exempt = 1",
+        );
+        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(gen)];
+        Self::append_dead_predicates(&mut sql, &mut params, filter, false);
+        sql.push_str(" GROUP BY 1, 2");
+        let mut stmt = snapshot.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter().map(Box::as_ref)), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -1635,11 +1732,25 @@ impl Store {
         Ok(ExcludedPopulation::from_grouped_rows(grouped))
     }
 
-    fn count_dead_non_exempt_in(snapshot: &Connection, gen: u32) -> Result<usize> {
+    fn count_dead_non_exempt_in(
+        snapshot: &Connection,
+        gen: u32,
+        filter: &DeadFilter,
+    ) -> Result<usize> {
+        let mut sql = String::from("SELECT COUNT(*) FROM generation_dead_symbols d");
+        if !filter.languages.is_empty() {
+            sql.push_str(
+                " LEFT JOIN paths p ON p.path = d.file_path
+                  LEFT JOIN generation_files f
+                         ON f.generation_id = d.generation_id AND f.file_id = p.id",
+            );
+        }
+        sql.push_str(" WHERE d.generation_id = ? AND d.is_exempt = 0");
+        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(gen)];
+        Self::append_dead_predicates(&mut sql, &mut params, filter, true);
         snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_dead_symbols
-             WHERE generation_id = ?1 AND is_exempt = 0",
-            params![gen],
+            &sql,
+            params_from_iter(params.iter().map(Box::as_ref)),
             |row| row.get::<_, i64>(0).map(|count| count as usize),
         )
     }
@@ -1694,6 +1805,37 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
         };
+        Self::clone_candidates_in(&snapshot, gen)
+    }
+
+    /// Rebuild clone candidates from the newest retained generation matching
+    /// `head_sha`, when one is present in this store.
+    pub fn clone_candidates_for_head_sha(
+        &self,
+        head_sha: &str,
+    ) -> Result<Option<Vec<CloneCandidate>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, _latest)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let gen: Option<u32> = snapshot
+            .query_row(
+                "SELECT id FROM generations WHERE head_sha = ?1 ORDER BY id DESC LIMIT 1",
+                params![head_sha],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(gen) = gen else {
+            return Ok(None);
+        };
+        let (candidates, _) = Self::clone_candidates_in(&snapshot, gen)?;
+        Ok(Some(candidates))
+    }
+
+    fn clone_candidates_in(
+        snapshot: &Connection,
+        gen: u32,
+    ) -> Result<(Vec<CloneCandidate>, usize)> {
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
                     n.body_exact, n.body_structural, n.body_nodes
@@ -1979,4 +2121,147 @@ fn dead_evidence_from(
             .and_then(|byte| u32::try_from(byte).ok()),
         first_line: None,
     }))
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod dead_filter_tests {
+    use super::*;
+    use crate::db::DeadFilter;
+    use devmap_analyze::model::{AnalysisStatus, AnalysisSummary, DeadSymbolReport};
+    use devmap_extract::extract_file;
+    use devmap_resolve::model::ResolutionResult;
+
+    fn dead_row(
+        sym: &str,
+        file: &str,
+        confidence: f32,
+        is_exempt: bool,
+        exemption_reason: Option<&str>,
+    ) -> DeadSymbolReport {
+        DeadSymbolReport {
+            symbol_name: sym.to_string(),
+            file_path: file.to_string(),
+            confidence,
+            is_exempt,
+            exemption_reason: exemption_reason.map(str::to_string),
+            evidence: None,
+        }
+    }
+
+    #[test]
+    fn dead_page_filtered_pushes_predicates_before_limit_and_scopes_totals() {
+        let store = Store::open_in_memory().unwrap();
+        let mut extractions = Vec::new();
+        let mut dead_symbols = Vec::new();
+
+        // 20 legacy high-confidence dead symbols in legacy/
+        for i in 0..20 {
+            let path = format!("legacy/f{i:02}.py");
+            let sym = format!("legacy_fn_{i:02}");
+            extractions.push(extract_file(
+                &path,
+                &format!(
+                    "def {sym}(rows, rate):\n    total = 0\n    for row in rows:\n        if row.active:\n            total += row.amount * rate\n        else:\n            total -= row.penalty\n    return total\n"
+                ),
+            ));
+            dead_symbols.push(dead_row(&sym, &path, 0.95, false, None));
+        }
+        // 1 changed Python dead symbol (0.80) + 1 low-confidence (0.50) + 1 excluded
+        extractions.push(extract_file("feat/a.py", "def feat_hi():\n    return 1\n"));
+        dead_symbols.push(dead_row("feat_hi", "feat/a.py", 0.80, false, None));
+        dead_symbols.push(dead_row("feat_lo", "feat/a.py", 0.50, false, None));
+        dead_symbols.push(dead_row(
+            "feat_exempt",
+            "feat/a.py",
+            0.0,
+            true,
+            Some("test"),
+        ));
+        // 1 changed Go dead symbol (0.90)
+        extractions.push(extract_file(
+            "feat/b.go",
+            "package feat\n\nfunc FeatGo() int {\n\treturn 1\n}\n",
+        ));
+        dead_symbols.push(dead_row("FeatGo", "feat/b.go", 0.90, false, None));
+
+        let analysis = AnalysisSummary {
+            total_files: extractions.len(),
+            total_symbols: extractions.len(),
+            total_edges: 0,
+            dead_symbols,
+            communities: Vec::new(),
+            status: AnalysisStatus::Ok,
+            unresolved_calls: 0,
+            ..Default::default()
+        };
+        let resolution = ResolutionResult {
+            edges: Vec::new(),
+            receiver_types: Default::default(),
+            reexport_chains: Default::default(),
+            unresolved: Vec::new(),
+        };
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .unwrap();
+        store.restamp_latest_head("deadbeef").unwrap();
+
+        // 1) changed_files + tight limit=5 must not be hidden by the 20 legacy rows.
+        let page = store
+            .dead_page_filtered(
+                5,
+                &DeadFilter {
+                    changed_files: Some(vec!["feat/a.py".to_string()]),
+                    min_confidence: 0.8,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("generation present");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].symbol_name, "feat_hi");
+        assert_eq!(page.total_non_exempt, 1);
+        // Excluded respects path/changed_files, NOT min_confidence.
+        assert_eq!(page.excluded.exempt, 1);
+
+        // 2) paths + languages filter
+        let page_go = store
+            .dead_page_filtered(
+                5,
+                &DeadFilter {
+                    paths: vec!["feat".to_string()],
+                    languages: vec!["go".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("generation present");
+        assert_eq!(page_go.rows.len(), 1);
+        assert_eq!(page_go.rows[0].symbol_name, "FeatGo");
+        assert_eq!(page_go.total_non_exempt, 1);
+        assert_eq!(page_go.excluded.exempt, 0);
+
+        // 3) Empty changed_files short-circuits to 0 rows, 0 total, 0 excluded.
+        let page_empty = store
+            .dead_page_filtered(
+                5,
+                &DeadFilter {
+                    changed_files: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("generation present");
+        assert!(page_empty.rows.is_empty());
+        assert_eq!(page_empty.total_non_exempt, 0);
+        assert_eq!(page_empty.excluded.exempt, 0);
+
+        // 4) clone_candidates_for_head_sha finds matching retained generation and returns None otherwise.
+        let cands = store.clone_candidates_for_head_sha("deadbeef").unwrap();
+        assert!(cands.is_some());
+        assert_eq!(cands.unwrap().len(), 20);
+        assert!(store
+            .clone_candidates_for_head_sha("00000000")
+            .unwrap()
+            .is_none());
+    }
 }

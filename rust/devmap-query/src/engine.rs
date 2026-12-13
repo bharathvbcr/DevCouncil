@@ -4,7 +4,7 @@ use devmap_extract::model::*;
 use devmap_resolve::model::*;
 use devmap_store::{GenerationEdges, Store, StoredEdge, StoredSymbol};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cancel::Cancel;
@@ -2530,7 +2530,137 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         token_budget: u32,
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        self.dead_symbols_filtered(token_budget, None)
+    }
+
+    /// Dead-symbol report with optional path, language, confidence, and diff
+    /// filters pushed into SQLite before `LIMIT`, with `dead_clusters` and
+    /// `scope` aligned to the active filter.
+    pub fn dead_symbols_filtered(
+        &self,
+        token_budget: u32,
+        filter: Option<&crate::scope::DeadQueryFilter>,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
+            let min_confidence = match filter {
+                Some(f) => {
+                    let v =
+                        devmap_store::checked_min_confidence(f.min_confidence).map_err(|err| {
+                            anyhow::Error::new(InvalidParameter {
+                                message: err.to_string(),
+                            })
+                        })?;
+                    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "min_confidence must be finite and within [0.0, 1.0]; got {v}"
+                            ),
+                        }));
+                    }
+                    v
+                }
+                None => 0.0,
+            };
+            let active_filter = filter.filter(|f| !f.is_empty());
+
+            let mut store_filter = devmap_store::DeadFilter {
+                min_confidence,
+                ..Default::default()
+            };
+            let mut scope_report: Option<crate::scope::ScopeReport> = None;
+            let mut cluster_allowed_files: Option<HashSet<String>> = None;
+
+            if let Some(f) = active_filter {
+                let scope_inputs = self.latest_scope_inputs()?;
+                let Some((_gen, repo_root, indexed_files)) = scope_inputs else {
+                    return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }));
+                };
+                let corpus_files = u32::try_from(indexed_files.len()).unwrap_or(u32::MAX);
+                let resolved_scope = match crate::scope::SymbolScope::new(&f.paths, &f.languages) {
+                    Ok(Some(scope)) => {
+                        let resolved = scope
+                            .resolve(&indexed_files, repo_root.as_deref())
+                            .map_err(|err| {
+                                anyhow::Error::new(InvalidParameter {
+                                    message: err.to_string(),
+                                })
+                            })?;
+                        Some(resolved)
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: err.to_string(),
+                        }));
+                    }
+                };
+                let resolved_paths = resolved_scope
+                    .as_ref()
+                    .map(|r| r.report.paths.clone())
+                    .unwrap_or_default();
+                let resolved_languages = resolved_scope
+                    .as_ref()
+                    .map(|r| r.report.languages.clone())
+                    .unwrap_or_default();
+
+                let diff_changed_set: Option<HashSet<&str>> = f
+                    .diff
+                    .as_ref()
+                    .map(|d| d.changed_files.iter().map(String::as_str).collect());
+
+                let allowed_files: Option<HashSet<String>> =
+                    match (&resolved_scope, &diff_changed_set) {
+                        (Some(resolved), Some(diff_set)) => Some(
+                            resolved
+                                .files()
+                                .iter()
+                                .filter(|path| diff_set.contains(path.as_str()))
+                                .cloned()
+                                .collect(),
+                        ),
+                        (Some(resolved), None) => Some(resolved.files().clone()),
+                        (None, Some(diff_set)) => Some(
+                            indexed_files
+                                .iter()
+                                .filter(|(path, _)| diff_set.contains(path.as_str()))
+                                .map(|(path, _)| path.clone())
+                                .collect(),
+                        ),
+                        (None, None) => None,
+                    };
+
+                let scoped_file_count = match &allowed_files {
+                    Some(set) => u32::try_from(set.len()).unwrap_or(u32::MAX),
+                    None => corpus_files,
+                };
+
+                store_filter.paths = resolved_paths.clone();
+                store_filter.languages = resolved_languages.clone();
+                store_filter.changed_files = f.diff.as_ref().map(|d| d.changed_files.clone());
+                cluster_allowed_files = allowed_files;
+
+                scope_report = Some(crate::scope::ScopeReport {
+                    paths: resolved_paths,
+                    languages: resolved_languages,
+                    kinds: Vec::new(),
+                    files: scoped_file_count,
+                    symbols: 0,
+                    corpus_files,
+                    corpus_symbols: 0,
+                    related_tests_outside_scope: 0,
+                    min_confidence: (min_confidence > 0.0).then_some(min_confidence),
+                    since: f.diff.as_ref().map(|d| d.since.clone()),
+                    until: f.diff.as_ref().map(|d| d.until.clone()),
+                    changed_files: f
+                        .diff
+                        .as_ref()
+                        .map(|d| u32::try_from(d.changed_files.len()).unwrap_or(u32::MAX)),
+                    delta_only: None,
+                });
+            }
+
             // One snapshot. This resolved the generation three times — an existence
             // check, the analysis, then the rows — so the coverage disclosure could
             // describe a different generation than the findings it was attached to.
@@ -2547,9 +2677,9 @@ impl<'a> StoreQueryEngine<'a> {
             let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
             self.cancel.check()?;
             let page = if let Some(stacked) = self.stacked {
-                stacked.dead_page(limit, &self.cancel)?
+                stacked.dead_page_filtered(limit, &store_filter, &self.cancel)?
             } else {
-                self.store.dead_page(limit)?
+                self.store.dead_page_filtered(limit, &store_filter)?
             };
             let Some(page) = page else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -2560,6 +2690,7 @@ impl<'a> StoreQueryEngine<'a> {
             self.locate_dead_evidence(&mut rows)?;
             let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
             response.excluded = Some(page.excluded);
+            response.scope = scope_report;
             // `budget_take` counts the page it was handed, and the page is now a
             // bounded read — so the generation-wide count has to be restored as the
             // denominator, exactly as `explore` does for definitions. Without this
@@ -2598,8 +2729,31 @@ impl<'a> StoreQueryEngine<'a> {
                         devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
                     ));
                 } else {
+                    let min_milli = (min_confidence * 1000.0).round() as i64;
+                    let clusters = if active_filter.is_some() {
+                        scan.clusters
+                            .into_iter()
+                            .filter(|cluster| {
+                                let conf_ok = min_confidence <= 0.0
+                                    || ((cluster.confidence * 1000.0).round() as i64) >= min_milli;
+                                let scope_ok =
+                                    cluster_allowed_files.as_ref().is_none_or(|allowed| {
+                                        cluster.members.iter().any(|member| {
+                                            let file = member
+                                                .split_once("::")
+                                                .map(|(f, _)| f)
+                                                .unwrap_or(member.as_str());
+                                            allowed.contains(file)
+                                        })
+                                    });
+                                conf_ok && scope_ok
+                            })
+                            .collect()
+                    } else {
+                        scan.clusters
+                    };
                     response.dead_clusters_truncated = scan.truncated_clusters;
-                    response.dead_clusters = Some(scan.clusters);
+                    response.dead_clusters = Some(clusters);
                 }
             }
             Ok(response)
@@ -2681,7 +2835,39 @@ impl<'a> StoreQueryEngine<'a> {
         min_nodes: u32,
         under: Option<&str>,
     ) -> anyhow::Result<CloneReport> {
+        match under {
+            None => self.clones_filtered(token_budget, kind, min_nodes, None),
+            Some(path) => {
+                let filter = crate::scope::ClonesQueryFilter {
+                    paths: vec![path.to_string()],
+                    ..Default::default()
+                };
+                self.clones_filtered(token_budget, kind, min_nodes, Some(&filter))
+            }
+        }
+    }
+
+    /// Duplicate bodies in the latest generation with optional multi-path,
+    /// language, diff, and baseline delta filters.
+    ///
+    /// Grouping always runs over the full corpus so cross-file copies remain
+    /// visible even when the query is scoped to specific paths, languages, or
+    /// changed files.
+    pub fn clones_filtered(
+        &self,
+        token_budget: u32,
+        kind: Option<devmap_analyze::CloneKind>,
+        min_nodes: u32,
+        filter: Option<&crate::scope::ClonesQueryFilter>,
+    ) -> anyhow::Result<CloneReport> {
         self.exit(|| {
+            let active_filter = filter.filter(|f| !f.is_empty());
+            if active_filter.is_some_and(|f| f.delta_only && f.diff.is_none()) {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "delta_only requires `since` to compare against a base revision"
+                        .to_string(),
+                }));
+            }
             if self.store.latest_generation_id()?.is_none() {
                 return Ok(CloneReport {
                     groups: unavailable_response(ResolutionAvailability::Unavailable {
@@ -2689,6 +2875,7 @@ impl<'a> StoreQueryEngine<'a> {
                     }),
                     signed_symbols: 0,
                     unsigned_symbols: 0,
+                    scope: None,
                 });
             }
             // Both the candidate read and the grouping cover every signed symbol of
@@ -2700,10 +2887,42 @@ impl<'a> StoreQueryEngine<'a> {
                 self.store.latest_clone_candidates()?
             };
             self.cancel.check()?;
-            let under = match under {
-                None => None,
-                Some(raw) => {
-                    let root = self.latest_repo_root()?;
+
+            let mut resolved_paths: Vec<String> = Vec::new();
+            let mut resolved_languages: Vec<String> = Vec::new();
+            let mut file_languages: HashMap<String, String> = HashMap::new();
+            let mut scope_report: Option<crate::scope::ScopeReport> = None;
+
+            if let Some(f) = active_filter {
+                if f.paths.len() > crate::scope::MAX_SCOPE_PATHS {
+                    return Err(anyhow::Error::new(InvalidParameter {
+                        message: format!(
+                            "paths accepts at most {} prefixes, got {}",
+                            crate::scope::MAX_SCOPE_PATHS,
+                            f.paths.len()
+                        ),
+                    }));
+                }
+                if f.languages.len() > crate::scope::MAX_SCOPE_LANGUAGES {
+                    return Err(anyhow::Error::new(InvalidParameter {
+                        message: format!(
+                            "languages accepts at most {} entries, got {}",
+                            crate::scope::MAX_SCOPE_LANGUAGES,
+                            f.languages.len()
+                        ),
+                    }));
+                }
+                let scope_inputs = self.latest_scope_inputs()?;
+                let root = scope_inputs
+                    .as_ref()
+                    .and_then(|(_, root, _)| root.clone())
+                    .or(self.latest_repo_root()?);
+                let indexed_files = scope_inputs
+                    .as_ref()
+                    .map(|(_, _, files)| files.as_slice())
+                    .unwrap_or(&[]);
+
+                for raw in &f.paths {
                     let scope = clone_path_scope(raw, root.as_deref())
                         .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
                     // Asked of the candidates first, then of every indexed file:
@@ -2711,11 +2930,9 @@ impl<'a> StoreQueryEngine<'a> {
                     // name, and its answer is "no groups" rather than a refusal.
                     let indexed = candidates.iter().any(|candidate| {
                         devmap_analyze::path_is_under(&candidate.file_path, &scope)
-                    }) || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
-                        files
-                            .iter()
-                            .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
-                    });
+                    }) || indexed_files
+                        .iter()
+                        .any(|(path, _)| devmap_analyze::path_is_under(path, &scope));
                     if !indexed {
                         return Err(anyhow::Error::new(InvalidParameter {
                             message: format!(
@@ -2726,13 +2943,159 @@ impl<'a> StoreQueryEngine<'a> {
                             ),
                         }));
                     }
-                    Some(scope)
+                    if !resolved_paths.contains(&scope) {
+                        resolved_paths.push(scope);
+                    }
                 }
-            };
+
+                for raw in &f.languages {
+                    let lang = raw.trim().to_ascii_lowercase();
+                    if lang.is_empty() {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "languages entry {raw:?} is empty; omit `languages` to admit every language"
+                            ),
+                        }));
+                    }
+                    if !indexed_files
+                        .iter()
+                        .any(|(_, label)| label.eq_ignore_ascii_case(&lang))
+                    {
+                        let present: BTreeSet<String> = indexed_files
+                            .iter()
+                            .map(|(_, label)| label.to_ascii_lowercase())
+                            .collect();
+                        let listed = if present.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            present.into_iter().collect::<Vec<_>>().join(", ")
+                        };
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "languages entry {lang:?} labels no indexed file. Indexed languages: {listed}"
+                            ),
+                        }));
+                    }
+                    if !resolved_languages.contains(&lang) {
+                        resolved_languages.push(lang);
+                    }
+                }
+
+                if !resolved_languages.is_empty() {
+                    for (path, lang) in indexed_files {
+                        file_languages.insert(path.clone(), lang.to_ascii_lowercase());
+                    }
+                    if !resolved_paths.is_empty()
+                        && !indexed_files.iter().any(|(path, lang)| {
+                            resolved_paths
+                                .iter()
+                                .any(|prefix| devmap_analyze::path_is_under(path, prefix))
+                                && resolved_languages
+                                    .iter()
+                                    .any(|wanted| lang.eq_ignore_ascii_case(wanted))
+                        })
+                    {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "no indexed file is both under paths {resolved_paths:?} and in languages {resolved_languages:?}"
+                            ),
+                        }));
+                    }
+                }
+
+                let diff_set: Option<HashSet<&str>> = f
+                    .diff
+                    .as_ref()
+                    .map(|d| d.changed_files.iter().map(String::as_str).collect());
+                let scoped_files = indexed_files
+                    .iter()
+                    .filter(|(path, lang)| {
+                        (resolved_paths.is_empty()
+                            || resolved_paths
+                                .iter()
+                                .any(|prefix| devmap_analyze::path_is_under(path, prefix)))
+                            && (resolved_languages.is_empty()
+                                || resolved_languages
+                                    .iter()
+                                    .any(|wanted| lang.eq_ignore_ascii_case(wanted)))
+                            && diff_set
+                                .as_ref()
+                                .is_none_or(|set| set.contains(path.as_str()))
+                    })
+                    .count();
+                scope_report = Some(crate::scope::ScopeReport {
+                    paths: resolved_paths.clone(),
+                    languages: resolved_languages.clone(),
+                    kinds: Vec::new(),
+                    files: u32::try_from(scoped_files).unwrap_or(u32::MAX),
+                    symbols: 0,
+                    corpus_files: u32::try_from(indexed_files.len()).unwrap_or(u32::MAX),
+                    corpus_symbols: 0,
+                    related_tests_outside_scope: 0,
+                    min_confidence: None,
+                    since: f.diff.as_ref().map(|d| d.since.clone()),
+                    until: f.diff.as_ref().map(|d| d.until.clone()),
+                    changed_files: f
+                        .diff
+                        .as_ref()
+                        .map(|d| u32::try_from(d.changed_files.len()).unwrap_or(u32::MAX)),
+                    delta_only: f.delta_only.then_some(true),
+                });
+            }
+
             let summary = group_clones(&candidates, unsigned);
-            let touched = under
-                .as_deref()
-                .map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
+            let diff_changed_set: Option<HashSet<&str>> = active_filter
+                .and_then(|f| f.diff.as_ref())
+                .map(|d| d.changed_files.iter().map(String::as_str).collect());
+            let has_candidate_scope = !resolved_paths.is_empty()
+                || !resolved_languages.is_empty()
+                || diff_changed_set.is_some();
+            let touched = has_candidate_scope.then(|| {
+                devmap_analyze::clone_signatures_matching(&candidates, |candidate| {
+                    let path_ok = resolved_paths.is_empty()
+                        || resolved_paths.iter().any(|prefix| {
+                            devmap_analyze::path_is_under(&candidate.file_path, prefix)
+                        });
+                    let lang_ok = resolved_languages.is_empty()
+                        || file_languages
+                            .get(&candidate.file_path)
+                            .is_some_and(|lang| resolved_languages.contains(lang));
+                    let diff_ok = diff_changed_set
+                        .as_ref()
+                        .is_none_or(|set| set.contains(candidate.file_path.as_str()));
+                    path_ok && lang_ok && diff_ok
+                })
+            });
+
+            let base_group_counts: Option<HashMap<(devmap_analyze::CloneKind, u64), usize>> =
+                active_filter
+                    .and_then(|f| f.baseline.as_ref())
+                    .map(|baseline| {
+                        let base_summary = match baseline {
+                            crate::scope::CloneBaseline::Full(base_cands) => {
+                                group_clones(base_cands, 0)
+                            }
+                            crate::scope::CloneBaseline::PreImageDelta {
+                                replaced_post_paths,
+                                pre_candidates,
+                            } => {
+                                let mut combined: Vec<devmap_analyze::CloneCandidate> = candidates
+                                    .iter()
+                                    .filter(|c| !replaced_post_paths.contains(&c.file_path))
+                                    .cloned()
+                                    .collect();
+                                combined.extend(pre_candidates.iter().cloned());
+                                group_clones(&combined, 0)
+                            }
+                        };
+                        base_summary
+                            .groups
+                            .into_iter()
+                            .map(|g| ((g.kind, g.signature), g.members.len() + g.members_omitted))
+                            .collect()
+                    });
+
+            let delta_only = active_filter.is_some_and(|f| f.delta_only);
             let matching: Vec<_> = summary
                 .groups
                 .into_iter()
@@ -2748,11 +3111,35 @@ impl<'a> StoreQueryEngine<'a> {
                             }
                         })
                 })
+                .filter_map(|mut group| {
+                    if let Some(ref base_counts) = base_group_counts {
+                        let cur_total = group.members.len() + group.members_omitted;
+                        let status = match base_counts.get(&(group.kind, group.signature)) {
+                            None => devmap_analyze::CloneDeltaStatus::New,
+                            Some(&base_total) if cur_total > base_total => {
+                                devmap_analyze::CloneDeltaStatus::Expanded
+                            }
+                            Some(_) => devmap_analyze::CloneDeltaStatus::Unchanged,
+                        };
+                        if delta_only
+                            && !matches!(
+                                status,
+                                devmap_analyze::CloneDeltaStatus::New
+                                    | devmap_analyze::CloneDeltaStatus::Expanded
+                            )
+                        {
+                            return None;
+                        }
+                        group.delta = Some(status);
+                    }
+                    Some(group)
+                })
                 .collect();
             Ok(CloneReport {
                 groups: budget_take(matching, token_budget, clone_group_tokens),
                 signed_symbols: summary.signed_symbols,
                 unsigned_symbols: summary.unsigned_symbols,
+                scope: scope_report,
             })
         })
     }
@@ -2987,6 +3374,11 @@ impl<'a> StoreQueryEngine<'a> {
                     corpus_files: 0,
                     corpus_symbols: 0,
                     related_tests_outside_scope: 0,
+                    min_confidence: None,
+                    since: None,
+                    until: None,
+                    changed_files: None,
+                    delta_only: None,
                 });
                 built.kinds = kinds.to_vec();
                 built.symbols = kind_symbols;
