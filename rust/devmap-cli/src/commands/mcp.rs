@@ -36,14 +36,14 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) print_config: bool,
 
-    /// Which tools to serve: `all` (the default) or `core`, the navigation
-    /// tools the agent guide names plus `devmap_status`.
+    /// Which tools to serve: `core` (the default — the 7 navigation tools plus
+    /// `devmap_status`) or `all` (all 24 standalone tools).
     ///
     /// A host that defers tool schemas still puts every tool's name in each
-    /// session's prompt, so a smaller set is a smaller prompt. The Dev Map
-    /// plugin sets `DEVMAP_MCP_TOOLS=core` in its server entry; the `devmap`
+    /// session's prompt, so a smaller set is a smaller prompt. Pass `--tools all`
+    /// or set `DEVMAP_MCP_TOOLS=all` for the full 24-tool surface; the `devmap`
     /// CLI answers every question either way.
-    #[arg(long, value_enum, env = "DEVMAP_MCP_TOOLS", default_value_t = Tools::All)]
+    #[arg(long, value_enum, env = "DEVMAP_MCP_TOOLS", default_value_t = Tools::Core)]
     pub(crate) tools: Tools,
 
     /// Let a server pinned with `--root` answer the three workspace tools
