@@ -31,13 +31,17 @@ const (
 )
 
 type fakeGitHub struct {
-	mu            sync.Mutex
-	tokenCalls    int
-	createCalls   []CheckRunRequest
-	updateCalls   []CheckRunRequest
-	tokenToReturn string
-	tokenErr      error
-	checkErr      error
+	mu                sync.Mutex
+	tokenCalls        int
+	autoFixTokenCalls int
+	autoFixTokenRepos []string
+	createCalls       []CheckRunRequest
+	updateCalls       []CheckRunRequest
+	tokenToReturn     string
+	autoFixToken      string
+	tokenErr          error
+	autoFixTokenErr   error
+	checkErr          error
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
@@ -51,6 +55,20 @@ func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ strin
 		return f.tokenToReturn, nil
 	}
 	return "ghs_test_installation_token", nil
+}
+
+func (f *fakeGitHub) CreateAutoFixToken(_ context.Context, _ int64, repoName string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.autoFixTokenCalls++
+	f.autoFixTokenRepos = append(f.autoFixTokenRepos, repoName)
+	if f.autoFixTokenErr != nil {
+		return "", f.autoFixTokenErr
+	}
+	if f.autoFixToken != "" {
+		return f.autoFixToken, nil
+	}
+	return "ghs_test_autofix_write_token", nil
 }
 
 func (f *fakeGitHub) CreateCheckRun(_ context.Context, _, _, _ string, req CheckRunRequest) (*CheckRunResponse, error) {
@@ -82,10 +100,16 @@ func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
 }
 
 type fakeEntitlement struct {
-	mu     sync.Mutex
-	calls  []EntitlementRequest
-	result EntitlementResult
-	err    error
+	mu           sync.Mutex
+	calls        []EntitlementRequest
+	result       EntitlementResult
+	err          error
+	reserveCalls []AutoFixReserveRequest
+	reserveRes   AutoFixReserveResult
+	reserveErr   error
+	settleCalls  []AutoFixSettleRequest
+	settleRes    AutoFixSettleResult
+	settleErr    error
 }
 
 func (f *fakeEntitlement) CheckPrivateRepo(_ context.Context, req EntitlementRequest) (EntitlementResult, error) {
@@ -93,6 +117,34 @@ func (f *fakeEntitlement) CheckPrivateRepo(_ context.Context, req EntitlementReq
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, req)
 	return f.result, f.err
+}
+
+func (f *fakeEntitlement) ReserveAutoFixCredits(_ context.Context, req AutoFixReserveRequest) (AutoFixReserveResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reserveCalls = append(f.reserveCalls, req)
+	return f.reserveRes, f.reserveErr
+}
+
+func (f *fakeEntitlement) SettleAutoFixCredits(_ context.Context, req AutoFixSettleRequest) (AutoFixSettleResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.settleCalls = append(f.settleCalls, req)
+	return f.settleRes, f.settleErr
+}
+
+type fakeAutoFixRunner struct {
+	mu    sync.Mutex
+	calls []AutoFixRequest
+	res   AutoFixResult
+	err   error
+}
+
+func (f *fakeAutoFixRunner) RunAutoFix(_ context.Context, req AutoFixRequest) (AutoFixResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, req)
+	return f.res, f.err
 }
 
 type fakeRunner struct {
@@ -776,5 +828,324 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	}
 	if created.ID != 55501 || updated.ID != 55501 || gotCreate.Status != "in_progress" || gotUpdate.Conclusion != "success" {
 		t.Fatalf("unexpected check run exchange: created=%+v updated=%+v create=%+v update=%+v", created, updated, gotCreate, gotUpdate)
+	}
+}
+
+func TestHTTPGitHubClientCreateAutoFixTokenRequiresSingleRepoAndWriteScope(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	var gotPerms map[string]string
+	var gotRepos []string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Permissions  map[string]string `json:"permissions"`
+			Repositories []string          `json:"repositories"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		gotPerms = body.Permissions
+		gotRepos = body.Repositories
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"token":"ghs_write_scoped_token"}`))
+	}))
+	defer ghSrv.Close()
+
+	client := &HTTPGitHubClient{
+		AppID:      "123456",
+		PrivateKey: rsaKey,
+		APIBase:    ghSrv.URL,
+		Now:        func() time.Time { return time.Unix(1_700_000_000, 0) },
+	}
+
+	// Empty repoName must fail closed so an org-wide write token is never minted.
+	if _, err := client.CreateAutoFixToken(context.Background(), 777, ""); err == nil {
+		t.Fatal("expected CreateAutoFixToken with empty repoName to fail")
+	}
+
+	tok, err := client.CreateAutoFixToken(context.Background(), 777, "widget")
+	if err != nil {
+		t.Fatalf("CreateAutoFixToken: %v", err)
+	}
+	if tok != "ghs_write_scoped_token" {
+		t.Fatalf("got token %q, want ghs_write_scoped_token", tok)
+	}
+	if gotPerms["contents"] != "write" || gotPerms["checks"] != "write" {
+		t.Fatalf("unexpected autofix permissions: %+v", gotPerms)
+	}
+	if len(gotRepos) != 1 || gotRepos[0] != "widget" {
+		t.Fatalf("unexpected autofix repositories: %+v", gotRepos)
+	}
+}
+
+func TestRelayEntitlementClientTwoPhaseReserveAndSettle(t *testing.T) {
+	var reserveVerified, settleVerified bool
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		ts := r.Header.Get(HeaderAppTimestamp)
+		sig := r.Header.Get(HeaderAppSignature)
+		if !VerifyAppServiceSignature(testAppSecret, r.Method, r.URL.Path, ts, body, sig) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case DefaultAutoFixReservePath:
+			reserveVerified = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"allowed":true,"reservation_id":"res_abc123","authorized_usd_ceiling_nano":1500000000,"remaining_credits_nano":8500000000}`))
+		case DefaultAutoFixSettlePath:
+			settleVerified = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"settled":true,"reservation_id":"res_abc123","charged_nano":420000000,"released_nano":1080000000}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer relaySrv.Close()
+
+	client := &RelayEntitlementClient{
+		BaseURL:      relaySrv.URL,
+		ServiceToken: testAppSecret,
+		Now:          func() time.Time { return time.Unix(1_700_000_000, 0) },
+	}
+	res, err := client.ReserveAutoFixCredits(context.Background(), AutoFixReserveRequest{
+		IdempotencyKey:          "reserve:del-1",
+		InstallationID:          777,
+		RepositoryID:            "42",
+		RepositoryName:          "acme/widget",
+		RepositoryOwnerID:       1001,
+		RepositoryVisibility:    "private",
+		PullNumber:              9,
+		HeadRef:                 "fix/lint",
+		HeadSHA:                 testHeadSHA,
+		RequestedUSDCeilingNano: 2_000_000_000,
+	})
+	if err != nil {
+		t.Fatalf("ReserveAutoFixCredits: %v", err)
+	}
+	if !reserveVerified || !res.Allowed || res.ReservationID != "res_abc123" || res.AuthorizedUSDCeilingNano != 1_500_000_000 {
+		t.Fatalf("unexpected reserve result: %+v", res)
+	}
+
+	settleRes, err := client.SettleAutoFixCredits(context.Background(), AutoFixSettleRequest{
+		IdempotencyKey:  "settle:del-1",
+		ReservationID:   res.ReservationID,
+		InstallationID:  777,
+		RepositoryID:    "42",
+		ActualSpendNano: 420_000_000,
+		Status:          "completed",
+		FixCommitSHA:    "3333333333333333333333333333333333333333",
+	})
+	if err != nil {
+		t.Fatalf("SettleAutoFixCredits: %v", err)
+	}
+	if !settleVerified || !settleRes.Settled || settleRes.ChargedNano != 420_000_000 || settleRes.ReleasedNano != 1_080_000_000 {
+		t.Fatalf("unexpected settle result: %+v", settleRes)
+	}
+}
+
+func makeCheckRunAutoFixPayload(t *testing.T, fork bool) []byte {
+	t.Helper()
+	targetRepo := RepositoryBody{
+		ID:         42,
+		Name:       "widget",
+		FullName:   "acme/widget",
+		Private:    true,
+		Visibility: "private",
+		CloneURL:   "https://github.com/acme/widget.git",
+		Owner:      AccountOwner{ID: 1001, Login: "acme", Type: "Organization"},
+	}
+	headRepo := targetRepo
+	if fork {
+		headRepo = RepositoryBody{
+			ID:         9999,
+			Name:       "widget",
+			FullName:   "evil/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   "https://github.com/evil/widget.git",
+			Owner:      AccountOwner{ID: 8888, Login: "evil", Type: "User"},
+		}
+	}
+	ev := CheckRunEvent{
+		Action: "requested_action",
+		RequestedAction: CheckRunRequestedAction{
+			Identifier: CheckRunActionAutoFix,
+		},
+		CheckRun: CheckRunBody{
+			ID:      501,
+			Name:    CheckRunName,
+			HeadSHA: testHeadSHA,
+			PullRequests: []CheckRunPullRequestRef{
+				{
+					Number: 42,
+					Base:   GitCommitRef{Ref: "main", SHA: testBaseSHA, Repo: &targetRepo},
+					Head:   GitCommitRef{Ref: "feat/fix-ci", SHA: testHeadSHA, Repo: &headRepo},
+				},
+			},
+		},
+		Repository:   targetRepo,
+		Installation: InstallationRef{ID: 777},
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal check_run payload: %v", err)
+	}
+	return b
+}
+
+func TestServerCheckRunRequestedActionMeteredAutoFixAndSettle(t *testing.T) {
+	gh := &fakeGitHub{}
+	ent := &fakeEntitlement{
+		reserveRes: AutoFixReserveResult{
+			Allowed:                  true,
+			ReservationID:            "res_999",
+			AuthorizedUSDCeilingNano: 1_200_000_000,
+		},
+		settleRes: AutoFixSettleResult{
+			Settled:       true,
+			ReservationID: "res_999",
+			ChargedNano:   350_000_000,
+			ReleasedNano:  850_000_000,
+		},
+	}
+	fixCommit := "4444444444444444444444444444444444444444"
+	afRunner := &fakeAutoFixRunner{
+		res: AutoFixResult{
+			FixCommitSHA:    fixCommit,
+			ActualSpendNano: 350_000_000,
+			Pushed:          true,
+		},
+	}
+	budgetKey := [32]byte{1, 2, 3, 4}
+	srv := NewServer(ServerConfig{
+		WebhookSecret:    testSecret,
+		GitHub:           gh,
+		Entitlements:     ent,
+		AutoFixRunner:    afRunner,
+		BudgetSigningKey: &budgetKey,
+	})
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	body := makeCheckRunAutoFixPayload(t, false)
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "del-autofix-1", "check_run")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	waitIdle(t, srv)
+
+	if len(ent.reserveCalls) != 1 || ent.reserveCalls[0].HeadRef != "feat/fix-ci" {
+		t.Fatalf("expected 1 reserve call for feat/fix-ci, got %+v", ent.reserveCalls)
+	}
+	if gh.autoFixTokenCalls != 1 || len(gh.autoFixTokenRepos) != 1 || gh.autoFixTokenRepos[0] != "widget" {
+		t.Fatalf("expected 1 single-repo CreateAutoFixToken call, got calls=%d repos=%+v", gh.autoFixTokenCalls, gh.autoFixTokenRepos)
+	}
+	if len(afRunner.calls) != 1 {
+		t.Fatalf("expected 1 AutoFixRunner call, got %d", len(afRunner.calls))
+	}
+	if afRunner.calls[0].HeadRef != "feat/fix-ci" || !strings.HasPrefix(afRunner.calls[0].BudgetEnvelope, "gpbe_") {
+		t.Fatalf("unexpected AutoFixRequest: %+v", afRunner.calls[0])
+	}
+	if len(ent.settleCalls) != 1 || ent.settleCalls[0].ActualSpendNano != 350_000_000 || ent.settleCalls[0].Status != "completed" || ent.settleCalls[0].FixCommitSHA != fixCommit {
+		t.Fatalf("unexpected settle calls: %+v", ent.settleCalls)
+	}
+	finals := gh.finalCheckRuns()
+	if len(finals) == 0 || finals[len(finals)-1].Conclusion != "success" {
+		t.Fatalf("expected final autofix Check Run conclusion=success, got %+v", finals)
+	}
+}
+
+func TestServerAutoFixRejectsCrossRepoForkAndUnentitledWithoutWriteToken(t *testing.T) {
+	gh := &fakeGitHub{}
+	ent := &fakeEntitlement{
+		reserveRes: AutoFixReserveResult{
+			Allowed:             false,
+			InsufficientCredits: true,
+			ReasonCode:          "insufficient_credits",
+		},
+	}
+	afRunner := &fakeAutoFixRunner{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Entitlements:  ent,
+		AutoFixRunner: afRunner,
+	})
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	// 1. Cross-repo fork is rejected immediately with 403 without touching relay or write tokens.
+	forkBody := makeCheckRunAutoFixPayload(t, true)
+	rec := postWebhook(srv.Handler(), forkBody, ComputeWebhookSignature(testSecret, forkBody), "del-fork-1", "check_run")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for fork autofix, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	waitIdle(t, srv)
+	if len(ent.reserveCalls) != 0 || gh.autoFixTokenCalls != 0 || len(afRunner.calls) != 0 {
+		t.Fatalf("fork PR must not reserve credits or mint write tokens: reserve=%d writeTokens=%d runs=%d",
+			len(ent.reserveCalls), gh.autoFixTokenCalls, len(afRunner.calls))
+	}
+
+	// 2. Unentitled / insufficient credits fails closed without minting write token.
+	sameRepoBody := makeCheckRunAutoFixPayload(t, false)
+	rec2 := postWebhook(srv.Handler(), sameRepoBody, ComputeWebhookSignature(testSecret, sameRepoBody), "del-nocred-1", "check_run")
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d", rec2.Code)
+	}
+	waitIdle(t, srv)
+	if len(ent.reserveCalls) != 1 {
+		t.Fatalf("expected 1 reserve call, got %d", len(ent.reserveCalls))
+	}
+	if gh.autoFixTokenCalls != 0 || len(afRunner.calls) != 0 || len(ent.settleCalls) != 0 {
+		t.Fatalf("denied credit reservation must not mint write token or run autofix: writeTokens=%d runs=%d settles=%d",
+			gh.autoFixTokenCalls, len(afRunner.calls), len(ent.settleCalls))
+	}
+	finals := gh.finalCheckRuns()
+	if len(finals) == 0 || finals[len(finals)-1].Conclusion != "action_required" {
+		t.Fatalf("expected action_required conclusion on insufficient credits, got %+v", finals)
+	}
+}
+
+func TestServerAutoFixBudgetExhaustedSettlesAndPostsActionRequired(t *testing.T) {
+	gh := &fakeGitHub{}
+	ent := &fakeEntitlement{
+		reserveRes: AutoFixReserveResult{
+			Allowed:                  true,
+			ReservationID:            "res_cap",
+			AuthorizedUSDCeilingNano: 500_000_000,
+		},
+		settleRes: AutoFixSettleResult{Settled: true, ReservationID: "res_cap"},
+	}
+	afRunner := &fakeAutoFixRunner{
+		res: AutoFixResult{
+			ActualSpendNano: 500_000_000,
+			BudgetExhausted: true,
+		},
+	}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Entitlements:  ent,
+		AutoFixRunner: afRunner,
+	})
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	body := makeCheckRunAutoFixPayload(t, false)
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "del-cap-1", "check_run")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	if len(ent.settleCalls) != 1 || ent.settleCalls[0].Status != "budget_exhausted" || ent.settleCalls[0].ActualSpendNano != 500_000_000 {
+		t.Fatalf("unexpected settle calls on budget exhaustion: %+v", ent.settleCalls)
+	}
+	finals := gh.finalCheckRuns()
+	if len(finals) == 0 || finals[len(finals)-1].Conclusion != "action_required" {
+		t.Fatalf("expected action_required when spend ceiling reached, got %+v", finals)
 	}
 }

@@ -56,10 +56,96 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// GitCommitRef identifies a commit SHA, branch ref, and its repository.
 type GitCommitRef struct {
+	Ref  string          `json:"ref,omitempty"`
 	SHA  string          `json:"sha"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// IsCrossRepoFork reports whether the pull request originates from a fork
+// repository rather than the target repository. Fail-closed: if head repository
+// metadata is absent or does not match the target repository, returns true.
+func (pr PullRequestBody) IsCrossRepoFork(target RepositoryBody) bool {
+	if pr.Head.Repo == nil {
+		return true
+	}
+	if pr.Base.Repo != nil && pr.Base.Repo.ID > 0 && pr.Head.Repo.ID > 0 {
+		if pr.Base.Repo.ID != pr.Head.Repo.ID {
+			return true
+		}
+	}
+	if target.ID > 0 && pr.Head.Repo.ID > 0 {
+		if target.ID != pr.Head.Repo.ID {
+			return true
+		}
+		if target.Owner.ID > 0 && pr.Head.Repo.Owner.ID > 0 && target.Owner.ID != pr.Head.Repo.Owner.ID {
+			return true
+		}
+		return false
+	}
+	targetFull := strings.TrimSpace(target.FullName)
+	headFull := strings.TrimSpace(pr.Head.Repo.FullName)
+	if targetFull == "" || headFull == "" {
+		return true
+	}
+	return !strings.EqualFold(targetFull, headFull)
+}
+
+// IsCrossRepoFork reports whether the pull request event originates from a fork.
+func (ev PullRequestEvent) IsCrossRepoFork() bool {
+	return ev.PullRequest.IsCrossRepoFork(ev.Repository)
+}
+
+// CheckRunEvent is the subset of GitHub's `check_run` webhook payload consumed
+// when a maintainer triggers a `requested_action` (such as metered auto-fix).
+type CheckRunEvent struct {
+	Action          string                  `json:"action"`
+	CheckRun        CheckRunBody            `json:"check_run"`
+	RequestedAction CheckRunRequestedAction `json:"requested_action"`
+	Repository      RepositoryBody          `json:"repository"`
+	Installation    InstallationRef         `json:"installation"`
+}
+
+// CheckRunRequestedAction identifies which Check Run action button was clicked.
+type CheckRunRequestedAction struct {
+	Identifier string `json:"identifier"`
+}
+
+// CheckRunBody carries the check run head SHA and associated pull requests.
+type CheckRunBody struct {
+	ID           int64                    `json:"id"`
+	Name         string                   `json:"name"`
+	HeadSHA      string                   `json:"head_sha"`
+	PullRequests []CheckRunPullRequestRef `json:"pull_requests"`
+}
+
+// CheckRunPullRequestRef identifies a pull request linked to a Check Run.
+type CheckRunPullRequestRef struct {
+	Number int          `json:"number"`
+	Base   GitCommitRef `json:"base"`
+	Head   GitCommitRef `json:"head"`
+}
+
+// IsCrossRepoFork reports whether the check_run's linked pull request originates
+// from a cross-repository fork. Fail-closed when head repository metadata is missing.
+func (pr CheckRunPullRequestRef) IsCrossRepoFork(target RepositoryBody) bool {
+	return PullRequestBody{
+		Number: pr.Number,
+		Base:   pr.Base,
+		Head:   pr.Head,
+	}.IsCrossRepoFork(target)
+}
+
+// AutoFixPolicy configures optional automatic metered remediation for a server
+// or repository when PR Gate detects blocking findings on a same-repo PR.
+type AutoFixPolicy struct {
+	// AutoTriggerOnBlocking dispatches a metered auto-fix run automatically
+	// after a read-only PR Gate run concludes with blocking findings.
+	AutoTriggerOnBlocking bool
+	// DefaultUSDCeilingNano is the per-run spend ceiling requested from
+	// `gitpulse-relay` during credit reservation (defaults to $2.00 = 2_000_000_000 nano).
+	DefaultUSDCeilingNano uint64
 }
 
 // RepositoryBody identifies the target repository and its visibility.

@@ -25,11 +25,22 @@ const (
 	DefaultGitHubAPIBase = "https://api.github.com"
 	// CheckRunName is the GitHub Checks API check name posted by this App.
 	CheckRunName = "devcouncil/pr-gate"
+	// AutoFixCheckRunName is the GitHub Checks API check name for metered auto-fix runs.
+	AutoFixCheckRunName = "devcouncil/pr-gate-autofix"
+	// CheckRunActionAutoFix is the requested_action identifier advertised on failing Check Runs.
+	CheckRunActionAutoFix = "devcouncil_autofix"
 	// MaxCheckRunAnnotations matches GitHub's per-request Checks API ceiling.
 	MaxCheckRunAnnotations = 50
 	// MaxCheckRunSummaryBytes stays safely below GitHub's 65,535-byte summary cap.
 	MaxCheckRunSummaryBytes = 60_000
 )
+
+// CheckRunAction is a GitHub Checks API requested_action button shown on a Check Run.
+type CheckRunAction struct {
+	Label       string `json:"label"`
+	Description string `json:"description"`
+	Identifier  string `json:"identifier"`
+}
 
 // CheckRunAnnotation is one GitHub Checks API file annotation.
 type CheckRunAnnotation struct {
@@ -51,11 +62,12 @@ type CheckRunOutput struct {
 // CheckRunRequest is the payload sent to `POST /repos/{owner}/{repo}/check-runs`
 // or `PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}`.
 type CheckRunRequest struct {
-	Name       string         `json:"name"`
-	HeadSHA    string         `json:"head_sha,omitempty"`
-	Status     string         `json:"status"`               // queued | in_progress | completed
-	Conclusion string         `json:"conclusion,omitempty"` // success | failure | action_required (NEVER neutral on degraded)
-	Output     CheckRunOutput `json:"output"`
+	Name       string           `json:"name"`
+	HeadSHA    string           `json:"head_sha,omitempty"`
+	Status     string           `json:"status"`               // queued | in_progress | completed
+	Conclusion string           `json:"conclusion,omitempty"` // success | failure | action_required (NEVER neutral on degraded)
+	Output     CheckRunOutput   `json:"output"`
+	Actions    []CheckRunAction `json:"actions,omitempty"`
 }
 
 // CheckRunResponse holds the GitHub Check Run response fields we care about.
@@ -68,6 +80,7 @@ type CheckRunResponse struct {
 // so unit tests can inject a mock or `httptest` server.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
+	CreateAutoFixToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
 }
@@ -162,21 +175,41 @@ func (c *HTTPGitHubClient) now() time.Time {
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
 // installation access token (`contents: read`, `checks: write`).
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	return c.createScopedToken(ctx, installationID, repoName, map[string]string{
+		"contents": "read",
+		"checks":   "write",
+	}, false)
+}
+
+// CreateAutoFixToken exchanges an RS256 App JWT for a single-repository
+// installation access token (`contents: write`, `checks: write`). Callers must
+// only invoke this after two-phase credit reservation succeeds on a
+// same-repository pull request. Refuses empty repoName so it can never mint an
+// installation-wide write token.
+func (c *HTTPGitHubClient) CreateAutoFixToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	return c.createScopedToken(ctx, installationID, repoName, map[string]string{
+		"contents": "write",
+		"checks":   "write",
+	}, true)
+}
+
+func (c *HTTPGitHubClient) createScopedToken(ctx context.Context, installationID int64, repoName string, permissions map[string]string, requireRepo bool) (string, error) {
 	if installationID <= 0 {
 		return "", fmt.Errorf("invalid GitHub installation ID: %d", installationID)
+	}
+	trimmedRepo := strings.TrimSpace(repoName)
+	if requireRepo && trimmedRepo == "" {
+		return "", errors.New("auto-fix token requires an explicit single repository name")
 	}
 	jwtToken, err := MintAppJWT(c.AppID, c.PrivateKey, c.now())
 	if err != nil {
 		return "", err
 	}
 	reqBody := map[string]any{
-		"permissions": map[string]string{
-			"contents": "read",
-			"checks":   "write",
-		},
+		"permissions": permissions,
 	}
-	if strings.TrimSpace(repoName) != "" {
-		reqBody["repositories"] = []string{strings.TrimSpace(repoName)}
+	if trimmedRepo != "" {
+		reqBody["repositories"] = []string{trimmedRepo}
 	}
 	payload, err := json.Marshal(reqBody)
 	if err != nil {

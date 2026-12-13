@@ -247,6 +247,322 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	return report, nil
 }
 
+// AutoFixRequest carries the validated same-repository PR parameters and
+// authorized budget envelope handed to an AutoFixRunner.
+type AutoFixRequest struct {
+	Owner                    string
+	Repo                     string
+	CloneURL                 string
+	WriteToken               string
+	BaseSHA                  string
+	HeadSHA                  string
+	HeadRef                  string
+	PullNumber               int
+	Private                  bool
+	ReservationID            string
+	AuthorizedUSDCeilingNano uint64
+	BudgetEnvelope           string
+}
+
+// AutoFixResult summarizes the outcome of a branch-pinned Manvi auto-fix run.
+type AutoFixResult struct {
+	FixCommitSHA    string `json:"fix_commit_sha,omitempty"`
+	ActualSpendNano uint64 `json:"actual_spend_nano"`
+	BudgetExhausted bool   `json:"budget_exhausted,omitempty"`
+	Pushed          bool   `json:"pushed,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+}
+
+// AutoFixRunner executes a metered, branch-pinned Manvi auto-fix against a
+// same-repository pull request, verifies the resulting diff, and pushes one
+// verified commit strictly to `refs/heads/<HeadRef>`.
+type AutoFixRunner interface {
+	RunAutoFix(ctx context.Context, req AutoFixRequest) (AutoFixResult, error)
+}
+
+// CLIAutoFixRunner checks out `refs/heads/<HeadRef>`, invokes a pinned Manvi
+// binary with a signed `WAYLODE_BUDGET_ENVELOPE` and `WAYLODE_ALLOWED_PUSH_BRANCH`,
+// verifies the diff with `devcouncil pr-gate` (when configured), and pushes
+// using a short-lived askpass helper scoped strictly to `refs/heads/<HeadRef>`.
+type CLIAutoFixRunner struct {
+	ManviBin      string
+	DevCouncilBin string
+	DevMapBin     string
+	DCVerifyBin   string
+	DCRedactBin   string
+	Timeout       time.Duration
+}
+
+// ValidateHeadBranchRef verifies that ref is a safe, plain git branch name
+// suitable for pinning `refs/heads/<ref>` without refspec injection.
+func ValidateHeadBranchRef(ref string) (string, error) {
+	branch := strings.TrimSpace(ref)
+	if branch == "" || len(branch) > 200 {
+		return "", errors.New("head branch ref is empty or too long")
+	}
+	if strings.HasPrefix(branch, "-") || strings.HasPrefix(branch, "/") || strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".") || strings.HasSuffix(branch, ".lock") {
+		return "", fmt.Errorf("invalid head branch ref %q", branch)
+	}
+	if strings.HasPrefix(branch, "refs/") || strings.Contains(branch, "..") || strings.Contains(branch, "@{") || strings.Contains(branch, "//") {
+		return "", fmt.Errorf("invalid head branch ref %q", branch)
+	}
+	if strings.ContainsAny(branch, " \t\r\n\x00~^:?*[\\") {
+		return "", fmt.Errorf("head branch ref %q contains forbidden characters", branch)
+	}
+	return branch, nil
+}
+
+// RunAutoFix executes the isolated branch-pinned auto-fix workflow.
+func (r *CLIAutoFixRunner) RunAutoFix(ctx context.Context, req AutoFixRequest) (AutoFixResult, error) {
+	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
+		return AutoFixResult{}, errors.New("invalid base or head commit SHA")
+	}
+	headRef, err := ValidateHeadBranchRef(req.HeadRef)
+	if err != nil {
+		return AutoFixResult{}, err
+	}
+	if strings.TrimSpace(r.ManviBin) == "" {
+		return AutoFixResult{}, errors.New("manvi binary path is not configured")
+	}
+	if strings.TrimSpace(req.CloneURL) == "" {
+		return AutoFixResult{}, errors.New("repository clone URL is empty")
+	}
+	if !strings.HasPrefix(req.CloneURL, "https://") && !isLoopbackHTTP(req.CloneURL) {
+		return AutoFixResult{}, errors.New("refusing non-HTTPS repository clone URL")
+	}
+	if strings.TrimSpace(req.WriteToken) == "" {
+		return AutoFixResult{}, errors.New("auto-fix write token is empty")
+	}
+	if req.AuthorizedUSDCeilingNano == 0 {
+		return AutoFixResult{}, errors.New("auto-fix authorized USD ceiling must be positive")
+	}
+
+	timeout := r.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	workDir, err := os.MkdirTemp("", "devcouncil-autofix-run-*")
+	if err != nil {
+		return AutoFixResult{}, fmt.Errorf("create ephemeral autofix workdir: %w", err)
+	}
+	defer os.RemoveAll(workDir)
+
+	repoDir := filepath.Join(workDir, "repo")
+	homeDir := filepath.Join(workDir, "home")
+	tmpSubDir := filepath.Join(workDir, "tmp")
+	for _, d := range []string{repoDir, homeDir, tmpSubDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return AutoFixResult{}, err
+		}
+	}
+
+	baseEnv := allowlistedSubprocessEnv(homeDir, tmpSubDir)
+	noAuthGitEnv := append(append([]string(nil), baseEnv...),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	)
+
+	makeAskpassEnv := func(prefix, token string) ([]string, func(), error) {
+		askpassPath := filepath.Join(workDir, prefix+"-askpass.sh")
+		tokenPath := filepath.Join(workDir, prefix+"-token")
+		if err := os.WriteFile(tokenPath, []byte(token), 0o600); err != nil {
+			return nil, nil, err
+		}
+		script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n  *) cat %q ;;\nesac\n", tokenPath)
+		if err := os.WriteFile(askpassPath, []byte(script), 0o700); err != nil {
+			_ = os.Remove(tokenPath)
+			return nil, nil, err
+		}
+		cleanup := func() {
+			_ = os.Remove(tokenPath)
+			_ = os.Remove(askpassPath)
+		}
+		env := append(append([]string(nil), noAuthGitEnv...), "GIT_ASKPASS="+askpassPath)
+		return env, cleanup, nil
+	}
+
+	gitRun := func(env []string, args ...string) (string, error) {
+		hardened := append([]string{
+			"-c", "core.hooksPath=/dev/null",
+			"-c", "core.fsmonitor=false",
+			"-c", "protocol.file.allow=never",
+			"-c", "submodule.recurse=false",
+		}, args...)
+		cmd := exec.CommandContext(runCtx, "git", hardened...)
+		proc.ConfigureGroup(cmd)
+		cmd.WaitDelay = subprocessWaitDelay
+		cmd.Dir = repoDir
+		cmd.Env = env
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr, timedOut := proc.RunBounded(runCtx, cmd.Run)
+		if timedOut {
+			return "", fmt.Errorf("git %s did not finish within the run's deadline", args[0])
+		}
+		if runErr != nil {
+			return "", fmt.Errorf("git %s failed: %w", args[0], runErr)
+		}
+		return strings.TrimSpace(stdout.String()), nil
+	}
+
+	if _, err := gitRun(noAuthGitEnv, "init", "--quiet"); err != nil {
+		return AutoFixResult{}, err
+	}
+	if _, err := gitRun(noAuthGitEnv, "remote", "add", "origin", req.CloneURL); err != nil {
+		return AutoFixResult{}, err
+	}
+
+	// Phase 1: Fetch with short-lived askpass, then immediately purge before checkout/Manvi.
+	fetchEnv, purgeFetchAuth, err := makeAskpassEnv("fetch", req.WriteToken)
+	if err != nil {
+		return AutoFixResult{}, err
+	}
+	_, fetchErr := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.BaseSHA, req.HeadSHA)
+	purgeFetchAuth()
+	if fetchErr != nil {
+		return AutoFixResult{}, fetchErr
+	}
+
+	// Check out a local branch matching refs/heads/<head_ref> at HeadSHA.
+	if _, err := gitRun(noAuthGitEnv, "checkout", "-B", headRef, req.HeadSHA); err != nil {
+		return AutoFixResult{}, err
+	}
+	actualHead, err := gitRun(noAuthGitEnv, "rev-parse", "HEAD")
+	if err != nil {
+		return AutoFixResult{}, err
+	}
+	if actualHead != req.HeadSHA {
+		return AutoFixResult{}, fmt.Errorf("autofix checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
+	}
+
+	for _, bin := range []string{r.ManviBin, r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
+		if bin == "" {
+			continue
+		}
+		if err := ensurePathOutside(repoDir, bin); err != nil {
+			return AutoFixResult{}, err
+		}
+	}
+
+	// Phase 2: Run Manvi with signed BudgetEnvelopeClaims and branch-pinned push rule.
+	resultOut := filepath.Join(workDir, "autofix-result.json")
+	manviArgs := []string{
+		"autofix",
+		"--repo", repoDir,
+		"--base", req.BaseSHA,
+		"--head", req.HeadSHA,
+		"--branch", headRef,
+		"--result-out", resultOut,
+	}
+	manviCmd := exec.CommandContext(runCtx, r.ManviBin, manviArgs...)
+	proc.ConfigureGroup(manviCmd)
+	manviCmd.WaitDelay = subprocessWaitDelay
+	manviCmd.Dir = workDir
+	manviEnv := append(append([]string(nil), baseEnv...),
+		"GOTOOLCHAIN=local",
+		"WAYLODE_ALLOWED_PUSH_BRANCH="+headRef,
+		fmt.Sprintf("WAYLODE_USD_CEILING_NANO=%d", req.AuthorizedUSDCeilingNano),
+	)
+	if strings.TrimSpace(req.BudgetEnvelope) != "" {
+		manviEnv = append(manviEnv, "WAYLODE_BUDGET_ENVELOPE="+strings.TrimSpace(req.BudgetEnvelope))
+	}
+	manviCmd.Env = manviEnv
+	var stdout, stderr bytes.Buffer
+	manviCmd.Stdout = &stdout
+	manviCmd.Stderr = &stderr
+	manviErr, timedOut := proc.RunBounded(runCtx, manviCmd.Run)
+
+	var res AutoFixResult
+	if rawRes, readErr := os.ReadFile(resultOut); readErr == nil {
+		_ = json.Unmarshal(rawRes, &res)
+	}
+	if timedOut {
+		return res, fmt.Errorf("manvi autofix did not finish within %s", timeout)
+	}
+	if res.BudgetExhausted {
+		return res, nil
+	}
+	if manviErr != nil {
+		return res, fmt.Errorf("manvi autofix failed: %w", manviErr)
+	}
+
+	newHead, err := gitRun(noAuthGitEnv, "rev-parse", "HEAD")
+	if err != nil {
+		return res, err
+	}
+	if newHead == req.HeadSHA {
+		return res, errors.New("manvi autofix did not produce a new commit")
+	}
+	res.FixCommitSHA = newHead
+
+	// Phase 3: Verify the resulting diff with read-only `devcouncil pr-gate` when configured.
+	if strings.TrimSpace(r.DevCouncilBin) != "" {
+		jsonOut := filepath.Join(workDir, "autofix-verify.json")
+		verifyArgs := []string{
+			"pr-gate",
+			"--repo", repoDir,
+			"--base", req.BaseSHA,
+			"--head", newHead,
+			"--mode", "enforce",
+			"--format", "json",
+			"--json-out", jsonOut,
+			"--build-index=false",
+			"--timeout", timeout.String(),
+		}
+		if r.DevMapBin != "" {
+			verifyArgs = append(verifyArgs, "--devmap", r.DevMapBin)
+		}
+		if r.DCVerifyBin != "" {
+			verifyArgs = append(verifyArgs, "--dcverify", r.DCVerifyBin)
+		}
+		if r.DCRedactBin != "" {
+			verifyArgs = append(verifyArgs, "--dcredact", r.DCRedactBin)
+		}
+		vCmd := exec.CommandContext(runCtx, r.DevCouncilBin, verifyArgs...)
+		proc.ConfigureGroup(vCmd)
+		vCmd.WaitDelay = subprocessWaitDelay
+		vCmd.Dir = workDir
+		vCmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+		vErr, vTimedOut := proc.RunBounded(runCtx, vCmd.Run)
+		if vTimedOut {
+			return res, fmt.Errorf("autofix verification did not finish within %s", timeout)
+		}
+		vBytes, vReadErr := os.ReadFile(jsonOut)
+		if vReadErr != nil {
+			if vErr != nil {
+				return res, fmt.Errorf("autofix verification failed: %w", vErr)
+			}
+			return res, fmt.Errorf("read autofix verification report: %w", vReadErr)
+		}
+		var report prgate.Report
+		if err := json.Unmarshal(vBytes, &report); err != nil {
+			return res, fmt.Errorf("decode autofix verification report: %w", err)
+		}
+		isDegraded := len(report.Degraded) > 0 || report.Summary.Degraded > 0 || len(report.Blast.Degraded) > 0 || report.Blast.Error || report.Outcome == prgate.OutcomeError
+		if report.Outcome != prgate.OutcomeSuccess || isDegraded || report.Summary.BlockingFindings > 0 {
+			return res, fmt.Errorf("autofix verification rejected candidate commit (%d blocking finding(s))", report.Summary.BlockingFindings)
+		}
+	}
+
+	// Phase 4: Push strictly to refs/heads/<head_ref> using a short-lived askpass helper.
+	pushEnv, purgePushAuth, err := makeAskpassEnv("push", req.WriteToken)
+	if err != nil {
+		return res, err
+	}
+	defer purgePushAuth()
+	targetRefspec := fmt.Sprintf("HEAD:refs/heads/%s", headRef)
+	if _, err := gitRun(pushEnv, "push", "origin", targetRefspec); err != nil {
+		return res, err
+	}
+	res.Pushed = true
+	return res, nil
+}
+
 // allowlistedSubprocessEnv constructs a minimal, strict allowlist environment
 // for git and `devcouncil pr-gate` children running against untrusted repos.
 func allowlistedSubprocessEnv(homeDir, tmpDir string) []string {

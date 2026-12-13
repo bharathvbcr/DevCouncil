@@ -2,6 +2,10 @@ package prgateapp
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +28,11 @@ const (
 	DefaultJobTimeout = 5 * time.Minute
 	// DefaultRateLimitPerMinute bounds accepted webhooks per installation/repo.
 	DefaultRateLimitPerMinute = 30
+	// DefaultAutoFixUSDCeilingNano is the default per-run spend cap ($2.00).
+	DefaultAutoFixUSDCeilingNano uint64 = 2_000_000_000
+	// budgetHMACDomainPrefix matches Manvi's BudgetEnvelopeClaims HMAC domain.
+	budgetHMACDomainPrefix = "waylode-budget-envelope-v1:"
+	budgetEnvelopePrefix   = "gpbe_"
 )
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
@@ -32,6 +41,9 @@ type ServerConfig struct {
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
 	Runner             Runner
+	AutoFixRunner      AutoFixRunner
+	AutoFixPolicy      *AutoFixPolicy
+	BudgetSigningKey   *[32]byte
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -41,7 +53,15 @@ type ServerConfig struct {
 	RateLimitPerMinute int
 }
 
+type prGateJobKind int
+
+const (
+	jobKindPRGate prGateJobKind = iota
+	jobKindAutoFix
+)
+
 type prGateJob struct {
+	kind       prGateJobKind
 	deliveryID string
 	event      PullRequestEvent
 	owner      string
@@ -209,21 +229,65 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "pong"})
 		return
 	}
-	if eventType != "pull_request" {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
-		return
-	}
 
+	var jobKind prGateJobKind
 	var ev PullRequestEvent
-	if err := json.Unmarshal(body, &ev); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
-		return
-	}
 
-	switch ev.Action {
-	case "opened", "synchronize", "reopened":
+	switch eventType {
+	case "pull_request":
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		switch ev.Action {
+		case "opened", "synchronize", "reopened":
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		jobKind = jobKindPRGate
+	case "check_run":
+		var crEv CheckRunEvent
+		if err := json.Unmarshal(body, &crEv); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		if crEv.Action != "requested_action" || crEv.RequestedAction.Identifier != CheckRunActionAutoFix {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		if len(crEv.CheckRun.PullRequests) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_pull_request"})
+			return
+		}
+		prRef := crEv.CheckRun.PullRequests[0]
+		if prRef.Head.SHA == "" {
+			prRef.Head.SHA = crEv.CheckRun.HeadSHA
+		}
+		// Reject cross-repository forks before consuming credits or enqueueing.
+		if prRef.IsCrossRepoFork(crEv.Repository) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross_repo_fork_rejected"})
+			return
+		}
+		if _, err := ValidateHeadBranchRef(prRef.Head.Ref); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_head_ref"})
+			return
+		}
+		ev = PullRequestEvent{
+			Action: "requested_action",
+			Number: prRef.Number,
+			PullRequest: PullRequestBody{
+				Number: prRef.Number,
+				State:  "open",
+				Base:   prRef.Base,
+				Head:   prRef.Head,
+			},
+			Repository:   crEv.Repository,
+			Installation: crEv.Installation,
+		}
+		jobKind = jobKindAutoFix
 	default:
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
 		return
 	}
 
@@ -272,6 +336,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
 	if !s.enqueue(prGateJob{
+		kind:       jobKind,
 		deliveryID: deliveryID,
 		event:      ev,
 		owner:      owner,
@@ -314,6 +379,11 @@ func (s *Server) workerLoop() {
 }
 
 func (s *Server) processJob(job prGateJob) {
+	if job.kind == jobKindAutoFix {
+		s.processAutoFixJob(job)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
@@ -364,8 +434,9 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
-	// Dispatch pluggable PR Gate runner.
+	// Dispatch pluggable read-only PR Gate runner.
 	var checkReq CheckRunRequest
+	var blockingFailure bool
 	if s.cfg.Runner == nil {
 		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
 	} else {
@@ -391,10 +462,321 @@ func (s *Server) processJob(job prGateJob) {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
 			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+			blockingFailure = checkReq.Conclusion == "failure" && report.Summary.BlockingFindings > 0
+		}
+	}
+
+	// Advertise the metered auto-fix requested_action on failing same-repo PRs
+	// when AutoFixRunner is configured.
+	sameRepoEligible := s.cfg.AutoFixRunner != nil && !ev.IsCrossRepoFork()
+	if blockingFailure && sameRepoEligible {
+		if _, err := ValidateHeadBranchRef(ev.PullRequest.Head.Ref); err == nil {
+			checkReq.Actions = append(checkReq.Actions, CheckRunAction{
+				Label:       "Run Metered Auto-Fix",
+				Description: "Reserve credits and push a verified Manvi fix commit to this PR branch",
+				Identifier:  CheckRunActionAutoFix,
+			})
 		}
 	}
 
 	publishFinal(checkReq)
+
+	// Optional repo auto-fix policy: automatically trigger metered remediation
+	// on blocking findings for eligible same-repository PRs.
+	if blockingFailure && sameRepoEligible && s.cfg.AutoFixPolicy != nil && s.cfg.AutoFixPolicy.AutoTriggerOnBlocking {
+		if _, err := ValidateHeadBranchRef(ev.PullRequest.Head.Ref); err == nil {
+			s.processAutoFixJob(prGateJob{
+				kind:       jobKindAutoFix,
+				deliveryID: job.deliveryID + ":autofix",
+				event:      ev,
+				owner:      job.owner,
+				repoName:   job.repoName,
+			})
+		}
+	}
+}
+
+func (s *Server) processAutoFixJob(job prGateJob) {
+	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
+	defer cancel()
+
+	ev := job.event
+	headSHA := ev.PullRequest.Head.SHA
+
+	// Use a read-only token for status updates until credit reservation succeeds.
+	readToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
+	if err != nil {
+		s.deliveries.Remove(job.deliveryID)
+		return
+	}
+
+	publishAutoFix := func(token string, checkRunID int64, req CheckRunRequest) int64 {
+		req.Name = AutoFixCheckRunName
+		req.HeadSHA = headSHA
+		var resp *CheckRunResponse
+		var postErr error
+		if checkRunID > 0 {
+			resp, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, token, job.owner, job.repoName, checkRunID, req)
+		} else {
+			resp, postErr = s.cfg.GitHub.CreateCheckRun(ctx, token, job.owner, job.repoName, req)
+		}
+		if postErr != nil {
+			s.deliveries.Remove(job.deliveryID)
+			return checkRunID
+		}
+		if resp != nil && resp.ID > 0 {
+			return resp.ID
+		}
+		return checkRunID
+	}
+
+	// Guard 1: Fail closed on cross-repository forks BEFORE reserving credits
+	// or minting any `contents: write` token.
+	if ev.IsCrossRepoFork() {
+		publishAutoFix(readToken, 0, CheckRunRequest{
+			Status:     "completed",
+			Conclusion: "action_required",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil Auto-Fix: cross-repository fork rejected",
+				Summary: "Metered auto-fix is disabled for cross-repository fork pull requests; failing closed without reserving credits or minting a write token.",
+			},
+		})
+		return
+	}
+
+	headRef, refErr := ValidateHeadBranchRef(ev.PullRequest.Head.Ref)
+	if refErr != nil {
+		publishAutoFix(readToken, 0, CheckRunRequest{
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil Auto-Fix: invalid PR head branch",
+				Summary: "Auto-fix requires a valid same-repository head branch ref; failing closed.",
+			},
+		})
+		return
+	}
+
+	if s.cfg.AutoFixRunner == nil || s.cfg.Entitlements == nil {
+		publishAutoFix(readToken, 0, CheckRunRequest{
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil Auto-Fix: service unconfigured",
+				Summary: "Metered auto-fix runner or credit entitlement service is not configured; failing closed.",
+			},
+		})
+		return
+	}
+
+	checkRunID := publishAutoFix(readToken, 0, CheckRunRequest{
+		Status: "in_progress",
+		Output: CheckRunOutput{
+			Title:   "DevCouncil Auto-Fix: reserving credits",
+			Summary: fmt.Sprintf("Reserving metered compute credits for branch `%s`.", headRef),
+		},
+	})
+
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	requestedCeiling := DefaultAutoFixUSDCeilingNano
+	if s.cfg.AutoFixPolicy != nil && s.cfg.AutoFixPolicy.DefaultUSDCeilingNano > 0 {
+		requestedCeiling = s.cfg.AutoFixPolicy.DefaultUSDCeilingNano
+	}
+
+	// Phase 1: Reserve credits with `gitpulse-relay` BEFORE minting write token.
+	reserveRes, reserveErr := s.cfg.Entitlements.ReserveAutoFixCredits(ctx, AutoFixReserveRequest{
+		IdempotencyKey:          "reserve:" + job.deliveryID,
+		InstallationID:          ev.Installation.ID,
+		RepositoryID:            fmt.Sprintf("%d", ev.Repository.ID),
+		RepositoryName:          job.owner + "/" + job.repoName,
+		RepositoryOwnerID:       ev.Repository.Owner.ID,
+		RepositoryVisibility:    ev.Repository.NormalizedVisibility(),
+		PullNumber:              prNum,
+		HeadRef:                 headRef,
+		HeadSHA:                 headSHA,
+		RequestedUSDCeilingNano: requestedCeiling,
+	})
+	if reserveErr != nil || !reserveRes.Allowed || strings.TrimSpace(reserveRes.ReservationID) == "" || reserveRes.AuthorizedUSDCeilingNano == 0 {
+		conclusion := "failure"
+		title := "DevCouncil Auto-Fix: credit reservation failed"
+		summary := "Could not reserve metered auto-fix credits from GitPulse Relay; failing closed without minting a write token."
+		if reserveErr == nil && (reserveRes.InsufficientCredits || reserveRes.TierRequired) {
+			conclusion = "action_required"
+			title = "DevCouncil Auto-Fix: credits or paid plan required"
+			summary = "Metered auto-fix requires available credits and an active paid plan. No write token was minted."
+		}
+		if code := sanitizeCode(reserveRes.ReasonCode); code != "" {
+			summary += "\n\nReason code: `" + code + "`"
+		}
+		publishAutoFix(readToken, checkRunID, CheckRunRequest{
+			Status:     "completed",
+			Conclusion: conclusion,
+			Output: CheckRunOutput{
+				Title:   title,
+				Summary: summary,
+			},
+		})
+		return
+	}
+
+	// Phase 2 settlement is guaranteed via defer with a detached context so
+	// unused credits are always released on error, cancellation, or timeout.
+	settleStatus := "failed"
+	var actualSpendNano uint64
+	var fixCommitSHA string
+	var settleReason string
+	defer func() {
+		settleCtx, settleCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer settleCancel()
+		_, _ = s.cfg.Entitlements.SettleAutoFixCredits(settleCtx, AutoFixSettleRequest{
+			IdempotencyKey:  "settle:" + job.deliveryID,
+			ReservationID:   reserveRes.ReservationID,
+			InstallationID:  ev.Installation.ID,
+			RepositoryID:    fmt.Sprintf("%d", ev.Repository.ID),
+			ActualSpendNano: actualSpendNano,
+			Status:          settleStatus,
+			FixCommitSHA:    fixCommitSHA,
+			Reason:          settleReason,
+		})
+	}()
+
+	// Mint single-repository `contents: write` + `checks: write` token ONLY
+	// after credit reservation succeeded.
+	writeToken, err := s.cfg.GitHub.CreateAutoFixToken(ctx, ev.Installation.ID, job.repoName)
+	if err != nil {
+		settleReason = "write_token_failed"
+		publishAutoFix(readToken, checkRunID, CheckRunRequest{
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil Auto-Fix: failed to mint repository write token",
+				Summary: "Failed to mint single-repository write token after credit reservation; unused credits have been released.",
+			},
+		})
+		return
+	}
+
+	var envelope string
+	if s.cfg.BudgetSigningKey != nil {
+		signed, signErr := signAutoFixBudgetEnvelope(
+			fmt.Sprintf("pr-autofix-%s-%s-%d", job.owner, job.repoName, prNum),
+			reserveRes.AuthorizedUSDCeilingNano,
+			time.Now().Add(s.jobTimeout),
+			*s.cfg.BudgetSigningKey,
+		)
+		if signErr != nil {
+			settleReason = "budget_envelope_sign_failed"
+			publishAutoFix(readToken, checkRunID, CheckRunRequest{
+				Status:     "completed",
+				Conclusion: "failure",
+				Output: CheckRunOutput{
+					Title:   "DevCouncil Auto-Fix: budget envelope signing failed",
+					Summary: "Failed to sign Manvi budget envelope; failing closed and releasing reserved credits.",
+				},
+			})
+			return
+		}
+		envelope = signed
+	}
+
+	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+	}
+
+	res, runErr := s.cfg.AutoFixRunner.RunAutoFix(ctx, AutoFixRequest{
+		Owner:                    job.owner,
+		Repo:                     job.repoName,
+		CloneURL:                 cloneURL,
+		WriteToken:               writeToken,
+		BaseSHA:                  ev.PullRequest.Base.SHA,
+		HeadSHA:                  headSHA,
+		HeadRef:                  headRef,
+		PullNumber:               prNum,
+		Private:                  !ev.Repository.IsPublic(),
+		ReservationID:            reserveRes.ReservationID,
+		AuthorizedUSDCeilingNano: reserveRes.AuthorizedUSDCeilingNano,
+		BudgetEnvelope:           envelope,
+	})
+	actualSpendNano = res.ActualSpendNano
+	fixCommitSHA = res.FixCommitSHA
+
+	if res.BudgetExhausted {
+		settleStatus = "budget_exhausted"
+		settleReason = "usd_ceiling_reached"
+		publishAutoFix(readToken, checkRunID, CheckRunRequest{
+			Status:     "completed",
+			Conclusion: "action_required",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil Auto-Fix: spend ceiling reached",
+				Summary: fmt.Sprintf("Manvi halted execution after reaching the authorized spend ceiling (`%d` nano-USD). Actual spend has been settled with GitPulse Relay.", reserveRes.AuthorizedUSDCeilingNano),
+			},
+		})
+		return
+	}
+
+	if runErr != nil {
+		if ctx.Err() != nil {
+			settleStatus = "timeout"
+			settleReason = "job_timeout"
+		} else {
+			settleStatus = "failed"
+			settleReason = "autofix_runner_error"
+		}
+		publishAutoFix(readToken, checkRunID, CheckRunRequest{
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil Auto-Fix: remediation failed",
+				Summary: "Auto-fix execution did not produce a verified fix commit; actual spend has been settled and unused credits released.",
+			},
+		})
+		return
+	}
+
+	settleStatus = "completed"
+	publishAutoFix(readToken, checkRunID, CheckRunRequest{
+		Status:     "completed",
+		Conclusion: "success",
+		Output: CheckRunOutput{
+			Title:   "DevCouncil Auto-Fix: verified fix commit pushed",
+			Summary: fmt.Sprintf("Pushed verified fix commit `%s` to `refs/heads/%s` and settled metered spend (`%d` nano-USD).", res.FixCommitSHA, headRef, res.ActualSpendNano),
+		},
+	})
+}
+
+func signAutoFixBudgetEnvelope(rootTaskID string, usdCeilingNano uint64, expiresAt time.Time, key [32]byte) (string, error) {
+	claims := struct {
+		V                      uint32 `json:"v"`
+		RootTaskID             string `json:"root_task_id"`
+		RemainingDepth         uint32 `json:"remaining_depth"`
+		RemainingSpawns        uint32 `json:"remaining_spawns"`
+		RemainingVerifications uint32 `json:"remaining_verifications"`
+		USDCeilingNano         uint64 `json:"usd_ceiling_nano"`
+		ExpiresAtMs            uint64 `json:"expires_at_ms"`
+		Issuer                 string `json:"issuer"`
+	}{
+		V:                      1,
+		RootTaskID:             rootTaskID,
+		RemainingDepth:         2,
+		RemainingSpawns:        4,
+		RemainingVerifications: 4,
+		USDCeilingNano:         usdCeilingNano,
+		ExpiresAtMs:            uint64(max(0, expiresAt.UnixMilli())),
+		Issuer:                 "devcouncil-pr-gate",
+	}
+	raw, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	payloadB64 := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, key[:])
+	_, _ = mac.Write([]byte(budgetHMACDomainPrefix))
+	_, _ = mac.Write([]byte(payloadB64))
+	return budgetEnvelopePrefix + payloadB64 + "." + hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
