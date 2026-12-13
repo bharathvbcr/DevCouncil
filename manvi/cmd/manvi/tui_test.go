@@ -468,39 +468,6 @@ func TestMaxStepsIsReadableFromEveryLayer(t *testing.T) {
 	}
 }
 
-func TestMalformedRetryLimitsZeroAndNegativeRefusedAtBoot(t *testing.T) {
-	for _, key := range []string{flags.MalformedMaxConsecutive, flags.MalformedMaxTotal} {
-		envKey := flags.EnvKey(key)
-		for _, raw := range []string{"0", "-1", "-5", "abc", "2.5"} {
-			t.Run(key+"="+raw, func(t *testing.T) {
-				t.Setenv(envKey, raw)
-				reg := flags.New()
-				if err := flags.DefineHarnessFlags(reg); err != nil {
-					t.Fatal(err)
-				}
-				err := reg.LoadEnv()
-				if err == nil {
-					t.Fatalf("%s=%q was accepted; zero/negative/non-int limits must be refused at boot", envKey, raw)
-				}
-				if !strings.Contains(err.Error(), envKey) {
-					t.Fatalf("refusal must name %s, got %q", envKey, err)
-				}
-			})
-		}
-	}
-
-	reg := registryWith(t, map[string]string{
-		flags.MalformedMaxConsecutive: "4",
-		flags.MalformedMaxTotal:       "9",
-	})
-	if got := maxMalformedConsecutive(reg); got != 4 {
-		t.Fatalf("maxMalformedConsecutive = %d, want 4", got)
-	}
-	if got := maxMalformedTotal(reg); got != 9 {
-		t.Fatalf("maxMalformedTotal = %d, want 9", got)
-	}
-}
-
 // TestMaxStepsNonPositiveUsesTheShippedCeiling. Zero and negatives are legal
 // integers, so the registry's KindInt check passes them through. They are not
 // "no ceiling" — the loop would end every turn before it began — and a

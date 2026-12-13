@@ -361,13 +361,11 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	}, turnDeps{
 		provider: provider, models: registry, model: model,
 		effort: effort, effortCeiling: effortCeiling,
-		systemPrompt:        systemPrompt,
-		coreToolsOnly:       coreOnly,
-		assertInvariant:     assertInvariant(reg),
-		maxMalformedRetries: maxMalformedConsecutive(reg),
-		maxMalformedTotal:   maxMalformedTotal(reg),
-		sessionID:           sessionID,
-		log:                 log, tools: turnTools,
+		systemPrompt:    systemPrompt,
+		coreToolsOnly:   coreOnly,
+		assertInvariant: assertInvariant(reg),
+		sessionID:       sessionID,
+		log:             log, tools: turnTools,
 	})
 	if err != nil {
 		return err
