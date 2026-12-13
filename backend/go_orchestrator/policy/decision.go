@@ -153,6 +153,12 @@ const (
 	// goes through this gate. Hard, so no lease, allowlist entry (`dev *`),
 	// grant or posture but yolo negotiates it.
 	RuleCommandHarnessOnly RuleID = "command.harness_only"
+	// RuleCommandRemotePrMutation refuses remote pull-request mutations
+	// (`gh pr merge`, `gh pr close`, `gh pr reopen`, and mutating `gh api`
+	// pull-request calls) unless accompanied by a verified, single-use human
+	// approval ticket. Hard, so no lease, allowlist entry, grant, or posture
+	// (`dev`, `host`, `strict`) demotes it.
+	RuleCommandRemotePrMutation RuleID = "command.remote_pr_mutation"
 	// RuleCommandGitReadArgument refuses a read-only git subcommand (diff, log,
 	// show, status, whatchanged) whose arguments do more than read the working
 	// tree: an argument carrying an expansion only the shell can resolve, a
@@ -216,6 +222,7 @@ var severities = map[RuleID]Severity{
 	RuleSecretRead:                 Hard,
 	RuleCommandSecretRead:          Hard,
 	RuleCommandHarnessOnly:         Hard,
+	RuleCommandRemotePrMutation:    Hard,
 	RuleCommandGitReadArgument:     Hard,
 	RuleCommandOperandUnverifiable: Hard,
 	RulePathEngineUnavailable:      Hard,
@@ -276,9 +283,10 @@ var subjects = map[RuleID]Subject{
 	RuleCommandGitReadArgument:     SubjectCommand,
 	RuleCommandOperandUnverifiable: SubjectCommand,
 
-	RuleSecretRead:         SubjectPath,
-	RuleCommandSecretRead:  SubjectCommand,
-	RuleCommandHarnessOnly: SubjectCommand,
+	RuleSecretRead:              SubjectPath,
+	RuleCommandSecretRead:       SubjectCommand,
+	RuleCommandHarnessOnly:      SubjectCommand,
+	RuleCommandRemotePrMutation: SubjectCommand,
 
 	RulePathEngineUnavailable:    SubjectPath,
 	RuleCommandEngineUnavailable: SubjectCommand,
