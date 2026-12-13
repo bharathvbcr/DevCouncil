@@ -179,6 +179,8 @@ impl Resolver {
         if !std::mem::take(&mut self.ts_projects_fresh) {
             self.ts_projects.clear();
             self.ts_workspaces.clear();
+            self.workspace_binaries.clear();
+            self.asset_bundles.clear();
         }
         if !std::mem::take(&mut self.csharp_projects_fresh) {
             self.csharp_projects.clear();

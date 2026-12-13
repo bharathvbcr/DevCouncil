@@ -1056,7 +1056,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A v120 payload carries declaration-inclusive hashes and no `sketch`, so
 /// reusing it would keep renamed clones invisible and leave near-clones empty.
 /// (Its branch stamped 110; the merge takes 121.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "121";
+///
+/// v122 adds durable cross-language seam facts on `Extraction`:
+/// `process_invocations`, `go_binary_hints`, `embedded_assets`, and
+/// `http_client_calls`. A v121 payload carries none of these, so a cached build
+/// would omit cross-language `WiredTo` seam edges.
+/// (Its branch stamped 110; the merge takes 122.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "122";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

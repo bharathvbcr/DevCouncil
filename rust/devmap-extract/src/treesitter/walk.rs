@@ -82,6 +82,10 @@ pub(super) fn unparsed_extraction(
         csharp_project_root: None,
         php_uses: Vec::new(),
         php_namespace_scopes: Vec::new(),
+        process_invocations: Vec::new(),
+        go_binary_hints: Vec::new(),
+        embedded_assets: Vec::new(),
+        http_client_calls: Vec::new(),
     }
 }
 
@@ -355,6 +359,10 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         csharp_project_root: None,
         php_uses: Vec::new(),
         php_namespace_scopes: Vec::new(),
+        process_invocations: Vec::new(),
+        go_binary_hints: Vec::new(),
+        embedded_assets: Vec::new(),
+        http_client_calls: Vec::new(),
     }
 }
 

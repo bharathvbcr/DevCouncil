@@ -60,6 +60,8 @@ impl Resolver {
         });
         self.ts_projects.replace(projects);
         self.ts_workspaces.replace(manifests.ts_workspaces.clone());
+        self.workspace_binaries = manifests.workspace_binaries.clone();
+        self.asset_bundles = manifests.asset_bundles.clone();
         self.ts_projects_fresh = true;
         let mut csharp_projects = manifests.csharp_projects.clone();
         // Deepest first: the nearest enclosing `.csproj` governs each `.cs` file.
