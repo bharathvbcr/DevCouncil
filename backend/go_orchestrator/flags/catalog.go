@@ -58,6 +58,12 @@ const (
 	// harness rename, and there is no per-key equivalent to lean on.
 	MaxSteps = "max_steps"
 
+	// MalformedMaxConsecutive and MalformedMaxTotal bound malformed tool-call
+	// recovery within a single turn: consecutive malformed-only steps and total
+	// malformed steps across the turn, respectively.
+	MalformedMaxConsecutive = "malformed.max_consecutive"
+	MalformedMaxTotal       = "malformed.max_total"
+
 	// Providers. Model IDs are deliberately not defaulted here — they must be
 	// read from each vendor's current documentation, not from memory.
 	//
@@ -377,6 +383,22 @@ func DefineHarnessFlags(r *Registry) error {
 			Description: "Step ceiling for one turn. Spent as a budget rather than counted: a step that made observable progress costs one, a step whose tool calls changed nothing costs three, so a turn going in circles reaches the ceiling nearer N/3 than N. A backstop rather than a work budget — context is bounded by compaction and repetition by the loop's own guards. Must be positive; 'manvi run --max-steps N' overrides it for one invocation.",
 		},
 		{
+			Key: MalformedMaxConsecutive, Kind: KindInt,
+			Default: strconv.Itoa(DefaultMalformedMaxConsecutive),
+			Min:     1, Max: MaxMalformedMaxConsecutive,
+			Mutable: HumanOnly,
+			Description: "Maximum consecutive malformed-only tool-call steps before the turn stops with MalformedExhausted, from 1 to " +
+				strconv.Itoa(MaxMalformedMaxConsecutive) + ". Zero and negative values are refused at boot.",
+		},
+		{
+			Key: MalformedMaxTotal, Kind: KindInt,
+			Default: strconv.Itoa(DefaultMalformedMaxTotal),
+			Min:     1, Max: MaxMalformedMaxTotal,
+			Mutable: HumanOnly,
+			Description: "Maximum total steps carrying malformed tool calls across a single turn before the turn stops with MalformedExhausted, from 1 to " +
+				strconv.Itoa(MaxMalformedMaxTotal) + ". Protects against intermittent malformed/no-op churn that resets the consecutive counter. Zero and negative values are refused at boot.",
+		},
+		{
 			Key: LLMDefaultProvider, Kind: KindString, Default: "anthropic",
 			Mutable:     HumanOnly,
 			Description: "Provider used when a role does not name one.",
@@ -664,6 +686,15 @@ func EffectiveHardRules(r *Registry) (on bool, origin Origin, err error) {
 // entry rather than at the call site because two copies of a default drift,
 // and the one that drifts is always the one nobody is looking at.
 const DefaultMaxSteps = 500
+
+// Malformed tool-call recovery bounds. Both default and ceiling live beside
+// their catalogue entries so callers and validation cannot drift apart.
+const (
+	DefaultMalformedMaxConsecutive = 3
+	MaxMalformedMaxConsecutive     = 50
+	DefaultMalformedMaxTotal       = 6
+	MaxMalformedMaxTotal           = 100
+)
 
 // Retirement names a setting this catalogue used to define and no longer does,
 // with the environment variable that used to set it and what to do instead.
