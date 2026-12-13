@@ -1536,6 +1536,8 @@ fn cli_command_for_tool(name: &str) -> Option<String> {
         "workspace_search" => "devmap workspace search".to_string(),
         "workspace_links" => "devmap workspace links".to_string(),
         "federate_impact" => "devmap federate impact".to_string(),
+        "workspace_clones" => "devmap federate clones".to_string(),
+        "workspace_dead" => "devmap federate dead".to_string(),
         other => format!("devmap {other}"),
     };
     Some(command)
@@ -3987,7 +3989,7 @@ Routing:\n\
 - Tests / edits / blame -> `devmap_affected_tests`, `devmap_preview` (uncommitted edit), `devmap_suspects` (blamed commits)\n\
 - File & hygiene -> `devmap_skeleton` (signatures), `devmap_literals` (strings), `devmap_dead_symbols`, `devmap_clones`, `devmap_doc_drift`, `devmap_bloat` (oversized symbols, god files), `devmap_intel` (god nodes, import cycles, hotspots)\n\
 - API & graph -> `devmap_routes`, `devmap_api_impact`, `devmap_cypher`\n\
-- Multi-repo workspace -> `devmap_workspace_search`, `devmap_workspace_links`, `devmap_federate_impact`\n\
+- Multi-repo workspace -> `devmap_workspace_search`, `devmap_workspace_links`, `devmap_federate_impact`, `devmap_workspace_clones`, `devmap_workspace_dead`\n\
 - Branch/worktree overlap -> `devmap_semantic_conflicts` (hunk-scoped conflicts between two branches or worktrees)\n\
 - Index health -> `devmap_status`";
 
@@ -7594,7 +7596,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 18, "expected 18 non-core tools");
+        assert_eq!(non_core.len(), 20, "expected 20 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
