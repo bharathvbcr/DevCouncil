@@ -1944,7 +1944,16 @@ CREATE INDEX IF NOT EXISTS idx_payload_literals_bucket_value
     ON payload_literals (payload_id / 64, value);
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 35;
+/// v36: store a compact fixed-size MinHash sketch (32 × u32 = 128 bytes) per
+/// signed symbol on `payload_nodes` for Type-3 near-clone detection. Nullable
+/// so unsigned symbols and pre-migration rows stay `NULL` and are skipped
+/// cleanly; a v35 reader never selects this column, so the reader floor stays
+/// at 35. (Its branch numbered this rung v31; the merge takes v36.)
+pub const MIGRATION_V35_TO_V36: &str = r#"
+ALTER TABLE payload_nodes ADD COLUMN body_sketch BLOB;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 36;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1996,6 +2005,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (33, 30),
     (34, 30),
     (35, 35),
+    (36, 35),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2086,6 +2096,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V33_TO_V34,
     // v35 replaces `idx_payload_literals_value` with `idx_payload_literals_bucket_value`.
     MIGRATION_V34_TO_V35,
+    // v36 adds nullable `body_sketch` BLOB on `payload_nodes`.
+    MIGRATION_V35_TO_V36,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

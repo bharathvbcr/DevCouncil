@@ -1049,7 +1049,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// v119 row has no Rust/Go/TS/Python `Field` symbols and omits private module
 /// globals and their `Name` references.
 /// (Its branch stamped 110; the merge takes 120.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "120";
+///
+/// v121 isolates symbol body subtrees before hashing (`body_node_of`), replaces
+/// flat pre-order hashing with delimited Euler-tour hashing, and adds a compact
+/// 32×u32 MinHash `sketch` to `BodySignature` for Type-3 near-clone detection.
+/// A v120 payload carries declaration-inclusive hashes and no `sketch`, so
+/// reusing it would keep renamed clones invisible and leave near-clones empty.
+/// (Its branch stamped 110; the merge takes 121.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "121";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

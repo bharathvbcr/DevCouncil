@@ -145,7 +145,7 @@ fn v34_store_migrates_cleanly_to_v35_and_preserves_literal_query_parity() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 36);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
 
     let old_idx: i64 = conn

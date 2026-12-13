@@ -679,6 +679,128 @@ fn clone_filters_apply_before_the_token_budget() {
     assert_eq!(narrow.groups.shown + narrow.groups.hidden, exact_total);
 }
 
+#[test]
+fn clones_filters_exclude_tests_by_default_and_support_cross_file_and_near() {
+    use devmap_store::Store;
+
+    let prod_body = "\n    total = 0\n    count = 0\n    for row in rows:\n        if row.active and row.amount > 0:\n            total += row.amount * rate\n            count += 1\n        else:\n            total -= row.penalty\n    if count > limit:\n        total = total * 2\n    return total\n";
+    let near_body = "\n    total = 0\n    count = 0\n    for row in rows:\n        if row.active and row.amount > 0:\n            total += row.amount * rate\n            count += 1\n        else:\n            total -= row.penalty\n    if count > limit:\n        total = total * 2\n    audit_log(total, count)\n    return total\n";
+    let same_file = format!(
+        "def local_a(rows, rate, limit):{prod_body}\ndef local_b(rows, rate, limit):{prod_body}"
+    );
+    let other_file = format!("def near_copy(rows, rate, limit):{near_body}");
+    let test_file = format!(
+        "def fixture_a(rows, rate, limit):{prod_body}\ndef fixture_b(rows, rate, limit):{prod_body}"
+    );
+
+    let extractions = vec![
+        extract_file("src/alpha.py", &same_file),
+        extract_file("src/beta.py", &other_file),
+        extract_file("tests/test_alpha.py", &test_file),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+    let engine = StoreQueryEngine::new(&store);
+
+    // Default excludes test files (`tests/test_alpha.py`).
+    let default_report = engine.clones(4000, None, 0, None).unwrap();
+    assert!(
+        default_report
+            .groups
+            .items
+            .iter()
+            .all(|g| { g.members.iter().all(|m| !m.file_path.starts_with("tests/")) }),
+        "test files must be excluded by default: {:?}",
+        default_report.groups.items
+    );
+    assert!(
+        default_report
+            .groups
+            .items
+            .iter()
+            .any(|g| g.kind == devmap_analyze::CloneKind::Near),
+        "expected Near clone group between src/alpha.py and src/beta.py: {:?}",
+        default_report.groups.items
+    );
+
+    // `include_tests: true` brings test files into the exact group.
+    let with_tests = engine
+        .clones_with_options(
+            4000,
+            Some(devmap_analyze::CloneKind::Exact),
+            0,
+            None,
+            devmap_query::CloneOptions {
+                include_tests: true,
+                cross_file_only: false,
+                min_similarity: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        with_tests.groups.items.iter().any(|g| {
+            g.members
+                .iter()
+                .any(|m| m.file_path == "tests/test_alpha.py")
+        }),
+        "include_tests=true must return test-file clones: {:?}",
+        with_tests.groups.items
+    );
+
+    // `cross_file_only: true` drops the same-file exact group in `src/alpha.py`
+    // while keeping the cross-file Near group spanning `src/alpha.py` and `src/beta.py`.
+    let cross_only = engine
+        .clones_with_options(
+            4000,
+            None,
+            0,
+            None,
+            devmap_query::CloneOptions {
+                include_tests: false,
+                cross_file_only: true,
+                min_similarity: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        cross_only.groups.items.iter().all(|g| g.is_cross_file()),
+        "cross_file_only=true leaked a single-file group: {:?}",
+        cross_only.groups.items
+    );
+    assert!(
+        cross_only
+            .groups
+            .items
+            .iter()
+            .any(|g| g.kind == devmap_analyze::CloneKind::Near),
+        "cross_file_only=true should retain the cross-file Near group"
+    );
+
+    // Thresholds below 0.70 are rejected as invalid parameters.
+    let bad_sim = engine.clones_with_options(
+        4000,
+        Some(devmap_analyze::CloneKind::Near),
+        0,
+        None,
+        devmap_query::CloneOptions {
+            include_tests: false,
+            cross_file_only: false,
+            min_similarity: Some(0.50),
+        },
+    );
+    assert!(
+        bad_sim.is_err(),
+        "min_similarity below 0.70 must be rejected"
+    );
+}
+
 /// A corpus figure that silently skips what it could not open understates the
 /// alternative, which flatters the map. The count must survive.
 #[test]

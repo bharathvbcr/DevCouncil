@@ -13,6 +13,10 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v36's one column on `payload_nodes`.
+#[allow(dead_code)]
+pub const REDUCE_V36_TO_V35: &str = "ALTER TABLE payload_nodes DROP COLUMN body_sketch;";
+
 /// v35's payload-bucketed literal index, back to the unpartitioned v34 one.
 #[allow(dead_code)]
 pub const REDUCE_V35_TO_V34: &str = "DROP INDEX IF EXISTS idx_payload_literals_bucket_value;

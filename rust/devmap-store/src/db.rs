@@ -3245,6 +3245,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_exact",
             "body_structural",
             "body_nodes",
+            "body_sketch",
         ],
     ),
     (

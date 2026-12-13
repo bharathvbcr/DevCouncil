@@ -277,6 +277,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     let kind_label = match group.kind {
                         devmap_analyze::CloneKind::Exact => "exact",
                         devmap_analyze::CloneKind::Structural => "structural",
+                        devmap_analyze::CloneKind::Near => "near",
                     };
                     outln!(
                         "  {kind_label}  {} members  {} nodes  repos=[{}]  #{:016x}",

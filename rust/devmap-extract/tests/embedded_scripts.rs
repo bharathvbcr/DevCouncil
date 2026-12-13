@@ -1156,7 +1156,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v120 adds per-language `Field` symbols and private module globals
     // (stamped 110 on its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "120",
+        EXTRACTION_SCHEMA_VERSION, "121",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
