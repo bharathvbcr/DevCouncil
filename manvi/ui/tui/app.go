@@ -500,8 +500,7 @@ func (a *App) Dispatch(act Action) []Effect {
 		if a.deferredLaunch != nil && a.deferredLaunch.ID == t.ID {
 			a.deferredLaunch = nil
 		}
-		a.RemoveSession(t.ID)
-		return nil
+		return a.removeSession(t.ID)
 
 	case actionSessionCloseFailed:
 		msg := "could not close session: turn is still running; lease remains held"
@@ -1042,6 +1041,20 @@ func (a *App) closeSelected() []Effect {
 
 // RemoveSession drops a session from the view after the host released it.
 func (a *App) RemoveSession(id string) {
+	for _, eff := range a.removeSession(id) {
+		if d, ok := eff.(EffectDecide); ok && d.Reply != nil {
+			select {
+			case d.Reply <- d.Decision:
+			default:
+			}
+		}
+	}
+}
+
+// removeSession drops the view and returns a refusal for every approval card
+// it still held, so no caller blocked on one is left waiting — or granted
+// permission by the view's absence.
+func (a *App) removeSession(id string) []Effect {
 	if id != "" {
 		delete(a.pending, id)
 		delete(a.dropped, id)
@@ -1054,6 +1067,7 @@ func (a *App) RemoveSession(id string) {
 		if v.ID != id {
 			continue
 		}
+		effects := v.DenyAllApprovals("session closed")
 		if i == a.active {
 			a.leaveCurrent()
 		}
@@ -1072,8 +1086,9 @@ func (a *App) RemoveSession(id string) {
 		a.dashboard.Clamp(len(a.views))
 		a.dashboard.Invalidate()
 		a.syncCounts()
-		return
+		return effects
 	}
+	return nil
 }
 
 func (a *App) submit() []Effect {

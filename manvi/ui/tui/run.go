@@ -958,6 +958,19 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 				timer := time.NewTimer(timeout)
 				drained := false
 				select {
+				case <-r.done:
+					// The loop is gone: nobody remains to see the removal, and
+					// waiting out the drain timeout would only keep this
+					// goroutine alive past shutdown.
+					timer.Stop()
+					r.mu.Lock()
+					if cur := r.sessions[t.SessionID]; cur == sc {
+						cur.state = SessionActive
+						cur.closeInFlight = false
+						r.pruneCoordinatorLocked(t.SessionID)
+					}
+					r.mu.Unlock()
+					return
 				case <-done:
 					timer.Stop()
 					drained = true
