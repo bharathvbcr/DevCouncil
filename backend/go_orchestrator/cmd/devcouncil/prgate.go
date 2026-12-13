@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 func runPRGate(args []string) int {
@@ -292,6 +293,8 @@ Exit codes:
 		}
 	}
 
+	repoMap, _ := repomap.LoadForRoot(root)
+
 	rep := prgate.Evaluate(prgate.EvalInput{
 		Mode:         mode,
 		BaseSHA:      baseFlag,
@@ -302,6 +305,7 @@ Exit codes:
 		BlastErr:     blastErr,
 		DiffCheck:    diffCheck,
 		DiffCheckErr: diffCheckErr,
+		RepoMap:      repoMap,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
