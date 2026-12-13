@@ -3722,6 +3722,16 @@
         "supports_vision": {
           "type": "boolean",
           "required": true
+        },
+        "tool_fallback_available": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "tool_fallback_only": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
         }
       }
     },
