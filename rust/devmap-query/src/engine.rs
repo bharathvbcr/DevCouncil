@@ -3124,7 +3124,46 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         token_budget: u32,
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        self.dead_symbols_filtered(token_budget, None, 0.0)
+    }
+
+    /// [`Self::dead_symbols`] with optional `paths`, `languages`, `kinds`, and
+    /// `min_confidence` filters applied in SQL (and `paths`/`languages` applied
+    /// to `unreachable_files` and `unwired_candidates`).
+    pub fn dead_symbols_filtered(
+        &self,
+        token_budget: u32,
+        filter: Option<&crate::scope::NameQueryFilter>,
+        min_confidence: f32,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
+            devmap_store::checked_min_confidence(min_confidence)?;
+            let dead_filter = match filter {
+                Some(f) => {
+                    let repo_root = self
+                        .stacked
+                        .map(|s| s.worktree_root().to_string_lossy().into_owned())
+                        .or_else(|| self.store.latest_repo_root().ok().flatten());
+                    let mut paths = Vec::with_capacity(f.paths().len());
+                    for raw in f.paths() {
+                        let rel = crate::scope::relative_to_root(raw, repo_root.as_deref())?;
+                        if !paths.contains(&rel) {
+                            paths.push(rel);
+                        }
+                    }
+                    Some(devmap_store::DeadFilter {
+                        paths,
+                        languages: f.languages().to_vec(),
+                        kinds: f.kinds().to_vec(),
+                        min_confidence,
+                    })
+                }
+                None if min_confidence > 0.0 => Some(devmap_store::DeadFilter {
+                    min_confidence,
+                    ..devmap_store::DeadFilter::default()
+                }),
+                None => None,
+            };
             // One snapshot. This resolved the generation three times — an existence
             // check, the analysis, then the rows — so the coverage disclosure could
             // describe a different generation than the findings it was attached to.
@@ -3141,9 +3180,9 @@ impl<'a> StoreQueryEngine<'a> {
             let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
             self.cancel.check()?;
             let page = if let Some(stacked) = self.stacked {
-                stacked.dead_page(limit, &self.cancel)?
+                stacked.dead_page_filtered(limit, dead_filter.as_ref(), &self.cancel)?
             } else {
-                self.store.dead_page(limit)?
+                self.store.dead_page_filtered(limit, dead_filter.as_ref())?
             };
             let Some(page) = page else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -3184,7 +3223,25 @@ impl<'a> StoreQueryEngine<'a> {
                 } else {
                     response.dead_clusters_truncated = scan.truncated_clusters;
                     response.dead_clusters = Some(scan.clusters);
+                    response.unreachable_files = Some(scan.unreachable_files);
                 }
+            } else {
+                response.dead_clusters_incomplete = Some(
+                    "component scan was not recorded for this generation; run `devmap build` to compute it"
+                        .to_string(),
+                );
+            }
+            // A dirty lane's page carries the unwired scan recomputed over the
+            // merged graph (`StackedStore::dead_page_filtered`), so it needs no
+            // lane-specific caveat here.
+            if let Some(scan) = page.unwired {
+                response.unwired_excluded = Some(scan.excluded());
+                response.unwired_candidates = Some(scan.paths);
+            } else {
+                response.unwired_incomplete = Some(
+                    "unwired scan was not recorded for this generation; run `devmap build` to compute it"
+                        .to_string(),
+                );
             }
             Ok(response)
         })
@@ -4681,6 +4738,10 @@ impl<'a> StoreQueryEngine<'a> {
                 dead_clusters: None,
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: None,
+                unreachable_files: None,
+                unwired_candidates: None,
+                unwired_excluded: None,
+                unwired_incomplete: None,
                 excluded: None,
                 unresolved_namesakes: None,
                 note: None,

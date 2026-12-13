@@ -1972,6 +1972,30 @@ impl World {
             ));
         }
 
+        // File-level liveness (#303): unreachable files and the unwired scan
+        // are recomputed over the merged graph like the dead list, so a lane
+        // answers them exactly as a cold build would, clean or dirty.
+        if s_dead.unreachable_files != c_dead.unreachable_files
+            || s_dead.unwired_candidates != c_dead.unwired_candidates
+            || s_dead.unwired_excluded != c_dead.unwired_excluded
+            || s_dead.unwired_incomplete != c_dead.unwired_incomplete
+        {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_file_liveness_parity",
+                ACT_QUERY_PARITY,
+                format!(
+                    "file liveness mismatch (dirty={}):\nstacked=({:?}, {:?}, {:?})\ncold=({:?}, {:?}, {:?})",
+                    stacked.has_delta_changes(),
+                    s_dead.unreachable_files,
+                    s_dead.unwired_candidates,
+                    s_dead.unwired_incomplete,
+                    c_dead.unreachable_files,
+                    c_dead.unwired_candidates,
+                    c_dead.unwired_incomplete
+                ),
+            ));
+        }
+
         // 6. Clones parity (candidate groups + signed/unsigned counts).
         let s_clones = match stacked_eng.clones(Budget::DEAD * 10, None, 0, None) {
             Ok(r) => r,

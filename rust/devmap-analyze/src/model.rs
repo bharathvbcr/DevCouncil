@@ -316,6 +316,14 @@ pub struct AnalysisSummary {
     /// this pass existed.
     #[serde(default)]
     pub architecture: crate::architecture::ArchitectureSummary,
+    /// Unwired source files and exclusion coverage counts for this generation.
+    ///
+    /// `None` means not recorded (a generation written before this field
+    /// existed) and must never be treated as an empty scan. `serde(default)`
+    /// preserves readability of older `generations.analysis_json` rows without
+    /// a schema migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired: Option<crate::unwired::UnwiredScan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2091,10 +2091,27 @@ cannot see a subsystem whose functions only call each other; `dead_clusters` is 
 pass that can — groups of symbols reached by nothing outside the group. An empty \
 `dead_clusters` is a finding (the pass ran and found none); an absent one means it was not \
 measured, and `dead_clusters_incomplete` says why when the pass refused. \
-`dead_clusters_truncated` counts clusters the producer's cap left out.",
+`dead_clusters_truncated` counts clusters the producer's cap left out. `unreachable_files` lists \
+files wholly inside abandoned cycles (present alongside `dead_clusters`, absent when refused or \
+not measured). `unwired_candidates` lists production code files with no inbound production wiring, \
+with `unwired_excluded` reporting how many files each gate excluded and `unwired_incomplete` \
+explaining when the unwired scan is absent. Pass `path`, \
+`language`, `kind` (or `paths`, `languages`, `kinds`) and `min_confidence` to filter results.",
             json!({
                 "type": "object",
-                "properties": {"budget": budget_prop(2000)},
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
+                    "paths": scope_paths_prop("the dead-code query"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("the dead-code query"),
+                    "kind": singular_filter_prop(
+                        "One symbol kind, ignoring case. Same as a single entry of kinds."),
+                    "kinds": scope_kinds_prop(),
+                    "min_confidence": confidence_prop()
+                },
                 "additionalProperties": false
             }),
         ),
@@ -3371,7 +3388,7 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
 
     // Singular aliases fold after the schema check, which has to see them as
     // declared properties, and before serde, which only knows the plural lists.
-    if matches!(cmd, "search" | "explore") {
+    if matches!(cmd, "search" | "explore" | "dead") {
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }

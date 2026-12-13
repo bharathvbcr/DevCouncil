@@ -1784,8 +1784,20 @@ struct CachedDeadAnalysis {
     /// All non-exempt dead rows, sorted identically to `Store::dead_symbols_page_in`
     /// (`confidence DESC, file_path ASC, symbol_name ASC, ordinal ASC`).
     non_exempt_rows: Vec<devmap_analyze::DeadSymbolReport>,
+    /// Symbol kinds (`SymbolKind::as_str`) each row in `non_exempt_rows`
+    /// names, matched as `Store::dead_page_filtered` matches `generation_nodes`
+    /// (`path::name`, the bare qualified name, or the name), for `kinds`.
+    non_exempt_kinds: Vec<Vec<&'static str>>,
     total_non_exempt: usize,
     excluded: devmap_analyze::model::ExcludedPopulation,
+    /// Every exempt row as `(file_path, language, exemption_reason)`, so a
+    /// path or language filter can regroup `excluded` as the store does.
+    exempt_rows: Vec<(String, String, Option<String>)>,
+    /// File path to language over the merged extractions.
+    language_by_path: HashMap<String, String>,
+    /// The unwired-file scan over the merged graph, computed by the same
+    /// `devmap_analyze::unwired_candidates` a cold build persists (#303).
+    unwired: Option<devmap_analyze::UnwiredScan>,
 }
 
 pub struct StackedStore {
@@ -3339,6 +3351,7 @@ impl StackedStore {
             .map(|ext| (ext.file_path.as_str(), ext.language.as_str()))
             .collect();
         let mut grouped_exempt: BTreeMap<(String, Option<String>), u64> = BTreeMap::new();
+        let mut exempt_rows: Vec<(String, String, Option<String>)> = Vec::new();
         let mut non_exempt_rows = Vec::new();
         for report in liveness.reports {
             if report.is_exempt {
@@ -3348,8 +3361,9 @@ impl StackedStore {
                     .unwrap_or("")
                     .to_string();
                 *grouped_exempt
-                    .entry((lang, report.exemption_reason))
+                    .entry((lang.clone(), report.exemption_reason.clone()))
                     .or_default() += 1;
+                exempt_rows.push((report.file_path, lang, report.exemption_reason));
             } else {
                 non_exempt_rows.push(report);
             }
@@ -3366,6 +3380,40 @@ impl StackedStore {
                 .then_with(|| a.symbol_name.cmp(&b.symbol_name))
         });
         let total_non_exempt = non_exempt_rows.len();
+        let symbols_by_path: HashMap<&str, &[devmap_extract::model::ExtractedSymbol]> = extractions
+            .iter()
+            .map(|ext| (ext.file_path.as_str(), ext.symbols.as_slice()))
+            .collect();
+        let non_exempt_kinds: Vec<Vec<&'static str>> = non_exempt_rows
+            .iter()
+            .map(|row: &devmap_analyze::DeadSymbolReport| {
+                let qualified = format!("{}::{}", row.file_path, row.symbol_name);
+                let mut kinds: Vec<&'static str> = symbols_by_path
+                    .get(row.file_path.as_str())
+                    .copied()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|sym| {
+                        sym.qualified_name == qualified
+                            || sym.qualified_name == row.symbol_name
+                            || sym.name == row.symbol_name
+                    })
+                    .map(|sym| sym.kind.as_str())
+                    .collect();
+                kinds.sort_unstable();
+                kinds.dedup();
+                kinds
+            })
+            .collect();
+        let language_by_path: HashMap<String, String> = lang_by_path
+            .iter()
+            .map(|(path, lang)| ((*path).to_string(), (*lang).to_string()))
+            .collect();
+        let unwired = Some(devmap_analyze::unwired_candidates(
+            &extractions,
+            &resolution.edges,
+        ));
+        cancel.check()?;
 
         let budget_gaps = resolution.budget_gaps();
         let budget_reason = (!budget_gaps.is_empty()).then(|| {
@@ -3415,8 +3463,12 @@ impl StackedStore {
             analysis,
             dead_clusters: Some(dead_clusters),
             non_exempt_rows,
+            non_exempt_kinds,
             total_non_exempt,
             excluded,
+            exempt_rows,
+            language_by_path,
+            unwired,
         });
         *guard = Some(Arc::clone(&built));
         Ok(Some(built))
@@ -3427,20 +3479,105 @@ impl StackedStore {
         limit: usize,
         cancel: &crate::cancel::Cancel,
     ) -> Result<Option<DeadPage>> {
+        self.dead_page_filtered(limit, None, cancel)
+    }
+
+    pub fn dead_page_filtered(
+        &self,
+        limit: usize,
+        filter: Option<&devmap_store::DeadFilter>,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<DeadPage>> {
         if !self.has_delta_changes() {
-            return Ok(self.base.dead_page(limit)?);
+            return Ok(self.base.dead_page_filtered(limit, filter)?);
+        }
+        if let Some(f) = filter {
+            devmap_store::checked_min_confidence(f.min_confidence)?;
         }
         let Some(cached) = self.recompute_dead_analysis(cancel)? else {
             return Ok(None);
         };
-        let rows = cached.non_exempt_rows.iter().take(limit).cloned().collect();
+        let Some(f) = filter.filter(|f| !f.is_empty()) else {
+            let rows = cached.non_exempt_rows.iter().take(limit).cloned().collect();
+            return Ok(Some(DeadPage {
+                generation: cached.generation,
+                analysis: cached.analysis.clone(),
+                dead_clusters: cached.dead_clusters.clone(),
+                unwired: cached.unwired.clone(),
+                rows,
+                total_non_exempt: cached.total_non_exempt,
+                excluded: cached.excluded.clone(),
+            }));
+        };
+        // The same filter `Store::dead_page_filtered` applies in SQL, applied
+        // to the merged-graph answer: path prefixes and languages narrow the
+        // rows, the exempt population and the file lists; kinds and
+        // `min_confidence` narrow the rows only.
+        let languages: Vec<String> = f.languages.iter().map(|l| l.to_lowercase()).collect();
+        let matches_file = |path: &str| {
+            let path_ok = f.paths.is_empty()
+                || f.paths.iter().any(|prefix| {
+                    path == prefix
+                        || (path.len() > prefix.len()
+                            && path.starts_with(prefix.as_str())
+                            && path.as_bytes()[prefix.len()] == b'/')
+                });
+            let lang_ok = languages.is_empty()
+                || cached
+                    .language_by_path
+                    .get(path)
+                    .is_some_and(|lang| languages.contains(&lang.to_lowercase()));
+            path_ok && lang_ok
+        };
+        let min_millis = devmap_extract::model::confidence_millis(f.min_confidence);
+        let matching: Vec<&devmap_analyze::DeadSymbolReport> = cached
+            .non_exempt_rows
+            .iter()
+            .zip(&cached.non_exempt_kinds)
+            .filter(|(row, kinds)| {
+                matches_file(&row.file_path)
+                    && (f.kinds.is_empty()
+                        || kinds
+                            .iter()
+                            .any(|kind| f.kinds.iter().any(|want| want == kind)))
+                    && (f.min_confidence <= 0.0
+                        || devmap_extract::model::confidence_millis(row.confidence) >= min_millis)
+            })
+            .map(|(row, _)| row)
+            .collect();
+        let total_non_exempt = matching.len();
+        let rows = matching.into_iter().take(limit).cloned().collect();
+        let mut grouped_exempt: BTreeMap<(String, Option<String>), u64> = BTreeMap::new();
+        for (path, lang, reason) in &cached.exempt_rows {
+            if matches_file(path) {
+                *grouped_exempt
+                    .entry((lang.clone(), reason.clone()))
+                    .or_default() += 1;
+            }
+        }
+        let excluded = devmap_analyze::model::ExcludedPopulation::from_grouped_rows(
+            grouped_exempt
+                .into_iter()
+                .map(|((lang, reason), count)| (lang, reason, count)),
+        );
+        let mut dead_clusters = cached.dead_clusters.clone();
+        let mut unwired = cached.unwired.clone();
+        if !f.paths.is_empty() || !f.languages.is_empty() {
+            if let Some(scan) = dead_clusters.as_mut() {
+                scan.unreachable_files.retain(|p| matches_file(p));
+            }
+            if let Some(scan) = unwired.as_mut() {
+                scan.paths.retain(|p| matches_file(p));
+            }
+        }
         Ok(Some(DeadPage {
             generation: cached.generation,
             analysis: cached.analysis.clone(),
-            dead_clusters: cached.dead_clusters.clone(),
+            dead_clusters,
+            unwired,
             rows,
-            total_non_exempt: cached.total_non_exempt,
-            excluded: cached.excluded.clone(),
+            total_non_exempt,
+            excluded,
         }))
     }
 
