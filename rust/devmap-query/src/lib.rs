@@ -38,6 +38,7 @@ pub mod model;
 pub mod overlay;
 mod page;
 pub mod params;
+pub mod path_norm;
 pub mod query_match;
 pub mod recovery;
 pub mod rung;

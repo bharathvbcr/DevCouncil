@@ -192,19 +192,20 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let query = &req.query;
+        let raw_query = &req.query;
+        let normalized_query = crate::path_norm::normalize_query_target(raw_query, None);
         let extraction = self
             .extractions
             .iter()
-            .find(|extraction| &extraction.file_path == query);
+            .find(|extraction| extraction.file_path == normalized_query);
         if let Some(extraction) = extraction {
             if matches!(extraction.parse_outcome, ParseOutcome::Failed { .. }) {
                 return unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: format!("{query} could not be parsed"),
+                    reason: format!("{raw_query} could not be parsed"),
                 });
             }
         }
-        let target = query.trim();
+        let target = normalized_query.as_str();
         // A file query reads every edge written in the file; a symbol query reads
         // the edges leaving the `(symbol, file)` nodes it names.
         let mut outbound_nodes: Option<BTreeSet<(String, String)>> = None;
@@ -218,9 +219,9 @@ impl<'a> QueryEngine<'a> {
                     });
                 (
                     file_edge_coverage_gap(&extraction.parse_outcome),
-                    BTreeSet::from([(query.clone(), query.clone())]),
+                    BTreeSet::from([(normalized_query.clone(), normalized_query.clone())]),
                     RadiusSide::FileCallees,
-                    shadowed_symbol_count(query, symbols),
+                    shadowed_symbol_count(&normalized_query, symbols),
                 )
             }
             None => {
@@ -259,10 +260,11 @@ impl<'a> QueryEngine<'a> {
                 }
                 if named.is_empty() {
                     let candidates = near_edge_symbol_candidates(&self.resolution.edges, target);
-                    let label = if target.is_empty() {
-                        query.as_str()
+                    // Refusals name what the caller asked for, not the normalized form.
+                    let label = if raw_query.trim().is_empty() {
+                        raw_query.as_str()
                     } else {
-                        target
+                        raw_query.trim()
                     };
                     return unavailable_response(ResolutionAvailability::Unavailable {
                         reason: symbol_not_indexed_reason(label, &candidates),
@@ -290,7 +292,7 @@ impl<'a> QueryEngine<'a> {
             devmap_analyze::combine_reasons(self.coverage_gap.clone(), file_sites),
         );
         let inbound_target = match &outbound_nodes {
-            None => InboundTarget::File(query),
+            None => InboundTarget::File(&normalized_query),
             Some(_) => InboundTarget::Symbols(&inbound_nodes),
         };
         let mut deps = Vec::new();
@@ -300,7 +302,7 @@ impl<'a> QueryEngine<'a> {
                 continue;
             }
             let outbound = match &outbound_nodes {
-                None => &edge.source_file == query,
+                None => edge.source_file == normalized_query,
                 Some(nodes) => {
                     nodes.contains(&(edge.source_symbol.clone(), edge.source_file.clone()))
                 }
@@ -320,7 +322,7 @@ impl<'a> QueryEngine<'a> {
         let outbound_before_rung = deps.len();
         deps.sort_by(dependency_order);
         if outbound_nodes.is_some() && deps.is_empty() {
-            if let Some(reason) = call_blind.refusal_when_empty(query) {
+            if let Some(reason) = call_blind.refusal_when_empty(raw_query) {
                 let mut response =
                     unavailable_response(ResolutionAvailability::Unavailable { reason });
                 response.walk_incomplete = coverage_gap;
@@ -329,7 +331,7 @@ impl<'a> QueryEngine<'a> {
         }
         // `dependencies` here takes no rung floor, so the cut never empties it.
         let note = dependency_note(&DependencyFacts {
-            query,
+            query: &normalized_query,
             outbound_before_rung,
             outbound_after_rung: deps.len(),
             inbound,
@@ -352,7 +354,8 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let target = req.query.trim();
+        let normalized_target = crate::path_norm::normalize_query_target(&req.query, None);
+        let target = normalized_target.as_str();
         let starts: BTreeSet<(String, String)> = self
             .resolution
             .edges
@@ -418,7 +421,8 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let target = req.query.trim();
+        let normalized_target = crate::path_norm::normalize_query_target(&req.query, None);
+        let target = normalized_target.as_str();
         let starts: BTreeSet<(String, String)> = self
             .resolution
             .edges
