@@ -926,6 +926,10 @@ pub struct Resolver {
     /// Composer manifests (`composer.json`), deepest directory first, carrying
     /// PSR-4 and PSR-0 namespace-prefix-to-directory mappings.
     composer_manifests: TrackedVec<devmap_extract::composer::ComposerManifest>,
+    /// Checked-in protocol and schema contract artifacts collected by
+    /// `devmap-extract` (`ProjectManifests::contracts`), materialized as
+    /// synthetic `contract:<repo-relative-path>` boundary nodes.
+    contracts: Vec<devmap_extract::ContractArtifact>,
     /// module name → every indexed file that constitutes it.
     swift_module_files: TrackedMap<String, BTreeSet<String>>,
     /// `(module, bare name)` → the **file-level** declarations of that name.
@@ -1236,6 +1240,7 @@ impl Resolver {
             jvm_members: Default::default(),
             field_initializers: TrackedMap::new(TableId::FieldInitializers),
             gradle_module_dirs: TrackedVec::new(TableId::GradleModuleDirs),
+            contracts: Vec::new(),
             composer_manifests: TrackedVec::new(TableId::ComposerManifests),
             swift_module_files: TrackedMap::new(TableId::SwiftModuleFiles),
             swift_module_symbols: TrackedMap::new(TableId::SwiftModuleSymbols),
@@ -1542,6 +1547,9 @@ fn hits_import_binding(
         .and_then(|bindings| bindings.get(member))
         .is_some_and(|(file, _)| file == target_file)
 }
+
+mod contracts;
+pub use contracts::{contract_node_id, CONTRACT_NODE_PREFIX};
 
 mod value_types;
 

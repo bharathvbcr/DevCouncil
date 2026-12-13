@@ -207,7 +207,12 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
         // A Swift `import Kit` lands on `module:Kit`. That names the module,
         // not every file in it: a sibling production never mentions is still
         // unwired, the same way a Python module imported only by its test is.
-        if edge.target_file.starts_with("module:") {
+        // A synthetic `contract:<path>` boundary node (#346) is not a file.
+        if edge.target_file.starts_with("module:")
+            || edge
+                .target_file
+                .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
             continue;
         }
         depended_on_by_production.insert(edge.target_file.as_str());

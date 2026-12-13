@@ -3374,6 +3374,10 @@ impl Resolver {
             }
         }
 
+        // Synthetic shared protocol/schema contract boundary nodes and
+        // deterministic source/test `DependsOn` edges.
+        self.emit_contract_edges(extractions, &mut edges);
+
         // A call written at a value nothing can run is not a call of it: a
         // template's `maxlength={MAX_QUERY_LENGTH}` and a `LIMIT()` both *use*
         // the constant, so the edge stays, as the reference it is, and the

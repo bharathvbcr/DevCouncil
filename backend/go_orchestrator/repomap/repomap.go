@@ -155,6 +155,7 @@ type graph struct {
 			// reason DistinctEdgeEndpointsWithoutNode is: a producer that
 			// predates them emits nothing, and that is not "no routes".
 			RouteNodes               *int              `json:"route_nodes"`
+			ContractNodes            *int              `json:"contract_nodes"`
 			DuplicateRouteIDsDropped *int              `json:"duplicate_route_ids_dropped"`
 			InventoryCappedFrom      *int              `json:"inventory_capped_from"`
 			Unavailable              map[string]string `json:"unavailable"`
@@ -215,6 +216,7 @@ type Provenance struct {
 	// check takes both out before it compares. Nil when the producer predates
 	// them.
 	RouteNodes               *int `json:"route_nodes,omitempty"`
+	ContractNodes            *int `json:"contract_nodes,omitempty"`
 	DuplicateRouteIDsDropped *int `json:"duplicate_route_ids_dropped,omitempty"`
 }
 
@@ -562,6 +564,10 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 	if n := rust.RouteNodes; n != nil {
 		v := *n
 		m.prov.RouteNodes = &v
+	}
+	if n := rust.ContractNodes; n != nil {
+		v := *n
+		m.prov.ContractNodes = &v
 	}
 	if n := rust.DuplicateRouteIDsDropped; n != nil {
 		v := *n
@@ -1147,16 +1153,19 @@ func (m *Map) DisagreementsWith(indexGeneration, indexNodes int) []string {
 	// with symbols: the artifact's nodes less its route nodes, against the
 	// index's symbols less the symbol ids the producer dropped. A producer
 	// that predates the route counts is compared as before.
-	routes, routeDrops := 0, 0
+	routes, contracts, routeDrops := 0, 0, 0
 	if m.prov.RouteNodes != nil {
 		routes = *m.prov.RouteNodes
+	}
+	if m.prov.ContractNodes != nil {
+		contracts = *m.prov.ContractNodes
 	}
 	if m.prov.DuplicateRouteIDsDropped != nil {
 		routeDrops = *m.prov.DuplicateRouteIDsDropped
 	}
 	symbolDrops := m.prov.DuplicateNodeIDsDropped - routeDrops
 	expected := indexNodes - symbolDrops
-	if got := m.prov.Nodes - routes; got != expected {
+	if got := m.prov.Nodes - routes - contracts; got != expected {
 		if routes > 0 {
 			out = append(out, fmt.Sprintf(
 				"the code graph holds %d symbol node(s) (%d nodes less %d route nodes) and "+
