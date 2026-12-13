@@ -25,12 +25,13 @@ type Dashboard struct {
 	// highlight jumps away from a keyboard user's own navigation every time
 	// the mouse moves.
 	hover int
-	// rows are the session rows as the last frame drew them, in session
-	// order. Hit-testing reads this record rather than recomputing the
-	// layout — two copies of the same arithmetic are how a click lands on
-	// the row beside the one under the pointer, and the recomputed copy is
-	// the one that goes stale.
+	// rows and top are the session rows as the last frame drew them, in session
+	// order starting at views[top]. Hit-testing reads this record rather than
+	// recomputing the layout — two copies of the same arithmetic are how a click
+	// lands on the row beside the one under the pointer, and the recomputed copy
+	// is the one that goes stale.
 	rows    []render.Rect
+	top     int
 	preview dashboardPreviewCache
 }
 
@@ -78,6 +79,7 @@ func (d *Dashboard) Select(i int) { d.sel = i }
 // dies with the membership and the next draw rebuilds it.
 func (d *Dashboard) Invalidate() {
 	d.rows = nil
+	d.top = 0
 	d.hover = 0
 	d.preview = dashboardPreviewCache{}
 }
@@ -116,7 +118,7 @@ func (d *Dashboard) HoverAt(x, y int) bool {
 func (d *Dashboard) HitTest(x, y int) int {
 	for i, r := range d.rows {
 		if r.Contains(x, y) {
-			return i
+			return d.top + i
 		}
 	}
 	return -1
@@ -139,6 +141,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 	// Nothing drawn means nothing hit-testable: the record must not outlive
 	// the frame it describes.
 	d.rows = d.rows[:0]
+	d.top = 0
 	if r.Empty() {
 		return
 	}
@@ -214,6 +217,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 	if d.sel >= visible {
 		top = d.sel - visible + 1
 	}
+	d.top = top
 	if top > 0 {
 		render.Styled(g.Ellipsis+" "+itoa(top)+" above", th.Subtle()).
 			DrawIn(b, render.Rect{X: body.X, Y: body.Y - 1, W: body.W, H: 1})

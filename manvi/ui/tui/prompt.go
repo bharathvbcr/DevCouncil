@@ -30,6 +30,9 @@ type undoSnapshot struct {
 type Prompt struct {
 	runes  []rune
 	cursor int
+	// top records the first visible wrapped row from the last Draw, so a pointer
+	// click maps to the visible row on screen rather than starting from row 0.
+	top int
 
 	// history is previous submissions, oldest first.
 	history []string
@@ -337,6 +340,9 @@ func (p *Prompt) SetValue(s string) {
 	p.saveUndo()
 	p.runes = []rune(s)
 	p.cursor = len(p.runes)
+	if len(p.runes) == 0 {
+		p.top = 0
+	}
 	p.forgetAbsentPastes(s)
 }
 
@@ -345,6 +351,7 @@ func (p *Prompt) Clear() {
 	p.saveUndo()
 	p.runes = p.runes[:0]
 	p.cursor = 0
+	p.top = 0
 	p.histIdx = len(p.history)
 	p.draft = ""
 	// A paste belongs to the text it was made into. Keeping it would expand
@@ -411,6 +418,9 @@ func (p *Prompt) Undo() bool {
 	}
 	if p.cursor > len(p.runes) {
 		p.cursor = len(p.runes)
+	}
+	if len(p.runes) == 0 {
+		p.top = 0
 	}
 	return true
 }
@@ -540,6 +550,7 @@ func (p *Prompt) IndexAt(width, row, col int) int {
 	if row < 0 || col < 0 {
 		return 0
 	}
+	row += p.top
 	r, c := 0, 0
 	for i := 0; i <= len(p.runes); i++ {
 		// The caret sits before rune i, at column c of row r.
@@ -565,6 +576,9 @@ func (p *Prompt) IndexAt(width, row, col int) int {
 			}
 			r++
 			c = 0
+			if r == row && c >= col {
+				return i
+			}
 		}
 		c += w
 	}
@@ -889,11 +903,13 @@ func (p *Prompt) Height(width, max int) int {
 // Draw paints the composer and returns where the caret belongs.
 func (p *Prompt) Draw(b *render.Buffer, r render.Rect, th Theme, focused bool) render.Rect {
 	if r.Empty() {
+		p.top = 0
 		return render.Rect{}
 	}
 	b.Fill(r, ' ', th.Base())
 
 	if len(p.runes) == 0 {
+		p.top = 0
 		st := th.Subtle()
 		b.SetStringClipped(r.X, r.Y, p.Placeholder, r.W, st)
 		return render.Rect{X: r.X, Y: r.Y, W: 1, H: 1}
@@ -905,6 +921,7 @@ func (p *Prompt) Draw(b *render.Buffer, r render.Rect, th Theme, focused bool) r
 	if curRow >= r.H {
 		top = curRow - r.H + 1
 	}
+	p.top = top
 	for i := 0; i < r.H && top+i < len(lines); i++ {
 		b.SetString(r.X, r.Y+i, lines[top+i], th.Base())
 	}
