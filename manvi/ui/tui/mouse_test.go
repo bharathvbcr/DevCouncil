@@ -31,8 +31,9 @@ func TestPaletteAnswersClicks(t *testing.T) {
 	drawAt(a, 100, 30)
 
 	// The rows are the host's commands in order; click the second.
-	row := a.overlay.listRect.Y + 1
-	a.Dispatch(ActionClick{X: a.overlay.listRect.X + 2, Y: row, Button: 1})
+	listRect := a.overlay.list.Rect()
+	row := listRect.Y + 1
+	a.Dispatch(ActionClick{X: listRect.X + 2, Y: row, Button: 1})
 	if a.overlay == nil {
 		t.Fatal("the first click accepted rather than moving the highlight")
 	}
@@ -42,7 +43,7 @@ func TestPaletteAnswersClicks(t *testing.T) {
 
 	// Second click on the highlighted row accepts it. /check takes a PATH, so
 	// accepting arms the composer rather than running it with no argument.
-	effects := a.Dispatch(ActionClick{X: a.overlay.listRect.X + 2, Y: row, Button: 1})
+	effects := a.Dispatch(ActionClick{X: listRect.X + 2, Y: row, Button: 1})
 	if a.overlay != nil {
 		t.Fatal("the confirming click left the palette open")
 	}
@@ -59,8 +60,9 @@ func TestPaletteAnswersClicks(t *testing.T) {
 	drawAt(a, 100, 30)
 	// One click, not two: row 0 is already the highlighted row, and a click on
 	// the row the highlight is already on is the accepting one.
-	first := a.overlay.listRect.Y
-	effects = a.Dispatch(ActionClick{X: a.overlay.listRect.X + 2, Y: first, Button: 1})
+	listRect = a.overlay.list.Rect()
+	first := listRect.Y
+	effects = a.Dispatch(ActionClick{X: listRect.X + 2, Y: first, Button: 1})
 	if len(effects) != 1 {
 		t.Fatalf("accepting /doctor produced %#v", effects)
 	}
@@ -93,11 +95,12 @@ func TestOverlayHoverFollowsThePointer(t *testing.T) {
 	key(a, "ctrl+p")
 	drawAt(a, 100, 30)
 
-	y := a.overlay.listRect.Y + 2
-	if !a.overlay.HoverAt(a.overlay.listRect.X+4, y) {
+	listRect := a.overlay.list.Rect()
+	y := listRect.Y + 2
+	if !a.overlay.HoverAt(listRect.X+4, y) {
 		t.Fatal("the first hover reported no change")
 	}
-	if a.overlay.HoverAt(a.overlay.listRect.X+6, y) {
+	if a.overlay.HoverAt(listRect.X+6, y) {
 		t.Fatal("a second hover on the same row reported a change — that is a repaint per motion event")
 	}
 	// The hover is not the selection: the keyboard's Enter still lands on the
