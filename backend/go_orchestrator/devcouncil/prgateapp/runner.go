@@ -440,7 +440,18 @@ func (r *CLIAutoFixRunner) RunAutoFix(ctx context.Context, req AutoFixRequest) (
 		return AutoFixResult{}, fmt.Errorf("autofix checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
 	}
 
-	for _, bin := range []string{r.ManviBin, r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
+	manviBin, err := resolvePinnedBinary(repoDir, r.ManviBin)
+	if err != nil {
+		return AutoFixResult{}, fmt.Errorf("invalid manvi binary: %w", err)
+	}
+	var devCouncilBin string
+	if strings.TrimSpace(r.DevCouncilBin) != "" {
+		devCouncilBin, err = resolvePinnedBinary(repoDir, r.DevCouncilBin)
+		if err != nil {
+			return AutoFixResult{}, fmt.Errorf("invalid devcouncil binary: %w", err)
+		}
+	}
+	for _, bin := range []string{r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
 		if bin == "" {
 			continue
 		}
@@ -459,7 +470,8 @@ func (r *CLIAutoFixRunner) RunAutoFix(ctx context.Context, req AutoFixRequest) (
 		"--branch", headRef,
 		"--result-out", resultOut,
 	}
-	cmd := exec.CommandContext(runCtx, r.ManviBin, manviArgs...)
+	// manviBin is operator-configured and verified outside the untrusted checkout by resolvePinnedBinary.
+	cmd := exec.CommandContext(runCtx, manviBin, manviArgs...) // nosemgrep: go.lang.security.audit.dangerous-exec-command
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = workDir
@@ -495,13 +507,16 @@ func (r *CLIAutoFixRunner) RunAutoFix(ctx context.Context, req AutoFixRequest) (
 	if err != nil {
 		return res, err
 	}
+	if !gitrev.IsSHA40(newHead) {
+		return res, fmt.Errorf("manvi autofix produced invalid HEAD SHA %q", newHead)
+	}
 	if newHead == req.HeadSHA {
 		return res, errors.New("manvi autofix did not produce a new commit")
 	}
 	res.FixCommitSHA = newHead
 
 	// Phase 3: Verify the resulting diff with read-only `devcouncil pr-gate` when configured.
-	if strings.TrimSpace(r.DevCouncilBin) != "" {
+	if devCouncilBin != "" {
 		jsonOut := filepath.Join(workDir, "autofix-verify.json")
 		verifyArgs := []string{
 			"pr-gate",
@@ -523,7 +538,8 @@ func (r *CLIAutoFixRunner) RunAutoFix(ctx context.Context, req AutoFixRequest) (
 		if r.DCRedactBin != "" {
 			verifyArgs = append(verifyArgs, "--dcredact", r.DCRedactBin)
 		}
-		cmd := exec.CommandContext(runCtx, r.DevCouncilBin, verifyArgs...)
+		// devCouncilBin is operator-configured and verified outside the untrusted checkout by resolvePinnedBinary.
+		cmd := exec.CommandContext(runCtx, devCouncilBin, verifyArgs...) // nosemgrep: go.lang.security.audit.dangerous-exec-command
 		proc.ConfigureGroup(cmd)
 		cmd.WaitDelay = subprocessWaitDelay
 		cmd.Dir = workDir
@@ -576,6 +592,32 @@ func allowlistedSubprocessEnv(homeDir, tmpDir string) []string {
 		}
 	}
 	return env
+}
+
+func resolvePinnedBinary(repoDir, bin string) (string, error) {
+	trimmed := strings.TrimSpace(bin)
+	if trimmed == "" {
+		return "", errors.New("binary path is empty")
+	}
+	resolved, err := exec.LookPath(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("resolve binary %q: %w", trimmed, err)
+	}
+	abs, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute binary path %q: %w", resolved, err)
+	}
+	if err := ensurePathOutside(repoDir, abs); err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("stat binary %q: %w", abs, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("refusing directory %q as executable binary", abs)
+	}
+	return abs, nil
 }
 
 func ensurePathOutside(root, candidate string) error {

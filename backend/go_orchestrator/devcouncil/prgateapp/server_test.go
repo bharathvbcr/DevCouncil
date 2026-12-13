@@ -15,6 +15,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -1147,5 +1149,42 @@ func TestServerAutoFixBudgetExhaustedSettlesAndPostsActionRequired(t *testing.T)
 	finals := gh.finalCheckRuns()
 	if len(finals) == 0 || finals[len(finals)-1].Conclusion != "action_required" {
 		t.Fatalf("expected action_required when spend ceiling reached, got %+v", finals)
+	}
+}
+
+func TestResolvePinnedBinaryRejectsUntrustedAndInvalidPaths(t *testing.T) {
+	workDir := t.TempDir()
+	repoDir := filepath.Join(workDir, "repo")
+	binDir := filepath.Join(workDir, "bin")
+	for _, d := range []string{repoDir, binDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	inRepoBin := filepath.Join(repoDir, "evil-bin")
+	if err := os.WriteFile(inRepoBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write in-repo bin: %v", err)
+	}
+	outsideBin := filepath.Join(binDir, "trusted-bin")
+	if err := os.WriteFile(outsideBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write outside bin: %v", err)
+	}
+
+	if _, err := resolvePinnedBinary(repoDir, ""); err == nil {
+		t.Fatal("expected empty binary path to fail")
+	}
+	if _, err := resolvePinnedBinary(repoDir, binDir); err == nil {
+		t.Fatal("expected directory path to fail")
+	}
+	if _, err := resolvePinnedBinary(repoDir, inRepoBin); err == nil {
+		t.Fatal("expected binary inside untrusted repo checkout to fail")
+	}
+	got, err := resolvePinnedBinary(repoDir, outsideBin)
+	if err != nil {
+		t.Fatalf("expected trusted outside binary to resolve, got error: %v", err)
+	}
+	if got != outsideBin {
+		t.Fatalf("resolved binary = %q, want %q", got, outsideBin)
 	}
 }
