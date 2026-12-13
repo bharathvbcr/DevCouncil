@@ -3,6 +3,8 @@ package dc
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 )
 
 // Requirement and AcceptanceCriterion are the half of DevCouncil's task model
@@ -110,6 +112,18 @@ type AcceptanceCriterion struct {
 	// would still be listed, still look checked, and quietly stop being
 	// something the work has to satisfy.
 	Required bool `json:"required"`
+	// TestTargets optionally names the test file paths or test IDs whose
+	// passing attestation proves this criterion.
+	TestTargets []string `json:"test_targets,omitempty"`
+}
+
+// Equal reports whether a and other represent the same acceptance criterion.
+func (a AcceptanceCriterion) Equal(other AcceptanceCriterion) bool {
+	return a.ID == other.ID &&
+		a.Description == other.Description &&
+		a.Method == other.Method &&
+		a.Required == other.Required &&
+		slices.Equal(a.TestTargets, other.TestTargets)
 }
 
 // acceptanceWire decodes with Required as a pointer so an absent key is
@@ -119,6 +133,7 @@ type acceptanceWire struct {
 	Description string             `json:"description"`
 	Method      VerificationMethod `json:"verification_method"`
 	Required    *bool              `json:"required"`
+	TestTargets []string           `json:"test_targets"`
 }
 
 func (a *AcceptanceCriterion) UnmarshalJSON(data []byte) error {
@@ -135,10 +150,22 @@ func (a *AcceptanceCriterion) UnmarshalJSON(data []byte) error {
 				"(want one of %v)",
 			w.ID, w.Method, VerificationMethods())
 	}
+	var targets []string
+	if len(w.TestTargets) > 0 {
+		targets = make([]string, 0, len(w.TestTargets))
+		for _, target := range w.TestTargets {
+			trimmed := strings.TrimSpace(target)
+			if trimmed == "" {
+				return fmt.Errorf("acceptance criterion %s has blank test_targets entry", w.ID)
+			}
+			targets = append(targets, trimmed)
+		}
+	}
 	a.ID = w.ID
 	a.Description = w.Description
 	a.Method = w.Method
 	a.Required = w.Required == nil || *w.Required
+	a.TestTargets = targets
 	return nil
 }
 

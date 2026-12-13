@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -236,6 +237,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	}
 	var commandGaps []Gap
 	var commandRecords []CommandRecord
+	var commandExecs []commandExecution
 	if sandboxInitErr != nil {
 		commandGaps = append(commandGaps, Gap{
 			ID:             StableGapID(taskID, "ORACLE-SANDBOX-UNAVAILABLE"),
@@ -248,7 +250,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 			Blocking:       true,
 		})
 	} else {
-		commandGaps, commandRecords = runVerificationCommands(taskID, commands, in.RunCommand)
+		commandGaps, commandRecords, commandExecs = runVerificationCommands(taskID, commands, in.RunCommand)
 	}
 	if oracleSnap != nil {
 		if oracleGaps := VerifyOracleSnapshot(taskID, in.Root, *oracleSnap); len(oracleGaps) > 0 {
@@ -275,17 +277,31 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	}
 
 	// Each claimed acceptance criterion, dispatched on its verification
-	// method. Commands count as passing only if at least one ran and none
-	// produced a gap: no commands is no evidence, not clean evidence.
+	// method. Automated criteria verify their mapped test_targets against a
+	// subject-bound Go test attestation captured from the executed commands
+	// (or supplied in Input.TestAttestation).
 	var claimed []string
 	if in.Task != nil {
 		claimed = in.Task.AcceptanceCriterionIDs
 	}
 	commandsPassed := len(commands) > 0 && len(commandGaps) == 0
-	criteriaGaps := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews)
-	gaps = append(gaps, criteriaGaps...)
+	att := in.TestAttestation
+	attErr := in.TestAttestationErr
+	externalAtt := att != nil || attErr != nil
+	if !externalAtt && len(commandExecs) > 0 {
+		att = captureCommandAttestation(in.HeadSHA, in.SubjectHash, commandExecs)
+	}
+	meta.TestAttestation = att
+	critResult := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews, criterionAttestationEvidence{
+		GateMode:        meta.GateMode,
+		Attestation:     att,
+		AttestationErr:  attErr,
+		ExpectedSubject: in.SubjectHash,
+		External:        externalAtt,
+	})
+	gaps = append(gaps, critResult.gaps...)
 	if modeEnforces(in.GateMode) {
-		for _, g := range criteriaGaps {
+		for _, g := range critResult.gaps {
 			if g.GapType == "coarse_acceptance_proof" {
 				meta.DegradedReasons = append(meta.DegradedReasons, "coarse_acceptance_proof: "+g.Description)
 			}
@@ -329,7 +345,11 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	gaps = appendLappiAdvisory(gaps, runLappi(ctx, in, taskID, gaps))
 
 	meta.CompilerActive = false
-	meta.VerificationMode = "coarse"
+	if critResult.automatedCount > 0 && critResult.mappedDischarged == critResult.automatedCount {
+		meta.VerificationMode = "mapped_attestation"
+	} else {
+		meta.VerificationMode = "coarse"
+	}
 	gaps = NormalizeGaps(gaps)
 	return gaps, meta
 }
@@ -356,9 +376,10 @@ type runMeta struct {
 	// blocking gap. A run with any is "degraded": never passed.
 	DegradedReasons []string
 	// Commands is what each verification command did, for the stored run.
-	Commands   []CommandRecord
-	StartedAt  time.Time
-	FinishedAt time.Time
+	Commands        []CommandRecord
+	TestAttestation *TestAttestation
+	StartedAt       time.Time
+	FinishedAt      time.Time
 }
 
 // gitStateGap reports that the git reads verification judges failed. Blocking
@@ -1209,10 +1230,26 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 	// llm_review criterion: naming the working tree stages it into a scratch
 	// index, which a task with nothing to review should not pay for.
 	var reviews ReviewEvidence
+	var subjectHash, headSHA string
 	if linkedErr == nil {
 		if ids := ReviewsNeeded(task.AcceptanceCriterionIDs, linked); len(ids) > 0 {
 			reviews = LoadReviewEvidence(ctx, root, client, taskID, ids)
 			reviews.Recheck = func() (string, error) { return WorkingTreeSubject(ctx, root) }
+			if reviews.SubjectErr == nil {
+				subjectHash = reviews.Subject
+			}
+		}
+		if gitErr == nil && root != "" && hasAutomatedCriteria(task.AcceptanceCriterionIDs, linked) {
+			if subjectHash == "" {
+				if s, sErr := WorkingTreeSubject(ctx, root); sErr == nil {
+					subjectHash = s
+				}
+			}
+			if gitSess, gErr := proc.NewGitSession(root); gErr == nil {
+				if h, hErr := gitrev.ResolveRevSession(ctx, gitSess, "HEAD"); hErr == nil {
+					headSHA = h
+				}
+			}
 		}
 	}
 	envPolicy := LoadEnvPolicy(root)
@@ -1236,6 +1273,8 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		Requirements:       linked,
 		RequirementsErr:    linkedErr,
 		Reviews:            reviews,
+		SubjectHash:        subjectHash,
+		HeadSHA:            headSHA,
 		Root:               root,
 		Task:               task,
 		Sandbox:            resolvedSandbox,

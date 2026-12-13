@@ -40,7 +40,7 @@ func runPRGate(args []string) int {
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
-                     [--coverage PATH] [--timeout 5m]
+                     [--coverage PATH] [--test-attestation PATH] [--timeout 5m]
 
 Exit codes:
   0   passed (or mode=off skipped)
@@ -51,30 +51,31 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
-		emitAnnotations bool
-		buildIndex      bool
-		coveragePath    string
-		timeout         time.Duration
-		llmReview       bool
-		bedrockRegion   string
-		bedrockModel    string
-		bedrockTier     string
-		budgetCapUSD    float64
-		budgetLedger    string
-		reviewRecordOut string
-		signingKeyID    string
+		baseFlag            string
+		headFlag            string
+		repoFlag            string
+		projectRootFlag     string
+		modeFlag            string
+		devmapFlag          string
+		dcverifyFlag        string
+		dcredactFlag        string
+		formatFlag          string
+		jsonOut             string
+		markdownOut         string
+		sarifOut            string
+		emitAnnotations     bool
+		buildIndex          bool
+		coveragePath        string
+		timeout             time.Duration
+		llmReview           bool
+		bedrockRegion       string
+		bedrockModel        string
+		bedrockTier         string
+		budgetCapUSD        float64
+		budgetLedger        string
+		reviewRecordOut     string
+		signingKeyID        string
+		testAttestationPath string
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -91,6 +92,7 @@ Exit codes:
 	fs.BoolVar(&emitAnnotations, "annotations", false, "also print GitHub workflow annotations")
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
+	fs.StringVar(&testAttestationPath, "test-attestation", "", "optional Go test attestation JSON path bound to --head")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 	fs.BoolVar(&llmReview, "llm-review", false, "opt-in multi-persona AWS Bedrock review (deterministic static checks only when false)")
 	fs.StringVar(&bedrockRegion, "bedrock-region", "", "AWS Bedrock region (defaults to AWS_REGION or us-east-1)")
@@ -331,17 +333,25 @@ Exit codes:
 		}
 	}
 
+	var attestation *verify.TestAttestation
+	var attestationErr error
+	if testAttestationPath != "" {
+		attestation, attestationErr = verify.LoadTestAttestation(testAttestationPath)
+	}
+
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:          mode,
-		BaseSHA:       baseFlag,
-		HeadSHA:       headSHA,
-		MergeBaseSHA:  mergeBaseSHA,
-		Range:         rangeRes,
-		Blast:         blast,
-		BlastErr:      blastErr,
-		Previews:      previews,
-		ShapeCheck:    shapeCheck,
-		ShapeCheckErr: shapeCheckErr,
+		Mode:           mode,
+		BaseSHA:        baseFlag,
+		HeadSHA:        headSHA,
+		MergeBaseSHA:   mergeBaseSHA,
+		Range:          rangeRes,
+		Blast:          blast,
+		BlastErr:       blastErr,
+		Previews:       previews,
+		ShapeCheck:     shapeCheck,
+		ShapeCheckErr:  shapeCheckErr,
+		Attestation:    attestation,
+		AttestationErr: attestationErr,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

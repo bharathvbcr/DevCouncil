@@ -342,7 +342,10 @@ func TestTrivialTrueCommandCannotDischargeTestCriteriaAndCoarseProofDegrades(t *
 		})
 	}
 
-	// Attested test runner discharges criterion, and enforce mode records coarse_acceptance_proof as degraded.
+	// An attested test runner passing is only a coarse, task-level proof. Since
+	// #286 enforce mode refuses coarse proofs for criteria without mapped
+	// test_targets (it used to discharge them and degrade the verdict), so the
+	// criterion blocks; outside enforce mode it is still discharged coarsely.
 	in := verify.Input{
 		Task: &store.Task{
 			ID:                     "TASK-COARSE",
@@ -368,18 +371,27 @@ func TestTrivialTrueCommandCannotDischargeTestCriteriaAndCoarseProofDegrades(t *
 	}
 	gaps, meta := verify.Run(context.Background(), in)
 	res := verify.ToMCP("TASK-COARSE", gaps, meta)
-	if res.Status != "degraded" || res.Passed {
-		t.Fatalf("expected degraded verdict for coarse_acceptance_proof in enforce mode, got status=%q passed=%v reasons=%v",
-			res.Status, res.Passed, res.DegradedReasons)
+	if res.Status != "blocked" || res.Passed {
+		t.Fatalf("expected blocked verdict for an unmapped criterion in enforce mode, got status=%q passed=%v gaps=%+v",
+			res.Status, res.Passed, gaps)
 	}
-	var sawCoarseReason bool
-	for _, r := range res.DegradedReasons {
-		if strings.Contains(r, "coarse_acceptance_proof") {
-			sawCoarseReason = true
-		}
+	unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+	if len(unproven) != 1 || !unproven[0].Blocking {
+		t.Fatalf("expected 1 blocking acceptance_criteria_unproven gap, got %+v", unproven)
 	}
-	if !sawCoarseReason {
-		t.Fatalf("expected coarse_acceptance_proof in DegradedReasons, got %v", res.DegradedReasons)
+	if n := len(gapsOfType(gaps, "coarse_acceptance_proof")); n != 0 {
+		t.Fatalf("enforce mode must not record a coarse pass for an unmapped criterion, got %d coarse gaps", n)
+	}
+
+	// Outside enforce mode the same attested runner still discharges the
+	// criterion coarsely, and the coarse_acceptance_proof gap names it.
+	in.GateMode = "warn"
+	gaps, _ = verify.Run(context.Background(), in)
+	if n := len(gapsOfType(gaps, "coarse_acceptance_proof")); n != 1 {
+		t.Fatalf("expected 1 coarse_acceptance_proof gap outside enforce mode, got %d: %+v", n, gaps)
+	}
+	if n := len(gapsOfType(gaps, "acceptance_criteria_unproven")); n != 0 {
+		t.Fatalf("attested runner outside enforce mode must discharge the criterion, got %+v", gaps)
 	}
 }
 

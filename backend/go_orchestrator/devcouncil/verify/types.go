@@ -264,6 +264,16 @@ type Input struct {
 	// Left zero by a caller whose task claims none; a claimed llm_review
 	// criterion with zero evidence blocks, it is never discharged.
 	Reviews ReviewEvidence
+	// SubjectHash is WorkingTreeSubject for the content under verification,
+	// used to bind captured or supplied test attestations.
+	SubjectHash string
+	// HeadSHA is the current HEAD commit SHA when available, recorded in
+	// captured test attestations.
+	HeadSHA string
+	// TestAttestation is an optional pre-captured Go test attestation. When nil
+	// and TestAttestationErr is nil, Run captures one from executed commands.
+	TestAttestation    *TestAttestation
+	TestAttestationErr error
 
 	// StubWaivers and StubSigners authorize inline `allow-stub` findings in
 	// enforce mode via out-of-band signed waivers (`.devcouncil/stub_waivers.json`
