@@ -279,7 +279,10 @@ func (r *CLIRunner) RunExtended(ctx context.Context, req RunRequest) (RunResult,
 		args = append(args, "--dcredact", dcRedactBin)
 	}
 
-	cmd := exec.CommandContext(runCtx, devCouncilBin, args...)
+	cmd, err := commandForPinnedBinary(runCtx, repoDir, devCouncilBin, args...)
+	if err != nil {
+		return RunResult{}, err
+	}
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = workDir
@@ -587,11 +590,10 @@ func runDevMapBlast(ctx context.Context, devmapBin, workDir, repoDir string, noA
 	if !gitrev.IsSHA40(baseSHA) {
 		return nil, errors.New("invalid base SHA for devmap blast")
 	}
-	resolvedBin, err := resolveBinaryOutside(repoDir, devmapBin)
+	cmd, err := commandForPinnedBinary(ctx, repoDir, devmapBin, "--root", repoDir, "--json", "blast", "--since="+baseSHA)
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, resolvedBin, "--root", repoDir, "--json", "blast", "--since="+baseSHA)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	if strings.TrimSpace(workDir) != "" {
@@ -646,6 +648,22 @@ func allowlistedSubprocessEnv(homeDir, tmpDir string) []string {
 		}
 	}
 	return env
+}
+
+// commandForPinnedBinary resolves candidate to a canonical absolute path
+// strictly outside repoDir and returns an *exec.Cmd bound to ctx without
+// performing a secondary PATH lookup.
+func commandForPinnedBinary(ctx context.Context, repoDir, candidate string, args ...string) (*exec.Cmd, error) {
+	resolvedAbsBin, err := resolveBinaryOutside(repoDir, candidate)
+	if err != nil {
+		return nil, err
+	}
+	// Construct a context-bound Cmd using a static placeholder so os/exec does
+	// not perform a secondary PATH lookup, then bind the validated absolute path.
+	cmd := exec.CommandContext(ctx, "./pinned", args...)
+	cmd.Path = resolvedAbsBin
+	cmd.Args[0] = resolvedAbsBin
+	return cmd, nil
 }
 
 func resolveOptionalBinaryOutside(repoDir, candidate string) (string, error) {
