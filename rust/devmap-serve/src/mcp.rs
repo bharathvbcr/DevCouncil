@@ -1615,7 +1615,8 @@ pub enum ToolSet {
 }
 
 /// The tools [`ToolSet::Core`] serves. Every one is in [`TOOL_NAMES`]; a test
-/// holds that.
+/// holds that. Bounded to 9 tools (navigation, status, and structural
+/// diagnostics) to respect the per-session prompt token budget.
 pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_status",
     "devmap_search",
@@ -1624,6 +1625,8 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_trace",
     "devmap_affected_tests",
+    "devmap_dead_symbols",
+    "devmap_clones",
 ];
 
 impl ToolSet {
