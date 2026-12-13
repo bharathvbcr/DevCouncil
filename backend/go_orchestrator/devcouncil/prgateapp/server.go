@@ -31,6 +31,8 @@ type ServerConfig struct {
 	WebhookSecret      string
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
+	UsageReporter      UsageReceiptReporter
+	RequestedMode      string
 	Runner             Runner
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
@@ -357,10 +359,20 @@ func (s *Server) processJob(job prGateJob) {
 	//   - Public repositories ALWAYS run free and never consult the relay.
 	//   - Private / internal repositories require server-side HMAC-authenticated
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
+	var envelope *ExecutionEnvelope
+	var agenticNotice string
 	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
+		var deniedCheck *CheckRunRequest
+		envelope, deniedCheck, agenticNotice = s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName)
+		if deniedCheck != nil {
 			publishFinal(*deniedCheck)
 			return
+		}
+	} else {
+		envelope = &ExecutionEnvelope{
+			StaticAllowed:  true,
+			AgenticAllowed: false,
+			AutofixAllowed: false,
 		}
 	}
 
@@ -386,18 +398,84 @@ func (s *Server) processJob(job prGateJob) {
 			HeadSHA:      ev.PullRequest.Head.SHA,
 			PullNumber:   prNum,
 			Private:      !ev.Repository.IsPublic(),
+			Envelope:     envelope,
 		})
+		s.submitUsageReceipt(ctx, ev, envelope, report, runErr)
 		if runErr != nil {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
 			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+			if agenticNotice != "" {
+				checkReq.Output.Summary = appendNoticeToSummary(checkReq.Output.Summary, agenticNotice)
+			}
 		}
 	}
 
 	publishFinal(checkReq)
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
+func (s *Server) usageReporter() UsageReceiptReporter {
+	if s.cfg.UsageReporter != nil {
+		return s.cfg.UsageReporter
+	}
+	if reporter, ok := s.cfg.Entitlements.(UsageReceiptReporter); ok {
+		return reporter
+	}
+	return nil
+}
+
+func (s *Server) submitUsageReceipt(ctx context.Context, ev PullRequestEvent, env *ExecutionEnvelope, report prgate.Report, runErr error) {
+	if env == nil || env.BudgetLeaseID == "" {
+		return
+	}
+	reporter := s.usageReporter()
+	if reporter == nil {
+		return
+	}
+	mode := ModeStaticOnly
+	if env.AutofixAllowed {
+		mode = ModeAgenticAutofix
+	} else if env.AgenticAllowed {
+		mode = ModeAgenticReview
+	}
+	receipt := UsageReceipt{
+		BudgetLeaseID:  env.BudgetLeaseID,
+		IdempotencyKey: env.BudgetLeaseID,
+		RepositoryID:   fmt.Sprintf("%d", ev.Repository.ID),
+		HeadSHA:        ev.PullRequest.Head.SHA,
+		Mode:           mode,
+		InferenceTier:  env.InferenceTier,
+		Status:         "completed",
+	}
+	if runErr != nil {
+		receipt.Status = "failed"
+	}
+	if report.Usage != nil {
+		receipt.InputTokens = report.Usage.InputTokens
+		receipt.OutputTokens = report.Usage.OutputTokens
+		if report.Usage.InferenceTier != "" {
+			receipt.InferenceTier = sanitizeInferenceTier(report.Usage.InferenceTier)
+		}
+		if report.Usage.Mode != "" {
+			receipt.Mode = sanitizeCode(report.Usage.Mode)
+		}
+	}
+	_ = reporter.ReportUsageReceipt(ctx, receipt)
+}
+
+func appendNoticeToSummary(summary, notice string) string {
+	combined := summary
+	if combined != "" {
+		combined += "\n\n---\n\n"
+	}
+	combined += notice
+	if len(combined) > MaxCheckRunSummaryBytes {
+		combined = combined[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
+	}
+	return combined
+}
+
+func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) (*ExecutionEnvelope, *CheckRunRequest, string) {
 	headSHA := ev.PullRequest.Head.SHA
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
@@ -410,9 +488,13 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 				Summary: "Private repository verification requires server-side entitlement verification via GitPulse Relay. Entitlement checking is not configured on this app instance; failing closed.",
 			},
 		}
-		return &req
+		return nil, &req, ""
 	}
 
+	requestedMode := sanitizeCode(s.cfg.RequestedMode)
+	if requestedMode == "" {
+		requestedMode = ModeStaticOnly
+	}
 	entReq := EntitlementRequest{
 		HeadSHA:              headSHA,
 		InstallationID:       ev.Installation.ID,
@@ -420,22 +502,48 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 		RepositoryName:       owner + "/" + repoName,
 		RepositoryOwnerID:    ev.Repository.Owner.ID,
 		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
+		RequestedMode:        requestedMode,
 	}
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
 	if err == nil && res.Allowed {
-		return nil
+		staticAllowed := res.StaticAllowed || (!res.AgenticAllowed && !res.AutofixAllowed)
+		agenticAllowed := res.AgenticAllowed && res.BudgetLeaseID != ""
+		autofixAllowed := res.AutofixAllowed && res.BudgetLeaseID != ""
+		env := &ExecutionEnvelope{
+			StaticAllowed:  staticAllowed,
+			AgenticAllowed: agenticAllowed,
+			AutofixAllowed: autofixAllowed,
+			BudgetLeaseID:  res.BudgetLeaseID,
+			MaxInputTokens: res.MaxInputTokens,
+			MaxCostCents:   res.MaxCostCents,
+			InferenceTier:  res.InferenceTier,
+		}
+		var notice string
+		if staticAllowed && (requestedMode == ModeAgenticReview || requestedMode == ModeAgenticAutofix) && !agenticAllowed {
+			notice = buildAgenticFallbackNotice(res)
+		}
+		if staticAllowed || agenticAllowed || autofixAllowed {
+			return env, nil, notice
+		}
 	}
 
 	conclusion := "failure"
 	title := "DevCouncil PR Gate: entitlement verification failed"
 	summary := "Private repository entitlement verification could not be completed; failing closed."
 
-	if err == nil && (res.QuotaLimited || res.TierRequired || res.ReasonCode == "pr_gate_quota_exceeded" || res.ReasonCode == "quota_exceeded" || res.ReasonCode == "feature_required" || res.ReasonCode == "account_not_found" || res.ReasonCode == "tier_required" || res.ReasonCode == "entitlement_denied") {
+	if err == nil && (res.ConsentRequired || res.AgenticCapReached || res.QuotaLimited || res.TierRequired || res.ReasonCode == "metered_compute_consent_required" || res.ReasonCode == "pr_gate_agentic_cap_reached" || res.ReasonCode == "pr_gate_quota_exceeded" || res.ReasonCode == "quota_exceeded" || res.ReasonCode == "feature_required" || res.ReasonCode == "account_not_found" || res.ReasonCode == "tier_required" || res.ReasonCode == "entitlement_denied") {
 		conclusion = "action_required"
-		if res.QuotaLimited || strings.Contains(res.ReasonCode, "quota") {
+		switch {
+		case res.ConsentRequired || res.ReasonCode == "metered_compute_consent_required":
+			title = "DevCouncil PR Gate: metered compute consent required"
+			summary = "Agentic PR Gate reviews and auto-fix commits require explicit opt-in metered compute consent in Waylode Settings. Deterministic static checks remain available under active Pro/Team subscriptions."
+		case res.AgenticCapReached || res.ReasonCode == "pr_gate_agentic_cap_reached":
+			title = "DevCouncil PR Gate: agentic budget cap reached"
+			summary = "This account's metered PR Gate agentic budget cap has been reached. Top up or raise your PR Gate agentic budget in Waylode Settings to resume agentic reviews or auto-fix commits."
+		case res.QuotaLimited || strings.Contains(res.ReasonCode, "quota"):
 			title = "DevCouncil PR Gate: private repository quota exceeded"
 			summary = "This private repository has exceeded its hosted DevCouncil PR Gate quota. Upgrade your GitPulse / DevCouncil subscription plan to resume private PR verification. Public repositories always run free."
-		} else {
+		default:
 			title = "DevCouncil PR Gate: paid subscription required for private repositories"
 			summary = "Hosted DevCouncil PR Gate requires an active Pro, Team, or Enterprise subscription for private and internal repositories. Public repositories always run 100% free."
 		}
@@ -455,7 +563,21 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 			Summary: summary,
 		},
 	}
-	return &req
+	return nil, &req, ""
+}
+
+func buildAgenticFallbackNotice(res EntitlementResult) string {
+	code := sanitizeCode(res.ReasonCode)
+	switch {
+	case res.ConsentRequired || code == "metered_compute_consent_required":
+		return "**Agentic PR Gate skipped (ran deterministic static checks only):** explicit metered compute consent is required in Waylode Settings (`metered_compute_consent_required`)."
+	case res.AgenticCapReached || code == "pr_gate_agentic_cap_reached":
+		return "**Agentic PR Gate skipped (ran deterministic static checks only):** your PR Gate agentic budget cap has been reached (`pr_gate_agentic_cap_reached`)."
+	case code != "":
+		return fmt.Sprintf("**Agentic PR Gate skipped (ran deterministic static checks only):** agentic capability was not authorized (`%s`).", code)
+	default:
+		return "**Agentic PR Gate skipped (ran deterministic static checks only):** base subscription covers deterministic DevMap blast-radius and Manvi static gates; enable metered agentic PR Gate in Waylode Settings for agentic reviews."
+	}
 }
 
 func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {

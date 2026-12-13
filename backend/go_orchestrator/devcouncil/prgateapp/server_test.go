@@ -778,3 +778,261 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 		t.Fatalf("unexpected check run exchange: created=%+v updated=%+v create=%+v update=%+v", created, updated, gotCreate, gotUpdate)
 	}
 }
+
+func TestRelayBudgetLeaseEnvelopeAndIdempotentUsageReceipt(t *testing.T) {
+	var mu sync.Mutex
+	var gotAuthReq EntitlementRequest
+	var receipts []UsageReceipt
+	var receiptIdempotencyKeys []string
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ := io.ReadAll(r.Body)
+		ts := r.Header.Get(HeaderAppTimestamp)
+		sig := r.Header.Get(HeaderAppSignature)
+		if !VerifyAppServiceSignature(testAppSecret, r.Method, r.URL.Path, ts, rawBody, sig) {
+			t.Errorf("relay HMAC verification failed for %s", r.URL.Path)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case DefaultEntitlementPath:
+			var req EntitlementRequest
+			if err := json.Unmarshal(rawBody, &req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotAuthReq = req
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{
+				"allowed": true,
+				"static_allowed": true,
+				"agentic_allowed": true,
+				"autofix_allowed": false,
+				"budget_lease_id": "lease_pr_001",
+				"max_input_tokens": 64000,
+				"max_cost_cents": 150,
+				"inference_tier": "flex",
+				"tier": "pro"
+			}`))
+		case DefaultUsageReceiptPath:
+			var receipt UsageReceipt
+			if err := json.Unmarshal(rawBody, &receipt); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			receipts = append(receipts, receipt)
+			receiptIdempotencyKeys = append(receiptIdempotencyKeys, r.Header.Get("Idempotency-Key"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"settled":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer relaySrv.Close()
+
+	entClient := &RelayEntitlementClient{
+		BaseURL:      relaySrv.URL,
+		ServiceToken: testAppSecret,
+	}
+
+	rep := passingReport()
+	rep.Usage = &prgate.RunUsage{
+		Mode:          ModeAgenticReview,
+		InputTokens:   18420,
+		OutputTokens:  2310,
+		InferenceTier: "flex",
+	}
+	runner := &fakeRunner{report: rep}
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Entitlements:  entClient,
+		RequestedMode: ModeAgenticReview,
+		Runner:        runner,
+	})
+	defer srv.Shutdown(context.Background())
+
+	body := makePRPayload(t, true, "private")
+	sig := ComputeWebhookSignature(testSecret, body)
+	rec := postWebhook(srv.Handler(), body, sig, "delivery-lease-1", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	waitIdle(t, srv)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotAuthReq.RequestedMode != ModeAgenticReview {
+		t.Fatalf("expected requested_mode %q, got %q", ModeAgenticReview, gotAuthReq.RequestedMode)
+	}
+	if len(runner.calls) != 1 || runner.calls[0].Envelope == nil {
+		t.Fatalf("expected runner to receive ExecutionEnvelope, got %+v", runner.calls)
+	}
+	env := runner.calls[0].Envelope
+	if !env.StaticAllowed || !env.AgenticAllowed || env.AutofixAllowed || env.BudgetLeaseID != "lease_pr_001" || env.MaxInputTokens != 64000 || env.MaxCostCents != 150 || env.InferenceTier != "flex" {
+		t.Fatalf("unexpected ExecutionEnvelope: %+v", env)
+	}
+	if len(receipts) != 1 {
+		t.Fatalf("expected 1 usage receipt, got %d", len(receipts))
+	}
+	gotReceipt := receipts[0]
+	if gotReceipt.BudgetLeaseID != "lease_pr_001" || gotReceipt.IdempotencyKey != "lease_pr_001" || receiptIdempotencyKeys[0] != "lease_pr_001" {
+		t.Fatalf("unexpected receipt lease/idempotency: receipt=%+v header=%q", gotReceipt, receiptIdempotencyKeys[0])
+	}
+	if gotReceipt.InputTokens != 18420 || gotReceipt.OutputTokens != 2310 || gotReceipt.InferenceTier != "flex" || gotReceipt.Status != "completed" {
+		t.Fatalf("unexpected usage receipt telemetry: %+v", gotReceipt)
+	}
+}
+
+func TestPrivatePRAgenticDeniedFallsBackToStaticOnlyAndReportsAction(t *testing.T) {
+	cases := []struct {
+		name       string
+		reasonCode string
+		payload    string
+	}{
+		{
+			name:       "consent_required_static_fallback",
+			reasonCode: "metered_compute_consent_required",
+			payload:    `{"allowed":true,"static_allowed":true,"agentic_allowed":false,"autofix_allowed":false,"code":"metered_compute_consent_required","consent_required":true,"tier":"pro"}`,
+		},
+		{
+			name:       "agentic_cap_reached_static_fallback",
+			reasonCode: "pr_gate_agentic_cap_reached",
+			payload:    `{"allowed":true,"static_allowed":true,"agentic_allowed":false,"autofix_allowed":false,"code":"pr_gate_agentic_cap_reached","agentic_cap_reached":true,"tier":"team"}`,
+		},
+		{
+			name:       "missing_lease_id_fails_closed_on_agentic",
+			reasonCode: "",
+			payload:    `{"allowed":true,"static_allowed":true,"agentic_allowed":true,"autofix_allowed":true,"budget_lease_id":"","tier":"pro"}`,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var receiptCount int
+			relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == DefaultUsageReceiptPath {
+					receiptCount++
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer relaySrv.Close()
+
+			entClient := &RelayEntitlementClient{
+				BaseURL:      relaySrv.URL,
+				ServiceToken: testAppSecret,
+			}
+			runner := &fakeRunner{report: passingReport()}
+			gh := &fakeGitHub{}
+			srv := NewServer(ServerConfig{
+				WebhookSecret: testSecret,
+				GitHub:        gh,
+				Entitlements:  entClient,
+				RequestedMode: ModeAgenticReview,
+				Runner:        runner,
+			})
+			defer srv.Shutdown(context.Background())
+
+			body := makePRPayload(t, true, "private")
+			sig := ComputeWebhookSignature(testSecret, body)
+			rec := postWebhook(srv.Handler(), body, sig, "delivery-fallback-"+string(rune('a'+i)), "pull_request")
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("expected 202, got %d", rec.Code)
+			}
+			waitIdle(t, srv)
+
+			if len(runner.calls) != 1 || runner.calls[0].Envelope == nil {
+				t.Fatalf("expected static fallback runner execution")
+			}
+			env := runner.calls[0].Envelope
+			if !env.StaticAllowed || env.AgenticAllowed || env.AutofixAllowed {
+				t.Fatalf("expected static-only envelope, got %+v", env)
+			}
+			if receiptCount != 0 {
+				t.Fatalf("static-only run without lease must emit 0 usage receipts, got %d", receiptCount)
+			}
+			finals := gh.finalCheckRuns()
+			if len(finals) != 1 || finals[0].Conclusion != "success" {
+				t.Fatalf("expected static check run success, got %+v", finals)
+			}
+			if !strings.Contains(finals[0].Output.Summary, "Agentic PR Gate skipped") {
+				t.Fatalf("expected agentic fallback notice in summary, got %q", finals[0].Output.Summary)
+			}
+			if tc.reasonCode != "" && !strings.Contains(finals[0].Output.Summary, tc.reasonCode) {
+				t.Fatalf("expected reason code %q in summary, got %q", tc.reasonCode, finals[0].Output.Summary)
+			}
+		})
+	}
+}
+
+func TestPrivatePRFullAgenticDenialPostsActionRequired(t *testing.T) {
+	for i, tc := range []struct {
+		name   string
+		status int
+		body   string
+		code   string
+	}{
+		{
+			name:   "consent_required_403",
+			status: http.StatusForbidden,
+			body:   `{"allowed":false,"error":"metered_compute_consent_required"}`,
+			code:   "metered_compute_consent_required",
+		},
+		{
+			name:   "agentic_cap_reached_402",
+			status: http.StatusPaymentRequired,
+			body:   `{"allowed":false,"error":"pr_gate_agentic_cap_reached"}`,
+			code:   "pr_gate_agentic_cap_reached",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer relaySrv.Close()
+
+			entClient := &RelayEntitlementClient{
+				BaseURL:      relaySrv.URL,
+				ServiceToken: testAppSecret,
+			}
+			runner := &fakeRunner{report: passingReport()}
+			gh := &fakeGitHub{}
+			srv := NewServer(ServerConfig{
+				WebhookSecret: testSecret,
+				GitHub:        gh,
+				Entitlements:  entClient,
+				RequestedMode: ModeAgenticReview,
+				Runner:        runner,
+			})
+			defer srv.Shutdown(context.Background())
+
+			body := makePRPayload(t, true, "private")
+			sig := ComputeWebhookSignature(testSecret, body)
+			rec := postWebhook(srv.Handler(), body, sig, "delivery-action-req-"+string(rune('a'+i)), "pull_request")
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("expected 202, got %d", rec.Code)
+			}
+			waitIdle(t, srv)
+
+			if len(runner.calls) != 0 {
+				t.Fatalf("expected runner NOT to execute on full denial")
+			}
+			finals := gh.finalCheckRuns()
+			if len(finals) != 1 || finals[0].Conclusion != "action_required" || !strings.Contains(finals[0].Output.Summary, tc.code) {
+				t.Fatalf("expected action_required with %q, got %+v", tc.code, finals)
+			}
+		})
+	}
+}

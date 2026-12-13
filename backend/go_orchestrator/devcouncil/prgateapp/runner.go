@@ -22,6 +22,18 @@ import (
 // the run alive (the group kill reaches it; this bounds the reap).
 const subprocessWaitDelay = 5 * time.Second
 
+// ExecutionEnvelope carries the relay-signed capability and budget-lease caps
+// enforced during a PR Gate run. DevCouncil holds zero pricing or balance state.
+type ExecutionEnvelope struct {
+	StaticAllowed  bool
+	AgenticAllowed bool
+	AutofixAllowed bool
+	BudgetLeaseID  string
+	MaxInputTokens int
+	MaxCostCents   int
+	InferenceTier  string
+}
+
 // RunRequest carries the validated PR parameters handed to a gate Runner.
 type RunRequest struct {
 	Owner        string
@@ -32,6 +44,7 @@ type RunRequest struct {
 	HeadSHA      string
 	PullNumber   int
 	Private      bool
+	Envelope     *ExecutionEnvelope
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -220,7 +233,27 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = workDir
-	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	cmdEnv := append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	if req.Envelope != nil {
+		cmdEnv = append(cmdEnv,
+			fmt.Sprintf("DEVCOUNCIL_PR_GATE_STATIC_ALLOWED=%t", req.Envelope.StaticAllowed),
+			fmt.Sprintf("DEVCOUNCIL_PR_GATE_AGENTIC_ALLOWED=%t", req.Envelope.AgenticAllowed),
+			fmt.Sprintf("DEVCOUNCIL_PR_GATE_AUTOFIX_ALLOWED=%t", req.Envelope.AutofixAllowed),
+		)
+		if req.Envelope.BudgetLeaseID != "" {
+			cmdEnv = append(cmdEnv, "DEVCOUNCIL_PR_GATE_BUDGET_LEASE_ID="+req.Envelope.BudgetLeaseID)
+		}
+		if req.Envelope.MaxInputTokens > 0 {
+			cmdEnv = append(cmdEnv, fmt.Sprintf("DEVCOUNCIL_PR_GATE_MAX_INPUT_TOKENS=%d", req.Envelope.MaxInputTokens))
+		}
+		if req.Envelope.MaxCostCents > 0 {
+			cmdEnv = append(cmdEnv, fmt.Sprintf("DEVCOUNCIL_PR_GATE_MAX_COST_CENTS=%d", req.Envelope.MaxCostCents))
+		}
+		if req.Envelope.InferenceTier != "" {
+			cmdEnv = append(cmdEnv, "DEVCOUNCIL_PR_GATE_INFERENCE_TIER="+req.Envelope.InferenceTier)
+		}
+	}
+	cmd.Env = cmdEnv
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

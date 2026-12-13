@@ -130,6 +130,15 @@ type SummaryCounts struct {
 	AffectedTests    int `json:"affected_tests"`
 }
 
+// RunUsage records non-billing token consumption telemetry emitted by a PR Gate
+// runner for relay usage-receipt settlement. Contains zero pricing or balance logic.
+type RunUsage struct {
+	Mode          string `json:"mode,omitempty"`
+	InputTokens   int    `json:"input_tokens,omitempty"`
+	OutputTokens  int    `json:"output_tokens,omitempty"`
+	InferenceTier string `json:"inference_tier,omitempty"`
+}
+
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.
 type Report struct {
 	Schema            string             `json:"schema"`
@@ -154,4 +163,5 @@ type Report struct {
 	Notices           []NoticeItem       `json:"notices"`
 	SensitivePaths    []string           `json:"sensitive_paths"`
 	DependencyPaths   []string           `json:"dependency_paths"`
+	Usage             *RunUsage          `json:"usage,omitempty"`
 }
