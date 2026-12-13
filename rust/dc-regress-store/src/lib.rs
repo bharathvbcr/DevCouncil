@@ -1434,13 +1434,20 @@ mod tests {
             );
 
             let blast_report = dc_regress::blast(&lane, &graph, &c1, &until, 3);
+            // Since #284 a synced delta file whose bytes match the blob at the
+            // worktree HEAD attributes cleanly, so c3's own edit makes
+            // lane_caller a seed of this range rather than only an impacted
+            // caller. Either way the blast must reach the delta symbol.
             assert!(
                 blast_report
-                    .impacted
+                    .seeds
                     .iter()
-                    .any(|s| s.qualified_name == "src/lane_caller.rs::lane_caller"),
-                "blast at worktree HEAD should include lane_caller: {:?}",
-                blast_report.impacted
+                    .any(|s| s.qualified_name == "src/lane_caller.rs::lane_caller")
+                    || blast_report
+                        .impacted
+                        .iter()
+                        .any(|s| s.qualified_name == "src/lane_caller.rs::lane_caller"),
+                "blast at worktree HEAD should reach lane_caller: {blast_report:?}"
             );
 
             drop(graph);

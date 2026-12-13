@@ -494,7 +494,7 @@ fn an_unreadable_change_is_not_rendered_as_a_change_that_touched_nothing() {
 }
 
 #[test]
-fn stacked_worktree_blast_and_suspects_work_while_route_commands_fail_closed() {
+fn stacked_worktree_blast_suspects_and_route_commands_work() {
     let (donor, base) = setup("stacked-cli", CHANGED);
     let lane = temp_root("stacked-cli-lane");
     let _ = std::fs::remove_dir_all(&lane);
@@ -521,12 +521,19 @@ fn stacked_worktree_blast_and_suspects_work_while_route_commands_fail_closed() {
     let (ok, out, err) = devmap(&lane, &["seed", "--sync-delta"]);
     assert!(ok, "seed --sync-delta failed: {out}{err}");
 
-    // CLI blast succeeds on stacked worktree and includes the delta caller.
+    // CLI blast succeeds on stacked worktree and reaches the delta caller.
+    // Since #284 a synced delta file whose bytes match the worktree HEAD blob
+    // attributes cleanly, so the committed lane_caller is a seed of this range
+    // (it is the change) rather than only an impacted caller.
     let blast = blast_json(&lane, &["--since", &base]);
     let impacted = names(&blast, "impacted", "qualified_name");
+    let seeds = names(&blast, "seeds", "qualified_name");
     assert!(
-        impacted.iter().any(|s| s.ends_with("::lane_caller")),
-        "stacked CLI blast must include delta caller: {impacted:?}\n{blast:#}"
+        seeds
+            .iter()
+            .chain(impacted.iter())
+            .any(|s| s.ends_with("::lane_caller")),
+        "stacked CLI blast must reach delta caller: seeds={seeds:?} impacted={impacted:?}\n{blast:#}"
     );
 
     // CLI suspects succeeds on stacked worktree for the delta caller.
@@ -559,7 +566,9 @@ fn stacked_worktree_blast_and_suspects_work_while_route_commands_fail_closed() {
         "unsynced stacked CLI blast text must print warning: {text}"
     );
 
-    // Route commands continue to fail closed on stacked worktrees with `devmap build` guidance.
+    // Route commands failed closed on stacked worktrees when #282 landed;
+    // #284 builds the lane's route view from the base merged with its delta,
+    // so the pin now is that each answers from the lane.
     for cmd in [
         vec!["routes"],
         vec!["api-impact", "/api/items"],
@@ -567,13 +576,8 @@ fn stacked_worktree_blast_and_suspects_work_while_route_commands_fail_closed() {
     ] {
         let (ok, out, err) = devmap(&lane, &cmd);
         assert!(
-            !ok,
-            "CLI `{cmd:?}` must fail closed on stacked worktree; stdout={out} stderr={err}"
-        );
-        let combined = format!("{out}{err}");
-        assert!(
-            combined.contains("devmap build"),
-            "CLI `{cmd:?}` error must tell user to run `devmap build`: {combined}"
+            ok,
+            "CLI `{cmd:?}` must answer on a stacked worktree; stdout={out} stderr={err}"
         );
     }
 }
