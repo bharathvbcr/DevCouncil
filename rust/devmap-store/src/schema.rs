@@ -1777,7 +1777,45 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// v31: persist normalized package boundaries, member path prefixes, and
+/// declared inter-package dependencies per generation.
+pub const MIGRATION_V30_TO_V31: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_packages (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    ecosystem     TEXT NOT NULL,
+    root_dir      TEXT NOT NULL,
+    manifest_path TEXT NOT NULL,
+    is_root       INTEGER NOT NULL CHECK (is_root IN (0, 1)),
+    PRIMARY KEY (generation_id, package_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_members (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    member_prefix TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, member_prefix)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_deps (
+    generation_id     INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id        TEXT NOT NULL,
+    target_name       TEXT NOT NULL,
+    target_package_id TEXT,
+    dep_kind          TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, target_name, dep_kind)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_packages_root
+    ON generation_packages(generation_id, root_dir);
+CREATE INDEX IF NOT EXISTS idx_generation_package_members_prefix
+    ON generation_package_members(generation_id, member_prefix);
+CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
+    ON generation_package_deps(generation_id, target_package_id);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 31;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1809,13 +1847,14 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 30;
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 31;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] =
+    &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30), (31, 31)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +1933,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 adds generation-scoped package boundary tables.
+    MIGRATION_V30_TO_V31,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
-use devmap_analyze::analyze_with_discovery;
 use devmap_extract::{
     collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
     DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
@@ -1714,6 +1713,8 @@ impl Daemon {
         // `CACHEDIR.TAG` is charged as a refusal of its directory, as discovery
         // charges it, so it costs the inventory a row and not the drain.
         let manifests = collect_project_manifests(&self.root)?;
+        let package_manifests =
+            devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
         // A moved HEAD used to force a full re-extraction because carry-forward
         // would mix two checkouts. That is required when the tree actually
         // changed — a checkout the watcher missed is exactly B5 — and wasted
@@ -1805,6 +1806,8 @@ impl Daemon {
                             && excluded == self.store.latest_excluded_by_policy()?
                             && self.store.latest_policy_rule_set()?.as_deref()
                                 == Some(policy_rule_set.as_str())
+                            && self.store.latest_package_manifests()?.fingerprint
+                                == package_manifests.fingerprint
                         {
                             self.store.restamp_latest_head(&head.sha)?;
                             self.store.clear_claimed_pending_paths(&succeeded)?;
@@ -1886,6 +1889,8 @@ impl Daemon {
             if batch_hashes == stored_hashes
                 && inventory == self.store.latest_discovery_inventory()?
                 && excluded_matches
+                && self.store.latest_package_manifests()?.fingerprint
+                    == package_manifests.fingerprint
             {
                 self.store.restamp_latest_head(&head.sha)?;
                 self.store.clear_claimed_pending_paths(&succeeded)?;
@@ -1903,7 +1908,12 @@ impl Daemon {
             extractions.iter().map(|ext| ext.file_path.as_str()),
         ));
         let resolution = resolver.resolve_all(&extractions)?;
-        let mut analysis = analyze_with_discovery(&extractions, &resolution, discovery);
+        let mut analysis = devmap_analyze::analyze_with_packages(
+            &extractions,
+            &resolution,
+            discovery,
+            Some(&package_manifests),
+        );
         // What `devmap build` records about its own resolver run, recorded the
         // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
         // same old payloads.
@@ -1955,6 +1965,7 @@ impl Daemon {
                 // discovery even when it did not re-walk it.
                 discovery_refusals: Some(inventory.refusals),
                 over_limit: Some(inventory.over_limit),
+                package_manifests: Some(package_manifests),
                 // The daemon is the most frequent writer there is, and the
                 // scoping exists for exactly its shape: an edit batch that
                 // changes a handful of files — or a moved HEAD whose scan found

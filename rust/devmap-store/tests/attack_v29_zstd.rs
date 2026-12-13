@@ -123,7 +123,10 @@ fn reduce_to_v28(db: &Path) {
         .unwrap();
     }
     conn.execute_batch(
-        "ALTER TABLE generations DROP COLUMN policy_rule_set;
+        "DROP TABLE generation_package_deps;
+         DROP TABLE generation_package_members;
+         DROP TABLE generation_packages;
+         ALTER TABLE generations DROP COLUMN policy_rule_set;
          ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;
          UPDATE reader_compat SET min_reader_schema = 28;
          PRAGMA user_version = 28;",

@@ -13,6 +13,12 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v31's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V31_TO_V30: &str = "DROP TABLE generation_package_deps;
+DROP TABLE generation_package_members;
+DROP TABLE generation_packages;";
+
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 

@@ -451,6 +451,8 @@ fn test_unresolved_call_reconciliation_across_batches() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -623,6 +625,8 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -651,6 +655,8 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -678,6 +684,8 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -705,6 +713,8 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -733,6 +743,8 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -761,6 +773,8 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -794,6 +808,8 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -839,6 +855,8 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -885,6 +903,8 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -997,6 +1017,8 @@ fn test_fts5_multifile_carry_forward_and_deletion() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -1098,6 +1120,8 @@ fn test_unresolved_statement_cache_churn_across_sizes() {
                         repo_root: None,
                         discovery_refusals: None,
                         over_limit: None,
+
+                        package_manifests: None,
                         verify_every_row: false,
                     },
                 )
@@ -1181,6 +1205,8 @@ fn test_parse_failure_fallback_when_prev_history_missing() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -1326,6 +1352,8 @@ fn test_parse_failure_30_generation_fuzz_oracle() {
                     repo_root: None,
                     discovery_refusals: None,
                     over_limit: None,
+
+                    package_manifests: None,
                     verify_every_row: false,
                 },
             )

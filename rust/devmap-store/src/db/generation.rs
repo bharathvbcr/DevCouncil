@@ -2642,6 +2642,112 @@ generation {latest}; run `devmap status` to re-verify",
         Ok(stamp)
     }
 
+    /// The latest generation's persisted package boundaries, member prefixes,
+    /// and declared inter-package dependencies.
+    pub fn latest_package_manifests(&self) -> Result<devmap_extract::PackageManifestSet> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(devmap_extract::PackageManifestSet::from_packages(Vec::new()));
+        };
+        let result = Self::read_package_manifests(&snapshot, generation);
+        drop(snapshot);
+        result
+    }
+
+    /// The persisted package boundaries for a specific generation.
+    pub fn package_manifests_for_generation(
+        &self,
+        generation_id: u32,
+    ) -> Result<devmap_extract::PackageManifestSet> {
+        let conn = lock_conn(&self.conn)?;
+        Self::read_package_manifests(&conn, generation_id)
+    }
+
+    fn read_package_manifests(
+        conn: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<devmap_extract::PackageManifestSet> {
+        let mut members_by_pkg: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT package_id, member_prefix
+                 FROM generation_package_members
+                 WHERE generation_id = ?1
+                 ORDER BY package_id ASC, member_prefix ASC",
+            )?;
+            let rows = stmt.query_map(params![generation], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (package_id, prefix) = row?;
+                members_by_pkg.entry(package_id).or_default().push(prefix);
+            }
+        }
+
+        let mut deps_by_pkg: std::collections::BTreeMap<
+            String,
+            Vec<devmap_extract::PackageDependency>,
+        > = std::collections::BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT package_id, target_name, target_package_id, dep_kind
+                 FROM generation_package_deps
+                 WHERE generation_id = ?1
+                 ORDER BY package_id ASC, target_name ASC, dep_kind ASC",
+            )?;
+            let rows = stmt.query_map(params![generation], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    devmap_extract::PackageDependency {
+                        target_name: row.get(1)?,
+                        target_package_id: row.get(2)?,
+                        kind: row.get(3)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (package_id, dep) = row?;
+                deps_by_pkg.entry(package_id).or_default().push(dep);
+            }
+        }
+
+        let mut packages = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT package_id, name, ecosystem, root_dir, manifest_path, is_root
+                 FROM generation_packages
+                 WHERE generation_id = ?1
+                 ORDER BY root_dir ASC, ecosystem ASC, package_id ASC",
+            )?;
+            let rows = stmt.query_map(params![generation], |row| {
+                let package_id: String = row.get(0)?;
+                let is_root: i32 = row.get(5)?;
+                Ok(devmap_extract::PackageBoundary {
+                    package_id,
+                    name: row.get(1)?,
+                    ecosystem: row.get(2)?,
+                    root_dir: row.get(3)?,
+                    manifest_path: row.get(4)?,
+                    is_root: is_root != 0,
+                    member_prefixes: Vec::new(),
+                    dependencies: Vec::new(),
+                })
+            })?;
+            for row in rows {
+                let mut pkg = row?;
+                if let Some(members) = members_by_pkg.remove(&pkg.package_id) {
+                    pkg.member_prefixes = members;
+                }
+                if let Some(deps) = deps_by_pkg.remove(&pkg.package_id) {
+                    pkg.dependencies = deps;
+                }
+                packages.push(pkg);
+            }
+        }
+        Ok(devmap_extract::PackageManifestSet::from_packages(packages))
+    }
+
     /// The partial-parse rows of the latest generation whose reason contains
     /// `containing`, by path: at most `limit` of them, and the true count.
     ///

@@ -95,6 +95,30 @@ pub fn generate_manifest_with_edges_and_inventory_cap(
     repo_root: Option<&Path>,
     inventory_capped_from: Option<usize>,
 ) -> (Manifest, String) {
+    generate_manifest_with_edges_and_packages(
+        extractions,
+        analysis,
+        freshness,
+        edges,
+        repo_root,
+        inventory_capped_from,
+        None,
+    )
+}
+
+/// Like [`generate_manifest_with_edges_and_inventory_cap`], using persisted
+/// [`devmap_extract::PackageManifestSet`] boundaries to anchor subsystem areas,
+/// file ownership, and inter-subsystem coupling while falling back cleanly to
+/// directory-based grouping for unowned files.
+pub fn generate_manifest_with_edges_and_packages(
+    extractions: &[Extraction],
+    analysis: &AnalysisSummary,
+    freshness: FreshnessInfo,
+    edges: &[ResolvedEdge],
+    repo_root: Option<&Path>,
+    inventory_capped_from: Option<usize>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> (Manifest, String) {
     let (lean, _) = generate_manifest(extractions, analysis, freshness.clone());
     let inventory = match repo_root {
         Some(root) => crate::inventory::scan(root),
@@ -112,6 +136,7 @@ pub fn generate_manifest_with_edges_and_inventory_cap(
         edges,
         &inventory,
         inventory_capped_from,
+        packages,
     );
     (lean, json)
 }
@@ -260,6 +285,7 @@ fn confidence_histogram<'a>(
     counts
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consumer_manifest_json(
     extractions: &[Extraction],
     analysis: &AnalysisSummary,
@@ -268,6 +294,7 @@ fn consumer_manifest_json(
     edges: &[ResolvedEdge],
     inventory: &crate::inventory::RepoInventory,
     inventory_capped_from: Option<usize>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> String {
     let mut languages: BTreeSet<String> = BTreeSet::new();
     // Frameworks, from the routes that prove them.
@@ -285,6 +312,17 @@ fn consumer_manifest_json(
     // two renderings of one generation (R4).
     let mut frameworks: BTreeSet<String> = BTreeSet::new();
     let mut files = Vec::new();
+    let community_roots: Vec<String> = {
+        let mut roots: BTreeSet<String> = BTreeSet::new();
+        for comm in &analysis.communities {
+            if let Some(root) = comm.package_root.as_deref().filter(|r| !r.is_empty()) {
+                roots.insert(root.to_string());
+            }
+        }
+        let mut list: Vec<String> = roots.into_iter().collect();
+        list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        list
+    };
     for ext in extractions {
         let lang = if ext.language == "c" {
             devmap_extract::model::code_language_of(&ext.language, &ext.engine)
@@ -299,6 +337,7 @@ fn consumer_manifest_json(
                 frameworks.insert(route.framework.clone());
             }
         }
+        let area = file_owner_area(&ext.file_path, packages, &community_roots);
         // No `summary` key. It was emitted as a constant `""` on every one of
         // these entries — 1,306 of them on this repository — and nothing reads
         // it: not the Python consumers, not the agent guides, not the visualizer
@@ -307,7 +346,7 @@ fn consumer_manifest_json(
         // bytes in a file agents are told to open, and nothing else.
         files.push(json!({
             "path": ext.file_path,
-            "area": file_area(&ext.file_path),
+            "area": area,
             "kind": file_kind(&ext.file_path, lang),
             "language": lang,
         }));
@@ -368,32 +407,68 @@ fn consumer_manifest_json(
         .iter()
         .map(|ext| ext.file_path.as_str())
         .collect();
+    let mut sorted_comms: Vec<&CommunityReport> = analysis.communities.iter().collect();
+    sorted_comms.sort_by(|a, b| {
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| a.members.cmp(&b.members))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let comm_by_first_member: BTreeMap<(&str, &str), &CommunityReport> = sorted_comms
+        .into_iter()
+        .filter_map(|comm| {
+            comm.members
+                .first()
+                .map(|first| ((comm.name.as_str(), first.as_str()), comm))
+        })
+        .collect();
+
     let mut seen_areas: BTreeSet<String> = BTreeSet::new();
-    let kept: Vec<(&SubsystemEntry, String)> = lean
+    let kept: Vec<(&SubsystemEntry, String, Option<&CommunityReport>)> = lean
         .subsystems
         .iter()
         .filter_map(|entry| {
-            let area = file_area(&entry.path);
+            let comm = comm_by_first_member
+                .get(&(entry.name.as_str(), entry.path.as_str()))
+                .copied();
+            let area = comm
+                .and_then(|c| c.package_root.as_deref())
+                .filter(|root| !root.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    packages
+                        .and_then(|pkgs| pkgs.owner_of(&entry.path))
+                        .filter(|pkg| !pkg.root_dir.is_empty())
+                        .map(|pkg| pkg.root_dir.clone())
+                })
+                .unwrap_or_else(|| file_area(&entry.path));
             if area == "." || !seen_areas.insert(area.clone()) {
                 return None;
             }
             let prefix = format!("{area}/");
-            if !file_paths.iter().any(|path| path.starts_with(&prefix)) {
+            let has_files = file_paths.iter().any(|path| {
+                path.starts_with(&prefix)
+                    || packages
+                        .and_then(|pkgs| pkgs.owner_of(path))
+                        .is_some_and(|pkg| pkg.root_dir == area)
+            });
+            if !has_files {
                 return None;
             }
-            Some((entry, area))
+            Some((entry, area, comm))
         })
         .collect();
     // The areas a consumer can resolve a path to, longest first — the order
     // `subsystem_map.area_for_path` matches in, so adjacency is computed in the
     // vocabulary the lookup will use rather than in a second one beside it.
-    let mut lookup_areas: Vec<String> = kept.iter().map(|(_, area)| area.clone()).collect();
+    let mut lookup_areas: Vec<String> = kept.iter().map(|(_, area, _)| area.clone()).collect();
     lookup_areas.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     let AreaCoupling {
         adjacency,
         handoffs,
         unresolved_endpoints,
-    } = area_adjacency(&lookup_areas, &file_paths, edges);
+    } = area_adjacency(&lookup_areas, &file_paths, edges, packages);
     let mut neighbors_shown = 0usize;
     let mut neighbors_total = 0usize;
     let mut handoff_paths_shown = 0usize;
@@ -415,7 +490,7 @@ fn consumer_manifest_json(
         .collect();
     let subsystems: Vec<Value> = kept
         .iter()
-        .map(|(entry, area)| {
+        .map(|(entry, area, comm)| {
             let coupled = adjacency.get(area);
             let total = coupled.map_or(0, BTreeMap::len);
             // Ranked by how many coupling edges run between the two areas, then
@@ -456,16 +531,15 @@ fn consumer_manifest_json(
             // The subsystem's own files, in the map's sorted order so the
             // buckets are deterministic (R4). `kept` guarantees at least one,
             // so every subsystem gets a non-empty answer.
-            let prefix = format!("{area}/");
             let area_files: Vec<&str> = file_paths
                 .iter()
                 .copied()
-                .filter(|path| path.starts_with(&prefix))
+                .filter(|path| resolved_area_with_packages(path, &lookup_areas, packages) == *area)
                 .collect();
             let (buckets, bucket_counts) = role_buckets(&area_files, &lowered_paths);
             role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
             role_files_total += bucket_counts.values().sum::<usize>();
-            json!({
+            let mut obj = json!({
                 "area": area,
                 "summary": subsystem_summary(area, &area_files, &bucket_counts, extractions),
                 "entry_points": entry.entry_points,
@@ -478,7 +552,53 @@ fn consumer_manifest_json(
                 // subsystem has four tests" to every consumer that does not
                 // know about the cap.
                 "role_file_counts": bucket_counts,
-            })
+            });
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(pkg) = packages.and_then(|pkgs| pkgs.package_by_root(area)) {
+                    let internal_deps: Vec<&str> = pkg
+                        .dependencies
+                        .iter()
+                        .filter_map(|dep| {
+                            dep.target_package_id
+                                .as_deref()
+                                .and_then(|id| packages.and_then(|p| p.package_by_id(id)))
+                                .filter(|target| !target.root_dir.is_empty())
+                                .map(|target| target.root_dir.as_str())
+                        })
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    map.insert(
+                        "package".to_string(),
+                        json!({
+                            "package_id": pkg.package_id,
+                            "name": pkg.name,
+                            "ecosystem": pkg.ecosystem,
+                            "manifest_path": pkg.manifest_path,
+                            "internal_dependencies": internal_deps,
+                        }),
+                    );
+                }
+                if let Some(c) = comm {
+                    if !c.sub_clusters.is_empty() {
+                        let nested: Vec<Value> = c
+                            .sub_clusters
+                            .iter()
+                            .map(|sub| {
+                                json!({
+                                    "name": sub.name,
+                                    "area": sub.area,
+                                    "file_count": sub.members.len(),
+                                    "cohesion_score": sub.cohesion_score,
+                                    "sample_files": sub.members.iter().take(4).collect::<Vec<_>>(),
+                                })
+                            })
+                            .collect();
+                        map.insert("sub_clusters".to_string(), Value::Array(nested));
+                    }
+                }
+            }
+            obj
         })
         .collect();
     // Two independent narrowings, reported as two numbers. `SUBSYSTEM_CAP` cuts
@@ -1386,6 +1506,7 @@ fn area_adjacency<'edges>(
     lookup_areas: &[String],
     file_paths: &BTreeSet<&str>,
     edges: &'edges [ResolvedEdge],
+    packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> AreaCoupling<'edges> {
     // Not every endpoint is a file. The resolver emits a synthetic node for
     // each Go package (`package:<dir>/<pkg>`) and points the package's imports
@@ -1435,6 +1556,7 @@ fn area_adjacency<'edges>(
                 lookup_areas,
                 file_paths,
                 &member_file,
+                packages,
                 &mut area_of,
             ),
             endpoint_area(
@@ -1442,6 +1564,7 @@ fn area_adjacency<'edges>(
                 lookup_areas,
                 file_paths,
                 &member_file,
+                packages,
                 &mut area_of,
             ),
         ) else {
@@ -1510,20 +1633,60 @@ fn endpoint_area(
     lookup_areas: &[String],
     file_paths: &BTreeSet<&str>,
     member_file: &BTreeMap<&str, &str>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
     memo: &mut BTreeMap<String, Option<String>>,
 ) -> Option<String> {
     if let Some(known) = memo.get(endpoint) {
         return known.clone();
     }
     let answer = if file_paths.contains(endpoint) {
-        Some(resolved_area(endpoint, lookup_areas))
+        Some(resolved_area_with_packages(
+            endpoint,
+            lookup_areas,
+            packages,
+        ))
     } else {
         member_file
             .get(endpoint)
-            .map(|file| resolved_area(file, lookup_areas))
+            .map(|file| resolved_area_with_packages(file, lookup_areas, packages))
     };
     memo.insert(endpoint.to_string(), answer.clone());
     answer
+}
+
+fn file_owner_area(
+    path: &str,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+    community_roots: &[String],
+) -> String {
+    if let Some(pkg) = packages.and_then(|pkgs| pkgs.owner_of(path)) {
+        if !pkg.root_dir.is_empty() {
+            return pkg.root_dir.clone();
+        }
+    }
+    for root in community_roots {
+        if path == root
+            || (path.len() > root.len()
+                && path.as_bytes()[root.len()] == b'/'
+                && path.starts_with(root.as_str()))
+        {
+            return root.clone();
+        }
+    }
+    file_area(path)
+}
+
+fn resolved_area_with_packages(
+    path: &str,
+    lookup_areas: &[String],
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> String {
+    if let Some(pkg) = packages.and_then(|pkgs| pkgs.owner_of(path)) {
+        if !pkg.root_dir.is_empty() {
+            return pkg.root_dir.clone();
+        }
+    }
+    resolved_area(path, lookup_areas)
 }
 
 /// `subsystem_map.area_for_path`, in this kernel: the longest declared
@@ -1712,6 +1875,7 @@ mod tests {
                 &[],
                 &crate::inventory::RepoInventory::unavailable("fixture: no tree"),
                 None,
+                None,
             )
         };
         let value: Value = serde_json::from_str(&json).expect("consumer manifest parses");
@@ -1751,6 +1915,7 @@ mod tests {
             &lean,
             edges,
             &crate::inventory::RepoInventory::unavailable("fixture: no tree"),
+            None,
             None,
         );
         serde_json::from_str(&json).expect("consumer manifest parses")
