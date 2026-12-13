@@ -64,18 +64,22 @@ type GitCommitRef struct {
 }
 
 // IsFork reports whether the pull request head comes from a fork repository.
+// It fails closed (returns true) whenever head or base repository identity
+// metadata is missing so unknown repositories can never trigger base writes.
 func (ev PullRequestEvent) IsFork() bool {
 	headRepo := ev.PullRequest.Head.Repo
 	if headRepo == nil {
-		return false
+		return true
 	}
 	if headRepo.ID != 0 && ev.Repository.ID != 0 {
 		return headRepo.ID != ev.Repository.ID
 	}
-	if headRepo.FullName != "" && ev.Repository.FullName != "" {
-		return !strings.EqualFold(strings.TrimSpace(headRepo.FullName), strings.TrimSpace(ev.Repository.FullName))
+	headName := strings.TrimSpace(headRepo.FullName)
+	baseName := strings.TrimSpace(ev.Repository.FullName)
+	if headName != "" && baseName != "" {
+		return !strings.EqualFold(headName, baseName)
 	}
-	return false
+	return true
 }
 
 // RepositoryBody identifies the target repository and its visibility.

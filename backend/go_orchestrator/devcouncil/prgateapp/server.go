@@ -352,11 +352,13 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	publishFinal := func(req CheckRunRequest) {
+		pubCtx, pubCancel := context.WithTimeout(s.baseCtx, 30*time.Second)
+		defer pubCancel()
 		var postErr error
 		if checkRunID > 0 {
-			_, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
+			_, postErr = s.cfg.GitHub.UpdateCheckRun(pubCtx, installToken, job.owner, job.repoName, checkRunID, req)
 		} else {
-			_, postErr = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req)
+			_, postErr = s.cfg.GitHub.CreateCheckRun(pubCtx, installToken, job.owner, job.repoName, req)
 		}
 		if postErr != nil {
 			// Clear delivery ID on upstream GitHub failure so redelivery can retry (C4).
@@ -379,8 +381,13 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	} else if s.cfg.Sidecar != nil && s.cfg.Entitlements != nil {
 		// Public repos still run Stage 1 free, but check metered credits for Stage 2.
-		if publicEnt, entErr := s.cfg.Entitlements.CheckPrivateRepo(ctx, buildEntitlementRequest(ev, job.owner, job.repoName)); entErr == nil {
+		publicEnt, entErr := s.cfg.Entitlements.CheckPrivateRepo(ctx, buildEntitlementRequest(ev, job.owner, job.repoName))
+		if entErr == nil {
 			ent = publicEnt
+		} else {
+			ent = EntitlementResult{
+				AgenticReasonCode: "entitlement_check_failed",
+			}
 		}
 	}
 
@@ -399,12 +406,15 @@ func (s *Server) processJob(job prGateJob) {
 		defer cleanupWorkspace()
 	}
 
-	// Always publish the completed Stage 1 deterministic Check Run first so a
-	// Stage 2 timeout, budget exhaustion, or sidecar error never drops Stage 1.
+	// Run optional Stage 2 metered review; publishFinal uses an independent bounded
+	// context so a Stage 2 timeout or error never leaves Stage 1 stuck in_progress.
 	if s.cfg.Sidecar != nil && stage1OK {
 		stage2Note := s.runStage2AgenticReview(ctx, job, ent, report, checkoutPath, cloneURL, prNum)
 		if stage2Note != "" {
-			if scrubbedNote, scrubErr := s.cfg.Scrubber.Scrub(ctx, stage2Note); scrubErr == nil {
+			scrubCtx, scrubCancel := context.WithTimeout(s.baseCtx, 15*time.Second)
+			scrubbedNote, scrubErr := s.cfg.Scrubber.Scrub(scrubCtx, stage2Note)
+			scrubCancel()
+			if scrubErr == nil {
 				checkReq.Output.Summary = appendBoundedSummary(checkReq.Output.Summary, scrubbedNote)
 			}
 		}
@@ -449,25 +459,32 @@ func (s *Server) runStage1Static(ctx context.Context, job prGateJob, installToke
 	return report, checkoutPath, cleanup, s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report), true
 }
 
+const maxInlineReviewComments = 50
+
 func (s *Server) runStage2AgenticReview(ctx context.Context, job prGateJob, ent EntitlementResult, report prgate.Report, checkoutPath, cloneURL string, prNum int) string {
 	ev := job.event
 	// Base subscriptions or exhausted metered credits skip Stage 2 cleanly with
 	// zero LLM calls and zero `pull_requests: write` mutations.
 	if !ent.AllowsAgenticReview() {
+		code := sanitizeCode(ent.AgenticReasonCode)
+		if code == "entitlement_check_failed" {
+			return "Metered agentic multi-persona review unavailable: entitlement check failed (`entitlement_check_failed`); Stage 1 deterministic verification results remain authoritative."
+		}
 		reason := "Metered agentic multi-persona review skipped: active metered credits are required."
-		if code := sanitizeCode(ent.AgenticReasonCode); code != "" {
+		if code != "" {
 			reason += " (`" + code + "`)"
 		}
 		return reason
 	}
 
-	lastReviewedSHA := s.reviewState.LastReviewedSHA(job.owner, job.repoName, prNum)
+	lastReviewedSHA := s.reviewState.LastReviewedSHA(ev.Repository.ID, job.owner, job.repoName, prNum)
 	slices := buildSidecarDevMapSlices(report)
 	var autoFixCfg *SidecarAutoFixConfig
-	if ent.AllowsAutoFix() {
+	if ent.AllowsAutoFix() && s.cfg.AutoFixPusher != nil {
+		isFork := ev.IsFork()
 		autoFixCfg = &SidecarAutoFixConfig{
-			Enabled: !ev.IsFork(),
-			IsFork:  ev.IsFork(),
+			Enabled: !isFork,
+			IsFork:  isFork,
 		}
 	}
 
@@ -492,21 +509,15 @@ func (s *Server) runStage2AgenticReview(ctx context.Context, job prGateJob, ent 
 		return "Metered agentic multi-persona review did not complete cleanly; Stage 1 deterministic verification results remain authoritative."
 	}
 
-	// Record the reviewed head SHA for incremental re-push diffing.
-	if reviewRes.ReviewedHeadSHA != "" {
-		s.reviewState.RecordReviewedSHA(job.owner, job.repoName, prNum, reviewRes.ReviewedHeadSHA)
-	} else {
-		s.reviewState.RecordReviewedSHA(job.owner, job.repoName, prNum, ev.PullRequest.Head.SHA)
-	}
-
 	// Scrub all review output through dcredact before publishing to GitHub.
-	scrubbedBody, err := s.cfg.Scrubber.Scrub(ctx, formatPRReviewBody(reviewRes))
-	if err != nil {
-		return "Metered agentic review output withheld: egress redaction failed (failing closed)."
-	}
 	var ghComments []PullRequestReviewComment
+	omittedComments := 0
 	for _, c := range reviewRes.Comments {
 		if c.Path == "" || gitrev.CheckRepoPath(c.Path) != nil {
+			continue
+		}
+		if len(ghComments) >= maxInlineReviewComments {
+			omittedComments++
 			continue
 		}
 		scrubbedComment, scrubErr := s.cfg.Scrubber.Scrub(ctx, c.Body)
@@ -528,6 +539,14 @@ func (s *Server) runStage2AgenticReview(ctx context.Context, job prGateJob, ent 
 			Body: scrubbedComment,
 		})
 	}
+	rawReviewBody := formatPRReviewBody(reviewRes)
+	if omittedComments > 0 {
+		rawReviewBody += fmt.Sprintf("\n\n_Note: %d additional inline comment(s) were omitted to stay within GitHub's %d-comment per-review limit._", omittedComments, maxInlineReviewComments)
+	}
+	scrubbedBody, err := s.cfg.Scrubber.Scrub(ctx, rawReviewBody)
+	if err != nil {
+		return "Metered agentic review output withheld: egress redaction failed (failing closed)."
+	}
 
 	// Mint least-privilege review token (`contents: read`, `checks: write`,
 	// `pull_requests: write`) — never `contents: write`.
@@ -548,6 +567,14 @@ func (s *Server) runStage2AgenticReview(ctx context.Context, job prGateJob, ent 
 		return "Metered agentic review completed, but GitHub review submission failed."
 	}
 
+	// Record the reviewed head SHA only AFTER redaction and GitHub publication
+	// succeed so unpublished findings are never skipped on subsequent pushes.
+	if reviewRes.ReviewedHeadSHA != "" {
+		s.reviewState.RecordReviewedSHA(ev.Repository.ID, job.owner, job.repoName, prNum, reviewRes.ReviewedHeadSHA)
+	} else {
+		s.reviewState.RecordReviewedSHA(ev.Repository.ID, job.owner, job.repoName, prNum, ev.PullRequest.Head.SHA)
+	}
+
 	note := fmt.Sprintf("Metered multi-persona review published (%d inline comment(s), signed key `%s`).", len(ghComments), sanitizeCode(reviewRes.ReviewRecord.KeyID))
 
 	// Opt-in auto-fix commit on non-fork PRs using a separate short-lived `contents: write` token.
@@ -557,17 +584,19 @@ func (s *Server) runStage2AgenticReview(ctx context.Context, job prGateJob, ent 
 			writeToken, tokErr := s.cfg.GitHub.CreateScopedInstallationToken(ctx, ev.Installation.ID, job.repoName, InstallationPermissions{
 				Contents: "write",
 			})
-			if tokErr == nil {
-				if commitSHA, pushErr := s.cfg.AutoFixPusher.PushAutoFix(ctx, AutoFixPushRequest{
-					CloneURL:      cloneURL,
-					HeadRef:       headRef,
-					HeadSHA:       ev.PullRequest.Head.SHA,
-					WriteToken:    writeToken,
-					PatchDiff:     reviewRes.AutoFix.PatchDiff,
-					CommitMessage: reviewRes.AutoFix.CommitMessage,
-				}); pushErr == nil && commitSHA != "" {
-					note += fmt.Sprintf(" Verified auto-fix commit pushed (`%s`).", sanitizeCode(commitSHA))
-				}
+			if tokErr != nil {
+				note += " Verified auto-fix patch could not be pushed (scoped write token unavailable)."
+			} else if commitSHA, pushErr := s.cfg.AutoFixPusher.PushAutoFix(ctx, AutoFixPushRequest{
+				CloneURL:      cloneURL,
+				HeadRef:       headRef,
+				HeadSHA:       ev.PullRequest.Head.SHA,
+				WriteToken:    writeToken,
+				PatchDiff:     reviewRes.AutoFix.PatchDiff,
+				CommitMessage: reviewRes.AutoFix.CommitMessage,
+			}); pushErr != nil || commitSHA == "" {
+				note += " Verified auto-fix patch could not be pushed."
+			} else {
+				note += fmt.Sprintf(" Verified auto-fix commit pushed (`%s`).", sanitizeCode(commitSHA))
 			}
 		}
 	}

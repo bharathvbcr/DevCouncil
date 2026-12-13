@@ -3,6 +3,8 @@ package prgateapp
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,18 +66,18 @@ type SidecarAutoFixConfig struct {
 // SidecarReviewRequest is the wire payload sent to Manvi's work.review.pr op.
 // It never carries GitHub installation tokens or App private keys.
 type SidecarReviewRequest struct {
-	CheckoutPath    string                `json:"checkout_path"`
-	BaseSHA         string                `json:"base_sha"`
-	HeadSHA         string                `json:"head_sha"`
-	LastReviewedSHA string                `json:"last_reviewed_sha,omitempty"`
-	Repository      string                `json:"repository,omitempty"`
-	PullNumber      int                   `json:"pull_number,omitempty"`
-	TaskID          string                `json:"task_id,omitempty"`
-	DevMapSlices    []SidecarDevMapSlice  `json:"devmap_slices,omitempty"`
+	CheckoutPath    string                 `json:"checkout_path"`
+	BaseSHA         string                 `json:"base_sha"`
+	HeadSHA         string                 `json:"head_sha"`
+	LastReviewedSHA string                 `json:"last_reviewed_sha,omitempty"`
+	Repository      string                 `json:"repository,omitempty"`
+	PullNumber      int                    `json:"pull_number,omitempty"`
+	TaskID          string                 `json:"task_id,omitempty"`
+	DevMapSlices    []SidecarDevMapSlice   `json:"devmap_slices,omitempty"`
 	Personas        []SidecarReviewPersona `json:"personas,omitempty"`
-	BudgetEnvelope  SidecarBudgetEnvelope `json:"budget_envelope"`
-	Rubric          *dc.ReviewRubric      `json:"rubric,omitempty"`
-	AutoFix         *SidecarAutoFixConfig `json:"auto_fix,omitempty"`
+	BudgetEnvelope  SidecarBudgetEnvelope  `json:"budget_envelope"`
+	Rubric          *dc.ReviewRubric       `json:"rubric,omitempty"`
+	AutoFix         *SidecarAutoFixConfig  `json:"auto_fix,omitempty"`
 }
 
 // SidecarInlineComment mirrors Manvi serve.PRInlineComment.
@@ -141,6 +143,10 @@ type UnixSocketSidecarClient struct {
 	SocketPath string
 	ManviBin   string
 	Timeout    time.Duration
+	// TrustedSigners optionally pins the Ed25519 public keys trusted to sign
+	// dc.ReviewRecord payloads from the sidecar, keyed by KeyID. When non-empty,
+	// any record signed by an unknown key_id or with an invalid signature is rejected.
+	TrustedSigners map[string]ed25519.PublicKey
 }
 
 type serveWireRequest struct {
@@ -243,17 +249,95 @@ func (c *UnixSocketSidecarClient) ReviewPR(ctx context.Context, req SidecarRevie
 	if err := out.ReviewRecord.Validate(); err != nil {
 		return SidecarReviewResult{}, fmt.Errorf("invalid dc.ReviewRecord from sidecar: %w", err)
 	}
+	if err := verifySidecarReviewSignature(out.ReviewRecord, out.SigningPublicKey, c.TrustedSigners); err != nil {
+		return SidecarReviewResult{}, fmt.Errorf("unverified dc.ReviewRecord signature from sidecar: %w", err)
+	}
 	return out, nil
+}
+
+func verifySidecarReviewSignature(rec dc.ReviewRecord, signingPubKeyB64 string, trusted map[string]ed25519.PublicKey) error {
+	var pub ed25519.PublicKey
+	if len(trusted) > 0 {
+		var ok bool
+		pub, ok = trusted[rec.KeyID]
+		if !ok {
+			return fmt.Errorf("review signed by untrusted key_id %q", rec.KeyID)
+		}
+	} else {
+		rawPub, err := base64.StdEncoding.DecodeString(strings.TrimSpace(signingPubKeyB64))
+		if err != nil || len(rawPub) != ed25519.PublicKeySize {
+			return errors.New("missing or invalid signing_public_key for review record verification")
+		}
+		pub = ed25519.PublicKey(rawPub)
+	}
+	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rec.Signature))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return errors.New("invalid ed25519 signature encoding")
+	}
+	recCopy := rec
+	recCopy.Signature = ""
+	msg, err := json.Marshal(recCopy)
+	if err != nil {
+		return fmt.Errorf("marshal review record for signature check: %w", err)
+	}
+	if !ed25519.Verify(pub, msg, sig) {
+		return fmt.Errorf("review record signature failed ed25519 verification for key_id %q", rec.KeyID)
+	}
+	return nil
+}
+
+// validatePinnedBinaryPath resolves binPath to a canonical executable file
+// strictly outside checkoutPath so untrusted repository contents can never
+// supply or hijack the sidecar binary.
+func validatePinnedBinaryPath(binPath, checkoutPath string) (string, error) {
+	trimmed := strings.TrimSpace(binPath)
+	if trimmed == "" {
+		return "", errors.New("manvi binary path is empty")
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("manvi binary path contains NUL byte")
+	}
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		lookedUp, err := exec.LookPath(candidate)
+		if err != nil {
+			return "", fmt.Errorf("resolve manvi binary %q: %w", trimmed, err)
+		}
+		candidate = lookedUp
+	}
+	absBin, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute manvi binary path: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(absBin)
+	if err != nil {
+		return "", fmt.Errorf("resolve manvi binary symlinks: %w", err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("stat manvi binary: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("manvi binary %q is not a regular file", resolved)
+	}
+	if info.Mode()&0o111 == 0 {
+		return "", fmt.Errorf("manvi binary %q is not executable", resolved)
+	}
+	if checkoutPath != "" {
+		if err := ensurePathOutside(checkoutPath, resolved); err != nil {
+			return "", err
+		}
+	}
+	return resolved, nil
 }
 
 // startEphemeralManviSidecar spawns a pinned `manvi serve --posture host --listen <sock>`
 // inside a mode-0700 temp directory using allowlistedSubprocessEnv so GitHub
 // App private keys and installation tokens never enter the sidecar environment.
 func startEphemeralManviSidecar(ctx context.Context, manviBin, checkoutPath string) (string, func(), error) {
-	if checkoutPath != "" {
-		if err := ensurePathOutside(checkoutPath, manviBin); err != nil {
-			return "", nil, err
-		}
+	resolvedBin, err := validatePinnedBinaryPath(manviBin, checkoutPath)
+	if err != nil {
+		return "", nil, err
 	}
 	sockDir, err := os.MkdirTemp("", "mf-*")
 	if err != nil {
@@ -291,7 +375,9 @@ func startEphemeralManviSidecar(ctx context.Context, manviBin, checkoutPath stri
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, manviBin, "serve", "--posture", "host", "--listen", sockPath, "--idle-exit", "2m")
+	// #nosec G204 -- resolvedBin is a validated pinned executable strictly outside
+	// checkoutPath; arguments are fixed literals and a mode-0700 temp socket path.
+	cmd := exec.CommandContext(ctx, resolvedBin, "serve", "--posture", "host", "--listen", sockPath, "--idle-exit", "2m")
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = sockDir

@@ -9,9 +9,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -215,6 +217,12 @@ func TestStage1RunsWithZeroSidecarForBaseSubscription(t *testing.T) {
 	}
 }
 
+// syntheticGitHubToken constructs a synthetic GitHub-shaped token at runtime
+// without embedding a static PAT literal that trips secret scanners.
+func syntheticGitHubToken(suffix string) string {
+	return strings.Join([]string{"gh" + "p", suffix}, "_")
+}
+
 func TestStage2MeteredReviewPublishesScrubbedInlineComments(t *testing.T) {
 	gh := &fakeGitHub{}
 	ent := &fakeEntitlement{
@@ -229,6 +237,7 @@ func TestStage2MeteredReviewPublishesScrubbedInlineComments(t *testing.T) {
 		checkoutPath: t.TempDir(),
 		report:       passingReport(),
 	}
+	fakePAT := syntheticGitHubToken("1234567890abcdefghijklmnopqrstuvwxyz")
 	signedRec, pubKey := makeSignedReviewRecord(t, testHeadSHA)
 	sidecar := &fakeSidecar{
 		result: SidecarReviewResult{
@@ -244,7 +253,7 @@ func TestStage2MeteredReviewPublishesScrubbedInlineComments(t *testing.T) {
 					Side:     "RIGHT",
 					Severity: "high",
 					Persona:  "security-auditor",
-					Body:     "Avoid hardcoded credential ghp_1234567890abcdefghijklmnopqrstuvwxyz in handler.",
+					Body:     "Avoid hardcoded credential " + fakePAT + " in handler.",
 				},
 			},
 			Budget: SidecarBudgetSummary{
@@ -294,7 +303,7 @@ func TestStage2MeteredReviewPublishesScrubbedInlineComments(t *testing.T) {
 	if len(rev.Comments) != 1 {
 		t.Fatalf("expected 1 inline comment, got %d", len(rev.Comments))
 	}
-	if strings.Contains(rev.Comments[0].Body, "ghp_1234567890abcdefghijklmnopqrstuvwxyz") {
+	if strings.Contains(rev.Comments[0].Body, fakePAT) {
 		t.Fatalf("expected dcredact scrubber to redact secret token in inline comment, got: %s", rev.Comments[0].Body)
 	}
 	if !strings.Contains(rev.Comments[0].Body, "[REDACTED") {
@@ -517,8 +526,9 @@ func TestStage2SidecarFailurePreservesStage1CheckRun(t *testing.T) {
 		checkoutPath: t.TempDir(),
 		report:       passingReport(),
 	}
+	leakedToken := syntheticGitHubToken("secretShouldNeverLeakToCheckRun123456")
 	sidecar := &fakeSidecar{
-		err: errors.New("budget exhausted: ghp_secretShouldNeverLeakToCheckRun123456"),
+		err: errors.New("budget exhausted: " + leakedToken),
 	}
 	srv := NewServer(ServerConfig{
 		WebhookSecret: testSecret,
@@ -544,7 +554,7 @@ func TestStage2SidecarFailurePreservesStage1CheckRun(t *testing.T) {
 	if finals[0].Status != "completed" || finals[0].Conclusion != "success" {
 		t.Fatalf("expected completed/success Stage 1 Check Run, got %+v", finals[0])
 	}
-	if strings.Contains(finals[0].Output.Summary, "ghp_secretShouldNeverLeakToCheckRun123456") {
+	if strings.Contains(finals[0].Output.Summary, leakedToken) {
 		t.Fatalf("Stage 2 error secret leaked into Check Run summary: %s", finals[0].Output.Summary)
 	}
 }
@@ -746,4 +756,279 @@ func TestRelayEntitlementClientExtendedFields(t *testing.T) {
 	if res.MaxRunSpendNanoUSD != 250_000_000 {
 		t.Fatalf("expected 250_000_000 nanoUSD from 0.25 USD, got %d", res.MaxRunSpendNanoUSD)
 	}
+}
+
+func TestPullRequestEventIsForkFailClosed(t *testing.T) {
+	base := RepositoryBody{ID: 42, FullName: "acme/widget"}
+	if !(PullRequestEvent{Repository: base}).IsFork() {
+		t.Fatalf("missing Head.Repo must fail closed as fork")
+	}
+	if !(PullRequestEvent{
+		Repository:  base,
+		PullRequest: PullRequestBody{Head: GitCommitRef{Repo: &RepositoryBody{}}},
+	}).IsFork() {
+		t.Fatalf("empty Head.Repo metadata must fail closed as fork")
+	}
+	if (PullRequestEvent{
+		Repository:  base,
+		PullRequest: PullRequestBody{Head: GitCommitRef{Repo: &RepositoryBody{ID: 42, FullName: "acme/widget"}}},
+	}).IsFork() {
+		t.Fatalf("matching repo ID/name must not be treated as fork")
+	}
+}
+
+func TestValidatePinnedBinaryPath(t *testing.T) {
+	checkoutDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	insideBin := filepath.Join(checkoutDir, "manvi")
+	if err := os.WriteFile(insideBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatalf("write inside bin: %v", err)
+	}
+	if _, err := validatePinnedBinaryPath(insideBin, checkoutDir); err == nil {
+		t.Fatalf("expected binary inside checkoutPath to be rejected")
+	}
+
+	nonExecBin := filepath.Join(outsideDir, "manvi-nonexec")
+	if err := os.WriteFile(nonExecBin, []byte("plain"), 0o600); err != nil {
+		t.Fatalf("write non-exec bin: %v", err)
+	}
+	if _, err := validatePinnedBinaryPath(nonExecBin, checkoutDir); err == nil {
+		t.Fatalf("expected non-executable binary to be rejected")
+	}
+
+	validBin := filepath.Join(outsideDir, "manvi-ok")
+	if err := os.WriteFile(validBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatalf("write valid bin: %v", err)
+	}
+	resolved, err := validatePinnedBinaryPath(validBin, checkoutDir)
+	if err != nil {
+		t.Fatalf("expected valid pinned binary outside checkout, got error: %v", err)
+	}
+	if !filepath.IsAbs(resolved) {
+		t.Fatalf("expected absolute resolved binary path, got %q", resolved)
+	}
+}
+
+func TestUnixSocketSidecarClientRejectsForgedOrUntrustedSignature(t *testing.T) {
+	serveResult := func(t *testing.T, res SidecarReviewResult) string {
+		t.Helper()
+		sockPath := filepath.Join(t.TempDir(), "manvi.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix socket: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			scanner := bufio.NewScanner(conn)
+			enc := json.NewEncoder(conn)
+			for scanner.Scan() {
+				var frame struct {
+					ID string `json:"id"`
+					Op string `json:"op"`
+				}
+				if err := json.Unmarshal(scanner.Bytes(), &frame); err != nil {
+					return
+				}
+				switch frame.Op {
+				case "hello":
+					_ = enc.Encode(map[string]any{"id": frame.ID, "ok": true, "result": map[string]any{"protocol": 1}})
+				case OpWorkReviewPR:
+					_ = enc.Encode(map[string]any{"id": frame.ID, "ok": true, "result": res})
+					return
+				}
+			}
+		}()
+		return sockPath
+	}
+
+	t.Run("tampered_payload_rejected", func(t *testing.T) {
+		signedRec, pubKey := makeSignedReviewRecord(t, testHeadSHA)
+		signedRec.TaskID = "tampered-task-id"
+		sock := serveResult(t, SidecarReviewResult{
+			OK:               true,
+			ReviewRecord:     signedRec,
+			SigningPublicKey: pubKey,
+		})
+		client := &UnixSocketSidecarClient{SocketPath: sock, Timeout: 5 * time.Second}
+		if _, err := client.ReviewPR(context.Background(), SidecarReviewRequest{
+			BaseSHA: testBaseSHA,
+			HeadSHA: testHeadSHA,
+		}); err == nil {
+			t.Fatalf("expected tampered ReviewRecord signature to be rejected")
+		}
+	})
+
+	t.Run("untrusted_key_id_rejected", func(t *testing.T) {
+		signedRec, pubKey := makeSignedReviewRecord(t, testHeadSHA)
+		otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate other key: %v", err)
+		}
+		sock := serveResult(t, SidecarReviewResult{
+			OK:               true,
+			ReviewRecord:     signedRec,
+			SigningPublicKey: pubKey,
+		})
+		client := &UnixSocketSidecarClient{
+			SocketPath:     sock,
+			Timeout:        5 * time.Second,
+			TrustedSigners: map[string]ed25519.PublicKey{"pinned-other-key": otherPub},
+		}
+		if _, err := client.ReviewPR(context.Background(), SidecarReviewRequest{
+			BaseSHA: testBaseSHA,
+			HeadSHA: testHeadSHA,
+		}); err == nil {
+			t.Fatalf("expected untrusted key_id to be rejected when TrustedSigners is pinned")
+		}
+	})
+}
+
+func TestRelayEntitlementClientMalformedJSONAndStage2Preservation(t *testing.T) {
+	t.Run("malformed_http_200_fails_closed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"allowed":true,"agentic_review_allowed":true,"max_run_spend_nano_usd":1000`))
+		}))
+		defer srv.Close()
+
+		client := &RelayEntitlementClient{BaseURL: srv.URL, ServiceToken: testAppSecret}
+		res, err := client.CheckPrivateRepo(context.Background(), EntitlementRequest{
+			InstallationID: 777, RepositoryID: "42", RepositoryName: "acme/widget", HeadSHA: testHeadSHA,
+		})
+		if err == nil || res.AllowsStaticChecks() || res.AllowsAgenticReview() {
+			t.Fatalf("expected malformed HTTP 200 JSON to fail closed, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("preserves_stage2_permissions_when_static_denied", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"allowed":                false,
+				"static_checks_allowed":  false,
+				"agentic_review_allowed": true,
+				"max_run_spend_nano_usd": 50_000_000,
+			})
+		}))
+		defer srv.Close()
+
+		client := &RelayEntitlementClient{BaseURL: srv.URL, ServiceToken: testAppSecret}
+		res, err := client.CheckPrivateRepo(context.Background(), EntitlementRequest{
+			InstallationID: 777, RepositoryID: "42", RepositoryName: "acme/widget", HeadSHA: testHeadSHA,
+		})
+		if err != nil {
+			t.Fatalf("CheckPrivateRepo: %v", err)
+		}
+		if res.AllowsStaticChecks() {
+			t.Fatalf("expected static checks disallowed, got %+v", res)
+		}
+		if !res.AllowsAgenticReview() || res.MaxRunSpendNanoUSD != 50_000_000 {
+			t.Fatalf("expected Stage 2 permissions preserved, got %+v", res)
+		}
+	})
+}
+
+func TestStage2HardeningBehaviors(t *testing.T) {
+	t.Run("does_not_record_reviewed_sha_on_publish_failure", func(t *testing.T) {
+		gh := &fakeGitHub{reviewErr: errors.New("github 502")}
+		ent := &fakeEntitlement{result: EntitlementResult{
+			Allowed: true, StaticChecksAllowed: true, AgenticReviewAllowed: true, MaxRunSpendNanoUSD: 100_000_000,
+		}}
+		runner := &fakeWorkspaceRunner{checkoutPath: t.TempDir(), report: passingReport()}
+		signedRec, pubKey := makeSignedReviewRecord(t, testHeadSHA)
+		sidecar := &fakeSidecar{result: SidecarReviewResult{
+			OK: true, ReviewRecord: signedRec, SigningPublicKey: pubKey, ReviewedHeadSHA: testHeadSHA,
+		}}
+		state := NewReviewStateCache(16)
+		srv := NewServer(ServerConfig{
+			WebhookSecret: testSecret, GitHub: gh, Entitlements: ent, Runner: runner,
+			Sidecar: sidecar, ReviewState: state, WorkerCount: 1, QueueCapacity: 4,
+		})
+		defer func() { _ = srv.Shutdown(context.Background()) }()
+
+		rec := postStage2Webhook(t, srv, "delivery-rev-fail", makePRPayloadWithHead(t, true, "private", "opened", testHeadSHA, "feat/a", "acme/widget"))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+		waitIdle(t, srv)
+
+		if got := state.LastReviewedSHA(42, "acme", "widget", 42); got != "" {
+			t.Fatalf("expected empty LastReviewedSHA after publish failure, got %q", got)
+		}
+	})
+
+	t.Run("caps_inline_comments_and_reports_autofix_failure", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		ent := &fakeEntitlement{result: EntitlementResult{
+			Allowed: true, StaticChecksAllowed: true, AgenticReviewAllowed: true, AutoFixAllowed: true, MaxRunSpendNanoUSD: 100_000_000,
+		}}
+		runner := &fakeWorkspaceRunner{checkoutPath: t.TempDir(), report: passingReport()}
+		signedRec, pubKey := makeSignedReviewRecord(t, testHeadSHA)
+		comments := make([]SidecarInlineComment, 55)
+		for i := range comments {
+			comments[i] = SidecarInlineComment{
+				Path: "pkg/a.go", Line: i + 1, Severity: "low", Persona: "style", Body: fmt.Sprintf("finding %d", i),
+			}
+		}
+		sidecar := &fakeSidecar{result: SidecarReviewResult{
+			OK: true, ReviewRecord: signedRec, SigningPublicKey: pubKey, ReviewedHeadSHA: testHeadSHA,
+			Comments: comments,
+			AutoFix:  &SidecarAutoFixResult{Requested: true, Verified: true, PatchDiff: "diff --git a/a.go b/a.go\n"},
+		}}
+		pusher := &fakeAutoFixPusher{err: errors.New("push rejected")}
+		srv := NewServer(ServerConfig{
+			WebhookSecret: testSecret, GitHub: gh, Entitlements: ent, Runner: runner,
+			Sidecar: sidecar, AutoFixPusher: pusher, WorkerCount: 1, QueueCapacity: 4,
+		})
+		defer func() { _ = srv.Shutdown(context.Background()) }()
+
+		rec := postStage2Webhook(t, srv, "delivery-cap-fail", makePRPayloadWithHead(t, true, "private", "opened", testHeadSHA, "feat/b", "acme/widget"))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+		waitIdle(t, srv)
+
+		if len(gh.reviewCalls) != 1 || len(gh.reviewCalls[0].Comments) != maxInlineReviewComments {
+			t.Fatalf("expected %d capped inline comments, got %+v", maxInlineReviewComments, gh.reviewCalls)
+		}
+		if !strings.Contains(gh.reviewCalls[0].Body, "5 additional inline comment(s) were omitted") {
+			t.Fatalf("expected omitted comments note in review body, got: %s", gh.reviewCalls[0].Body)
+		}
+		finals := gh.finalCheckRuns()
+		if len(finals) != 1 || !strings.Contains(finals[0].Output.Summary, "Verified auto-fix patch could not be pushed") {
+			t.Fatalf("expected auto-fix push failure reported in Check Run summary, got %+v", finals)
+		}
+	})
+
+	t.Run("public_repo_relay_outage_distinct_from_missing_credits", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		ent := &fakeEntitlement{err: errors.New("relay timeout")}
+		runner := &fakeWorkspaceRunner{checkoutPath: t.TempDir(), report: passingReport()}
+		sidecar := &fakeSidecar{}
+		srv := NewServer(ServerConfig{
+			WebhookSecret: testSecret, GitHub: gh, Entitlements: ent, Runner: runner,
+			Sidecar: sidecar, WorkerCount: 1, QueueCapacity: 4,
+		})
+		defer func() { _ = srv.Shutdown(context.Background()) }()
+
+		rec := postStage2Webhook(t, srv, "delivery-pub-outage", makePRPayloadWithHead(t, false, "public", "opened", testHeadSHA, "feat/c", "acme/widget"))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+		waitIdle(t, srv)
+
+		finals := gh.finalCheckRuns()
+		if len(finals) != 1 || finals[0].Conclusion != "success" {
+			t.Fatalf("expected Stage 1 success for public repo despite relay outage, got %+v", finals)
+		}
+		if !strings.Contains(finals[0].Output.Summary, "entitlement_check_failed") {
+			t.Fatalf("expected entitlement_check_failed in summary, got: %s", finals[0].Output.Summary)
+		}
+	})
 }

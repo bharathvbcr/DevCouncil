@@ -28,26 +28,26 @@ func NewReviewStateCache(maxEntries int) *ReviewStateCache {
 	}
 }
 
-func reviewStateKey(owner, repo string, pullNumber int) string {
-	return fmt.Sprintf("%s/%s#%d", owner, repo, pullNumber)
+func reviewStateKey(repoID int64, owner, repo string, pullNumber int) string {
+	return fmt.Sprintf("%d:%s/%s#%d", repoID, owner, repo, pullNumber)
 }
 
 // LastReviewedSHA returns the last reviewed head commit SHA for a PR, or "".
-func (c *ReviewStateCache) LastReviewedSHA(owner, repo string, pullNumber int) string {
+func (c *ReviewStateCache) LastReviewedSHA(repoID int64, owner, repo string, pullNumber int) string {
 	if c == nil || pullNumber <= 0 {
 		return ""
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.entries[reviewStateKey(owner, repo, pullNumber)]
+	return c.entries[reviewStateKey(repoID, owner, repo, pullNumber)]
 }
 
 // RecordReviewedSHA stores headSHA as the latest reviewed commit for a PR.
-func (c *ReviewStateCache) RecordReviewedSHA(owner, repo string, pullNumber int, headSHA string) {
+func (c *ReviewStateCache) RecordReviewedSHA(repoID int64, owner, repo string, pullNumber int, headSHA string) {
 	if c == nil || pullNumber <= 0 || headSHA == "" {
 		return
 	}
-	key := reviewStateKey(owner, repo, pullNumber)
+	key := reviewStateKey(repoID, owner, repo, pullNumber)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.entries[key]; !exists {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -220,7 +221,7 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 		QuotaLimited         bool    `json:"quota_limited"`
 		TierRequired         bool    `json:"tier_required"`
 	}
-	_ = json.Unmarshal(body, &parsed)
+	unmarshalErr := json.Unmarshal(body, &parsed)
 
 	tier := sanitizeCode(parsed.Tier)
 	if tier == "" {
@@ -266,23 +267,36 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 			ReasonCode: code,
 		}, fmt.Errorf("relay entitlement returned HTTP %d", resp.StatusCode)
 	}
+	if unmarshalErr != nil {
+		return EntitlementResult{
+			Allowed:    false,
+			ReasonCode: "relay_invalid_json",
+		}, fmt.Errorf("decode relay entitlement response: %w", unmarshalErr)
+	}
+	maxSpendNano, spendErr := parseMaxRunSpendNanoUSD(parsed.MaxRunSpendNanoUSD, parsed.MaxRunSpendUSD)
+	if spendErr != nil {
+		return EntitlementResult{
+			Allowed:    false,
+			ReasonCode: "relay_invalid_spend_ceiling",
+		}, spendErr
+	}
 	staticAllowed := parsed.Allowed || parsed.StaticChecksAllowed
 	if !staticAllowed {
 		if code == "" {
 			code = "entitlement_denied"
 		}
 		return EntitlementResult{
-			Allowed:           false,
-			AgenticReasonCode: sanitizeCode(parsed.AgenticReasonCode),
-			Tier:              tier,
-			ReasonCode:        code,
-			QuotaLimited:      parsed.QuotaLimited || strings.Contains(code, "quota"),
-			TierRequired:      parsed.TierRequired || strings.Contains(code, "tier") || strings.Contains(code, "feature"),
+			Allowed:              false,
+			StaticChecksAllowed:  false,
+			AgenticReviewAllowed: parsed.AgenticReviewAllowed,
+			AutoFixAllowed:       parsed.AutoFixAllowed,
+			MaxRunSpendNanoUSD:   maxSpendNano,
+			AgenticReasonCode:    sanitizeCode(parsed.AgenticReasonCode),
+			Tier:                 tier,
+			ReasonCode:           code,
+			QuotaLimited:         parsed.QuotaLimited || strings.Contains(code, "quota"),
+			TierRequired:         parsed.TierRequired || strings.Contains(code, "tier") || strings.Contains(code, "feature"),
 		}, nil
-	}
-	maxSpendNano := parsed.MaxRunSpendNanoUSD
-	if maxSpendNano <= 0 && parsed.MaxRunSpendUSD > 0 {
-		maxSpendNano = int64(parsed.MaxRunSpendUSD * 1e9)
 	}
 	return EntitlementResult{
 		Allowed:              true,
@@ -296,6 +310,31 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 		MaxRepos:             parsed.MaxRepos,
 		Unlimited:            parsed.Unlimited,
 	}, nil
+}
+
+const maxReasonableRunSpendNanoUSD int64 = 1_000_000_000_000 // $1,000 per PR run hard sanity cap
+
+func parseMaxRunSpendNanoUSD(nano int64, usd float64) (int64, error) {
+	if nano < 0 {
+		return 0, fmt.Errorf("negative max_run_spend_nano_usd: %d", nano)
+	}
+	if nano > maxReasonableRunSpendNanoUSD {
+		return 0, fmt.Errorf("max_run_spend_nano_usd exceeds ceiling: %d", nano)
+	}
+	if nano > 0 {
+		return nano, nil
+	}
+	if math.IsNaN(usd) || math.IsInf(usd, 0) || usd < 0 {
+		return 0, fmt.Errorf("invalid max_run_spend_usd: %v", usd)
+	}
+	if usd == 0 {
+		return 0, nil
+	}
+	converted := usd * 1e9
+	if converted > float64(maxReasonableRunSpendNanoUSD) {
+		return 0, fmt.Errorf("max_run_spend_usd exceeds ceiling: %v", usd)
+	}
+	return int64(converted), nil
 }
 
 func sanitizeCode(raw string) string {
