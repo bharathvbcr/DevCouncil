@@ -215,8 +215,8 @@ func TestTier2ProtectedTailTwoLargeToolResultsFitsAndCompletesWithout400(t *test
 // results alone already brings history under budget.Threshold().
 func TestTier2LeavesNewestToolResultIntactWhenOlderTailResultIsEnough(t *testing.T) {
 	budget := Budget{ContextWindow: 16384, ReservedOutput: 4096, Overhead: 2048} // threshold=10240
-	olderHuge := bigOutput(800, "older")   // ~10,500 tokens
-	newestSmall := bigOutput(60, "newest") // ~800 tokens
+	olderHuge := bigOutput(800, "older")                                         // ~10,500 tokens
+	newestSmall := bigOutput(60, "newest")                                       // ~800 tokens
 
 	msgs := []llm.Message{
 		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "check files"}}},
