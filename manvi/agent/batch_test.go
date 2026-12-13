@@ -193,22 +193,42 @@ func TestBatchArgumentsAreBounded(t *testing.T) {
 		many = append(many, `{"tool":"probe"}`)
 	}
 	for name, args := range map[string]string{
-		"empty":            `{"calls":[]}`,
-		"too many":         `{"calls":[` + strings.Join(many, ",") + `]}`,
-		"calls not a list": `{"calls":"read everything"}`,
-		"bad re":           `{"calls":[{"tool":"probe","match":"("}]}`,
-		"bad cap":          `{"calls":[{"tool":"probe","max_lines":99999}]}`,
+		"empty":                  `{"calls":[]}`,
+		"too many":               `{"calls":[` + strings.Join(many, ",") + `]}`,
+		"calls not a list":       `{"calls":"read everything"}`,
+		"bad re":                 `{"calls":[{"tool":"probe","match":"("}]}`,
+		"bad cap":                `{"calls":[{"tool":"probe","max_lines":99999}]}`,
+		"unknown top-level key":  `{"calls":[{"tool":"probe"}],"extra":true}`,
+		"unknown item key":       `{"calls":[{"tool":"probe","pattern":"Run"}]}`,
+		"non-object args null":   `{"calls":[{"tool":"probe","args":null}]}`,
+		"non-object args array":  `{"calls":[{"tool":"probe","args":[1,2]}]}`,
+		"missing required field": `{"calls":[{"tool":"reader","args":{}}]}`,
+		"unknown args property":  `{"calls":[{"tool":"reader","args":{"file":"main.go"}}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := build(t, []replay.Turn{toolTurn("b1", tools.BatchToolName, args), textTurn("done")}, nil)
 			withBatch(t, h)
 			ran := 0
 			registerBatchable(t, h, "probe", func(context.Context, tools.Call) tools.Result { ran++; return tools.Result{Text: "x"} })
+			if err := h.tools.Register(tools.Tool{
+				Schema: llm.ToolSchema{
+					Name:        "reader",
+					Description: "read a file",
+					InputSchema: []byte(`{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"],"additionalProperties":false}`),
+				},
+				ReadOnly: true, Batchable: true,
+				Handler: func(context.Context, tools.Call) tools.Result { ran++; return tools.Result{Text: "x"} },
+			}); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
 				t.Fatal(err)
 			}
 			if ran != 0 {
 				t.Errorf("a malformed batch ran %d lookup(s)", ran)
+			}
+			if res := toolResultBlock(t, h, "b1"); !res.IsError {
+				t.Errorf("%s: expected IsError=true when zero inner calls succeed, got false", name)
 			}
 		})
 	}
@@ -591,4 +611,236 @@ func TestBatchRepeatLedgerNormalizesStringifiedArgs(t *testing.T) {
 	if !strings.Contains(toolResults(t, h)["b1"], "already made") {
 		t.Error("expected repeat refusal in batch result")
 	}
+}
+
+func TestBatchSchemaValidationRefusalsAndHints(t *testing.T) {
+	readSchema := []byte(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"],"additionalProperties":false}`)
+
+	t.Run("misnamed and missing args refused with parameter hints and valid sibling runs", func(t *testing.T) {
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[`+
+				`{"tool":"devcouncil_read_file","args":{"file":"main.go"}},`+
+				`{"tool":"devcouncil_read_file","args":{"path":"main.go","offset":"bad"}},`+
+				`{"tool":"devcouncil_read_file","args":null},`+
+				`{"tool":"devcouncil_read_file","args":{"path":"main.go","limit":10}}`+
+				`]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		var ran atomic.Int32
+		if err := h.tools.Register(tools.Tool{
+			Schema:   llm.ToolSchema{Name: "devcouncil_read_file", Description: "read", InputSchema: readSchema},
+			ReadOnly: true, Batchable: true,
+			Handler: func(_ context.Context, call tools.Call) tools.Result {
+				ran.Add(1)
+				return tools.Result{Text: "read:" + string(call.Arguments)}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.loop.Run(context.Background(), userMsg("go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ran.Load() != 1 {
+			t.Fatalf("handler ran %d times, want 1 (only the valid sibling)", ran.Load())
+		}
+		if out.Denied != 0 {
+			t.Fatalf("Denied = %d, want 0 (argument refusals must not set Rule or PolicyDenied)", out.Denied)
+		}
+		resBlock := toolResultBlock(t, h, "b1")
+		if resBlock.IsError {
+			t.Fatalf("expected IsError=false on partial success, got true")
+		}
+		text := toolResults(t, h)["b1"]
+		for _, want := range []string{
+			`missing required field "path"`,
+			`unknown field "file"`,
+			`allowed parameters: limit, offset, path`,
+			`field "offset" must be integer, got string`,
+			`args must be a JSON object`,
+			`read:{"path":"main.go","limit":10}`,
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("batch result missing %q:\n%s", want, text)
+			}
+		}
+	})
+
+	t.Run("refused schema calls do not consume repeat ledger", func(t *testing.T) {
+		bad := `{"tool":"devcouncil_read_file","args":{"file":"main.go"}}`
+		good := `{"tool":"devcouncil_read_file","args":{"path":"main.go"}}`
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, fmt.Sprintf(`{"calls":[%s,%s,%s,%s]}`, bad, bad, bad, bad)),
+			toolTurn("b2", tools.BatchToolName, fmt.Sprintf(`{"calls":[%s]}`, good)),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		var ran atomic.Int32
+		if err := h.tools.Register(tools.Tool{
+			Schema:   llm.ToolSchema{Name: "devcouncil_read_file", Description: "read", InputSchema: readSchema},
+			ReadOnly: true, Batchable: true,
+			Handler: func(context.Context, tools.Call) tools.Result {
+				ran.Add(1)
+				return tools.Result{Text: "ok"}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if ran.Load() != 1 {
+			t.Fatalf("handler ran %d times, want 1", ran.Load())
+		}
+		if strings.Contains(toolResults(t, h)["b1"], "already made") {
+			t.Fatalf("refused invalid calls should not hit repeat ledger:\n%s", toolResults(t, h)["b1"])
+		}
+		if !toolResultBlock(t, h, "b1").IsError {
+			t.Fatal("b1: expected IsError=true when all items refused")
+		}
+		if toolResultBlock(t, h, "b2").IsError {
+			t.Fatal("b2: expected IsError=false when valid call succeeds")
+		}
+	})
+
+	t.Run("direct runBatch decodes items strictly per-item so valid sibling still runs", func(t *testing.T) {
+		h := build(t, []replay.Turn{textTurn("done")}, nil)
+		var ran atomic.Int32
+		if err := h.tools.Register(tools.Tool{
+			Schema:   llm.ToolSchema{Name: "devcouncil_read_file", Description: "read", InputSchema: readSchema},
+			ReadOnly: true, Batchable: true,
+			Handler: func(context.Context, tools.Call) tools.Result {
+				ran.Add(1)
+				return tools.Result{Text: "ok"}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.loop.offered = map[string]struct{}{"devcouncil_read_file": {}}
+		h.loop.candidates = h.loop.offered
+
+		res := h.loop.runBatch(context.Background(), &Outcome{}, &stepTally{}, tools.Call{
+			ID:   "b1",
+			Name: tools.BatchToolName,
+			Arguments: []byte(`{"calls":[` +
+				`{"tool":"devcouncil_read_file","pattern":"Run"},` +
+				`{"tool":"devcouncil_read_file","args":{"path":"main.go"}}` +
+				`]}`),
+		})
+		if res.IsError {
+			t.Fatalf("expected IsError=false when valid sibling succeeded; text:\n%s", res.Text)
+		}
+		if ran.Load() != 1 {
+			t.Fatalf("ran = %d, want 1", ran.Load())
+		}
+		if !strings.Contains(res.Text, "refused, not run") || !strings.Contains(res.Text, "allowed item keys") {
+			t.Fatalf("expected per-item refusal with allowed item keys:\n%s", res.Text)
+		}
+	})
+}
+
+func TestBatchSchemaValidationFallsBackOnUnsupportedKeywords(t *testing.T) {
+	cases := []struct {
+		name   string
+		schema string
+		args   string
+	}{
+		{
+			name:   "oneOf at root",
+			schema: `{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"}},"oneOf":[{"required":["id"]},{"required":["slug"]}],"additionalProperties":false}`,
+			args:   `{"id":"1","extra":"allowed_by_fallback"}`,
+		},
+		{
+			name:   "anyOf at root",
+			schema: `{"type":"object","properties":{"a":{"type":"string"}},"anyOf":[{"required":["a"]}]}`,
+			args:   `{"unknown":true}`,
+		},
+		{
+			name:   "$ref in property",
+			schema: `{"$defs":{"tag":{"type":"string"}},"type":"object","properties":{"tag":{"$ref":"#/$defs/tag"}},"required":["tag"],"additionalProperties":false}`,
+			args:   `{"other":"value"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := build(t, []replay.Turn{
+				toolTurn("b1", tools.BatchToolName, fmt.Sprintf(`{"calls":[{"tool":"complex","args":%s},{"tool":"complex","args":null}]}`, tc.args)),
+				textTurn("done"),
+			}, nil)
+			withBatch(t, h)
+			// Register without compiled schema failure by using valid JSON Schema;
+			// admitInner must fall back to object-only validation (admitting the
+			// first call's object args while still refusing the second call's null).
+			// The handler itself may still run or be checked by dispatch; we use
+			// an object that passes admitInner's object-only fallback.
+			if err := h.tools.Register(tools.Tool{
+				Schema:   llm.ToolSchema{Name: "complex", Description: "complex", InputSchema: []byte(tc.schema)},
+				ReadOnly: true, Batchable: true,
+				Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+			}); err != nil {
+				t.Fatal(err)
+			}
+			h.loop.offered = map[string]struct{}{"complex": {}}
+			h.loop.candidates = h.loop.offered
+
+			if _, refusal := h.loop.admitInner("a batch", "complex", []byte(tc.args)); refusal != "" {
+				t.Fatalf("expected object-only fallback to admit %s, got refusal: %s", tc.args, refusal)
+			}
+			if _, refusal := h.loop.admitInner("a batch", "complex", []byte(`null`)); refusal == "" {
+				t.Fatalf("expected object-only fallback to still refuse non-object args")
+			}
+		})
+	}
+}
+
+func TestBatchIsErrorMatchesInnerSuccessCount(t *testing.T) {
+	t.Run("all refused sets IsError true", func(t *testing.T) {
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"ghost"},{"tool":"writer"}]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if res := toolResultBlock(t, h, "b1"); !res.IsError {
+			t.Fatalf("expected IsError=true when all inner calls are refused")
+		}
+	})
+
+	t.Run("all handler errors sets IsError true", func(t *testing.T) {
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"fail1"},{"tool":"fail2"}]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		registerBatchable(t, h, "fail1", func(context.Context, tools.Call) tools.Result { return tools.Errorf("boom 1") })
+		registerBatchable(t, h, "fail2", func(context.Context, tools.Call) tools.Result { return tools.Errorf("boom 2") })
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if res := toolResultBlock(t, h, "b1"); !res.IsError {
+			t.Fatalf("expected IsError=true when all inner calls return errors")
+		}
+	})
+
+	t.Run("partial success sets IsError false", func(t *testing.T) {
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"fail1"},{"tool":"ghost"},{"tool":"ok1"}]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		registerBatchable(t, h, "fail1", func(context.Context, tools.Call) tools.Result { return tools.Errorf("boom 1") })
+		registerBatchable(t, h, "ok1", func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "good"} })
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if res := toolResultBlock(t, h, "b1"); res.IsError {
+			t.Fatalf("expected IsError=false on partial success, got true")
+		}
+	})
 }

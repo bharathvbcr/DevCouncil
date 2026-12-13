@@ -7,7 +7,10 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -99,7 +102,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		return *invalid
 	}
 	var args struct {
-		Calls []batchItem `json:"calls"`
+		Calls []jsontext.Value `json:"calls"`
 	}
 	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
 		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
@@ -112,9 +115,13 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	// offered set are unsynchronised loop state and because a refusal has to
 	// be the same whatever the scheduler does.
 	slots := make([]*batchSlot, len(args.Calls))
-	for i, item := range args.Calls {
-		slot := &batchSlot{item: item, id: llm.CallID(fmt.Sprintf("%s#%d", call.ID, i+1))}
+	for i, rawItem := range args.Calls {
+		slot := &batchSlot{id: llm.CallID(fmt.Sprintf("%s#%d", call.ID, i+1))}
 		slots[i] = slot
+		if err := decodeStrictArgs(rawItem, &slot.item); err != nil {
+			slot.refusal = fmt.Sprintf("invalid batch item: %v (allowed item keys: args, match, max_lines, tool)", err)
+			continue
+		}
 		slot.refusal = l.admitBatchItem(slot)
 	}
 
@@ -158,6 +165,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
 	remaining := min(maxBatchBytes, l.toolResultCapBytes())
 	var shown []func()
+	succeeded := 0
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
@@ -173,6 +181,8 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		}
 		if slot.result.IsError {
 			text.WriteString(" — error")
+		} else {
+			succeeded++
 		}
 		text.WriteString("\n")
 		kept, whole := batchKeep(slot, batchCallBudget(remaining))
@@ -185,7 +195,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			shown = append(shown, slot.result.OnShown)
 		}
 	}
-	res := tools.Result{Text: text.String()}
+	res := tools.Result{Text: text.String(), IsError: succeeded == 0}
 	if len(shown) > 0 {
 		res.OnShown = func() {
 			for _, fn := range shown {
@@ -273,14 +283,20 @@ func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Val
 		if trimmed[0] == '"' {
 			var inner string
 			if err := json.Unmarshal([]byte(trimmed), &inner); err != nil {
-				return args, "args must be a JSON object"
+				return args, l.formatNonObjectArgsRefusal(name)
 			}
 			trimmed = strings.TrimSpace(inner)
 		}
-		if len(trimmed) == 0 || trimmed[0] != '{' || !jsontext.Value(trimmed).IsValid() {
-			return args, "args must be a JSON object"
+		val := jsontext.Value(trimmed)
+		if len(trimmed) == 0 || !val.IsValid() || val.Kind() != '{' {
+			return args, l.formatNonObjectArgsRefusal(name)
 		}
-		args = jsontext.Value(trimmed)
+		args = val
+	}
+	if schema, ok := l.tools.Schema(name); ok {
+		if refusal := validateInnerArgs(name, schema, args); refusal != "" {
+			return args, refusal
+		}
 	}
 	// The same ledger a top-level call is counted in, so a container is not a
 	// way round the repeat refusal.
@@ -289,6 +305,286 @@ func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Val
 			"arguments, so it was not run again", name, repeat-1)
 	}
 	return args, ""
+}
+
+func (l *Loop) formatNonObjectArgsRefusal(name string) string {
+	if schema, ok := l.tools.Schema(name); ok {
+		if allowed := schemaPropertyNames(schema.InputSchema); len(allowed) > 0 {
+			return fmt.Sprintf("args must be a JSON object (allowed parameters for %s: %s)", name, strings.Join(allowed, ", "))
+		}
+	}
+	return "args must be a JSON object"
+}
+
+// unsupportedInnerSchemaKeywords are JSON Schema keywords outside the subset
+// validated by validateInnerArgs. When any appears in a tool's InputSchema,
+// admitInner falls back to object-only validation to avoid false-positive
+// refusals.
+var unsupportedInnerSchemaKeywords = map[string]bool{
+	"oneOf":                 true,
+	"anyOf":                 true,
+	"allOf":                 true,
+	"not":                   true,
+	"$ref":                  true,
+	"$dynamicRef":           true,
+	"if":                    true,
+	"then":                  true,
+	"else":                  true,
+	"patternProperties":     true,
+	"unevaluatedProperties": true,
+	"dependentRequired":     true,
+	"dependentSchemas":      true,
+	"dependencies":          true,
+	"propertyNames":         true,
+}
+
+func hasUnsupportedSchemaKeyword(node any) bool {
+	switch v := node.(type) {
+	case map[string]any:
+		for k, child := range v {
+			if unsupportedInnerSchemaKeywords[k] {
+				return true
+			}
+			if hasUnsupportedSchemaKeyword(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if hasUnsupportedSchemaKeyword(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func schemaPropertyNames(raw []byte) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal(trimmed, &root); err != nil {
+		return nil
+	}
+	props, ok := root["properties"].(map[string]any)
+	if !ok || len(props) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(props))
+	for k := range props {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// validateInnerArgs validates a batch inner call's JSON object arguments
+// against the target tool's InputSchema subset (type, properties, required,
+// additionalProperties). It returns "" when valid or when the schema uses
+// unsupported keywords (falling back to object-only validation).
+func validateInnerArgs(name string, schema llm.ToolSchema, args jsontext.Value) string {
+	trimmed := bytes.TrimSpace(schema.InputSchema)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var root map[string]any
+	if err := json.Unmarshal(trimmed, &root); err != nil {
+		return ""
+	}
+	if hasUnsupportedSchemaKeyword(root) {
+		return ""
+	}
+	if rootType, ok := root["type"].(string); ok && rootType != "object" {
+		return ""
+	}
+
+	var obj map[string]jsontext.Value
+	if err := json.Unmarshal([]byte(args), &obj); err != nil {
+		return fmt.Sprintf("invalid args for %s: %v", name, err)
+	}
+
+	props, _ := root["properties"].(map[string]any)
+	allowed := make([]string, 0, len(props))
+	for k := range props {
+		allowed = append(allowed, k)
+	}
+	sort.Strings(allowed)
+
+	// Reject unknown keys when additionalProperties is explicitly false, or
+	// when it is omitted and the schema declares explicit properties. Open
+	// object schemas ({"type":"object"} or {"type":"object","properties":{}})
+	// allow arbitrary keys unless additionalProperties is false.
+	rejectUnknown := len(props) > 0
+	if ap, exists := root["additionalProperties"]; exists {
+		if apBool, ok := ap.(bool); ok {
+			rejectUnknown = !apBool
+		} else {
+			rejectUnknown = false
+		}
+	}
+
+	var reasons []string
+
+	// 1. Missing required fields.
+	if reqRaw, ok := root["required"].([]any); ok {
+		var missing []string
+		for _, item := range reqRaw {
+			if reqName, ok := item.(string); ok {
+				if _, present := obj[reqName]; !present {
+					missing = append(missing, reqName)
+				}
+			}
+		}
+		if len(missing) > 0 {
+			sort.Strings(missing)
+			reasons = append(reasons, formatKeyList("missing required", missing))
+		}
+	}
+
+	// 2. Unknown fields.
+	if rejectUnknown {
+		var unknown []string
+		for k := range obj {
+			if _, ok := props[k]; !ok {
+				unknown = append(unknown, k)
+			}
+		}
+		if len(unknown) > 0 {
+			sort.Strings(unknown)
+			reasons = append(reasons, formatKeyList("unknown", unknown))
+		}
+	}
+
+	// 3. Primitive JSON types for declared properties.
+	if len(props) > 0 {
+		presentKeys := make([]string, 0, len(obj))
+		for k := range obj {
+			if _, ok := props[k]; ok {
+				presentKeys = append(presentKeys, k)
+			}
+		}
+		sort.Strings(presentKeys)
+		for _, k := range presentKeys {
+			propSchema, ok := props[k].(map[string]any)
+			if !ok {
+				continue
+			}
+			wantTypes := extractSchemaTypes(propSchema["type"])
+			if len(wantTypes) == 0 {
+				continue
+			}
+			if !matchesAnyJSONType(obj[k], wantTypes) {
+				reasons = append(reasons, fmt.Sprintf("field %q must be %s, got %s",
+					k, strings.Join(wantTypes, " or "), jsonKindName(obj[k])))
+			}
+		}
+	}
+
+	if len(reasons) == 0 {
+		return ""
+	}
+	suffix := " (no parameters allowed)"
+	if len(allowed) > 0 {
+		suffix = fmt.Sprintf(" (allowed parameters: %s)", strings.Join(allowed, ", "))
+	}
+	return fmt.Sprintf("invalid args for %s: %s%s", name, strings.Join(reasons, "; "), suffix)
+}
+
+func formatKeyList(prefix string, keys []string) string {
+	quoted := make([]string, len(keys))
+	for i, k := range keys {
+		quoted[i] = strconv.Quote(k)
+	}
+	noun := "field"
+	if len(quoted) > 1 {
+		noun = "fields"
+	}
+	return fmt.Sprintf("%s %s %s", prefix, noun, strings.Join(quoted, ", "))
+}
+
+func extractSchemaTypes(raw any) []string {
+	switch v := raw.(type) {
+	case string:
+		if v != "" {
+			return []string{v}
+		}
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func matchesAnyJSONType(val jsontext.Value, wantTypes []string) bool {
+	k := val.Kind()
+	for _, want := range wantTypes {
+		switch want {
+		case "string":
+			if k == '"' {
+				return true
+			}
+		case "boolean":
+			if k == 't' || k == 'f' {
+				return true
+			}
+		case "number":
+			if k == '0' {
+				return true
+			}
+		case "integer":
+			if k == '0' && isJSONInteger(val) {
+				return true
+			}
+		case "array":
+			if k == '[' {
+				return true
+			}
+		case "object":
+			if k == '{' {
+				return true
+			}
+		case "null":
+			if k == 'n' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isJSONInteger(val jsontext.Value) bool {
+	s := strings.TrimSpace(string(val))
+	if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return true
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	return err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) && math.Trunc(f) == f
+}
+
+func jsonKindName(val jsontext.Value) string {
+	switch val.Kind() {
+	case '"':
+		return "string"
+	case 't', 'f':
+		return "boolean"
+	case '0':
+		return "number"
+	case '[':
+		return "array"
+	case '{':
+		return "object"
+	case 'n':
+		return "null"
+	default:
+		return "invalid"
+	}
 }
 
 // batchKeep is the part of one answer the call asked to keep, and a line that
