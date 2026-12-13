@@ -691,13 +691,13 @@ impl Store {
         };
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
-            if !extraction.literals.is_empty() {
-                symbol_ords
-                    .entry((sym.qualified_name.as_str(), sym.name.as_str()))
-                    .or_insert(ord_in_file as i64);
-            }
             {
                 let _charge = charge(&mut spent.nodes);
+                if !extraction.literals.is_empty() {
+                    symbol_ords
+                        .entry((sym.qualified_name.as_str(), sym.name.as_str()))
+                        .or_insert(ord_in_file as i64);
+                }
                 tx.prepare_cached(
                     "INSERT INTO payload_nodes
                         (payload_id, ord_in_file, name, qualified_name, kind, span_start,

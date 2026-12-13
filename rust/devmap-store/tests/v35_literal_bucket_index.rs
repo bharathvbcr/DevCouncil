@@ -192,7 +192,7 @@ fn exact_literal_search_uses_idx_payload_literals_bucket_value_plan() {
          SELECT p.path, l.line, l.span_start, l.value,
                 COALESCE(n.qualified_name, ''), COALESCE(n.name, '')
            FROM literal_buckets b
-           JOIN payload_literals l
+          CROSS JOIN payload_literals l
              ON (l.payload_id / {bucket_size}) = b.bucket AND l.value = ?
            JOIN file_rows r ON r.payload_id = l.payload_id
            JOIN generations g

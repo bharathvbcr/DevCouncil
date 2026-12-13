@@ -436,11 +436,15 @@ impl Store {
                         ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
                  )"
             );
+            // `CROSS JOIN` pins the bucket list as the outer loop: since v37
+            // made `payload_literals` a rowid table with a `(payload_id, ...)`
+            // unique index, the planner otherwise prefers scanning that index
+            // and filtering by bucket, which never touches the value index.
             let count_sql = format!(
                 "{cte}
                  SELECT COUNT(*)
                    FROM literal_buckets b
-                   JOIN payload_literals l
+                  CROSS JOIN payload_literals l
                      ON (l.payload_id / {bucket_size}) = b.bucket AND l.value = ?
                    JOIN file_rows r ON r.payload_id = l.payload_id
                    JOIN generations g
@@ -451,7 +455,7 @@ impl Store {
                  SELECT p.path, l.line, l.span_start, l.value,
                         COALESCE(n.qualified_name, ''), COALESCE(n.name, '')
                    FROM literal_buckets b
-                   JOIN payload_literals l
+                  CROSS JOIN payload_literals l
                      ON (l.payload_id / {bucket_size}) = b.bucket AND l.value = ?
                    JOIN file_rows r ON r.payload_id = l.payload_id
                    JOIN generations g
