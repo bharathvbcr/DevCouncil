@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -425,6 +426,9 @@ func splitShellClauses(command string) [][]string {
 	return clauses
 }
 
+// clauseInvokesRemotePRMutation reports whether one shell clause merges or
+// closes a pull request on the remote: `gh pr merge`, `gh pr close`, or a
+// `gh api` call that does the same through the REST or GraphQL surface.
 func clauseInvokesRemotePRMutation(tokens []string) bool {
 	i := 0
 	for i < len(tokens) {
@@ -450,18 +454,133 @@ func clauseInvokesRemotePRMutation(tokens []string) bool {
 		}
 		break
 	}
-	if i+2 >= len(tokens) {
+	if i >= len(tokens) {
 		return false
 	}
 	prog := commandBasename(tokens[i])
 	if prog != "gh" && prog != "gh.exe" {
 		return false
 	}
-	if tokens[i+1] != "pr" {
+	i++
+	// gh's repository selector may precede the command: `gh -R owner/repo api ...`.
+	for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+		if (tokens[i] == "-R" || tokens[i] == "--repo") && i+1 < len(tokens) {
+			i++
+		}
+		i++
+	}
+	if i >= len(tokens) {
 		return false
 	}
-	sub := tokens[i+2]
-	return sub == "merge" || sub == "close"
+	switch tokens[i] {
+	case "pr":
+		return i+1 < len(tokens) && (tokens[i+1] == "merge" || tokens[i+1] == "close")
+	case "api":
+		return ghAPIMutatesPullRequest(tokens[i+1:])
+	}
+	return false
+}
+
+// ghAPIValueFlags are the `gh api` flags that consume the next token.
+var ghAPIValueFlags = map[string]bool{
+	"-X": true, "--method": true, "-f": true, "-F": true, "--field": true,
+	"--raw-field": true, "-H": true, "--header": true, "--input": true,
+	"-q": true, "--jq": true, "-t": true, "--template": true, "--cache": true,
+	"--hostname": true, "-p": true, "--preview": true,
+}
+
+// pullMergePath and pullPath match the REST endpoints that merge or edit a pull
+// request (and the issue endpoint, which edits a pull request's state too).
+var (
+	pullMergePath = regexp.MustCompile(`(^|/)pulls/[^/]+/merge$`)
+	pullEditPath  = regexp.MustCompile(`(^|/)(pulls|issues)/[^/]+$`)
+)
+
+// graphqlPRMutations are the GraphQL mutations that merge, close or queue the
+// merge of a pull request. Matched case-insensitively against the query text.
+var graphqlPRMutations = []string{"mergepullrequest", "closepullrequest", "enablepullrequestautomerge"}
+
+// ghAPIMutatesPullRequest decides, fail-closed, whether the arguments of a
+// `gh api` call merge or close a pull request. A body the policy cannot read
+// (`--input`, a `@file` field value) on a write-capable request counts as one.
+func ghAPIMutatesPullRequest(args []string) bool {
+	var method, endpoint string
+	var hasBody, unreadable bool
+	fields := map[string]string{}
+	for j := 0; j < len(args); j++ {
+		arg := args[j]
+		if arg == "--" {
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			if endpoint == "" {
+				endpoint = arg
+			}
+			continue
+		}
+		name, value, hasValue := arg, "", false
+		switch {
+		case strings.HasPrefix(arg, "--"):
+			if k, v, ok := strings.Cut(arg, "="); ok {
+				name, value, hasValue = k, v, true
+			}
+		case len(arg) > 2 && ghAPIValueFlags[arg[:2]]:
+			name, value, hasValue = arg[:2], arg[2:], true
+		}
+		if !hasValue && ghAPIValueFlags[name] && j+1 < len(args) {
+			j++
+			value, hasValue = args[j], true
+		}
+		switch name {
+		case "-X", "--method":
+			method = strings.ToUpper(strings.TrimSpace(value))
+		case "-f", "-F", "--field", "--raw-field":
+			hasBody = true
+			key, val, _ := strings.Cut(value, "=")
+			fields[strings.ToLower(strings.TrimSpace(key))] = val
+			if strings.HasPrefix(val, "@") {
+				unreadable = true
+			}
+		case "--input":
+			hasBody, unreadable = true, true
+		}
+	}
+	if method == "" {
+		method = "GET"
+		if hasBody {
+			method = "POST" // gh sends a request with fields or --input as POST
+		}
+	}
+	endpoint = strings.TrimPrefix(endpoint, "https://")
+	endpoint = strings.TrimPrefix(endpoint, "http://")
+	if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
+		endpoint = endpoint[:q]
+	}
+	if slash := strings.Index(endpoint, "/"); slash >= 0 && strings.Contains(endpoint[:slash], ".") {
+		endpoint = endpoint[slash:] // drop the host
+	}
+	endpoint = strings.Trim(endpoint, "/")
+	endpoint = strings.TrimPrefix(endpoint, "api/v3/") // GitHub Enterprise REST prefix
+
+	if endpoint == "graphql" {
+		if unreadable {
+			return true
+		}
+		query := strings.ToLower(fields["query"])
+		for _, m := range graphqlPRMutations {
+			if strings.Contains(query, m) {
+				return true
+			}
+		}
+		return strings.Contains(query, "updatepullrequest") && strings.Contains(query, "closed")
+	}
+	if pullMergePath.MatchString(endpoint) {
+		return true
+	}
+	if pullEditPath.MatchString(endpoint) && method != "GET" && method != "HEAD" {
+		return unreadable || strings.EqualFold(strings.TrimSpace(fields["state"]), "closed")
+	}
+	return false
 }
 
 func isEnvAssignment(token string) bool {
@@ -484,7 +603,7 @@ func isEnvAssignment(token string) bool {
 }
 
 func commandBasename(token string) string {
-	idx := strings.LastIndexAny(token, `/\`)
+	idx := strings.LastIndexAny(token, `/\\`)
 	if idx >= 0 {
 		token = token[idx+1:]
 	}
