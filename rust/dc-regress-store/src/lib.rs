@@ -578,6 +578,20 @@ impl CodeGraph for StoreGraph<'_> {
             if report.blast_radius.layers.truncated {
                 collector.push_reason("affected-tests blast layers truncated by token budget");
             }
+            // A blast band trimmed by the per-layer sample cap means tests
+            // reachable only through the omitted symbols may be missing.
+            let omitted: usize = report
+                .blast_radius
+                .layers
+                .items
+                .iter()
+                .map(|layer| layer.nodes_omitted as usize)
+                .sum();
+            if omitted > 0 {
+                collector.push_reason(format!(
+                    "{omitted} blast symbol(s) omitted by per-layer sample cap in affected-tests walk"
+                ));
+            }
             for test in &report.tests.items {
                 let distance = test.depth as u32;
                 nearest
@@ -1347,6 +1361,748 @@ mod tests {
             );
 
             let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    mod walk_incompleteness_tests {
+        use crate::{StoreGraph, CONE_BUDGET, TESTS_BUDGET};
+        use dc_regress::{CodeGraph, Unavailable};
+        use devmap_extract::model::EdgeKind;
+        use devmap_query::model::{Request, ResolutionAvailability};
+        use devmap_query::StoreQueryEngine;
+        use devmap_resolve::model::{Resolution, ResolutionResult, ResolvedEdge};
+        use devmap_store::{GenerationWriteOpts, Store};
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "dc-regress-store-incomplete-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn git(cwd: &Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        fn index_repo(repo: &Path, rels: &[&str]) -> Store {
+            let db_path = repo.join(".devmap/codeintel/devmap.sqlite");
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            let canon = repo.canonicalize().unwrap();
+            store.bind_repo_root(&canon).unwrap();
+            let exts: Vec<_> = rels
+                .iter()
+                .map(|rel| {
+                    devmap_extract::extract_file(rel, &fs::read_to_string(repo.join(rel)).unwrap())
+                })
+                .collect();
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            let head = git(repo, &["rev-parse", "HEAD"]);
+            store
+                .save_generation_with_metadata(
+                    &exts,
+                    &res,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                    &head,
+                )
+                .unwrap();
+            let _ = store.write_latest_csr_sidecar().unwrap();
+            store
+        }
+
+        /// Builds a git repo with a 5-hop call chain `n4 -> n3 -> n2 -> n1 -> n0`
+        /// plus a test calling `n4`, where commit `c2` modifies `n0`.
+        fn setup_deep_chain_repo(tag: &str) -> (PathBuf, String, String, Store) {
+            let repo = temp_dir(tag);
+            fs::create_dir_all(repo.join("src")).unwrap();
+            fs::create_dir_all(repo.join("tests")).unwrap();
+            fs::write(
+                repo.join("src/n0.rs"),
+                "pub fn n0(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/n1.rs"),
+                "use crate::n0::n0;\npub fn n1(x: i32) -> i32 {\n    n0(x)\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/n2.rs"),
+                "use crate::n1::n1;\npub fn n2(x: i32) -> i32 {\n    n1(x)\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/n3.rs"),
+                "use crate::n2::n2;\npub fn n3(x: i32) -> i32 {\n    n2(x)\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/n4.rs"),
+                "use crate::n3::n3;\npub fn n4(x: i32) -> i32 {\n    n3(x)\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("tests/chain_test.rs"),
+                "use crate::n4::n4;\n#[test]\nfn chain_smoke() {\n    assert_eq!(n4(1), 2);\n}\n",
+            )
+            .unwrap();
+
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-m", "initial chain"]);
+            let c1 = git(&repo, &["rev-parse", "HEAD"]);
+
+            fs::write(
+                repo.join("src/n0.rs"),
+                "pub fn n0(x: i32) -> i32 {\n    x + 42\n}\n",
+            )
+            .unwrap();
+            git(&repo, &["add", "src/n0.rs"]);
+            git(&repo, &["commit", "-m", "change n0"]);
+            let c2 = git(&repo, &["rev-parse", "HEAD"]);
+
+            let store = index_repo(
+                &repo,
+                &[
+                    "src/n0.rs",
+                    "src/n1.rs",
+                    "src/n2.rs",
+                    "src/n3.rs",
+                    "src/n4.rs",
+                    "tests/chain_test.rs",
+                ],
+            );
+            (repo, c1, c2, store)
+        }
+
+        #[test]
+        fn depth_capped_walks_report_incomplete_when_not_token_truncated() {
+            let (repo, _c1, _c2, store) = setup_deep_chain_repo("depth-cap");
+            let engine = StoreQueryEngine::new(&store);
+
+            // Confirm the underlying devmap-query calls hit walk_incomplete without
+            // triggering token-budget truncation.
+            let traced = engine
+                .trace(Request {
+                    query: "src/n4.rs::n4".to_string(),
+                    token_budget: CONE_BUDGET,
+                    min_confidence: 0.0,
+                    max_depth: 3,
+                })
+                .unwrap();
+            assert!(!traced.truncated);
+            assert!(
+                traced.walk_incomplete.is_some(),
+                "expected depth-capped trace to set walk_incomplete"
+            );
+
+            let layered = engine
+                .impact_layered(Request {
+                    query: "src/n0.rs::n0".to_string(),
+                    token_budget: CONE_BUDGET,
+                    min_confidence: 0.0,
+                    max_depth: 3,
+                })
+                .unwrap();
+            assert!(!layered.blast_radius.layers.truncated);
+            assert!(!layered.edges.truncated);
+            assert!(
+                layered.blast_radius.layers.walk_incomplete.is_some()
+                    || layered.edges.walk_incomplete.is_some(),
+                "expected depth-capped impact_layered to set walk_incomplete"
+            );
+
+            let affected = engine
+                .affected_tests(&["src/n0.rs::n0".to_string()], TESTS_BUDGET, 0.0, 3)
+                .unwrap();
+            assert!(!affected.tests.truncated);
+            assert!(!affected.blast_radius.layers.truncated);
+            assert!(
+                affected.tests.walk_incomplete.is_some()
+                    || affected.blast_radius.layers.walk_incomplete.is_some(),
+                "expected depth-capped affected_tests to set walk_incomplete"
+            );
+
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+            let (_cone, cone_incomplete) = graph.cone("src/n4.rs::n4", 3);
+            assert!(
+                cone_incomplete.is_incomplete(),
+                "depth-capped cone must be incomplete"
+            );
+
+            let (_impacted, impacted_incomplete) =
+                graph.impacted(&["src/n0.rs::n0".to_string()], 3);
+            assert!(
+                impacted_incomplete.is_incomplete(),
+                "depth-capped impacted must be incomplete"
+            );
+
+            let (_tests, tests_incomplete) =
+                graph.affected_tests(&["src/n0.rs::n0".to_string()], 3);
+            assert!(
+                tests_incomplete.is_incomplete(),
+                "depth-capped affected_tests must be incomplete"
+            );
+
+            drop(graph);
+            drop(engine);
+            drop(store);
+            let _ = fs::remove_dir_all(&repo);
+        }
+
+        #[test]
+        fn unavailable_generation_reports_incomplete_across_all_walks() {
+            let repo = temp_dir("empty-gen");
+            let db_path = repo.join(".devmap/codeintel/devmap.sqlite");
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            let engine = StoreQueryEngine::new(&store);
+
+            let traced = engine
+                .trace(Request {
+                    query: "src/lib.rs::target_fn".to_string(),
+                    token_budget: CONE_BUDGET,
+                    min_confidence: 0.0,
+                    max_depth: 3,
+                })
+                .unwrap();
+            assert!(!traced.truncated);
+            assert!(matches!(
+                traced.resolution,
+                ResolutionAvailability::Unavailable { .. }
+            ));
+
+            let layered = engine
+                .impact_layered(Request {
+                    query: "src/lib.rs::target_fn".to_string(),
+                    token_budget: CONE_BUDGET,
+                    min_confidence: 0.0,
+                    max_depth: 3,
+                })
+                .unwrap();
+            assert!(!layered.blast_radius.layers.truncated);
+            assert!(!layered.edges.truncated);
+            assert!(matches!(
+                layered.blast_radius.layers.resolution,
+                ResolutionAvailability::Unavailable { .. }
+            ));
+            assert!(matches!(
+                layered.edges.resolution,
+                ResolutionAvailability::Unavailable { .. }
+            ));
+
+            let affected = engine
+                .affected_tests(&["src/lib.rs::target_fn".to_string()], TESTS_BUDGET, 0.0, 3)
+                .unwrap();
+            assert!(!affected.tests.truncated);
+            assert!(!affected.blast_radius.layers.truncated);
+            assert!(matches!(
+                affected.tests.resolution,
+                ResolutionAvailability::Unavailable { .. }
+            ));
+            assert!(matches!(
+                affected.blast_radius.layers.resolution,
+                ResolutionAvailability::Unavailable { .. }
+            ));
+
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+            let (_cone, cone_incomplete) = graph.cone("src/lib.rs::target_fn", 3);
+            assert!(
+                cone_incomplete.is_incomplete(),
+                "cone on empty generation must be incomplete"
+            );
+
+            let (_impacted, impacted_incomplete) =
+                graph.impacted(&["src/lib.rs::target_fn".to_string()], 3);
+            assert!(
+                impacted_incomplete.is_incomplete(),
+                "impacted on empty generation must be incomplete"
+            );
+
+            let (_tests, tests_incomplete) =
+                graph.affected_tests(&["src/lib.rs::target_fn".to_string()], 3);
+            assert!(
+                tests_incomplete.is_incomplete(),
+                "affected_tests on empty generation must be incomplete"
+            );
+
+            drop(graph);
+            drop(engine);
+            drop(store);
+            let _ = fs::remove_dir_all(&repo);
+        }
+
+        #[test]
+        fn affected_tests_reports_incomplete_on_unmatched_target_and_nodes_omitted() {
+            let repo = temp_dir("unmatched-and-omitted");
+            fs::create_dir_all(repo.join("src")).unwrap();
+            fs::create_dir_all(repo.join("tests")).unwrap();
+            fs::write(
+                repo.join("src/lib.rs"),
+                "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+            // 55 callers at depth 1 exceed BLAST_LAYER_NODE_SAMPLE (50) while staying
+            // well under TRAVERSAL_MAX_NODES (5_000) and TESTS_BUDGET (60_000).
+            let mut callers_src = String::from("use crate::lib::target_fn;\n");
+            for i in 0..55 {
+                callers_src.push_str(&format!(
+                    "pub fn caller_{i}() -> i32 {{\n    target_fn({i})\n}}\n"
+                ));
+            }
+            fs::write(repo.join("src/callers.rs"), callers_src).unwrap();
+            fs::write(
+                repo.join("src/smoke_test.rs"),
+                "use crate::lib::target_fn;\n#[test]\nfn smoke() {\n    let _ = target_fn(1);\n}\n",
+            )
+            .unwrap();
+
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-m", "initial"]);
+
+            let store = index_repo(
+                &repo,
+                &["src/lib.rs", "src/callers.rs", "src/smoke_test.rs"],
+            );
+            let engine = StoreQueryEngine::new(&store);
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+
+            // 1. Unmatched target in affected_tests.
+            let unmatched_seeds = vec!["src/missing.rs::ghost".to_string()];
+            let unmatched_report = engine
+                .affected_tests(&unmatched_seeds, TESTS_BUDGET, 0.0, 3)
+                .unwrap();
+            assert!(!unmatched_report.tests.truncated);
+            assert!(!unmatched_report.blast_radius.layers.truncated);
+            assert!(
+                !unmatched_report.blast_radius.unmatched_targets.is_empty(),
+                "expected unmatched_targets to be non-empty"
+            );
+            let (_tests, unmatched_incomplete) = graph.affected_tests(&unmatched_seeds, 3);
+            assert!(
+                unmatched_incomplete.is_incomplete(),
+                "affected_tests with unmatched_targets must be incomplete"
+            );
+
+            // 2. Band with nodes_omitted > 0 in affected_tests (no truncation, no walk_incomplete).
+            let omitted_seeds = vec!["src/lib.rs::target_fn".to_string()];
+            let omitted_report = engine
+                .affected_tests(&omitted_seeds, TESTS_BUDGET, 0.0, 3)
+                .unwrap();
+            assert!(!omitted_report.tests.truncated);
+            assert!(!omitted_report.blast_radius.layers.truncated);
+            assert!(
+                omitted_report.tests.walk_incomplete.is_none(),
+                "unexpected tests.walk_incomplete: {:?}",
+                omitted_report.tests.walk_incomplete
+            );
+            assert!(omitted_report.blast_radius.layers.walk_incomplete.is_none());
+            assert!(omitted_report.blast_radius.unmatched_targets.is_empty());
+            assert!(
+                omitted_report
+                    .blast_radius
+                    .layers
+                    .items
+                    .iter()
+                    .any(|layer| layer.nodes_omitted > 0),
+                "expected at least one blast layer to have nodes_omitted > 0"
+            );
+            let (_tests, omitted_incomplete) = graph.affected_tests(&omitted_seeds, 3);
+            assert!(
+                omitted_incomplete.is_incomplete(),
+                "affected_tests with nodes_omitted > 0 must be incomplete"
+            );
+
+            drop(graph);
+            drop(engine);
+            drop(store);
+            let _ = fs::remove_dir_all(&repo);
+        }
+
+        #[test]
+        fn traversal_max_nodes_cap_reports_incomplete_across_all_walks() {
+            let repo = temp_dir("max-nodes");
+            fs::create_dir_all(repo.join("src")).unwrap();
+            fs::write(repo.join("src/lib.rs"), "pub fn hub() {}\n").unwrap();
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-m", "initial"]);
+            let head = git(&repo, &["rev-parse", "HEAD"]);
+
+            let db_path = repo.join(".devmap/codeintel/devmap.sqlite");
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            store.bind_repo_root(&repo.canonicalize().unwrap()).unwrap();
+
+            let exts = vec![devmap_extract::extract_file(
+                "src/lib.rs",
+                "pub fn hub() {}\n",
+            )];
+            let resolution = Arc::new(Resolution::SameFile {
+                target_symbol: "src/lib.rs::hub".to_string(),
+                target_file: "src/lib.rs".to_string(),
+            });
+            let mut edges = Vec::with_capacity(10_010);
+            for i in 0..5_005 {
+                // Inbound callers of hub (hits TRAVERSAL_MAX_NODES = 5_000 for impacted/affected_tests)
+                edges.push(ResolvedEdge::resolved(
+                    "src/callers.rs".to_string(),
+                    "src/lib.rs".to_string(),
+                    format!("src/callers.rs::caller_{i}"),
+                    "src/lib.rs::hub".to_string(),
+                    EdgeKind::Calls,
+                    Arc::clone(&resolution),
+                    None,
+                ));
+                // Outbound callees of hub (hits TRAVERSAL_MAX_NODES = 5_000 for cone)
+                edges.push(ResolvedEdge::resolved(
+                    "src/lib.rs".to_string(),
+                    "src/callees.rs".to_string(),
+                    "src/lib.rs::hub".to_string(),
+                    format!("src/callees.rs::callee_{i}"),
+                    EdgeKind::Calls,
+                    Arc::clone(&resolution),
+                    None,
+                ));
+            }
+            let res = ResolutionResult {
+                edges,
+                receiver_types: BTreeMap::new(),
+                reexport_chains: BTreeMap::new(),
+                unresolved: Vec::new(),
+            };
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store
+                .save_generation_with_metadata(
+                    &exts,
+                    &res,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                    &head,
+                )
+                .unwrap();
+            let _ = store.write_latest_csr_sidecar().unwrap();
+
+            let engine = StoreQueryEngine::new(&store);
+            let affected = engine
+                .affected_tests(&["src/lib.rs::hub".to_string()], TESTS_BUDGET, 0.0, 2)
+                .unwrap();
+            assert!(!affected.tests.truncated);
+            assert!(
+                affected
+                    .tests
+                    .walk_incomplete
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("5000")),
+                "expected TRAVERSAL_MAX_NODES cap in walk_incomplete, got {:?}",
+                affected.tests.walk_incomplete
+            );
+
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+            let (_cone, cone_incomplete) = graph.cone("src/lib.rs::hub", 2);
+            assert!(
+                cone_incomplete.is_incomplete(),
+                "TRAVERSAL_MAX_NODES-capped cone must be incomplete"
+            );
+
+            let (_impacted, impacted_incomplete) =
+                graph.impacted(&["src/lib.rs::hub".to_string()], 2);
+            assert!(
+                impacted_incomplete.is_incomplete(),
+                "TRAVERSAL_MAX_NODES-capped impacted must be incomplete"
+            );
+
+            let (_tests, tests_incomplete) =
+                graph.affected_tests(&["src/lib.rs::hub".to_string()], 2);
+            assert!(
+                tests_incomplete.is_incomplete(),
+                "TRAVERSAL_MAX_NODES-capped affected_tests must be incomplete"
+            );
+
+            drop(graph);
+            drop(engine);
+            drop(store);
+            let _ = fs::remove_dir_all(&repo);
+        }
+
+        #[test]
+        fn coverage_gap_reports_incomplete_across_all_walks() {
+            let repo = temp_dir("coverage-gap");
+            fs::create_dir_all(repo.join("src")).unwrap();
+            fs::create_dir_all(repo.join("tests")).unwrap();
+            fs::write(
+                repo.join("src/lib.rs"),
+                "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/caller.rs"),
+                "use crate::lib::target_fn;\npub fn caller() -> i32 {\n    target_fn(1)\n}\n",
+            )
+            .unwrap();
+            // A file with a syntax error creates a parse coverage gap in the generation.
+            fs::write(repo.join("src/broken.rs"), "pub fn broken( {{{{{\n").unwrap();
+            fs::write(
+                repo.join("tests/smoke_test.rs"),
+                "use crate::caller::caller;\n#[test]\nfn smoke() {\n    assert_eq!(caller(), 2);\n}\n",
+            )
+            .unwrap();
+
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-m", "initial with broken file"]);
+
+            let store = index_repo(
+                &repo,
+                &[
+                    "src/lib.rs",
+                    "src/caller.rs",
+                    "src/broken.rs",
+                    "tests/smoke_test.rs",
+                ],
+            );
+            let engine = StoreQueryEngine::new(&store);
+
+            let traced = engine
+                .trace(Request {
+                    query: "src/caller.rs::caller".to_string(),
+                    token_budget: CONE_BUDGET,
+                    min_confidence: 0.0,
+                    max_depth: 3,
+                })
+                .unwrap();
+            assert!(!traced.truncated);
+            assert!(
+                traced.walk_incomplete.is_some(),
+                "expected coverage gap in trace.walk_incomplete"
+            );
+
+            let layered = engine
+                .impact_layered(Request {
+                    query: "src/lib.rs::target_fn".to_string(),
+                    token_budget: CONE_BUDGET,
+                    min_confidence: 0.0,
+                    max_depth: 3,
+                })
+                .unwrap();
+            assert!(!layered.blast_radius.layers.truncated);
+            assert!(!layered.edges.truncated);
+            assert!(
+                layered.blast_radius.layers.walk_incomplete.is_some()
+                    || layered.edges.walk_incomplete.is_some(),
+                "expected coverage gap in impact_layered walk_incomplete"
+            );
+
+            let affected = engine
+                .affected_tests(&["src/lib.rs::target_fn".to_string()], TESTS_BUDGET, 0.0, 3)
+                .unwrap();
+            assert!(!affected.tests.truncated);
+            assert!(!affected.blast_radius.layers.truncated);
+            assert!(
+                affected.tests.walk_incomplete.is_some()
+                    || affected.blast_radius.layers.walk_incomplete.is_some(),
+                "expected coverage gap in affected_tests walk_incomplete"
+            );
+
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+            let (_cone, cone_incomplete) = graph.cone("src/caller.rs::caller", 3);
+            assert!(
+                cone_incomplete.is_incomplete(),
+                "cone with coverage gap must be incomplete"
+            );
+
+            let (_impacted, impacted_incomplete) =
+                graph.impacted(&["src/lib.rs::target_fn".to_string()], 3);
+            assert!(
+                impacted_incomplete.is_incomplete(),
+                "impacted with coverage gap must be incomplete"
+            );
+
+            let (_tests, tests_incomplete) =
+                graph.affected_tests(&["src/lib.rs::target_fn".to_string()], 3);
+            assert!(
+                tests_incomplete.is_incomplete(),
+                "affected_tests with coverage gap must be incomplete"
+            );
+
+            drop(graph);
+            drop(engine);
+            drop(store);
+            let _ = fs::remove_dir_all(&repo);
+        }
+
+        #[test]
+        fn blast_and_suspects_emit_incomplete_markers_when_depth_exceeds_three() {
+            let (repo, c1, c2, store) = setup_deep_chain_repo("blast-suspects-depth");
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+
+            let blast_report = dc_regress::blast(&repo, &graph, &c1, &c2, 3);
+            assert!(
+                !blast_report.complete,
+                "depth-capped blast must set complete: false: {:?}",
+                blast_report.unavailable
+            );
+            assert!(
+                blast_report
+                    .unavailable
+                    .iter()
+                    .any(|u| matches!(u, Unavailable::ImpactIncomplete { .. })),
+                "expected Unavailable::ImpactIncomplete in blast report: {:?}",
+                blast_report.unavailable
+            );
+            assert!(
+                blast_report
+                    .unavailable
+                    .iter()
+                    .any(|u| matches!(u, Unavailable::AffectedTestsIncomplete { .. })),
+                "expected Unavailable::AffectedTestsIncomplete in blast report: {:?}",
+                blast_report.unavailable
+            );
+
+            let suspect_report = dc_regress::suspects(
+                &repo,
+                &graph,
+                "n4",
+                &c1,
+                &c2,
+                dc_regress::DEFAULT_CONE_DEPTH,
+            );
+            assert!(
+                !suspect_report.complete,
+                "depth-capped suspects must set complete: false: {:?}",
+                suspect_report.unavailable
+            );
+            assert!(
+                suspect_report
+                    .unavailable
+                    .iter()
+                    .any(|u| matches!(u, Unavailable::ConeIncomplete { .. })),
+                "expected Unavailable::ConeIncomplete in suspect report: {:?}",
+                suspect_report.unavailable
+            );
+
+            drop(graph);
+            drop(store);
+            let _ = fs::remove_dir_all(&repo);
+        }
+
+        #[test]
+        fn complete_walk_within_limits_remains_complete() {
+            let repo = temp_dir("complete-walk");
+            fs::create_dir_all(repo.join("src")).unwrap();
+            fs::create_dir_all(repo.join("tests")).unwrap();
+            fs::write(
+                repo.join("src/lib.rs"),
+                "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/caller.rs"),
+                "use crate::lib::target_fn;\npub fn caller() -> i32 {\n    target_fn(1)\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/smoke_test.rs"),
+                "use crate::caller::caller;\n#[test]\nfn smoke() {\n    let _ = caller();\n}\n",
+            )
+            .unwrap();
+
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-m", "initial"]);
+            let c1 = git(&repo, &["rev-parse", "HEAD"]);
+
+            fs::write(
+                repo.join("src/lib.rs"),
+                "pub fn target_fn(x: i32) -> i32 {\n    x + 42\n}\n",
+            )
+            .unwrap();
+            git(&repo, &["add", "src/lib.rs"]);
+            git(&repo, &["commit", "-m", "change target_fn"]);
+            let c2 = git(&repo, &["rev-parse", "HEAD"]);
+
+            let store = index_repo(&repo, &["src/lib.rs", "src/caller.rs", "src/smoke_test.rs"]);
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+
+            let (_cone, cone_incomplete) = graph.cone("src/caller.rs::caller", 3);
+            assert!(
+                !cone_incomplete.is_incomplete(),
+                "complete cone must not be incomplete"
+            );
+
+            let (_impacted, impacted_incomplete) =
+                graph.impacted(&["src/lib.rs::target_fn".to_string()], 3);
+            assert!(
+                !impacted_incomplete.is_incomplete(),
+                "complete impacted must not be incomplete"
+            );
+
+            let (_tests, tests_incomplete) =
+                graph.affected_tests(&["src/lib.rs::target_fn".to_string()], 3);
+            assert!(
+                !tests_incomplete.is_incomplete(),
+                "complete affected_tests must not be incomplete"
+            );
+
+            let blast_report = dc_regress::blast(&repo, &graph, &c1, &c2, 3);
+            assert!(
+                blast_report.complete,
+                "complete blast walk must set complete: true, unavailable: {:?}",
+                blast_report.unavailable
+            );
+            assert!(blast_report.unavailable.is_empty());
+
+            let suspect_report = dc_regress::suspects(
+                &repo,
+                &graph,
+                "caller",
+                &c1,
+                &c2,
+                dc_regress::DEFAULT_CONE_DEPTH,
+            );
+            assert!(
+                suspect_report.complete,
+                "complete suspects walk must set complete: true, unavailable: {:?}",
+                suspect_report.unavailable
+            );
+            assert!(suspect_report.unavailable.is_empty());
+
+            drop(graph);
+            drop(store);
+            let _ = fs::remove_dir_all(&repo);
         }
     }
 }
