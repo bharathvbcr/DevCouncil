@@ -1439,11 +1439,17 @@ fn dead_over_a_lane_does_not_list_a_cycle_the_delta_deleted() {
         !dead.to_string().contains("cyc_one"),
         "the deleted cycle is still listed: {dead}"
     );
+    // Since #298 a dirty lane recomputes the cluster scan over the merged
+    // graph instead of dropping the base's scan with a reason, so the deleted
+    // cycle answers as a completed pass that found none, not as missing.
+    assert_eq!(
+        dead["dead_clusters"],
+        serde_json::json!([]),
+        "the merged-graph scan must run and find no cycle: {dead}"
+    );
     assert!(
-        dead["dead_clusters_incomplete"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("delta") && reason.contains("src/cyc.py")),
-        "the answer must say the cluster scan was dropped, naming the delta: {dead}"
+        dead.get("dead_clusters_incomplete").is_none(),
+        "a recomputed scan is complete: {dead}"
     );
 }
 
