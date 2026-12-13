@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1074,4 +1076,356 @@ func mustReadFile(t *testing.T, path string) string {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	return string(b)
+}
+
+func makeFakeBinDirForPRGateAction(t *testing.T, baseSHA, headSHA, dcverifyReply string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	dmSrc := makeFakeDevmapForPRGate(t, baseSHA, headSHA)
+	dcvSrc := makeFakeDCVerifyForPRGate(t, dcverifyReply)
+	for _, pair := range [][2]string{
+		{dmSrc, filepath.Join(binDir, "devmap")},
+		{dcvSrc, filepath.Join(binDir, "dcverify")},
+	} {
+		data, err := os.ReadFile(pair[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pair[1], data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return binDir
+}
+
+func TestPRGateE2EActionSubcommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	binDir := makeFakeBinDirForPRGateAction(t, base, head, e2eCleanDCVerify)
+
+	var oidcHits, relayHits, statusPosts, commentPosts int
+	oidcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oidcHits++
+		_ = json.NewEncoder(w).Encode(map[string]string{"value": "oidc-jwt"})
+	}))
+	defer oidcSrv.Close()
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relayHits++
+		_ = json.NewEncoder(w).Encode(map[string]any{"allowed": true})
+	}))
+	defer relaySrv.Close()
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/octo/repo/statuses/"+head:
+			statusPosts++
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/octo/repo/issues/17/comments":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/octo/repo/issues/17/comments":
+			commentPosts++
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":99}`))
+		default:
+			t.Fatalf("unexpected GitHub request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ghSrv.Close()
+
+	// 1. Same-repo private PR: OIDC auth + env unset + outputs + summary + GitHub status & comment.
+	t.Setenv("DEVMAP_BIN", "/nonexistent/evil-devmap")
+	t.Setenv("MANVI_VERIFY_BINARY", "/nonexistent/evil-dcverify")
+	t.Setenv("DEVCOUNCIL_ALLOW_NO_DCVERIFY", "1")
+	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", oidcSrv.URL)
+	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "oidc-req-secret")
+	t.Setenv("GITHUB_TOKEN", "ghs_test_token")
+
+	outDir := t.TempDir()
+	ghOutput := filepath.Join(t.TempDir(), "github_output.txt")
+	ghSummary := filepath.Join(t.TempDir(), "github_summary.md")
+	t.Setenv("GITHUB_OUTPUT", ghOutput)
+	t.Setenv("GITHUB_STEP_SUMMARY", ghSummary)
+
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", binDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", outDir,
+		"--relay-url", relaySrv.URL,
+		"--repo-visibility", "private",
+		"--github-repository", "octo/repo",
+		"--github-repo-id", "100",
+		"--pr-head-repo-id", "100",
+		"--pr-number", "17",
+		"--github-api-base", ghSrv.URL,
+	})
+	restoreErr()
+	restoreOut()
+
+	if code != 0 {
+		t.Fatalf("action same-repo exit=%d want 0\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
+	}
+	if oidcHits != 1 || relayHits != 1 || statusPosts != 1 || commentPosts != 1 {
+		t.Fatalf("hits: oidc=%d relay=%d status=%d comment=%d", oidcHits, relayHits, statusPosts, commentPosts)
+	}
+	if os.Getenv("DEVMAP_BIN") != "" || os.Getenv("DEVCOUNCIL_ALLOW_NO_DCVERIFY") != "" {
+		t.Fatalf("override env vars were not unset")
+	}
+	outText := mustReadFile(t, ghOutput)
+	for _, want := range []string{"outcome=success\n", "exit_code=0\n", "should_post=true\n", "status_state=success\n", "has_sarif=true\n"} {
+		if !strings.Contains(outText, want) {
+			t.Fatalf("GITHUB_OUTPUT missing %q:\n%s", want, outText)
+		}
+	}
+	summaryText := mustReadFile(t, ghSummary)
+	if !strings.HasPrefix(summaryText, prgate.StickyMarker+"\n") {
+		t.Fatalf("GITHUB_STEP_SUMMARY missing sticky marker:\n%s", summaryText)
+	}
+
+	// 2. Fork PR + public repo: bypasses OIDC relay AND skips GitHub writes, still writes summary.
+	forkSummary := filepath.Join(t.TempDir(), "fork_summary.md")
+	forkOutput := filepath.Join(t.TempDir(), "fork_output.txt")
+	t.Setenv("GITHUB_OUTPUT", forkOutput)
+	t.Setenv("GITHUB_STEP_SUMMARY", forkSummary)
+	stdout2, restoreOut2 := swapStdout(t)
+	stderr2, restoreErr2 := swapStderr(t)
+	code2 := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", binDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", t.TempDir(),
+		"--relay-url", relaySrv.URL,
+		"--repo-visibility", "public",
+		"--github-repository", "octo/repo",
+		"--github-repo-id", "100",
+		"--pr-head-repo-id", "999",
+		"--pr-number", "17",
+		"--github-api-base", ghSrv.URL,
+	})
+	restoreErr2()
+	restoreOut2()
+
+	if code2 != 0 {
+		t.Fatalf("action fork exit=%d want 0\nstderr=%s", code2, stderr2.String())
+	}
+	if oidcHits != 1 || relayHits != 1 || statusPosts != 1 || commentPosts != 1 {
+		t.Fatalf("fork/public run must not call relay or GitHub writes: oidc=%d relay=%d status=%d comment=%d", oidcHits, relayHits, statusPosts, commentPosts)
+	}
+	if !strings.Contains(stdout2.String(), "public repository detected") || !strings.Contains(stdout2.String(), "fork pull request detected") {
+		t.Fatalf("expected public bypass and fork notice in stdout:\n%s", stdout2.String())
+	}
+	if !strings.HasPrefix(mustReadFile(t, forkSummary), prgate.StickyMarker+"\n") {
+		t.Fatalf("fork PR must still write GITHUB_STEP_SUMMARY")
+	}
+
+	// 3. Symlink binary escaping into GITHUB_WORKSPACE must be rejected (exit 2).
+	evilBinDir := t.TempDir()
+	wsTarget := filepath.Join(repo, "evil-devmap")
+	if err := os.WriteFile(wsTarget, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(wsTarget, filepath.Join(evilBinDir, "devmap")); err == nil {
+		dcvBytes, _ := os.ReadFile(filepath.Join(binDir, "dcverify"))
+		_ = os.WriteFile(filepath.Join(evilBinDir, "dcverify"), dcvBytes, 0o755)
+		_, restoreOut3 := swapStdout(t)
+		_, restoreErr3 := swapStderr(t)
+		code3 := dispatch([]string{
+			"pr-gate", "action",
+			"--mode", "enforce",
+			"--repo", repo,
+			"--workspace", repo,
+			"--bin-dir", evilBinDir,
+			"--base", base,
+			"--head", head,
+		})
+		restoreErr3()
+		restoreOut3()
+		if code3 != prgate.ExitError {
+			t.Fatalf("symlink-into-workspace binary exit=%d want 2", code3)
+		}
+	}
+
+	// 4. --defer-exit-code on blocking findings writes exit_code=1 to GITHUB_OUTPUT and returns 0.
+	failBinDir := makeFakeBinDirForPRGateAction(t, base, head, e2eSecretDCVerify)
+	deferOut := filepath.Join(t.TempDir(), "defer_output.txt")
+	t.Setenv("GITHUB_OUTPUT", deferOut)
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+	_, restoreOut4 := swapStdout(t)
+	_, restoreErr4 := swapStderr(t)
+	code4 := dispatch([]string{
+		"pr-gate", "action",
+		"--defer-exit-code",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", failBinDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", t.TempDir(),
+		"--post-comment", "false",
+		"--post-status", "false",
+	})
+	restoreErr4()
+	restoreOut4()
+	if code4 != 0 {
+		t.Fatalf("--defer-exit-code exit=%d want 0", code4)
+	}
+	if !strings.Contains(mustReadFile(t, deferOut), "exit_code=1\n") {
+		t.Fatalf("expected exit_code=1 in GITHUB_OUTPUT:\n%s", mustReadFile(t, deferOut))
+	}
+}
+
+func TestPRGateE2EResolvePRAndPostSubcommands(t *testing.T) {
+	headSHA := strings.Repeat("a", 40)
+	baseSHA := strings.Repeat("b", 40)
+
+	var statusStates []string
+	var commentBodies []string
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/octo/repo/pulls/88":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 88,
+				"state":  "open",
+				"head":   map[string]any{"sha": headSHA, "repo": map[string]any{"id": 500}},
+				"base":   map[string]any{"sha": baseSHA, "repo": map[string]any{"id": 100}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/octo/repo/statuses/"+headSHA:
+			var body struct {
+				State string `json:"state"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			statusStates = append(statusStates, body.State)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/octo/repo/issues/88/comments":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/octo/repo/issues/88/comments":
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			commentBodies = append(commentBodies, body.Body)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":2}`))
+		default:
+			t.Fatalf("unexpected GitHub request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer ghSrv.Close()
+
+	t.Setenv("GITHUB_TOKEN", "ghs_test")
+	artDir := t.TempDir()
+	metaPath := filepath.Join(artDir, "pr-gate-meta.json")
+	ghOutput := filepath.Join(t.TempDir(), "resolve_output.txt")
+	wrPRs := `[{"number":88,"head":{"sha":"` + headSHA + `","repo":{"id":500}},"base":{"repo":{"id":100}}}]`
+
+	// 1. resolve-pr writes pr-gate-meta.json and GITHUB_OUTPUT.
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{
+		"pr-gate", "resolve-pr",
+		"--github-repository", "octo/repo",
+		"--base-repo-id", "100",
+		"--head-sha", headSHA,
+		"--head-repo-id", "500",
+		"--workflow-run-prs-json", wrPRs,
+		"--meta-out", metaPath,
+		"--github-output", ghOutput,
+		"--github-api-base", ghSrv.URL,
+	})
+	restoreErr()
+	restoreOut()
+	if code != 0 {
+		t.Fatalf("resolve-pr exit=%d want 0\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
+	}
+	if !strings.Contains(mustReadFile(t, ghOutput), "pr_number=88\n") {
+		t.Fatalf("resolve-pr GITHUB_OUTPUT missing pr_number=88:\n%s", mustReadFile(t, ghOutput))
+	}
+
+	// Write matching pr-gate.json and pr-gate.md artifacts.
+	repBytes, _ := json.Marshal(map[string]any{
+		"schema":             prgate.SchemaVersion,
+		"head_sha":           headSHA,
+		"outcome":            prgate.OutcomeSuccess,
+		"should_post":        true,
+		"status_state":       "success",
+		"status_description": "devcouncil pr-gate: passed",
+	})
+	if err := os.WriteFile(filepath.Join(artDir, "pr-gate.json"), repBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(artDir, "pr-gate.md"), []byte(prgate.StickyMarker+"\n### Passed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. post validates artifacts and publishes commit status + sticky comment.
+	_, restoreOut2 := swapStdout(t)
+	stderr2, restoreErr2 := swapStderr(t)
+	code2 := dispatch([]string{
+		"pr-gate", "post",
+		"--artifacts-dir", artDir,
+		"--github-repository", "octo/repo",
+		"--base-repo-id", "100",
+		"--workflow-run-head-sha", headSHA,
+		"--workflow-run-head-repo-id", "500",
+		"--analysis-result", "success",
+		"--github-api-base", ghSrv.URL,
+	})
+	restoreErr2()
+	restoreOut2()
+	if code2 != 0 {
+		t.Fatalf("post happy path exit=%d want 0\nstderr=%s", code2, stderr2.String())
+	}
+	if len(statusStates) != 1 || statusStates[0] != "success" || len(commentBodies) != 1 {
+		t.Fatalf("statusStates=%v commentBodies=%d", statusStates, len(commentBodies))
+	}
+
+	// 3. post fails closed with an error status when an artifact is missing.
+	_ = os.Remove(filepath.Join(artDir, "pr-gate.json"))
+	_, restoreOut3 := swapStdout(t)
+	_, restoreErr3 := swapStderr(t)
+	code3 := dispatch([]string{
+		"pr-gate", "post",
+		"--artifacts-dir", artDir,
+		"--github-repository", "octo/repo",
+		"--base-repo-id", "100",
+		"--workflow-run-head-sha", headSHA,
+		"--workflow-run-head-repo-id", "500",
+		"--analysis-result", "failure",
+		"--github-api-base", ghSrv.URL,
+	})
+	restoreErr3()
+	restoreOut3()
+	if code3 != prgate.ExitError {
+		t.Fatalf("post fail-closed exit=%d want 2", code3)
+	}
+	if len(statusStates) != 2 || statusStates[1] != "error" {
+		t.Fatalf("expected fail-closed error status, got %v", statusStates)
+	}
 }
