@@ -97,3 +97,57 @@ func TestPostureDemoteUnitGuard(t *testing.T) {
 		t.Fatalf("PostureHost.demote should still demote gh pr view: %+v", gotOther)
 	}
 }
+
+func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHost(t *testing.T) {
+	const pinned = "feat/fix-ci-123"
+
+	// Allowed: explicit push strictly to refs/heads/<AllowedPushBranch> with no forbidden flags.
+	for _, cmd := range []string{
+		"git push origin refs/heads/" + pinned,
+		"git push origin HEAD:refs/heads/" + pinned,
+		"git push origin " + pinned + ":refs/heads/" + pinned,
+		"git -c user.name=bot push origin refs/heads/" + pinned,
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:           cmd,
+			AllowedPushBranch: pinned,
+		}))[0])
+		if d.Action != policy.Allow {
+			t.Errorf("allowed branch-pinned push %q: got action=%q rule=%q severity=%q reason=%q, want allow",
+				cmd, d.Action, d.Rule, d.Severity, d.Reason)
+		}
+	}
+
+	// Blocked as policy.Hard even under PostureHost: force flags, main, other branches,
+	// tags, deletions, --all, --mirror, bare push, and gh pr merge/close.
+	for _, cmd := range []string{
+		"git push --force origin refs/heads/" + pinned,
+		"git push -f origin refs/heads/" + pinned,
+		"git push --force-with-lease origin refs/heads/" + pinned,
+		"git push origin +HEAD:refs/heads/" + pinned,
+		"git push origin main",
+		"git push origin refs/heads/main",
+		"git push origin refs/heads/other-branch",
+		"git push origin --tags",
+		"git push origin --all",
+		"git push origin --mirror",
+		"git push origin --delete " + pinned,
+		"git push origin :refs/heads/" + pinned,
+		"git push origin",
+		"git push",
+		"echo ok && git push origin refs/heads/main",
+		"echo $(git push --force origin refs/heads/" + pinned + ")",
+		"gh pr merge 42 --squash",
+		"gh pr close 42",
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:           cmd,
+			AllowedPushBranch: pinned,
+			AllowedCommands:   []string{cmd}, // even if allowlisted, Hard rules must block!
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("blocked command %q: got action=%q severity=%q rule=%q demoted=%q, want Hard deny",
+				cmd, d.Action, d.Severity, d.Rule, d.Demoted)
+		}
+	}
+}
