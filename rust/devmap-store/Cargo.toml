@@ -213,3 +213,9 @@ required-features = ["parse"]
 [[test]]
 name = "c_header_reparse_and_statics_roundtrip"
 required-features = ["parse"]
+
+# Package manifest (schema v31) round-trip and pruning tests build generations from
+# extracted source and write them with `save_generation_with_opts`.
+[[test]]
+name = "package_manifests_roundtrip"
+required-features = ["parse"]
