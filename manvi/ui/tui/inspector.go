@@ -107,7 +107,12 @@ type inspectorCache struct {
 	thinkWidth   int
 	thinkTheme   string
 	thinkUnicode bool
-	thinkLines   []render.Line
+	// thinkPrefix is the newline-terminated head of the reasoning text whose
+	// wrapped rows are already in thinkLines[:thinkPrefixCount], so a streamed
+	// delta only re-wraps the unterminated tail.
+	thinkPrefix      string
+	thinkPrefixCount int
+	thinkLines       []render.Line
 
 	diffEntry   int
 	diffDropped int
@@ -433,10 +438,25 @@ func (ins *Inspector) cachedData(v *AgentView, entries []*Entry) ([]*Entry, []in
 		c.entryCount == len(entries) &&
 		c.dropped == dropped &&
 		c.lastEntry == last &&
-		c.lastTextLen == lastTextLen &&
 		c.lastLive == lastLive &&
 		c.lastResult == lastResult {
-		return c.thoughts, c.edits
+		if c.lastTextLen == lastTextLen {
+			return c.thoughts, c.edits
+		}
+		// Growing a tail KindReasoning entry never alters edits and can only
+		// append the entry to thoughts once it gains its first non-whitespace
+		// rune; skip rescanning the full transcript and re-parsing prior edits.
+		if last != nil && last.Event.Kind == ui.KindReasoning {
+			if len(c.thoughts) > 0 && c.thoughts[len(c.thoughts)-1] == last {
+				c.lastTextLen = lastTextLen
+				return c.thoughts, c.edits
+			}
+			if strings.TrimSpace(last.text()) != "" {
+				c.thoughts = append(c.thoughts, last)
+			}
+			c.lastTextLen = lastTextLen
+			return c.thoughts, c.edits
+		}
 	}
 	c.view = v
 	c.entryCount = len(entries)
@@ -654,6 +674,7 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 
 func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, thoughts []*Entry) {
 	if len(thoughts) == 0 {
+		ins.thinkMaxScroll = 0
 		render.Styled("No thinking trace in this session yet.", th.Subtle()).
 			Truncate(r.W).Draw(b, r.X, r.Y+1)
 		render.Styled("Reasoning streams here automatically as turns run.", th.Subtle()).
@@ -731,7 +752,27 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 		return c.thinkLines
 	}
 	shown, rest := capRendered(cur.text())
-	lines := render.WrapText(shown, width, th.Muted().With(render.Italic))
+	committed, tail := "", shown
+	if nl := strings.LastIndexByte(shown, '\n'); nl >= 0 {
+		committed, tail = shown[:nl+1], shown[nl+1:]
+	}
+	if c.thinkEntry != cur ||
+		c.thinkWidth != width ||
+		c.thinkTheme != th.Name ||
+		c.thinkUnicode != th.Unicode ||
+		!strings.HasPrefix(committed, c.thinkPrefix) {
+		c.thinkPrefix = ""
+		c.thinkPrefixCount = 0
+		c.thinkLines = nil
+	}
+	textStyle := th.Muted().With(render.Italic)
+	if len(committed) > len(c.thinkPrefix) {
+		delta := committed[len(c.thinkPrefix) : len(committed)-1]
+		c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], render.WrapText(delta, width, textStyle)...)
+		c.thinkPrefix = committed
+		c.thinkPrefixCount = len(c.thinkLines)
+	}
+	lines := append(c.thinkLines[:c.thinkPrefixCount], render.WrapText(tail, width, textStyle)...)
 	if rest != "" {
 		lines = append(lines, render.WrapText(omittedMarker(rest), width, th.Subtle())...)
 	}
