@@ -1091,7 +1091,8 @@ pub fn build_code_graph_value(
         .iter()
         .map(|ext| ext.file_path.as_str())
         .collect();
-    let intel = devmap_analyze::graph_intel(edges, &churn, &known_files);
+    let symbol_sizes = devmap_analyze::symbol_sizes_from_extractions(extractions);
+    let intel = devmap_analyze::graph_intel_with_sizes(edges, &churn, &known_files, &symbol_sizes);
     let computed_arch;
     let arch: &devmap_analyze::ArchitectureSummary = if analysis.architecture.computed {
         &analysis.architecture
