@@ -218,6 +218,57 @@ fn exact_literal_search_uses_idx_payload_literals_bucket_value_plan() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Append the first 20 edited files' payloads and literals to `path` with raw
+/// inserts and nothing else, so two index shapes can be compared on exactly the
+/// same literal writes.
+fn raw_literal_inserts(path: &std::path::Path, edited_extractions: &[Extraction]) {
+    let conn = Connection::open(path).expect("open lane");
+    conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+    let max_pid: i64 = conn
+        .query_row("SELECT MAX(payload_id) FROM file_payloads", [], |r| {
+            r.get(0)
+        })
+        .expect("max payload_id");
+    let mut insert_fp = conn
+            .prepare(
+                "INSERT INTO file_payloads
+                    (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json, payload_digest)
+                 SELECT ?1, file_id, content_hash + 999999, language, parse_outcome_json, engine_json, extraction_json, payload_digest
+                   FROM file_payloads WHERE payload_id = ?2",
+            )
+            .expect("prepare fp");
+    let mut insert_lit = conn
+        .prepare(
+            "INSERT OR IGNORE INTO payload_literals
+                    (payload_id, line, span_start, value, qualified_name, symbol_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .expect("prepare lit");
+    for (offset, ext) in edited_extractions.iter().take(20).enumerate() {
+        let new_pid = max_pid + 1 + offset as i64;
+        let src_pid = (offset + 1) as i64;
+        insert_fp
+            .execute(rusqlite::params![new_pid, src_pid])
+            .expect("fp");
+        for lit in &ext.literals {
+            insert_lit
+                .execute(rusqlite::params![
+                    new_pid,
+                    i64::from(lit.line),
+                    i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
+                    &lit.value,
+                    &lit.enclosing_qualified_name,
+                    &lit.enclosing_name,
+                ])
+                .expect("lit");
+        }
+    }
+    drop(insert_fp);
+    drop(insert_lit);
+    conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("commit raw literal inserts");
+}
+
 #[test]
 fn copy_seeded_20_file_incremental_build_eliminates_global_literal_index_page_churn() {
     let dir = tmp_dir("copy-divergence");
@@ -285,68 +336,36 @@ fn copy_seeded_20_file_incremental_build_eliminates_global_literal_index_page_ch
     let lane_v34 = dir.join("lane_v34.sqlite");
     fs::copy(&anchor_v34_shape, &lane_v34).expect("seed v34 lane");
     let v34_before = fs::read(&lane_v34).expect("read v34 before");
-    {
-        let conn = Connection::open(&lane_v34).expect("open v34 lane");
-        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
-        let max_pid: i64 = conn
-            .query_row("SELECT MAX(payload_id) FROM file_payloads", [], |r| {
-                r.get(0)
-            })
-            .expect("max payload_id");
-        let mut insert_fp = conn
-            .prepare(
-                "INSERT INTO file_payloads
-                    (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json, payload_digest)
-                 SELECT ?1, file_id, content_hash + 999999, language, parse_outcome_json, engine_json, extraction_json, payload_digest
-                   FROM file_payloads WHERE payload_id = ?2",
-            )
-            .expect("prepare fp");
-        let mut insert_lit = conn
-            .prepare(
-                "INSERT OR IGNORE INTO payload_literals
-                    (payload_id, line, span_start, value, qualified_name, symbol_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )
-            .expect("prepare lit");
-        for (offset, ext) in edited_extractions.iter().take(20).enumerate() {
-            let new_pid = max_pid + 1 + offset as i64;
-            let src_pid = (offset + 1) as i64;
-            insert_fp
-                .execute(rusqlite::params![new_pid, src_pid])
-                .expect("fp");
-            for lit in &ext.literals {
-                insert_lit
-                    .execute(rusqlite::params![
-                        new_pid,
-                        i64::from(lit.line),
-                        i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
-                        &lit.value,
-                        &lit.enclosing_qualified_name,
-                        &lit.enclosing_name,
-                    ])
-                    .expect("lit");
-            }
-        }
-        drop(insert_fp);
-        drop(insert_lit);
-        conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
-            .expect("commit v34");
-    }
+    raw_literal_inserts(&lane_v34, &edited_extractions);
     let v34_after = fs::read(&lane_v34).expect("read v34 after");
     let v34_changed_pages = count_changed_16k_pages(&v34_before, &v34_after);
 
+    // The same raw literal writes on the bucketed index. The full
+    // `save_generation` above also writes every other per-generation table this
+    // branch keeps (edge snapshots, status summary, `ask_fts`, routes), which
+    // the v34 side does not, so the like-for-like comparison is this one.
+    let lane_v35_raw = dir.join("lane_v35_raw.sqlite");
+    fs::copy(&anchor_v35, &lane_v35_raw).expect("seed v35 raw lane");
+    let v35_raw_before = fs::read(&lane_v35_raw).expect("read v35 raw before");
+    raw_literal_inserts(&lane_v35_raw, &edited_extractions);
+    let v35_raw_after = fs::read(&lane_v35_raw).expect("read v35 raw after");
+    let v35_raw_changed_pages = count_changed_16k_pages(&v35_raw_before, &v35_raw_after);
+
     eprintln!(
-        "v35 Copy-lane 20-file divergence: {v35_changed_pages} pages ({:.2} MiB) vs v34 unpartitioned literal index: {v34_changed_pages} pages ({:.2} MiB)",
+        "20-file literal writes: v35 bucketed {v35_raw_changed_pages} pages vs v34 unpartitioned {v34_changed_pages} pages; \
+         full v35 save_generation {v35_changed_pages} pages ({:.2} MiB)",
         (v35_changed_pages * 16) as f64 / 1024.0,
-        (v34_changed_pages * 16) as f64 / 1024.0,
     );
 
     assert!(
-        v35_changed_pages * 2 < v34_changed_pages,
-        "expected v35 bucketed literal index to cut Copy-lane page divergence by >50%: \
-         v35_changed_pages={v35_changed_pages} ({:.2} MiB) vs v34_changed_pages={v34_changed_pages} ({:.2} MiB)",
-        (v35_changed_pages * 16) as f64 / 1024.0,
-        (v34_changed_pages * 16) as f64 / 1024.0,
+        v35_raw_changed_pages * 2 < v34_changed_pages,
+        "expected v35 bucketed literal index to cut Copy-lane page divergence of the same \
+         literal writes by >50%: v35={v35_raw_changed_pages} vs v34={v34_changed_pages} pages",
+    );
+    assert!(
+        v35_changed_pages < v34_changed_pages,
+        "a whole v35 20-file save_generation ({v35_changed_pages} pages) should still dirty \
+         fewer pages than the v34 literal inserts alone ({v34_changed_pages} pages)",
     );
 
     let _ = fs::remove_dir_all(&dir);
