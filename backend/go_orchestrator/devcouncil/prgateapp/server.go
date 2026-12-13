@@ -32,6 +32,7 @@ type ServerConfig struct {
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
 	Runner             Runner
+	Notifier           RelayNotifier
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -366,6 +367,7 @@ func (s *Server) processJob(job prGateJob) {
 
 	// Dispatch pluggable PR Gate runner.
 	var checkReq CheckRunRequest
+	var runReport *prgate.Report
 	if s.cfg.Runner == nil {
 		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
 	} else {
@@ -390,11 +392,28 @@ func (s *Server) processJob(job prGateJob) {
 		if runErr != nil {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
+			reportCopy := report
+			runReport = &reportCopy
 			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
 		}
 	}
 
+	var intent *AutoFixIntent
+	if checkReq.Conclusion == "failure" {
+		built := BuildAutoFixIntent(job, checkReq, runReport, time.Now())
+		checkReq.Output.Summary = AppendAutoFixIntentSummary(checkReq.Output.Summary, built)
+		intent = &built
+	}
+
 	publishFinal(checkReq)
+
+	if intent != nil && s.cfg.Notifier != nil {
+		// Best-effort relay notification: never fail Check Run delivery if the
+		// optional notification hook is unavailable.
+		notifyCtx, notifyCancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
+		notifyCancel()
+	}
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
