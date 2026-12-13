@@ -16,7 +16,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
@@ -25,6 +24,17 @@ import (
 )
 
 func runPRGate(args []string) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "action":
+			return runPRGateAction(args[1:])
+		case "resolve-pr":
+			return runPRGateResolvePR(args[1:])
+		case "post":
+			return runPRGatePost(args[1:])
+		}
+	}
+
 	fs := flag.NewFlagSet("pr-gate", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
@@ -36,6 +46,9 @@ func runPRGate(args []string) int {
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
                      [--coverage PATH] [--timeout 5m]
+  devcouncil pr-gate action [flags]
+  devcouncil pr-gate resolve-pr [flags]
+  devcouncil pr-gate post [flags]
 
 Exit codes:
   0   passed (or mode=off skipped)
@@ -138,169 +151,37 @@ Exit codes:
 
 	// Mode off: emit skipped report without invoking git, devmap, or dcverify,
 	// and never post a commit status.
-	if mode == "off" {
-		rep := prgate.Evaluate(prgate.EvalInput{
-			Mode:    "off",
-			BaseSHA: baseFlag,
-			HeadSHA: headFlag,
-		})
-		if err := emitPRGateOutputs(ctx, rep, nil, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
-			console.Errorf("pr-gate: %v\n", err)
-			return prgate.ExitError
+	if mode != "off" {
+		// Validate base and head SHAs against strict 40-hex syntax (never option-like
+		// or untrusted branch names).
+		if !gitrev.IsSHA40(baseFlag) {
+			console.Errorf("pr-gate: --base must be a 40-character lowercase hex commit SHA (got %q)\n", baseFlag)
+			return prgate.ExitUsage
 		}
-		return rep.ExitCode
-	}
-
-	// Validate base and head SHAs against strict 40-hex syntax (never option-like
-	// or untrusted branch names).
-	if !gitrev.IsSHA40(baseFlag) {
-		console.Errorf("pr-gate: --base must be a 40-character lowercase hex commit SHA (got %q)\n", baseFlag)
-		return prgate.ExitUsage
-	}
-	if headFlag != "" && !gitrev.IsSHA40(headFlag) {
-		console.Errorf("pr-gate: --head must be a 40-character lowercase hex commit SHA (got %q)\n", headFlag)
-		return prgate.ExitUsage
-	}
-
-	// Resolve optional dcredact egress scrubber outside repository.
-	// If --dcredact (or DCREDACT_BIN) is explicitly passed and missing, inside
-	// the repo, or fails during scrubbing, fail closed with ExitError.
-	scrubber, dcredactErr := resolvePRGateDCRedact(root, dcredactFlag)
-	if dcredactErr != nil {
-		console.Errorf("pr-gate: %v\n", dcredactErr)
-		return prgate.ExitError
-	}
-
-	git, gitSessErr := proc.NewGitSession(root)
-	if gitSessErr != nil {
-		rep := prgate.Evaluate(prgate.EvalInput{
-			Mode:    mode,
-			BaseSHA: baseFlag,
-			HeadSHA: headFlag,
-			Range: verify.RunRange(ctx, verify.RangeInput{
-				Root:     root,
-				BaseSHA:  baseFlag,
-				HeadSHA:  headFlag,
-				GateMode: mode,
-				GitErr:   gitSessErr,
-			}),
-		})
-		if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
-			console.Errorf("pr-gate: %v\n", err)
-			return prgate.ExitError
+		if headFlag != "" && !gitrev.IsSHA40(headFlag) {
+			console.Errorf("pr-gate: --head must be a 40-character lowercase hex commit SHA (got %q)\n", headFlag)
+			return prgate.ExitUsage
 		}
-		return rep.ExitCode
 	}
 
-	actualHead, headErr := gitrev.ResolveRevSession(ctx, git, "HEAD")
-	if headErr != nil {
-		rep := prgate.Evaluate(prgate.EvalInput{
-			Mode:    mode,
-			BaseSHA: baseFlag,
-			HeadSHA: headFlag,
-			Range: verify.RunRange(ctx, verify.RangeInput{
-				Root:     root,
-				BaseSHA:  baseFlag,
-				HeadSHA:  headFlag,
-				GateMode: mode,
-				GitErr:   fmt.Errorf("resolve HEAD: %w", headErr),
-			}),
-		})
-		if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
-			console.Errorf("pr-gate: %v\n", err)
-			return prgate.ExitError
-		}
-		return rep.ExitCode
-	}
-
-	headSHA := headFlag
-	if headSHA == "" {
-		headSHA = actualHead
-	}
-	if actualHead != headSHA {
-		rep := prgate.Evaluate(prgate.EvalInput{
-			Mode:             mode,
-			BaseSHA:          baseFlag,
-			HeadSHA:          headSHA,
-			CheckoutMismatch: true,
-		})
-		if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
-			console.Errorf("pr-gate: %v\n", err)
-			return prgate.ExitError
-		}
-		return rep.ExitCode
-	}
-
-	mergeBaseSHA, mbErr := gitrev.MergeBaseSession(ctx, git, baseFlag, headSHA)
-
-	var state verify.RangeState
-	var rangeGitErr error
-	if mbErr != nil {
-		rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", baseFlag, headSHA, mbErr)
-	} else {
-		state, rangeGitErr = verify.CollectRangeState(ctx, root, mergeBaseSHA, headSHA)
-	}
-
-	// Resolve dcverify strictly outside the repository under analysis.
-	rigorClient, dcverifyErr := resolvePRGateDCVerify(root, dcverifyFlag)
-	if dcverifyErr != nil {
-		// Pass nil client so verify.RunRange records dcverify_missing / error
-		// (fail closed, no AllowNoRigor).
-		rigorClient = nil
-	}
-
-	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:         root,
-		BaseSHA:      mergeBaseSHA,
-		HeadSHA:      headSHA,
-		GateMode:     mode,
-		State:        state,
-		GitErr:       rangeGitErr,
-		Rigor:        rigorClient,
-		CoveragePath: coveragePath,
+	_, exitCode := evaluateAndEmitPRGate(ctx, prGateEvalOptions{
+		Root:            root,
+		BaseSHA:         baseFlag,
+		HeadSHA:         headFlag,
+		Mode:            mode,
+		DevmapFlag:      devmapFlag,
+		DCVerifyFlag:    dcverifyFlag,
+		DCRedactFlag:    dcredactFlag,
+		Format:          format,
+		JSONOut:         jsonOut,
+		MarkdownOut:     markdownOut,
+		SARIFOut:        sarifOut,
+		EmitAnnotations: emitAnnotations,
+		BuildIndex:      buildIndex,
+		CoveragePath:    coveragePath,
+		Timeout:         timeout,
 	})
-	if dcverifyErr != nil && rangeRes.RigorError {
-		rangeRes.RigorErrorDetail = dcverifyErr.Error()
-	}
-
-	// Run DevMap build (if requested) + blast on mergeBase..headSHA.
-	var blast *devmap.Blast
-	var blastErr error
-	if rangeGitErr != nil {
-		blastErr = rangeGitErr
-	} else {
-		dmBin, dmErr := resolvePRGateDevmap(root, devmapFlag)
-		if dmErr != nil {
-			blastErr = dmErr
-		} else {
-			dm := devmap.New(dmBin, root)
-			dm.Timeout = timeout
-			if buildIndex {
-				if _, buildErr := dm.Build(ctx, timeout); buildErr != nil {
-					blastErr = fmt.Errorf("devmap build: %w", buildErr)
-				}
-			}
-			if blastErr == nil {
-				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
-			}
-		}
-	}
-
-	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:         mode,
-		BaseSHA:      baseFlag,
-		HeadSHA:      headSHA,
-		MergeBaseSHA: mergeBaseSHA,
-		Range:        rangeRes,
-		Blast:        blast,
-		BlastErr:     blastErr,
-	})
-
-	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
-		console.Errorf("pr-gate: %v\n", err)
-		return prgate.ExitError
-	}
-	return rep.ExitCode
+	return exitCode
 }
 
 func resolvePRGateDCRedact(root, flagPath string) (*redact.Scrubber, error) {
