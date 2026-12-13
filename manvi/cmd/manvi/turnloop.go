@@ -374,8 +374,10 @@ func buildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, pre
 // Precedence:
 //  1. Explicit harness.tool_profile (minimal, standard, full).
 //  2. Explicit harness.dynamic_tools alias (true -> minimal, false -> full).
-//  3. For the local provider, explicit llm.local.dynamic_tools alias.
-//  4. Default: minimal (dynamic) for all providers.
+//  3. For the local provider, llm.local.dynamic_tools (default false -> full,
+//     explicit true -> minimal) so local sessions declare the static full tool
+//     set by default and avoid KV cache invalidation from tool-list mutation.
+//  4. Default: minimal (dynamic) for hosted providers.
 func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 	if mode, origin, err := reg.String(toolProfileKey); err == nil && origin != flags.OriginDefault {
 		switch tools.Profile(mode) {
@@ -390,12 +392,13 @@ func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 		return tools.ProfileFull
 	}
 	if provider == local.Name {
-		if on, origin, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil && origin != flags.OriginDefault {
+		if on, _, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil {
 			if on {
 				return tools.ProfileMinimal
 			}
 			return tools.ProfileFull
 		}
+		return tools.ProfileFull
 	}
 	if mode, _, err := reg.String(toolProfileKey); err == nil {
 		switch tools.Profile(mode) {

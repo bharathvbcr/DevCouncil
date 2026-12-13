@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -439,7 +441,7 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 	t.Run("flag toggle preserves activations and restores all schemas", func(t *testing.T) {
 		ctx := context.Background()
 		p := simpleProvider("local", 4)
-		h := tuiTurnHost(t, p, nil)
+		h := tuiTurnHost(t, p, map[string]string{flags.LLMLocalDynamicTools: "true"})
 		s := h.sessions["S1"]
 		allCount := len(s.pipeline.Schemas())
 		discoveryCount := discoveryToolCount(s.pipeline)
@@ -534,7 +536,7 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 	t.Run("provider switch to anthropic and back to local", func(t *testing.T) {
 		ctx := context.Background()
 		localProv := simpleProvider("local", 3)
-		h := tuiTurnHost(t, localProv, nil)
+		h := tuiTurnHost(t, localProv, map[string]string{flags.LLMLocalDynamicTools: "true"})
 		s := h.sessions["S1"]
 		// The base pipeline is not dynamic, so ActiveSchemas is every tool a static
 		// turn offers: the discovery-only tools are never part of it.
@@ -629,4 +631,104 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 			t.Fatalf("turn 4: expected narrowed dynamic schemas (< %d), got %d", allCount, len(localReqs[2].Tools))
 		}
 	})
+}
+
+// TestLocalDefaultStaticToolsByteIdenticalAcrossStepsAndTurns verifies that
+// default local sessions start with dynamic mode disabled, declare all
+// registered non-discovery tools on step 1, and send byte-identical serialized
+// tools JSON across multi-step and multi-turn runs.
+func TestLocalDefaultStaticToolsByteIdenticalAcrossStepsAndTurns(t *testing.T) {
+	ctx := context.Background()
+	localProv := replay.New(replay.Fixture{
+		Provider: "local",
+		Capabilities: []llm.Capability{{
+			Provider: "local", Model: "m", ContextWindow: 32768,
+			MaxOutputTokens: 16384, SupportsTools: true, SupportsStreaming: true,
+		}},
+		Turns: []replay.Turn{
+			// Turn 1, Step 1: call an extended tool directly without activating it first.
+			{
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{
+							ID:        "call-1",
+							Name:      "devcouncil_list_artifacts",
+							Arguments: json.RawMessage(`{}`),
+						},
+					},
+				},
+				StopReason: llm.StopToolUse,
+			},
+			// Turn 1, Step 2: finish turn 1 after tool result.
+			{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "turn 1 done"}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "turn 1 done"}}},
+				StopReason: llm.StopEndTurn,
+			},
+			// Turn 2, Step 1: call another tool.
+			{
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{
+							ID:        "call-2",
+							Name:      "devcouncil_git_status",
+							Arguments: json.RawMessage(`{}`),
+						},
+					},
+				},
+				StopReason: llm.StopToolUse,
+			},
+			// Turn 2, Step 2: finish turn 2.
+			{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "turn 2 done"}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "turn 2 done"}}},
+				StopReason: llm.StopEndTurn,
+			},
+		},
+	})
+
+	h := tuiTurnHost(t, localProv, nil)
+	s := h.sessions["S1"]
+	wantCount := len(s.pipeline.ActiveSchemas())
+
+	if err := h.Submit(ctx, "S1", "list artifacts"); err != nil {
+		t.Fatalf("turn 1 Submit: %v", err)
+	}
+	if turnRegistry(s).IsDynamic() {
+		t.Fatal("default local session must start with IsDynamic() == false")
+	}
+
+	if err := h.Submit(ctx, "S1", "check git status"); err != nil {
+		t.Fatalf("turn 2 Submit: %v", err)
+	}
+	if turnRegistry(s).IsDynamic() {
+		t.Fatal("default local session turn 2 must keep IsDynamic() == false")
+	}
+
+	reqs := localProv.Requests()
+	if len(reqs) != 4 {
+		t.Fatalf("got %d requests across 2 multi-step turns, want 4", len(reqs))
+	}
+	if got := len(reqs[0].Tools); got != wantCount {
+		t.Fatalf("step 1 offered %d tools, want all %d static tools", got, wantCount)
+	}
+	if !hasToolSchema(reqs[0].Tools, "devcouncil_list_artifacts") || !hasToolSchema(reqs[0].Tools, "devcouncil_git_status") {
+		t.Fatal("step 1 missing extended tools under default static local mode")
+	}
+
+	firstBytes, err := json.Marshal(reqs[0].Tools)
+	if err != nil {
+		t.Fatalf("marshal step 1 tools: %v", err)
+	}
+	for i := 1; i < len(reqs); i++ {
+		gotBytes, err := json.Marshal(reqs[i].Tools)
+		if err != nil {
+			t.Fatalf("marshal request %d tools: %v", i, err)
+		}
+		if !bytes.Equal(firstBytes, gotBytes) {
+			t.Fatalf("request %d serialized tools JSON differed from step 1 (KV cache invalidation)", i)
+		}
+	}
 }
