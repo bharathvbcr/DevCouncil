@@ -541,7 +541,7 @@ fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
     let plan: Vec<String> = inspect
         .prepare(
             // Exact literal search probes each live bucket (schema v35).
-            "EXPLAIN QUERY PLAN SELECT symbol_name FROM payload_literals \
+            "EXPLAIN QUERY PLAN SELECT symbol_ord FROM payload_literals \
              WHERE (payload_id / 64) = 0 AND value = ?1",
         )
         .unwrap()

@@ -90,13 +90,13 @@ fn make_ref_edge(
 /// extraction schema. The PR pinned the numbers of its base (store 30,
 /// extraction 109); the branch has since moved the store ladder to 35 and the
 /// extraction schema to 120 through other changes (and #306 then took store
-/// v36 and extraction 121). The minimum reader is 35
-/// since v35 replaced the literal value index (an older reader's schema gate
-/// would demand the dropped one); `access_mode` itself raised neither.
+/// v36 and extraction 121, and #86 store v37). The minimum reader is 37
+/// since v37 dropped the denormalized literal symbol columns (v35 had raised
+/// it for the literal value index); `access_mode` itself raised neither.
 #[test]
 fn schema_constants_remain_unchanged() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 36);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 37);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 37);
     assert_eq!(EXTRACTION_SCHEMA_VERSION, "122");
 }
 

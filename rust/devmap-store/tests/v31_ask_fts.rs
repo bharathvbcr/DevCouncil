@@ -76,8 +76,8 @@ fn v31_to_v32_migration_backfills_ask_fts_and_stamps_the_current_reader_floor() 
 
     // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts), migrate_to_v33, migrate_to_v34 and migrate_to_v35.
     let store = Store::open(&db).unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 36);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 37);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 37);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let version: i32 = conn

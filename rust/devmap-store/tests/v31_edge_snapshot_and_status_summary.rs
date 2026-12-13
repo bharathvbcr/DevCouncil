@@ -308,8 +308,8 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 
 #[test]
 fn v32_store_migrates_cleanly_to_v33_and_stamps_the_current_reader_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 36);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 37);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 37);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
 
@@ -325,6 +325,8 @@ fn v32_store_migrates_cleanly_to_v33_and_stamps_the_current_reader_floor() {
             })
             .unwrap();
         assert_eq!(floor, MIN_READER_SCHEMA_VERSION);
+
+        conn.execute_batch(v27_shape::REDUCE_V37_TO_V36).unwrap();
 
         conn.execute_batch(v27_shape::REDUCE_V36_TO_V35).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V35_TO_V34).unwrap();

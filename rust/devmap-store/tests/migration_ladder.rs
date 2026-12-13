@@ -114,9 +114,10 @@ fn seed_current_store(db_path: &Path) {
                ((3 << 24) | 0, 'main', 'b.py::main', 'b.py');
 
         INSERT INTO payload_literals
-            (payload_id, line, span_start, value, qualified_name, symbol_name)
-        VALUES (1, 2, 20, 'event:open', 'a.py::helper', 'helper'),
-               (3, 4, 40, 'event:open', 'b.py::main', 'main');
+            (payload_id, line, span_start, value, symbol_ord)
+        VALUES (1, 2, 20, 'event:open', 0),
+               (1, 3, 30, 'event:top', -1),
+               (3, 4, 40, 'event:open', 0);
 
         INSERT INTO digest_rows
             (file_id, edge_rows, edge_lo, edge_hi, unresolved_rows, unresolved_lo,
@@ -189,6 +190,8 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V36_TO_V37: rowid-backed `payload_literals` with `symbol_ord`.
+        37 => v27_shape::REDUCE_V37_TO_V36,
         // MIGRATION_V35_TO_V36: `payload_nodes.body_sketch`.
         36 => v27_shape::REDUCE_V36_TO_V35,
         // MIGRATION_V34_TO_V35: `idx_payload_literals_bucket_value` replaces

@@ -448,7 +448,8 @@ impl Store {
             );
             let page_sql = format!(
                 "{cte}
-                 SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+                 SELECT p.path, l.line, l.span_start, l.value,
+                        COALESCE(n.qualified_name, ''), COALESCE(n.name, '')
                    FROM literal_buckets b
                    JOIN payload_literals l
                      ON (l.payload_id / {bucket_size}) = b.bucket AND l.value = ?
@@ -456,6 +457,8 @@ impl Store {
                    JOIN generations g
                      ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
                    JOIN paths p ON p.id = r.file_id
+                   LEFT JOIN payload_nodes n
+                     ON n.payload_id = l.payload_id AND n.ord_in_file = l.symbol_ord
                   ORDER BY p.path, l.line, l.span_start
                   LIMIT ?"
             );
@@ -469,9 +472,12 @@ impl Store {
             let (predicate, params) = literal_predicate(generation, query, false);
             let count_sql = format!("SELECT COUNT(*) FROM {LITERAL_SITES} WHERE {predicate}");
             let page_sql = format!(
-                "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+                "SELECT p.path, l.line, l.span_start, l.value,
+                        COALESCE(n.qualified_name, ''), COALESCE(n.name, '')
                  FROM {LITERAL_SITES}
                  JOIN paths p ON p.id = r.file_id
+                 LEFT JOIN payload_nodes n
+                   ON n.payload_id = l.payload_id AND n.ord_in_file = l.symbol_ord
                  WHERE {predicate}
                  ORDER BY p.path, l.line, l.span_start
                  LIMIT ?"

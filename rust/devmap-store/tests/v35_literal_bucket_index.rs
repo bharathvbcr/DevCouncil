@@ -145,8 +145,8 @@ fn v34_store_migrates_cleanly_to_v35_and_preserves_literal_query_parity() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 36);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 37);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 37);
 
     let old_idx: i64 = conn
         .query_row(
@@ -189,7 +189,8 @@ fn exact_literal_search_uses_idx_payload_literals_bucket_value_plan() {
                JOIN generations g
                  ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
          )
-         SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+         SELECT p.path, l.line, l.span_start, l.value,
+                COALESCE(n.qualified_name, ''), COALESCE(n.name, '')
            FROM literal_buckets b
            JOIN payload_literals l
              ON (l.payload_id / {bucket_size}) = b.bucket AND l.value = ?
@@ -197,6 +198,8 @@ fn exact_literal_search_uses_idx_payload_literals_bucket_value_plan() {
            JOIN generations g
              ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
            JOIN paths p ON p.id = r.file_id
+           LEFT JOIN payload_nodes n
+             ON n.payload_id = l.payload_id AND n.ord_in_file = l.symbol_ord
           ORDER BY p.path, l.line, l.span_start
           LIMIT ?"
     );
@@ -240,8 +243,8 @@ fn raw_literal_inserts(path: &std::path::Path, edited_extractions: &[Extraction]
     let mut insert_lit = conn
         .prepare(
             "INSERT OR IGNORE INTO payload_literals
-                    (payload_id, line, span_start, value, qualified_name, symbol_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    (payload_id, line, span_start, value, symbol_ord)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .expect("prepare lit");
     for (offset, ext) in edited_extractions.iter().take(20).enumerate() {
@@ -257,8 +260,9 @@ fn raw_literal_inserts(path: &std::path::Path, edited_extractions: &[Extraction]
                     i64::from(lit.line),
                     i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
                     &lit.value,
-                    &lit.enclosing_qualified_name,
-                    &lit.enclosing_name,
+                    // v37 stores the enclosing symbol's place, not its names;
+                    // both index shapes get the same rows either way.
+                    -1_i64,
                 ])
                 .expect("lit");
         }

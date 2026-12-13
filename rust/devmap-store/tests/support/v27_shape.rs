@@ -13,6 +13,51 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v37 normalized `payload_literals` to a rowid-backed table with `symbol_ord`.
+/// Restore the v36 `WITHOUT ROWID` shape with `qualified_name` and
+/// `symbol_name` materialised from `payload_nodes`, its bucketed value index,
+/// and the v36 `generation_literals` view.
+#[allow(dead_code)]
+pub const REDUCE_V37_TO_V36: &str = "CREATE TABLE payload_literals_v36 (
+         payload_id     INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+         line           INTEGER NOT NULL,
+         span_start     INTEGER NOT NULL,
+         value          TEXT NOT NULL,
+         qualified_name TEXT NOT NULL,
+         symbol_name    TEXT NOT NULL,
+         PRIMARY KEY (payload_id, span_start, value, qualified_name)
+     ) WITHOUT ROWID;
+     INSERT INTO payload_literals_v36
+         (payload_id, line, span_start, value, qualified_name, symbol_name)
+     SELECT l.payload_id,
+            l.line,
+            l.span_start,
+            l.value,
+            COALESCE(n.qualified_name, ''),
+            COALESCE(n.name, '')
+       FROM payload_literals l
+       LEFT JOIN payload_nodes n
+         ON n.payload_id = l.payload_id
+        AND n.ord_in_file = l.symbol_ord;
+     DROP VIEW IF EXISTS generation_literals;
+     DROP TABLE payload_literals;
+     ALTER TABLE payload_literals_v36 RENAME TO payload_literals;
+     CREATE INDEX IF NOT EXISTS idx_payload_literals_bucket_value
+         ON payload_literals (payload_id / 64, value);
+     CREATE VIEW generation_literals AS
+     SELECT g.id             AS generation_id,
+            r.file_id        AS file_id,
+            l.line           AS line,
+            l.span_start     AS span_start,
+            l.value          AS value,
+            l.qualified_name AS qualified_name,
+            l.symbol_name    AS symbol_name
+       FROM file_rows r
+       JOIN generations g
+         ON g.id >= r.valid_from
+        AND (r.valid_to IS NULL OR g.id < r.valid_to)
+       JOIN payload_literals l ON l.payload_id = r.payload_id;";
+
 /// v36's one column on `payload_nodes`.
 #[allow(dead_code)]
 pub const REDUCE_V36_TO_V35: &str = "ALTER TABLE payload_nodes DROP COLUMN body_sketch;";

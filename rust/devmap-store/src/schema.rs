@@ -1953,7 +1953,77 @@ pub const MIGRATION_V35_TO_V36: &str = r#"
 ALTER TABLE payload_nodes ADD COLUMN body_sketch BLOB;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 36;
+/// v37: normalize `payload_literals` to a rowid-backed table referencing
+/// `payload_nodes(payload_id, ord_in_file)` via `symbol_ord` (`-1` when
+/// unenclosed) instead of duplicating `qualified_name` and `symbol_name` in
+/// the `WITHOUT ROWID` primary key and the literal value index. The
+/// `generation_literals` view keeps its seven columns by joining the node back.
+/// (Its branch numbered this rung v31 and rebuilt `idx_payload_literals_value`;
+/// the merge takes v37 and rebuilds the v35 bucketed index instead.)
+pub const MIGRATION_V36_TO_V37: &str = r#"
+CREATE TABLE payload_literals_v37 (
+    id          INTEGER PRIMARY KEY,
+    payload_id  INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    line        INTEGER NOT NULL,
+    span_start  INTEGER NOT NULL,
+    value       TEXT NOT NULL,
+    symbol_ord  INTEGER NOT NULL DEFAULT -1,
+    UNIQUE(payload_id, span_start, value, symbol_ord)
+);
+
+INSERT OR IGNORE INTO payload_literals_v37
+    (payload_id, line, span_start, value, symbol_ord)
+SELECT l.payload_id,
+       l.line,
+       l.span_start,
+       l.value,
+       CASE
+           WHEN l.qualified_name = '' THEN -1
+           ELSE COALESCE(
+               (SELECT n.ord_in_file
+                  FROM payload_nodes n
+                 WHERE n.payload_id = l.payload_id
+                   AND n.qualified_name = l.qualified_name
+                   AND n.name = l.symbol_name
+                 ORDER BY n.ord_in_file
+                 LIMIT 1),
+               (SELECT n.ord_in_file
+                  FROM payload_nodes n
+                 WHERE n.payload_id = l.payload_id
+                   AND n.qualified_name = l.qualified_name
+                 ORDER BY n.ord_in_file
+                 LIMIT 1),
+               -1
+           )
+       END
+  FROM payload_literals l;
+
+DROP VIEW IF EXISTS generation_literals;
+DROP TABLE payload_literals;
+ALTER TABLE payload_literals_v37 RENAME TO payload_literals;
+
+CREATE INDEX IF NOT EXISTS idx_payload_literals_bucket_value
+    ON payload_literals (payload_id / 64, value);
+
+CREATE VIEW generation_literals AS
+SELECT g.id                           AS generation_id,
+       r.file_id                      AS file_id,
+       l.line                         AS line,
+       l.span_start                   AS span_start,
+       l.value                        AS value,
+       COALESCE(n.qualified_name, '') AS qualified_name,
+       COALESCE(n.name, '')           AS symbol_name
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN payload_literals l ON l.payload_id = r.payload_id
+  LEFT JOIN payload_nodes n
+    ON n.payload_id = l.payload_id
+   AND n.ord_in_file = l.symbol_ord;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 37;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1984,11 +2054,13 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 36;
 ///   to a compressed `BLOB`, which no earlier binary can decode. v35 is this
 ///   too: it drops `idx_payload_literals_value`, which an older reader's
 ///   schema gate (`declared_index_names`) still demands, so that reader would
-///   refuse the store as damaged rather than read it.
+///   refuse the store as damaged rather than read it. v37 is this as well: it
+///   removes `payload_literals.qualified_name`/`symbol_name`, which an older
+///   reader's literal search selects.
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 35;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 37;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2006,6 +2078,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (34, 30),
     (35, 35),
     (36, 35),
+    (37, 37),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2098,6 +2171,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V34_TO_V35,
     // v36 adds nullable `body_sketch` BLOB on `payload_nodes`.
     MIGRATION_V35_TO_V36,
+    // v37 normalizes `payload_literals` to a rowid-backed table with `symbol_ord`.
+    MIGRATION_V36_TO_V37,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
