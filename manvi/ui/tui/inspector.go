@@ -102,11 +102,12 @@ type inspectorCache struct {
 	thoughts    []*Entry
 	edits       []inspectorEdit
 
-	thinkEntry *Entry
-	thinkLen   int
-	thinkWidth int
-	thinkTheme string
-	thinkLines []render.Line
+	thinkEntry   *Entry
+	thinkLen     int
+	thinkWidth   int
+	thinkTheme   string
+	thinkUnicode bool
+	thinkLines   []render.Line
 
 	diffEntry   int
 	diffDropped int
@@ -156,6 +157,9 @@ func (ins *Inspector) NextTab(delta int) {
 // ScrollBy scrolls the drawer body by delta rows.
 func (ins *Inspector) ScrollBy(delta int) {
 	if ins.Tab == TabThink && delta < 0 && ins.followThink {
+		if ins.scroll > ins.thinkMaxScroll {
+			ins.scroll = ins.thinkMaxScroll
+		}
 		ins.followThink = false
 	}
 	ins.scroll += delta
@@ -163,6 +167,7 @@ func (ins *Inspector) ScrollBy(delta int) {
 		ins.scroll = 0
 	}
 	if ins.Tab == TabThink && delta > 0 && ins.scroll >= ins.thinkMaxScroll {
+		ins.scroll = ins.thinkMaxScroll
 		ins.followThink = true
 	}
 }
@@ -191,7 +196,7 @@ func (ins *Inspector) StepThought(delta int, total int) {
 		ins.thoughtIdx = cur
 	}
 	ins.scroll = 0
-	ins.followThink = true
+	ins.followThink = ins.thoughtIdx < 0
 }
 
 // StepDiff moves between file edits in TabDiffs.
@@ -717,7 +722,12 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render.Line {
 	c := &ins.cache
 	textLen := len(cur.text())
-	if c.thinkEntry == cur && c.thinkLen == textLen && c.thinkWidth == width && c.thinkTheme == th.Name && c.thinkLines != nil {
+	if c.thinkEntry == cur &&
+		c.thinkLen == textLen &&
+		c.thinkWidth == width &&
+		c.thinkTheme == th.Name &&
+		c.thinkUnicode == th.Unicode &&
+		c.thinkLines != nil {
 		return c.thinkLines
 	}
 	shown, rest := capRendered(cur.text())
@@ -729,6 +739,7 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 	c.thinkLen = textLen
 	c.thinkWidth = width
 	c.thinkTheme = th.Name
+	c.thinkUnicode = th.Unicode
 	c.thinkLines = lines
 	return lines
 }

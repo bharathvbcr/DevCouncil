@@ -789,3 +789,84 @@ func TestInspectorLiveThinkScrollPausesAndResumesFollow(t *testing.T) {
 		t.Fatal("StepThought should re-enable followThink")
 	}
 }
+
+func TestInspectorLiveThinkSingleRowScrollAndStepBackToLatest(t *testing.T) {
+	a, _ := newTestApp()
+	var step1 strings.Builder
+	for i := 1; i <= 30; i++ {
+		step1.WriteString("step1-line-" + itoa(i) + "\n")
+	}
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindReasoning, Text: step1.String(),
+	}})
+	// Settle step 1 with a tool call so a second reasoning step starts.
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolStart, Tool: "read_file", Arguments: []byte(`{"path":"a.go"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Tool: "read_file", Text: "ok",
+	}})
+
+	var step2 strings.Builder
+	for i := 1; i <= 40; i++ {
+		step2.WriteString("step2-line-" + itoa(i) + "\n")
+	}
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindReasoning, Text: step2.String(),
+	}})
+
+	ins := a.Current().Inspector
+	ins.Toggle()
+	ins.SetTab(TabThink)
+	drawAt(a, 160, 20)
+
+	wantMax := ins.thinkMaxScroll
+	if wantMax <= 1 {
+		t.Fatalf("expected scrollable live think body, thinkMaxScroll=%d", wantMax)
+	}
+	if !ins.followThink || ins.scroll != wantMax {
+		t.Fatalf("expected follow at bottom %d, got scroll=%d follow=%v", wantMax, ins.scroll, ins.followThink)
+	}
+
+	// Scrolling down past the bottom must clamp at thinkMaxScroll so a single
+	// upward row immediately moves up by 1 row from the bottom.
+	ins.ScrollBy(5)
+	if ins.scroll != wantMax || !ins.followThink {
+		t.Fatalf("downward scroll at bottom should clamp at %d and stay following, got scroll=%d follow=%v", wantMax, ins.scroll, ins.followThink)
+	}
+	ins.ScrollBy(-1)
+	if ins.followThink || ins.scroll != wantMax-1 {
+		t.Fatalf("single upward scroll should pause follow at %d, got scroll=%d follow=%v", wantMax-1, ins.scroll, ins.followThink)
+	}
+
+	// Stream more live reasoning lines across redraws: offset stays pinned.
+	for i := 41; i <= 45; i++ {
+		a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+			Kind: ui.KindReasoning, Text: "step2-line-" + itoa(i) + "\n",
+		}})
+		drawAt(a, 160, 20)
+		if ins.scroll != wantMax-1 || ins.followThink {
+			t.Fatalf("delta %d snapped scroll: got scroll=%d follow=%v, want scroll=%d follow=false", i, ins.scroll, ins.followThink, wantMax-1)
+		}
+	}
+
+	// Step to older thought: displays from top (scroll == 0) without follow.
+	ins.StepThought(-1, 2)
+	if ins.thoughtIdx != 0 || ins.scroll != 0 || ins.followThink {
+		t.Fatalf("expected older thought at top, got idx=%d scroll=%d follow=%v", ins.thoughtIdx, ins.scroll, ins.followThink)
+	}
+	frame := rectString(drawAt(a, 160, 20), ins.rect)
+	if !strings.Contains(frame, "step1-line-1") {
+		t.Fatalf("older thought did not start at top:\n%s", frame)
+	}
+
+	// Step back to latest live thought: restores bottom following cleanly.
+	ins.StepThought(1, 2)
+	if ins.thoughtIdx != -1 || !ins.followThink {
+		t.Fatalf("expected return to latest thought with followThink=true, got idx=%d follow=%v", ins.thoughtIdx, ins.followThink)
+	}
+	frame = rectString(drawAt(a, 160, 20), ins.rect)
+	if !strings.Contains(frame, "step2-line-45") {
+		t.Fatalf("stepping back to latest live thought did not resume bottom follow:\n%s", frame)
+	}
+}
