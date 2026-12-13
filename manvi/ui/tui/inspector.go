@@ -1135,7 +1135,7 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 	if ed.Tool == "write_file" && !ed.HasBaseline {
 		lines = append(lines, render.WrapText("Full-file write — no prior baseline in transcript", max(1, width), th.Subtle())...)
 	}
-	lines = append(lines, renderEditDiff(ed, th, width, 0)...)
+	lines = append(lines, renderEditDiff(ed, th, width, renderedMaxLines)...)
 	c.diffEntry = ie.edit.Entry
 	c.diffDropped = c.dropped
 	c.diffPending = ie.pending
