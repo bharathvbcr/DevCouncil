@@ -110,6 +110,13 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "- **Commit:** `%s`\n", shortHead)
 	}
 	fmt.Fprintf(&b, "- **Mode:** `%s`\n", safeWord(r.Mode))
+	if r.AnalysisMode != "" {
+		if shortPrev := shortSHA(r.LastReviewedSHA); shortPrev != "" {
+			fmt.Fprintf(&b, "- **Analysis scope:** `%s` (prior `%s`)\n", safeWord(r.AnalysisMode), shortPrev)
+		} else {
+			fmt.Fprintf(&b, "- **Analysis scope:** `%s`\n", safeWord(r.AnalysisMode))
+		}
+	}
 	if r.ErrorCode != "" {
 		fmt.Fprintf(&b, "- **Error code:** `%s`\n", safeWord(r.ErrorCode))
 	}

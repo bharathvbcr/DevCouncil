@@ -29,7 +29,8 @@ func runPRGate(args []string) int {
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
 		console.Errorf(`Usage:
-  devcouncil pr-gate --base SHA [--head SHA] [--repo DIR | --project-root DIR]
+  devcouncil pr-gate --base SHA [--head SHA] [--last-reviewed-sha SHA]
+                     [--repo DIR | --project-root DIR]
                      [--mode enforce|advisory|off]
                      [--devmap BIN] [--dcverify BIN] [--dcredact BIN]
                      [--format json|markdown|sarif|annotations]
@@ -46,25 +47,27 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
-		emitAnnotations bool
-		buildIndex      bool
-		coveragePath    string
-		timeout         time.Duration
+		baseFlag         string
+		headFlag         string
+		lastReviewedFlag string
+		repoFlag         string
+		projectRootFlag  string
+		modeFlag         string
+		devmapFlag       string
+		dcverifyFlag     string
+		dcredactFlag     string
+		formatFlag       string
+		jsonOut          string
+		markdownOut      string
+		sarifOut         string
+		emitAnnotations  bool
+		buildIndex       bool
+		coveragePath     string
+		timeout          time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
+	fs.StringVar(&lastReviewedFlag, "last-reviewed-sha", "", "optional last cleanly reviewed commit SHA (40-hex) for incremental analysis")
 	fs.StringVar(&repoFlag, "repo", "", "repository root directory")
 	fs.StringVar(&projectRootFlag, "project-root", "", "alias for --repo")
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off (never read from PR tree)")
@@ -161,6 +164,10 @@ Exit codes:
 		console.Errorf("pr-gate: --head must be a 40-character lowercase hex commit SHA (got %q)\n", headFlag)
 		return prgate.ExitUsage
 	}
+	if lastReviewedFlag != "" && !gitrev.IsSHA40(lastReviewedFlag) {
+		console.Errorf("pr-gate: --last-reviewed-sha must be a 40-character lowercase hex commit SHA (got %q)\n", lastReviewedFlag)
+		return prgate.ExitUsage
+	}
 
 	// Resolve optional dcredact egress scrubber outside repository.
 	// If --dcredact (or DCREDACT_BIN) is explicitly passed and missing, inside
@@ -231,14 +238,16 @@ Exit codes:
 		return rep.ExitCode
 	}
 
-	mergeBaseSHA, mbErr := gitrev.MergeBaseSession(ctx, git, baseFlag, headSHA)
+	scope, scopeErr := prgate.ResolveDiffScope(ctx, git, baseFlag, headSHA, lastReviewedFlag)
+	mergeBaseSHA := scope.MergeBaseSHA
+	diffBaseSHA := scope.DiffBaseSHA
 
 	var state verify.RangeState
 	var rangeGitErr error
-	if mbErr != nil {
-		rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", baseFlag, headSHA, mbErr)
+	if scopeErr != nil {
+		rangeGitErr = scopeErr
 	} else {
-		state, rangeGitErr = verify.CollectRangeState(ctx, root, mergeBaseSHA, headSHA)
+		state, rangeGitErr = verify.CollectRangeState(ctx, root, diffBaseSHA, headSHA)
 	}
 
 	// Resolve dcverify strictly outside the repository under analysis.
@@ -251,7 +260,7 @@ Exit codes:
 
 	rangeRes := verify.RunRange(ctx, verify.RangeInput{
 		Root:         root,
-		BaseSHA:      mergeBaseSHA,
+		BaseSHA:      diffBaseSHA,
 		HeadSHA:      headSHA,
 		GateMode:     mode,
 		State:        state,
@@ -263,7 +272,7 @@ Exit codes:
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast on mergeBase..headSHA.
+	// Run DevMap build (if requested) + blast on diffBaseSHA..headSHA.
 	var blast *devmap.Blast
 	var blastErr error
 	if rangeGitErr != nil {
@@ -281,19 +290,23 @@ Exit codes:
 				}
 			}
 			if blastErr == nil {
-				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
+				blast, blastErr = dm.Blast(ctx, diffBaseSHA)
 			}
 		}
 	}
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:         mode,
-		BaseSHA:      baseFlag,
-		HeadSHA:      headSHA,
-		MergeBaseSHA: mergeBaseSHA,
-		Range:        rangeRes,
-		Blast:        blast,
-		BlastErr:     blastErr,
+		Mode:            mode,
+		BaseSHA:         baseFlag,
+		HeadSHA:         headSHA,
+		MergeBaseSHA:    mergeBaseSHA,
+		LastReviewedSHA: scope.LastReviewedSHA,
+		DiffBaseSHA:     diffBaseSHA,
+		AnalysisMode:    scope.AnalysisMode,
+		FallbackReason:  scope.FallbackReason,
+		Range:           rangeRes,
+		Blast:           blast,
+		BlastErr:        blastErr,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

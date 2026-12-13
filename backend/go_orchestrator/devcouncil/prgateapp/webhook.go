@@ -43,6 +43,8 @@ const (
 type PullRequestEvent struct {
 	Action       string          `json:"action"`
 	Number       int             `json:"number"`
+	Before       string          `json:"before,omitempty"`
+	After        string          `json:"after,omitempty"`
 	PullRequest  PullRequestBody `json:"pull_request"`
 	Repository   RepositoryBody  `json:"repository"`
 	Installation InstallationRef `json:"installation"`

@@ -49,13 +49,17 @@ const (
 
 // EvalInput holds the pre-collected verification and blast inputs for Evaluate.
 type EvalInput struct {
-	Mode         string
-	BaseSHA      string
-	HeadSHA      string
-	MergeBaseSHA string
-	Range        verify.RangeResult
-	Blast        *devmap.Blast
-	BlastErr     error
+	Mode            string
+	BaseSHA         string
+	HeadSHA         string
+	MergeBaseSHA    string
+	LastReviewedSHA string
+	DiffBaseSHA     string
+	AnalysisMode    string
+	FallbackReason  string
+	Range           verify.RangeResult
+	Blast           *devmap.Blast
+	BlastErr        error
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }
@@ -143,6 +147,10 @@ type Report struct {
 	BaseSHA           string             `json:"base_sha,omitempty"`
 	HeadSHA           string             `json:"head_sha,omitempty"`
 	MergeBaseSHA      string             `json:"merge_base_sha,omitempty"`
+	LastReviewedSHA   string             `json:"last_reviewed_sha,omitempty"`
+	DiffBaseSHA       string             `json:"diff_base_sha,omitempty"`
+	AnalysisMode      string             `json:"analysis_mode,omitempty"`
+	FallbackReason    string             `json:"fallback_reason,omitempty"`
 	ErrorCode         string             `json:"error_code,omitempty"`
 	Summary           SummaryCounts      `json:"summary"`
 	GatesRun          []string           `json:"gates_run"`

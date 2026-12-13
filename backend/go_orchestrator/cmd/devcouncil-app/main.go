@@ -34,6 +34,7 @@ type appConfig struct {
 	devmapBin          string
 	dcverifyBin        string
 	dcredactBin        string
+	stateFile          string
 	buildIndex         bool
 	gateTimeout        time.Duration
 	workers            int
@@ -89,6 +90,15 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
 	}
 
+	var stateStore prgateapp.PRStateStore
+	if statePath := strings.TrimSpace(cfg.stateFile); statePath != "" {
+		st, err := prgateapp.NewFilePRStateStore(statePath)
+		if err != nil {
+			return nil, fmt.Errorf("open --state-file %q: %w", statePath, err)
+		}
+		stateStore = st
+	}
+
 	runner := &prgateapp.CLIRunner{
 		DevCouncilBin: cfg.devcouncilBin,
 		DevMapBin:     cfg.devmapBin,
@@ -103,6 +113,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
 		Runner:             runner,
+		StateStore:         stateStore,
 		Scrubber:           scrubber,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
@@ -123,6 +134,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
 	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")
+	fs.StringVar(&cfg.stateFile, "state-file", os.Getenv("DEVCOUNCIL_APP_STATE_FILE"), "Optional path to persistent atomic PR state database file")
 	fs.BoolVar(&cfg.buildIndex, "build-index", true, "Run devmap build before blast")
 	fs.DurationVar(&cfg.gateTimeout, "timeout", 5*time.Minute, "Per-PR background verification timeout")
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")

@@ -818,3 +818,172 @@ func mustReadFile(t *testing.T, path string) string {
 	}
 	return string(b)
 }
+
+func makeFakeDevmapForFile(t *testing.T, baseSHA, headSHA, changedFile string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	binDir := t.TempDir()
+	bin := filepath.Join(binDir, "devmap")
+	blastJSON := `{"change":"` + baseSHA + `..` + headSHA + `","complete":true,"changed_files":[{"path":"` + changedFile + `","status":{"kind":"modified"}}],"seeds":[{"file_path":"` + changedFile + `","qualified_name":"` + changedFile + `::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]}`
+	script := `#!/bin/sh
+if [ "$1" = "--json" ]; then
+  shift
+fi
+case "$1" in
+  manifest)
+    echo "Usage: devmap manifest --graph-output PATH"
+    exit 0
+    ;;
+  build)
+    echo '{"nodes":2,"edges":1}'
+    exit 0
+    ;;
+  status)
+    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
+    exit 0
+    ;;
+  blast)
+    printf '%s\n' '` + blastJSON + `'
+    exit 0
+    ;;
+  *)
+    echo "unexpected devmap args: $*" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestPRGateE2EIncrementalRangeDiffAndFallback(t *testing.T) {
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 1 }\n")
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	git("checkout", "-b", "feature")
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 1: update a.go")
+	reviewed := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 2: update b.go")
+	head := git("rev-parse", "HEAD")
+
+	dcverifyB := makeFakeDCVerifyForPRGate(t, `{"ok":true,"files":1,"in_scope":[],"orphans":["b.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["b.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"b.go","added_lines":1,"substantive_lines":1}]}}`)
+
+	// 1. Fast-forward incremental path: only b.go is analyzed.
+	devmapInc := makeFakeDevmapForFile(t, reviewed, head, "b.go")
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--last-reviewed-sha", reviewed,
+		"--devmap", devmapInc,
+		"--dcverify", dcverifyB,
+		"--format", "json",
+	})
+	restoreErr()
+	restoreOut()
+	if code != prgate.ExitPass {
+		t.Fatalf("incremental exit=%d want 0\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
+	}
+	var incRep prgate.Report
+	if err := json.Unmarshal(stdout.Bytes(), &incRep); err != nil {
+		t.Fatalf("decode incremental report: %v", err)
+	}
+	if incRep.AnalysisMode != prgate.AnalysisModeIncremental || incRep.DiffBaseSHA != reviewed || incRep.Summary.ChangedFiles != 1 {
+		t.Fatalf("unexpected incremental report: %+v", incRep)
+	}
+
+	// 2. Force-push range-diff path: commit 1 unchanged (=), commit 2 rewritten (!).
+	git("checkout", "-b", "feature-rewritten", base)
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 1: update a.go")
+	rewrittenC1 := git("rev-parse", "HEAD")
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 9 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 2: update b.go")
+	rewrittenHead := git("rev-parse", "HEAD")
+
+	devmapRD := makeFakeDevmapForFile(t, rewrittenC1, rewrittenHead, "b.go")
+	stdoutRD, restoreOutRD := swapStdout(t)
+	stderrRD, restoreErrRD := swapStderr(t)
+	codeRD := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", rewrittenHead,
+		"--last-reviewed-sha", head,
+		"--devmap", devmapRD,
+		"--dcverify", dcverifyB,
+		"--format", "json",
+	})
+	restoreErrRD()
+	restoreOutRD()
+	if codeRD != prgate.ExitPass {
+		t.Fatalf("range-diff exit=%d want 0\nstderr=%s\nstdout=%s", codeRD, stderrRD.String(), stdoutRD.String())
+	}
+	var rdRep prgate.Report
+	if err := json.Unmarshal(stdoutRD.Bytes(), &rdRep); err != nil {
+		t.Fatalf("decode range-diff report: %v", err)
+	}
+	if rdRep.AnalysisMode != prgate.AnalysisModeRangeDiff || rdRep.DiffBaseSHA != rewrittenC1 || rdRep.Summary.ChangedFiles != 1 {
+		t.Fatalf("unexpected range-diff report: %+v", rdRep)
+	}
+
+	// 3. Unreachable --last-reviewed-sha falls back safely to full merge_base..head_sha.
+	git("checkout", "feature")
+	missingSHA := strings.Repeat("f", 40)
+	// Full diff touches both a.go and b.go; verify fallback metadata and diff_base_sha == base.
+	stdoutFB, restoreOutFB := swapStdout(t)
+	_, restoreErrFB := swapStderr(t)
+	_ = dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--last-reviewed-sha", missingSHA,
+		"--devmap", devmapInc,
+		"--dcverify", dcverifyB,
+		"--format", "json",
+	})
+	restoreErrFB()
+	restoreOutFB()
+	var fbRep prgate.Report
+	if err := json.Unmarshal(stdoutFB.Bytes(), &fbRep); err != nil {
+		t.Fatalf("decode fallback report: %v", err)
+	}
+	if fbRep.AnalysisMode != prgate.AnalysisModeFullFallback || fbRep.FallbackReason != prgate.FallbackLastReviewedUnreachable || fbRep.DiffBaseSHA != base || fbRep.Summary.ChangedFiles != 2 {
+		t.Fatalf("unexpected fallback report: %+v", fbRep)
+	}
+
+	// 4. Invalid --last-reviewed-sha exits with usage error (64).
+	_, restoreOutBad := swapStdout(t)
+	_, restoreErrBad := swapStderr(t)
+	codeBad := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--last-reviewed-sha", "--not-a-sha",
+	})
+	restoreErrBad()
+	restoreOutBad()
+	if codeBad != prgate.ExitUsage {
+		t.Fatalf("invalid --last-reviewed-sha exit=%d want %d", codeBad, prgate.ExitUsage)
+	}
+}
