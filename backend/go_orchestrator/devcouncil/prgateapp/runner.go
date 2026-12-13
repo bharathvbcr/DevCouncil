@@ -40,6 +40,14 @@ type Runner interface {
 	Run(ctx context.Context, req RunRequest) (prgate.Report, error)
 }
 
+// WorkspaceRunner is an optional extension of Runner that retains the
+// credential-purged checkout directory for Stage 2 sidecar review until the
+// returned cleanup function is invoked. The installation token and askpass
+// helper MUST already be purged before RunWithWorkspace returns.
+type WorkspaceRunner interface {
+	RunWithWorkspace(ctx context.Context, req RunRequest) (report prgate.Report, checkoutPath string, cleanup func(), err error)
+}
+
 // CLIRunner shallow-clones the PR head and base commits into an ephemeral
 // temporary directory (treating the checkout strictly as untrusted data) and
 // runs the pinned external `devcouncil pr-gate` binary.
@@ -57,17 +65,32 @@ type CLIRunner struct {
 // allowlisted subprocess environment, and credentials deleted immediately after
 // `git fetch` before `git checkout` or `devcouncil pr-gate` runs).
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
+	report, _, cleanup, err := r.runInternal(ctx, req, false)
+	if cleanup != nil {
+		cleanup()
+	}
+	return report, err
+}
+
+// RunWithWorkspace executes Stage 1 `devcouncil pr-gate` and retains the
+// credential-purged checkout directory for Stage 2 sidecar review until the
+// returned cleanup callback is invoked.
+func (r *CLIRunner) RunWithWorkspace(ctx context.Context, req RunRequest) (prgate.Report, string, func(), error) {
+	return r.runInternal(ctx, req, true)
+}
+
+func (r *CLIRunner) runInternal(ctx context.Context, req RunRequest, retainWorkspace bool) (prgate.Report, string, func(), error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
-		return prgate.Report{}, errors.New("invalid base or head commit SHA")
+		return prgate.Report{}, "", nil, errors.New("invalid base or head commit SHA")
 	}
 	if strings.TrimSpace(r.DevCouncilBin) == "" {
-		return prgate.Report{}, errors.New("devcouncil binary path is not configured")
+		return prgate.Report{}, "", nil, errors.New("devcouncil binary path is not configured")
 	}
 	if strings.TrimSpace(req.CloneURL) == "" {
-		return prgate.Report{}, errors.New("repository clone URL is empty")
+		return prgate.Report{}, "", nil, errors.New("repository clone URL is empty")
 	}
 	if !strings.HasPrefix(req.CloneURL, "https://") && !isLoopbackHTTP(req.CloneURL) {
-		return prgate.Report{}, errors.New("refusing non-HTTPS repository clone URL")
+		return prgate.Report{}, "", nil, errors.New("refusing non-HTTPS repository clone URL")
 	}
 
 	timeout := r.Timeout
@@ -79,16 +102,21 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 
 	workDir, err := os.MkdirTemp("", "devcouncil-app-run-*")
 	if err != nil {
-		return prgate.Report{}, fmt.Errorf("create ephemeral workdir: %w", err)
+		return prgate.Report{}, "", nil, fmt.Errorf("create ephemeral workdir: %w", err)
 	}
-	defer os.RemoveAll(workDir)
+	keepDir := false
+	defer func() {
+		if !keepDir {
+			_ = os.RemoveAll(workDir)
+		}
+	}()
 
 	repoDir := filepath.Join(workDir, "repo")
 	homeDir := filepath.Join(workDir, "home")
 	tmpSubDir := filepath.Join(workDir, "tmp")
 	for _, d := range []string{repoDir, homeDir, tmpSubDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
-			return prgate.Report{}, err
+			return prgate.Report{}, "", nil, err
 		}
 	}
 
@@ -107,12 +135,12 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		askpassPath = filepath.Join(workDir, "askpass.sh")
 		tokenPath = filepath.Join(workDir, "token")
 		if err := os.WriteFile(tokenPath, []byte(req.InstallToken), 0o600); err != nil {
-			return prgate.Report{}, err
+			return prgate.Report{}, "", nil, err
 		}
 		script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n  *) cat %q ;;\nesac\n", tokenPath)
 		if err := os.WriteFile(askpassPath, []byte(script), 0o700); err != nil {
 			_ = os.Remove(tokenPath)
-			return prgate.Report{}, err
+			return prgate.Report{}, "", nil, err
 		}
 		fetchEnv = append(fetchEnv, "GIT_ASKPASS="+askpassPath)
 	}
@@ -154,13 +182,13 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	}
 
 	if _, err := gitRun(fetchEnv, "init", "--quiet"); err != nil {
-		return prgate.Report{}, err
+		return prgate.Report{}, "", nil, err
 	}
 	if _, err := gitRun(fetchEnv, "remote", "add", "origin", req.CloneURL); err != nil {
-		return prgate.Report{}, err
+		return prgate.Report{}, "", nil, err
 	}
 	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.BaseSHA, req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return prgate.Report{}, "", nil, err
 	}
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
@@ -174,14 +202,14 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		"GIT_CONFIG_GLOBAL=/dev/null",
 	)
 	if _, err := gitRun(noAuthGitEnv, "checkout", "--detach", "--force", req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return prgate.Report{}, "", nil, err
 	}
 	actualHead, err := gitRun(noAuthGitEnv, "rev-parse", "HEAD")
 	if err != nil {
-		return prgate.Report{}, err
+		return prgate.Report{}, "", nil, err
 	}
 	if actualHead != req.HeadSHA {
-		return prgate.Report{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
+		return prgate.Report{}, "", nil, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
 	}
 
 	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
@@ -190,7 +218,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 			continue
 		}
 		if err := ensurePathOutside(repoDir, bin); err != nil {
-			return prgate.Report{}, err
+			return prgate.Report{}, "", nil, err
 		}
 	}
 
@@ -228,7 +256,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	// A run cut off at its deadline is not a verdict, whatever it left in
 	// --json-out: the report may be one the killed process was still writing.
 	if timedOut {
-		return prgate.Report{}, fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
+		return prgate.Report{}, "", nil, fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
 	}
 
 	// `devcouncil pr-gate` exits 1 on findings and 2 on degraded/error while
@@ -236,15 +264,19 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	reportBytes, readErr := os.ReadFile(jsonOut)
 	if readErr != nil {
 		if runErr != nil {
-			return prgate.Report{}, fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
+			return prgate.Report{}, "", nil, fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
 		}
-		return prgate.Report{}, fmt.Errorf("read pr-gate report: %w", readErr)
+		return prgate.Report{}, "", nil, fmt.Errorf("read pr-gate report: %w", readErr)
 	}
 	var report prgate.Report
 	if err := json.Unmarshal(reportBytes, &report); err != nil {
-		return prgate.Report{}, fmt.Errorf("decode pr-gate report: %w", err)
+		return prgate.Report{}, "", nil, fmt.Errorf("decode pr-gate report: %w", err)
 	}
-	return report, nil
+	if retainWorkspace {
+		keepDir = true
+		return report, repoDir, func() { _ = os.RemoveAll(workDir) }, nil
+	}
+	return report, "", nil, nil
 }
 
 // allowlistedSubprocessEnv constructs a minimal, strict allowlist environment

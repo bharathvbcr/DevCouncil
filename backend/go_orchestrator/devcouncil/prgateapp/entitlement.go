@@ -38,17 +38,41 @@ type EntitlementRequest struct {
 }
 
 // EntitlementResult is the fail-closed entitlement decision returned by the
-// relay or an injected test double.
+// relay or an injected test double. Base static checks are authorized
+// separately from metered agentic reviews, opt-in auto-fix commits, and the
+// per-run USD spend ceiling.
 type EntitlementResult struct {
-	Allowed      bool   `json:"allowed"`
-	Tier         string `json:"tier,omitempty"`
-	ReposUsed    int    `json:"repos_used,omitempty"`
-	MaxRepos     int    `json:"max_repos,omitempty"`
-	Unlimited    bool   `json:"unlimited,omitempty"`
-	ReasonCode   string `json:"code,omitempty"`
-	QuotaLimited bool   `json:"quota_limited,omitempty"`
-	TierRequired bool   `json:"tier_required,omitempty"`
-	Message      string `json:"message,omitempty"`
+	Allowed              bool   `json:"allowed"`
+	StaticChecksAllowed  bool   `json:"static_checks_allowed,omitempty"`
+	AgenticReviewAllowed bool   `json:"agentic_review_allowed,omitempty"`
+	AutoFixAllowed       bool   `json:"auto_fix_allowed,omitempty"`
+	MaxRunSpendNanoUSD   int64  `json:"max_run_spend_nano_usd,omitempty"`
+	AgenticReasonCode    string `json:"agentic_reason_code,omitempty"`
+	Tier                 string `json:"tier,omitempty"`
+	ReposUsed            int    `json:"repos_used,omitempty"`
+	MaxRepos             int    `json:"max_repos,omitempty"`
+	Unlimited            bool   `json:"unlimited,omitempty"`
+	ReasonCode           string `json:"code,omitempty"`
+	QuotaLimited         bool   `json:"quota_limited,omitempty"`
+	TierRequired         bool   `json:"tier_required,omitempty"`
+	Message              string `json:"message,omitempty"`
+}
+
+// AllowsStaticChecks reports whether deterministic Stage 1 static checks are authorized.
+func (r EntitlementResult) AllowsStaticChecks() bool {
+	return r.Allowed || r.StaticChecksAllowed
+}
+
+// AllowsAgenticReview reports whether Stage 2 metered multi-persona LLM review
+// is authorized with a strictly positive per-run spend ceiling.
+func (r EntitlementResult) AllowsAgenticReview() bool {
+	return r.AgenticReviewAllowed && r.MaxRunSpendNanoUSD > 0
+}
+
+// AllowsAutoFix reports whether opt-in auto-fix commits are authorized in
+// addition to metered agentic review.
+func (r EntitlementResult) AllowsAutoFix() bool {
+	return r.AllowsAgenticReview() && r.AutoFixAllowed
 }
 
 // EntitlementChecker verifies whether a private/internal repository is
@@ -177,18 +201,24 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 	}
 
 	var parsed struct {
-		Allowed      bool   `json:"allowed"`
-		Tier         string `json:"tier"`
-		Plan         string `json:"plan"`
-		ReposUsed    int    `json:"repos_used"`
-		MaxRepos     int    `json:"max_repos"`
-		Unlimited    bool   `json:"unlimited"`
-		Reason       string `json:"reason"`
-		Error        string `json:"error"`
-		Code         string `json:"code"`
-		Message      string `json:"message"`
-		QuotaLimited bool   `json:"quota_limited"`
-		TierRequired bool   `json:"tier_required"`
+		Allowed              bool    `json:"allowed"`
+		StaticChecksAllowed  bool    `json:"static_checks_allowed"`
+		AgenticReviewAllowed bool    `json:"agentic_review_allowed"`
+		AutoFixAllowed       bool    `json:"auto_fix_allowed"`
+		MaxRunSpendNanoUSD   int64   `json:"max_run_spend_nano_usd"`
+		MaxRunSpendUSD       float64 `json:"max_run_spend_usd"`
+		AgenticReasonCode    string  `json:"agentic_reason_code"`
+		Tier                 string  `json:"tier"`
+		Plan                 string  `json:"plan"`
+		ReposUsed            int     `json:"repos_used"`
+		MaxRepos             int     `json:"max_repos"`
+		Unlimited            bool    `json:"unlimited"`
+		Reason               string  `json:"reason"`
+		Error                string  `json:"error"`
+		Code                 string  `json:"code"`
+		Message              string  `json:"message"`
+		QuotaLimited         bool    `json:"quota_limited"`
+		TierRequired         bool    `json:"tier_required"`
 	}
 	_ = json.Unmarshal(body, &parsed)
 
@@ -236,24 +266,35 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 			ReasonCode: code,
 		}, fmt.Errorf("relay entitlement returned HTTP %d", resp.StatusCode)
 	}
-	if !parsed.Allowed {
+	staticAllowed := parsed.Allowed || parsed.StaticChecksAllowed
+	if !staticAllowed {
 		if code == "" {
 			code = "entitlement_denied"
 		}
 		return EntitlementResult{
-			Allowed:      false,
-			Tier:         tier,
-			ReasonCode:   code,
-			QuotaLimited: parsed.QuotaLimited || strings.Contains(code, "quota"),
-			TierRequired: parsed.TierRequired || strings.Contains(code, "tier") || strings.Contains(code, "feature"),
+			Allowed:           false,
+			AgenticReasonCode: sanitizeCode(parsed.AgenticReasonCode),
+			Tier:              tier,
+			ReasonCode:        code,
+			QuotaLimited:      parsed.QuotaLimited || strings.Contains(code, "quota"),
+			TierRequired:      parsed.TierRequired || strings.Contains(code, "tier") || strings.Contains(code, "feature"),
 		}, nil
 	}
+	maxSpendNano := parsed.MaxRunSpendNanoUSD
+	if maxSpendNano <= 0 && parsed.MaxRunSpendUSD > 0 {
+		maxSpendNano = int64(parsed.MaxRunSpendUSD * 1e9)
+	}
 	return EntitlementResult{
-		Allowed:   true,
-		Tier:      tier,
-		ReposUsed: parsed.ReposUsed,
-		MaxRepos:  parsed.MaxRepos,
-		Unlimited: parsed.Unlimited,
+		Allowed:              true,
+		StaticChecksAllowed:  true,
+		AgenticReviewAllowed: parsed.AgenticReviewAllowed,
+		AutoFixAllowed:       parsed.AutoFixAllowed,
+		MaxRunSpendNanoUSD:   maxSpendNano,
+		AgenticReasonCode:    sanitizeCode(parsed.AgenticReasonCode),
+		Tier:                 tier,
+		ReposUsed:            parsed.ReposUsed,
+		MaxRepos:             parsed.MaxRepos,
+		Unlimited:            parsed.Unlimited,
 	}, nil
 }
 

@@ -34,6 +34,8 @@ type appConfig struct {
 	devmapBin          string
 	dcverifyBin        string
 	dcredactBin        string
+	manviSocket        string
+	manviBin           string
 	buildIndex         bool
 	gateTimeout        time.Duration
 	workers            int
@@ -98,11 +100,24 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	var sidecar prgateapp.SidecarReviewer
+	var autoFixPusher prgateapp.AutoFixPusher
+	if strings.TrimSpace(cfg.manviSocket) != "" || strings.TrimSpace(cfg.manviBin) != "" {
+		sidecar = &prgateapp.UnixSocketSidecarClient{
+			SocketPath: strings.TrimSpace(cfg.manviSocket),
+			ManviBin:   strings.TrimSpace(cfg.manviBin),
+			Timeout:    cfg.gateTimeout,
+		}
+		autoFixPusher = &prgateapp.GitAutoFixPusher{Timeout: cfg.gateTimeout}
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
 		Runner:             runner,
+		Sidecar:            sidecar,
+		AutoFixPusher:      autoFixPusher,
 		Scrubber:           scrubber,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
@@ -123,6 +138,8 @@ func run(args []string) int {
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
 	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")
+	fs.StringVar(&cfg.manviSocket, "manvi-socket", os.Getenv("MANVI_SERVE_SOCKET"), "Optional local Unix socket path for pinned manvi serve sidecar")
+	fs.StringVar(&cfg.manviBin, "manvi-bin", os.Getenv("MANVI_BIN"), "Optional path to pinned manvi binary for Stage 2 sidecar reviews")
 	fs.BoolVar(&cfg.buildIndex, "build-index", true, "Run devmap build before blast")
 	fs.DurationVar(&cfg.gateTimeout, "timeout", 5*time.Minute, "Per-PR background verification timeout")
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")

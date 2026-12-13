@@ -33,11 +33,14 @@ const (
 type fakeGitHub struct {
 	mu            sync.Mutex
 	tokenCalls    int
+	scopedPerms   []InstallationPermissions
 	createCalls   []CheckRunRequest
 	updateCalls   []CheckRunRequest
+	reviewCalls   []PullRequestReviewRequest
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
+	reviewErr     error
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
@@ -51,6 +54,30 @@ func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ strin
 		return f.tokenToReturn, nil
 	}
 	return "ghs_test_installation_token", nil
+}
+
+func (f *fakeGitHub) CreateScopedInstallationToken(_ context.Context, _ int64, _ string, perms InstallationPermissions) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tokenCalls++
+	f.scopedPerms = append(f.scopedPerms, perms)
+	if f.tokenErr != nil {
+		return "", f.tokenErr
+	}
+	if f.tokenToReturn != "" {
+		return f.tokenToReturn, nil
+	}
+	return "ghs_test_scoped_token", nil
+}
+
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reviewErr != nil {
+		return nil, f.reviewErr
+	}
+	f.reviewCalls = append(f.reviewCalls, req)
+	return &PullRequestReviewResponse{ID: int64(500 + len(f.reviewCalls))}, nil
 }
 
 func (f *fakeGitHub) CreateCheckRun(_ context.Context, _, _, _ string, req CheckRunRequest) (*CheckRunResponse, error) {
