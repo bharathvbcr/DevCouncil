@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prreview"
 )
 
 const (
@@ -26,12 +27,48 @@ const (
 	DefaultRateLimitPerMinute = 30
 )
 
+// Stage2ReviewRequest carries the context handed to a Stage 2 metered
+// multi-persona PR reviewer.
+type Stage2ReviewRequest struct {
+	Owner           string
+	Repo            string
+	PullNumber      int
+	BaseSHA         string
+	HeadSHA         string
+	HeadRef         string
+	PreviousHeadSHA string
+	IsFork          bool
+	BudgetNanoUSD   int64
+	AutoFixAllowed  bool
+	StaticReport    prgate.Report
+}
+
+// Stage2ReviewOutput is returned by a Stage 2 metered multi-persona reviewer.
+type Stage2ReviewOutput struct {
+	Review  *prreview.ReviewResult
+	AutoFix *prreview.AutoFixResult
+}
+
+// Stage2Reviewer executes Stage 2 metered multi-persona reviews (and optional
+// verified opt-in auto-fix generation) natively in Go.
+type Stage2Reviewer interface {
+	Review(ctx context.Context, req Stage2ReviewRequest) (*Stage2ReviewOutput, error)
+}
+
+// AutoFixPusher pushes a verified opt-in auto-fix patch to a non-fork PR branch
+// using a separate short-lived `contents: write` installation token.
+type AutoFixPusher interface {
+	PushAutoFix(ctx context.Context, writeToken, owner, repo, headRef string, patch prreview.AutoFixPatch) error
+}
+
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
 	WebhookSecret      string
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
 	Runner             Runner
+	Reviewer           Stage2Reviewer
+	AutoFixPusher      AutoFixPusher
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -56,13 +93,15 @@ type Server struct {
 	limiter    *KeyedRateLimiter
 	jobTimeout time.Duration
 
-	mu       sync.RWMutex
-	closed   bool
-	jobs     chan prGateJob
-	wg       sync.WaitGroup
-	inFlight sync.WaitGroup
-	baseCtx  context.Context
-	cancel   context.CancelFunc
+	mu           sync.RWMutex
+	closed       bool
+	jobs         chan prGateJob
+	wg           sync.WaitGroup
+	inFlight     sync.WaitGroup
+	baseCtx      context.Context
+	cancel       context.CancelFunc
+	lastHeadMu   sync.Mutex
+	lastHeadSHAs map[string]string
 }
 
 // NewServer constructs a Server and starts its bounded worker pool.
@@ -99,9 +138,10 @@ func NewServer(cfg ServerConfig) *Server {
 		deliveries: deliveries,
 		limiter:    limiter,
 		jobTimeout: jobTimeout,
-		jobs:       make(chan prGateJob, queueCap),
-		baseCtx:    baseCtx,
-		cancel:     cancel,
+		jobs:         make(chan prGateJob, queueCap),
+		baseCtx:      baseCtx,
+		cancel:       cancel,
+		lastHeadSHAs: make(map[string]string),
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
@@ -353,51 +393,162 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
-	// Entitlement gate:
-	//   - Public repositories ALWAYS run free and never consult the relay.
-	//   - Private / internal repositories require server-side HMAC-authenticated
-	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
+	// Stage 1: Unlimited deterministic static checks (public repos always run
+	// free; private repos require server-side entitlement from gitpulse-relay).
+	var ent EntitlementResult
 	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
+		var deniedCheck *CheckRunRequest
+		ent, deniedCheck = s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName)
+		if deniedCheck != nil {
 			publishFinal(*deniedCheck)
 			return
 		}
 	}
 
-	// Dispatch pluggable PR Gate runner.
-	var checkReq CheckRunRequest
-	if s.cfg.Runner == nil {
-		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
-	} else {
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
-		}
-		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
-		if cloneURL == "" {
-			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
-		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-			Owner:        job.owner,
-			Repo:         job.repoName,
-			CloneURL:     cloneURL,
-			InstallToken: installToken,
-			BaseSHA:      ev.PullRequest.Base.SHA,
-			HeadSHA:      ev.PullRequest.Head.SHA,
-			PullNumber:   prNum,
-			Private:      !ev.Repository.IsPublic(),
-		})
-		if runErr != nil {
-			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
-		} else {
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
-		}
+	report, checkReq, ok := s.runStage1StaticChecks(ctx, installToken, job)
+	publishFinal(checkReq)
+	if !ok {
+		return
 	}
 
-	publishFinal(checkReq)
+	// Stage 2: Metered multi-persona LLM review (and optional opt-in auto-fix).
+	// Base repositories never invoke any LLM provider.
+	if s.cfg.Reviewer == nil {
+		return
+	}
+	if ev.Repository.IsPublic() && s.cfg.Entitlements != nil {
+		ent, _ = s.checkEntitlementRaw(ctx, ev, job.owner, job.repoName)
+	}
+	if !ent.Allowed || !ent.MeteredReviewAllowed {
+		return
+	}
+	s.runStage2MeteredReview(ctx, installToken, job, ent, report)
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
+func (s *Server) runStage1StaticChecks(ctx context.Context, installToken string, job prGateJob) (prgate.Report, CheckRunRequest, bool) {
+	ev := job.event
+	if s.cfg.Runner == nil {
+		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured"), false
+	}
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+	}
+	report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
+		Owner:        job.owner,
+		Repo:         job.repoName,
+		CloneURL:     cloneURL,
+		InstallToken: installToken,
+		BaseSHA:      ev.PullRequest.Base.SHA,
+		HeadSHA:      ev.PullRequest.Head.SHA,
+		PullNumber:   prNum,
+		Private:      !ev.Repository.IsPublic(),
+	})
+	if runErr != nil {
+		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed"), false
+	}
+	return report, s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report), true
+}
+
+func (s *Server) runStage2MeteredReview(ctx context.Context, installToken string, job prGateJob, ent EntitlementResult, staticReport prgate.Report) {
+	ev := job.event
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	prKey := fmt.Sprintf("%s/%s#%d", job.owner, job.repoName, prNum)
+
+	s.lastHeadMu.Lock()
+	prevHeadSHA := s.lastHeadSHAs[prKey]
+	s.lastHeadMu.Unlock()
+
+	isFork := ev.PullRequest.IsFork(ev.Repository)
+	out, err := s.cfg.Reviewer.Review(ctx, Stage2ReviewRequest{
+		Owner:           job.owner,
+		Repo:            job.repoName,
+		PullNumber:      prNum,
+		BaseSHA:         ev.PullRequest.Base.SHA,
+		HeadSHA:         ev.PullRequest.Head.SHA,
+		HeadRef:         ev.PullRequest.Head.Ref,
+		PreviousHeadSHA: prevHeadSHA,
+		IsFork:          isFork,
+		BudgetNanoUSD:   ent.ReviewBudgetNanoUSD,
+		AutoFixAllowed:  ent.AutoFixAllowed && !isFork,
+		StaticReport:    staticReport,
+	})
+	if err != nil || out == nil {
+		return
+	}
+
+	s.lastHeadMu.Lock()
+	s.lastHeadSHAs[prKey] = ev.PullRequest.Head.SHA
+	s.lastHeadMu.Unlock()
+
+	// Publish scrubbed inline PR review comments (Event is forced to "COMMENT";
+	// autonomous approval or merging is strictly prohibited).
+	if out.Review != nil && len(out.Review.InlineComments) > 0 {
+		comments := make([]PullRequestReviewComment, 0, len(out.Review.InlineComments))
+		for _, c := range out.Review.InlineComments {
+			body := c.Body
+			if s.cfg.Scrubber != nil {
+				scrubbed, scrubErr := s.cfg.Scrubber.Scrub(ctx, body)
+				if scrubErr != nil {
+					// Fail closed: never post unscrubbed LLM output.
+					return
+				}
+				body = scrubbed
+			}
+			side := c.Side
+			if side == "" {
+				side = "RIGHT"
+			}
+			comments = append(comments, PullRequestReviewComment{
+				Path: c.Path,
+				Line: c.Line,
+				Side: side,
+				Body: body,
+			})
+		}
+		_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, prNum, PullRequestReviewRequest{
+			CommitID: ev.PullRequest.Head.SHA,
+			Body:     "DevCouncil multi-persona review",
+			Event:    "COMMENT",
+			Comments: comments,
+		})
+	}
+
+	// Opt-in verified auto-fix commit: strictly non-fork, verified by dcverify +
+	// devmap, pushed with a separate short-lived `contents: write` token, and
+	// NEVER merges the pull request.
+	if ent.AutoFixAllowed && !isFork && s.cfg.AutoFixPusher != nil &&
+		out.AutoFix != nil && out.AutoFix.Verified && out.AutoFix.RigorPassed && out.AutoFix.DevMapPassed {
+		writeToken, tokenErr := s.cfg.GitHub.CreateWriteInstallationToken(ctx, ev.Installation.ID, job.repoName)
+		if tokenErr == nil && writeToken != "" {
+			_ = s.cfg.AutoFixPusher.PushAutoFix(ctx, writeToken, job.owner, job.repoName, ev.PullRequest.Head.Ref, out.AutoFix.Patch)
+		}
+	}
+}
+
+func (s *Server) checkEntitlementRaw(ctx context.Context, ev PullRequestEvent, owner, repoName string) (EntitlementResult, error) {
+	if s.cfg.Entitlements == nil {
+		return EntitlementResult{}, nil
+	}
+	entReq := EntitlementRequest{
+		HeadSHA:              ev.PullRequest.Head.SHA,
+		InstallationID:       ev.Installation.ID,
+		RepositoryID:         fmt.Sprintf("%d", ev.Repository.ID),
+		RepositoryName:       owner + "/" + repoName,
+		RepositoryOwnerID:    ev.Repository.Owner.ID,
+		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
+	}
+	return s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
+}
+
+func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) (EntitlementResult, *CheckRunRequest) {
 	headSHA := ev.PullRequest.Head.SHA
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
@@ -410,20 +561,12 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 				Summary: "Private repository verification requires server-side entitlement verification via GitPulse Relay. Entitlement checking is not configured on this app instance; failing closed.",
 			},
 		}
-		return &req
+		return EntitlementResult{}, &req
 	}
 
-	entReq := EntitlementRequest{
-		HeadSHA:              headSHA,
-		InstallationID:       ev.Installation.ID,
-		RepositoryID:         fmt.Sprintf("%d", ev.Repository.ID),
-		RepositoryName:       owner + "/" + repoName,
-		RepositoryOwnerID:    ev.Repository.Owner.ID,
-		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
-	}
-	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
+	res, err := s.checkEntitlementRaw(ctx, ev, owner, repoName)
 	if err == nil && res.Allowed {
-		return nil
+		return res, nil
 	}
 
 	conclusion := "failure"
@@ -455,7 +598,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 			Summary: summary,
 		},
 	}
-	return &req
+	return res, &req
 }
 
 func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {

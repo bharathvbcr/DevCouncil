@@ -40,15 +40,18 @@ type EntitlementRequest struct {
 // EntitlementResult is the fail-closed entitlement decision returned by the
 // relay or an injected test double.
 type EntitlementResult struct {
-	Allowed      bool   `json:"allowed"`
-	Tier         string `json:"tier,omitempty"`
-	ReposUsed    int    `json:"repos_used,omitempty"`
-	MaxRepos     int    `json:"max_repos,omitempty"`
-	Unlimited    bool   `json:"unlimited,omitempty"`
-	ReasonCode   string `json:"code,omitempty"`
-	QuotaLimited bool   `json:"quota_limited,omitempty"`
-	TierRequired bool   `json:"tier_required,omitempty"`
-	Message      string `json:"message,omitempty"`
+	Allowed              bool   `json:"allowed"`
+	Tier                 string `json:"tier,omitempty"`
+	ReposUsed            int    `json:"repos_used,omitempty"`
+	MaxRepos             int    `json:"max_repos,omitempty"`
+	Unlimited            bool   `json:"unlimited,omitempty"`
+	ReasonCode           string `json:"code,omitempty"`
+	QuotaLimited         bool   `json:"quota_limited,omitempty"`
+	TierRequired         bool   `json:"tier_required,omitempty"`
+	Message              string `json:"message,omitempty"`
+	MeteredReviewAllowed bool   `json:"metered_review_allowed,omitempty"`
+	AutoFixAllowed       bool   `json:"auto_fix_allowed,omitempty"`
+	ReviewBudgetNanoUSD  int64  `json:"review_budget_nano_usd,omitempty"`
 }
 
 // EntitlementChecker verifies whether a private/internal repository is
@@ -187,8 +190,11 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 		Error        string `json:"error"`
 		Code         string `json:"code"`
 		Message      string `json:"message"`
-		QuotaLimited bool   `json:"quota_limited"`
-		TierRequired bool   `json:"tier_required"`
+		QuotaLimited         bool   `json:"quota_limited"`
+		TierRequired         bool   `json:"tier_required"`
+		MeteredReviewAllowed bool   `json:"metered_review_allowed"`
+		AutoFixAllowed       bool   `json:"auto_fix_allowed"`
+		ReviewBudgetNanoUSD  int64  `json:"review_budget_nano_usd"`
 	}
 	_ = json.Unmarshal(body, &parsed)
 
@@ -249,11 +255,14 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 		}, nil
 	}
 	return EntitlementResult{
-		Allowed:   true,
-		Tier:      tier,
-		ReposUsed: parsed.ReposUsed,
-		MaxRepos:  parsed.MaxRepos,
-		Unlimited: parsed.Unlimited,
+		Allowed:              true,
+		Tier:                 tier,
+		ReposUsed:            parsed.ReposUsed,
+		MaxRepos:             parsed.MaxRepos,
+		Unlimited:            parsed.Unlimited,
+		MeteredReviewAllowed: parsed.MeteredReviewAllowed,
+		AutoFixAllowed:       parsed.AutoFixAllowed,
+		ReviewBudgetNanoUSD:  parsed.ReviewBudgetNanoUSD,
 	}, nil
 }
 

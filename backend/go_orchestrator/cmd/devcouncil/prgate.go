@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -20,8 +22,10 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prreview"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/DevCouncil/backend/llm/bedrock"
 )
 
 func runPRGate(args []string) int {
@@ -62,6 +66,14 @@ Exit codes:
 		buildIndex      bool
 		coveragePath    string
 		timeout         time.Duration
+		llmReview       bool
+		bedrockRegion   string
+		bedrockModel    string
+		bedrockTier     string
+		budgetCapUSD    float64
+		budgetLedger    string
+		reviewRecordOut string
+		signingKeyID    string
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -79,6 +91,14 @@ Exit codes:
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
+	fs.BoolVar(&llmReview, "llm-review", false, "opt-in multi-persona AWS Bedrock review (deterministic static checks only when false)")
+	fs.StringVar(&bedrockRegion, "bedrock-region", "", "AWS Bedrock region (defaults to AWS_REGION or us-east-1)")
+	fs.StringVar(&bedrockModel, "bedrock-model", bedrock.DefaultModel, "AWS Bedrock model ID for opt-in multi-persona review")
+	fs.StringVar(&bedrockTier, "bedrock-tier", bedrock.ServiceTierFlex, "AWS Bedrock service tier: flex or batch")
+	fs.Float64Var(&budgetCapUSD, "budget-cap-usd", 0, "hard USD spend cap required when --llm-review is enabled")
+	fs.StringVar(&budgetLedger, "budget-ledger", "", "path to shared schema v3 budget ledger file")
+	fs.StringVar(&reviewRecordOut, "review-record-out", "", "write signed dc.ReviewRecord JSON to PATH when --llm-review is enabled")
+	fs.StringVar(&signingKeyID, "signing-key-id", "devcouncil-prgate-cli", "key_id recorded on signed dc.ReviewRecord")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -103,6 +123,18 @@ Exit codes:
 	default:
 		console.Errorf("pr-gate: invalid --format %q (expected json, markdown, sarif, or annotations)\n", formatFlag)
 		return prgate.ExitUsage
+	}
+
+	if llmReview {
+		if budgetCapUSD <= 0 || math.IsNaN(budgetCapUSD) || math.IsInf(budgetCapUSD, 0) {
+			console.Errorf("pr-gate: --llm-review requires a positive --budget-cap-usd hard spend cap\n")
+			return prgate.ExitUsage
+		}
+		tier := strings.ToLower(strings.TrimSpace(bedrockTier))
+		if tier != bedrock.ServiceTierFlex && tier != bedrock.ServiceTierBatch {
+			console.Errorf("pr-gate: --bedrock-tier must be %q or %q (got %q)\n", bedrock.ServiceTierFlex, bedrock.ServiceTierBatch, bedrockTier)
+			return prgate.ExitUsage
+		}
 	}
 
 	if repoFlag != "" && projectRootFlag != "" && repoFlag != projectRootFlag {
@@ -300,7 +332,73 @@ Exit codes:
 		console.Errorf("pr-gate: %v\n", err)
 		return prgate.ExitError
 	}
+
+	// Opt-in Stage 2 multi-persona Bedrock review: NEVER runs unless --llm-review
+	// is explicitly supplied with a positive --budget-cap-usd.
+	if llmReview && rangeGitErr == nil {
+		if err := runOptInPRReview(ctx, git, root, mergeBaseSHA, headSHA, blast, scrubber, bedrockRegion, bedrockModel, bedrockTier, budgetCapUSD, budgetLedger, reviewRecordOut, signingKeyID); err != nil {
+			console.Errorf("pr-gate: llm-review: %v\n", err)
+			return prgate.ExitError
+		}
+	}
 	return rep.ExitCode
+}
+
+func runOptInPRReview(
+	ctx context.Context,
+	git *proc.GitSession,
+	root, mergeBaseSHA, headSHA string,
+	blast *devmap.Blast,
+	scrubber *redact.Scrubber,
+	region, model, tier string,
+	budgetCapUSD float64,
+	ledgerPath, recordOut, signingKeyID string,
+) error {
+	diffRes, err := git.Run(ctx, 2<<20, "diff", "--no-color", mergeBaseSHA+".."+headSHA)
+	if err != nil {
+		return fmt.Errorf("collect git diff: %w", err)
+	}
+	diffOut := diffRes.Stdout
+	if strings.TrimSpace(ledgerPath) == "" {
+		ledgerPath = filepath.Join(root, ".devcouncil", "budget-ledger.json")
+	}
+	capNano := int64(math.Round(budgetCapUSD * 1e9))
+	if capNano <= 0 {
+		return errors.New("budget cap must be positive")
+	}
+	runner, err := prreview.NewRunner(prreview.Config{
+		Bedrock: bedrock.Config{
+			Region:      region,
+			ServiceTier: tier,
+		},
+		Personas:         prreview.DefaultPersonas(model),
+		BudgetLedgerPath: ledgerPath,
+		BudgetCapNanoUSD: capNano,
+		Scrubber:         scrubber,
+		SigningKeyID:     signingKeyID,
+	})
+	if err != nil {
+		return err
+	}
+	res, err := runner.Run(ctx, prreview.ReviewRequest{
+		TaskID:      "pr-gate-" + headSHA[:min(12, len(headSHA))],
+		SubjectHash: "git-head:" + headSHA,
+		Diff:        string(diffOut),
+		Blast:       blast,
+	})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(recordOut) != "" && res.Record != nil {
+		raw, err := json.MarshalIndent(res.Record, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal review record: %w", err)
+		}
+		if err := os.WriteFile(recordOut, append(raw, '\n'), 0o600); err != nil {
+			return fmt.Errorf("write review record: %w", err)
+		}
+	}
+	return nil
 }
 
 func resolvePRGateDCRedact(root, flagPath string) (*redact.Scrubber, error) {

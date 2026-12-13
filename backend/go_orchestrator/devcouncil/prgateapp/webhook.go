@@ -56,10 +56,27 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// GitCommitRef identifies a commit SHA, branch ref, and its repository.
 type GitCommitRef struct {
 	SHA  string          `json:"sha"`
+	Ref  string          `json:"ref,omitempty"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// IsFork reports whether the pull request originates from a fork repository.
+// Fail-closed: if head repo metadata is present and its ID or FullName differs
+// from the base repository, returns true.
+func (p PullRequestBody) IsFork(baseRepo RepositoryBody) bool {
+	if p.Head.Repo == nil {
+		return false
+	}
+	if baseRepo.ID > 0 && p.Head.Repo.ID > 0 && p.Head.Repo.ID != baseRepo.ID {
+		return true
+	}
+	if baseRepo.FullName != "" && p.Head.Repo.FullName != "" && !strings.EqualFold(baseRepo.FullName, p.Head.Repo.FullName) {
+		return true
+	}
+	return false
 }
 
 // RepositoryBody identifies the target repository and its visibility.

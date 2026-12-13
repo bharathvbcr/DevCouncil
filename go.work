@@ -2,6 +2,7 @@ go 1.27.4
 
 use (
 	./backend/go_orchestrator
+	./backend/llm
 	./benchmarks/plots
 	./tools/accuracy
 )
