@@ -71,6 +71,13 @@ fn corrupt_extraction(root: &Path, path: &str) {
     assert!(changed > 0, "the fixture holds a payload for {path}");
 }
 
+/// Drop `ask_fts` so any store read by `ask` / `ask_evidence` fails unless
+/// cancellation stopped it before the FTS5 query ran.
+fn corrupt_ask_fts(root: &Path) {
+    let conn = rusqlite::Connection::open(root.join("devmap.sqlite")).unwrap();
+    conn.execute("DROP TABLE ask_fts", []).unwrap();
+}
+
 /// A flag that trips on its `trip_at`-th check (1-based), counting every check.
 fn cancel_at(trip_at: usize) -> (Cancel, Arc<AtomicUsize>) {
     let cancel = Cancel::new();
@@ -122,16 +129,39 @@ fn a_cancelled_ask_stops_before_decoding_the_generation() {
 }
 
 #[test]
+fn a_cancelled_ask_stops_before_reading_ask_fts() {
+    let (root, store) = fixture("ask-fts");
+    // Sanity: with `ask_fts` dropped an uncancelled ask fails on the FTS5
+    // read, so the cancelled ask below can only pass if that read never ran.
+    corrupt_ask_fts(&root);
+    let uncancelled = StoreQueryEngine::new(&store).ask("compute", 8_000, 0.0);
+    let error = uncancelled.expect_err("the damaged ask_fts table is read by ask");
+    assert!(
+        error.downcast_ref::<QueryCancelled>().is_none(),
+        "an uncancelled ask must not report cancellation: {error:#}"
+    );
+
+    // The entry check passes; the caller gives up on the next one, before
+    // `ask_fts` is read.
+    let (cancel, _checks) = cancel_at(2);
+    let outcome = StoreQueryEngine::new(&store)
+        .with_cancel(cancel)
+        .ask("compute", 8_000, 0.0);
+    assert_cancelled(outcome, "a cancelled ask must stop before reading ask_fts");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn ask_evidence_shares_the_check_before_the_decode() {
     let (root, store) = fixture("ask-evidence");
-    corrupt_extraction(&root, "z.py");
+    corrupt_ask_fts(&root);
     let (cancel, _checks) = cancel_at(2);
     let outcome = StoreQueryEngine::new(&store)
         .with_cancel(cancel)
         .ask_evidence("total rows", 8_000, 0.0);
     assert_cancelled(
         outcome,
-        "a cancelled ask_evidence must stop before the decode",
+        "a cancelled ask_evidence must stop before reading ask_fts",
     );
     std::fs::remove_dir_all(&root).ok();
 }
