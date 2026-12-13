@@ -68,6 +68,9 @@ fn mcp(root: &Path, tool: &str, arguments: Value) -> Value {
         .arg("--root")
         .arg(root)
         .arg("mcp")
+        // Standalone `devmap mcp` defaults to the Core tool set (#206); the
+        // whole-store tools this test compares are served only with `all`.
+        .env("DEVMAP_MCP_TOOLS", "all")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
