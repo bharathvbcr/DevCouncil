@@ -399,7 +399,6 @@ func (s *stream) applyToolCalls(deltas []wireToolCall) {
 		s.pending = append(s.pending, chunks...)
 	}
 }
-
 // effectiveStopReason returns the stop reason for settling tool calls.
 //
 // Some OpenAI-compatible servers (such as omlx 0.6.2) emit finish_reason="stop"

@@ -104,23 +104,32 @@ func TestCallAssemblerArgumentBeforeNameBuffering(t *testing.T) {
 		t.Fatalf("emitted chunk before name arrived: %+v", ch)
 	}
 
-	// Name arrives: emits single ChunkToolCallStart with all buffered args.
-	start := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha"}}}, alloc)
+	// Name arrives in fragments: stays buffered until the next argument delta
+	// (or flush) so chunked names finish assembling before ChunkToolCallStart.
+	if ch := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alp"}}}, alloc); len(ch) != 0 {
+		t.Fatalf("emitted chunk before name finished or next arg arrived: %+v", ch)
+	}
+	if ch := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "ha"}}}, alloc); len(ch) != 0 {
+		t.Fatalf("emitted chunk before next arg arrived: %+v", ch)
+	}
+
+	// Next argument delta emits single ChunkToolCallStart with full name and all buffered args.
+	start := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Arguments: `,"b":`}}}, alloc)
 	if len(start) != 1 || start[0].Kind != llm.ChunkToolCallStart {
 		t.Fatalf("expected 1 start chunk, got %+v", start)
 	}
-	if start[0].ToolName != "alpha" || start[0].ArgumentsRaw != `{"a":1` {
-		t.Errorf("start chunk = %+v, want name=alpha args={\"a\":1", start[0])
+	if start[0].ToolName != "alpha" || start[0].ArgumentsRaw != `{"a":1,"b":` {
+		t.Errorf("start chunk = %+v, want name=alpha args={\"a\":1,\"b\":", start[0])
 	}
 
 	// Subsequent argument delta emits ChunkToolCallDelta with only the new bytes.
-	delta := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Arguments: `}`}}}, alloc)
-	if len(delta) != 1 || delta[0].Kind != llm.ChunkToolCallDelta || delta[0].ArgumentsRaw != `}` {
+	delta := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Arguments: `2}`}}}, alloc)
+	if len(delta) != 1 || delta[0].Kind != llm.ChunkToolCallDelta || delta[0].ArgumentsRaw != `2}` {
 		t.Fatalf("delta chunk = %+v", delta)
 	}
 
-	if got := a.ordered()[0].args.String(); got != `{"a":1}` {
-		t.Errorf("accumulated args = %q, want %q", got, `{"a":1}`)
+	if got := a.ordered()[0].args.String(); got != `{"a":1,"b":2}` {
+		t.Errorf("accumulated args = %q, want %q", got, `{"a":1,"b":2}`)
 	}
 }
 

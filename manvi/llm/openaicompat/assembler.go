@@ -89,6 +89,12 @@ func (g *callIDGenerator) next(kind string) string {
 	return fmt.Sprintf("call_%s_%s_%d", kind, processNonce, fallbackCallSeq.Add(1))
 }
 
+// synthesizeCallID mints a process-scoped fallback id for a call the server did
+// not identify, when no session-scoped CallIDPrefix is supplied.
+func synthesizeCallID(kind string) string {
+	return (*callIDGenerator)(nil).next(kind)
+}
+
 // callAssembler is the stateful decoder for OpenAI-compatible streamed
 // tool_calls deltas.
 //
@@ -199,8 +205,11 @@ func (a *callAssembler) apply(deltas []wireToolCall, allocBlock func() int) []ll
 			a.argBytes += len(delta.Function.Arguments)
 		}
 
+		// Defer ChunkToolCallStart until a non-empty argument delta arrives
+		// (or stream EOF via flush) so chunked function.name fragments finish
+		// assembling even when arguments arrived first.
 		switch {
-		case !acc.started && acc.state == callReceivingArgs && acc.name != "":
+		case !acc.started && acc.name != "" && delta.Function.Arguments != "":
 			acc.started = true
 			chunks = append(chunks, llm.Chunk{
 				Kind:         llm.ChunkToolCallStart,
@@ -325,16 +334,17 @@ func (a *callAssembler) canContinue(acc *callAccumulator, delta wireToolCall, ha
 	if acc == nil || acc.state == callFlushed {
 		return false
 	}
-	if delta.Function.Name != "" && acc.name != "" && acc.state != callOpening {
+	if delta.ID != "" && acc.idFromWire && acc.id != delta.ID {
 		return false
 	}
-	if delta.ID != "" {
-		if acc.idFromWire && acc.id != delta.ID {
+	if !hasIndex {
+		if acc.state == callReceivingArgs && (delta.ID != "" || (delta.Function.Name != "" && acc.name != "")) {
 			return false
 		}
-		if !hasIndex && acc.state == callReceivingArgs && (!acc.idFromWire || a.isCollided(delta.ID)) {
-			return false
-		}
+		return true
+	}
+	if delta.Function.Name != "" && acc.name != "" && acc.started {
+		return false
 	}
 	return true
 }
