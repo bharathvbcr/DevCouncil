@@ -175,14 +175,15 @@ func TestResponsiveOverlayShortViewports(t *testing.T) {
 			buf := drawAt(a, 80, tc.height)
 			frame := bufferString(buf)
 
-			if ov.listRect.H < tc.minListItems {
-				t.Fatalf("H=%d: listRect.H = %d, want >= %d (overlayRect=%+v)", tc.height, ov.listRect.H, tc.minListItems, a.overlayRect)
+			listRect := ov.list.Rect()
+			if listRect.H < tc.minListItems {
+				t.Fatalf("H=%d: listRect.H = %d, want >= %d (overlayRect=%+v)", tc.height, listRect.H, tc.minListItems, a.overlayRect)
 			}
 			for i := 0; i < tc.minListItems; i++ {
 				if !strings.Contains(frame, items[i].Label) {
 					t.Fatalf("H=%d: expected item %q in frame:\n%s", tc.height, items[i].Label, frame)
 				}
-				if got := ov.ItemAt(ov.listRect.X+2, ov.listRect.Y+i); got != i {
+				if got := ov.ItemAt(listRect.X+2, listRect.Y+i); got != i {
 					t.Fatalf("H=%d: ItemAt row %d = %d, want %d", tc.height, i, got, i)
 				}
 			}

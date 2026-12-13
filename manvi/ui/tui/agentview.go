@@ -490,6 +490,7 @@ func (v *AgentView) SetTitle(title string) {
 func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, spark []float64, fxOn bool) render.Rect {
 	if r.Empty() {
 		v.promptRect = render.Rect{}
+		v.Prompt.ResetViewport()
 		return render.Rect{}
 	}
 	b.Fill(r, ' ', th.Base())
@@ -685,6 +686,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		} else if !promptRect.Empty() {
 			v.drawCompactApprovalStrip(b, render.Rect{X: promptRect.X, Y: promptRect.Y, W: promptRect.W, H: 1}, th)
 			v.promptRect = render.Rect{}
+			v.Prompt.ResetViewport()
 			shortApprovalInPrompt = true
 		}
 	}

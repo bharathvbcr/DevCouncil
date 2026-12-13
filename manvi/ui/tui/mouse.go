@@ -225,8 +225,9 @@ func (a *App) click(t ActionClick) []Effect {
 		v.Focus = CtxPrompt
 		v.Scroll.SelectNone()
 		v.Scroll.ClearSelection()
-		v.Prompt.SetCursor(v.Prompt.IndexAt(v.promptRect.W,
-			t.Y-v.promptRect.Y, t.X-v.promptRect.X))
+		if idx, ok := v.Prompt.IndexAtPoint(t.X, t.Y); ok {
+			v.Prompt.SetCursor(idx)
+		}
 		return nil
 	}
 
