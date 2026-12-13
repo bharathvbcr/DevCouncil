@@ -171,18 +171,15 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "summary": {
             "default": false,
             "description": "Omit per-file path lists inside coverage_gaps, returning only counts (total, shown: 0, truncated).",
             "type": "boolean"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_status"
@@ -304,12 +301,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "semantic": {
             "default": false,
             "description": "Rank by name similarity instead of FTS prefix matching.",
@@ -317,7 +308,8 @@
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -394,16 +386,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -480,16 +467,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -528,12 +510,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "target": {
             "description": "File path, symbol name, or `file::symbol` to disambiguate a common name.",
             "maxLength": 4096,
@@ -541,7 +517,8 @@
           }
         },
         "required": [
-          "target"
+          "target",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -592,12 +569,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "target": {
             "description": "File path, symbol name, or `file::symbol` to disambiguate a common name.",
             "maxLength": 4096,
@@ -605,7 +576,8 @@
           }
         },
         "required": [
-          "target"
+          "target",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -656,20 +628,15 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "to": {
-            "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two.",
+            "description": "Destination symbol, file path, or `file::symbol`; supply both `from` and `to` for call paths between them (use `devmap_dependencies` for single-endpoint outbound queries).",
             "maxLength": 4096,
             "type": "string"
           }
         },
         "required": [
-          "from"
+          "from",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -715,12 +682,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "targets": {
             "description": "Symbols, file paths, or `file::symbol` IDs to disambiguate common names. More than the maximum is refused, never silently trimmed.",
             "items": {
@@ -733,7 +694,8 @@
           }
         },
         "required": [
-          "targets"
+          "targets",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -755,14 +717,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_dead_symbols"
@@ -788,16 +747,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "file"
+          "file",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -838,14 +792,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_clones"
@@ -882,17 +833,12 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
           "file",
-          "content"
+          "content",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1044,16 +990,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1086,16 +1027,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1140,14 +1076,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_doc_drift"
@@ -1192,12 +1125,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "targets": {
             "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the maximum is refused, never silently trimmed.",
             "items": {
@@ -1210,7 +1137,8 @@
           }
         },
         "required": [
-          "targets"
+          "targets",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1233,12 +1161,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "since": {
             "description": "The last known-good revision. Commits after it are the candidates. An empty value is refused rather than read as all of history.",
             "maxLength": 4096,
@@ -1252,7 +1174,8 @@
         },
         "required": [
           "symptom",
-          "since"
+          "since",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1280,18 +1203,15 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "since": {
             "description": "The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both.",
             "maxLength": 4096,
             "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_blast"
@@ -1317,14 +1237,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_routes"
@@ -1339,12 +1256,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "route": {
             "description": "The route path (`/api/users/:id`) or its `VERB /path` id.",
             "maxLength": 4096,
@@ -1353,7 +1264,8 @@
           }
         },
         "required": [
-          "route"
+          "route",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1381,16 +1293,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1418,16 +1325,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1449,14 +1351,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_workspace_links"
@@ -1478,12 +1377,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "source_repo": {
             "description": "The registered repository to treat as the symbol's origin. Absent, every registered repository is searched for definitions.",
             "maxLength": 4096,
@@ -1497,7 +1390,8 @@
           }
         },
         "required": [
-          "symbol"
+          "symbol",
+          "repo_path"
         ],
         "type": "object"
       },
