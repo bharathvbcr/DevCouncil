@@ -8044,5 +8044,4 @@ mod routing_and_schema_tests {
         let deps = desc_of("devmap_dependencies");
         assert!(deps.contains("devmap_trace"), "{deps}");
     }
-
 }
