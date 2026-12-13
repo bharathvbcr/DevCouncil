@@ -47,15 +47,28 @@ const (
 	MaxMarkdownRows      = 100
 )
 
+// PreviewCheckResult holds the outcome of running `devmap preview` on one
+// changed source file in the PR range.
+type PreviewCheckResult struct {
+	Path    string
+	Report  *devmap.PreviewReport
+	Err     error
+	Skipped bool
+}
+
 // EvalInput holds the pre-collected verification and blast inputs for Evaluate.
 type EvalInput struct {
-	Mode         string
-	BaseSHA      string
-	HeadSHA      string
-	MergeBaseSHA string
-	Range        verify.RangeResult
-	Blast        *devmap.Blast
-	BlastErr     error
+	Mode                string
+	BaseSHA             string
+	HeadSHA             string
+	MergeBaseSHA        string
+	Range               verify.RangeResult
+	Blast               *devmap.Blast
+	BlastErr            error
+	Previews            []PreviewCheckResult
+	PreviewSkippedCount int
+	ShapeCheck          *devmap.ShapeCheckReport
+	ShapeCheckErr       error
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }

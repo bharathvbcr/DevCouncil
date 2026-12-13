@@ -37,13 +37,19 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case "breaking_symbol_removed":
+		return "Removed symbol may break callers."
+	case "breaking_signature_changed":
+		return "Symbol signature changed with active callers."
+	case "api_shape_mismatch":
+		return "API handler response is missing fields read by consumers."
 	default:
 		return "Verification finding detected."
 	}
 }
 
 // FixedDegradedMessage returns the fixed, privacy-safe description for a
-// verify.RangeDegraded code.
+// verify.RangeDegraded or DevMap breaking-change degraded code.
 func FixedDegradedMessage(code string) string {
 	switch code {
 	case verify.DegradedDiffTooLarge:
@@ -58,6 +64,16 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case "preview_unavailable":
+		return "DevMap preview check failed or timed out."
+	case "preview_parse_failed":
+		return "DevMap preview failed to parse one or more changed source files."
+	case "preview_skipped_files":
+		return "DevMap preview skipped one or more changed source files due to timeout or budget."
+	case "shape_check_unavailable":
+		return "DevMap API shape-check failed or timed out."
+	case "shape_check_incomplete":
+		return "DevMap API shape-check scan did not complete."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -169,6 +185,148 @@ func Evaluate(in EvalInput) Report {
 			Message: d.Message,
 		})
 	}
+
+	// Evaluate DevMap preview breaking-change findings and degradation signals.
+	blockingBreaking := mode == "enforce"
+	previewSkippedRecorded := false
+	previewsSorted := append([]PreviewCheckResult(nil), in.Previews...)
+	sort.Slice(previewsSorted, func(i, j int) bool {
+		pi := previewsSorted[i].Path
+		if pi == "" && previewsSorted[i].Report != nil {
+			pi = previewsSorted[i].Report.FilePath
+		}
+		pj := previewsSorted[j].Path
+		if pj == "" && previewsSorted[j].Report != nil {
+			pj = previewsSorted[j].Report.FilePath
+		}
+		return pi < pj
+	})
+	previewFindingSeq := 0
+	for _, p := range previewsSorted {
+		path := p.Path
+		if path == "" && p.Report != nil {
+			path = p.Report.FilePath
+		}
+		redactedPath := redactSecretPath(path)
+		if p.Skipped {
+			previewSkippedRecorded = true
+			degraded = append(degraded, DegradedItem{
+				Code:    "preview_skipped_files",
+				Path:    redactedPath,
+				Message: FixedDegradedMessage("preview_skipped_files"),
+			})
+			continue
+		}
+		if p.Err != nil || p.Report == nil {
+			degraded = append(degraded, DegradedItem{
+				Code:    "preview_unavailable",
+				Path:    redactedPath,
+				Message: FixedDegradedMessage("preview_unavailable"),
+			})
+			continue
+		}
+		if !p.Report.DeltaAvailable || p.Report.ParseStatus == "Failed" || p.Report.ComparedAgainst == "unreadable" {
+			degraded = append(degraded, DegradedItem{
+				Code:    "preview_parse_failed",
+				Path:    redactedPath,
+				Message: FixedDegradedMessage("preview_parse_failed"),
+			})
+			continue
+		}
+		callerTargets := make(map[string]bool, len(p.Report.BrokenCallers.Items))
+		for _, caller := range p.Report.BrokenCallers.Items {
+			callerTargets[caller.TargetSymbol] = true
+		}
+		hasUnlistedCallers := len(p.Report.BrokenCallers.Items) == 0 && p.Report.BrokenCallers.Total > 0
+		for _, sym := range p.Report.Symbols {
+			var gapType string
+			switch sym.Change {
+			case devmap.PreviewChangeRemoved:
+				gapType = "breaking_symbol_removed"
+			case devmap.PreviewChangeSignatureChanged, devmap.PreviewChangeChanged:
+				if callerTargets[sym.QualifiedName] || hasUnlistedCallers {
+					gapType = "breaking_signature_changed"
+				}
+			}
+			if gapType == "" {
+				continue
+			}
+			previewFindingSeq++
+			item := FindingItem{
+				ID:       fmt.Sprintf("%s_%d", gapType, previewFindingSeq),
+				GapType:  gapType,
+				Severity: "high",
+				Blocking: blockingBreaking,
+				Path:     redactedPath,
+				Message:  FixedGapMessage(gapType),
+			}
+			findings = append(findings, item)
+			if item.Blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
+	}
+	if in.PreviewSkippedCount > 0 && !previewSkippedRecorded {
+		degraded = append(degraded, DegradedItem{
+			Code:    "preview_skipped_files",
+			Message: FixedDegradedMessage("preview_skipped_files"),
+		})
+	}
+
+	// Evaluate DevMap API shape-check mismatches and scan completeness.
+	if in.ShapeCheckErr != nil {
+		degraded = append(degraded, DegradedItem{
+			Code:    "shape_check_unavailable",
+			Message: FixedDegradedMessage("shape_check_unavailable"),
+		})
+	} else if in.ShapeCheck != nil {
+		if !in.ShapeCheck.Scan.Complete {
+			degraded = append(degraded, DegradedItem{
+				Code:    "shape_check_incomplete",
+				Message: FixedDegradedMessage("shape_check_incomplete"),
+			})
+		}
+		seenMismatch := make(map[string]struct{})
+		var mismatchKeys []string
+		collectMismatch := func(c devmap.ShapeCheckItem) {
+			if !c.Mismatch && len(c.MissingInHandler) == 0 {
+				return
+			}
+			key := c.RouteID
+			if key == "" {
+				key = c.Verb + " " + c.Route
+			}
+			if _, dup := seenMismatch[key]; !dup {
+				seenMismatch[key] = struct{}{}
+				mismatchKeys = append(mismatchKeys, key)
+			}
+		}
+		for _, m := range in.ShapeCheck.Mismatches {
+			collectMismatch(m)
+		}
+		for _, c := range in.ShapeCheck.Checks {
+			collectMismatch(c)
+		}
+		sort.Strings(mismatchKeys)
+		for i := range mismatchKeys {
+			item := FindingItem{
+				ID:       fmt.Sprintf("api_shape_mismatch_%d", i+1),
+				GapType:  "api_shape_mismatch",
+				Severity: "high",
+				Blocking: blockingBreaking,
+				Message:  FixedGapMessage("api_shape_mismatch"),
+			}
+			findings = append(findings, item)
+			if item.Blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
+	}
+
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem
@@ -195,6 +353,12 @@ func Evaluate(in EvalInput) Report {
 	notices = sortNoticeItems(notices)
 
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
+	if len(in.Previews) > 0 || in.PreviewSkippedCount > 0 {
+		gatesRun = append(gatesRun, "devmap_preview")
+	}
+	if in.ShapeCheck != nil || in.ShapeCheckErr != nil {
+		gatesRun = append(gatesRun, "devmap_shape_check")
+	}
 	if gatesRun == nil {
 		gatesRun = []string{}
 	}
