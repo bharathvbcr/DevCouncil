@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -88,18 +90,65 @@ type batchSlot struct {
 // tokens. Rejects empty, null, and non-object payloads.
 func decodeStrictArgs(raw []byte, dst any) error {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 {
+		return errors.New("arguments must be a JSON object")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("arguments must be a JSON object, got null")
+	}
+	if trimmed[0] != '{' {
 		return errors.New("arguments must be a JSON object")
 	}
 	return json.Unmarshal(trimmed, dst, json.RejectUnknownMembers(true))
 }
 
-func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call tools.Call) tools.Result {
-	if invalid := l.tools.ValidateCall(tools.BatchToolName, call.Arguments); invalid != nil {
-		return *invalid
+// decodeBatchItem decodes one element of a devcouncil_batch calls array with
+// unknown-member rejection. On failure it returns a partial batchItem (with
+// Tool populated when readable) and a refusal naming any unknown keys and
+// reminding the model to place tool parameters inside "args".
+func decodeBatchItem(raw jsontext.Value) (batchItem, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return batchItem{}, `invalid arguments for batch item: call entry must be a JSON object with "tool" and optional "args", "match", "max_lines"; put tool parameters inside "args"`
 	}
+	var item batchItem
+	err := decodeStrictArgs(trimmed, &item)
+	if err == nil {
+		return item, ""
+	}
+	var fields map[string]jsontext.Value
+	if json.Unmarshal(trimmed, &fields) == nil {
+		var toolName string
+		if rawTool, ok := fields["tool"]; ok {
+			_ = json.Unmarshal(rawTool, &toolName)
+		}
+		var unknown []string
+		for k := range fields {
+			switch k {
+			case "tool", "args", "match", "max_lines":
+			default:
+				unknown = append(unknown, k)
+			}
+		}
+		if len(unknown) > 0 {
+			slices.Sort(unknown)
+			quoted := make([]string, len(unknown))
+			for i, k := range unknown {
+				quoted[i] = strconv.Quote(k)
+			}
+			return batchItem{Tool: toolName}, fmt.Sprintf(
+				`invalid arguments for batch item: unknown key(s) %s (allowed: tool, args, match, max_lines); put tool parameters inside "args"`,
+				strings.Join(quoted, ", "),
+			)
+		}
+		return batchItem{Tool: toolName}, fmt.Sprintf(`invalid arguments for batch item: %v; put tool parameters inside "args"`, err)
+	}
+	return batchItem{}, fmt.Sprintf(`invalid arguments for batch item: %v; put tool parameters inside "args"`, err)
+}
+
+func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call tools.Call) tools.Result {
 	var args struct {
-		Calls []batchItem `json:"calls"`
+		Calls []jsontext.Value `json:"calls"`
 	}
 	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
 		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
@@ -112,9 +161,15 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	// offered set are unsynchronised loop state and because a refusal has to
 	// be the same whatever the scheduler does.
 	slots := make([]*batchSlot, len(args.Calls))
-	for i, item := range args.Calls {
-		slot := &batchSlot{item: item, id: llm.CallID(fmt.Sprintf("%s#%d", call.ID, i+1))}
+	for i, rawItem := range args.Calls {
+		slot := &batchSlot{id: llm.CallID(fmt.Sprintf("%s#%d", call.ID, i+1))}
 		slots[i] = slot
+		item, refusal := decodeBatchItem(rawItem)
+		slot.item = item
+		if refusal != "" {
+			slot.refusal = refusal
+			continue
+		}
 		slot.refusal = l.admitBatchItem(slot)
 	}
 
@@ -158,6 +213,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
 	remaining := min(maxBatchBytes, l.toolResultCapBytes())
 	var shown []func()
+	succeeded := 0
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
@@ -173,6 +229,8 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		}
 		if slot.result.IsError {
 			text.WriteString(" — error")
+		} else if slot.ran {
+			succeeded++
 		}
 		text.WriteString("\n")
 		kept, whole := batchKeep(slot, batchCallBudget(remaining))
@@ -185,7 +243,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			shown = append(shown, slot.result.OnShown)
 		}
 	}
-	res := tools.Result{Text: text.String()}
+	res := tools.Result{Text: text.String(), IsError: succeeded == 0}
 	if len(shown) > 0 {
 		res.OnShown = func() {
 			for _, fn := range shown {
@@ -277,10 +335,11 @@ func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Val
 			}
 			trimmed = strings.TrimSpace(inner)
 		}
-		if len(trimmed) == 0 || trimmed[0] != '{' || !jsontext.Value(trimmed).IsValid() {
+		v := jsontext.Value(trimmed)
+		if !v.IsValid() || v.Kind() != '{' {
 			return args, "args must be a JSON object"
 		}
-		args = jsontext.Value(trimmed)
+		args = v
 	}
 	// The same ledger a top-level call is counted in, so a container is not a
 	// way round the repeat refusal.

@@ -193,22 +193,34 @@ func TestBatchArgumentsAreBounded(t *testing.T) {
 		many = append(many, `{"tool":"probe"}`)
 	}
 	for name, args := range map[string]string{
-		"empty":            `{"calls":[]}`,
-		"too many":         `{"calls":[` + strings.Join(many, ",") + `]}`,
-		"calls not a list": `{"calls":"read everything"}`,
-		"bad re":           `{"calls":[{"tool":"probe","match":"("}]}`,
-		"bad cap":          `{"calls":[{"tool":"probe","max_lines":99999}]}`,
+		"empty":                  `{"calls":[]}`,
+		"too many":               `{"calls":[` + strings.Join(many, ",") + `]}`,
+		"calls not a list":       `{"calls":"read everything"}`,
+		"unknown top-level key":  `{"items":[{"tool":"probe"}]}`,
+		"extra top-level key":    `{"calls":[{"tool":"probe"}],"extra":true}`,
+		"unknown item arguments": `{"calls":[{"tool":"probe","arguments":{"path":"a.go"}}]}`,
+		"unknown item params":    `{"calls":[{"tool":"probe","params":{"path":"a.go"}}]}`,
+		"flattened parameter":    `{"calls":[{"tool":"probe","path":"a.go"}]}`,
+		"bad re":                 `{"calls":[{"tool":"probe","match":"("}]}`,
+		"bad cap":                `{"calls":[{"tool":"probe","max_lines":99999}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := build(t, []replay.Turn{toolTurn("b1", tools.BatchToolName, args), textTurn("done")}, nil)
 			withBatch(t, h)
 			ran := 0
 			registerBatchable(t, h, "probe", func(context.Context, tools.Call) tools.Result { ran++; return tools.Result{Text: "x"} })
-			if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			out, err := h.loop.Run(context.Background(), userMsg("go"))
+			if err != nil {
 				t.Fatal(err)
 			}
 			if ran != 0 {
 				t.Errorf("a malformed batch ran %d lookup(s)", ran)
+			}
+			if !toolResultBlock(t, h, "b1").IsError {
+				t.Errorf("malformed batch %s returned IsError=false", name)
+			}
+			if out.Denied != 0 {
+				t.Errorf("argument refusal recorded %d policy denial(s), want 0", out.Denied)
 			}
 		})
 	}
@@ -591,4 +603,166 @@ func TestBatchRepeatLedgerNormalizesStringifiedArgs(t *testing.T) {
 	if !strings.Contains(toolResults(t, h)["b1"], "already made") {
 		t.Error("expected repeat refusal in batch result")
 	}
+}
+
+// One malformed item with flattened or unknown keys is refused with guidance to
+// place parameters inside "args", while valid sibling items in the same batch
+// still execute and the batch returns IsError=false.
+func TestBatchPerItemStrictDecodePreservesValidSiblings(t *testing.T) {
+	h := build(t, []replay.Turn{
+		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"good","args":{"path":"a.go"}},{"tool":"good","path":"b.go"},{"tool":"good","arguments":{"path":"c.go"}},{"tool":"good","params":{"path":"d.go"}}]}`),
+		textTurn("done"),
+	}, nil)
+	withBatch(t, h)
+	var gotArgs []string
+	registerBatchable(t, h, "good", func(_ context.Context, call tools.Call) tools.Result {
+		gotArgs = append(gotArgs, string(call.Arguments))
+		return tools.Result{Text: "read:" + string(call.Arguments)}
+	})
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotArgs) != 1 || gotArgs[0] != `{"path":"a.go"}` {
+		t.Fatalf("valid sibling runs = %v, want exactly [{\"path\":\"a.go\"}]", gotArgs)
+	}
+	block := toolResultBlock(t, h, "b1")
+	if block.IsError {
+		t.Fatalf("expected IsError=false when a sibling succeeded, got true:\n%s", toolResults(t, h)["b1"])
+	}
+	if out.Denied != 0 {
+		t.Fatalf("out.Denied = %d, want 0 (argument refusals must not log policy denials)", out.Denied)
+	}
+	text := toolResults(t, h)["b1"]
+	for _, want := range []string{
+		`read:{"path":"a.go"}`,
+		`"path"`,
+		`"arguments"`,
+		`"params"`,
+		`put tool parameters inside "args"`,
+		"refused, not run",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("batch result missing %q:\n%s", want, text)
+		}
+	}
+}
+
+// Non-object args (null, non-object strings, arrays, numbers, booleans) are
+// refused before handler execution and never enter the repeat ledger.
+func TestBatchRefusesNonObjectArgsWithoutEnteringRepeatLedger(t *testing.T) {
+	cases := []struct {
+		name string
+		args string
+	}{
+		{"null", `null`},
+		{"plain string", `"not an object"`},
+		{"triple-encoded string", `"\"{\\\"path\\\":\\\"a.go\\\"}\""`},
+		{"stringified array", `"[1,2]"`},
+		{"array", `[1,2]`},
+		{"number", `42`},
+		{"boolean true", `true`},
+		{"boolean false", `false`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"calls":[{"tool":"probe","args":%s}]}`, tc.args)
+			h := build(t, []replay.Turn{
+				toolTurn("b1", tools.BatchToolName, payload),
+				textTurn("done"),
+			}, nil)
+			withBatch(t, h)
+			var ran atomic.Int32
+			registerBatchable(t, h, "probe", func(context.Context, tools.Call) tools.Result {
+				ran.Add(1)
+				return tools.Result{Text: "ran"}
+			})
+
+			out, err := h.loop.Run(context.Background(), userMsg("go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ran.Load() != 0 {
+				t.Fatalf("%s ran %d time(s), want 0", tc.name, ran.Load())
+			}
+			if out.Denied != 0 {
+				t.Fatalf("out.Denied = %d, want 0", out.Denied)
+			}
+			block := toolResultBlock(t, h, "b1")
+			if !block.IsError {
+				t.Fatalf("expected IsError=true when all items refused (%s)", tc.name)
+			}
+			text := toolResults(t, h)["b1"]
+			if !strings.Contains(text, "args must be a JSON object") {
+				t.Errorf("expected object guard refusal for %s, got:\n%s", tc.name, text)
+			}
+			for key := range h.loop.repeats.counts {
+				if strings.HasPrefix(key, "probe:") {
+					t.Errorf("refused non-object args (%s) entered repeat ledger under key %q", tc.name, key)
+				}
+			}
+		})
+	}
+}
+
+// ToolResultBlock.IsError is true when zero inner calls succeed (all refused or
+// all returning error) and false when at least one inner call succeeds.
+func TestBatchIsErrorReflectsInnerOutcomes(t *testing.T) {
+	t.Run("all inner calls return error", func(t *testing.T) {
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"fail"},{"tool":"fail","args":{"n":2}}]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		registerBatchable(t, h, "fail", func(context.Context, tools.Call) tools.Result {
+			return tools.Errorf("boom")
+		})
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if !toolResultBlock(t, h, "b1").IsError {
+			t.Fatalf("expected IsError=true when every inner call returned an error")
+		}
+	})
+
+	t.Run("all inner calls refused", func(t *testing.T) {
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"ghost"},{"tool":"probe","args":null}]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		registerBatchable(t, h, "probe", func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "ok"}
+		})
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if !toolResultBlock(t, h, "b1").IsError {
+			t.Fatalf("expected IsError=true when every inner call was refused")
+		}
+	})
+
+	t.Run("partial success returns IsError false", func(t *testing.T) {
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"fail"},{"tool":"ok"},{"tool":"ghost"}]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		registerBatchable(t, h, "fail", func(context.Context, tools.Call) tools.Result {
+			return tools.Errorf("boom")
+		})
+		registerBatchable(t, h, "ok", func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "worked"}
+		})
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if toolResultBlock(t, h, "b1").IsError {
+			t.Fatalf("expected IsError=false on partial success, got true")
+		}
+		if text := toolResults(t, h)["b1"]; !strings.Contains(text, "worked") {
+			t.Fatalf("batch result missing successful sibling output:\n%s", text)
+		}
+	})
 }
