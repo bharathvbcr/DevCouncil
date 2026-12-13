@@ -429,6 +429,8 @@ func (r *CLIRunner) RunAutoFixPatch(ctx context.Context, req AutoFixPatchRequest
 		"--head", req.HeadSHA,
 		"--commit-message-out", commitMsgPath,
 	}
+	// #nosec G204 -- manviBin is operator-configured (MANVI_BIN/--manvi-bin), resolved to an absolute path, and verified outside repoDir.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command
 	cmd := exec.CommandContext(runCtx, manviBin, args...)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
