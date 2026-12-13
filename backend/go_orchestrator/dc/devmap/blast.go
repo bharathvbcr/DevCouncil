@@ -45,6 +45,7 @@ type Blast struct {
 	// that holds #[cfg(test)] code; it does not name test symbols.
 	Tests []BlastTest
 	// Owners are recent authors of the changed paths, name and email only.
+	// Callers emitting to external/untrusted surfaces must never forward raw emails.
 	Owners []BlastOwner
 	// Unattributed are changed lines that landed in no symbol, each with the
 	// producer's reason. A change to a module constant lives here, and has no
@@ -78,6 +79,13 @@ type BlastImpact struct {
 	FilePath      string `json:"file_path"`
 	QualifiedName string `json:"qualified_name"`
 }
+
+// BlastFile and BlastModule are the names the pr-gate egress code uses for the
+// same rollup rows.
+type (
+	BlastFile   = BlastImpactedFile
+	BlastModule = BlastImpactedModule
+)
 
 // BlastImpactedFile is one file the walk reached, rolled up from its symbols.
 type BlastImpactedFile struct {
@@ -230,8 +238,8 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		}
 	}
 	for i, imp := range b.Impacted {
-		if err := checkRepoPath(imp.FilePath); err != nil || imp.Distance < 0 {
-			return nil, fmt.Errorf("devmap blast impacted[%d] is not a usable symbol: %+v", i, imp)
+		if err := checkRepoPath(imp.FilePath); err != nil || imp.QualifiedName == "" || imp.Distance < 0 {
+			return nil, fmt.Errorf("devmap blast impacted[%d] is not an identified symbol: %+v", i, imp)
 		}
 	}
 	for i, f := range b.Files {
@@ -240,10 +248,8 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		}
 	}
 	for i, m := range b.Modules {
-		if m.Path != "." {
-			if err := checkRepoPath(m.Path); err != nil {
-				return nil, fmt.Errorf("devmap blast modules[%d]: %w", i, err)
-			}
+		if err := checkModulePath(m.Path); err != nil {
+			return nil, fmt.Errorf("devmap blast modules[%d]: %w", i, err)
 		}
 		if m.Files < 0 || m.Symbols < 0 || m.NearestDistance < 0 || m.TestSignal == "" {
 			return nil, fmt.Errorf("devmap blast modules[%d] is not a usable module rollup: %+v", i, m)
@@ -310,6 +316,16 @@ func checkRepoPath(p string) error {
 		}
 	}
 	return nil
+}
+
+// checkModulePath validates a module directory path emitted by devmap blast.
+// Root-level files roll up into "." (the repository root); every other module
+// must satisfy checkRepoPath.
+func checkModulePath(p string) error {
+	if p == "." {
+		return nil
+	}
+	return checkRepoPath(p)
 }
 
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)

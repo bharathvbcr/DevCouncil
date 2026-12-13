@@ -14,6 +14,15 @@ import (
 // PreviewMaxSourceBytes matches devmap_extract::MAX_SOURCE_BYTES (1 MiB).
 const PreviewMaxSourceBytes = 1 << 20
 
+// PreviewChange constants match devmap-query's PreviewChange enum serialization.
+const (
+	PreviewChangeAdded            = "Added"
+	PreviewChangeRemoved          = "Removed"
+	PreviewChangeSignatureChanged = "SignatureChanged"
+	PreviewChangeBodyChanged      = "BodyChanged"
+	PreviewChangeChanged          = "Changed"
+)
+
 // PreviewSymbol is one symbol difference reported by `devmap preview`.
 type PreviewSymbol struct {
 	SymbolName    string `json:"symbol_name"`

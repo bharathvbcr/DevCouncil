@@ -18,6 +18,8 @@ var (
 	hardResetProtectedRe   = regexp.MustCompile(`\bgit\s+reset\s+--hard\s+(origin/)?(main|master)\b`)
 	forcePushFlagRe        = regexp.MustCompile(`\bgit\s+push\b.*(\s--force(-with-lease)?\b|\s-f\b)`)
 	forcePushPlusRefspecRe = regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`)
+	remotePushRe           = regexp.MustCompile(`\bgit\s+push\b`)
+	pushDryRunFlagRe       = regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`)
 	protectedBranchPushRe  = regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`)
 
 	uvRunDirFlagRe = regexp.MustCompile(`^(uv\s+run)((?:\s+(?:--project|--directory|-p)\s+\S+)+)(\s+.+)$`)
@@ -296,9 +298,18 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 	// read (see evaluate).
 	var unreadableOperand Decision
 	hasUnreadableOperand := false
+	var softGitSafety *Decision
 	if g.HardRules {
 		if d, fired := gitSafety(normalized, taskID); fired && d.Action == Deny {
-			return d
+			if d.Severity == Hard {
+				return d
+			}
+			// Soft git-safety refusals (e.g. command.remote_push) must not hide
+			// a hard or unreadable refusal evaluated below (such as
+			// `git -C ../sibling push` or `cmd /C '@git push'`), so hold them
+			// until after those rungs and return them ahead of the allowlists.
+			softCopy := d
+			softGitSafety = &softCopy
 		}
 		// What a read-only command is told to do, which the allowlist entry
 		// that admits it never read. Hard and ahead of the allowlists for the
@@ -325,6 +336,12 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		if reason := harnessOnlyViolation(command); reason != "" {
 			return g.noteHardRules(deny(RuleCommandHarnessOnly, reason, normalized, taskID))
 		}
+		// Remote PR mutations (gh pr merge/close/reopen, mutating gh api PR
+		// calls) require a verified single-use signed approval ticket. See
+		// RuleCommandRemotePrMutation.
+		if reason := remotePrMutationViolation(command); reason != "" {
+			return g.noteHardRules(deny(RuleCommandRemotePrMutation, reason, normalized, taskID))
+		}
 	}
 
 	var f clauseFindings
@@ -345,6 +362,9 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
 	if d, found := f.verdict(); found {
 		return d
+	}
+	if softGitSafety != nil {
+		return *softGitSafety
 	}
 
 	return g.matchAllowlists(command, raw, normalized, task, taskID)
@@ -1060,6 +1080,11 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 	if forcePushFlagRe.MatchString(lowered) || forcePushPlusRefspecRe.MatchString(lowered) {
 		return deny(RuleCommandForcePush, "Force pushes are not allowed.", lowered, taskID), true
 	}
+	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
+	// push without an explicit human grant.
+	if remotePushRe.MatchString(lowered) && !pushDryRunFlagRe.MatchString(lowered) {
+		return deny(RuleCommandRemotePush, "Remote git pushes require explicit authorization.", lowered, taskID), true
+	}
 	if protectedBranchPushRe.MatchString(lowered) {
 		return warn(RuleCommandProtectedPush,
 			"Direct pushes to protected branches should go through verification gates.", lowered, taskID), true
@@ -1561,7 +1586,7 @@ func scanShellWords(command string) []shellWordSpan {
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
 		switch {
-		case quote != '\'' && r == '\\' && i+1 < len(runes) && runes[i+1] == '\n':
+		case quote != '\'' && quote != ansiCQuote && r == '\\' && i+1 < len(runes) && runes[i+1] == '\n':
 			// Line continuation: both characters vanish.
 			i++
 		case quote == 0 && r == '\\' && i+1 < len(runes):
@@ -1572,15 +1597,36 @@ func scanShellWords(command string) []shellWordSpan {
 			cur.WriteRune(runes[i+1])
 			i++
 			started = true
-		case quote == 0 && (r == '\'' || r == '"'):
-			if i > 0 && runes[i-1] == '$' && started {
-				ansiC = true
+		case quote == 0 && r == '$' && i+1 < len(runes) && (runes[i+1] == '\'' || runes[i+1] == '"'):
+			expands = true
+			bareExpands = true
+			ansiC = true
+			anyQuoted = true
+			raw.WriteRune(r)
+			raw.WriteRune(runes[i+1])
+			cur.WriteRune(r)
+			if runes[i+1] == '\'' {
+				quote = ansiCQuote
+			} else {
+				quote = '"'
 			}
+			started = true
+			i++
+		case quote == 0 && (r == '\'' || r == '"'):
 			quotedHead = quotedHead || !started
 			anyQuoted = true
 			raw.WriteRune(r)
 			quote = r
 			started = true
+		case quote == ansiCQuote && r == '\\' && i+1 < len(runes):
+			raw.WriteRune(r)
+			raw.WriteRune(runes[i+1])
+			cur.WriteRune(r)
+			cur.WriteRune(runes[i+1])
+			i++
+		case quote == ansiCQuote && r == '\'':
+			raw.WriteRune(r)
+			quote = 0
 		case quote != 0 && r == quote:
 			raw.WriteRune(r)
 			quote = 0
@@ -1662,6 +1708,27 @@ func shellDequote(s string) string {
 				b.WriteRune(runes[i+1])
 				i++
 			}
+		case '$':
+			if i+1 < len(runes) && runes[i+1] == '\'' {
+				j := i + 2
+				for ; j < len(runes); j++ {
+					if runes[j] == '\\' && j+1 < len(runes) {
+						b.WriteRune(runes[j+1])
+						j++
+						continue
+					}
+					if runes[j] == '\'' {
+						break
+					}
+					b.WriteRune(runes[j])
+				}
+				if j >= len(runes) {
+					return b.String()
+				}
+				i = j
+				continue
+			}
+			b.WriteRune(r)
 		case '\'':
 			// Scan for the closing quote in rune space. IndexRune on a
 			// re-encoded substring returns a BYTE offset, and mixing the two

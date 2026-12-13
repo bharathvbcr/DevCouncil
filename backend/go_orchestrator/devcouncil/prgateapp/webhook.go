@@ -43,6 +43,8 @@ const (
 type PullRequestEvent struct {
 	Action       string          `json:"action"`
 	Number       int             `json:"number"`
+	Before       string          `json:"before,omitempty"`
+	After        string          `json:"after,omitempty"`
 	PullRequest  PullRequestBody `json:"pull_request"`
 	Repository   RepositoryBody  `json:"repository"`
 	Installation InstallationRef `json:"installation"`
@@ -56,10 +58,34 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// GitCommitRef identifies a commit SHA, branch ref, and its repository.
 type GitCommitRef struct {
 	SHA  string          `json:"sha"`
+	Ref  string          `json:"ref,omitempty"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// IsFork reports whether the pull request originates from a fork repository.
+// Fail-closed: if head repo metadata is present and its ID or FullName differs
+// from the base repository, returns true.
+func (p PullRequestBody) IsFork(baseRepo RepositoryBody) bool {
+	if p.Head.Repo == nil {
+		return false
+	}
+	if baseRepo.ID > 0 && p.Head.Repo.ID > 0 && p.Head.Repo.ID != baseRepo.ID {
+		return true
+	}
+	if baseRepo.FullName != "" && p.Head.Repo.FullName != "" && !strings.EqualFold(baseRepo.FullName, p.Head.Repo.FullName) {
+		return true
+	}
+	return false
+}
+
+// IsCrossRepository reports whether the PR head originates from a fork
+// repository distinct from the base repository. It shares the fail-closed
+// fork rule of PullRequestBody.IsFork.
+func (e PullRequestEvent) IsCrossRepository() bool {
+	return e.PullRequest.IsFork(e.Repository)
 }
 
 // RepositoryBody identifies the target repository and its visibility.

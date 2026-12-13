@@ -23,9 +23,12 @@ import (
 )
 
 type prGateEvalOptions struct {
-	Root            string
-	BaseSHA         string
-	HeadSHA         string
+	Root    string
+	BaseSHA string
+	HeadSHA string
+	// LastReviewedSHA, when set, narrows analysis to LastReviewedSHA..HeadSHA
+	// (prgate.ResolveDiffScope falls back to the merge base when unusable).
+	LastReviewedSHA string
 	Mode            string
 	DevmapFlag      string
 	DCVerifyFlag    string
@@ -37,7 +40,9 @@ type prGateEvalOptions struct {
 	EmitAnnotations bool
 	BuildIndex      bool
 	CoveragePath    string
-	Timeout         time.Duration
+	// TestAttestationPath is an optional Go test attestation bound to HeadSHA.
+	TestAttestationPath string
+	Timeout             time.Duration
 	// Branch pr-gate analysis options (access provenance, incomplete-blast
 	// waiver, bounded graph enrichment), carried through from the flags.
 	AccessProvenance     bool
@@ -45,14 +50,31 @@ type prGateEvalOptions struct {
 	GraphEnrich          bool
 	BlastDetail          string
 	GraphBudget          int
+	// LLMReview is the opt-in Stage 2 multi-persona review, run after the
+	// deterministic report is emitted.
+	LLMReview prGateLLMReviewOptions
+}
+
+// prGateLLMReviewOptions carries the --llm-review flags. The review never runs
+// unless Enabled is set and the caller validated a positive BudgetCapUSD.
+type prGateLLMReviewOptions struct {
+	Enabled         bool
+	BedrockRegion   string
+	BedrockModel    string
+	BedrockTier     string
+	BudgetCapUSD    float64
+	BudgetLedger    string
+	ReviewRecordOut string
+	SigningKeyID    string
 }
 
 func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.Report, int) {
 	if opts.Mode == "off" {
 		rep := prgate.Evaluate(prgate.EvalInput{
-			Mode:    "off",
-			BaseSHA: opts.BaseSHA,
-			HeadSHA: opts.HeadSHA,
+			Mode:        "off",
+			BlastDetail: opts.BlastDetail,
+			BaseSHA:     opts.BaseSHA,
+			HeadSHA:     opts.HeadSHA,
 		})
 		if err := emitPRGateOutputs(ctx, rep, nil, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 			console.Errorf("pr-gate: %v\n", err)
@@ -127,14 +149,18 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		return rep, rep.ExitCode
 	}
 
-	mergeBaseSHA, mbErr := gitrev.MergeBaseSession(ctx, git, opts.BaseSHA, headSHA)
+	// The diff base is the merge base, or the last cleanly reviewed commit when
+	// incremental analysis is requested and usable.
+	scope, scopeErr := prgate.ResolveDiffScope(ctx, git, opts.BaseSHA, headSHA, opts.LastReviewedSHA)
+	mergeBaseSHA := scope.MergeBaseSHA
+	diffBaseSHA := scope.DiffBaseSHA
 
 	var state verify.RangeState
 	var rangeGitErr error
-	if mbErr != nil {
-		rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", opts.BaseSHA, headSHA, mbErr)
+	if scopeErr != nil {
+		rangeGitErr = scopeErr
 	} else {
-		state, rangeGitErr = verify.CollectRangeState(ctx, opts.Root, mergeBaseSHA, headSHA)
+		state, rangeGitErr = verify.CollectRangeState(ctx, opts.Root, diffBaseSHA, headSHA)
 	}
 
 	rigorClient, dcverifyErr := resolvePRGateDCVerify(opts.Root, opts.DCVerifyFlag)
@@ -144,7 +170,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 
 	rangeRes := verify.RunRange(ctx, verify.RangeInput{
 		Root:         opts.Root,
-		BaseSHA:      mergeBaseSHA,
+		BaseSHA:      diffBaseSHA,
 		HeadSHA:      headSHA,
 		GateMode:     opts.Mode,
 		State:        state,
@@ -156,9 +182,13 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast + diff-check on mergeBase..headSHA,
+	// Run DevMap build (if requested) + blast + diff-check on diffBase..headSHA,
 	// plus advisory multi-query structural diagnostics scoped to changed files,
 	// then optional bounded graph enrichment over a single warm devmap session.
+	// The per-file preview and API shape-check breaking-change pass runs only
+	// when the range diff-check could not answer: both report the same
+	// breaking_symbol_removed / breaking_signature_changed / api_shape_mismatch
+	// findings, and running both would report each break twice.
 	var blast *devmap.Blast
 	var blastErr error
 	var diffCheck *devmap.DiffCheck
@@ -167,6 +197,9 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	var structuralReport *verify.StructuralReport
 	var accessSummary *prgate.AccessProvenanceSummary
 	var enrichment *prgate.GraphEnrichment
+	var previews []prgate.PreviewCheckResult
+	var shapeCheck *devmap.ShapeCheckReport
+	var shapeCheckErr error
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
 		diffCheckErr = rangeGitErr
@@ -188,8 +221,14 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				}
 			}
 			if blastErr == nil {
-				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
-				diffCheck, diffCheckErr = dm.DiffCheck(ctx, mergeBaseSHA)
+				blast, blastErr = dm.Blast(ctx, diffBaseSHA)
+				diffCheck, diffCheckErr = dm.DiffCheck(ctx, diffBaseSHA)
+			}
+			if blastErr == nil && diffCheckErr != nil {
+				gateCtx, gateCancel := context.WithTimeout(ctx, opts.Timeout)
+				previews = runPRGatePreviews(gateCtx, git, dm, diffBaseSHA, rangeRes.ChangedFiles, blast)
+				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
+				gateCancel()
 			}
 			if blastErr == nil && len(rangeRes.ChangedFiles) > 0 {
 				gaps, srep := verify.EvaluateStructural(ctx, dm, "", rangeRes.ChangedFiles, verify.StructuralOptions{
@@ -212,7 +251,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 					if err := gitrev.CheckRepoPath(repoPath); err != nil {
 						return "", err
 					}
-					res, err := git.Run(readCtx, devmap.PreviewMaxSourceBytes+1, "show", mergeBaseSHA+":"+repoPath)
+					res, err := git.Run(readCtx, devmap.PreviewMaxSourceBytes+1, "show", diffBaseSHA+":"+repoPath)
 					if err != nil {
 						return "", err
 					}
@@ -235,14 +274,29 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 
 	repoMap, _ := repomap.LoadForRoot(opts.Root)
 
+	var attestation *verify.TestAttestation
+	var attestationErr error
+	if opts.TestAttestationPath != "" {
+		attestation, attestationErr = verify.LoadTestAttestation(opts.TestAttestationPath)
+	}
+
 	rep := prgate.Evaluate(prgate.EvalInput{
 		Mode:                 opts.Mode,
 		BaseSHA:              opts.BaseSHA,
 		HeadSHA:              headSHA,
 		MergeBaseSHA:         mergeBaseSHA,
+		LastReviewedSHA:      scope.LastReviewedSHA,
+		DiffBaseSHA:          diffBaseSHA,
+		AnalysisMode:         scope.AnalysisMode,
+		FallbackReason:       scope.FallbackReason,
 		Range:                rangeRes,
 		Blast:                blast,
 		BlastErr:             blastErr,
+		Previews:             previews,
+		ShapeCheck:           shapeCheck,
+		ShapeCheckErr:        shapeCheckErr,
+		Attestation:          attestation,
+		AttestationErr:       attestationErr,
 		DiffCheck:            diffCheck,
 		DiffCheckErr:         diffCheckErr,
 		RepoMap:              repoMap,
@@ -257,6 +311,15 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 		console.Errorf("pr-gate: %v\n", err)
 		return rep, prgate.ExitError
+	}
+
+	// Opt-in Stage 2 multi-persona Bedrock review: NEVER runs unless --llm-review
+	// is explicitly supplied with a positive --budget-cap-usd.
+	if lr := opts.LLMReview; lr.Enabled && rangeGitErr == nil {
+		if err := runOptInPRReview(ctx, git, opts.Root, mergeBaseSHA, headSHA, blast, scrubber, lr.BedrockRegion, lr.BedrockModel, lr.BedrockTier, lr.BudgetCapUSD, lr.BudgetLedger, lr.ReviewRecordOut, lr.SigningKeyID); err != nil {
+			console.Errorf("pr-gate: llm-review: %v\n", err)
+			return rep, prgate.ExitError
+		}
 	}
 	return rep, rep.ExitCode
 }

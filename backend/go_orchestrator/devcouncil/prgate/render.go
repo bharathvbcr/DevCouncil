@@ -75,28 +75,29 @@ func EscapeMarkdownPath(p string) string {
 	return "`" + sanitizeCodeSpanInner(p, true) + "`"
 }
 
-// EscapeMarkdownModule renders a module directory path (including "." for the
-// repository root) inside a Markdown code span.
-func EscapeMarkdownModule(p string) string {
+// EscapeMarkdownModulePath renders a repository module directory path inside a
+// Markdown code span. Root-level files roll up into ".".
+func EscapeMarkdownModulePath(p string) string {
 	if p == "" {
 		return "-"
 	}
 	if p == "." {
 		return "`.`"
 	}
-	return EscapeMarkdownPath(p)
+	return "`" + sanitizeCodeSpanInner(p, true) + "`"
 }
 
-// EscapeMarkdownIdentifier renders an untrusted symbol identifier inside a
-// single-backtick Markdown code span, escaping control characters, backticks,
-// HTML angle brackets, GitHub Actions `::` tokens, and table pipes.
-func EscapeMarkdownIdentifier(s string, tableCell bool) string {
-	if s == "" {
-		return "-"
-	}
+// sanitizeSymbolCodeSpanInner turns an untrusted symbol name into a bounded,
+// single-line string safe to wrap inside a single-backtick Markdown code span:
+//   - control chars (`\r`, `\n`, `\t`, etc.) become `\xNN`;
+//   - backticks become `\x60` so nothing can break out of the code span;
+//   - `<` and `>` become `\x3c` and `\x3e`, and `::` becomes `\x3a\x3a`;
+//   - pipes (`|`) are escaped as `\|` when tableCell is true so GFM tables
+//     cannot split on a pipe inside a code span.
+func sanitizeSymbolCodeSpanInner(s string, tableCell bool) string {
+	s = boundUTF8(s, MaxEvidenceBytes)
 	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte('`')
+	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
@@ -117,8 +118,35 @@ func EscapeMarkdownIdentifier(s string, tableCell bool) string {
 			b.WriteByte(c)
 		}
 	}
-	b.WriteByte('`')
 	return b.String()
+}
+
+// EscapeMarkdownSymbol renders an untrusted symbol name inside a Markdown code
+// span (only used when `--blast-detail=symbols` is explicitly enabled).
+func EscapeMarkdownSymbol(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return "`" + sanitizeSymbolCodeSpanInner(s, true) + "`"
+}
+
+// EscapeMarkdownModule renders a module directory path (including "." for the
+// repository root) inside a Markdown code span. It is the graph-enrichment
+// name for EscapeMarkdownModulePath.
+func EscapeMarkdownModule(p string) string {
+	return EscapeMarkdownModulePath(p)
+}
+
+// EscapeMarkdownIdentifier renders an untrusted symbol identifier inside a
+// single-backtick Markdown code span, escaping control characters, backticks,
+// HTML angle brackets, GitHub Actions `::` tokens, and (in table cells) pipes.
+// It shares sanitizeSymbolCodeSpanInner with EscapeMarkdownSymbol, so the
+// identifier is also bounded to MaxEvidenceBytes.
+func EscapeMarkdownIdentifier(s string, tableCell bool) string {
+	if s == "" {
+		return "-"
+	}
+	return "`" + sanitizeSymbolCodeSpanInner(s, tableCell) + "`"
 }
 
 // EscapeMarkdownLocation renders an optional path and line number inside a
@@ -135,9 +163,10 @@ func EscapeMarkdownLocation(p string, line int, tableCell bool) string {
 }
 
 // RenderMarkdown renders the privacy-safe PR comment & GitHub Job Summary.
-// Always starts with StickyMarker, contains NO timestamps, NO symbol names,
-// NO owner emails, NO raw Gap.Description/Evidence/RecommendedFix, and is
-// guaranteed to stay strictly under 65,536 bytes.
+// Always starts with StickyMarker, contains NO timestamps, NO owner emails,
+// NO raw Gap.Description/Evidence/RecommendedFix, emits symbol names ONLY when
+// Blast.Detail == BlastDetailSymbols, and is guaranteed to stay strictly under
+// 65,536 bytes.
 func RenderMarkdown(r Report) string {
 	var b strings.Builder
 	b.WriteString(StickyMarker)
@@ -156,6 +185,13 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "- **Commit:** `%s`\n", shortHead)
 	}
 	fmt.Fprintf(&b, "- **Mode:** `%s`\n", safeWord(r.Mode))
+	if r.AnalysisMode != "" {
+		if shortPrev := shortSHA(r.LastReviewedSHA); shortPrev != "" {
+			fmt.Fprintf(&b, "- **Analysis scope:** `%s` (prior `%s`)\n", safeWord(r.AnalysisMode), shortPrev)
+		} else {
+			fmt.Fprintf(&b, "- **Analysis scope:** `%s`\n", safeWord(r.AnalysisMode))
+		}
+	}
 	if r.ErrorCode != "" {
 		fmt.Fprintf(&b, "- **Error code:** `%s`\n", safeWord(r.ErrorCode))
 	}
@@ -194,6 +230,12 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "| Unrecorded access sites (advisory) | %d |\n", r.Summary.UnrecordedSites)
 	}
 
+	fmt.Fprintf(&b, "| Affected tests covered (attested) | %d |\n", r.Summary.AffectedTestsCovered)
+	fmt.Fprintf(&b, "| Affected tests missing (attested) | %d |\n", r.Summary.AffectedTestsMissing)
+	if r.Summary.AffectedTestsFailed > 0 {
+		fmt.Fprintf(&b, "| Affected tests failed (attested) | %d |\n", r.Summary.AffectedTestsFailed)
+	}
+
 	if len(r.Blast.AffectedSubsystems) > 0 {
 		b.WriteString("\n#### Affected Subsystems\n\n")
 		b.WriteString("| Subsystem | Layer | Changed Files | Seeds | Impacted |\n| --- | --- | ---: | ---: | ---: |\n")
@@ -217,6 +259,10 @@ func RenderMarkdown(r Report) string {
 		if len(r.Blast.AffectedSubsystems) > limit {
 			fmt.Fprintf(&b, "\n_... and %d more subsystem(s) omitted._\n", len(r.Blast.AffectedSubsystems)-limit)
 		}
+	}
+
+	if r.Blast.Available {
+		renderBlastSummary(&b, r.Blast)
 	}
 
 	if hasGraphSection(r) {
@@ -301,51 +347,21 @@ func RenderMarkdown(r Report) string {
 	return enforceCommentCap(b.String())
 }
 
+// hasGraphSection reports whether bounded graph enrichment produced anything to
+// render. Impacted modules and affected test files are rendered once, by
+// renderBlastSummary, so they do not open this section on their own.
 func hasGraphSection(r Report) bool {
-	if len(r.Blast.Modules) > 0 {
-		return true
-	}
 	if r.GraphEnrichment != nil && r.GraphEnrichment.Enabled {
 		return len(r.GraphEnrichment.BrokenCallers) > 0 ||
 			len(r.GraphEnrichment.Neighbors) > 0 ||
 			len(r.GraphEnrichment.CrossModuleDeps) > 0 ||
-			len(r.GraphEnrichment.DeadSymbols) > 0 ||
-			len(r.Blast.AffectedTests) > 0
+			len(r.GraphEnrichment.DeadSymbols) > 0
 	}
 	return false
 }
 
 func renderGraphSection(b *strings.Builder, r Report) {
 	b.WriteString("\n<details>\n<summary>Call-Graph &amp; Blast-Radius Diff</summary>\n")
-
-	if len(r.Blast.Modules) > 0 {
-		b.WriteString("\n#### Module Blast Radius\n\n")
-		b.WriteString("| Module | Files | Symbols | Nearest Distance | Changed | Test Signal |\n| --- | ---: | ---: | ---: | --- | --- |\n")
-		limit := min(len(r.Blast.Modules), MaxEnrichTableRows)
-		for i := 0; i < limit; i++ {
-			m := r.Blast.Modules[i]
-			changed := "no"
-			if m.Changed {
-				changed = "yes"
-			}
-			fmt.Fprintf(b, "| %s | %d | %d | %d | %s | `%s` |\n",
-				EscapeMarkdownModule(m.Path), m.Files, m.Symbols, m.NearestDistance, changed, safeWord(m.TestSignal))
-		}
-		if len(r.Blast.Modules) > limit {
-			fmt.Fprintf(b, "\n_... and %d more module(s) omitted._\n", len(r.Blast.Modules)-limit)
-		}
-	}
-
-	if len(r.Blast.AffectedTests) > 0 {
-		b.WriteString("\n#### Affected Test Files\n\n")
-		limit := min(len(r.Blast.AffectedTests), MaxEnrichTableRows)
-		for i := 0; i < limit; i++ {
-			fmt.Fprintf(b, "- %s\n", EscapeMarkdownPath(r.Blast.AffectedTests[i]))
-		}
-		if len(r.Blast.AffectedTests) > limit {
-			fmt.Fprintf(b, "- _... and %d more test file(s) omitted._\n", len(r.Blast.AffectedTests)-limit)
-		}
-	}
 
 	e := r.GraphEnrichment
 	if e != nil && e.Enabled {
@@ -458,6 +474,173 @@ func renderGraphSection(b *strings.Builder, r Report) {
 	}
 
 	b.WriteString("\n</details>\n")
+}
+
+func renderBlastSummary(b *strings.Builder, blast BlastQualification) {
+	b.WriteString("\n#### Blast Radius Summary\n\n")
+	fmt.Fprintf(b, "- **Changed seeds:** %d | **Impacted symbols:** %d | **Affected tests:** %d\n",
+		blast.SeedsCount, blast.ImpactedCount, len(blast.AffectedTests))
+
+	// Surface lower-bound completeness notices directly alongside the blast summary.
+	for _, n := range blast.Notices {
+		if n.Code == BlastNoticeImpactIncomplete || n.Code == BlastNoticeTestsIncomplete {
+			fmt.Fprintf(b, "- **Notice (`%s`):** %s\n", safeWord(n.Code), n.Message)
+		}
+	}
+
+	if len(blast.ImpactedModules) > 0 {
+		b.WriteString("\n##### Impacted Modules\n\n")
+		b.WriteString("| Module | Files | Symbols | Nearest Hop | Changed | Test Signal |\n| --- | ---: | ---: | ---: | --- | --- |\n")
+		limit := len(blast.ImpactedModules)
+		if limit > MaxBlastModules {
+			limit = MaxBlastModules
+		}
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			m := blast.ImpactedModules[i]
+			changed := "no"
+			if m.Changed {
+				changed = "yes"
+			}
+			fmt.Fprintf(b, "| %s | %d | %d | %d | %s | `%s` |\n",
+				EscapeMarkdownModulePath(m.Path), m.Files, m.Symbols, m.NearestDistance, changed, safeWord(m.TestSignal))
+		}
+		total := blast.ImpactedModulesCount
+		if total < len(blast.ImpactedModules) {
+			total = len(blast.ImpactedModules)
+		}
+		if total > limit {
+			fmt.Fprintf(b, "\n_... and %d more module(s) omitted._\n", total-limit)
+		}
+	}
+
+	if len(blast.ImpactedFiles) > 0 {
+		b.WriteString("\n##### Impacted Files\n\n")
+		b.WriteString("| File | Symbols | Nearest Hop | Changed |\n| --- | ---: | ---: | --- |\n")
+		limit := len(blast.ImpactedFiles)
+		if limit > MaxBlastFiles {
+			limit = MaxBlastFiles
+		}
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			f := blast.ImpactedFiles[i]
+			changed := "no"
+			if f.Changed {
+				changed = "yes"
+			}
+			fmt.Fprintf(b, "| %s | %d | %d | %s |\n",
+				EscapeMarkdownPath(f.Path), f.Symbols, f.NearestDistance, changed)
+		}
+		total := blast.ImpactedFilesCount
+		if total < len(blast.ImpactedFiles) {
+			total = len(blast.ImpactedFiles)
+		}
+		if total > limit {
+			fmt.Fprintf(b, "\n_... and %d more file(s) omitted._\n", total-limit)
+		}
+	}
+
+	if len(blast.AffectedTestDetails) > 0 {
+		b.WriteString("\n##### Affected Test Files\n\n")
+		b.WriteString("| Test File | Hop Distance |\n| --- | ---: |\n")
+		limit := len(blast.AffectedTestDetails)
+		if limit > MaxBlastTests {
+			limit = MaxBlastTests
+		}
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			t := blast.AffectedTestDetails[i]
+			fmt.Fprintf(b, "| %s | %d |\n", EscapeMarkdownPath(t.Path), t.Distance)
+		}
+		total := len(blast.AffectedTests)
+		if total < len(blast.AffectedTestDetails) {
+			total = len(blast.AffectedTestDetails)
+		}
+		if total > limit {
+			fmt.Fprintf(b, "\n_... and %d more test file(s) omitted._\n", total-limit)
+		}
+	} else if len(blast.AffectedTests) > 0 {
+		b.WriteString("\n##### Affected Test Files\n\n")
+		limit := len(blast.AffectedTests)
+		if limit > MaxBlastTests {
+			limit = MaxBlastTests
+		}
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			fmt.Fprintf(b, "- %s\n", EscapeMarkdownPath(blast.AffectedTests[i]))
+		}
+		if len(blast.AffectedTests) > limit {
+			fmt.Fprintf(b, "- _... and %d more test file(s) omitted._\n", len(blast.AffectedTests)-limit)
+		}
+	}
+
+	if blast.Detail == BlastDetailSymbols && len(blast.Seeds) > 0 {
+		b.WriteString("\n##### Changed Seed Symbols\n\n")
+		b.WriteString("| Symbol | File | Lines | Changed Lines | Deletion Only |\n| --- | --- | --- | ---: | --- |\n")
+		limit := len(blast.Seeds)
+		if limit > MaxBlastSymbols {
+			limit = MaxBlastSymbols
+		}
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			s := blast.Seeds[i]
+			lines := "-"
+			if s.StartLine > 0 && s.EndLine >= s.StartLine {
+				if s.StartLine == s.EndLine {
+					lines = strconv.Itoa(s.StartLine)
+				} else {
+					lines = fmt.Sprintf("%d-%d", s.StartLine, s.EndLine)
+				}
+			}
+			delOnly := "no"
+			if s.DeletionOnly {
+				delOnly = "yes"
+			}
+			fmt.Fprintf(b, "| %s | %s | %s | %d | %s |\n",
+				EscapeMarkdownSymbol(s.QualifiedName), EscapeMarkdownPath(s.FilePath), lines, s.ChangedLines, delOnly)
+		}
+		total := blast.SeedsCount
+		if total < len(blast.Seeds) {
+			total = len(blast.Seeds)
+		}
+		if total > limit {
+			fmt.Fprintf(b, "\n_... and %d more seed symbol(s) omitted._\n", total-limit)
+		}
+	}
+
+	if blast.Detail == BlastDetailSymbols && len(blast.ImpactedSymbols) > 0 {
+		b.WriteString("\n##### Impacted Symbols\n\n")
+		b.WriteString("| Symbol | File | Hop Distance |\n| --- | --- | ---: |\n")
+		limit := len(blast.ImpactedSymbols)
+		if limit > MaxBlastSymbols {
+			limit = MaxBlastSymbols
+		}
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			im := blast.ImpactedSymbols[i]
+			fmt.Fprintf(b, "| %s | %s | %d |\n",
+				EscapeMarkdownSymbol(im.QualifiedName), EscapeMarkdownPath(im.FilePath), im.Distance)
+		}
+		total := blast.ImpactedCount
+		if total < len(blast.ImpactedSymbols) {
+			total = len(blast.ImpactedSymbols)
+		}
+		if total > limit {
+			fmt.Fprintf(b, "\n_... and %d more impacted symbol(s) omitted._\n", total-limit)
+		}
+	}
 }
 
 func outcomeHeadline(outcome string) string {

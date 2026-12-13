@@ -58,6 +58,12 @@ const (
 	// harness rename, and there is no per-key equivalent to lean on.
 	MaxSteps = "max_steps"
 
+	// MalformedMaxConsecutive and MalformedMaxTotal bound malformed tool-call
+	// recovery within a single turn: consecutive malformed-only steps and total
+	// malformed steps across the turn, respectively.
+	MalformedMaxConsecutive = "malformed.max_consecutive"
+	MalformedMaxTotal       = "malformed.max_total"
+
 	// Providers. Model IDs are deliberately not defaulted here — they must be
 	// read from each vendor's current documentation, not from memory.
 	//
@@ -385,6 +391,22 @@ func DefineHarnessFlags(r *Registry) error {
 			Description: "Step ceiling for one turn. Spent as a budget rather than counted: a step that made observable progress costs one, a step whose tool calls changed nothing costs three, so a turn going in circles reaches the ceiling nearer N/3 than N. A backstop rather than a work budget — context is bounded by compaction and repetition by the loop's own guards. Must be positive; 'manvi run --max-steps N' overrides it for one invocation.",
 		},
 		{
+			Key: MalformedMaxConsecutive, Kind: KindInt,
+			Default: strconv.Itoa(DefaultMalformedMaxConsecutive),
+			Min:     1, Max: MaxMalformedMaxConsecutive,
+			Mutable: HumanOnly,
+			Description: "Maximum consecutive malformed-only tool-call steps before the turn stops with MalformedExhausted, from 1 to " +
+				strconv.Itoa(MaxMalformedMaxConsecutive) + ". Zero and negative values are refused at boot.",
+		},
+		{
+			Key: MalformedMaxTotal, Kind: KindInt,
+			Default: strconv.Itoa(DefaultMalformedMaxTotal),
+			Min:     1, Max: MaxMalformedMaxTotal,
+			Mutable: HumanOnly,
+			Description: "Maximum total steps carrying malformed tool calls across a single turn before the turn stops with MalformedExhausted, from 1 to " +
+				strconv.Itoa(MaxMalformedMaxTotal) + ". Protects against intermittent malformed/no-op churn that resets the consecutive counter. Zero and negative values are refused at boot.",
+		},
+		{
 			Key: LLMDefaultProvider, Kind: KindString, Default: "anthropic",
 			Mutable:     HumanOnly,
 			Description: "Provider used when a role does not name one.",
@@ -496,8 +518,8 @@ func DefineHarnessFlags(r *Registry) error {
 			Description: "Deprecated: use llm.local.tool_surface=core_only instead. Offer only the core edit-loop tools to a local model, omitting task lifecycle, code-graph and sub-agent tools. Takes precedence over llm.local.dynamic_tools and harness.dynamic_tools: when enabled, dynamic on-demand tool loading and its discovery/activation tools are disabled. Measured on Qwen3.8-27B over 240 paired trials: selection accuracy on tasks both surfaces can answer was 87.5% full vs 90.9% reduced, which is not statistically detectable (McNemar p=0.25) — though the reduced surface was never worse on any pair, and it removed the one observed distractor capture, where devcouncil_next_task answered \"delete this file\" 3 times in 8. The cost is not small and not safe: on tasks needing an omitted tool the reduced surface scored 0/32 and never once declined, substituting a confident wrong call every time (\"which task next?\" answered with list_dir). It saves 1,124 prompt tokens per request, but those sit in the cached prefix. Off by default because a measured 3.4pp that does not reach significance does not buy a silent 0%.",
 		},
 		{
-			Key: LLMLocalDynamicTools, Kind: KindBool, Default: "true", Mutable: HumanOnly,
-			Description: "Deprecated: use llm.local.tool_surface=dynamic (or full to disable) instead. Enable dynamic on-demand tool loading for local models. Starts with a lean core working set and loads extended tools (subagents, devmap navigation, MCP, artifacts) on demand via devcouncil_search_tools / devcouncil_activate_tools. llm.local.core_tools_only and harness.core_tools_only take precedence over this setting and disable dynamic loading when enabled. Measured on the shipped registry: 44 tools and 5,207 estimated prompt tokens of schema become 24 and 2,550, a saving of 2,657 tokens per request — 8% of the default 32,768-token local window. The starting set is the same one llm.local.core_tools_only pins, but this is a floor rather than a ceiling: the discovery and activation tools are always offered, so a task needing an omitted tool can fetch it. That difference is the whole reason this defaults on where core_tools_only defaults off — core_tools_only was measured scoring 0/32 on tasks needing an omitted tool and never once declining, and an escape hatch is what turns that into a recoverable step. The prompt gains a tool-discovery section whenever this is on; without it the model is told an unlisted tool does not exist, which reproduces exactly that substitution. Note the saved tokens sit in the cached prefix, and activating a tool mid-turn invalidates it: the win is context headroom and selection accuracy, not per-turn prefill.",
+			Key: LLMLocalDynamicTools, Kind: KindBool, Default: "false", Mutable: HumanOnly,
+			Description: "Deprecated: use llm.local.tool_surface=dynamic (or full to disable) instead. llm.local.core_tools_only and harness.core_tools_only take precedence over this setting and disable dynamic loading when enabled. Enable dynamic on-demand tool loading for local models. Off by default: declaring the full tool set up front keeps request.Tools byte-identical across steps and turns, avoiding mid-turn and cross-turn KV cache invalidations that trigger multi-minute re-prefills on local servers (measured at 120s for a 14.7k-token prompt on a 27B 4-bit model). Turn this on for small-context local servers (e.g. 8k tokens) to start with a lean core working set and load extended tools (subagents, devmap navigation, MCP, artifacts) on demand via devcouncil_search_tools / devcouncil_activate_tools, saving ~2,657 estimated schema tokens per request at the cost of KV cache prefix invalidation when tools are activated.",
 		},
 		{
 			Key: LLMLocalGuidanceRouter, Kind: KindBool, Default: "true", Mutable: HumanOnly,
@@ -678,6 +700,15 @@ func EffectiveHardRules(r *Registry) (on bool, origin Origin, err error) {
 // entry rather than at the call site because two copies of a default drift,
 // and the one that drifts is always the one nobody is looking at.
 const DefaultMaxSteps = 500
+
+// Malformed tool-call recovery bounds. Both default and ceiling live beside
+// their catalogue entries so callers and validation cannot drift apart.
+const (
+	DefaultMalformedMaxConsecutive = 3
+	MaxMalformedMaxConsecutive     = 50
+	DefaultMalformedMaxTotal       = 6
+	MaxMalformedMaxTotal           = 100
+)
 
 // Retirement names a setting this catalogue used to define and no longer does,
 // with the environment variable that used to set it and what to do instead.

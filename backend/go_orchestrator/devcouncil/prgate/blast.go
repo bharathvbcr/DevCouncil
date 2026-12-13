@@ -34,18 +34,31 @@ const (
 	BlastNoticeOwnersUnavailable  = "blast_owners_unavailable"
 	BlastNoticeOutsideEverySymbol = "blast_outside_every_symbol"
 	BlastNoticeNoPostImageLines   = "blast_no_post_image_lines"
+
+	// WithheldSecretSymbol replaces symbol names belonging to secret-spelling paths.
+	WithheldSecretSymbol = "[withheld-secret-symbol]"
 )
 
-// NormalizeBlastDetail validates and normalizes --blast-detail ("paths" or "symbols").
+// NormalizeBlastDetail validates and normalizes the `--blast-detail` disclosure
+// tier. Empty input defaults to `paths`.
 func NormalizeBlastDetail(raw string) (string, error) {
-	switch raw {
-	case "", BlastDetailPaths:
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
 		return BlastDetailPaths, nil
-	case BlastDetailSymbols:
-		return BlastDetailSymbols, nil
-	default:
-		return "", fmt.Errorf("invalid --blast-detail %q (expected paths or symbols)", raw)
 	}
+	switch v {
+	case BlastDetailPaths, BlastDetailSymbols:
+		return v, nil
+	default:
+		return "", fmt.Errorf("invalid --blast-detail %q (expected %s or %s)", raw, BlastDetailPaths, BlastDetailSymbols)
+	}
+}
+
+func checkBlastModulePath(p string) error {
+	if p == "." {
+		return nil
+	}
+	return gitrev.CheckRepoPath(p)
 }
 
 // BlastOptions controls optional policy overrides for QualifyBlastWithOptions.
@@ -75,7 +88,11 @@ type BlastOptions struct {
 //     basis_mismatch, content_unavailable, beyond_end_of_file, or any unknown
 //     unavailable/unattributed kind -> Degraded.
 //   - Owner.Email is NEVER carried into BlastQualification.
-//   - Symbol names (Seeds) are preserved only when Detail == BlastDetailSymbols.
+//   - Secret-spelling paths are withheld via redactSecretPath, and symbol
+//     names under them become WithheldSecretSymbol.
+//   - Owner names are never copied to egress structs either (at most OwnerCount).
+//   - Seed and impacted symbol slices are populated ONLY when Detail ==
+//     BlastDetailSymbols.
 func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQualification {
 	return QualifyBlastWithMapOptions(blast, blastErr, headSHA, nil, BlastOptions{})
 }
@@ -102,11 +119,12 @@ func QualifyBlastWithMap(blast *devmap.Blast, blastErr error, headSHA string, m 
 
 // QualifyBlastWithMapOptions is QualifyBlastWithMap with trusted BlastOptions.
 func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA string, m *repomap.Map, opts BlastOptions) BlastQualification {
-	detail := opts.Detail
-	if detail != BlastDetailSymbols {
-		detail = BlastDetailPaths
+	normDetail, detailErr := NormalizeBlastDetail(opts.Detail)
+	if detailErr != nil {
+		normDetail = BlastDetailPaths
 	}
 	q := BlastQualification{
+		Detail:        normDetail,
 		AffectedTests: []string{},
 		Degraded:      []DegradedItem{},
 		Notices:       []NoticeItem{},
@@ -140,8 +158,8 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 			return q
 		}
 	}
-	for _, imp := range blast.Impacted {
-		if err := gitrev.CheckRepoPath(imp.FilePath); err != nil {
+	for _, im := range blast.Impacted {
+		if err := gitrev.CheckRepoPath(im.FilePath); err != nil {
 			q.Error = true
 			q.ErrorCode = BlastErrInvalidPath
 			return q
@@ -155,12 +173,10 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 		}
 	}
 	for _, m := range blast.Modules {
-		if m.Path != "." {
-			if err := gitrev.CheckRepoPath(m.Path); err != nil {
-				q.Error = true
-				q.ErrorCode = BlastErrInvalidPath
-				return q
-			}
+		if err := checkBlastModulePath(m.Path); err != nil {
+			q.Error = true
+			q.ErrorCode = BlastErrInvalidPath
+			return q
 		}
 	}
 	for _, t := range blast.Tests {
@@ -204,6 +220,7 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 	q.ChangedFilesCount = len(blast.ChangedFiles)
 	q.SeedsCount = len(blast.Seeds)
 	q.ImpactedCount = len(blast.Impacted)
+	q.OwnerCount = len(blast.Owners)
 	q.UnattributedCount = len(blast.Unattributed)
 
 	q.AffectedSubsystems, q.AffectedLayers = summarizeBlastSubsystems(blast, m)
@@ -214,86 +231,176 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 		if s.DeletionOnly {
 			q.DeletionOnlySeeds++
 		}
-		if detail == BlastDetailSymbols {
-			safePath := redactSecretPath(s.FilePath)
-			qName := s.QualifiedName
-			if safePath != s.FilePath {
-				// Never leak symbol names from secret-spelling paths.
-				qName = safePath
-			}
-			q.Seeds = append(q.Seeds, BlastSeedItem{
-				FilePath:      safePath,
-				QualifiedName: qName,
-				StartLine:     s.StartLine,
-				EndLine:       s.EndLine,
-				ChangedLines:  s.ChangedLines,
-				DeletionOnly:  s.DeletionOnly,
-			})
-		}
-	}
-	if len(q.Seeds) > 0 {
-		sort.Slice(q.Seeds, func(i, j int) bool {
-			if q.Seeds[i].ChangedLines != q.Seeds[j].ChangedLines {
-				return q.Seeds[i].ChangedLines > q.Seeds[j].ChangedLines
-			}
-			if q.Seeds[i].FilePath != q.Seeds[j].FilePath {
-				return q.Seeds[i].FilePath < q.Seeds[j].FilePath
-			}
-			return q.Seeds[i].QualifiedName < q.Seeds[j].QualifiedName
-		})
 	}
 
+	// Deduplicate affected tests by redacted path, keeping the shortest distance.
+	testDist := make(map[string]int, len(blast.Tests))
+	for _, t := range blast.Tests {
+		p := redactSecretPath(t.Path)
+		if prev, exists := testDist[p]; !exists || t.Distance < prev {
+			testDist[p] = t.Distance
+		}
+	}
+	testDetails := make([]BlastTestItem, 0, len(testDist))
+	for p, d := range testDist {
+		q.AffectedTests = append(q.AffectedTests, p)
+		testDetails = append(testDetails, BlastTestItem{Path: p, Distance: d})
+	}
+	sort.Strings(q.AffectedTests)
+	if len(q.AffectedTests) > MaxMarkdownRows {
+		q.AffectedTests = q.AffectedTests[:MaxMarkdownRows]
+	}
+	sort.Slice(testDetails, func(i, j int) bool {
+		if testDetails[i].Distance != testDetails[j].Distance {
+			return testDetails[i].Distance < testDetails[j].Distance
+		}
+		return testDetails[i].Path < testDetails[j].Path
+	})
+	if len(testDetails) > MaxBlastTests {
+		testDetails = testDetails[:MaxBlastTests]
+	}
+	if len(testDetails) > 0 {
+		q.AffectedTestDetails = testDetails
+	}
+
+	// Retain bounded, deterministically sorted impacted modules (with test_signal).
+	if len(blast.Modules) > 0 {
+		mods := make([]BlastModuleItem, 0, len(blast.Modules))
+		for _, m := range blast.Modules {
+			sig := m.TestSignal
+			if sig == "" {
+				sig = "unavailable"
+			}
+			mods = append(mods, BlastModuleItem{
+				Path:            redactSecretPath(m.Path),
+				Files:           m.Files,
+				Symbols:         m.Symbols,
+				NearestDistance: m.NearestDistance,
+				Changed:         m.Changed,
+				TestSignal:      sig,
+			})
+		}
+		sort.Slice(mods, func(i, j int) bool {
+			if mods[i].NearestDistance != mods[j].NearestDistance {
+				return mods[i].NearestDistance < mods[j].NearestDistance
+			}
+			if mods[i].Path != mods[j].Path {
+				return mods[i].Path < mods[j].Path
+			}
+			if mods[i].Symbols != mods[j].Symbols {
+				return mods[i].Symbols > mods[j].Symbols
+			}
+			if mods[i].Files != mods[j].Files {
+				return mods[i].Files > mods[j].Files
+			}
+			if mods[i].Changed != mods[j].Changed {
+				return mods[i].Changed
+			}
+			return mods[i].TestSignal < mods[j].TestSignal
+		})
+		q.ImpactedModulesCount = len(mods)
+		if len(mods) > MaxBlastModules {
+			mods = mods[:MaxBlastModules]
+		}
+		q.ImpactedModules = mods
+	}
+
+	// Retain bounded, deterministically sorted impacted files.
 	if len(blast.Files) > 0 {
-		q.Files = make([]BlastFileItem, 0, len(blast.Files))
+		files := make([]BlastFileItem, 0, len(blast.Files))
 		for _, f := range blast.Files {
-			q.Files = append(q.Files, BlastFileItem{
+			files = append(files, BlastFileItem{
 				Path:            redactSecretPath(f.Path),
 				Symbols:         f.Symbols,
 				NearestDistance: f.NearestDistance,
 				Changed:         f.Changed,
 			})
 		}
-		sort.Slice(q.Files, func(i, j int) bool {
-			if q.Files[i].NearestDistance != q.Files[j].NearestDistance {
-				return q.Files[i].NearestDistance < q.Files[j].NearestDistance
+		sort.Slice(files, func(i, j int) bool {
+			if files[i].NearestDistance != files[j].NearestDistance {
+				return files[i].NearestDistance < files[j].NearestDistance
 			}
-			return q.Files[i].Path < q.Files[j].Path
+			if files[i].Path != files[j].Path {
+				return files[i].Path < files[j].Path
+			}
+			if files[i].Symbols != files[j].Symbols {
+				return files[i].Symbols > files[j].Symbols
+			}
+			return files[i].Changed && !files[j].Changed
 		})
+		q.ImpactedFilesCount = len(files)
+		if len(files) > MaxBlastFiles {
+			files = files[:MaxBlastFiles]
+		}
+		q.ImpactedFiles = files
 	}
 
-	if len(blast.Modules) > 0 {
-		q.Modules = make([]BlastModuleItem, 0, len(blast.Modules))
-		for _, m := range blast.Modules {
-			modPath := m.Path
-			if modPath != "." {
-				modPath = redactSecretPath(modPath)
+	// Symbol details are opt-in only (--blast-detail=symbols).
+	if normDetail == BlastDetailSymbols {
+		if len(blast.Seeds) > 0 {
+			seeds := make([]BlastSeedItem, 0, len(blast.Seeds))
+			for _, s := range blast.Seeds {
+				fp := redactSecretPath(s.FilePath)
+				qn := s.QualifiedName
+				if policy.SecretPathSpelling(s.FilePath) {
+					qn = WithheldSecretSymbol
+				}
+				seeds = append(seeds, BlastSeedItem{
+					QualifiedName: qn,
+					FilePath:      fp,
+					StartLine:     s.StartLine,
+					EndLine:       s.EndLine,
+					ChangedLines:  s.ChangedLines,
+					DeletionOnly:  s.DeletionOnly,
+				})
 			}
-			q.Modules = append(q.Modules, BlastModuleItem{
-				Path:            modPath,
-				Files:           m.Files,
-				Symbols:         m.Symbols,
-				NearestDistance: m.NearestDistance,
-				Changed:         m.Changed,
-				TestSignal:      safeWord(m.TestSignal),
+			sort.Slice(seeds, func(i, j int) bool {
+				if seeds[i].ChangedLines != seeds[j].ChangedLines {
+					return seeds[i].ChangedLines > seeds[j].ChangedLines
+				}
+				if seeds[i].QualifiedName != seeds[j].QualifiedName {
+					return seeds[i].QualifiedName < seeds[j].QualifiedName
+				}
+				if seeds[i].FilePath != seeds[j].FilePath {
+					return seeds[i].FilePath < seeds[j].FilePath
+				}
+				return seeds[i].StartLine < seeds[j].StartLine
 			})
-		}
-		sort.Slice(q.Modules, func(i, j int) bool {
-			if q.Modules[i].NearestDistance != q.Modules[j].NearestDistance {
-				return q.Modules[i].NearestDistance < q.Modules[j].NearestDistance
+			if len(seeds) > MaxBlastSymbols {
+				seeds = seeds[:MaxBlastSymbols]
 			}
-			return q.Modules[i].Path < q.Modules[j].Path
-		})
-	}
+			q.Seeds = seeds
+		}
 
-	seenTests := make(map[string]struct{}, len(blast.Tests))
-	for _, t := range blast.Tests {
-		safePath := redactSecretPath(t.Path)
-		if _, dup := seenTests[safePath]; !dup {
-			seenTests[safePath] = struct{}{}
-			q.AffectedTests = append(q.AffectedTests, safePath)
+		if len(blast.Impacted) > 0 {
+			syms := make([]BlastImpactedSymbolItem, 0, len(blast.Impacted))
+			for _, im := range blast.Impacted {
+				fp := redactSecretPath(im.FilePath)
+				qn := im.QualifiedName
+				if policy.SecretPathSpelling(im.FilePath) {
+					qn = WithheldSecretSymbol
+				}
+				syms = append(syms, BlastImpactedSymbolItem{
+					QualifiedName: qn,
+					FilePath:      fp,
+					Distance:      im.Distance,
+				})
+			}
+			sort.Slice(syms, func(i, j int) bool {
+				if syms[i].Distance != syms[j].Distance {
+					return syms[i].Distance < syms[j].Distance
+				}
+				if syms[i].QualifiedName != syms[j].QualifiedName {
+					return syms[i].QualifiedName < syms[j].QualifiedName
+				}
+				return syms[i].FilePath < syms[j].FilePath
+			})
+			if len(syms) > MaxBlastSymbols {
+				syms = syms[:MaxBlastSymbols]
+			}
+			q.ImpactedSymbols = syms
 		}
 	}
-	sort.Strings(q.AffectedTests)
 
 	addCompletenessGap := func(code, path, msg string) {
 		if opts.AllowIncompleteBlast {
@@ -342,14 +449,15 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 	}
 
 	for _, u := range blast.Unattributed {
+		redactedPath := redactSecretPath(u.Path)
 		switch u.Reason {
 		case "outside_every_symbol":
-			addCompletenessGap(BlastNoticeOutsideEverySymbol, u.Path, "Changed lines lie outside any indexed symbol; impact is a lower bound.")
+			addCompletenessGap(BlastNoticeOutsideEverySymbol, redactedPath, "Changed lines lie outside any indexed symbol; impact is a lower bound.")
 		case "no_post_image_lines":
 			if u.Status == "deleted" {
 				q.Degraded = append(q.Degraded, DegradedItem{
 					Code:    BlastDegFileDeleted,
-					Path:    u.Path,
+					Path:    redactedPath,
 					Message: "Deleted file has no post-image lines; pre-image importers cannot be fully verified.",
 				})
 			} else if u.Status == "binary" {
@@ -357,46 +465,46 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 				// and is not a blast completeness gap.
 				q.Notices = append(q.Notices, NoticeItem{
 					Code:    BlastNoticeNoPostImageLines,
-					Path:    u.Path,
+					Path:    redactedPath,
 					Message: "Changed hunk has no post-image lines to map to a symbol.",
 				})
 			} else {
-				addCompletenessGap(BlastNoticeNoPostImageLines, u.Path, "Changed hunk has no post-image lines to map to a symbol.")
+				addCompletenessGap(BlastNoticeNoPostImageLines, redactedPath, "Changed hunk has no post-image lines to map to a symbol.")
 			}
 		case "file_renamed":
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegFileRenamed,
-				Path:    u.Path,
+				Path:    redactedPath,
 				Message: "File was renamed without content edits; pre-image importers cannot be verified.",
 			})
 		case "file_not_indexed":
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegFileNotIndexed,
-				Path:    u.Path,
+				Path:    redactedPath,
 				Message: "Changed file is not indexed by DevMap.",
 			})
 		case "basis_mismatch":
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegBasisMismatch,
-				Path:    u.Path,
+				Path:    redactedPath,
 				Message: "DevMap index basis does not match file revision.",
 			})
 		case "content_unavailable":
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegContentUnavailable,
-				Path:    u.Path,
+				Path:    redactedPath,
 				Message: "DevMap could not read file content for blast analysis.",
 			})
 		case "beyond_end_of_file":
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegBeyondEndOfFile,
-				Path:    u.Path,
+				Path:    redactedPath,
 				Message: "Changed range falls beyond indexed file length.",
 			})
 		default:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegUnknownUnattrib,
-				Path:    u.Path,
+				Path:    redactedPath,
 				Message: "Changed range has an unrecognized DevMap unattributed reason.",
 			})
 		}

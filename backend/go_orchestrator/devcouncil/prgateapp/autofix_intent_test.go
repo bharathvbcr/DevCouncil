@@ -1,0 +1,277 @@
+package prgateapp
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+)
+
+func TestFailingCheckRunAttachesAutoFixIntentAndNotifiesRelay(t *testing.T) {
+	var mu sync.Mutex
+	var received []AutoFixIntent
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != DefaultAutoFixNotifyPath {
+			t.Errorf("unexpected notify path: %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		ts := r.Header.Get(HeaderAppTimestamp)
+		sig := r.Header.Get(HeaderAppSignature)
+		if !VerifyAppServiceSignature(testAppSecret, r.Method, r.URL.Path, ts, raw, sig) {
+			t.Errorf("invalid relay notifier HMAC signature")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var intent AutoFixIntent
+		if err := json.Unmarshal(raw, &intent); err != nil {
+			t.Errorf("decode intent: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		received = append(received, intent)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer relaySrv.Close()
+
+	ev := PullRequestEvent{
+		Action: "synchronize",
+		Number: 42,
+		PullRequest: PullRequestBody{
+			Number: 42,
+			State:  "open",
+			Base:   GitCommitRef{SHA: testBaseSHA, Ref: "main"},
+			Head: GitCommitRef{
+				SHA: testHeadSHA,
+				Ref: "feat/fix-billing",
+				Repo: &RepositoryBody{
+					ID:       42,
+					FullName: "acme/widget",
+				},
+			},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner:      AccountOwner{ID: 1001, Login: "acme"},
+		},
+		Installation: InstallationRef{ID: 99},
+	}
+	body, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := ComputeWebhookSignature(testSecret, body)
+
+	rep := passingReport()
+	rep.Outcome = prgate.OutcomeFailure
+	rep.Summary.BlockingFindings = 1
+	rep.Findings = []prgate.FindingItem{
+		{
+			ID:       "f1",
+			GapType:  "stub_or_placeholder",
+			Severity: "high",
+			Blocking: true,
+			Path:     "pkg/billing/calc.go",
+			Line:     27,
+			Message:  "Unimplemented stub detected",
+		},
+	}
+
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        &fakeRunner{report: rep},
+		Notifier: &HTTPRelayNotifier{
+			BaseURL:      relaySrv.URL,
+			ServiceToken: testAppSecret,
+		},
+	})
+	defer srv.Shutdown(context.Background())
+
+	rec := postWebhook(srv.Handler(), body, sig, "delivery-autofix-fail", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	waitIdle(t, srv)
+
+	finals := gh.finalCheckRuns()
+	if len(finals) != 1 {
+		t.Fatalf("expected 1 final check run, got %d", len(finals))
+	}
+	cr := finals[0]
+	if cr.Conclusion != "failure" {
+		t.Fatalf("expected failure conclusion, got %q", cr.Conclusion)
+	}
+	intent, found, err := ParseAutoFixIntentBlock(cr.Output.Summary)
+	if err != nil {
+		t.Fatalf("ParseAutoFixIntentBlock error: %v", err)
+	}
+	if !found {
+		t.Fatalf("expected structured autofix intent block in failing check run summary: %q", cr.Output.Summary)
+	}
+	if intent.Schema != AutoFixIntentSchema {
+		t.Fatalf("schema = %q, want %q", intent.Schema, AutoFixIntentSchema)
+	}
+	if intent.Owner != "acme" || intent.Repo != "widget" || intent.PullNumber != 42 {
+		t.Fatalf("unexpected repo/pr identity: %+v", intent)
+	}
+	if intent.HeadSHA != testHeadSHA || intent.HeadRef != "feat/fix-billing" {
+		t.Fatalf("unexpected head ref/sha: %+v", intent)
+	}
+	if intent.IsCrossRepository {
+		t.Fatalf("same-repo PR must have is_cross_repository=false")
+	}
+	if intent.BlockingFindings != 1 || len(intent.Findings) != 1 || intent.Findings[0].Path != "pkg/billing/calc.go" {
+		t.Fatalf("unexpected findings in intent: %+v", intent)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 {
+		t.Fatalf("expected 1 relay notification, got %d", len(received))
+	}
+	if received[0].HeadSHA != testHeadSHA || received[0].HeadRef != "feat/fix-billing" {
+		t.Fatalf("unexpected notified intent: %+v", received[0])
+	}
+}
+
+func TestPassingCheckRunOmitsAutoFixIntentAndSkipsRelayNotification(t *testing.T) {
+	called := false
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer relaySrv.Close()
+
+	body := makePRPayload(t, false, "public")
+	sig := ComputeWebhookSignature(testSecret, body)
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        &fakeRunner{report: passingReport()},
+		Notifier: &HTTPRelayNotifier{
+			BaseURL:      relaySrv.URL,
+			ServiceToken: testAppSecret,
+		},
+	})
+	defer srv.Shutdown(context.Background())
+
+	rec := postWebhook(srv.Handler(), body, sig, "delivery-autofix-pass", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	cr := gh.finalCheckRuns()[0]
+	if cr.Conclusion != "success" {
+		t.Fatalf("expected success, got %q", cr.Conclusion)
+	}
+	if _, found, err := ParseAutoFixIntentBlock(cr.Output.Summary); err != nil || found {
+		t.Fatalf("passing check run must not emit autofix intent (found=%v err=%v)", found, err)
+	}
+	if called {
+		t.Fatalf("passing check run must not notify relay")
+	}
+}
+
+func TestCreateInstallationTokenRemainsStrictlyReadOnlyContents(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotPerms map[string]string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Permissions map[string]string `json:"permissions"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode token request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		gotPerms = body.Permissions
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"ghs_readonly_test"}`))
+	}))
+	defer ghSrv.Close()
+
+	client := &HTTPGitHubClient{
+		AppID:      "12345",
+		PrivateKey: key,
+		APIBase:    ghSrv.URL,
+	}
+	tok, err := client.CreateInstallationToken(context.Background(), 99, "widget")
+	if err != nil {
+		t.Fatalf("CreateInstallationToken: %v", err)
+	}
+	if tok != "ghs_readonly_test" {
+		t.Fatalf("unexpected token: %q", tok)
+	}
+	if gotPerms["contents"] != "read" {
+		t.Fatalf("contents permission = %q, must stay strictly \"read\"", gotPerms["contents"])
+	}
+	if gotPerms["checks"] != "write" {
+		t.Fatalf("checks permission = %q, want \"write\"", gotPerms["checks"])
+	}
+	// #356 (Stage 2 review) added pull_requests: write to the read-only
+	// installation token so review comments can be posted; contents stays read.
+	if gotPerms["pull_requests"] != "write" {
+		t.Fatalf("pull_requests permission = %q, want \"write\"", gotPerms["pull_requests"])
+	}
+	if len(gotPerms) != 3 {
+		t.Fatalf("unexpected extra permissions requested: %+v", gotPerms)
+	}
+}
+
+func TestForkPRMarksCrossRepositoryInIntent(t *testing.T) {
+	ev := PullRequestEvent{
+		Number: 17,
+		PullRequest: PullRequestBody{
+			Number: 17,
+			Base:   GitCommitRef{SHA: testBaseSHA, Ref: "main"},
+			Head: GitCommitRef{
+				SHA: testHeadSHA,
+				Ref: "patch-1",
+				Repo: &RepositoryBody{
+					ID:       9999,
+					FullName: "outsider/widget",
+				},
+			},
+		},
+		Repository: RepositoryBody{
+			ID:       42,
+			Name:     "widget",
+			FullName: "acme/widget",
+		},
+	}
+	if !ev.IsCrossRepository() {
+		t.Fatal("expected fork PR to report IsCrossRepository() == true")
+	}
+	intent := BuildAutoFixIntent(prGateJob{event: ev, owner: "acme", repoName: "widget"}, CheckRunRequest{Conclusion: "failure"}, nil, time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC))
+	if !intent.IsCrossRepository {
+		t.Fatal("expected intent.IsCrossRepository == true for fork PR")
+	}
+	summary := AppendAutoFixIntentSummary("PR Gate failed", intent)
+	if !strings.Contains(summary, AutoFixIntentSchema) {
+		t.Fatalf("summary missing schema marker: %q", summary)
+	}
+}

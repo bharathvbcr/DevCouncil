@@ -287,7 +287,7 @@ func TestEnrichGraphWarmSessionPathsModeAndPrivacy(t *testing.T) {
 	if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass {
 		t.Fatalf("enrichment notices must not degrade verdict: outcome=%s exit=%d degraded=%+v", rep.Outcome, rep.ExitCode, rep.Degraded)
 	}
-	if rep.Blast.ChangedLinesTotal != 210 || rep.Blast.DeletionOnlySeeds != 1 || len(rep.Blast.Modules) != 2 || len(rep.Blast.Files) != 2 {
+	if rep.Blast.ChangedLinesTotal != 210 || rep.Blast.DeletionOnlySeeds != 1 || len(rep.Blast.ImpactedModules) != 2 || len(rep.Blast.ImpactedFiles) != 2 {
 		t.Fatalf("unexpected BlastQualification: %+v", rep.Blast)
 	}
 	if len(rep.Blast.Seeds) != 0 {
@@ -320,7 +320,9 @@ func TestEnrichGraphWarmSessionPathsModeAndPrivacy(t *testing.T) {
 		StickyMarker + "\n",
 		"<details>",
 		"Call-Graph &amp; Blast-Radius Diff",
-		"#### Module Blast Radius",
+		// Module and test rollups are rendered once, by the blast summary
+		// (the go-lane #338 tables), not again inside the graph section.
+		"##### Impacted Modules",
 		"`stale`",
 		"#### Affected Test Files",
 		"`pkg/a_test.go`",

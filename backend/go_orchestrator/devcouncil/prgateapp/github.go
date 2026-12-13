@@ -64,12 +64,39 @@ type CheckRunResponse struct {
 	HTMLURL string `json:"html_url,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange and Checks API publishing
-// so unit tests can inject a mock or `httptest` server.
+// PullRequestReviewComment is one inline review comment posted on a PR diff.
+type PullRequestReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Side string `json:"side,omitempty"` // RIGHT | LEFT
+	Body string `json:"body"`
+}
+
+// PullRequestReviewRequest is the payload sent to
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+// Event is forced to "COMMENT" — autonomous approval or merging is prohibited.
+type PullRequestReviewRequest struct {
+	CommitID string                     `json:"commit_id,omitempty"`
+	Body     string                     `json:"body,omitempty"`
+	Event    string                     `json:"event"` // always "COMMENT"
+	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+}
+
+// PullRequestReviewResponse holds the GitHub Pull Request Review response fields.
+type PullRequestReviewResponse struct {
+	ID      int64  `json:"id"`
+	HTMLURL string `json:"html_url,omitempty"`
+}
+
+// GitHubClient abstracts GitHub App token exchange, Checks API publishing,
+// inline pull request reviews, and separate short-lived write tokens for
+// opt-in verified auto-fix commits.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
+	CreateWriteInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
+	CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -160,8 +187,25 @@ func (c *HTTPGitHubClient) now() time.Time {
 }
 
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
-// installation access token (`contents: read`, `checks: write`).
+// installation access token (`contents: read`, `checks: write`, `pull_requests: write`).
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	return c.createScopedInstallationToken(ctx, installationID, repoName, map[string]string{
+		"contents":      "read",
+		"checks":        "write",
+		"pull_requests": "write",
+	})
+}
+
+// CreateWriteInstallationToken exchanges an RS256 App JWT for a separate
+// short-lived repository-scoped installation token with `contents: write` used
+// exclusively to push verified opt-in auto-fix commits to non-fork branches.
+func (c *HTTPGitHubClient) CreateWriteInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	return c.createScopedInstallationToken(ctx, installationID, repoName, map[string]string{
+		"contents": "write",
+	})
+}
+
+func (c *HTTPGitHubClient) createScopedInstallationToken(ctx context.Context, installationID int64, repoName string, perms map[string]string) (string, error) {
 	if installationID <= 0 {
 		return "", fmt.Errorf("invalid GitHub installation ID: %d", installationID)
 	}
@@ -170,10 +214,7 @@ func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installa
 		return "", err
 	}
 	reqBody := map[string]any{
-		"permissions": map[string]string{
-			"contents": "read",
-			"checks":   "write",
-		},
+		"permissions": perms,
 	}
 	if strings.TrimSpace(repoName) != "" {
 		reqBody["repositories"] = []string{strings.TrimSpace(repoName)}
@@ -270,6 +311,55 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 	var out CheckRunResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("decode check run response: %w", err)
+	}
+	return &out, nil
+}
+
+// CreatePullRequestReview posts scrubbed inline review comments on a pull
+// request. Event is strictly forced to "COMMENT" (never approves or merges).
+func (c *HTTPGitHubClient) CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, review PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	// Hard guardrail: never approve or merge autonomously.
+	review.Event = "COMMENT"
+	payload, err := json.Marshal(review)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("POST pull request review: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read pull request review response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github POST pull request review failed (HTTP %d)", resp.StatusCode)
+	}
+	var out PullRequestReviewResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode pull request review response: %w", err)
 	}
 	return &out, nil
 }

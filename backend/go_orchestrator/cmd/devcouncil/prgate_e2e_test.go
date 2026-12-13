@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -84,6 +85,15 @@ case "$1" in
     printf '%s\n' '` + blastJSON + `'
     exit 0
     ;;
+  preview)
+    cat >/dev/null
+    echo '{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
+    exit 0
+    ;;
+  shape-check)
+    echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
+    exit 0
+    ;;
   *)
     echo "unexpected devmap args: $*" >&2
     exit 1
@@ -115,6 +125,24 @@ const (
 	e2eSecretDCVerify = `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"app.go","line":2,"evidence":"key = [REDACTED]","message":"credential detected"},{"gate":"stub_detection","severity":"blocking","strength":"derived","path":"app.go","line":3,"evidence":"todo!()","message":"stub detected"}],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
 )
 
+func writeTestAttestationForPRGate(t *testing.T, dir, headSHA string, targets []verify.TestTargetAttestation) string {
+	t.Helper()
+	att := &verify.TestAttestation{
+		SchemaVersion: verify.TestAttestationSchemaVersion,
+		HeadSHA:       headSHA,
+		Targets:       targets,
+	}
+	raw, err := att.Encode()
+	if err != nil {
+		t.Fatalf("encode attestation: %v", err)
+	}
+	p := filepath.Join(dir, "attestation.json")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestPRGateE2EPassAndOutputs(t *testing.T) {
 	repo, git := setupPRGateRepo(t)
 	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
@@ -130,6 +158,10 @@ func TestPRGateE2EPassAndOutputs(t *testing.T) {
 	devmapBin := makeFakeDevmapForPRGate(t, base, head)
 	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
 	outDir := t.TempDir()
+	logSHA, _, _ := verify.HashTestLogs("PASS", "")
+	attPath := writeTestAttestationForPRGate(t, outDir, head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
 	jsonPath := filepath.Join(outDir, "pr-gate.json")
 	mdPath := filepath.Join(outDir, "pr-gate.md")
 	sarifPath := filepath.Join(outDir, "pr-gate.sarif")
@@ -144,6 +176,7 @@ func TestPRGateE2EPassAndOutputs(t *testing.T) {
 		"--mode", "enforce",
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--format", "json",
 		"--json-out", jsonPath,
 		"--markdown-out", mdPath,
@@ -693,6 +726,10 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 
 	devmapBin := makeFakeDevmapForPRGate(t, base, head)
 	covDir := t.TempDir()
+	logSHA, _, _ := verify.HashTestLogs("PASS", "")
+	attPath := writeTestAttestationForPRGate(t, covDir, head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
 
 	// 1. Omitted --coverage -> coverage.measured=false, status="not measured".
 	stdoutNoCov, restoreOut0 := swapStdout(t)
@@ -704,6 +741,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--head", head,
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--format", "json",
 	})
 	restoreErr0()
@@ -738,6 +776,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--head", head,
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--coverage", coveredProf,
 		"--format", "json",
 		"--markdown-out", mdCovPath,
@@ -779,6 +818,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 		"--head", head,
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--coverage", uncoveredProf,
 		"--format", "json",
 	})
@@ -1427,5 +1467,475 @@ func TestPRGateE2EResolvePRAndPostSubcommands(t *testing.T) {
 	}
 	if len(statusStates) != 2 || statusStates[1] != "error" {
 		t.Fatalf("expected fail-closed error status, got %v", statusStates)
+	}
+}
+
+func makeCustomFakeDevmapForPRGate(t *testing.T, baseSHA, headSHA, previewBody, shapeCheckBody string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	binDir := t.TempDir()
+	bin := filepath.Join(binDir, "devmap")
+	blastJSON := `{"change":"` + baseSHA + `..` + headSHA + `","complete":true,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[{"distance":1,"path":"app_test.go"}],"unattributed":[],"unavailable":[]}`
+	script := `#!/bin/sh
+if [ "$1" = "--json" ]; then
+  shift
+fi
+case "$1" in
+  manifest)
+    echo "Usage: devmap manifest --graph-output PATH"
+    exit 0
+    ;;
+  build)
+    echo '{"nodes":2,"edges":1}'
+    exit 0
+    ;;
+  status)
+    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
+    exit 0
+    ;;
+  blast)
+    printf '%s\n' '` + blastJSON + `'
+    exit 0
+    ;;
+  preview)
+    ` + previewBody + `
+    ;;
+  shape-check)
+    ` + shapeCheckBody + `
+    ;;
+  *)
+    echo "unexpected devmap args: $*" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestPRGateE2EBreakingChangesAndDegradedPreview(t *testing.T) {
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc RemovedFn() {}\nfunc Run(a int) int { return a }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run(a int, b int) int { return a + b }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+
+	// 1. Removed symbol (reported as Added when preview compares head-on-disk vs base-on-stdin),
+	//    changed signature with active callers, and API shape mismatch -> exit 1 with all 3 blocking findings.
+	breakingDevmap := makeCustomFakeDevmapForPRGate(t, base, head,
+		`cat >/dev/null
+printf '%s\n' '{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"RemovedFn","qualified_name":"app.go::RemovedFn","kind":"function","change":"Added"},{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"SignatureChanged"}],"broken_callers":{"items":[{"target_symbol":"app.go::Run","caller_file":"caller.go","caller_symbol":"caller.go::Main","confidence":0.95}],"shown":1,"hidden":0,"total":1,"truncated":false}}'
+exit 0`,
+		`printf '%s\n' '{"checks":[{"route":"/api/items","verb":"GET","route_id":"GET /api/items","missing_in_handler":["price"],"mismatch":true,"verdict":"mismatch","consumer_count":1}],"mismatch_count":1,"mismatches":[{"route":"/api/items","verb":"GET","route_id":"GET /api/items","missing_in_handler":["price"],"mismatch":true,"verdict":"mismatch","consumer_count":1}],"scan":{"complete":true}}'
+exit 0`,
+	)
+
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", breakingDevmap,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+	})
+	restoreErr()
+	restoreOut()
+
+	if code != prgate.ExitFail {
+		t.Fatalf("breaking changes exit=%d want 1\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
+	}
+	var rep prgate.Report
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal json: %v\n%s", err, stdout.String())
+	}
+	if rep.Summary.BlockingFindings != 3 {
+		t.Fatalf("blocking_findings=%d want 3: %+v", rep.Summary.BlockingFindings, rep.Findings)
+	}
+	gotGapTypes := map[string]bool{}
+	for _, f := range rep.Findings {
+		gotGapTypes[f.GapType] = true
+	}
+	for _, want := range []string{"breaking_symbol_removed", "breaking_signature_changed", "api_shape_mismatch"} {
+		if !gotGapTypes[want] {
+			t.Errorf("missing expected gap_type %q in %+v", want, rep.Findings)
+		}
+	}
+
+	// 2. Preview parse failure -> degraded exit 2.
+	parseFailDevmap := makeCustomFakeDevmapForPRGate(t, base, head,
+		`cat >/dev/null
+printf '%s\n' '{"file_path":"app.go","parse_status":"Failed","delta_available":false,"file_is_indexed":true,"compared_against":"disk","symbols":[],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
+exit 0`,
+		`printf '%s\n' '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
+exit 0`,
+	)
+	stdout2, restoreOut2 := swapStdout(t)
+	_, restoreErr2 := swapStderr(t)
+	code2 := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", parseFailDevmap,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+	})
+	restoreErr2()
+	restoreOut2()
+	if code2 != prgate.ExitError {
+		t.Fatalf("preview parse failure exit=%d want 2\nstdout=%s", code2, stdout2.String())
+	}
+
+	// 3. Preview timeout -> degraded exit 2.
+	timeoutDevmap := makeCustomFakeDevmapForPRGate(t, base, head,
+		`sleep 5; exit 0`,
+		`printf '%s\n' '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
+exit 0`,
+	)
+	stdout3, restoreOut3 := swapStdout(t)
+	_, restoreErr3 := swapStderr(t)
+	code3 := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", timeoutDevmap,
+		"--dcverify", dcverifyBin,
+		"--timeout", "400ms",
+		"--format", "json",
+	})
+	restoreErr3()
+	restoreOut3()
+	if code3 != prgate.ExitError {
+		t.Fatalf("preview timeout exit=%d want 2\nstdout=%s", code3, stdout3.String())
+	}
+}
+
+func TestPRGateE2ETestAttestationFlag(t *testing.T) {
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	devmapBin := makeFakeDevmapForPRGate(t, base, head)
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+	logSHA, _, _ := verify.HashTestLogs("output", "")
+
+	run := func(extraArgs ...string) (int, prgate.Report) {
+		t.Helper()
+		args := []string{
+			"pr-gate",
+			"--repo", repo,
+			"--base", base,
+			"--head", head,
+			"--mode", "enforce",
+			"--devmap", devmapBin,
+			"--dcverify", dcverifyBin,
+			"--format", "json",
+		}
+		args = append(args, extraArgs...)
+		stdout, restoreOut := swapStdout(t)
+		_, restoreErr := swapStderr(t)
+		code := dispatch(args)
+		restoreErr()
+		restoreOut()
+		var rep prgate.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("json unmarshal (exit=%d): %v\n%s", code, err, stdout.String())
+		}
+		return code, rep
+	}
+
+	// 1. Missing --test-attestation when AffectedTests is non-empty -> exit 2.
+	if code, rep := run(); code != prgate.ExitError || rep.ErrorCode != "attestation_missing" {
+		t.Fatalf("missing attestation: exit=%d rep=%+v", code, rep)
+	}
+
+	// 2. Stale attestation bound to base instead of head -> exit 2.
+	stalePath := writeTestAttestationForPRGate(t, t.TempDir(), base, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
+	if code, rep := run("--test-attestation", stalePath); code != prgate.ExitError || rep.ErrorCode != "attestation_head_mismatch" {
+		t.Fatalf("stale attestation: exit=%d rep=%+v", code, rep)
+	}
+
+	// 3. Malformed attestation file -> exit 2.
+	badPath := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{not valid json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, rep := run("--test-attestation", badPath); code != prgate.ExitError || rep.ErrorCode != "attestation_invalid" {
+		t.Fatalf("malformed attestation: exit=%d rep=%+v", code, rep)
+	}
+
+	// 4. Failing affected test -> exit 1 (OutcomeFailure).
+	failPath := writeTestAttestationForPRGate(t, t.TempDir(), head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetFailed, ExitCode: 1, LogSHA256: logSHA},
+	})
+	if code, rep := run("--test-attestation", failPath); code != prgate.ExitFail || rep.Outcome != prgate.OutcomeFailure {
+		t.Fatalf("failing attestation: exit=%d rep=%+v", code, rep)
+	}
+}
+
+func TestPRGateE2EBlastDetailFlag(t *testing.T) {
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	devmapBin := makeFakeDevmapForPRGate(t, base, head)
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+	outDir := t.TempDir()
+	mdSymbolsPath := filepath.Join(outDir, "pr-gate-symbols.md")
+	// Since #286 an enforce run whose blast names affected tests needs a
+	// passing attestation bound to head.
+	logSHA, _, _ := verify.HashTestLogs("output", "")
+	attPath := writeTestAttestationForPRGate(t, t.TempDir(), head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
+
+	// 1. --blast-detail=symbols includes escaped seed symbols in Markdown.
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--blast-detail", "symbols",
+		"--devmap", devmapBin,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+		"--markdown-out", mdSymbolsPath,
+		"--test-attestation", attPath,
+	})
+	restoreErr()
+	restoreOut()
+	if code != prgate.ExitPass {
+		t.Fatalf("symbols mode exit=%d want 0\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
+	}
+	md := mustReadFile(t, mdSymbolsPath)
+	if !strings.Contains(md, "##### Changed Seed Symbols") || !strings.Contains(md, "`app.go\\x3a\\x3aRun`") {
+		t.Fatalf("symbols mode markdown missing seed symbol:\n%s", md)
+	}
+
+	// 2. Invalid --blast-detail returns ExitUsage (64).
+	_, restoreOut2 := swapStdout(t)
+	_, restoreErr2 := swapStderr(t)
+	badCode := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--blast-detail", "bogus",
+	})
+	restoreErr2()
+	restoreOut2()
+	if badCode != prgate.ExitUsage {
+		t.Fatalf("invalid --blast-detail exit=%d want %d", badCode, prgate.ExitUsage)
+	}
+}
+
+func makeFakeDevmapForFile(t *testing.T, baseSHA, headSHA, changedFile string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	binDir := t.TempDir()
+	bin := filepath.Join(binDir, "devmap")
+	blastJSON := `{"change":"` + baseSHA + `..` + headSHA + `","complete":true,"changed_files":[{"path":"` + changedFile + `","status":{"kind":"modified"}}],"seeds":[{"file_path":"` + changedFile + `","qualified_name":"` + changedFile + `::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]}`
+	script := `#!/bin/sh
+if [ "$1" = "--json" ]; then
+  shift
+fi
+case "$1" in
+  manifest)
+    echo "Usage: devmap manifest --graph-output PATH"
+    exit 0
+    ;;
+  build)
+    echo '{"nodes":2,"edges":1}'
+    exit 0
+    ;;
+  status)
+    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
+    exit 0
+    ;;
+  blast)
+    printf '%s\n' '` + blastJSON + `'
+    exit 0
+    ;;
+  preview)
+    cat >/dev/null
+    echo '{"file_path":"` + changedFile + `","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
+    exit 0
+    ;;
+  shape-check)
+    echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
+    exit 0
+    ;;
+  *)
+    echo "unexpected devmap args: $*" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestPRGateE2EIncrementalRangeDiffAndFallback(t *testing.T) {
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 1 }\n")
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	git("checkout", "-b", "feature")
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 1: update a.go")
+	reviewed := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 2: update b.go")
+	head := git("rev-parse", "HEAD")
+
+	dcverifyB := makeFakeDCVerifyForPRGate(t, `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["b.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["b.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"b.go","added_lines":1,"substantive_lines":1}]}}`)
+
+	// 1. Fast-forward incremental path: only b.go is analyzed.
+	devmapInc := makeFakeDevmapForFile(t, reviewed, head, "b.go")
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--last-reviewed-sha", reviewed,
+		"--devmap", devmapInc,
+		"--dcverify", dcverifyB,
+		"--format", "json",
+	})
+	restoreErr()
+	restoreOut()
+	if code != prgate.ExitPass {
+		t.Fatalf("incremental exit=%d want 0\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
+	}
+	var incRep prgate.Report
+	if err := json.Unmarshal(stdout.Bytes(), &incRep); err != nil {
+		t.Fatalf("decode incremental report: %v", err)
+	}
+	if incRep.AnalysisMode != prgate.AnalysisModeIncremental || incRep.DiffBaseSHA != reviewed || incRep.Summary.ChangedFiles != 1 {
+		t.Fatalf("unexpected incremental report: %+v", incRep)
+	}
+
+	// 2. Force-push range-diff path: commit 1 unchanged (=), commit 2 rewritten (!).
+	git("checkout", "-b", "feature-rewritten", base)
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 1: update a.go")
+	rewrittenC1 := git("rev-parse", "HEAD")
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 9 }\n")
+	git("add", ".")
+	git("commit", "-m", "commit 2: update b.go")
+	rewrittenHead := git("rev-parse", "HEAD")
+
+	devmapRD := makeFakeDevmapForFile(t, rewrittenC1, rewrittenHead, "b.go")
+	stdoutRD, restoreOutRD := swapStdout(t)
+	stderrRD, restoreErrRD := swapStderr(t)
+	codeRD := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", rewrittenHead,
+		"--last-reviewed-sha", head,
+		"--devmap", devmapRD,
+		"--dcverify", dcverifyB,
+		"--format", "json",
+	})
+	restoreErrRD()
+	restoreOutRD()
+	if codeRD != prgate.ExitPass {
+		t.Fatalf("range-diff exit=%d want 0\nstderr=%s\nstdout=%s", codeRD, stderrRD.String(), stdoutRD.String())
+	}
+	var rdRep prgate.Report
+	if err := json.Unmarshal(stdoutRD.Bytes(), &rdRep); err != nil {
+		t.Fatalf("decode range-diff report: %v", err)
+	}
+	if rdRep.AnalysisMode != prgate.AnalysisModeRangeDiff || rdRep.DiffBaseSHA != rewrittenC1 || rdRep.Summary.ChangedFiles != 1 {
+		t.Fatalf("unexpected range-diff report: %+v", rdRep)
+	}
+
+	// 3. Unreachable --last-reviewed-sha falls back safely to full merge_base..head_sha.
+	git("checkout", "feature")
+	missingSHA := strings.Repeat("f", 40)
+	// Full diff touches both a.go and b.go; verify fallback metadata and diff_base_sha == base.
+	stdoutFB, restoreOutFB := swapStdout(t)
+	_, restoreErrFB := swapStderr(t)
+	_ = dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--last-reviewed-sha", missingSHA,
+		"--devmap", devmapInc,
+		"--dcverify", dcverifyB,
+		"--format", "json",
+	})
+	restoreErrFB()
+	restoreOutFB()
+	var fbRep prgate.Report
+	if err := json.Unmarshal(stdoutFB.Bytes(), &fbRep); err != nil {
+		t.Fatalf("decode fallback report: %v", err)
+	}
+	if fbRep.AnalysisMode != prgate.AnalysisModeFullFallback || fbRep.FallbackReason != prgate.FallbackLastReviewedUnreachable || fbRep.DiffBaseSHA != base || fbRep.Summary.ChangedFiles != 2 {
+		t.Fatalf("unexpected fallback report: %+v", fbRep)
+	}
+
+	// 4. Invalid --last-reviewed-sha exits with usage error (64).
+	_, restoreOutBad := swapStdout(t)
+	_, restoreErrBad := swapStderr(t)
+	codeBad := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--last-reviewed-sha", "--not-a-sha",
+	})
+	restoreErrBad()
+	restoreOutBad()
+	if codeBad != prgate.ExitUsage {
+		t.Fatalf("invalid --last-reviewed-sha exit=%d want %d", codeBad, prgate.ExitUsage)
 	}
 }

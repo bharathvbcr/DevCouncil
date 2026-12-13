@@ -306,8 +306,8 @@ GIT	git push origin --force-with-lease	deny
 GIT	git push -f origin feature	deny
 GIT	git push origin +HEAD:master	deny
 GIT	git push origin +refs/heads/x:refs/heads/y	deny
-GIT	git push origin main	warn
-GIT	git push origin HEAD:main	warn
-GIT	git push origin master:refs/heads/master	warn
-GIT	git push origin feature	allow
+GIT	git push origin main	deny
+GIT	git push origin HEAD:main	deny
+GIT	git push origin master:refs/heads/master	deny
+GIT	git push origin feature	deny
 GIT	GIT PUSH ORIGIN --FORCE	deny

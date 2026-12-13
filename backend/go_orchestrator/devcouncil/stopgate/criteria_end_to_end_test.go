@@ -39,22 +39,30 @@ func installSigner(t *testing.T, root, keyID string, priv ed25519.PrivateKey) {
 	}
 }
 
-func linkCriterion(t *testing.T, db, taskID, method string) {
+func linkCriterion(t *testing.T, db, taskID, method string, testTargets ...string) {
 	t.Helper()
-	linkCriterionProvedBy(t, db, taskID, method, "true")
+	linkCriterionProvedBy(t, db, taskID, method, "true", testTargets...)
 }
 
 // linkCriterionProvedBy is linkCriterion with the task's expected test named.
-func linkCriterionProvedBy(t *testing.T, db, taskID, method, expectedTest string) {
+func linkCriterionProvedBy(t *testing.T, db, taskID, method, expectedTest string, testTargets ...string) {
 	t.Helper()
 	testsupport.MergeTaskScope(t, db, taskID, map[string]any{
 		"requirement_ids":          []string{"REQ-1"},
 		"acceptance_criterion_ids": []string{"AC-1"},
 		"expected_tests":           []string{expectedTest},
 	})
+	targetsFragment := ""
+	if len(testTargets) > 0 {
+		quoted := make([]string, len(testTargets))
+		for i, target := range testTargets {
+			quoted[i] = `"` + target + `"`
+		}
+		targetsFragment = `,"test_targets":[` + strings.Join(quoted, ",") + `]`
+	}
 	sql := "INSERT INTO requirements (id,title,description,priority,source,acceptance_criteria_json) " +
 		"VALUES ('REQ-1','r','','high','user','[{\"id\":\"AC-1\",\"description\":\"d\"," +
-		"\"verification_method\":\"" + method + "\"}]');"
+		"\"verification_method\":\"" + method + "\"" + targetsFragment + "}]');"
 	if out, err := exec.Command(testsupport.Tool(t, "sqlite3"), db, sql).CombinedOutput(); err != nil {
 		t.Fatalf("criterion fixture: %v %s", err, out)
 	}
@@ -66,22 +74,30 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 		name        string
 		method      string
 		goSuite     bool
+		targets     []string
 		wantStatus  string
 		wantGapType string
+		wantMode    string
 	}{
-		{"manual", "manual", false, "blocked", "unsupported_verification_method"},
+		{"manual", "manual", false, nil, "blocked", "unsupported_verification_method", "coarse"},
 		// `true` exits 0 but is not a test runner: it cannot discharge a
 		// unit_test criterion.
-		{"unit_test", "unit_test", false, "blocked", "acceptance_criteria_unproven"},
-		// An attested runner that reports a passing package discharges it,
-		// and enforce mode names the proof as coarse rather than verifying.
-		{"unit_test_attested_runner", "unit_test", true, "degraded", "coarse_acceptance_proof"},
+		{"unit_test", "unit_test", false, nil, "blocked", "acceptance_criteria_unproven", "coarse"},
+		// An attested runner that reports a passing package is still only a
+		// coarse, task-level pass: with no mapped test_targets, enforce mode
+		// blocks the criterion instead of discharging it (#286 made enforce
+		// refuse unmapped automated criteria; before it this degraded).
+		{"unit_test_attested_runner", "unit_test", true, nil, "blocked", "acceptance_criteria_unproven", "coarse"},
+		// Unmapped unit_test blocks in enforce mode instead of silently passing via commandsPassed.
+		{"unit_test_unmapped", "unit_test", false, nil, "blocked", "acceptance_criteria_unproven", "coarse"},
+		// Mapped unit_test discharges via the attested target and sets mapped_attestation mode.
+		{"unit_test_mapped", "unit_test", false, []string{"true"}, "verified", "", "mapped_attestation"},
 		// A passing expected test is not a review: with none recorded, an
 		// llm_review criterion blocks.
-		{"llm_review", "llm_review", false, "blocked", "llm_review_unproven"},
+		{"llm_review", "llm_review", false, nil, "blocked", "llm_review_unproven", "coarse"},
 		// Not a method: the row cannot be read, which blocks rather than
 		// verifying a criterion nobody checked.
-		{"vibe_check", "vibe_check", false, "blocked", "acceptance_criteria_unproven"},
+		{"vibe_check", "vibe_check", false, nil, "blocked", "acceptance_criteria_unproven", "coarse"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -92,9 +108,9 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 				commitFile(t, root, "go.mod", "module example.invalid/app\n\ngo 1.21\n")
 				commitFile(t, root, "src/app_test.go",
 					"package app\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) {}\n")
-				linkCriterionProvedBy(t, client.DB, "TASK-AC", tc.method, "go test ./...")
+				linkCriterionProvedBy(t, client.DB, "TASK-AC", tc.method, "go test ./...", tc.targets...)
 			} else {
-				linkCriterion(t, client.DB, "TASK-AC", tc.method)
+				linkCriterion(t, client.DB, "TASK-AC", tc.method, tc.targets...)
 			}
 
 			out := stopgate.Run(context.Background(), stopgate.Input{
@@ -106,14 +122,19 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 			if out.MCP.Status != tc.wantStatus {
 				t.Errorf("status = %s, want %s; gaps=%+v", out.MCP.Status, tc.wantStatus, out.Gaps)
 			}
-			found := false
-			for _, g := range out.Gaps {
-				if g.GapType == tc.wantGapType {
-					found = true
-				}
+			if out.MCP.VerificationMode != tc.wantMode {
+				t.Errorf("verification_mode = %q, want %q", out.MCP.VerificationMode, tc.wantMode)
 			}
-			if !found {
-				t.Errorf("no %s gap: %+v", tc.wantGapType, out.Gaps)
+			if tc.wantGapType != "" {
+				found := false
+				for _, g := range out.Gaps {
+					if g.GapType == tc.wantGapType {
+						found = true
+					}
+				}
+				if !found {
+					t.Errorf("no %s gap: %+v", tc.wantGapType, out.Gaps)
+				}
 			}
 		})
 	}
