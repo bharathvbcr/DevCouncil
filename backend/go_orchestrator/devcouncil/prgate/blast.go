@@ -36,18 +36,37 @@ const (
 	BlastNoticeNoPostImageLines   = "blast_no_post_image_lines"
 )
 
+// BlastOptions controls optional policy overrides for QualifyBlastWithOptions.
+type BlastOptions struct {
+	// AllowIncompleteBlast downgrades the four blast completeness gaps
+	// (impact_incomplete, affected_tests_incomplete, outside_every_symbol,
+	// no_post_image_lines) from Degraded to Notices. Must only be set from
+	// trusted CLI/workflow configuration, never from the PR tree.
+	AllowIncompleteBlast bool
+}
+
 // QualifyBlast validates a DevMap blast result against headSHA and classifies
 // every completeness signal according to the fail-closed PR Gate contract:
 //
 //   - Decode/invocation failure, Head() != headSHA, invalid repository paths,
 //     or change_unattributed/unattributed list disagreement -> Error.
-//   - impact_incomplete, affected_tests_incomplete, owners_unavailable,
-//     outside_every_symbol, binary no_post_image_lines -> Notices only.
+//   - owners_unavailable -> Notices only (ownership data is not required).
+//   - binary no_post_image_lines -> Notices only (binaries carry no symbols).
+//   - impact_incomplete, affected_tests_incomplete, outside_every_symbol,
+//     other no_post_image_lines -> Degraded by default (Notices only when
+//     AllowIncompleteBlast is set via QualifyBlastWithOptions or
+//     QualifyBlastWithMapOptions).
 //   - file_not_indexed, file_renamed, deleted no_post_image_lines,
 //     basis_mismatch, content_unavailable, beyond_end_of_file, or any unknown
 //     unavailable/unattributed kind -> Degraded.
 func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQualification {
-	return QualifyBlastWithMap(blast, blastErr, headSHA, nil)
+	return QualifyBlastWithMapOptions(blast, blastErr, headSHA, nil, BlastOptions{})
+}
+
+// QualifyBlastWithOptions validates a DevMap blast result against headSHA using
+// the provided trusted BlastOptions and directory-based subsystem fallback.
+func QualifyBlastWithOptions(blast *devmap.Blast, blastErr error, headSHA string, opts BlastOptions) BlastQualification {
+	return QualifyBlastWithMapOptions(blast, blastErr, headSHA, nil, opts)
 }
 
 // QualifyBlastWithMap validates a DevMap blast result against headSHA, maps
@@ -55,6 +74,11 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 // and architectural layers (using m when available, or directory/layer fallback
 // otherwise), and classifies completeness signals fail-closed.
 func QualifyBlastWithMap(blast *devmap.Blast, blastErr error, headSHA string, m *repomap.Map) BlastQualification {
+	return QualifyBlastWithMapOptions(blast, blastErr, headSHA, m, BlastOptions{})
+}
+
+// QualifyBlastWithMapOptions is QualifyBlastWithMap with trusted BlastOptions.
+func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA string, m *repomap.Map, opts BlastOptions) BlastQualification {
 	q := BlastQualification{
 		AffectedTests: []string{},
 		Degraded:      []DegradedItem{},
@@ -136,6 +160,22 @@ func QualifyBlastWithMap(blast *devmap.Blast, blastErr error, headSHA string, m 
 	}
 	sort.Strings(q.AffectedTests)
 
+	addCompletenessGap := func(code, path, msg string) {
+		if opts.AllowIncompleteBlast {
+			q.Notices = append(q.Notices, NoticeItem{
+				Code:    code,
+				Path:    path,
+				Message: msg,
+			})
+			return
+		}
+		q.Degraded = append(q.Degraded, DegradedItem{
+			Code:    code,
+			Path:    path,
+			Message: msg,
+		})
+	}
+
 	for _, u := range blast.Unavailable {
 		switch u.Kind {
 		case "impact_incomplete":
@@ -143,15 +183,9 @@ func QualifyBlastWithMap(blast *devmap.Blast, blastErr error, headSHA string, m 
 			if u.Depth != nil && u.Reached != nil {
 				msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); impact counts are a lower bound.", *u.Depth, *u.Reached)
 			}
-			q.Notices = append(q.Notices, NoticeItem{
-				Code:    BlastNoticeImpactIncomplete,
-				Message: msg,
-			})
+			addCompletenessGap(BlastNoticeImpactIncomplete, "", msg)
 		case "affected_tests_incomplete":
-			q.Notices = append(q.Notices, NoticeItem{
-				Code:    BlastNoticeTestsIncomplete,
-				Message: "Affected-test walk stopped at limit; test list is a lower bound.",
-			})
+			addCompletenessGap(BlastNoticeTestsIncomplete, "", "Affected-test walk stopped at limit; test list is a lower bound.")
 		case "owners_unavailable":
 			q.Notices = append(q.Notices, NoticeItem{
 				Code:    BlastNoticeOwnersUnavailable,
@@ -175,11 +209,7 @@ func QualifyBlastWithMap(blast *devmap.Blast, blastErr error, headSHA string, m 
 	for _, u := range blast.Unattributed {
 		switch u.Reason {
 		case "outside_every_symbol":
-			q.Notices = append(q.Notices, NoticeItem{
-				Code:    BlastNoticeOutsideEverySymbol,
-				Path:    u.Path,
-				Message: "Changed lines lie outside any indexed symbol; impact is a lower bound.",
-			})
+			addCompletenessGap(BlastNoticeOutsideEverySymbol, u.Path, "Changed lines lie outside any indexed symbol; impact is a lower bound.")
 		case "no_post_image_lines":
 			if u.Status == "deleted" {
 				q.Degraded = append(q.Degraded, DegradedItem{
@@ -187,12 +217,16 @@ func QualifyBlastWithMap(blast *devmap.Blast, blastErr error, headSHA string, m 
 					Path:    u.Path,
 					Message: "Deleted file has no post-image lines; pre-image importers cannot be fully verified.",
 				})
-			} else {
+			} else if u.Status == "binary" {
+				// Binary files carry no symbols; a missing post-image is expected
+				// and is not a blast completeness gap.
 				q.Notices = append(q.Notices, NoticeItem{
 					Code:    BlastNoticeNoPostImageLines,
 					Path:    u.Path,
 					Message: "Changed hunk has no post-image lines to map to a symbol.",
 				})
+			} else {
+				addCompletenessGap(BlastNoticeNoPostImageLines, u.Path, "Changed hunk has no post-image lines to map to a symbol.")
 			}
 		case "file_renamed":
 			q.Degraded = append(q.Degraded, DegradedItem{

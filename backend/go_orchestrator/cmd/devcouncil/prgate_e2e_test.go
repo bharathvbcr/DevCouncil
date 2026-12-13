@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -70,6 +71,11 @@ case "$1" in
     ;;
   status)
     echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
+    exit 0
+    ;;
+  diff-check)
+    since="${2#--since=}"; h=$(git rev-parse HEAD)
+    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
     exit 0
     ;;
   blast)
@@ -385,6 +391,11 @@ case "$1" in
   manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
   build) echo '{"nodes":1,"edges":0}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":1,"edge_count":0,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
+  diff-check)
+    since="${2#--since=}"; h=$(git rev-parse HEAD)
+    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
+    exit 0
+    ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
   *) exit 1 ;;
 esac
@@ -512,6 +523,11 @@ case "$1" in
   manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
   build) echo '{"nodes":1,"edges":0}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":1,"edge_count":0,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
+  diff-check)
+    since="${2#--since=}"; h=$(git rev-parse HEAD)
+    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
+    exit 0
+    ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
   *) exit 1 ;;
 esac
@@ -870,6 +886,11 @@ case "$1" in
   manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
   build) echo '{"nodes":2,"edges":1}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
+  diff-check)
+    since="${2#--since=}"; h=$(git rev-parse HEAD)
+    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
+    exit 0
+    ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
   access)
     if [ "$2" = "--help" ]; then echo "Usage: devmap access <SYMBOL>"; exit 0; fi
@@ -913,6 +934,136 @@ esac
 	}
 	if !codes[prgate.AccessNoticeMutatingSeeds] || !codes[prgate.AccessNoticeUnrecordedSites] {
 		t.Fatalf("expected mutating and unrecorded notices, got %+v", repNew.Notices)
+	}
+}
+
+func TestPRGateE2EIncompleteBlastFailClosedAndWaiver(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	binDir := t.TempDir()
+	devmapBin := filepath.Join(binDir, "devmap")
+	incompleteBlastJSON := `{"change":"` + base + `..` + head + `","complete":false,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[],"impacted":[],"tests":[],"unattributed":[{"path":"app.go","reason":{"kind":"outside_every_symbol"}}],"unavailable":[{"kind":"impact_incomplete","depth":3,"reached":100},{"kind":"change_unattributed"}]}`
+	script := `#!/bin/sh
+if [ "$1" = "--json" ]; then
+  shift
+fi
+case "$1" in
+  manifest)
+    echo "Usage: devmap manifest --graph-output PATH"
+    exit 0
+    ;;
+  build)
+    echo '{"nodes":2,"edges":1}'
+    exit 0
+    ;;
+  status)
+    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
+    exit 0
+    ;;
+  diff-check)
+    since="${2#--since=}"; h=$(git rev-parse HEAD)
+    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
+    exit 0
+    ;;
+  blast)
+    printf '%s\n' '` + incompleteBlastJSON + `'
+    exit 0
+    ;;
+  *)
+    echo "unexpected devmap args: $*" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(devmapBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+
+	// 1. Default policy fails closed with exit 2.
+	stdout1, restoreOut1 := swapStdout(t)
+	_, restoreErr1 := swapStderr(t)
+	code1 := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", devmapBin,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+	})
+	restoreErr1()
+	restoreOut1()
+	if code1 != prgate.ExitError {
+		t.Fatalf("default incomplete blast exit=%d want 2\nstdout=%s", code1, stdout1.String())
+	}
+	var rep1 prgate.Report
+	if err := json.Unmarshal(stdout1.Bytes(), &rep1); err != nil {
+		t.Fatalf("unmarshal default report: %v", err)
+	}
+	if rep1.Outcome != prgate.OutcomeError || rep1.StatusState != "error" || rep1.AllowIncompleteBlast || len(rep1.Degraded) != 2 {
+		t.Fatalf("unexpected default incomplete blast report: %+v", rep1)
+	}
+
+	// 2. Trusted --allow-incomplete-blast downgrades completeness gaps to notices and exits 0.
+	outDir := t.TempDir()
+	mdPath := filepath.Join(outDir, "pr-gate.md")
+	sarifPath := filepath.Join(outDir, "pr-gate.sarif")
+	stdout2, restoreOut2 := swapStdout(t)
+	_, restoreErr2 := swapStderr(t)
+	code2 := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", devmapBin,
+		"--dcverify", dcverifyBin,
+		"--allow-incomplete-blast",
+		"--format", "json",
+		"--markdown-out", mdPath,
+		"--sarif-out", sarifPath,
+	})
+	restoreErr2()
+	restoreOut2()
+	if code2 != prgate.ExitPass {
+		t.Fatalf("waived incomplete blast exit=%d want 0\nstdout=%s", code2, stdout2.String())
+	}
+	var rep2 prgate.Report
+	if err := json.Unmarshal(stdout2.Bytes(), &rep2); err != nil {
+		t.Fatalf("unmarshal waived report: %v", err)
+	}
+	// The two waived blast completeness gaps become notices. The fake devmap
+	// also lacks access-provenance and structural queries, so the branch's
+	// advisory access_provenance_unavailable / structural_diagnostics_degraded
+	// notices are present too; count only the blast ones here.
+	waivedBlastNotices := 0
+	for _, n := range rep2.Notices {
+		if n.Code == prgate.BlastNoticeImpactIncomplete || n.Code == prgate.BlastNoticeOutsideEverySymbol {
+			waivedBlastNotices++
+		}
+	}
+	if rep2.Outcome != prgate.OutcomeSuccess || rep2.StatusState != "success" || !rep2.AllowIncompleteBlast || len(rep2.Degraded) != 0 || waivedBlastNotices != 2 {
+		t.Fatalf("unexpected waived incomplete blast report: %+v", rep2)
+	}
+	md := mustReadFile(t, mdPath)
+	if !strings.Contains(md, "| Blast complete | no |") || !strings.Contains(md, "| Notices | "+strconv.Itoa(len(rep2.Notices))+" |") || !strings.Contains(md, "--allow-incomplete-blast") {
+		t.Fatalf("waived markdown missing expected completeness/notice fields:\n%s", md)
+	}
+	sarif := mustReadFile(t, sarifPath)
+	if !strings.Contains(sarif, `"ruleId": "notice/blast_impact_incomplete"`) || !strings.Contains(sarif, `"level": "note"`) {
+		t.Fatalf("waived sarif missing note-level notice results:\n%s", sarif)
 	}
 }
 

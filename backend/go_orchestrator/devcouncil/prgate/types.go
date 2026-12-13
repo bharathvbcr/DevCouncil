@@ -72,6 +72,11 @@ type EvalInput struct {
 	AccessProvenance *AccessProvenanceSummary
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
+	// AllowIncompleteBlast is a trusted policy override (never read from the PR
+	// tree) that downgrades the four blast completeness gaps to Notices and
+	// allows OutcomeSuccess when blast.Complete is false and no other blocking
+	// or degraded checks exist.
+	AllowIncompleteBlast bool
 }
 
 // DiffCheckQualification summarizes the DevMap range breaking-change check.
@@ -153,8 +158,8 @@ type DegradedItem struct {
 	Message string `json:"message"`
 }
 
-// NoticeItem is one non-degrading informational notice (e.g. blast depth cap,
-// outside_every_symbol ranges, dependency manifests, or language N/A).
+// NoticeItem is one non-degrading informational notice (e.g. owners_unavailable,
+// waived blast completeness gaps, dependency manifests, or language N/A).
 type NoticeItem struct {
 	Code    string `json:"code"`
 	Path    string `json:"path,omitempty"`
@@ -186,29 +191,30 @@ type SummaryCounts struct {
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.
 type Report struct {
-	Schema            string                  `json:"schema"`
-	Outcome           string                  `json:"outcome"`
-	ExitCode          int                     `json:"exit_code"`
-	ShouldPost        bool                    `json:"should_post"`
-	StatusContext     string                  `json:"status_context"`
-	StatusState       string                  `json:"status_state,omitempty"`
-	StatusDescription string                  `json:"status_description,omitempty"`
-	Mode              string                  `json:"mode"`
-	BaseSHA           string                  `json:"base_sha,omitempty"`
-	HeadSHA           string                  `json:"head_sha,omitempty"`
-	MergeBaseSHA      string                  `json:"merge_base_sha,omitempty"`
-	ErrorCode         string                  `json:"error_code,omitempty"`
-	Summary           SummaryCounts           `json:"summary"`
-	GatesRun          []string                `json:"gates_run"`
-	Coverage          CoverageSummary         `json:"coverage"`
-	Blast             BlastQualification      `json:"blast"`
-	DiffCheck         *DiffCheckQualification `json:"diff_check,omitempty"`
-	Structural        *StructuralSummary      `json:"structural,omitempty"`
-	Findings          []FindingItem           `json:"findings"`
-	StubAllowed       []StubAllowedItem       `json:"stub_allowed"`
-	Degraded          []DegradedItem          `json:"degraded"`
-	Notices           []NoticeItem            `json:"notices"`
-	SensitivePaths    []string                `json:"sensitive_paths"`
-	DependencyPaths   []string                `json:"dependency_paths"`
-	UnscannedPaths    []string                `json:"unscanned_paths,omitempty"`
+	Schema               string                  `json:"schema"`
+	Outcome              string                  `json:"outcome"`
+	ExitCode             int                     `json:"exit_code"`
+	ShouldPost           bool                    `json:"should_post"`
+	StatusContext        string                  `json:"status_context"`
+	StatusState          string                  `json:"status_state,omitempty"`
+	StatusDescription    string                  `json:"status_description,omitempty"`
+	Mode                 string                  `json:"mode"`
+	AllowIncompleteBlast bool                    `json:"allow_incomplete_blast,omitempty"`
+	BaseSHA              string                  `json:"base_sha,omitempty"`
+	HeadSHA              string                  `json:"head_sha,omitempty"`
+	MergeBaseSHA         string                  `json:"merge_base_sha,omitempty"`
+	ErrorCode            string                  `json:"error_code,omitempty"`
+	Summary              SummaryCounts           `json:"summary"`
+	GatesRun             []string                `json:"gates_run"`
+	Coverage             CoverageSummary         `json:"coverage"`
+	Blast                BlastQualification      `json:"blast"`
+	DiffCheck            *DiffCheckQualification `json:"diff_check,omitempty"`
+	Structural           *StructuralSummary      `json:"structural,omitempty"`
+	Findings             []FindingItem           `json:"findings"`
+	StubAllowed          []StubAllowedItem       `json:"stub_allowed"`
+	Degraded             []DegradedItem          `json:"degraded"`
+	Notices              []NoticeItem            `json:"notices"`
+	SensitivePaths       []string                `json:"sensitive_paths"`
+	DependencyPaths      []string                `json:"dependency_paths"`
+	UnscannedPaths       []string                `json:"unscanned_paths,omitempty"`
 }

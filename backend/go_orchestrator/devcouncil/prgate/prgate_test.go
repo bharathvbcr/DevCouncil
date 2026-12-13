@@ -50,7 +50,9 @@ func cleanRange() verify.RangeResult {
 func TestQualifyBlastContractTable(t *testing.T) {
 	depth, reached := 3, 250
 
-	// 1. Notices only (NOT degraded): impact_incomplete, affected_tests_incomplete, owners_unavailable, outside_every_symbol.
+	// 1. Default fail-closed contract: impact_incomplete, affected_tests_incomplete,
+	// outside_every_symbol, and no_post_image_lines are Degraded; only owners_unavailable
+	// stays in Notices.
 	b := cleanBlast()
 	b.Complete = false
 	b.Unavailable = []devmap.BlastUnavailable{
@@ -61,16 +63,50 @@ func TestQualifyBlastContractTable(t *testing.T) {
 	}
 	b.Unattributed = []devmap.BlastUnattributed{
 		{Path: "pkg/const.go", Reason: "outside_every_symbol", NearestSymbol: "PRIVATE_CONST_SYMBOL"},
+		{Path: "pkg/deleted.go", Reason: "no_post_image_lines"},
 	}
 	q := QualifyBlast(b, nil, testHead)
-	if q.Error || len(q.Degraded) != 0 || len(q.Notices) != 4 {
-		t.Fatalf("notice-only blast: err=%t degraded=%+v notices=%+v", q.Error, q.Degraded, q.Notices)
+	if q.Error || q.Complete || len(q.Degraded) != 4 || len(q.Notices) != 1 {
+		t.Fatalf("default incomplete blast: err=%t complete=%t degraded=%+v notices=%+v", q.Error, q.Complete, q.Degraded, q.Notices)
 	}
-	// NearestSymbol must never appear in notices.
+	if q.Notices[0].Code != BlastNoticeOwnersUnavailable {
+		t.Fatalf("expected only owners_unavailable in notices, got %+v", q.Notices)
+	}
+	// NearestSymbol must never appear in degraded items or notices.
+	for _, d := range q.Degraded {
+		if strings.Contains(d.Message, "PRIVATE_CONST_SYMBOL") {
+			t.Fatalf("leaked NearestSymbol in degraded: %+v", d)
+		}
+	}
 	for _, n := range q.Notices {
 		if strings.Contains(n.Message, "PRIVATE_CONST_SYMBOL") {
 			t.Fatalf("leaked NearestSymbol in notice: %+v", n)
 		}
+	}
+
+	// 1b. With AllowIncompleteBlast=true, the four completeness gaps are downgraded
+	// to Notices while owners_unavailable remains a Notice.
+	qWaived := QualifyBlastWithOptions(b, nil, testHead, BlastOptions{AllowIncompleteBlast: true})
+	if qWaived.Error || qWaived.Complete || len(qWaived.Degraded) != 0 || len(qWaived.Notices) != 5 {
+		t.Fatalf("waived incomplete blast: err=%t complete=%t degraded=%+v notices=%+v", qWaived.Error, qWaived.Complete, qWaived.Degraded, qWaived.Notices)
+	}
+	for _, n := range qWaived.Notices {
+		if strings.Contains(n.Message, "PRIVATE_CONST_SYMBOL") {
+			t.Fatalf("leaked NearestSymbol in waived notice: %+v", n)
+		}
+	}
+
+	// 1c. Even with AllowIncompleteBlast=true, real degraded reasons stay Degraded.
+	bRealDeg := cleanBlast()
+	bRealDeg.Complete = false
+	bRealDeg.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
+	bRealDeg.Unattributed = []devmap.BlastUnattributed{
+		{Path: "pkg/const.go", Reason: "outside_every_symbol"},
+		{Path: "pkg/unindexed.go", Reason: "file_not_indexed"},
+	}
+	qRealDeg := QualifyBlastWithOptions(bRealDeg, nil, testHead, BlastOptions{AllowIncompleteBlast: true})
+	if qRealDeg.Error || len(qRealDeg.Degraded) != 1 || qRealDeg.Degraded[0].Code != BlastDegFileNotIndexed || len(qRealDeg.Notices) != 1 {
+		t.Fatalf("waived blast with file_not_indexed: err=%t degraded=%+v notices=%+v", qRealDeg.Error, qRealDeg.Degraded, qRealDeg.Notices)
 	}
 
 	// 2. Degraded unattributed reasons: file_not_indexed, basis_mismatch, content_unavailable, beyond_end_of_file, unknown.
@@ -230,6 +266,169 @@ func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 	})
 	if repFilesMismatch.Outcome != OutcomeError || repFilesMismatch.ExitCode != ExitError || repFilesMismatch.ErrorCode != "blast_changed_files_mismatch" {
 		t.Fatalf("blast changed files mismatch yielded %+v", repFilesMismatch)
+	}
+
+	// Incomplete blast with any of the four completeness signals fails closed by default.
+	incompleteCases := []struct {
+		name         string
+		unavailable  []devmap.BlastUnavailable
+		unattributed []devmap.BlastUnattributed
+		wantCode     string
+	}{
+		{
+			name:        "impact_incomplete",
+			unavailable: []devmap.BlastUnavailable{{Kind: "impact_incomplete"}},
+			wantCode:    BlastNoticeImpactIncomplete,
+		},
+		{
+			name:        "affected_tests_incomplete",
+			unavailable: []devmap.BlastUnavailable{{Kind: "affected_tests_incomplete"}},
+			wantCode:    BlastNoticeTestsIncomplete,
+		},
+		{
+			name:         "outside_every_symbol",
+			unavailable:  []devmap.BlastUnavailable{{Kind: "change_unattributed"}},
+			unattributed: []devmap.BlastUnattributed{{Path: "pkg/a.go", Reason: "outside_every_symbol"}},
+			wantCode:     BlastNoticeOutsideEverySymbol,
+		},
+		{
+			name:         "no_post_image_lines",
+			unavailable:  []devmap.BlastUnavailable{{Kind: "change_unattributed"}},
+			unattributed: []devmap.BlastUnattributed{{Path: "pkg/a.go", Reason: "no_post_image_lines"}},
+			wantCode:     BlastNoticeNoPostImageLines,
+		},
+	}
+	for _, tc := range incompleteCases {
+		t.Run("incomplete_default_"+tc.name, func(t *testing.T) {
+			b := cleanBlast()
+			b.Complete = false
+			b.Unavailable = tc.unavailable
+			b.Unattributed = tc.unattributed
+			r := Evaluate(EvalInput{
+				Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+				Range: cleanRange(), Blast: b,
+			})
+			if r.Outcome != OutcomeError || r.ExitCode != ExitError || r.StatusState != "error" || r.ErrorCode != "degraded" {
+				t.Fatalf("%s default report = %+v", tc.name, r)
+			}
+			if len(r.Degraded) != 1 || r.Degraded[0].Code != tc.wantCode {
+				t.Fatalf("%s degraded = %+v, want code %s", tc.name, r.Degraded, tc.wantCode)
+			}
+		})
+	}
+
+	// Incomplete blast with zero degraded items still fails closed unless AllowIncompleteBlast is true.
+	bIncompleteNoItems := cleanBlast()
+	bIncompleteNoItems.Complete = false
+	repIncompleteNoItems := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bIncompleteNoItems,
+	})
+	if repIncompleteNoItems.Outcome != OutcomeError || repIncompleteNoItems.ExitCode != ExitError || repIncompleteNoItems.StatusState != "error" || repIncompleteNoItems.ErrorCode != "blast_incomplete" {
+		t.Fatalf("incomplete blast with zero degraded items yielded %+v", repIncompleteNoItems)
+	}
+
+	// owners_unavailable alone with blast.Complete == true still passes (exit 0).
+	bOwnersOnly := cleanBlast()
+	bOwnersOnly.Complete = true
+	bOwnersOnly.Unavailable = []devmap.BlastUnavailable{{Kind: "owners_unavailable"}}
+	repOwnersOnly := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bOwnersOnly,
+	})
+	if repOwnersOnly.Outcome != OutcomeSuccess || repOwnersOnly.ExitCode != ExitPass || repOwnersOnly.StatusState != "success" {
+		t.Fatalf("owners_unavailable with complete blast yielded %+v", repOwnersOnly)
+	}
+	if len(repOwnersOnly.Notices) != 1 || repOwnersOnly.Notices[0].Code != BlastNoticeOwnersUnavailable {
+		t.Fatalf("owners_unavailable notices = %+v", repOwnersOnly.Notices)
+	}
+
+	// Explicit AllowIncompleteBlast waiver downgrades the four completeness signals to Notices,
+	// records the waiver in Report, returns OutcomeSuccess, and surfaces completeness + notices in Markdown and SARIF.
+	bWaived := cleanBlast()
+	bWaived.Complete = false
+	bWaived.Unavailable = []devmap.BlastUnavailable{
+		{Kind: "impact_incomplete"},
+		{Kind: "affected_tests_incomplete"},
+		{Kind: "change_unattributed"},
+	}
+	bWaived.Unattributed = []devmap.BlastUnattributed{
+		{Path: "pkg/a.go", Reason: "outside_every_symbol"},
+		{Path: "pkg/deleted.go", Reason: "no_post_image_lines"},
+	}
+	repWaived := Evaluate(EvalInput{
+		Mode: "enforce", AllowIncompleteBlast: true, BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bWaived,
+	})
+	if repWaived.Outcome != OutcomeSuccess || repWaived.ExitCode != ExitPass || repWaived.StatusState != "success" {
+		t.Fatalf("waived incomplete blast report = %+v", repWaived)
+	}
+	if !repWaived.AllowIncompleteBlast || len(repWaived.Degraded) != 0 || len(repWaived.Notices) != 4 || repWaived.Summary.Notices != 4 {
+		t.Fatalf("waived incomplete blast fields: allow=%t degraded=%+v notices=%+v summary=%+v",
+			repWaived.AllowIncompleteBlast, repWaived.Degraded, repWaived.Notices, repWaived.Summary)
+	}
+	mdWaived := RenderMarkdown(repWaived)
+	for _, want := range []string{
+		"| Notices | 4 |",
+		"| Blast complete | no |",
+		"--allow-incomplete-blast",
+		"`blast_impact_incomplete`",
+		"`blast_affected_tests_incomplete`",
+		"`blast_outside_every_symbol`",
+		"`blast_no_post_image_lines`",
+	} {
+		if !strings.Contains(mdWaived, want) {
+			t.Errorf("waived Markdown missing %q:\n%s", want, mdWaived)
+		}
+	}
+	sarifWaivedBytes, err := RenderSARIF(repWaived)
+	if err != nil {
+		t.Fatalf("RenderSARIF(waived): %v", err)
+	}
+	var sarifWaived struct {
+		Runs []struct {
+			Results []struct {
+				RuleID string `json:"ruleId"`
+				Level  string `json:"level"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(sarifWaivedBytes, &sarifWaived); err != nil {
+		t.Fatalf("unmarshal waived SARIF: %v", err)
+	}
+	if len(sarifWaived.Runs) != 1 {
+		t.Fatalf("expected 1 SARIF run, got %d", len(sarifWaived.Runs))
+	}
+	noteRules := map[string]bool{}
+	for _, res := range sarifWaived.Runs[0].Results {
+		if res.Level != "note" {
+			t.Errorf("expected note level for waived notice result %+v", res)
+		}
+		noteRules[res.RuleID] = true
+	}
+	for _, wantRule := range []string{
+		"notice/blast_incomplete_waiver",
+		"notice/blast_impact_incomplete",
+		"notice/blast_affected_tests_incomplete",
+		"notice/blast_outside_every_symbol",
+		"notice/blast_no_post_image_lines",
+	} {
+		if !noteRules[wantRule] {
+			t.Errorf("waived SARIF missing note rule %q; got %+v", wantRule, noteRules)
+		}
+	}
+
+	// AllowIncompleteBlast must NOT bypass real degraded checks like file_not_indexed.
+	bWaivedRealDeg := cleanBlast()
+	bWaivedRealDeg.Complete = false
+	bWaivedRealDeg.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
+	bWaivedRealDeg.Unattributed = []devmap.BlastUnattributed{{Path: "pkg/a.go", Reason: "file_not_indexed"}}
+	repWaivedRealDeg := Evaluate(EvalInput{
+		Mode: "enforce", AllowIncompleteBlast: true, BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bWaivedRealDeg,
+	})
+	if repWaivedRealDeg.Outcome != OutcomeError || repWaivedRealDeg.ExitCode != ExitError || repWaivedRealDeg.ErrorCode != "degraded" {
+		t.Fatalf("waived blast with file_not_indexed yielded %+v", repWaivedRealDeg)
 	}
 }
 
