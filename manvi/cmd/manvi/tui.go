@@ -1493,11 +1493,13 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	}, turnDeps{
 		provider: at.provider, models: at.registry, model: at.model,
 		effort: at.effort, effortCeiling: at.effortCeiling,
-		systemPrompt:    systemPrompt,
-		coreToolsOnly:   coreOnly,
-		assertInvariant: assertInvariant(h.reg),
-		sessionID:       sessionID,
-		log:             s.log, tools: turnTools,
+		systemPrompt:        systemPrompt,
+		coreToolsOnly:       coreOnly,
+		assertInvariant:     assertInvariant(h.reg),
+		maxMalformedRetries: maxMalformedConsecutive(h.reg),
+		maxMalformedTotal:   maxMalformedTotal(h.reg),
+		sessionID:           sessionID,
+		log:                 s.log, tools: turnTools,
 	})
 	if err != nil {
 		return err

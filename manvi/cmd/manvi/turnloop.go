@@ -41,18 +41,20 @@ type turnFace struct {
 
 // turnDeps is what every face supplies the same way.
 type turnDeps struct {
-	provider        llm.Provider
-	models          *llm.Registry
-	model           string
-	effort          string
-	effortCeiling   string
-	systemPrompt    string
-	coreToolsOnly   bool
-	assertInvariant bool
-	sessionID       string
-	log             *session.Log
-	tools           *tools.Registry
-	inbox           <-chan string
+	provider            llm.Provider
+	models              *llm.Registry
+	model               string
+	effort              string
+	effortCeiling       string
+	systemPrompt        string
+	coreToolsOnly       bool
+	assertInvariant     bool
+	maxMalformedRetries int
+	maxMalformedTotal   int
+	sessionID           string
+	log                 *session.Log
+	tools               *tools.Registry
+	inbox               <-chan string
 }
 
 // newTurnLoop builds the agent loop for one turn of any face.
@@ -70,21 +72,23 @@ type turnDeps struct {
 func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 	loopBus := bus.New()
 	loop, err := agent.NewLoop(agent.Config{
-		Provider:        deps.provider,
-		Registry:        deps.models,
-		Model:           deps.model,
-		Effort:          deps.effort,
-		EffortCeiling:   deps.effortCeiling,
-		SystemPrompt:    deps.systemPrompt,
-		MaxSteps:        face.maxSteps,
-		MaxTokens:       face.maxTokens,
-		ReadOnly:        face.readOnly,
-		ChatOnly:        face.chatOnly,
-		EndOfTurnCheck:  face.check != nil,
-		CoreToolsOnly:   deps.coreToolsOnly,
-		AssertInvariant: deps.assertInvariant,
-		SessionID:       deps.sessionID,
-		Price:           stepPrice(deps.provider, deps.model),
+		Provider:            deps.provider,
+		Registry:            deps.models,
+		Model:               deps.model,
+		Effort:              deps.effort,
+		EffortCeiling:       deps.effortCeiling,
+		SystemPrompt:        deps.systemPrompt,
+		MaxSteps:            face.maxSteps,
+		MaxTokens:           face.maxTokens,
+		MaxMalformedRetries: deps.maxMalformedRetries,
+		MaxMalformedTotal:   deps.maxMalformedTotal,
+		ReadOnly:            face.readOnly,
+		ChatOnly:            face.chatOnly,
+		EndOfTurnCheck:      face.check != nil,
+		CoreToolsOnly:       deps.coreToolsOnly,
+		AssertInvariant:     deps.assertInvariant,
+		SessionID:           deps.sessionID,
+		Price:               stepPrice(deps.provider, deps.model),
 	}, loopBus, deps.log, deps.tools)
 	if err != nil {
 		return nil, err
@@ -235,6 +239,28 @@ func maxSteps(reg *flags.Registry) int {
 				flags.MaxSteps, origin, flags.DefaultMaxSteps)
 		})
 		return flags.DefaultMaxSteps
+	}
+	return n
+}
+
+func maxMalformedConsecutive(reg *flags.Registry) int {
+	if reg == nil {
+		return flags.DefaultMalformedMaxConsecutive
+	}
+	n, _, err := reg.Int(flags.MalformedMaxConsecutive)
+	if err != nil || n <= 0 {
+		return flags.DefaultMalformedMaxConsecutive
+	}
+	return n
+}
+
+func maxMalformedTotal(reg *flags.Registry) int {
+	if reg == nil {
+		return flags.DefaultMalformedMaxTotal
+	}
+	n, _, err := reg.Int(flags.MalformedMaxTotal)
+	if err != nil || n <= 0 {
+		return flags.DefaultMalformedMaxTotal
 	}
 	return n
 }

@@ -33,6 +33,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -258,6 +259,10 @@ type Config struct {
 	// MaxMalformedRetries bounds consecutive steps that emit only malformed
 	// tool calls (no valid tool calls). Zero uses DefaultMaxMalformedRetries.
 	MaxMalformedRetries int
+	// MaxMalformedTotal bounds total steps carrying malformed tool calls across
+	// a single turn, protecting against intermittent malformed/no-op churn.
+	// Zero uses DefaultMaxMalformedTotal.
+	MaxMalformedTotal int
 	// Effort is the reasoning tier a turn *starts* at. It is not necessarily
 	// the tier every request carries: see EffortCeiling.
 	Effort string
@@ -443,6 +448,12 @@ type Loop struct {
 	// one, for the same reason the repeat ledger and the progress tracker do
 	// not survive a turn either.
 	effort string
+	// turnCoreToolsOnly is a turn-scoped, one-shot fallback enabled by
+	// malformedController when repeated malformed calls indicate the full tool
+	// surface is overwhelming the model. Reset at the start of each Run so a
+	// fallback on one turn never silently narrows later turns. Atomic because
+	// Loop.Draft may inspect schemas concurrently with Loop.Run.
+	turnCoreToolsOnly atomic.Bool
 	// calib corrects the token estimator against the counts the server
 	// reports, so the budget converges on the tokenizer's answer instead of a
 	// heuristic's.
@@ -519,6 +530,12 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	}
 	if cfg.MaxMalformedRetries == 0 {
 		cfg.MaxMalformedRetries = DefaultMaxMalformedRetries
+	}
+	if cfg.MaxMalformedTotal < 0 {
+		return nil, errors.New("agent: MaxMalformedTotal must not be negative")
+	}
+	if cfg.MaxMalformedTotal == 0 {
+		cfg.MaxMalformedTotal = DefaultMaxMalformedTotal
 	}
 
 	plan, err := planEffort(cfg)
@@ -969,7 +986,7 @@ func (l *Loop) recordMalformedEvents(response llm.Response) error {
 // it, as a user message rather than a tool result: a tool result must name a
 // call id the assistant message actually contains, and a call that could not be
 // reconstructed was never surfaced as one.
-func (l *Loop) reportMalformed(response llm.Response) error {
+func (l *Loop) reportMalformed(response llm.Response, narrowedNow bool) error {
 	var b strings.Builder
 	b.WriteString("Your last message contained tool call(s) this harness could not read:\n")
 	for _, m := range response.Malformed {
@@ -985,6 +1002,9 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 	} else {
 		b.WriteString("\nSend the call again in full.")
 	}
+	if narrowedNow {
+		b.WriteString(" Available tools have been narrowed to core tools for the rest of this turn to reduce schema size.")
+	}
 
 	if err := l.recordMalformedEvents(response); err != nil {
 		return err
@@ -999,17 +1019,22 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 	return err
 }
 
+func (l *Loop) coreToolsOnly() bool {
+	return l.cfg.CoreToolsOnly || l.turnCoreToolsOnly.Load()
+}
+
 func (l *Loop) schemas() []llm.ToolSchema {
 	if l.cfg.ChatOnly || l.tools == nil {
 		return nil
 	}
+	coreOnly := l.coreToolsOnly()
 	if l.tools.IsDynamic() {
 		switch {
-		case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
+		case l.cfg.ReadOnly && coreOnly:
 			return l.tools.ActiveCoreReadOnlySchemas()
 		case l.cfg.ReadOnly:
 			return l.tools.ActiveReadOnlySchemas()
-		case l.cfg.CoreToolsOnly:
+		case coreOnly:
 			return l.tools.ActiveCoreSchemas()
 		default:
 			return l.tools.ActiveSchemas()
@@ -1026,15 +1051,16 @@ func (l *Loop) declarableSchemas() []llm.ToolSchema {
 	if l.cfg.ChatOnly || l.tools == nil {
 		return nil
 	}
+	coreOnly := l.coreToolsOnly()
 	switch {
-	case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
+	case l.cfg.ReadOnly && coreOnly:
 		return l.tools.CoreReadOnlySchemas()
 	case l.cfg.ReadOnly && l.tools.IsDynamic():
 		// Inactive tools are declared too: activation widens the offered set.
 		return l.tools.ReadOnlySchemas()
 	case l.cfg.ReadOnly:
 		return l.tools.ActiveReadOnlySchemas()
-	case l.cfg.CoreToolsOnly:
+	case coreOnly:
 		return l.tools.CoreSchemas()
 	case l.tools.IsDynamic():
 		return l.tools.Schemas()
@@ -1146,9 +1172,15 @@ type Outcome struct {
 	Panicked int
 	// Malformed counts tool calls the adapter could not reconstruct.
 	Malformed int
-	// MalformedExhausted is true when consecutive malformed-only steps reached
-	// maxMalformedRetries and ended the turn early.
+	// MalformedExhausted is true when consecutive or total malformed steps
+	// reached the configured cap and ended the turn early.
 	MalformedExhausted bool
+	// MalformedExhaustedReason identifies which cap ended the turn
+	// ("consecutive" or "total") when MalformedExhausted is true.
+	MalformedExhaustedReason string
+	// ToolSurfaceNarrowed is true when the malformed recovery controller
+	// fell back to CoreToolsOnly schemas mid-turn.
+	ToolSurfaceNarrowed bool
 	// Decoding reports compensations the adapter made across the turn, so a
 	// misconfigured server is visible in the outcome rather than only in a log.
 	Decoding llm.DecodingReport
@@ -1236,10 +1268,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// across the turn, for the same reason: a provider that keeps pausing is not
 	// a condition more requests will fix.
 	pauses := 0
-	// malformedStreak counts consecutive steps whose only tool calls were
-	// malformed. Reset as soon as a step dispatches a valid tool call or
-	// completes without malformed calls.
-	malformedStreak := 0
+	// Reset turn-scoped fallback state and create a fresh per-turn
+	// malformed-call recovery controller.
+	l.turnCoreToolsOnly.Store(false)
+	malformedCtrl := newMalformedController(l.cfg.MaxMalformedRetries, l.cfg.MaxMalformedTotal)
 	for step := 1; ; step++ {
 		if err := ctx.Err(); err != nil {
 			return l.endedByError(ctx, &out, err)
@@ -1331,13 +1363,11 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			}
 			return l.endedByError(ctx, &out, err)
 		}
-		if len(calls) == 0 && len(response.Malformed) > 0 {
-			malformedStreak++
-			if malformedStreak >= 2 {
-				tally.circling = true
-			}
-		} else {
-			malformedStreak = 0
+		malformedDecision := malformedCtrl.observe(
+			len(calls), len(response.Malformed), l.hitOutputCap(response), l.coreToolsOnly(),
+		)
+		if malformedDecision.escalateEffort {
+			tally.circling = true
 		}
 		l.chargeStep(&out, len(calls), len(response.Malformed), tally)
 
@@ -1348,9 +1378,18 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		// discarded every completed step of the turn with it.
 		if len(response.Malformed) > 0 {
 			out.Malformed += len(response.Malformed)
-			if len(calls) == 0 && malformedStreak >= l.cfg.MaxMalformedRetries {
+			if malformedDecision.exhausted {
 				out.MalformedExhausted = true
+				out.MalformedExhaustedReason = malformedDecision.exhaustReason
 				if err := l.recordMalformedEvents(response); err != nil {
+					return out, err
+				}
+				if _, err := l.log.Append(session.MalformedRecovery, session.MalformedRecoveryData{
+					Action:      malformedActionExhausted,
+					Reason:      malformedDecision.exhaustReason,
+					Consecutive: malformedDecision.consecutive,
+					Total:       malformedDecision.total,
+				}); err != nil {
 					return out, err
 				}
 				if err := l.endStep(); err != nil {
@@ -1365,7 +1404,29 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				}
 				break
 			}
-			if err := l.reportMalformed(response); err != nil {
+			narrowedNow := false
+			if malformedDecision.narrowTools {
+				before := len(l.schemas())
+				l.turnCoreToolsOnly.Store(true)
+				after := len(l.schemas())
+				malformedCtrl.markNarrowed()
+				if after < before {
+					narrowedNow = true
+					out.ToolSurfaceNarrowed = true
+					if _, err := l.log.Append(session.MalformedRecovery, session.MalformedRecoveryData{
+						Action:      malformedActionNarrow,
+						Consecutive: malformedDecision.consecutive,
+						Total:       malformedDecision.total,
+						BeforeTools: before,
+						AfterTools:  after,
+					}); err != nil {
+						return out, err
+					}
+				} else {
+					l.turnCoreToolsOnly.Store(false)
+				}
+			}
+			if err := l.reportMalformed(response, narrowedNow); err != nil {
 				return out, err
 			}
 			if err := l.endStep(); err != nil {

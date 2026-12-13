@@ -1949,3 +1949,275 @@ func TestConsecutiveIdenticalMutatingCallsStillHitRepeatLimit(t *testing.T) {
 	}
 }
 
+func malformedSyntaxTurn(name, reason string) replay.Turn {
+	return replay.Turn{
+		Message:    llm.Message{Role: llm.RoleAssistant},
+		StopReason: llm.StopEndTurn,
+		Usage:      llm.Usage{InputTokens: 20, OutputTokens: 20},
+		Malformed:  []llm.MalformedCall{{ID: "call_bad", Name: name, Reason: reason}},
+	}
+}
+
+func registerCoreAndExtendedTools(t *testing.T, h *harness) {
+	t.Helper()
+	for _, spec := range []struct {
+		name     string
+		extended bool
+		readOnly bool
+	}{
+		{name: "devcouncil_checkout_task", extended: false, readOnly: false},
+		{name: "core_read", extended: false, readOnly: true},
+		{name: "extended_extra_1", extended: true, readOnly: true},
+		{name: "extended_extra_2", extended: true, readOnly: true},
+	} {
+		if err := h.tools.Register(tools.Tool{
+			Schema: llm.ToolSchema{
+				Name:        spec.name,
+				Description: spec.name,
+				InputSchema: []byte(`{"type":"object"}`),
+			},
+			Extended: spec.extended,
+			ReadOnly: spec.readOnly,
+			Handler: func(context.Context, tools.Call) tools.Result {
+				return tools.Result{Text: "empty"}
+			},
+		}); err != nil {
+			t.Fatalf("register %s: %v", spec.name, err)
+		}
+	}
+}
+
+func toolSchemaNames(schemas []llm.ToolSchema) []string {
+	names := make([]string, 0, len(schemas))
+	for _, s := range schemas {
+		names = append(names, s.Name)
+	}
+	return names
+}
+
+func TestMalformedControllerStagedRecoveryLadder(t *testing.T) {
+	turns := []replay.Turn{
+		malformedSyntaxTurn("core_read", "unexpected EOF in arguments"),
+		malformedSyntaxTurn("core_read", "trailing comma in arguments"),
+		malformedSyntaxTurn("core_read", "missing closing brace"),
+	}
+	h := buildOn(t, localLadder(), turns, func(c *Config) {
+		c.Effort = "low"
+		c.EffortCeiling = "high"
+		c.MaxSteps = 50
+		c.MaxMalformedRetries = 3
+		c.MaxMalformedTotal = 6
+		c.AssertInvariant = true
+	})
+	registerCoreAndExtendedTools(t, h)
+
+	out, err := h.loop.Run(context.Background(), userMsg("do the task"))
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	if !out.MalformedExhausted {
+		t.Fatal("MalformedExhausted = false, want true")
+	}
+	if out.MalformedExhaustedReason != "consecutive" {
+		t.Errorf("MalformedExhaustedReason = %q, want %q", out.MalformedExhaustedReason, "consecutive")
+	}
+	if !out.ToolSurfaceNarrowed {
+		t.Error("ToolSurfaceNarrowed = false, want true")
+	}
+	if out.Steps != 3 || out.Malformed != 3 || out.NoProgressSteps != 3 {
+		t.Fatalf("Steps=%d Malformed=%d NoProgressSteps=%d, want all 3", out.Steps, out.Malformed, out.NoProgressSteps)
+	}
+	if out.BudgetSpent != 3*StallCost {
+		t.Errorf("BudgetSpent = %d, want %d", out.BudgetSpent, 3*StallCost)
+	}
+
+	reqs := h.provider.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("provider served %d requests, want 3", len(reqs))
+	}
+	// Stage 1: request 1 and 2 carry full schemas (4 tools) and opening effort "low".
+	if len(reqs[0].Tools) != 4 || len(reqs[1].Tools) != 4 {
+		t.Fatalf("stage 1 tool counts = [%d, %d], want [4, 4]", len(reqs[0].Tools), len(reqs[1].Tools))
+	}
+	if reqs[0].Effort != "low" || reqs[1].Effort != "low" {
+		t.Fatalf("stage 1 efforts = [%q, %q], want [low, low]", reqs[0].Effort, reqs[1].Effort)
+	}
+	// Stage 2: request 3 carries escalated effort "medium" AND CoreToolsOnly schemas
+	// (2 core tools including devcouncil_checkout_task, extended tools dropped).
+	if reqs[2].Effort != "medium" {
+		t.Errorf("stage 2 request 3 effort = %q, want medium", reqs[2].Effort)
+	}
+	gotStep3Tools := toolSchemaNames(reqs[2].Tools)
+	if len(gotStep3Tools) != 2 {
+		t.Fatalf("stage 2 request 3 tools = %v, want 2 core tools", gotStep3Tools)
+	}
+	var sawCheckout, sawExtended bool
+	for _, name := range gotStep3Tools {
+		if name == "devcouncil_checkout_task" {
+			sawCheckout = true
+		}
+		if strings.HasPrefix(name, "extended_") {
+			sawExtended = true
+		}
+	}
+	if !sawCheckout {
+		t.Errorf("CoreToolsOnly fallback dropped devcouncil_checkout_task: %v", gotStep3Tools)
+	}
+	if sawExtended {
+		t.Errorf("CoreToolsOnly fallback kept extended tools: %v", gotStep3Tools)
+	}
+
+	// Verify session events: one narrow_core_tools and one exhausted.
+	var narrowEvents, exhaustEvents int
+	for _, ev := range h.log.Events() {
+		if ev.Type != session.MalformedRecovery {
+			continue
+		}
+		var d session.MalformedRecoveryData
+		if err := json.Unmarshal(ev.Data, &d); err != nil {
+			t.Fatalf("unmarshal MalformedRecovery: %v", err)
+		}
+		switch d.Action {
+		case malformedActionNarrow:
+			narrowEvents++
+			if d.BeforeTools != 4 || d.AfterTools != 2 {
+				t.Errorf("narrow event tools = %d -> %d, want 4 -> 2", d.BeforeTools, d.AfterTools)
+			}
+		case malformedActionExhausted:
+			exhaustEvents++
+			if d.Reason != "consecutive" || d.Consecutive != 3 || d.Total != 3 {
+				t.Errorf("exhaust event = %+v, want consecutive 3/3", d)
+			}
+		}
+	}
+	if narrowEvents != 1 || exhaustEvents != 1 {
+		t.Errorf("MalformedRecovery events: narrow=%d exhaust=%d, want 1 and 1", narrowEvents, exhaustEvents)
+	}
+}
+
+func TestMalformedControllerOutputCapSkipsEffortEscalationAndRecoversAfterNarrowing(t *testing.T) {
+	turns := []replay.Turn{
+		malformedTurn("core_read", "cut off at output limit 1"),
+		malformedTurn("core_read", "cut off at output limit 2"),
+		textTurn("recovered with core tools"),
+	}
+	h := buildOn(t, localLadder(), turns, func(c *Config) {
+		c.Effort = "low"
+		c.EffortCeiling = "high"
+		c.MaxSteps = 50
+		c.MaxMalformedRetries = 3
+		c.MaxMalformedTotal = 6
+	})
+	registerCoreAndExtendedTools(t, h)
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if out.MalformedExhausted {
+		t.Fatal("MalformedExhausted = true, want false after recovery")
+	}
+	if !out.ToolSurfaceNarrowed {
+		t.Error("ToolSurfaceNarrowed = false, want true")
+	}
+	if out.EffortRaised != 0 {
+		t.Errorf("EffortRaised = %d, want 0 when hitOutputCap is true", out.EffortRaised)
+	}
+	reqs := h.provider.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+	if reqs[2].Effort != "low" {
+		t.Errorf("request 3 effort = %q, want low (no effort escalation on output cap)", reqs[2].Effort)
+	}
+	if len(reqs[2].Tools) != 2 {
+		t.Errorf("request 3 tools = %d, want 2 core tools", len(reqs[2].Tools))
+	}
+	// Verify a subsequent turn on the same Loop resets turnCoreToolsOnly.
+	if !h.loop.turnCoreToolsOnly.Load() {
+		t.Fatal("expected turnCoreToolsOnly to be true at end of narrowed turn")
+	}
+	if len(h.loop.schemas()) != 2 {
+		t.Fatalf("schemas before reset = %d, want 2", len(h.loop.schemas()))
+	}
+}
+
+func TestMalformedControllerAlternatingChurnHitsTotalCap(t *testing.T) {
+	// Pattern: 2 malformed steps, 1 no-op valid call, repeated.
+	// Consecutive cap is 3 (never reached because valid call resets consecutive
+	// to 0), while total cap is 6 (reached on step 8 instead of spinning to MaxSteps=500).
+	var turns []replay.Turn
+	for cycle := 0; cycle < 5; cycle++ {
+		turns = append(turns,
+			malformedSyntaxTurn("core_read", "bad json a"),
+			malformedSyntaxTurn("core_read", "bad json b"),
+			toolTurn(fmt.Sprintf("ok_%d", cycle), "core_read", `{}`),
+		)
+	}
+	h := build(t, turns, func(c *Config) {
+		c.MaxSteps = 500
+		c.MaxMalformedRetries = 3
+		c.MaxMalformedTotal = 6
+		c.AssertInvariant = true
+	})
+	registerCoreAndExtendedTools(t, h)
+
+	out, err := h.loop.Run(context.Background(), userMsg("search"))
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !out.MalformedExhausted {
+		t.Fatal("MalformedExhausted = false, want true when total cap reached")
+	}
+	if out.MalformedExhaustedReason != "total" {
+		t.Errorf("MalformedExhaustedReason = %q, want %q", out.MalformedExhaustedReason, "total")
+	}
+	if out.TruncatedBySteps {
+		t.Error("TruncatedBySteps = true, want false (should stop at MaxMalformedTotal, not MaxSteps)")
+	}
+	// 8 steps: [M, M, valid(progressed=1), M, M, valid(repeat=StallCost), M, M(total=6 -> stop)]
+	if out.Steps != 8 {
+		t.Errorf("Steps = %d, want 8", out.Steps)
+	}
+	if out.Malformed != 6 {
+		t.Errorf("Malformed = %d, want 6", out.Malformed)
+	}
+	// 6 malformed steps * StallCost + 1 progressing valid step (1) + 1 repeat no-op valid step (StallCost)
+	wantBudget := 6*StallCost + 1 + StallCost
+	if out.BudgetSpent != wantBudget {
+		t.Errorf("BudgetSpent = %d, want %d", out.BudgetSpent, wantBudget)
+	}
+	if out.NoProgressSteps != 7 {
+		t.Errorf("NoProgressSteps = %d, want 7 (6 malformed + 1 repeat no-op)", out.NoProgressSteps)
+	}
+
+	// Verify CoreToolsOnly fallback fired at most once (prompt-cache stability).
+	var narrowCount int
+	for _, ev := range h.log.Events() {
+		if ev.Type != session.MalformedRecovery {
+			continue
+		}
+		var d session.MalformedRecoveryData
+		if json.Unmarshal(ev.Data, &d) == nil && d.Action == malformedActionNarrow {
+			narrowCount++
+		}
+	}
+	if narrowCount != 1 {
+		t.Errorf("narrow_core_tools events = %d, want 1 (must apply at most once per turn)", narrowCount)
+	}
+}
+
+func TestNegativeMaxMalformedTotalIsRejected(t *testing.T) {
+	b := bus.New()
+	provider := replay.New(replay.Fixture{Provider: "replay", Capabilities: []llm.Capability{caps("test-model")}})
+	_, err := NewLoop(Config{
+		Provider:          provider,
+		Model:             "test-model",
+		MaxSteps:          10,
+		MaxMalformedTotal: -1,
+	}, b, session.NewLog(), tools.NewRegistry(b))
+	if err == nil {
+		t.Fatal("expected NewLoop to reject negative MaxMalformedTotal")
+	}
+}
