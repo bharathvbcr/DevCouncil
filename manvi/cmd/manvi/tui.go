@@ -1481,7 +1481,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	before := s.subMeter.ByModel()
 
 	loop, err := newTurnLoop(turnFace{
-		maxTokens: tuiMaxTokens(h.reg),
+		maxTokens: tuiMaxTokens(at.provider.Name()),
 		maxSteps:  maxSteps(h.reg),
 		check: &sensor{
 			native:  s.native,
@@ -1661,17 +1661,18 @@ func (h *harnessHost) reportTurn(sink ui.Sink, own devcouncil.SubAgentUsage, del
 	}
 }
 
-// tuiMaxTokens is the output bound the TUI names for a turn: the operator's
-// local cap when the local provider is selected, and 8192 otherwise.
+// tuiMaxTokens is the output bound the TUI names for a turn: 0 for the local
+// provider so local.Adapter applies its discovered and clamped output cap, and
+// 8192 for hosted providers.
 //
-// Unlike `manvi run`, which leaves the bound to the adapter, this face names
-// one. The difference predates the shared constructor and is kept as it was;
-// it is stated here so that it is a decision rather than a drift.
-func tuiMaxTokens(reg *flags.Registry) int {
-	if name, _, err := reg.String(flags.LLMDefaultProvider); err == nil && name == "local" {
-		if capTokens, _, err := reg.Int(flags.LLMLocalMaxOutputTokens); err == nil && capTokens > 0 {
-			return capTokens
-		}
+// Unlike `manvi run`, which leaves the bound to every adapter, this face names
+// 8192 for hosted providers. For local servers the adapter discovers the
+// context window and clamps llm.local.max_output_tokens against it, so leaving
+// maxTokens at 0 matches `manvi run` and avoids sending an unclamped flag value
+// above a smaller server's window.
+func tuiMaxTokens(provider string) int {
+	if provider == "local" {
+		return 0
 	}
 	return 8192
 }

@@ -2,18 +2,23 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -71,6 +76,11 @@ func tuiTurn(t *testing.T, p *replay.Provider, set map[string]string) []llm.Requ
 // repository of its own.
 func tuiTurnHost(t *testing.T, p *replay.Provider, set map[string]string) *harnessHost {
 	t.Helper()
+	return tuiTurnHostWithProvider(t, p, "m", set)
+}
+
+func tuiTurnHostWithProvider(t *testing.T, p llm.Provider, model string, set map[string]string) *harnessHost {
+	t.Helper()
 	// The sensor captures a baseline of the working tree, so the turn runs in
 	// a repository of its own, with the native surface production builds.
 	t.Chdir(e2eRepo(t))
@@ -90,7 +100,7 @@ func tuiTurnHost(t *testing.T, p *replay.Provider, set map[string]string) *harne
 		native:   native,
 		pipeline: pipeline,
 		subMeter: &subAgentMeter{},
-		provider: p, registry: models, model: "m",
+		provider: p, registry: models, model: model,
 	}
 	h := &harnessHost{reg: reg, sessions: map[string]*tuiSession{"S1": s}}
 	t.Cleanup(h.Flush)
@@ -137,23 +147,118 @@ func TestTheTUITestRegistryReadsNeitherTheEnvironmentNorAnyFile(t *testing.T) {
 			t.Fatalf("%s resolved from %v (%q); the TUI test helper's registry is not hermetic", key, v.Origin, v.Raw)
 		}
 	}
-	if got := tuiMaxTokens(reg); got != 8192 {
-		t.Fatalf("tuiMaxTokens = %d, want the face's default 8192", got)
+	prov, _, err := reg.String(flags.LLMDefaultProvider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tuiMaxTokens(prov); got != 8192 {
+		t.Fatalf("tuiMaxTokens(%q) = %d, want the face's default 8192", prov, got)
 	}
 }
 
-// TestTheTUIBoundsOutputAtTheLocalCap: with the local provider selected, the
-// operator's local output cap is the bound.
+// TestTheTUIBoundsOutputAtTheLocalCap: with the local provider attached, the
+// TUI leaves MaxTokens at 0 so local.Adapter applies the discovered and clamped
+// output cap (and honours any smaller operator cap in llm.local.max_output_tokens).
 func TestTheTUIBoundsOutputAtTheLocalCap(t *testing.T) {
-	reqs := tuiTurn(t, truncatedThenDone(), map[string]string{
+	p := replay.New(replay.Fixture{
+		Provider: "local",
+		Capabilities: []llm.Capability{{
+			Provider: "local", Model: "m", ContextWindow: 32768,
+			MaxOutputTokens: 16384, SupportsTools: true, SupportsStreaming: true,
+		}},
+		Turns: []replay.Turn{
+			{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "done"}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "done"}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: 100, OutputTokens: 10},
+			},
+		},
+	})
+	reqs := tuiTurn(t, p, map[string]string{
 		"llm.provider.default":        "local",
 		"llm.local.max_output_tokens": "1234",
 	})
 	if len(reqs) == 0 {
 		t.Fatal("the model was never asked")
 	}
-	if got := reqs[0].MaxTokens; got != 1234 {
-		t.Fatalf("TUI request MaxTokens = %d, want the local cap 1234", got)
+	if got := reqs[0].MaxTokens; got != 0 {
+		t.Fatalf("TUI request MaxTokens = %d, want 0 (delegated to local adapter)", got)
+	}
+}
+
+// TestTheTUILocalAdapterClampsOutputToSmallDiscoveredWindow exercises the TUI
+// submit path against a real local.Adapter talking to a server that reports
+// n_ctx: 8192 on /props. With default flags (llm.local.max_output_tokens=16384)
+// the TUI must delegate the cap to local.Adapter so it clamps to 4096 instead
+// of failing Capability.Validate; an explicit smaller cap (1234) is still
+// honoured.
+func TestTheTUILocalAdapterClampsOutputToSmallDiscoveredWindow(t *testing.T) {
+	const model = "qwen-local"
+	tests := []struct {
+		name      string
+		extraFlag map[string]string
+		wantMax   int64
+	}{
+		{
+			name:    "default_flags_clamped_to_half_window",
+			wantMax: 4096,
+		},
+		{
+			name: "explicit_smaller_cap_honored",
+			extraFlag: map[string]string{
+				flags.LLMLocalMaxOutputTokens: "1234",
+			},
+			wantMax: 1234,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var sentMaxTokens atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+				case "/props":
+					_ = json.NewEncoder(w).Encode(map[string]any{"default_generation_settings": map[string]any{"n_ctx": 8192}})
+				case "/v1/chat/completions":
+					var body struct {
+						MaxTokens int `json:"max_tokens"`
+					}
+					_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
+					sentMaxTokens.Store(int64(body.MaxTokens))
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+					_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			set := map[string]string{
+				flags.LLMDefaultProvider: "local",
+				flags.LLMLocalBaseURL:    srv.URL + "/v1",
+			}
+			for k, v := range tc.extraFlag {
+				set[k] = v
+			}
+
+			reg := registryWith(t, set)
+			cfg, err := localConfig(reg)
+			if err != nil {
+				t.Fatalf("localConfig: %v", err)
+			}
+			adapter := local.New(cfg, nil)
+			h := tuiTurnHostWithProvider(t, adapter, model, set)
+			if err := h.Submit(context.Background(), "S1", "answer me"); err != nil {
+				t.Fatalf("Submit: %v", err)
+			}
+			if got := sentMaxTokens.Load(); got != tc.wantMax {
+				t.Fatalf("sent max_tokens = %d, want %d", got, tc.wantMax)
+			}
+		})
 	}
 }
 

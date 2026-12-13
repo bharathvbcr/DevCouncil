@@ -23,8 +23,9 @@ import (
 // TUI came to name different output bounds without either saying so.
 type turnFace struct {
 	// maxTokens is the output bound the face names. Zero leaves it to the
-	// adapter, which applies the window it discovered — what `manvi run` and a
-	// sub-agent want. The TUI names one; see tuiMaxTokens.
+	// adapter, which applies the window it discovered — what `manvi run`,
+	// sub-agents, and the TUI with the local provider want. For hosted
+	// providers the TUI names 8192; see tuiMaxTokens.
 	maxTokens int
 	// maxSteps is the turn's step ceiling.
 	maxSteps int
