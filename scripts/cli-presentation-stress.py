@@ -231,7 +231,7 @@ def main():
             ["search", "needle"], ["deps", "example.py"], ["impact", "needle"],
             ["neighbors", "needle"], ["trace", "needle"], ["dead"], ["explore", "needle"],
             ["affected", "needle"], ["preview", "--file", "example.py", "--content", str(root / "example.py")],
-            ["workspace", "list"], ["savings"], ["clones"], ["freshness"], ["status"],
+            ["workspace", "list"], ["savings"], ["clones"], ["bloat"], ["intel"], ["freshness"], ["status"],
             ["doctor"], ["session-report"], ["paths"], ["history"], ["snapshots"],
             ["pdg", str(root / "example.py")], ["cypher", "MATCH (a) RETURN a.name LIMIT 5"],
             ["ast", "needle"], ["routes"], ["shape-check"], ["lean-tcb"], ["api-impact", "GET /x"],

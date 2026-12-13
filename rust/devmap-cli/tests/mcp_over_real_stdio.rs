@@ -351,7 +351,7 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
     let message = reply["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_else(|| panic!("expected tool error text: {reply}"));
-    assert!(message.contains("devmap dead"), "{message}");
+    assert!(message.contains("devmap cypher"), "{message}");
     assert!(message.contains("DEVMAP_MCP_TOOLS=core"), "{message}");
 
     // A truly unknown tool name still returns JSON-RPC -32602.
