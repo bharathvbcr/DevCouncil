@@ -435,16 +435,16 @@ func TestScrolledDashboardHoverAndClicksTargetVisibleSessions(t *testing.T) {
 	// above and below the visible window.
 	a.dashboard.Select(8)
 	frame := strings.Join(screen(a, 100, 12), "\n")
-	if a.dashboard.top <= 0 {
-		t.Fatalf("expected scrolled dashboard with top > 0, got top=%d", a.dashboard.top)
+	if a.dashboard.view.Top() <= 0 {
+		t.Fatalf("expected scrolled dashboard with top > 0, got top=%d", a.dashboard.view.Top())
 	}
-	if len(a.dashboard.rows) < 2 {
-		t.Fatalf("expected at least 2 visible rows, got %d", len(a.dashboard.rows))
+	if a.dashboard.view.Visible() < 2 {
+		t.Fatalf("expected at least 2 visible rows, got %d", a.dashboard.view.Visible())
 	}
-	top := a.dashboard.top
+	top := a.dashboard.view.Top()
 
 	// Hovering visible row 0 must highlight session top (hover == top+1), not 0.
-	firstRow := a.dashboard.rows[0]
+	firstRow, _ := a.dashboard.view.RowRect(top)
 	a.Dispatch(ActionMotion{X: firstRow.X + 2, Y: firstRow.Y, Button: 0})
 	if a.dashboard.hover != top+1 {
 		t.Fatalf("hover on first visible row = %d, want %d (session %d)", a.dashboard.hover, top+1, top)
@@ -484,13 +484,13 @@ func TestScrolledDashboardHoverAndClicksTargetVisibleSessions(t *testing.T) {
 
 	// Invalidate and empty renders clear the stored scroll offset.
 	a.dashboard.Invalidate()
-	if a.dashboard.top != 0 || len(a.dashboard.rows) != 0 || a.dashboard.hover != 0 {
-		t.Fatalf("Invalidate left top=%d rows=%d hover=%d", a.dashboard.top, len(a.dashboard.rows), a.dashboard.hover)
+	if a.dashboard.view.Top() != 0 || a.dashboard.view.Visible() != 0 || a.dashboard.hover != 0 {
+		t.Fatalf("Invalidate left top=%d rows=%d hover=%d", a.dashboard.view.Top(), a.dashboard.view.Visible(), a.dashboard.hover)
 	}
-	a.dashboard.top = 5
+	a.dashboard.view.Set(render.Rect{W: 100, H: 12}, 1, 20, 5)
 	a.dashboard.Draw(render.NewBuffer(100, 12), render.Rect{W: 100, H: 12}, Dark(), nil, "", 0, false)
-	if a.dashboard.top != 0 {
-		t.Fatalf("empty Draw left top=%d, want 0", a.dashboard.top)
+	if a.dashboard.view.Top() != 0 {
+		t.Fatalf("empty Draw left top=%d, want 0", a.dashboard.view.Top())
 	}
 }
 
@@ -506,10 +506,10 @@ func TestScrolledComposerClickPlacesCaretOnVisibleLine(t *testing.T) {
 	if v.promptRect.Empty() {
 		t.Fatal("the composer recorded no geometry")
 	}
-	if v.Prompt.top <= 0 {
-		t.Fatalf("expected scrolled composer with top > 0, got top=%d (promptRect=%+v)", v.Prompt.top, v.promptRect)
+	if v.Prompt.view.Top() <= 0 {
+		t.Fatalf("expected scrolled composer with top > 0, got top=%d (promptRect=%+v)", v.Prompt.view.Top(), v.promptRect)
 	}
-	top := v.Prompt.top
+	top := v.Prompt.view.Top()
 
 	// Each line is 6 chars + '\n' = 7 runes. Clicking the first visible row
 	// at column 3 must place the caret on lines[top], not lines[0].
@@ -529,13 +529,13 @@ func TestScrolledComposerClickPlacesCaretOnVisibleLine(t *testing.T) {
 
 	// Clearing resets the stored scroll offset so subsequent un-scrolled calls start at 0.
 	v.Prompt.Clear()
-	if v.Prompt.top != 0 {
-		t.Fatalf("Clear left prompt top=%d, want 0", v.Prompt.top)
+	if v.Prompt.view.Top() != 0 {
+		t.Fatalf("Clear left prompt top=%d, want 0", v.Prompt.view.Top())
 	}
-	v.Prompt.top = 3
+	v.Prompt.view.Set(render.Rect{W: 80, H: 3}, 1, 10, 3)
 	v.Prompt.Draw(render.NewBuffer(40, 2), render.Rect{W: 40, H: 2}, Dark(), true)
-	if v.Prompt.top != 0 {
-		t.Fatalf("empty Draw left prompt top=%d, want 0", v.Prompt.top)
+	if v.Prompt.view.Top() != 0 {
+		t.Fatalf("empty Draw left prompt top=%d, want 0", v.Prompt.view.Top())
 	}
 }
 
@@ -559,8 +559,8 @@ func TestScrolledApprovalReasonClickPlacesCaretOnVisibleWrappedLine(t *testing.T
 	reason := strings.Repeat("a", w) + strings.Repeat("b", w) + "hello world"
 	card.reason.SetValue(reason)
 	drawAt(a, 100, 30)
-	if card.reason.top != 2 {
-		t.Fatalf("reason.top = %d, want 2 (width=%d)", card.reason.top, w)
+	if card.reason.view.Top() != 2 {
+		t.Fatalf("reason.top = %d, want 2 (width=%d)", card.reason.view.Top(), w)
 	}
 
 	// Clicking column 0 of the single visible row lands on 'h' (index 2*w), not 0.

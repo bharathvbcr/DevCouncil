@@ -340,6 +340,9 @@ func (p *Prompt) SetValue(s string) {
 	p.saveUndo()
 	p.runes = []rune(s)
 	p.cursor = len(p.runes)
+	if len(p.runes) == 0 {
+		p.view.Reset()
+	}
 	p.forgetAbsentPastes(s)
 }
 
@@ -348,6 +351,7 @@ func (p *Prompt) Clear() {
 	p.saveUndo()
 	p.runes = p.runes[:0]
 	p.cursor = 0
+	p.view.Reset()
 	p.histIdx = len(p.history)
 	p.draft = ""
 	// A paste belongs to the text it was made into. Keeping it would expand
@@ -414,6 +418,9 @@ func (p *Prompt) Undo() bool {
 	}
 	if p.cursor > len(p.runes) {
 		p.cursor = len(p.runes)
+	}
+	if len(p.runes) == 0 {
+		p.view.Reset()
 	}
 	return true
 }
@@ -588,6 +595,11 @@ func (p *Prompt) IndexAt(width, row, col int) int {
 			}
 			r++
 			c = 0
+			// The wrapped rune opens the next row: column 0 of that row
+			// is before it, so a click there lands on it, not past it.
+			if r == row && c >= col {
+				return i
+			}
 		}
 		c += w
 	}
