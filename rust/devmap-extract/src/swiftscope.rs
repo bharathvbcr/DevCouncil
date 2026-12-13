@@ -1318,6 +1318,10 @@ fn lambda_parameters(
         }
     }
     let element = element_type(scope, source);
+    let element_init = element
+        .is_none()
+        .then(|| element_source_init(scope, source))
+        .flatten();
     // The function type the closure is written against types its parameters
     // when no collection does; the two are exclusive, because a closure handed
     // to `xs.map` is an argument, not an element of an annotated literal.
@@ -1334,17 +1338,33 @@ fn lambda_parameters(
     match explicit.as_slice() {
         [] => {
             bind(out, "$0".to_string(), element.or_else(|| annotated_at(0)));
+            if let Some(init) = element_init {
+                if let Some(entry) = out.get_mut("$0") {
+                    if entry.ty.is_none() && entry.init.is_none() {
+                        entry.init = Some(init);
+                    }
+                }
+            }
             // `$1` and up exist only when the annotation says the closure takes
             // that many; an untyped `$1` elsewhere stays as it was.
             for index in 1..annotated.len() {
                 bind(out, format!("${index}"), annotated_at(index));
             }
         }
-        [(name, ty)] => bind(
-            out,
-            name.clone(),
-            ty.clone().or(element).or_else(|| annotated_at(0)),
-        ),
+        [(name, ty)] => {
+            bind(
+                out,
+                name.clone(),
+                ty.clone().or(element).or_else(|| annotated_at(0)),
+            );
+            if let Some(init) = element_init {
+                if let Some(entry) = out.get_mut(name) {
+                    if entry.ty.is_none() && entry.init.is_none() {
+                        entry.init = Some(init);
+                    }
+                }
+            }
+        }
         many => {
             let arity_agrees = annotated.len() == many.len();
             for (index, (name, ty)) in many.iter().enumerate() {
@@ -1818,6 +1838,32 @@ pub(crate) fn declared_aliases(root: Node, source: &str) -> Vec<String> {
         .unwrap_or_default();
     names.sort();
     names
+}
+
+/// Every readable, non-generic `typealias` definition `(holder, name, target)`
+/// declared outside function/closure bodies in this file, sorted and deduped.
+pub(crate) fn declared_alias_defs(
+    root: Node,
+    source: &str,
+) -> Vec<crate::model::SwiftTypeAliasDef> {
+    let Some(index) = alias_index(root, source) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, defs) in &index.defs {
+        for def in defs {
+            if let Some(target) = &def.target {
+                out.push(crate::model::SwiftTypeAliasDef {
+                    holder: def.holder.clone(),
+                    name: name.clone(),
+                    target: target.clone(),
+                });
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn enclosing_type(from: Node) -> Option<Node> {
@@ -2308,6 +2354,48 @@ fn element_type(lambda: Node, source: &str) -> Option<String> {
         }
         None => element_of(&collection),
     }
+}
+
+/// When `xs.map { $0.weight() }` iterates a local `xs` whose own initializer is
+/// a bare call (`let xs = loadItems()`) that this file could not resolve alone,
+/// returns `Some("element_of:loadItems")` so the cross-file resolver can resolve
+/// `loadItems()`'s `[T]` return type and unwrap `T` for `$0`.
+fn element_source_init(lambda: Node, source: &str) -> Option<String> {
+    let suffix = bounded_parent(lambda).filter(|n| n.kind() == "call_suffix")?;
+    let call = bounded_parent(suffix).filter(|n| n.kind() == "call_expression")?;
+    let mut cursor = call.walk();
+    let callee = call
+        .named_children(&mut cursor)
+        .find(|child| child.kind() != "call_suffix")?;
+    if callee.kind() != "navigation_expression" {
+        return None;
+    }
+    let method = callee
+        .child_by_field_name("suffix")?
+        .child_by_field_name("suffix")
+        .map(|node| get_node_text(node, source))?;
+    if !ELEMENT_METHODS.contains(&method.as_str()) {
+        return None;
+    }
+    let target = callee.child_by_field_name("target")?;
+    if target.kind() != "simple_identifier" {
+        return None;
+    }
+    let var_name = get_node_text(target, source);
+    let mut ancestor = bounded_parent(lambda);
+    while let Some(scope) = ancestor {
+        if is_scope(scope) {
+            let bound = bindings(scope, source);
+            if let Some(entry) = bound.get(&var_name) {
+                return entry
+                    .init
+                    .as_deref()
+                    .map(|init| format!("element_of:{init}"));
+            }
+        }
+        ancestor = bounded_parent(scope);
+    }
+    None
 }
 
 /// Whether the postfix chain `node` ends with has an optional link (`?.`) in

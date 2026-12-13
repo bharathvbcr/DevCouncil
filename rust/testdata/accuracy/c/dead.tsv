@@ -1,0 +1,4 @@
+# Dead-code truth for C fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+truly_dead	src/main.c::dead_helper	static internal-linkage function, uncalled
+live	src/main.c::used_helper	called from main
+exempt	src/main.c::main	C entry point

@@ -142,7 +142,24 @@ impl Resolver {
         // does in the extractor.
         let aliased = self.family_of_file(file) == Some(LangFamily::Swift)
             && self.swift_type_aliases.contains(ty.as_str());
-        (!aliased).then_some(ty)
+        if aliased {
+            let owner = scope
+                .and_then(|s| self.self_type_at(file, LangFamily::Swift, s))
+                .or_else(|| scope.and_then(|s| s.rsplit_once('.').map(|(o, _)| o.to_string())));
+            let resolved = owner
+                .and_then(|holder| {
+                    self.swift_type_alias_defs
+                        .get(&(Some(holder), ty.clone()))
+                        .and_then(|opt| opt.clone())
+                })
+                .or_else(|| {
+                    self.swift_type_alias_defs
+                        .get(&(None, ty.clone()))
+                        .and_then(|opt| opt.clone())
+                });
+            return resolved;
+        }
+        Some(ty)
     }
 
     pub(super) fn receiver_type_unchecked(
@@ -256,9 +273,103 @@ impl Resolver {
             // the factory's declaration says what it returns.
             if let Some(from_factory) = binding.initializer.as_deref().and_then(|shape| {
                 let family = self.family_of_file(file)?;
+                if let Some(inner) = shape.strip_prefix("element_of:") {
+                    return self.collection_factory_element_type(
+                        family,
+                        file,
+                        binding.scope.as_deref(),
+                        inner,
+                    );
+                }
+                if family == LangFamily::Python {
+                    if let Some(inner) = shape.strip_prefix("attr_read:") {
+                        return self.receiver_type_unchecked(
+                            file,
+                            binding.scope.as_deref(),
+                            inner,
+                            None,
+                        );
+                    }
+                    if let Some(rest) = shape.strip_prefix("tuple_elem:") {
+                        let (idx_str, callee_shape) = rest.split_once(':')?;
+                        let idx: usize = idx_str.parse().ok()?;
+                        return self.python_tuple_element_type(
+                            file,
+                            binding.scope.as_deref(),
+                            callee_shape,
+                            idx,
+                        );
+                    }
+                }
+                if family == LangFamily::Kotlin {
+                    if let Some(rest) = shape.strip_prefix("kt_lambda_param:") {
+                        let mut parts = rest.splitn(3, ':');
+                        let callee_shape = parts.next()?;
+                        let arg_idx: usize = parts.next()?.parse().ok()?;
+                        let param_idx: usize = parts.next()?.parse().ok()?;
+                        let (callee_file, callee) = self.resolve_factory_callee(
+                            LangFamily::Kotlin,
+                            file,
+                            binding.scope.as_deref().or(scope),
+                            callee_shape,
+                        )?;
+                        return self
+                            .kotlin_fn_lambda_param_types
+                            .get(&(callee_file, callee, arg_idx))?
+                            .get(param_idx)?
+                            .clone();
+                    }
+                    if let Some(rest) = shape.strip_prefix("kt_type_arg:") {
+                        let (callee_shape, args_csv) = rest.split_once(':')?;
+                        let (callee_file, callee) = self.resolve_factory_callee(
+                            LangFamily::Kotlin,
+                            file,
+                            binding.scope.as_deref().or(scope),
+                            callee_shape,
+                        )?;
+                        let &tidx = self
+                            .kotlin_type_param_returning_fns
+                            .get(&(callee_file, callee))?;
+                        let ty = args_csv.split(',').nth(tidx)?.trim();
+                        return self
+                            .unique_kotlin_type_or_interface(ty)
+                            .then(|| ty.to_string());
+                    }
+                    if let Some(rest) = shape.strip_prefix("kt_class_arg:") {
+                        let mut parts = rest.splitn(3, ':');
+                        let callee_shape = parts.next()?;
+                        let arg_idx: usize = parts.next()?.parse().ok()?;
+                        let cls = parts.next()?.trim();
+                        let (callee_file, callee) = self.resolve_factory_callee(
+                            LangFamily::Kotlin,
+                            file,
+                            binding.scope.as_deref().or(scope),
+                            callee_shape,
+                        )?;
+                        if self
+                            .kotlin_class_arg_returning_fns
+                            .get(&(callee_file, callee))
+                            == Some(&arg_idx)
+                            && self.unique_kotlin_type_or_interface(cls)
+                        {
+                            return Some(cls.to_string());
+                        }
+                        return None;
+                    }
+                }
                 self.factory_return_type(family, file, binding.scope.as_deref(), shape)
             }) {
                 return Some(from_factory);
+            }
+            if binding.declared_type.is_none()
+                && binding.initializer.is_none()
+                && self.family_of_file(file) == Some(LangFamily::Python)
+            {
+                if let Some(from_fixture) =
+                    self.python_fixture_param_type(file, binding.scope.as_deref().or(scope), name)
+                {
+                    return Some(from_fixture);
+                }
             }
             // A Kotlin local whose initializer states no type (`val vm =
             // createViewModel()`) is still the name the file types everywhere
@@ -308,6 +419,13 @@ impl Resolver {
                 return Self::admissible_nominal_type(typed);
             }
             if self.scope_declares_local(file, scope, name) {
+                if self.family_of_file(file) == Some(LangFamily::Python) {
+                    if let Some(from_fixture) =
+                        self.python_fixture_param_type(file, Some(scope), name)
+                    {
+                        return Some(from_fixture);
+                    }
+                }
                 return None;
             }
             // An implicit `self`: a bare name inside a method can be the
@@ -1133,12 +1251,60 @@ impl Resolver {
             .field_initializers
             .get(&format!("{file}:{file}::{owner}:{field}"))?;
         let family = self.family_of_file(file)?;
+        if let Some(static_ref) = shape.strip_prefix("static_member:") {
+            if let Some((type_name, member)) = static_ref.split_once('.') {
+                if let Some(ty) = self.field_type_on(file, type_name, member) {
+                    return Some(ty);
+                }
+                // `struct Mgr { static let shared = Mgr() }` records `shared`
+                // in `scoped_receiver_types` under `Mgr` (or `file::Mgr`).
+                if let Some(ty) = self
+                    .scoped_receiver_types
+                    .get(&format!("{file}:{type_name}:{member}"))
+                    .or_else(|| {
+                        self.scoped_receiver_types
+                            .get(&format!("{file}:{file}::{type_name}:{member}"))
+                    })
+                {
+                    return Some(ty.clone());
+                }
+                // Cross-file singleton: look up any file declaring `type_name`
+                // with a `member` of that type.
+                if let Some(candidates) = self.symbol_index.get(type_name) {
+                    for (cand_file, kind, cand_family, _) in candidates {
+                        if *cand_family == family
+                            && matches!(
+                                kind,
+                                SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum
+                            )
+                        {
+                            if let Some(ty) = self.field_type_on(cand_file, type_name, member) {
+                                return Some(ty);
+                            }
+                            if let Some(ty) = self
+                                .scoped_receiver_types
+                                .get(&format!("{cand_file}:{type_name}:{member}"))
+                                .or_else(|| {
+                                    self.scoped_receiver_types.get(&format!(
+                                        "{cand_file}:{cand_file}::{type_name}:{member}"
+                                    ))
+                                })
+                            {
+                                return Some(ty.clone());
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+        }
         if family == LangFamily::Python
             && self.python_class_named(file, Some(file), shape).is_some()
         {
             return Some(shape.clone());
         }
-        self.factory_return_type(family, file, None, shape)
+        let scope = (family == LangFamily::Kotlin).then_some(owner);
+        self.factory_return_type(family, file, scope, shape)
     }
 
     /// Record `self.<field> = callee(..)` as `field`'s initializer on the class
@@ -1606,5 +1772,187 @@ impl Resolver {
                 }
             }
         }
+    }
+
+    /// True when `name` at `site_byte` in `ext` refers to an unconditional,
+    /// non-rebound Python function-local import alias (`from . import m as cr`)
+    /// recorded in `python_safe_local_import_aliases`, not shadowed by an inner
+    /// binding and occurring strictly after the import statement.
+    pub(super) fn is_safe_python_local_import_alias(
+        &self,
+        ext: &Extraction,
+        scope: Option<&str>,
+        name: &str,
+        site_byte: usize,
+    ) -> bool {
+        if LangFamily::from_lang(&ext.language) != LangFamily::Python {
+            return false;
+        }
+        let Some(scope) = scope else {
+            return false;
+        };
+        let Some(binding) = ext.local_binding_at(site_byte, name) else {
+            return false;
+        };
+        if binding.scope.as_deref() != Some(scope) {
+            return false;
+        }
+        let Some(&import_byte) = self.python_safe_local_import_aliases.get(&(
+            ext.file_path.clone(),
+            scope.to_string(),
+            name.to_string(),
+        )) else {
+            return false;
+        };
+        site_byte > import_byte
+    }
+
+    /// Resolves `tuple_elem:<idx>:<callee_shape>` for Python tuple unpacking
+    /// (`table, other = unannotated_pair()`).
+    pub(super) fn python_tuple_element_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        callee_shape: &str,
+        idx: usize,
+    ) -> Option<String> {
+        let (callee_file, callee) =
+            self.resolve_factory_callee(LangFamily::Python, file, scope, callee_shape)?;
+        if self
+            .python_decorated
+            .contains(&(callee_file.clone(), callee.clone()))
+        {
+            return None;
+        }
+        let elems = self
+            .python_tuple_returns
+            .get(&(callee_file.clone(), callee))?;
+        let raw = elems.get(idx)?.as_deref()?;
+        let mut nominal = Self::admissible_nominal_type(raw)?;
+        if callee_file != file {
+            nominal = self.python_annotation_class(&callee_file, &nominal)?;
+        }
+        (self.unique_indexed_type(LangFamily::Python, &nominal)
+            || self.names_one_type_in_both(file, &callee_file, &nominal))
+        .then_some(nominal)
+    }
+
+    /// Resolves an untyped pytest fixture parameter in a `test_*` function or
+    /// another `@pytest.fixture` function by finding the nearest matching
+    /// `@pytest.fixture` in the same file or an ancestor `conftest.py`.
+    pub(super) fn python_fixture_param_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        param_name: &str,
+    ) -> Option<String> {
+        let scope = scope?;
+        if self.python_parametrized_params.contains(&(
+            file.to_string(),
+            scope.to_string(),
+            param_name.to_string(),
+        )) {
+            return None;
+        }
+        let bare_fn = scope
+            .rsplit("::")
+            .next()
+            .unwrap_or(scope)
+            .rsplit('.')
+            .next()
+            .unwrap_or(scope);
+        let is_test_or_fixture = bare_fn.starts_with("test_")
+            || self
+                .python_pytest_fixtures
+                .get(&(file.to_string(), bare_fn.to_string()))
+                .and_then(|o| o.as_deref())
+                == Some(scope);
+        if !is_test_or_fixture {
+            return None;
+        }
+        // 1. Same-file fixture, else walk ancestor directories for `conftest.py`.
+        let found: Option<(String, String)> = if let Some(entry) = self
+            .python_pytest_fixtures
+            .get(&(file.to_string(), param_name.to_string()))
+        {
+            entry.as_ref().map(|q| (file.to_string(), q.clone()))
+        } else {
+            let mut dir = Self::parent_dir(file);
+            loop {
+                let conftest = if dir.is_empty() || dir == "." {
+                    "conftest.py".to_string()
+                } else {
+                    format!("{dir}/conftest.py")
+                };
+                if let Some(entry) = self
+                    .python_pytest_fixtures
+                    .get(&(conftest.clone(), param_name.to_string()))
+                {
+                    break entry.as_ref().map(|q| (conftest, q.clone()));
+                }
+                if dir.is_empty() || dir == "." {
+                    break None;
+                }
+                let next = Self::parent_dir(&dir);
+                if next == dir {
+                    break None;
+                }
+                dir = next;
+            }
+        };
+        let (fixture_file, fixture_qname) = found?;
+        self.python_fixture_return_type(file, &fixture_file, &fixture_qname, 0)
+    }
+
+    fn python_fixture_return_type(
+        &self,
+        caller_file: &str,
+        fn_file: &str,
+        fn_qname: &str,
+        depth: u8,
+    ) -> Option<String> {
+        if let Some(written) = self
+            .return_types
+            .get(&(fn_file.to_string(), fn_qname.to_string()))
+        {
+            let mut nominal = Self::admissible_nominal_type(written)?;
+            if fn_file != caller_file {
+                nominal = self.python_annotation_class(fn_file, &nominal)?;
+            }
+            return (self.unique_indexed_type(LangFamily::Python, &nominal)
+                || self.names_one_type_in_both(caller_file, fn_file, &nominal))
+            .then_some(nominal);
+        }
+        if depth >= 2 {
+            return None;
+        }
+        let callee_shape = self
+            .python_inferred_returns
+            .get(&(fn_file.to_string(), fn_qname.to_string()))?;
+        // First check if `callee_shape` directly names a class constructor in `fn_file`.
+        if Self::is_plain_ident(callee_shape) {
+            let cand = if fn_file != caller_file {
+                self.python_annotation_class(fn_file, callee_shape)
+            } else {
+                Some(callee_shape.clone())
+            };
+            if let Some(nominal) = cand {
+                if self.unique_indexed_type(LangFamily::Python, &nominal)
+                    || self.names_one_type_in_both(caller_file, fn_file, &nominal)
+                {
+                    return Some(nominal);
+                }
+            }
+        }
+        // Otherwise follow one helper call (`return make_engine()`).
+        let (next_file, next_qname) =
+            self.resolve_factory_callee(LangFamily::Python, fn_file, None, callee_shape)?;
+        if self
+            .python_decorated
+            .contains(&(next_file.clone(), next_qname.clone()))
+        {
+            return None;
+        }
+        self.python_fixture_return_type(caller_file, &next_file, &next_qname, depth + 1)
     }
 }

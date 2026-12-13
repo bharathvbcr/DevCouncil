@@ -2136,6 +2136,10 @@ pub struct Extraction {
     /// resolver, which sees every file, abstains on such a name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub swift_type_aliases: Vec<String>,
+    /// Resolved Swift `typealias` definitions `(holder, name, target)` for
+    /// non-generic, readable aliases declared outside function bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swift_type_alias_defs: Vec<SwiftTypeAliasDef>,
     /// Whether a Go file carries a build constraint — a `//go:build` or
     /// `// +build` directive, or an implicit `_GOOS`/`_GOARCH` filename suffix.
     /// Always false for non-Go files.
@@ -2355,6 +2359,15 @@ pub struct Extraction {
     /// Sorted and deduplicated; empty for every other language.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamic_dispatch: Vec<DynamicDispatch>,
+    /// Extracted Python-only semantic facts used for local-import alias safety,
+    /// pytest fixture typing, and return-type / tuple-return inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_facts: Option<PythonExtraFacts>,
+    /// Extracted Kotlin-only semantic facts used for lambda-span guarding,
+    /// expression-body return inference, lambda parameter typing, and
+    /// reified/Class<T> factory typing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kotlin_facts: Option<KotlinExtraFacts>,
     /// Qualified names of C/C++/ObjC/CUDA file-private `static` free functions
     /// defined in non-header translation units (internal linkage).
     ///
@@ -2837,6 +2850,64 @@ pub struct ExtractedLiteral {
 /// has at emission time — a typed parameter / `let x: T`, or a simple
 /// construction shape (`T::new`, `T{..}`, `new T()`, `factory`). Resolve reads
 /// them through the same `LocalBinding` row rather than a parallel table.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SwiftTypeAliasDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    pub name: String,
+    pub target: String,
+}
+
+/// Python-only facts collected in `pyfacts::collect`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonExtraFacts {
+    /// `(enclosing_scope_name, alias_name, import_start_byte)` for unconditional,
+    /// non-rebound function-local import aliases (`from . import m as cr`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub safe_local_import_aliases: Vec<(String, String, usize)>,
+    /// Qualified names of functions decorated with `@pytest.fixture`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_fixtures: Vec<String>,
+    /// `(qualified_fn_name, param_name)` overridden by `@pytest.mark.parametrize`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parametrized_params: Vec<(String, String)>,
+    /// `(qualified_fn_name, callee_name)` for unannotated functions whose sole
+    /// return shape is a bare call (`return make_engine()`, `return Engine(5)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred_returns: Vec<(String, String)>,
+    /// `(qualified_fn_name, element_types)` for unannotated functions returning
+    /// a tuple of locally constructed instances (`return table, other`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tuple_returns: Vec<(String, Vec<Option<String>>)>,
+}
+
+/// Kotlin-only semantic facts collected in `kotlinfacts::collect`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KotlinExtraFacts {
+    /// `(start_byte, end_byte)` of every `lambda_literal` in the file (`kg.H1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lambda_spans: Vec<(usize, usize)>,
+    /// `(qualified_fn_name, callee_shape)` for expression-body functions with no
+    /// written return type (`private fun zqBuild() = ZqService()`, `kg.Z4`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred_returns: Vec<(String, String)>,
+    /// `(qualified_fn_name, param_idx, lambda_param_types)` for parameters with
+    /// non-receiver function types (`map: (File) -> T?`, `kg.Z2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fn_lambda_param_types: Vec<(String, usize, Vec<Option<String>>)>,
+    /// `(qualified_fn_name, type_param_idx)` for generic functions whose explicit
+    /// return type equals one of their declared type parameters (`kg.Z5`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_param_returning_fns: Vec<(String, usize)>,
+    /// `(qualified_fn_name, value_param_idx)` for generic functions returning `T`
+    /// where `value_param_idx` has type `Class<T>` or `KClass<T>` (`kg.Z6`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_arg_returning_fns: Vec<(String, usize)>,
+    /// Qualified names of Kotlin methods marked `private` (never inherited by subclasses).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_methods: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LocalBinding {
     pub start_byte: usize,

@@ -1327,14 +1327,24 @@ impl Resolver {
                         } else {
                             (String::new(), String::new())
                         };
+                        let call_scope = read_scope(call.caller_symbol.as_deref(), &call.span);
+                        let blocked_by_local = ext
+                            .local_binding_at(call.span.start_byte, &recv)
+                            .is_some()
+                            && !self.is_safe_python_local_import_alias(
+                                ext,
+                                call_scope.as_deref(),
+                                &recv,
+                                call.span.start_byte,
+                            );
                         if !recv.is_empty() && !method.is_empty()
-                            && ext.local_binding_at(call.span.start_byte, &recv).is_none()
+                            && !blocked_by_local
                             && !self.rust_import_rung_declines(family, &ext.file_path, &recv, Site::of(call.span.start_byte)) {
                             {
                                 if let Some((target_f, imported)) = self.import_binding_for_site(
                                     family,
                                     &ext.file_path,
-                                    read_scope(call.caller_symbol.as_deref(), &call.span).as_deref(),
+                                    call_scope.as_deref(),
                                     &recv,
                                     Site::of(call.span.start_byte),
                                 ) {
@@ -2083,8 +2093,14 @@ impl Resolver {
                     // the lambda's receiver, and the extraction records no
                     // lambda-literal spans, so the rung would bind the
                     // enclosing class's member at ReceiverType 1.0 wrongly.
+                    let kotlin_outside_lambda = family == LangFamily::Kotlin
+                        && !ext.kotlin_facts.as_ref().is_some_and(|f| {
+                            f.lambda_spans
+                                .iter()
+                                .any(|&(s, e)| call.span.start_byte >= s && call.span.start_byte <= e)
+                        });
                     if resolution.is_none()
-                        && family == LangFamily::Swift
+                        && (family == LangFamily::Swift || kotlin_outside_lambda)
                         && call.receiver_expr.is_none()
                         && ext
                             .local_binding_at(call.span.start_byte, &call.callee_name)
@@ -2097,17 +2113,27 @@ impl Resolver {
                                 !self.scope_declares_local(&ext.file_path, caller, &call.callee_name)
                             })
                         {
+                            let answer = if family == LangFamily::Kotlin {
+                                self.kotlin_bare_inherited_member(
+                                    &ext.file_path,
+                                    caller,
+                                    &call.callee_name,
+                                )
+                            } else {
+                                self.implicit_receiver_target(
+                                    &ext.file_path,
+                                    family,
+                                    caller,
+                                    &call.callee_name,
+                                    call.span.start_byte,
+                                )
+                            };
                             if let Some(ImplicitReceiverAnswer::Unique {
                                 target_file,
                                 target_symbol,
                                 receiver_type,
-                            }) = self.implicit_receiver_target(
-                                &ext.file_path,
-                                family,
-                                caller,
-                                &call.callee_name,
-                                call.span.start_byte,
-                            ) {
+                            }) = answer
+                            {
                                 resolution = Some(Arc::new(Resolution::ReceiverType {
                                     target_symbol,
                                     target_file,

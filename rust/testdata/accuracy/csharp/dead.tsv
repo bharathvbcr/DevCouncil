@@ -1,0 +1,6 @@
+# Dead-code truth for C# fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+truly_dead	Program.cs::Program.DeadHelper	private static method, uncalled
+live	Program.cs::Program.UsedHelper	called from Program.Main
+exported_unreferenced	Program.cs::App	namespace container in Exe .csproj
+exported_unreferenced	Program.cs::App.Program	class container in Exe .csproj
+exempt	Program.cs::Program.Main	C# entry point

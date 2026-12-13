@@ -858,6 +858,18 @@ pub(super) fn collect_site_bindings(
                                     initializer = Some(hint);
                                 }
                                 held_by = binders.binder_wrapper(node, name, scope);
+                            } else if lang == "python"
+                                && declared_type.is_none()
+                                && initializer.is_none()
+                            {
+                                initializer =
+                                    crate::pyfacts::local_initializer_hint(scope, source, name);
+                            } else if lang == "kotlin" && declared_type.is_none() {
+                                if let Some(hint) =
+                                    crate::kotlinfacts::local_initializer_hint(scope, source, name)
+                                {
+                                    initializer = Some(hint);
+                                }
                             }
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,

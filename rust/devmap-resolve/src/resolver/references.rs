@@ -483,6 +483,12 @@ impl Resolver {
         if ext
             .local_binding_at(reference.span.start_byte, receiver)
             .is_some()
+            && !self.is_safe_python_local_import_alias(
+                ext,
+                reference.enclosing_symbol.as_deref(),
+                receiver,
+                reference.span.start_byte,
+            )
         {
             return None;
         }

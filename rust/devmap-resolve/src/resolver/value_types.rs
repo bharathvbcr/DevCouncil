@@ -346,6 +346,30 @@ impl Resolver {
             match self.lookup_in_package(file, shape) {
                 Some(found) => Some(found),
                 None => {
+                    // Kotlin member factory inside the same class (`private val svc = zqBuild()`).
+                    if family == LangFamily::Kotlin {
+                        if let Some(owner) = scope.and_then(|s| {
+                            self.declaring_type_of(file, s)
+                                .map(str::to_string)
+                                .or_else(|| self.self_type_at(file, LangFamily::Kotlin, s))
+                                .or_else(|| {
+                                    let tail = s.rsplit("::").next().unwrap_or(s);
+                                    Some(tail.rsplit('.').next().unwrap_or(tail).to_string())
+                                })
+                        }) {
+                            if let Some(hits) = self.type_methods.get(&(
+                                LangFamily::Kotlin,
+                                owner,
+                                shape.to_string(),
+                            )) {
+                                let local: Vec<_> =
+                                    hits.iter().filter(|(p, _)| p == file).collect();
+                                if local.len() == 1 {
+                                    return Some(local[0].clone());
+                                }
+                            }
+                        }
+                    }
                     if family == LangFamily::Python
                         && !self.python_bare_name_has_one_provider(file, shape)
                     {
@@ -437,6 +461,19 @@ impl Resolver {
         scope: Option<&str>,
         shape: &str,
     ) -> Option<String> {
+        // Kotlin stdlib String-returning methods (`title.lowercase()`, `kg.Z1`).
+        if family == LangFamily::Kotlin {
+            if let Some((recv, method)) = shape.trim().rsplit_once('.') {
+                if Self::is_plain_ident(recv) && Self::is_kotlin_string_returning_method(method) {
+                    let recv_ty = self
+                        .receiver_type_for(file, scope, recv, None)
+                        .or_else(|| self.lookup_declared_type_name(file, scope, recv));
+                    if matches!(recv_ty.as_deref(), Some("String" | "kotlin.String")) {
+                        return Some("String".to_string());
+                    }
+                }
+            }
+        }
         let (callee_file, callee) = self.resolve_factory_callee(family, file, scope, shape)?;
         // A Python callable a decorator may wrap returns whatever the decorator
         // makes of it, not what its own annotation says.
@@ -447,10 +484,70 @@ impl Resolver {
         {
             return None;
         }
-        let written = self
+        let Some(written) = self
             .return_types
-            .get(&(callee_file.clone(), callee.clone()))?;
-        let mut nominal = Self::admissible_nominal_type(written)?;
+            .get(&(callee_file.clone(), callee.clone()))
+        else {
+            // Kotlin expression-body return inference (`private fun zqBuild() = ZqService()`, `kg.Z4`).
+            if family == LangFamily::Kotlin {
+                let inferred = self
+                    .kotlin_inferred_returns
+                    .get(&(callee_file.clone(), callee))?;
+                if Self::is_plain_ident(inferred)
+                    && (self.unique_indexed_type(LangFamily::Kotlin, inferred)
+                        || self.names_one_type_in_both(file, &callee_file, inferred))
+                {
+                    return Some(inferred.clone());
+                }
+            }
+            return None;
+        };
+        let Some(mut nominal) = Self::admissible_nominal_type(written) else {
+            // Kotlin generic collection/stdlib return (`List<String>` -> `List`, `kg.Z3`).
+            // Nullable (`List<String>?`), platform (`List<String>!`), and star-projected
+            // (`List<*>`) types abstain, as does any base name the corpus itself declares.
+            if family == LangFamily::Kotlin {
+                let trimmed = written.trim();
+                if !trimmed.ends_with('?') && !trimmed.ends_with('!') && !trimmed.contains('*') {
+                    if let Some((base, _)) = trimmed.split_once('<') {
+                        let base = base.trim().rsplit('.').next().unwrap_or(base.trim());
+                        let declared_in_corpus = self.symbol_index.get(base).is_some_and(|cands| {
+                            cands.iter().any(|(_, kind, fam, _)| {
+                                LangFamily::Kotlin.admits(*fam)
+                                    && matches!(
+                                        kind,
+                                        SymbolKind::Class
+                                            | SymbolKind::Struct
+                                            | SymbolKind::Interface
+                                    )
+                            })
+                        });
+                        if !declared_in_corpus
+                            && matches!(
+                                base,
+                                "List"
+                                    | "MutableList"
+                                    | "Set"
+                                    | "MutableSet"
+                                    | "Map"
+                                    | "MutableMap"
+                                    | "Collection"
+                                    | "Iterable"
+                                    | "Sequence"
+                                    | "Array"
+                                    | "Flow"
+                                    | "StateFlow"
+                                    | "SharedFlow"
+                                    | "String"
+                            )
+                        {
+                            return Some(base.to_string());
+                        }
+                    }
+                }
+            }
+            return None;
+        };
         if nominal == "Self" {
             nominal = self.declaring_type_of(&callee_file, &callee)?.to_string();
         }
@@ -465,6 +562,69 @@ impl Resolver {
         .then_some(nominal)
     }
 
+    fn is_kotlin_string_returning_method(method: &str) -> bool {
+        matches!(
+            method,
+            "lowercase"
+                | "uppercase"
+                | "trim"
+                | "trimStart"
+                | "trimEnd"
+                | "substring"
+                | "substringBefore"
+                | "substringAfter"
+                | "substringBeforeLast"
+                | "substringAfterLast"
+                | "replace"
+                | "replaceFirst"
+                | "removePrefix"
+                | "removeSuffix"
+                | "removeSurrounding"
+                | "drop"
+                | "dropLast"
+                | "take"
+                | "takeLast"
+                | "padStart"
+                | "padEnd"
+                | "reversed"
+                | "repeat"
+                | "toLowerCase"
+                | "toUpperCase"
+                | "capitalize"
+                | "decapitalize"
+        )
+    }
+
+    /// Resolves `element_of:<factory>` for Swift closures over a collection
+    /// returned by a factory (`let xs = loadItems(); xs.map { $0.weight() }`).
+    /// Unwraps `[T]` or `Array<T>` from the resolved callee's return type.
+    pub(super) fn collection_factory_element_type(
+        &self,
+        family: LangFamily,
+        file: &str,
+        scope: Option<&str>,
+        shape: &str,
+    ) -> Option<String> {
+        let (callee_file, callee) = self.resolve_factory_callee(family, file, scope, shape)?;
+        let written = self
+            .return_types
+            .get(&(callee_file.clone(), callee.clone()))?;
+        let trimmed = written.trim().trim_end_matches(['?', '!']).trim();
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("Array<")
+                    .and_then(|s| s.strip_suffix('>'))
+            })?
+            .trim();
+        let nominal = Self::admissible_nominal_type(inner)?;
+        (self.unique_indexed_type(family, &nominal)
+            || self.names_one_type_in_both(file, &callee_file, &nominal))
+        .then_some(nominal)
+    }
+
     pub(super) fn unique_js_ts_interface(&self, name: &str) -> bool {
         let Some(candidates) = self.symbol_index.get(name) else {
             return false;
@@ -472,6 +632,28 @@ impl Resolver {
         let mut count = 0usize;
         for (_, kind, candidate_family, _) in candidates {
             if !LangFamily::JsTs.admits(*candidate_family) {
+                continue;
+            }
+            if matches!(
+                kind,
+                SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
+            ) {
+                count += 1;
+                if count > 1 {
+                    return false;
+                }
+            }
+        }
+        count == 1
+    }
+
+    pub(super) fn unique_kotlin_type_or_interface(&self, name: &str) -> bool {
+        let Some(candidates) = self.symbol_index.get(name) else {
+            return false;
+        };
+        let mut count = 0usize;
+        for (_, kind, candidate_family, _) in candidates {
+            if !LangFamily::Kotlin.admits(*candidate_family) {
                 continue;
             }
             if matches!(

@@ -49,6 +49,16 @@ impl Resolver {
         self.python_dynamic_all.clear();
         self.python_scoped_import_bindings.clear();
         self.python_ambiguous_scoped_imports.clear();
+        self.python_safe_local_import_aliases.clear();
+        self.python_pytest_fixtures.clear();
+        self.python_parametrized_params.clear();
+        self.python_inferred_returns.clear();
+        self.python_tuple_returns.clear();
+        self.kotlin_inferred_returns.clear();
+        self.kotlin_fn_lambda_param_types.clear();
+        self.kotlin_type_param_returning_fns.clear();
+        self.kotlin_class_arg_returning_fns.clear();
+        self.kotlin_private_methods.clear();
         self.subtypes.clear();
         self.import_bindings.clear();
         self.cstyle_included_files.clear();
@@ -78,6 +88,7 @@ impl Resolver {
         self.swift_module_by_file.clear();
         self.jvm_package_by_file.clear();
         self.swift_type_aliases.clear();
+        self.swift_type_alias_defs.clear();
         self.swift_unassigned_type_mentions.clear();
         self.swift_type_header_mentions.clear();
         self.jvm_package_symbols.clear();
@@ -383,6 +394,77 @@ impl Resolver {
                 self.scope_locals
                     .insert((ext.file_path.clone(), scope.clone(), local.clone()));
             }
+            if family == LangFamily::Python {
+                if let Some(facts) = ext.python_facts.as_ref() {
+                    for (scope, alias, start_byte) in &facts.safe_local_import_aliases {
+                        self.python_safe_local_import_aliases.insert(
+                            (ext.file_path.clone(), scope.clone(), alias.clone()),
+                            *start_byte,
+                        );
+                    }
+                    for qname in &facts.pytest_fixtures {
+                        let bare = qname
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(qname.as_str())
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(qname.as_str());
+                        let key = (ext.file_path.clone(), bare.to_string());
+                        match self.python_pytest_fixtures.entry(key) {
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                e.insert(Some(qname.clone()));
+                            }
+                            std::collections::btree_map::Entry::Occupied(mut e) => {
+                                if e.get().as_deref() != Some(qname.as_str()) {
+                                    e.insert(None);
+                                }
+                            }
+                        }
+                    }
+                    for (qname, param) in &facts.parametrized_params {
+                        self.python_parametrized_params.insert((
+                            ext.file_path.clone(),
+                            qname.clone(),
+                            param.clone(),
+                        ));
+                    }
+                    for (qname, callee) in &facts.inferred_returns {
+                        self.python_inferred_returns
+                            .insert((ext.file_path.clone(), qname.clone()), callee.clone());
+                    }
+                    for (qname, elems) in &facts.tuple_returns {
+                        self.python_tuple_returns
+                            .insert((ext.file_path.clone(), qname.clone()), elems.clone());
+                    }
+                }
+            }
+            if family == LangFamily::Kotlin {
+                if let Some(facts) = ext.kotlin_facts.as_ref() {
+                    for (qname, callee) in &facts.inferred_returns {
+                        self.kotlin_inferred_returns
+                            .insert((ext.file_path.clone(), qname.clone()), callee.clone());
+                    }
+                    for (qname, param_idx, types) in &facts.fn_lambda_param_types {
+                        self.kotlin_fn_lambda_param_types.insert(
+                            (ext.file_path.clone(), qname.clone(), *param_idx),
+                            types.clone(),
+                        );
+                    }
+                    for (qname, tidx) in &facts.type_param_returning_fns {
+                        self.kotlin_type_param_returning_fns
+                            .insert((ext.file_path.clone(), qname.clone()), *tidx);
+                    }
+                    for (qname, pidx) in &facts.class_arg_returning_fns {
+                        self.kotlin_class_arg_returning_fns
+                            .insert((ext.file_path.clone(), qname.clone()), *pidx);
+                    }
+                    for qname in &facts.private_methods {
+                        self.kotlin_private_methods
+                            .insert((ext.file_path.clone(), qname.clone()));
+                    }
+                }
+            }
             if LangFamily::from_lang(&ext.language) == LangFamily::JsTs
                 && ext
                     .exports
@@ -556,6 +638,19 @@ impl Resolver {
             }
             self.swift_type_aliases
                 .extend(ext.swift_type_aliases.iter().cloned());
+            for def in &ext.swift_type_alias_defs {
+                let key = (def.holder.clone(), def.name.clone());
+                match self.swift_type_alias_defs.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(Some(def.target.clone()));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        if slot.get().as_deref() != Some(def.target.as_str()) {
+                            slot.insert(None);
+                        }
+                    }
+                }
+            }
             if family == LangFamily::Swift {
                 // A generic parameter's declaration is a `Type` reference like
                 // any other: `id<Item>(_ x: Item) -> Item` has one for the
@@ -1733,6 +1828,28 @@ impl Resolver {
                         self.field_initializers
                             .entry(format!("{}:{}:{}", ext.file_path, scope, receiver))
                             .or_insert(shape);
+                    }
+                }
+                // A Swift property initialized from a static member read
+                // (`private let m = Mgr.shared`): record the `Type.member`
+                // initializer so `field_initializer_type` can resolve `m`'s type.
+                if family == LangFamily::Swift && reference.kind == ReferenceKind::Name {
+                    if let (Some(scope), Some(type_name)) = (
+                        reference.enclosing_symbol.as_deref(),
+                        reference.receiver_expr.as_deref(),
+                    ) {
+                        if type_name.chars().next().is_some_and(char::is_uppercase) {
+                            let scope_key = if scope.contains("::") {
+                                scope.to_string()
+                            } else {
+                                format!("{}::{}", ext.file_path, scope)
+                            };
+                            self.field_initializers
+                                .entry(format!("{}:{}:{}", ext.file_path, scope_key, receiver))
+                                .or_insert_with(|| {
+                                    format!("static_member:{type_name}.{}", reference.name)
+                                });
+                        }
                     }
                 }
                 let is_type_scope = reference.enclosing_symbol.as_deref().is_some_and(|scope| {

@@ -1403,6 +1403,8 @@ pub(super) fn extract_treesitter_before_deadline(
                     deadline,
                 );
                 let py_facts = crate::pyfacts::collect(root, source, lang, &symbols, deadline);
+                let kotlin_facts =
+                    crate::kotlinfacts::collect(root, source, lang, &symbols, deadline);
                 // Bound rather than returned: the embedded-script merge below
                 // still has to run, and it mutates this value in place.
                 let mut extraction = Extraction {
@@ -1435,6 +1437,11 @@ pub(super) fn extract_treesitter_before_deadline(
                     },
                     swift_type_aliases: if lang == "swift" {
                         crate::swiftscope::declared_aliases(root, source)
+                    } else {
+                        Vec::new()
+                    },
+                    swift_type_alias_defs: if lang == "swift" {
+                        crate::swiftscope::declared_alias_defs(root, source)
                     } else {
                         Vec::new()
                     },
@@ -1477,6 +1484,8 @@ pub(super) fn extract_treesitter_before_deadline(
                     decl_gaps: jvm_facts.decl_gaps,
                     recovered_decl_ranges: semi_ranges,
                     dynamic_dispatch: py_facts.dynamic_dispatch,
+                    python_facts: py_facts.extra,
+                    kotlin_facts,
                     tu_private_statics: Vec::new(),
                     java_facts: None,
                     cpp_usings: cpp_using_extraction.usings,

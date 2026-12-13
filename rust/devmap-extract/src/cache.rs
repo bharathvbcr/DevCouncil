@@ -957,7 +957,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 adds language-promotion extractor facts: `swift_type_alias_defs`
+/// (Swift typealias definitions and parameter/return alias expansion),
+/// `python_facts` (Python `__all__` exports, module-level aliases, pytest
+/// fixtures, inferred return types, and safe local import aliases), and
+/// `kotlin_facts` (Kotlin visibility, companion/object receivers, extension
+/// functions, typed locals, and inherited member visibility).
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

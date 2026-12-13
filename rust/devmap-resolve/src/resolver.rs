@@ -728,6 +728,9 @@ pub struct Resolver {
     /// Every name any Swift file declares with `typealias`; see
     /// [`Extraction::swift_type_aliases`].
     swift_type_aliases: BTreeSet<String>,
+    /// Resolved Swift `typealias` targets keyed by `(holder, alias_name)`.
+    /// `None` value indicates conflicting targets across files (abstain).
+    swift_type_alias_defs: BTreeMap<(Option<String>, String), Option<String>>,
     /// `(file, enclosing symbol, bare type name)` to how many `Type`
     /// references with no assigned name a Swift declaration makes of it. A
     /// callable that writes `-> Inner` makes one; a generic clause adds another.
@@ -881,6 +884,32 @@ pub struct Resolver {
     /// Corpus-wide C# namespace, type, and member index for `using` / `using static`
     /// / `using Alias = ...` / enclosing-namespace lookup (`csharp_using.rs`).
     csharp_index: csharp_using::CSharpIndex,
+    /// `(file, enclosing_scope, alias_name)` -> `import_start_byte` for safe
+    /// Python function-local import aliases (`py.AR1`).
+    python_safe_local_import_aliases: BTreeMap<(String, String, String), usize>,
+    /// `(file, bare_fixture_name)` -> `Some(qualified_fn_name)` for `@pytest.fixture`
+    /// functions (`None` if multiple fixtures share the bare name in one file).
+    python_pytest_fixtures: BTreeMap<(String, String), Option<String>>,
+    /// `(file, qualified_fn_name, param_name)` overridden by `@pytest.mark.parametrize`.
+    python_parametrized_params: BTreeSet<(String, String, String)>,
+    /// `(file, qualified_fn_name)` -> callee shape for unannotated Python functions
+    /// returning a single bare call (used for pytest fixture return inference).
+    python_inferred_returns: BTreeMap<(String, String), String>,
+    /// `(file, qualified_fn_name)` -> tuple element class names for unannotated
+    /// Python functions returning a tuple of locally constructed instances (`py.Z4`).
+    python_tuple_returns: BTreeMap<(String, String), Vec<Option<String>>>,
+    /// `(file, qualified_fn_name)` -> callee shape for Kotlin expression-body
+    /// functions without a written return type (`kg.Z4`).
+    kotlin_inferred_returns: BTreeMap<(String, String), String>,
+    /// `(file, qualified_fn_name, param_idx)` -> parameter types of a non-receiver
+    /// function-type parameter (`kg.Z2`).
+    kotlin_fn_lambda_param_types: BTreeMap<(String, String, usize), Vec<Option<String>>>,
+    /// `(file, qualified_fn_name)` -> returned type-parameter index (`kg.Z5`).
+    kotlin_type_param_returning_fns: BTreeMap<(String, String), usize>,
+    /// `(file, qualified_fn_name)` -> `Class<T>` / `KClass<T>` parameter index (`kg.Z6`).
+    kotlin_class_arg_returning_fns: BTreeMap<(String, String), usize>,
+    /// `(file, qualified_fn_name)` for Kotlin `private` methods (never inherited).
+    kotlin_private_methods: BTreeSet<(String, String)>,
 }
 
 impl Default for Resolver {
@@ -1050,6 +1079,7 @@ impl Resolver {
             swift_module_by_file: BTreeMap::new(),
             jvm_package_by_file: BTreeMap::new(),
             swift_type_aliases: BTreeSet::new(),
+            swift_type_alias_defs: BTreeMap::new(),
             swift_unassigned_type_mentions: BTreeMap::new(),
             swift_type_header_mentions: BTreeSet::new(),
             jvm_package_symbols: BTreeMap::new(),
@@ -1092,6 +1122,16 @@ impl Resolver {
             unique_basename: BTreeMap::new(),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
+            python_safe_local_import_aliases: BTreeMap::new(),
+            python_pytest_fixtures: BTreeMap::new(),
+            python_parametrized_params: BTreeSet::new(),
+            python_inferred_returns: BTreeMap::new(),
+            python_tuple_returns: BTreeMap::new(),
+            kotlin_inferred_returns: BTreeMap::new(),
+            kotlin_fn_lambda_param_types: BTreeMap::new(),
+            kotlin_type_param_returning_fns: BTreeMap::new(),
+            kotlin_class_arg_returning_fns: BTreeMap::new(),
+            kotlin_private_methods: BTreeSet::new(),
         }
     }
 }

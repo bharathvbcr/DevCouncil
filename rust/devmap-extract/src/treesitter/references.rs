@@ -151,6 +151,11 @@ pub(super) fn maybe_push_name_reference(
         assigned_to: rust_let_bound_from_field_use(node, source)
             .or_else(|| rust_let_bound_from_type_annotation(node, source))
             .or_else(|| {
+                (lang == "swift" && ref_kind == ReferenceKind::Name)
+                    .then(|| swift_property_bound_from_nav_use(node, source))
+                    .flatten()
+            })
+            .or_else(|| {
                 (ref_kind == ReferenceKind::Type)
                     .then(|| {
                         swift_parameter_bound_from_type(node, source)
@@ -960,4 +965,28 @@ fn java_type_segment_is_qualifier(node: Node) -> bool {
         }
     }
     false
+}
+
+/// `private let m = Mgr.shared`: when `node` is the member identifier (`shared`)
+/// of a Swift `navigation_expression` that directly initializes a single-name
+/// untyped `property_declaration`, returns the bound property name (`"m"`).
+fn swift_property_bound_from_nav_use(node: Node, source: &str) -> Option<String> {
+    let suffix = bounded_parent(node).filter(|p| p.kind() == "navigation_suffix")?;
+    let nav = bounded_parent(suffix).filter(|p| p.kind() == "navigation_expression")?;
+    let prop = bounded_parent(nav).filter(|p| p.kind() == "property_declaration")?;
+    let value = prop.child_by_field_name("value")?;
+    if value.id() != nav.id() {
+        return None;
+    }
+    let mut cursor = prop.walk();
+    if prop
+        .named_children(&mut cursor)
+        .any(|c| c.kind() == "type_annotation")
+    {
+        return None;
+    }
+    let pattern = prop.child_by_field_name("name")?;
+    let bound = pattern.child_by_field_name("bound_identifier")?;
+    let name = get_node_text(bound, source);
+    (!name.is_empty()).then_some(name)
 }

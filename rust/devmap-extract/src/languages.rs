@@ -765,6 +765,9 @@ pub fn detect_language(path: &Path) -> &'static str {
         || filename == "AndroidManifest.xml"
         // Read for its product types (`wiring::xcode_builds_only_apps`).
         || filename == "project.pbxproj"
+        // Read for executable-only C/C++ and C# application proofs (`wiring::module_private_scope_reason`).
+        || filename == "CMakeLists.txt"
+        || (filename.ends_with(".csproj") && filename.len() > ".csproj".len())
     {
         return "config";
     }

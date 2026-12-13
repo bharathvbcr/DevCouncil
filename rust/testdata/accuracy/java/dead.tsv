@@ -1,0 +1,4 @@
+# Dead-code truth for Java fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
+truly_dead	src/main/java/app/Main.java::Main.deadHelper	private static method, uncalled
+live	src/main/java/app/Main.java::Main.usedHelper	called from Main.main
+exempt	src/main/java/app/Main.java::Main.main	JVM entry point

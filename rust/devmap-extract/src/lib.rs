@@ -109,6 +109,8 @@ mod parse_repair;
 // Python-only facts (dynamic dispatch). Walks a parse tree; its one caller is
 // `treesitter::extract_treesitter`.
 #[cfg(feature = "parse")]
+mod kotlinfacts;
+#[cfg(feature = "parse")]
 mod pyfacts;
 pub mod pyproject;
 #[cfg(feature = "parse")]

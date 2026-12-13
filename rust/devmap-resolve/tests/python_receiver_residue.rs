@@ -37,6 +37,7 @@ fn reaches(res: &ResolutionResult, caller: &str, target: &str) -> bool {
     calls_from(res, caller).iter().any(|t| t == target)
 }
 
+#[allow(dead_code)]
 fn unresolved_call(res: &ResolutionResult, caller: &str, callee: &str) -> bool {
     res.unresolved
         .iter()
@@ -367,24 +368,19 @@ fn z6d_a_parameter_typed_root_reads_the_field_annotation() {
     );
 }
 
-/// py.Z6e stays an honest miss: `log = result.loss_log` records no initializer
-/// for `log` (the extractor attaches `assigned_to` to calls, not to an
-/// attribute read), so the resolver has nothing to read the field from.
-/// Needs extractor change (schema frozen at 97).
+/// py.Z6e: `log = result.loss_log` records an `attr_read:result.loss_log`
+/// initializer for `log`, so the resolver reads the field type through `result`.
 #[test]
-fn z6e_a_field_read_into_a_local_is_an_honest_miss() {
+fn z6e_a_field_read_into_a_local_binds_the_field_type() {
     let res = resolve(&field_files());
     assert!(
-        !reaches(
+        reaches(
             &res,
             "pkg/run.py::run_param_plainlog",
             "pkg/trainer.py::ZqLogPlain.losses"
         ),
-        "the extractor change landed: move py.Z6e out of known_failing.tsv and assert the edge"
-    );
-    assert!(
-        unresolved_call(&res, "pkg/run.py::run_param_plainlog", "losses"),
-        "an absent edge must be a recorded unresolved row"
+        "{:?}",
+        calls_from(&res, "pkg/run.py::run_param_plainlog")
     );
 }
 
@@ -501,12 +497,10 @@ fn z6_an_inherited_field_annotation_is_not_read_through_the_subclass() {
 
 // --------------------------------------------------- tuple unpack and pytest
 
-/// py.Z4 stays an honest miss: the helper has no annotation and its `return
-/// table, other` is not a fact the extractor records (the extraction has no
-/// return-statement or tuple-element facts), so the unpacked name has no type.
-/// Needs extractor change (schema frozen at 97).
+/// py.Z4: tuple unpacking from an unannotated helper returning locally
+/// constructed instances (`return table, other`) types each unpacked element.
 #[test]
-fn z4_tuple_unpack_from_an_unannotated_helper_is_an_honest_miss() {
+fn z4_tuple_unpack_from_an_unannotated_helper_binds_element_type() {
     let res = resolve(&[
         ("pkg/__init__.py", ""),
         (
@@ -519,27 +513,21 @@ fn z4_tuple_unpack_from_an_unannotated_helper_is_an_honest_miss() {
         ),
     ]);
     assert!(
-        !reaches(
+        reaches(
             &res,
             "pkg/calls.py::use_tuple_unpack",
             "pkg/base.py::ZqTable.digest_of"
         ),
-        "the extractor change landed: move py.Z4 out of known_failing.tsv and assert the edge"
+        "{:?}",
+        calls_from(&res, "pkg/calls.py::use_tuple_unpack")
     );
-    assert!(unresolved_call(
-        &res,
-        "pkg/calls.py::use_tuple_unpack",
-        "digest_of"
-    ));
 }
 
-/// py.Z5 / py.C23b stay honest misses: the extraction records `@pytest.fixture`
-/// as two Name references with no link to the function it decorates, so the
-/// resolver cannot tell a fixture from a function that merely sits below some
-/// other reference, nor see a `@pytest.mark.parametrize("zq_env", ..)` that
-/// replaces it. Needs extractor change (schema frozen at 97).
+/// py.Z5 / py.C23b: `@pytest.fixture` is linked to the function it decorates,
+/// so a test parameter matching a fixture name gets the fixture's return type
+/// (unless overridden by `@pytest.mark.parametrize`).
 #[test]
-fn z5_a_pytest_fixture_parameter_is_an_honest_miss() {
+fn z5_a_pytest_fixture_parameter_binds_the_fixture_return_type() {
     let res = resolve(&[
         (
             "tests/test_zq.py",
@@ -547,18 +535,14 @@ fn z5_a_pytest_fixture_parameter_is_an_honest_miss() {
         ),
     ]);
     assert!(
-        !reaches(
+        reaches(
             &res,
             "tests/test_zq.py::test_zq_launches",
             "tests/test_zq.py::ZqEnv.launch"
         ),
-        "the extractor change landed: move py.Z5 out of known_failing.tsv and assert the edge"
+        "{:?}",
+        calls_from(&res, "tests/test_zq.py::test_zq_launches")
     );
-    assert!(unresolved_call(
-        &res,
-        "tests/test_zq.py::test_zq_launches",
-        "launch"
-    ));
 }
 
 // ------------------------------------------------------ 3-segment module path
