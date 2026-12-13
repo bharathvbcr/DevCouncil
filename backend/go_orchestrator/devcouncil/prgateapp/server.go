@@ -69,6 +69,7 @@ type ServerConfig struct {
 	Runner             Runner
 	Reviewer           Stage2Reviewer
 	AutoFixPusher      AutoFixPusher
+	Notifier           RelayNotifier
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -406,7 +407,28 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	report, checkReq, ok := s.runStage1StaticChecks(ctx, installToken, job)
+	var runReport *prgate.Report
+	if ok {
+		reportCopy := report
+		runReport = &reportCopy
+	}
+
+	var intent *AutoFixIntent
+	if checkReq.Conclusion == "failure" {
+		built := BuildAutoFixIntent(job, checkReq, runReport, time.Now())
+		checkReq.Output.Summary = AppendAutoFixIntentSummary(checkReq.Output.Summary, built)
+		intent = &built
+	}
+
 	publishFinal(checkReq)
+
+	if intent != nil && s.cfg.Notifier != nil {
+		// Best-effort relay notification: never fail Check Run delivery if the
+		// optional notification hook is unavailable.
+		notifyCtx, notifyCancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
+		notifyCancel()
+	}
 	if !ok {
 		return
 	}

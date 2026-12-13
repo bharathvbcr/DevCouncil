@@ -79,6 +79,13 @@ func (p PullRequestBody) IsFork(baseRepo RepositoryBody) bool {
 	return false
 }
 
+// IsCrossRepository reports whether the PR head originates from a fork
+// repository distinct from the base repository. It shares the fail-closed
+// fork rule of PullRequestBody.IsFork.
+func (e PullRequestEvent) IsCrossRepository() bool {
+	return e.PullRequest.IsFork(e.Repository)
+}
+
 // RepositoryBody identifies the target repository and its visibility.
 type RepositoryBody struct {
 	ID         int64        `json:"id"`
