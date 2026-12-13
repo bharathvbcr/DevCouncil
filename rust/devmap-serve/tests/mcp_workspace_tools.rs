@@ -101,6 +101,20 @@ async fn an_untracked_registry_answers_across_its_repositories_with_every_root_n
     assert_eq!(proven["repository"]["root"], json!(app), "{impact}");
     assert_eq!(impact["complete"], json!(true), "{impact}");
     assert!(impact["evidence_tiers"]["defining_repo_import_and_call"].is_string());
+
+    let clones = call("devmap_workspace_clones", json!({"repo_path": app})).await;
+    let clones = ok(&clones);
+    assert_eq!(clones["complete"], json!(true), "{clones}");
+    assert_eq!(clones["repos_queried"], json!(2), "{clones}");
+    assert!(clones["groups"].is_array(), "{clones}");
+    assert!(clones["signed_symbols"].is_u64(), "{clones}");
+
+    let dead = call("devmap_workspace_dead", json!({"repo_path": app})).await;
+    let dead = ok(&dead);
+    assert_eq!(dead["complete"], json!(true), "{dead}");
+    assert_eq!(dead["repos_queried"], json!(2), "{dead}");
+    assert!(dead["symbols"].is_array(), "{dead}");
+    assert!(dead["walk_incomplete_reasons"].is_array(), "{dead}");
 }
 
 #[tokio::test]
@@ -156,6 +170,8 @@ async fn a_repository_with_no_registry_is_told_so() {
         ("devmap_workspace_search", json!({"query": "shared_helper"})),
         ("devmap_workspace_links", json!({})),
         ("devmap_federate_impact", json!({"symbol": "shared_helper"})),
+        ("devmap_workspace_clones", json!({})),
+        ("devmap_workspace_dead", json!({})),
     ] {
         let mut args = args;
         args["repo_path"] = json!(ws.app.display().to_string());
@@ -250,6 +266,8 @@ async fn a_pinned_server_reads_other_repositories_only_when_opted_in() {
             "devmap_federate_impact",
             json!({"repo_path": app, "symbol": "shared_helper"}),
         ),
+        ("devmap_workspace_clones", json!({"repo_path": app})),
+        ("devmap_workspace_dead", json!({"repo_path": app})),
     ];
 
     let pinned = Arc::new(StoreSlot::resolving(
