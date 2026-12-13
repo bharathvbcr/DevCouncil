@@ -1271,6 +1271,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_workspace_search", "workspace_search"),
     ("devmap_workspace_links", "workspace_links"),
     ("devmap_federate_impact", "federate_impact"),
+    ("devmap_workspace_clones", "workspace_clones"),
+    ("devmap_workspace_dead", "workspace_dead"),
 ];
 
 /// The declared tool names, in published order.
@@ -1995,6 +1997,42 @@ writes nothing.",
                 "additionalProperties": false
             }),
         ),
+        "workspace_clones" => (
+            "Exact and structural code clones joined across every repository this repository's own workspace registry declares, using persisted 64-bit body hashes. Each group carries its `kind`, `signature`, `min_nodes`, `repos`, `cross_repo`, and `members` (each with `repo` and `repository.root`). Reports `signed_symbols` and `unsigned_symbols` coverage denominators across queried stores. Read `unavailable` and `walk_incomplete_reasons` before treating an empty `groups` list as clean.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["exact", "structural"],
+                        "description": "Report only exact or structural clones. Omit for both."},
+                    "min_nodes": {"type": "integer", "minimum": 0, "default": 0,
+                        "description": "Drop groups whose smallest body is under this many parse nodes."},
+                    "cross_repo_only": {"type": "boolean", "default": false,
+                        "description": "When true, return only clone groups spanning two or more repositories."},
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
+                        "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
+                        "description": "Clone groups to return; `total` still counts all of them."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "workspace_dead" => (
+            "Direct cross-repository consumer annotations for exported symbols exempted from single-repo liveness (`EXPORTED_NOT_EXAMINED_REASON`), across every repository this repository's own workspace registry declares. Uses direct `ImportProviders` matching without transitive re-export traversal. Each symbol carries `direct_consumer_count`, `sample_consumers`, and `status` (`consumed`, `unverified_candidate`, or `no_workspace_consumers`). Zero-consumer symbols are labeled `unverified_candidate` rather than confirmed dead code whenever `skipped_reexports > 0` or any store is degraded or unexamined. Read `unavailable` and `walk_incomplete_reasons`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "maxLength": 4096,
+                        "description": "Filter exported candidates to one declared repository. All repositories are still scanned for consumers."},
+                    "unconsumed_only": {"type": "boolean", "default": false,
+                        "description": "When true, return only exported symbols with zero direct cross-repo consumers."},
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
+                        "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
+                        "description": "Exported symbols to return; `total` still counts all of them."}
+                },
+                "additionalProperties": false
+            }),
+        ),
         "literals" => (
             "Where a string constant is written. Matches the literal text, not a symbol name. \
 By default the value contains the query anywhere, so sky-time matches --sky-time and session. \
@@ -2677,6 +2715,68 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["hits", "shown", "total", "truncated", "walk_incomplete",
                          "registry_root", "root_confinement", "unavailable", "complete"],
+            "additionalProperties": true
+        }),
+        "workspace_clones" => json!({
+            "type": "object",
+            "properties": {
+                "groups": {"type": "array",
+                    "description": "Clone groups, each with `kind`, `signature`, `min_nodes`, \
+        `repos`, `cross_repo`, and `members` (each with `repo` and `repository`)."},
+                "signed_symbols": {"type": "integer"},
+                "unsigned_symbols": {"type": "integer"},
+                "repos_queried": {"type": "integer"},
+                "repos_degraded": {"type": "array"},
+                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete_reasons": {"type": "array"},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "registry_root": {"type": "string"},
+                "registry": {"type": "string"},
+                "root_confinement": {"type": "object"},
+                "repos_total": {"type": "integer"},
+                "unavailable": {"type": "array"},
+                "complete": {"type": "boolean"},
+                "source_freshness": {"type": "object"},
+                "queued_ms": {"type": "integer"}
+            },
+            "required": ["groups", "signed_symbols", "unsigned_symbols", "shown", "total",
+                         "truncated", "walk_incomplete", "registry_root", "root_confinement",
+                         "unavailable", "complete"],
+            "additionalProperties": true
+        }),
+        "workspace_dead" => json!({
+            "type": "object",
+            "properties": {
+                "symbols": {"type": "array",
+                    "description": "Exported symbols exempted by single-repo liveness, each with \
+        `repo`, `repository`, `file_path`, `symbol_name`, `status`, `direct_consumer_count`, \
+        and `sample_consumers`."},
+                "skipped_reexports": {"type": "integer"},
+                "total_exported_candidates": {"type": "integer"},
+                "consumed_count": {"type": "integer"},
+                "zero_consumer_count": {"type": "integer"},
+                "repos_queried": {"type": "integer"},
+                "repos_degraded": {"type": "array"},
+                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete_reasons": {"type": "array"},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "registry_root": {"type": "string"},
+                "registry": {"type": "string"},
+                "root_confinement": {"type": "object"},
+                "repos_total": {"type": "integer"},
+                "unavailable": {"type": "array"},
+                "complete": {"type": "boolean"},
+                "source_freshness": {"type": "object"},
+                "queued_ms": {"type": "integer"}
+            },
+            "required": ["symbols", "skipped_reexports", "total_exported_candidates",
+                         "consumed_count", "zero_consumer_count", "shown", "total", "truncated",
+                         "walk_incomplete", "walk_incomplete_reasons", "registry_root",
+                         "root_confinement", "unavailable", "complete"],
             "additionalProperties": true
         }),
         "literals" => json!({

@@ -677,6 +677,29 @@ pub enum IpcCommand {
         #[serde(default = "default_workspace_rows")]
         limit: u32,
     },
+    /// Cross-repository clone groups joined on persisted 64-bit hashes over the
+    /// calling repository's own workspace registry.
+    WorkspaceClones {
+        /// `exact`, `structural`, or absent for both.
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        min_nodes: u32,
+        #[serde(default)]
+        cross_repo_only: bool,
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
+    /// Direct cross-repository consumer annotations for single-repo exported
+    /// dead-symbol exemptions over the calling repository's own workspace registry.
+    WorkspaceDead {
+        #[serde(default)]
+        repo: Option<String>,
+        #[serde(default)]
+        unconsumed_only: bool,
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
     Preview {
         /// Repository-relative path the buffer would be written to.
         file: String,
@@ -1000,6 +1023,24 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 .is_some_and(|repo| repo.len() > MAX_QUERY_BYTES)
             {
                 return Err(format!("source_repo exceeds {MAX_QUERY_BYTES} bytes"));
+            }
+            check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::WorkspaceClones { kind, limit, .. } => {
+            if let Some(kind) = kind {
+                if devmap_query::parse_clone_kind(kind).is_none() {
+                    return Err(format!(
+                        "clone kind must be 'exact' or 'structural', got '{kind}'"
+                    ));
+                }
+            }
+            check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::WorkspaceDead { repo, limit, .. } => {
+            if repo.as_ref().is_some_and(|r| r.len() > MAX_QUERY_BYTES) {
+                return Err(format!("repo exceeds {MAX_QUERY_BYTES} bytes"));
             }
             check_workspace_rows(*limit)?;
             return Ok(());
@@ -2018,7 +2059,9 @@ pub(crate) fn dispatch_with_stacked(
         }
         IpcCommand::WorkspaceSearch { .. }
         | IpcCommand::WorkspaceLinks { .. }
-        | IpcCommand::FederateImpact { .. } => {
+        | IpcCommand::FederateImpact { .. }
+        | IpcCommand::WorkspaceClones { .. }
+        | IpcCommand::WorkspaceDead { .. } => {
             // Refused here rather than answered from the root this store
             // recorded: a store can be copied between checkouts, and the
             // registry these read decides which other repositories are opened.

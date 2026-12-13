@@ -1,4 +1,4 @@
-//! Cross-repo org graph federation (`devmap federate status|impact`).
+//! Cross-repo org graph federation (`devmap federate status|impact|clones|dead`).
 //!
 //! Reads a declared multi-repo workspace manifest (`repos: [{name, root, db?}]`),
 //! opens each sibling repository's SQLite store strictly read-only, refuses
@@ -7,7 +7,7 @@
 //! cross-repo imports, calls, references, and namesake candidates for an
 //! exported target symbol within a bounded completeness envelope.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
@@ -202,6 +202,121 @@ pub struct FederatedImpactReport {
     pub total: usize,
     pub shown: usize,
     pub hits: Vec<FederatedImpactHit>,
+}
+
+/// Maximum sample direct consumer locations listed per exported symbol.
+pub const MAX_SAMPLE_CONSUMERS: usize = 10;
+
+/// One member of a cross-repository clone group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederatedCloneMember {
+    pub repo: String,
+    pub file_path: String,
+    pub symbol_name: String,
+    pub qualified_name: String,
+    pub span_start: usize,
+    pub span_end: usize,
+}
+
+/// One duplicate-body group joined across workspace repositories on persisted 64-bit hashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederatedCloneGroup {
+    pub kind: devmap_analyze::CloneKind,
+    /// Stable 64-bit exact or structural hash shared by all members.
+    pub signature: u64,
+    /// Smallest body in the group, in non-comment parse nodes.
+    pub min_nodes: u32,
+    /// Distinct repository names represented across all members (before member truncation).
+    pub repos: Vec<String>,
+    /// True when the group spans two or more distinct repositories.
+    pub cross_repo: bool,
+    pub members: Vec<FederatedCloneMember>,
+    /// Members beyond `devmap_analyze::clones::MAX_GROUP_MEMBERS`, or 0 when complete.
+    #[serde(default)]
+    pub members_omitted: usize,
+}
+
+/// Bounded completeness envelope returned by `devmap federate clones`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederatedCloneReport {
+    pub workspace_path: String,
+    /// Whether repository roots were confined to the manifest's directory, and why.
+    pub root_confinement: RootConfinement,
+    pub repos_queried: usize,
+    pub repos_degraded: Vec<FederatedDegradedRepo>,
+    /// Repositories in `repos_degraded` that were not examined at all.
+    #[serde(default)]
+    pub repos_unexamined: Vec<String>,
+    pub walk_incomplete: bool,
+    pub walk_incomplete_reasons: Vec<String>,
+    /// Total symbols carrying a persisted body signature across queried repositories.
+    pub signed_symbols: usize,
+    /// Total symbols lacking a persisted body signature across queried repositories.
+    pub unsigned_symbols: usize,
+    pub shown: usize,
+    pub total: usize,
+    pub truncated: bool,
+    pub groups: Vec<FederatedCloneGroup>,
+}
+
+/// Workspace-level usage classification for an exported symbol exempted by single-repo liveness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FederatedDeadStatus {
+    /// At least one direct cross-repo consumer was matched via `ImportProviders`.
+    Consumed,
+    /// Zero direct cross-repo consumers were found, but the walk was incomplete
+    /// (skipped re-exports, degraded/unexamined stores, or manifest gaps), so this
+    /// is an unverified candidate rather than confirmed dead code.
+    UnverifiedCandidate,
+    /// Zero direct cross-repo consumers were found across all declared workspace
+    /// repositories with no skipped re-exports and no degraded stores. External
+    /// consumers outside the declared workspace are still not visible.
+    NoWorkspaceConsumers,
+}
+
+/// One direct cross-repository consumer location for an exported symbol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederatedDeadConsumer {
+    pub repo: String,
+    pub file_path: String,
+    pub evidence: String,
+}
+
+/// An exported symbol recorded with `EXPORTED_NOT_EXAMINED_REASON` annotated
+/// with its direct cross-repository consumer count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederatedDeadSymbol {
+    pub repo: String,
+    pub file_path: String,
+    pub symbol_name: String,
+    pub exemption_reason: String,
+    pub status: FederatedDeadStatus,
+    pub direct_consumer_count: usize,
+    pub sample_consumers: Vec<FederatedDeadConsumer>,
+}
+
+/// Bounded completeness envelope returned by `devmap federate dead`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederatedDeadReport {
+    pub workspace_path: String,
+    /// Whether repository roots were confined to the manifest's directory, and why.
+    pub root_confinement: RootConfinement,
+    pub repos_queried: usize,
+    pub repos_degraded: Vec<FederatedDegradedRepo>,
+    /// Repositories in `repos_degraded` that were not examined at all.
+    #[serde(default)]
+    pub repos_unexamined: Vec<String>,
+    pub walk_incomplete: bool,
+    pub walk_incomplete_reasons: Vec<String>,
+    pub skipped_reexports: usize,
+    pub total_exported_candidates: usize,
+    pub consumed_count: usize,
+    pub zero_consumer_count: usize,
+    pub shown: usize,
+    pub total: usize,
+    pub truncated: bool,
+    pub symbols: Vec<FederatedDeadSymbol>,
 }
 
 /// Policy options controlling workspace root confinement (C11).
@@ -1715,6 +1830,655 @@ pub fn federate_impact_in(
     })
 }
 
+/// Join persisted 64-bit clone hashes across sibling repositories declared in `workspace_path`.
+pub fn federate_clones(
+    workspace_path: &Path,
+    kind: Option<devmap_analyze::CloneKind>,
+    min_nodes: u32,
+    cross_repo_only: bool,
+    limit: usize,
+) -> Result<FederatedCloneReport> {
+    federate_clones_with_opts(
+        workspace_path,
+        kind,
+        min_nodes,
+        cross_repo_only,
+        limit,
+        FederateOptions::default(),
+    )
+}
+
+/// [`federate_clones`] with explicit root-confinement options.
+pub fn federate_clones_with_opts(
+    workspace_path: &Path,
+    kind: Option<devmap_analyze::CloneKind>,
+    min_nodes: u32,
+    cross_repo_only: bool,
+    limit: usize,
+    opts: FederateOptions,
+) -> Result<FederatedCloneReport> {
+    let workspace = OpenedWorkspace::from_manifest(workspace_path, &opts, Freshness::WalkTree)?;
+    federate_clones_in(&workspace, kind, min_nodes, cross_repo_only, limit)
+}
+
+/// [`federate_clones_with_opts`] over a workspace the caller already opened —
+/// with the freshness and [`WorkspaceBound`] it chose.
+pub fn federate_clones_in(
+    workspace: &OpenedWorkspace,
+    kind: Option<devmap_analyze::CloneKind>,
+    min_nodes: u32,
+    cross_repo_only: bool,
+    limit: usize,
+) -> Result<FederatedCloneReport> {
+    use devmap_analyze::clones::MAX_GROUP_MEMBERS;
+    use devmap_analyze::CloneKind;
+    use devmap_extract::model::SymbolKind;
+
+    let workspace_path = workspace.manifest_path.as_path();
+    let capped_limit = limit.clamp(1, MAX_FEDERATE_LIMIT);
+
+    let mut repos_queried: usize = 0;
+    let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
+    let mut repos_unexamined: Vec<String> = Vec::new();
+    let mut signed_symbols: usize = 0;
+    let mut unsigned_symbols: usize = 0;
+    let mut all_candidates: Vec<(String, devmap_analyze::CloneCandidate)> = Vec::new();
+
+    for entry in &workspace.entries {
+        let opened = match workspace.open_entry(entry) {
+            Ok(opened) => opened,
+            Err(refused) => {
+                repos_unexamined.push(refused.repo.clone());
+                repos_degraded.push(refused);
+                continue;
+            }
+        };
+        let (repo_candidates, repo_unsigned) = match opened.store.latest_clone_candidates() {
+            Ok(pair) => pair,
+            Err(err) => {
+                repos_unexamined.push(opened.spec.name.clone());
+                repos_degraded.push(FederatedDegradedRepo {
+                    repo: opened.spec.name.clone(),
+                    root: opened.resolved_root.display().to_string(),
+                    db_path: opened.db_path.display().to_string(),
+                    degraded_reason: format!(
+                        "clone candidates could not be read from store: {err}"
+                    ),
+                });
+                continue;
+            }
+        };
+        if let Some(stale_reason) = &opened.staleness_reason {
+            repos_degraded.push(FederatedDegradedRepo {
+                repo: opened.spec.name.clone(),
+                root: opened.resolved_root.display().to_string(),
+                db_path: opened.db_path.display().to_string(),
+                degraded_reason: stale_reason.clone(),
+            });
+        }
+        repos_queried += 1;
+        signed_symbols += repo_candidates.len();
+        unsigned_symbols += repo_unsigned;
+        let repo_name = opened.spec.name.clone();
+        all_candidates.extend(
+            repo_candidates
+                .into_iter()
+                .map(|candidate| (repo_name.clone(), candidate)),
+        );
+        // `opened` drops here so only one store is open at a time.
+    }
+
+    let mut by_exact: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut by_structural: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (index, (_, candidate)) in all_candidates.iter().enumerate() {
+        by_exact.entry(candidate.exact).or_default().push(index);
+        if matches!(candidate.kind, SymbolKind::Function | SymbolKind::Method) {
+            by_structural
+                .entry(candidate.structural)
+                .or_default()
+                .push(index);
+        }
+    }
+
+    let build_group =
+        |group_kind: CloneKind, signature: u64, member_indices: &[usize]| -> FederatedCloneGroup {
+            let min_group_nodes = member_indices
+                .iter()
+                .map(|index| all_candidates[*index].1.nodes)
+                .min()
+                .unwrap_or(0);
+            let repos_set: BTreeSet<String> = member_indices
+                .iter()
+                .map(|index| all_candidates[*index].0.clone())
+                .collect();
+            let repos: Vec<String> = repos_set.into_iter().collect();
+            let cross_repo = repos.len() >= 2;
+            let mut members: Vec<FederatedCloneMember> = member_indices
+                .iter()
+                .map(|index| {
+                    let (repo, candidate) = &all_candidates[*index];
+                    FederatedCloneMember {
+                        repo: repo.clone(),
+                        file_path: candidate.file_path.clone(),
+                        symbol_name: candidate.symbol_name.clone(),
+                        qualified_name: candidate.qualified_name.clone(),
+                        span_start: candidate.span_start,
+                        span_end: candidate.span_end,
+                    }
+                })
+                .collect();
+            members.sort_by(|a, b| {
+                (&a.repo, &a.file_path, a.span_start, &a.symbol_name).cmp(&(
+                    &b.repo,
+                    &b.file_path,
+                    b.span_start,
+                    &b.symbol_name,
+                ))
+            });
+            let members_omitted = members.len().saturating_sub(MAX_GROUP_MEMBERS);
+            members.truncate(MAX_GROUP_MEMBERS);
+            FederatedCloneGroup {
+                kind: group_kind,
+                signature,
+                min_nodes: min_group_nodes,
+                repos,
+                cross_repo,
+                members,
+                members_omitted,
+            }
+        };
+
+    let mut groups: Vec<FederatedCloneGroup> = Vec::new();
+    if kind.is_none_or(|wanted| wanted == CloneKind::Exact) {
+        for (signature, members) in &by_exact {
+            if members.len() < 2 {
+                continue;
+            }
+            let group = build_group(CloneKind::Exact, *signature, members);
+            if group.min_nodes >= min_nodes && (!cross_repo_only || group.cross_repo) {
+                groups.push(group);
+            }
+        }
+    }
+    if kind.is_none_or(|wanted| wanted == CloneKind::Structural) {
+        for (signature, members) in &by_structural {
+            if members.len() < 2 {
+                continue;
+            }
+            // Same rule as `devmap_analyze::group_clones`: drop structural groups
+            // whose members are all byte-identical so they are not reported twice.
+            let distinct_exact: HashSet<u64> = members
+                .iter()
+                .map(|index| all_candidates[*index].1.exact)
+                .collect();
+            if distinct_exact.len() < 2 {
+                continue;
+            }
+            let group = build_group(CloneKind::Structural, *signature, members);
+            if group.min_nodes >= min_nodes && (!cross_repo_only || group.cross_repo) {
+                groups.push(group);
+            }
+        }
+    }
+
+    groups.sort_by(|a, b| {
+        b.min_nodes
+            .cmp(&a.min_nodes)
+            .then_with(|| {
+                (b.members.len() + b.members_omitted).cmp(&(a.members.len() + a.members_omitted))
+            })
+            .then_with(|| a.signature.cmp(&b.signature))
+            .then_with(|| {
+                matches!(a.kind, CloneKind::Structural)
+                    .cmp(&matches!(b.kind, CloneKind::Structural))
+            })
+    });
+
+    let total = groups.len();
+    let truncated = total > capped_limit;
+    if truncated {
+        groups.truncate(capped_limit);
+    }
+    let shown = groups.len();
+
+    let mut walk_incomplete_reasons = Vec::new();
+    if repos_queried == 0 {
+        walk_incomplete_reasons.push("zero workspace repositories were queried".to_string());
+    }
+    if !repos_degraded.is_empty() {
+        walk_incomplete_reasons.push(format!(
+            "{} declared repository store(s) were degraded, stale, or unreadable",
+            repos_degraded.len()
+        ));
+    }
+    if truncated {
+        walk_incomplete_reasons.push(format!(
+            "result set truncated to {shown} of {total} clone groups (limit={capped_limit})"
+        ));
+    }
+    let walk_incomplete = !walk_incomplete_reasons.is_empty();
+
+    Ok(FederatedCloneReport {
+        workspace_path: workspace_path.display().to_string(),
+        root_confinement: workspace.root_confinement.clone(),
+        repos_queried,
+        repos_degraded,
+        repos_unexamined,
+        walk_incomplete,
+        walk_incomplete_reasons,
+        signed_symbols,
+        unsigned_symbols,
+        shown,
+        total,
+        truncated,
+        groups,
+    })
+}
+
+/// Compact per-file summary retained from one store's extractions for direct
+/// cross-repo consumer matching in [`federate_dead_in`].
+struct DeadScanFile {
+    file_path: String,
+    imports: Vec<devmap_extract::model::ExtractedImport>,
+    /// Bare names of calls and non-receiver-slot references in this file.
+    used_bare_names: HashSet<String>,
+    /// Re-exports referencing another module (not transitively followed).
+    reexports: usize,
+    /// Dynamic path-loaded imports skipped during static resolution.
+    dynamic_imports: usize,
+}
+
+impl DeadScanFile {
+    fn from_extraction(ext: devmap_extract::model::Extraction) -> Self {
+        let reexports = ext
+            .exports
+            .iter()
+            .filter(|exp| exp.module_specifier.is_some())
+            .count();
+        let mut dynamic_imports = 0usize;
+        let mut imports = Vec::new();
+        for imp in ext.imports {
+            if imp.path_load.is_some() {
+                dynamic_imports += 1;
+            } else {
+                imports.push(imp);
+            }
+        }
+        let mut used_bare_names = HashSet::new();
+        for call in &ext.calls {
+            let bare = bare_symbol_name(&call.callee_name);
+            if !bare.is_empty() {
+                used_bare_names.insert(bare.to_string());
+            }
+        }
+        for reference in &ext.references {
+            if devmap_extract::model::is_receiver_slot(reference) {
+                continue;
+            }
+            let bare = bare_symbol_name(&reference.name);
+            if !bare.is_empty() {
+                used_bare_names.insert(bare.to_string());
+            }
+        }
+        Self {
+            file_path: ext.file_path,
+            imports,
+            used_bare_names,
+            reexports,
+            dynamic_imports,
+        }
+    }
+}
+
+/// Annotate exported symbols exempted by `EXPORTED_NOT_EXAMINED_REASON` with direct
+/// cross-repository consumer counts across sibling repositories declared in `workspace_path`.
+pub fn federate_dead(
+    workspace_path: &Path,
+    repo: Option<&str>,
+    unconsumed_only: bool,
+    limit: usize,
+) -> Result<FederatedDeadReport> {
+    federate_dead_with_opts(
+        workspace_path,
+        repo,
+        unconsumed_only,
+        limit,
+        FederateOptions::default(),
+    )
+}
+
+/// [`federate_dead`] with explicit root-confinement options.
+pub fn federate_dead_with_opts(
+    workspace_path: &Path,
+    repo: Option<&str>,
+    unconsumed_only: bool,
+    limit: usize,
+    opts: FederateOptions,
+) -> Result<FederatedDeadReport> {
+    let workspace = OpenedWorkspace::from_manifest(workspace_path, &opts, Freshness::WalkTree)?;
+    federate_dead_in(&workspace, repo, unconsumed_only, limit)
+}
+
+/// [`federate_dead_with_opts`] over a workspace the caller already opened —
+/// with the freshness and [`WorkspaceBound`] it chose.
+pub fn federate_dead_in(
+    workspace: &OpenedWorkspace,
+    repo_filter: Option<&str>,
+    unconsumed_only: bool,
+    limit: usize,
+) -> Result<FederatedDeadReport> {
+    let workspace_path = workspace.manifest_path.as_path();
+    let capped_limit = limit.clamp(1, MAX_FEDERATE_LIMIT);
+
+    if let Some(target_repo) = repo_filter {
+        ensure!(
+            workspace
+                .entries
+                .iter()
+                .any(|entry| entry.spec.name == target_repo),
+            "--repo {target_repo:?} is not declared in {}",
+            workspace_path.display()
+        );
+    }
+
+    struct ExportedCandidate {
+        repo: String,
+        file_path: String,
+        symbol_name: String,
+        bare_name: String,
+        exemption_reason: String,
+    }
+
+    let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
+    let mut repos_unexamined: Vec<String> = Vec::new();
+    let mut queried: Vec<(String, PathBuf, Vec<DeadScanFile>)> = Vec::new();
+    let mut candidates: Vec<ExportedCandidate> = Vec::new();
+    let mut candidates_by_repo: HashMap<String, Vec<usize>> = HashMap::new();
+
+    // Pass 1: open and drop one repository store at a time, collecting exported
+    // dead-symbol exemptions and compact file summaries for direct import matching.
+    for entry in &workspace.entries {
+        let opened = match workspace.open_entry(entry) {
+            Ok(opened) => opened,
+            Err(refused) => {
+                repos_unexamined.push(refused.repo.clone());
+                repos_degraded.push(refused);
+                continue;
+            }
+        };
+        let collect_candidates = repo_filter.is_none_or(|r| r == opened.spec.name);
+        let dead_rows = if collect_candidates {
+            match opened.store.latest_dead_symbols() {
+                Ok(rows) => rows,
+                Err(err) => {
+                    repos_unexamined.push(opened.spec.name.clone());
+                    repos_degraded.push(FederatedDegradedRepo {
+                        repo: opened.spec.name.clone(),
+                        root: opened.resolved_root.display().to_string(),
+                        db_path: opened.db_path.display().to_string(),
+                        degraded_reason: format!(
+                            "dead-symbol rows could not be read from store: {err}"
+                        ),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let extractions = match workspace.read_extractions(&opened) {
+            Ok(extractions) => extractions,
+            Err(unread) => {
+                let degraded_reason = match unread {
+                    ExtractionsUnread::Failed(err) => {
+                        format!("stored extractions could not be decoded: {err}")
+                    }
+                    ExtractionsUnread::Stopped(why) => {
+                        format!("not examined: {why} while its extractions were being read")
+                    }
+                };
+                repos_unexamined.push(opened.spec.name.clone());
+                repos_degraded.push(FederatedDegradedRepo {
+                    repo: opened.spec.name.clone(),
+                    root: opened.resolved_root.display().to_string(),
+                    db_path: opened.db_path.display().to_string(),
+                    degraded_reason,
+                });
+                continue;
+            }
+        };
+        if let Some(stale_reason) = &opened.staleness_reason {
+            repos_degraded.push(FederatedDegradedRepo {
+                repo: opened.spec.name.clone(),
+                root: opened.resolved_root.display().to_string(),
+                db_path: opened.db_path.display().to_string(),
+                degraded_reason: stale_reason.clone(),
+            });
+        }
+
+        let repo_name = opened.spec.name.clone();
+        for row in dead_rows {
+            if !row.is_exempt {
+                continue;
+            }
+            let Some(reason) = row.exemption_reason else {
+                continue;
+            };
+            if reason != devmap_analyze::EXPORTED_NOT_EXAMINED_REASON {
+                continue;
+            }
+            let bare_name = bare_symbol_name(&row.symbol_name).to_string();
+            if bare_name.is_empty() {
+                continue;
+            }
+            let idx = candidates.len();
+            candidates.push(ExportedCandidate {
+                repo: repo_name.clone(),
+                file_path: row.file_path,
+                symbol_name: row.symbol_name,
+                bare_name,
+                exemption_reason: reason,
+            });
+            candidates_by_repo
+                .entry(repo_name.clone())
+                .or_default()
+                .push(idx);
+        }
+
+        let files: Vec<DeadScanFile> = extractions
+            .into_iter()
+            .map(DeadScanFile::from_extraction)
+            .collect();
+        queried.push((repo_name, opened.resolved_root.clone(), files));
+        // `opened` drops here so only one store is open at a time.
+    }
+
+    let repos_queried = queried.len();
+    let providers = crate::engine::ImportProviders::collect(
+        queried
+            .iter()
+            .map(|(name, root, _)| (name.as_str(), root.as_path())),
+    );
+
+    let mut skipped_reexports: usize = 0;
+    let mut skipped_dynamic_imports: usize = 0;
+    // Per candidate index: map from (consumer_repo, consumer_file_path) -> evidence string.
+    let mut consumers_by_candidate: Vec<BTreeMap<(String, String), String>> =
+        vec![BTreeMap::new(); candidates.len()];
+
+    // Pass 2: direct cross-repo consumer matching via `ImportProviders` (no transitive re-export closure).
+    for (consumer_repo, _, files) in &queried {
+        for file in files {
+            skipped_reexports += file.reexports;
+            skipped_dynamic_imports += file.dynamic_imports;
+
+            if candidates_by_repo.is_empty() {
+                continue;
+            }
+
+            for imp in &file.imports {
+                let specifier = imp.module_specifier.trim();
+                if specifier.is_empty() {
+                    continue;
+                }
+                let provisions = providers.providers_of(consumer_repo, &file.file_path, specifier);
+                if provisions.is_empty() {
+                    continue;
+                }
+                for provision in provisions {
+                    let Some(candidate_indices) = candidates_by_repo.get(provision.repo) else {
+                        continue;
+                    };
+                    for &cand_idx in candidate_indices {
+                        let cand = &candidates[cand_idx];
+                        if !provision.reach.reaches(&cand.file_path) {
+                            continue;
+                        }
+                        let explicit_import = imp
+                            .imported_names
+                            .iter()
+                            .any(|n| name_matches_target(n, &cand.symbol_name, &cand.bare_name))
+                            || name_matches_target(specifier, &cand.symbol_name, &cand.bare_name);
+                        let matched_use = explicit_import
+                            || file.used_bare_names.contains(&cand.bare_name)
+                            || imp.imported_names.iter().zip(imp.local_names.iter()).any(
+                                |(orig, local)| {
+                                    name_matches_target(orig, &cand.symbol_name, &cand.bare_name)
+                                        && !local.is_empty()
+                                        && file.used_bare_names.contains(local)
+                                },
+                            );
+                        if !matched_use {
+                            continue;
+                        }
+                        let evidence = format!(
+                            "imports `{specifier}` from `{}` ({})",
+                            provision.repo, provision.evidence
+                        );
+                        consumers_by_candidate[cand_idx]
+                            .entry((consumer_repo.clone(), file.file_path.clone()))
+                            .or_insert(evidence);
+                    }
+                }
+            }
+        }
+    }
+
+    let walk_cannot_confirm_dead = skipped_reexports > 0
+        || !repos_degraded.is_empty()
+        || !providers.gaps.is_empty()
+        || repos_queried == 0;
+
+    let mut all_symbols: Vec<FederatedDeadSymbol> = Vec::with_capacity(candidates.len());
+    let mut consumed_count: usize = 0;
+    let mut zero_consumer_count: usize = 0;
+
+    for (cand, consumer_map) in candidates.into_iter().zip(consumers_by_candidate) {
+        let direct_consumer_count = consumer_map.len();
+        let status = if direct_consumer_count > 0 {
+            consumed_count += 1;
+            FederatedDeadStatus::Consumed
+        } else {
+            zero_consumer_count += 1;
+            if walk_cannot_confirm_dead {
+                FederatedDeadStatus::UnverifiedCandidate
+            } else {
+                FederatedDeadStatus::NoWorkspaceConsumers
+            }
+        };
+        if unconsumed_only && direct_consumer_count > 0 {
+            continue;
+        }
+        let sample_consumers = consumer_map
+            .into_iter()
+            .take(MAX_SAMPLE_CONSUMERS)
+            .map(|((repo, file_path), evidence)| FederatedDeadConsumer {
+                repo,
+                file_path,
+                evidence,
+            })
+            .collect();
+        all_symbols.push(FederatedDeadSymbol {
+            repo: cand.repo,
+            file_path: cand.file_path,
+            symbol_name: cand.symbol_name,
+            exemption_reason: cand.exemption_reason,
+            status,
+            direct_consumer_count,
+            sample_consumers,
+        });
+    }
+
+    let total_exported_candidates = consumed_count + zero_consumer_count;
+
+    // Zero-consumer candidates first, then deterministic location order.
+    all_symbols.sort_by(|a, b| {
+        a.direct_consumer_count
+            .cmp(&b.direct_consumer_count)
+            .then_with(|| a.repo.cmp(&b.repo))
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| a.symbol_name.cmp(&b.symbol_name))
+    });
+
+    let total = all_symbols.len();
+    let truncated = total > capped_limit;
+    if truncated {
+        all_symbols.truncate(capped_limit);
+    }
+    let shown = all_symbols.len();
+
+    let mut walk_incomplete_reasons = Vec::new();
+    if repos_queried == 0 {
+        walk_incomplete_reasons.push("zero workspace repositories were queried".to_string());
+    }
+    if !repos_degraded.is_empty() {
+        walk_incomplete_reasons.push(format!(
+            "{} declared repository store(s) were degraded, stale, or unreadable",
+            repos_degraded.len()
+        ));
+    }
+    for gap in &providers.gaps {
+        walk_incomplete_reasons.push(format!(
+            "{}: {} (direct cross-repo imports from this repository may be missed)",
+            gap.repo, gap.reason
+        ));
+    }
+    if skipped_dynamic_imports > 0 {
+        walk_incomplete_reasons.push(format!(
+            "skipped {skipped_dynamic_imports} dynamic path-loaded import(s) that cannot be resolved statically across repositories"
+        ));
+    }
+    if skipped_reexports > 0 {
+        walk_incomplete_reasons.push(format!(
+            "encountered {skipped_reexports} re-export(s) that are not transitively followed across repositories (zero-consumer symbols are unverified candidates, not confirmed dead code)"
+        ));
+    }
+    if truncated {
+        walk_incomplete_reasons.push(format!(
+            "result set truncated to {shown} of {total} exported symbols (limit={capped_limit})"
+        ));
+    }
+    let walk_incomplete = !walk_incomplete_reasons.is_empty();
+
+    Ok(FederatedDeadReport {
+        workspace_path: workspace_path.display().to_string(),
+        root_confinement: workspace.root_confinement.clone(),
+        repos_queried,
+        repos_degraded,
+        repos_unexamined,
+        walk_incomplete,
+        walk_incomplete_reasons,
+        skipped_reexports,
+        total_exported_candidates,
+        consumed_count,
+        zero_consumer_count,
+        shown,
+        total,
+        truncated,
+        symbols: all_symbols,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2030,6 +2794,364 @@ mod tests {
             "stale sibling repo must appear in repos_degraded: {:?}",
             stale_impact.repos_degraded
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    fn index_repo(repo: &Path) {
+        let db = devmap_extract::paths::store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        let exts = devmap_extract::extract_tree(repo).unwrap();
+        let res = devmap_resolve::Resolver::new().resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_opts(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(repo.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn cross_repo_clones_groups_exact_and_structural_hashes_and_filters() {
+        let root = scratch("clones");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        let missing_repo = root.join("missing-repo");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::create_dir_all(&missing_repo).unwrap();
+
+        let exact_body = r#"
+func ExactCompute(items []int, threshold int) int {
+    total := 0
+    for _, item := range items {
+        if item > threshold {
+            total += item * 2
+        } else if item < 0 {
+            total -= item
+        } else {
+            total += item + 1
+        }
+    }
+    return total
+}
+"#;
+        let structural_a = r#"
+func ScoreOrders(orders []int, limit int) int {
+    acc := 1
+    for _, order := range orders {
+        if order >= limit {
+            acc += order * 3
+        } else {
+            acc += order + 5
+        }
+    }
+    return acc
+}
+"#;
+        let structural_b = r#"
+func WeightMetrics(values []int, capVal int) int {
+    sum := 7
+    for _, val := range values {
+        if val >= capVal {
+            sum += val * 9
+        } else {
+            sum += val + 11
+        }
+    }
+    return sum
+}
+"#;
+        let intra_a = r#"
+func IntraOne(xs []int) int {
+    out := 0
+    for _, x := range xs {
+        if x > 10 {
+            out += x * 4
+        } else {
+            out += x - 2
+        }
+    }
+    return out
+}
+
+func IntraTwo(xs []int) int {
+    out := 0
+    for _, x := range xs {
+        if x > 10 {
+            out += x * 4
+        } else {
+            out += x - 2
+        }
+    }
+    return out
+}
+"#;
+        std::fs::write(
+            repo_a.join("a.go"),
+            format!("package a\n{exact_body}\n{structural_a}\n{intra_a}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            repo_b.join("b.go"),
+            format!("package b\n{exact_body}\n{structural_b}\n"),
+        )
+        .unwrap();
+        index_repo(&repo_a);
+        index_repo(&repo_b);
+
+        let ws_clean = root.join("workspace-clean.json");
+        std::fs::write(
+            &ws_clean,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    {"name": "repo-a", "root": repo_a},
+                    {"name": "repo-b", "root": repo_b}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let all = federate_clones(&ws_clean, None, 0, false, 100).unwrap();
+        assert_eq!(all.repos_queried, 2);
+        assert!(!all.walk_incomplete);
+        assert!(all.signed_symbols >= 6, "expected signed symbols: {all:?}");
+        assert!(
+            all.groups.iter().any(|g| {
+                g.kind == devmap_analyze::CloneKind::Exact
+                    && g.cross_repo
+                    && g.repos == vec!["repo-a".to_string(), "repo-b".to_string()]
+            }),
+            "expected cross-repo exact clone group: {:?}",
+            all.groups
+        );
+        assert!(
+            all.groups.iter().any(|g| {
+                g.kind == devmap_analyze::CloneKind::Structural
+                    && g.cross_repo
+                    && g.repos == vec!["repo-a".to_string(), "repo-b".to_string()]
+            }),
+            "expected cross-repo structural clone group: {:?}",
+            all.groups
+        );
+        assert!(
+            all.groups.iter().any(|g| !g.cross_repo),
+            "expected intra-repo group when cross_repo_only=false: {:?}",
+            all.groups
+        );
+
+        let cross_only = federate_clones(&ws_clean, None, 0, true, 100).unwrap();
+        assert!(cross_only.groups.iter().all(|g| g.cross_repo));
+        assert_eq!(cross_only.groups.len(), 2);
+
+        let exact_only = federate_clones(
+            &ws_clean,
+            Some(devmap_analyze::CloneKind::Exact),
+            0,
+            true,
+            100,
+        )
+        .unwrap();
+        assert_eq!(exact_only.groups.len(), 1);
+        assert_eq!(exact_only.groups[0].kind, devmap_analyze::CloneKind::Exact);
+
+        let structural_only = federate_clones(
+            &ws_clean,
+            Some(devmap_analyze::CloneKind::Structural),
+            0,
+            true,
+            100,
+        )
+        .unwrap();
+        assert_eq!(structural_only.groups.len(), 1);
+        assert_eq!(
+            structural_only.groups[0].kind,
+            devmap_analyze::CloneKind::Structural
+        );
+
+        let high_floor = federate_clones(&ws_clean, None, 10_000, true, 100).unwrap();
+        assert!(high_floor.groups.is_empty());
+
+        // Degraded repo appears in repos_degraded and repos_unexamined.
+        let ws_degraded = root.join("workspace-degraded.json");
+        std::fs::write(
+            &ws_degraded,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    {"name": "repo-a", "root": repo_a},
+                    {"name": "repo-b", "root": repo_b},
+                    {"name": "missing-repo", "root": missing_repo}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let degraded = federate_clones(&ws_degraded, None, 0, true, 100).unwrap();
+        assert!(degraded.walk_incomplete);
+        assert_eq!(degraded.repos_degraded.len(), 1);
+        assert_eq!(degraded.repos_unexamined, vec!["missing-repo".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn cross_repo_dead_annotates_direct_consumers_and_reports_skipped_reexports() {
+        let root = scratch("dead-consumers");
+        let lib_repo = root.join("billing-lib");
+        let svc_repo = root.join("checkout-svc");
+        let facade_repo = root.join("facade-web");
+        std::fs::create_dir_all(&lib_repo).unwrap();
+        std::fs::create_dir_all(&svc_repo).unwrap();
+        std::fs::create_dir_all(&facade_repo).unwrap();
+
+        std::fs::write(
+            lib_repo.join("go.mod"),
+            "module acme.dev/billing\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lib_repo.join("invoice.go"),
+            "package billing\n\nfunc CalculateInvoiceTotal(cents int) int { return cents }\n\nfunc UnusedExport(x int) int { return x + 1 }\n",
+        )
+        .unwrap();
+        index_repo(&lib_repo);
+
+        std::fs::write(
+            svc_repo.join("go.mod"),
+            "module acme.dev/checkout\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            svc_repo.join("charge.go"),
+            "package checkout\n\nimport \"acme.dev/billing\"\n\nfunc Charge() int { return billing.CalculateInvoiceTotal(100) }\n",
+        )
+        .unwrap();
+        index_repo(&svc_repo);
+
+        // Clean 2-repo workspace (no re-exports, no degraded stores).
+        let ws_clean = root.join("workspace-clean.json");
+        std::fs::write(
+            &ws_clean,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    {"name": "billing-lib", "root": lib_repo},
+                    {"name": "checkout-svc", "root": svc_repo}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let clean = federate_dead(&ws_clean, Some("billing-lib"), false, 100).unwrap();
+        assert_eq!(clean.repos_queried, 2);
+        assert!(
+            !clean.walk_incomplete,
+            "{:?}",
+            clean.walk_incomplete_reasons
+        );
+        assert_eq!(clean.skipped_reexports, 0);
+
+        let used = clean
+            .symbols
+            .iter()
+            .find(|s| s.symbol_name.contains("CalculateInvoiceTotal"))
+            .unwrap_or_else(|| panic!("CalculateInvoiceTotal missing: {:?}", clean.symbols));
+        assert_eq!(used.direct_consumer_count, 1);
+        assert_eq!(used.status, FederatedDeadStatus::Consumed);
+        assert_eq!(used.sample_consumers.len(), 1);
+        assert_eq!(used.sample_consumers[0].repo, "checkout-svc");
+        assert_eq!(used.sample_consumers[0].file_path, "charge.go");
+
+        let unused = clean
+            .symbols
+            .iter()
+            .find(|s| s.symbol_name.contains("UnusedExport"))
+            .unwrap_or_else(|| panic!("UnusedExport missing: {:?}", clean.symbols));
+        assert_eq!(unused.direct_consumer_count, 0);
+        assert_eq!(unused.status, FederatedDeadStatus::NoWorkspaceConsumers);
+        assert!(unused.sample_consumers.is_empty());
+
+        // unconsumed_only filters out consumed symbols while keeping summary counts.
+        let unconsumed = federate_dead(&ws_clean, Some("billing-lib"), true, 100).unwrap();
+        assert!(unconsumed
+            .symbols
+            .iter()
+            .all(|s| s.direct_consumer_count == 0));
+        assert_eq!(unconsumed.consumed_count, 1);
+        assert_eq!(unconsumed.zero_consumer_count, 1);
+
+        // Add a repo containing a re-export: skipped_reexports > 0 must mark
+        // zero-consumer symbols as UnverifiedCandidate and populate walk_incomplete_reasons.
+        std::fs::write(
+            facade_repo.join("index.ts"),
+            "export { UnusedExport } from \"./other\";\n",
+        )
+        .unwrap();
+        index_repo(&facade_repo);
+
+        let ws_reexport = root.join("workspace-reexport.json");
+        std::fs::write(
+            &ws_reexport,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    {"name": "billing-lib", "root": lib_repo},
+                    {"name": "checkout-svc", "root": svc_repo},
+                    {"name": "facade-web", "root": facade_repo}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let with_reexport = federate_dead(&ws_reexport, Some("billing-lib"), false, 100).unwrap();
+        assert!(with_reexport.skipped_reexports > 0);
+        assert!(with_reexport.walk_incomplete);
+        assert!(
+            with_reexport
+                .walk_incomplete_reasons
+                .iter()
+                .any(|r| r.contains("re-export")),
+            "{:?}",
+            with_reexport.walk_incomplete_reasons
+        );
+        let unverified = with_reexport
+            .symbols
+            .iter()
+            .find(|s| s.symbol_name.contains("UnusedExport"))
+            .unwrap();
+        assert_eq!(unverified.direct_consumer_count, 0);
+        assert_eq!(unverified.status, FederatedDeadStatus::UnverifiedCandidate);
+
+        // Expired WorkspaceBound stops stores and reports them unexamined.
+        let bounded_ws = OpenedWorkspace::from_manifest(
+            &ws_clean,
+            &FederateOptions::default(),
+            Freshness::GenerationOnly,
+        )
+        .unwrap()
+        .with_bound(WorkspaceBound {
+            deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+            cancel: None,
+        });
+        let stopped = federate_dead_in(&bounded_ws, None, false, 100).unwrap();
+        assert!(stopped.walk_incomplete);
+        assert_eq!(stopped.repos_queried, 0);
+        assert_eq!(stopped.repos_unexamined.len(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -90,6 +90,7 @@ mod every_command_is_in_the_presentation_stress;
 mod every_test_target_declares_its_grammar_need;
 mod export_write_security;
 mod failure_class_gates;
+mod federate_clones_and_dead;
 mod file_liveness_reaches_every_artifact;
 mod guide_blocks_through_the_binary;
 mod head_stamp_skip;
