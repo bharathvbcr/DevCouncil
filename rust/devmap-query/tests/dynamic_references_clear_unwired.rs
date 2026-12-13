@@ -50,8 +50,11 @@ fn unwired(extractions: &[Extraction]) -> Vec<String> {
 
 fn corpus(loader: &str) -> Vec<Extraction> {
     vec![
-        // A declared entry root, so the scan has somewhere to start.
-        extract_file("setup.py", "from setuptools import setup\n\nsetup()\n"),
+        // A declared entry root that imports the loader.
+        extract_file(
+            "setup.py",
+            "from setuptools import setup\nfrom pkg import loader\n\nsetup()\nloader.load()\n",
+        ),
         extract_file("pkg/loader.py", loader),
         // Reached only by whatever `loader` does — never by an import edge.
         extract_file("pkg/plugins/alpha.py", "def run():\n    return 1\n"),
@@ -171,6 +174,10 @@ fn a_svelte_lazy_view_is_not_unwired() {
             "{\"name\":\"x\",\"main\":\"src/index.ts\"}\n",
         ),
         extract_file(
+            "src/index.ts",
+            "import App from './App.svelte';\nexport { App };\n",
+        ),
+        extract_file(
             "src/App.svelte",
             "const load = () => import('./lib/CloneModal.svelte');\n",
         ),
@@ -186,7 +193,7 @@ fn a_svelte_lazy_view_is_not_unwired() {
     );
 
     let mut without = extractions;
-    without[1] = extract_file(
+    without[2] = extract_file(
         "src/App.svelte",
         "<script>export let ready = true;</script>\n",
     );

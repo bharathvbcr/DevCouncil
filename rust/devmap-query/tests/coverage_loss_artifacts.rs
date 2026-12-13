@@ -44,7 +44,7 @@ fn fixture() -> Vec<Extraction> {
         extract_file("lib.py", "def helper():\n    return 1\n"),
         extract_file(
             "app.py",
-            "from lib import helper\n\n\ndef main():\n    return helper()\n",
+            "from lib import helper\n\n\ndef main():\n    return helper()\n\n\nif __name__ == \"__main__\":\n    main()\n",
         ),
     ]
 }
@@ -211,12 +211,13 @@ fn a_lost_caller_never_renders_at_the_top_confidence_tier() {
 #[test]
 fn unwired_excludes_files_whose_imports_were_never_read_and_says_how_many() {
     // OFF: nothing excluded, and an unimported module is still reported.
-    let clean = fixture();
+    let mut clean = fixture();
+    clean.push(extract_file("orphan.py", "def unused():\n    return 0\n"));
     let (graph, map) = artifacts(&clean);
     assert_eq!(
         strings(&graph["unwired_candidates"]),
-        ["app.py"],
-        "app.py imports lib.py, so only app.py is unimported"
+        ["orphan.py"],
+        "app.py is an entry root importing lib.py, so only orphan.py is unwired"
     );
     assert_eq!(map["liveness_meta"]["unwired"]["excluded_coverage_loss"], 0);
     assert_eq!(

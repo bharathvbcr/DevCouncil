@@ -81,13 +81,18 @@ pub fn analyze_with_discovery(
     let detection = detect_communities(extractions, resolution);
     let clone_coverage = clone_coverage(extractions);
     let budget_reason = resolution_budget_reason(resolution);
-    let corpus_wide = detection.degraded.is_some() || budget_reason.is_some();
+    let oversized_reason = liveness.dead_clusters.incomplete_reason();
+    let corpus_wide =
+        detection.degraded.is_some() || budget_reason.is_some() || oversized_reason.is_some();
     let status = match combine_reasons(
         combine_reasons(
-            detection.degraded.clone(),
-            liveness.coverage.degraded_reason(),
+            combine_reasons(
+                detection.degraded.clone(),
+                liveness.coverage.degraded_reason(),
+            ),
+            budget_reason,
         ),
-        budget_reason,
+        oversized_reason,
     ) {
         None => AnalysisStatus::Ok,
         Some(reason) => AnalysisStatus::Partial { reason },
@@ -104,89 +109,35 @@ pub fn analyze_with_discovery(
 
     let total_symbols = extractions.iter().map(|e| e.symbols.len()).sum();
 
+    let mut dead_clusters = liveness.dead_clusters;
+    let degraded = !liveness.coverage.is_complete();
+    for cluster in &mut dead_clusters.clusters {
+        cluster.confidence = liveness
+            .coverage
+            .cap_cluster(cluster.confidence, cluster.size);
+        if degraded {
+            cluster.reason.push_str(
+                " — but call extraction did not cover every file, and one \
+                 missed call edge into this component makes the whole \
+                 finding wrong",
+            );
+        }
+    }
+
     AnalysisSummary {
         total_files: extractions.len(),
         total_symbols,
         total_edges: resolution.edges.len(),
         dead_symbols,
         communities: detection.communities,
-        // Computed, not asserted. This field was a literal `Ok` on every path,
-        // which made `AnalysisStatus::Partial` and `Timeout` unconstructible
-        // and the two arms rendering them unreachable — so N4's acceptance
-        // ("a check that could not run never reports as one that passed") was
-        // satisfied by a type that existed and a value that never varied.
-        //
-        // Two independent reasons now reach it, and both must. Clustering
-        // convergence answers "did the partition settle"; extraction coverage
-        // answers "was every file's calls looked for" — the second was the
-        // half nothing folded in, so a generation missing whole files' call
-        // edges reported `ok` and drove `graph_degraded = false`, which is what
-        // let a maximum-confidence proposal to delete working code out of a
-        // check that could not run. Concatenated rather than ranked because a
-        // reader acting on `Partial` needs every reason it holds, not the
-        // first one that happened to fire.
-        //
-        // A resolution budget that cut candidate lists is the third reason, and
-        // it rides this same status rather than a flag of its own: it was in the
-        // stderr line, the build JSON, the coverage-gap row and `status`, while
-        // `repo_map.json` said `graph_degraded: false` and `code_graph.json` said
-        // `analysis_status: ok`. Derived from the ledger rows (`budget_gaps`), so
-        // the daemon, which resolves under the default budgets and has no flags,
-        // reports it identically.
         status,
         partial_causes,
         unresolved_calls: resolution.unresolved.len(),
         clone_coverage,
-        // Recorded verbatim, unmeasured included. A caller that walked a tree
-        // reports what it refused; one that supplied its own corpus reports
-        // `None`, and the difference is what lets the daemon carry a real
-        // measurement forward without inventing one.
         discovery_refused_files,
-        // The whole list, charged or not: which of them cap the dead-code pass
-        // is liveness's decision, while `repo_map.json` names every file the
-        // graph is missing.
         over_limit_files,
-        // Computed here rather than in the CLI so every consumer of a summary
-        // reads one number: the CLI renders it, the store persists it, and the
-        // Python ratchet fences it. A rate computed at the point of printing is
-        // a rate nothing else can ratchet.
         resolution_rate: crate::resolution_rate::resolution_rate(extractions, resolution),
-        // Under a *stricter* coverage ceiling than every other verdict, because
-        // the claim is stronger: a cluster finding is wrong outright if one
-        // call edge into the component was missed, where the same missed edge
-        // costs a single-symbol finding only itself. `cap_cluster` prices that
-        // by compounding the ceiling over the membership, so a forty-symbol
-        // cluster in a five-percent-blind corpus is no longer priced the same
-        // as a two-symbol cluster in a corpus that is one file short.
-        dead_clusters: {
-            let mut scan = crate::dead_clusters::dead_clusters_with(
-                extractions,
-                resolution,
-                &liveness.exempt_names,
-                &liveness.unresolved_names,
-            );
-            let degraded = !liveness.coverage.is_complete();
-            for cluster in &mut scan.clusters {
-                cluster.confidence = liveness
-                    .coverage
-                    .cap_cluster(cluster.confidence, cluster.size);
-                // The reason has to move with the number. It said "reached by
-                // nothing outside the component" — an absolute claim — beside a
-                // confidence the coverage hole had already demoted, so a reader
-                // taking the prose at face value saw no caveat at all. The
-                // single-symbol path swaps in `COVERAGE_LOSS_REASON` for exactly
-                // this; a cluster is the *stronger* claim and had the weaker
-                // disclosure.
-                if degraded {
-                    cluster.reason.push_str(
-                        " — but call extraction did not cover every file, and one \
-                         missed call edge into this component makes the whole \
-                         finding wrong",
-                    );
-                }
-            }
-            scan
-        },
+        dead_clusters,
     }
 }
 

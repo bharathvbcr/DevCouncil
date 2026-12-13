@@ -228,9 +228,10 @@ fn characterise_go_type_mentioned_only_by_unused_function_is_exempt() {
         "the user function itself must stay confident-dead: {}",
         dump(&rows)
     );
-    // At base the resolved mention already keeps t off the dead list; the
-    // lane's exemption is not what hides it in this plain shape.
-    assert!(!exempt_by_type_mention(row(&rows, "t")), "{}", dump(&rows));
+    // Under transitive condensation-DAG liveness, `dead()` is not a live root,
+    // so `t` is no longer kept live by `dead()`'s mention and instead hits the
+    // `go_type_mentions` exemption.
+    assert!(exempt_by_type_mention(row(&rows, "t")), "{}", dump(&rows));
 }
 
 #[test]
@@ -315,7 +316,7 @@ fn go_embedded_pointer_in_another_type_counts_as_use() {
 #[test]
 fn go_composite_literal_counts_as_use() {
     let src = concat!(
-        "package x\n",
+        "package main\n",
         "type t struct{}\n",
         "func main() {\n\t_ = t{}\n}\n",
     );

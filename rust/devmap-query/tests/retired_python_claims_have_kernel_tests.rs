@@ -255,7 +255,7 @@ fn a_function_named_only_in_comments_and_strings_stays_dead() {
         ),
         (
             "py/app.py",
-            "def orphan_py():\n    return 1\n\ndef api():\n    # orphan_py()\n    return orphan_py()\n",
+            "def orphan_py():\n    return 1\n\ndef api():\n    # orphan_py()\n    return orphan_py()\n\n\nif __name__ == \"__main__\":\n    api()\n",
         ),
         (
             "js/app.js",

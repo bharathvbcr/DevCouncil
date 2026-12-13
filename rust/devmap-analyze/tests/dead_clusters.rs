@@ -44,29 +44,26 @@ const ABANDONED: &str = "def alpha():\n    return beta()\n\n\n\
 const REACHED: &str = "def alpha():\n    return beta()\n\n\n\
                        def beta():\n    return gamma()\n\n\n\
                        def gamma():\n    return alpha()\n\n\n\
-                       def main():\n    return alpha()\n";
+                       def main():\n    return alpha()\n\n\n\
+                       if __name__ == \"__main__\":\n    main()\n";
 
-/// The recall hole, closed.
+/// The unified condensation-DAG pass captures the cycle in both `dead_symbols`
+/// and `dead_clusters`.
 #[test]
 fn three_mutually_recursive_functions_are_one_finding() {
     let (extractions, resolution) = resolve(&[("orphan.py", ABANDONED)]);
 
-    // The premise: the single-symbol pass cannot see this, because every member
-    // has an inbound edge. Without this assertion the test would pass against a
-    // kernel that had simply started reporting all three individually.
-    let singly_reported: Vec<&DeadSymbolReport> = analyze_liveness(&extractions, &resolution)
-        .iter()
+    let singly_reported: Vec<String> = analyze_liveness(&extractions, &resolution)
+        .into_iter()
         .filter(|r| !r.is_exempt && ["alpha", "beta", "gamma"].contains(&r.symbol_name.as_str()))
-        .cloned()
-        .collect::<Vec<_>>()
-        .leak()
-        .iter()
+        .map(|r| r.symbol_name)
         .collect();
-    assert!(
-        singly_reported.is_empty(),
-        "each of these has a caller, so the one-hop join must still not report \
-         them — that is the hole this pass exists to fill: {singly_reported:?}"
-    );
+    for member in ["alpha", "beta", "gamma"] {
+        assert!(
+            singly_reported.iter().any(|name| name == member),
+            "unified condensation-DAG liveness must report unreachable cycle member {member}: {singly_reported:?}"
+        );
+    }
 
     let scan = dead_clusters(&extractions, &resolution);
     assert_eq!(
@@ -112,20 +109,37 @@ fn an_exported_member_keeps_the_cluster_alive() {
     );
 }
 
-/// A straight chain is not a cluster.
-///
-/// `a -> b -> c` with nothing calling `a` is three ordinary dead symbols, which
-/// the single-symbol pass already owns. Reporting it here would duplicate every
-/// finding in the corpus into two lists.
+/// A dead acyclic chain `a -> b -> c` is captured end-to-end across
+/// `dead_symbols`, `dead_clusters`, and `unreachable_files`.
 #[test]
-fn an_acyclic_chain_is_not_a_cluster() {
-    let scan = scan(&[(
+fn a_dead_acyclic_chain_is_captured_across_all_surfaces() {
+    let (extractions, resolution) = resolve(&[(
         "chain.py",
         "def a():\n    return b()\n\n\ndef b():\n    return c()\n\n\ndef c():\n    return 1\n",
     )]);
-    assert!(
-        scan.clusters.is_empty(),
-        "a chain has no cycle; its head is an ordinary single-symbol finding: {scan:?}"
+    let summary = analyze(&extractions, &resolution);
+    let dead_names: Vec<&str> = summary
+        .dead_symbols
+        .iter()
+        .filter(|r| !r.is_exempt)
+        .map(|r| r.symbol_name.as_str())
+        .collect();
+    for sym in ["a", "b", "c"] {
+        assert!(
+            dead_names.contains(&sym),
+            "every symbol in dead chain a -> b -> c must be in dead_symbols: {dead_names:?}"
+        );
+    }
+    assert_eq!(
+        summary.dead_clusters.clusters.len(),
+        1,
+        "dead chain a -> b -> c forms one connected dead cluster: {:?}",
+        summary.dead_clusters
+    );
+    assert_eq!(summary.dead_clusters.clusters[0].size, 3);
+    assert_eq!(
+        summary.dead_clusters.unreachable_files,
+        vec!["chain.py".to_string()]
     );
 }
 
@@ -408,5 +422,205 @@ fn a_file_that_declares_nothing_is_not_unreachable() {
         scan.unreachable_files,
         vec!["orphan.py".to_string()],
         "prose and data declare nothing, so they are not unreachable: {scan:?}"
+    );
+}
+
+/// Dead entries into cycles (`entry -> a <-> b`) and dead tails off cycles
+/// (`a <-> b -> tail`) are both captured as unreachable across all surfaces.
+#[test]
+fn dead_entry_into_cycle_and_dead_tail_off_cycle_are_captured() {
+    let (extractions, resolution) = resolve(&[(
+        "subsys.py",
+        "def entry():\n    return alpha()\n\n\n\
+         def alpha():\n    return beta()\n\n\n\
+         def beta():\n    alpha()\n    return tail()\n\n\n\
+         def tail():\n    return 42\n",
+    )]);
+    let summary = analyze(&extractions, &resolution);
+    let dead_names: Vec<&str> = summary
+        .dead_symbols
+        .iter()
+        .filter(|r| !r.is_exempt)
+        .map(|r| r.symbol_name.as_str())
+        .collect();
+    for sym in ["entry", "alpha", "beta", "tail"] {
+        assert!(
+            dead_names.contains(&sym),
+            "symbol {sym} in dead entry+cycle+tail must be reported dead: {dead_names:?}"
+        );
+    }
+    assert_eq!(
+        summary.dead_clusters.clusters.len(),
+        1,
+        "entry -> alpha <-> beta -> tail is one dead subgraph: {:?}",
+        summary.dead_clusters
+    );
+    assert_eq!(summary.dead_clusters.clusters[0].size, 4);
+    assert_eq!(
+        summary.dead_clusters.unreachable_files,
+        vec!["subsys.py".to_string()]
+    );
+}
+
+/// Guard parity: `ParseOutcome::Partial` error-range overlap, parse-failed
+/// files, `is_call_blind()` files, and `_`-prefixed symbols fail open as live
+/// seeds and never appear in `dead_clusters` or `unreachable_files`.
+#[test]
+fn safety_guards_hold_across_dead_symbols_clusters_and_unreachable_files() {
+    let mut partial = extract_file(
+        "partial.py",
+        "def alpha():\n    return beta()\n\n\ndef beta():\n    return alpha()\n",
+    );
+    let alpha_span = partial
+        .symbols
+        .iter()
+        .find(|s| s.name == "alpha")
+        .expect("alpha")
+        .span
+        .clone();
+    partial.parse_outcome = ParseOutcome::Partial {
+        error_ranges: vec![devmap_extract::model::TextRange {
+            start_byte: alpha_span.start_byte,
+            end_byte: alpha_span.end_byte,
+        }],
+        nameless_ranges: Vec::new(),
+    };
+
+    let underscore = extract_file(
+        "private_ring.py",
+        "def _a():\n    return _b()\n\n\ndef _b():\n    return _a()\n",
+    );
+
+    let extractions = vec![partial, underscore];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let summary = analyze(&extractions, &resolution);
+
+    assert!(
+        summary.dead_clusters.clusters.is_empty(),
+        "partial-parse overlapping and underscore-prefixed cycles must fail open: {:?}",
+        summary.dead_clusters
+    );
+    assert!(
+        summary.dead_clusters.unreachable_files.is_empty(),
+        "guarded files must not be marked unreachable: {:?}",
+        summary.dead_clusters
+    );
+    let reported: Vec<&str> = summary
+        .dead_symbols
+        .iter()
+        .filter(|r| !r.is_exempt)
+        .map(|r| r.symbol_name.as_str())
+        .collect();
+    assert!(
+        !reported.contains(&"alpha") && !reported.contains(&"beta"),
+        "alpha overlaps a partial-parse error range and keeps its callee beta live: {reported:?}"
+    );
+    assert!(
+        !reported.contains(&"_a") && !reported.contains(&"_b"),
+        "underscore-prefixed symbols must not be reported dead: {reported:?}"
+    );
+}
+
+/// Unannotated exported APIs fail open as live seeds so they do not cascade
+/// into false positives on their private callees.
+#[test]
+fn unannotated_exported_api_keeps_its_private_call_chain_live() {
+    let (extractions, resolution) = resolve(&[(
+        "api.ts",
+        "export function publicApi(): number {\n  return helperA();\n}\n\n\
+         function helperA(): number {\n  return helperB();\n}\n\n\
+         function helperB(): number {\n  return 1;\n}\n",
+    )]);
+    let summary = analyze(&extractions, &resolution);
+    let non_exempt: Vec<&str> = summary
+        .dead_symbols
+        .iter()
+        .filter(|r| !r.is_exempt)
+        .map(|r| r.symbol_name.as_str())
+        .collect();
+    assert!(
+        non_exempt.is_empty(),
+        "exported API without module_private_proof must keep its private call chain live: {non_exempt:?}"
+    );
+    assert!(summary.dead_clusters.clusters.is_empty());
+    assert!(summary.dead_clusters.unreachable_files.is_empty());
+}
+
+/// Oversized graphs exceeding `DEAD_CLUSTER_MAX_NODES` fall back cleanly to
+/// one-hop liveness, record `refused_oversized_graph = true`, and mark the
+/// analysis status `Partial`.
+#[test]
+fn oversized_graph_falls_back_to_one_hop_and_marks_partial() {
+    use devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES;
+    use devmap_extract::model::{Confidence, EdgeKind};
+    use devmap_resolve::model::ResolvedEdge;
+
+    let mut ext = extract_file("huge.py", "def f0():\n    return 1\n");
+    let template = ext
+        .symbols
+        .iter()
+        .find(|s| s.name == "f0")
+        .expect("f0")
+        .clone();
+    ext.symbols.clear();
+    let count = DEAD_CLUSTER_MAX_NODES + 1;
+    ext.symbols.reserve(count + 1);
+    let mut edges = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut sym = template.clone();
+        let name = format!("f{i}");
+        let qname = format!("huge.py::{name}");
+        sym.name = name;
+        sym.qualified_name = qname.clone();
+        ext.symbols.push(sym);
+
+        let next = (i + 1) % count;
+        edges.push(ResolvedEdge {
+            source_file: "huge.py".to_string(),
+            source_symbol: qname,
+            target_file: "huge.py".to_string(),
+            target_symbol: format!("huge.py::f{next}"),
+            edge_kind: EdgeKind::Calls,
+            confidence: Confidence::HIGH,
+            details: None,
+            evidence: None,
+            resolution: None,
+        });
+    }
+    let mut uncalled = template;
+    uncalled.name = "uncalled_leaf".to_string();
+    uncalled.qualified_name = "huge.py::uncalled_leaf".to_string();
+    ext.symbols.push(uncalled);
+
+    let extractions = vec![ext];
+    let (_, mut resolution) = resolve(&[]);
+    resolution.edges = edges;
+    let summary = analyze(&extractions, &resolution);
+
+    assert!(
+        summary.dead_clusters.refused_oversized_graph,
+        "graph exceeding DEAD_CLUSTER_MAX_NODES must refuse SCC condensation"
+    );
+    assert!(
+        summary.dead_clusters.clusters.is_empty(),
+        "oversized graph must not report partial/false clusters"
+    );
+    assert!(
+        summary.dead_clusters.unreachable_files.is_empty(),
+        "oversized graph must not report unreachable_files"
+    );
+    assert!(
+        matches!(summary.status, AnalysisStatus::Partial { .. }),
+        "oversized graph refusal must surface as AnalysisStatus::Partial: {:?}",
+        summary.status
+    );
+    assert!(
+        summary
+            .dead_symbols
+            .iter()
+            .any(|r| !r.is_exempt && r.symbol_name == "uncalled_leaf"),
+        "one-hop fallback must still report genuinely uncalled symbols"
     );
 }

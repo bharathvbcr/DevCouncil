@@ -407,7 +407,10 @@ const IMPORTS_THING: &str = "from app.thing import thing\n\n\ndef use():\n    re
 fn a_vendored_or_generated_importer_leaves_the_module_unwired() {
     // The control, and the fixture assumption under every row: an ordinary
     // production import resolves, and resolving is what clears the module.
-    let production = importer_corpus(("app/use.py", IMPORTS_THING));
+    let production = importer_corpus((
+        "app/use.py",
+        "from app.thing import thing\n\n\ndef use():\n    return thing()\n\n\nif __name__ == \"__main__\":\n    use()\n",
+    ));
     assert!(
         production[1].wiring.is_empty()
             || production[1].wiring.iter().all(|w| !matches!(

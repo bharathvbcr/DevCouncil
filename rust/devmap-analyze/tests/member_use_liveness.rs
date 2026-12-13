@@ -55,7 +55,7 @@ fn reading_a_property_through_a_typed_receiver_is_a_use() {
         ),
         (
             "pkg/main.py",
-            "from pkg.config import GatesConfig\n\n\ndef go():\n    cfg = GatesConfig()\n    return cfg.enabled\n",
+            "from pkg.config import GatesConfig\n\n\ndef go():\n    cfg = GatesConfig()\n    return cfg.enabled\n\n\nif __name__ == \"__main__\":\n    go()\n",
         ),
     ]);
     assert!(
@@ -163,7 +163,25 @@ fn a_module_qualified_call_does_not_bind_to_a_same_named_local() {
         "the receiver names the imported module, not this file: {:?}",
         result.edges
     );
-    let reports = reports(&[
+    let rooted_reports = reports(&[
+        ("pkg/__init__.py", "\n"),
+        ("pkg/inner.py", "def reset_caches():\n    return 1\n"),
+        (
+            "pkg/outer.py",
+            "from pkg import inner as inner_handlers\n\n\ndef reset_caches():\n    return inner_handlers.reset_caches()\n",
+        ),
+        (
+            "pkg/entry.py",
+            "from pkg import outer\n\n\nif __name__ == \"__main__\":\n    outer.reset_caches()\n",
+        ),
+    ]);
+    assert!(
+        !is_reported_in(&rooted_reports, "pkg/inner.py", "reset_caches"),
+        "the imported module's `reset_caches` is called on the line above: {rooted_reports:?}"
+    );
+    // And an uncalled sibling function really is reported here, so the
+    // assertion above cannot be passing merely because nothing is reported.
+    let uncalled = reports(&[
         ("pkg/__init__.py", "\n"),
         ("pkg/inner.py", "def reset_caches():\n    return 1\n"),
         (
@@ -172,15 +190,9 @@ fn a_module_qualified_call_does_not_bind_to_a_same_named_local() {
         ),
     ]);
     assert!(
-        !is_reported_in(&reports, "pkg/inner.py", "reset_caches"),
-        "the imported module's `reset_caches` is called on the line above: {reports:?}"
-    );
-    // And the caller's own same-named function really is uncalled here, so the
-    // assertion above cannot be passing merely because nothing is reported.
-    assert!(
-        is_reported_in(&reports, "pkg/outer.py", "reset_caches"),
+        is_reported_in(&uncalled, "pkg/outer.py", "reset_caches"),
         "nothing calls the outer function; the fix must not have made every \
-         same-named symbol look live: {reports:?}"
+         same-named symbol look live: {uncalled:?}"
     );
 }
 
@@ -193,7 +205,7 @@ fn a_module_qualified_call_does_not_bind_to_a_same_named_local() {
 fn a_self_qualified_call_still_resolves_in_its_own_file() {
     let reports = reports(&[(
         "pkg/one.py",
-        "class Thing:\n    def helper(self):\n        return 1\n\n    def run(self):\n        return self.helper()\n",
+        "class Thing:\n    def helper(self):\n        return 1\n\n    def run(self):\n        return self.helper()\n\n\nif __name__ == \"__main__\":\n    Thing().run()\n",
     )]);
     assert!(
         !is_reported(&reports, "Thing.helper"),
@@ -221,7 +233,7 @@ fn a_method_call_receiver_is_a_use_of_the_receiver() {
         ),
         (
             "pkg/aider.py",
-            "from pkg import common as _common\n\nconsole = _common.console\nunused_alias = _common.console\n\n\ndef show():\n    console.print('hi')\n",
+            "from pkg import common as _common\n\nconsole = _common.console\nunused_alias = _common.console\n\n\ndef show():\n    console.print('hi')\n\n\nif __name__ == \"__main__\":\n    show()\n",
         ),
     ]);
     assert!(
@@ -273,19 +285,19 @@ fn rust_uses_that_are_not_ordinary_calls_keep_the_symbol_live() {
             "fn unknown_ctime() -> i128 { -1 }\n",
             "fn genuinely_dead() -> i128 { 0 }\n",
             "#[derive(serde::Deserialize)]\n",
-            "struct Stamp {\n",
+            "pub struct Stamp {\n",
             "    #[serde(default = \"unknown_ctime\")]\n",
             "    ctime_ns: i128,\n",
             "}\n",
             "\n",
             "fn test_commands() -> u8 { 1 }\n",
-            "fn go() {\n",
+            "pub fn go() {\n",
             "    let test_commands = test_commands();\n",
             "    let _ = test_commands;\n",
             "}\n",
             "\n",
             "fn marker(_path: &str, _prefix: &str) -> bool { false }\n",
-            "fn local_provider() {\n",
+            "pub fn local_provider() {\n",
             "    let has = |marker: &str| marker.starts_with(\"x\");\n",
             "    let _ = has(\"n\") && marker(\"Cargo.toml\", \".\");\n",
             "}\n",
@@ -294,21 +306,21 @@ fn rust_uses_that_are_not_ordinary_calls_keep_the_symbol_live() {
             "    fn tree_sitter_liquid() -> *const ();\n",
             "}\n",
             "fn from_raw(_: unsafe extern \"C\" fn() -> *const ()) -> u8 { 0 }\n",
-            "const LANG: u8 = unsafe { from_raw(tree_sitter_liquid) };\n",
+            "pub const LANG: u8 = unsafe { from_raw(tree_sitter_liquid) };\n",
             "\n",
-            "struct Cache;\n",
+            "pub struct Cache;\n",
             "impl Cache {\n",
             "    fn stamp_rule() {}\n",
             "    fn unused_method() {}\n",
-            "    fn rule_stamps() {\n",
+            "    pub fn rule_stamps() {\n",
             "        let _ = [()].into_iter().map(Self::stamp_rule);\n",
             "    }\n",
             "}\n",
             "\n",
-            "struct Daemon;\n",
+            "pub struct Daemon;\n",
             "impl Daemon {\n",
             "    fn vanished_reason(&self) -> Option<u8> { None }\n",
-            "    fn run_loop(&self) {\n",
+            "    pub fn run_loop(&self) {\n",
             "        tokio::select! {\n",
             "            _ = ticker.tick() => {\n",
             "                self.vanished_reason();\n",
@@ -317,25 +329,25 @@ fn rust_uses_that_are_not_ordinary_calls_keep_the_symbol_live() {
             "    }\n",
             "}\n",
             "\n",
-            "struct Store;\n",
+            "pub struct Store;\n",
             "impl Store {\n",
-            "    fn checkpoint_wal(&self) {\n",
+            "    pub fn checkpoint_wal(&self) {\n",
             "        fn run() {}\n",
             "        run();\n",
             "    }\n",
             "}\n",
             "\n",
-            "struct Adjacency;\n",
+            "pub struct Adjacency;\n",
             "impl Adjacency {\n",
             "    fn run(&self, _rank: u32) {}\n",
             "    fn unused_run(&self) {}\n",
             "}\n",
-            "struct Edges {\n",
+            "pub struct Edges {\n",
             "    by_source_symbol: Adjacency,\n",
             "    by_target_symbol: Adjacency,\n",
             "}\n",
             "impl Edges {\n",
-            "    fn symbols(&self, reverse: bool) {\n",
+            "    pub fn symbols(&self, reverse: bool) {\n",
             "        let adjacency = if reverse {\n",
             "            &self.by_target_symbol\n",
             "        } else {\n",
