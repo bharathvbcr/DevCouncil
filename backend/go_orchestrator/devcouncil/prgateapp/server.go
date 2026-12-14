@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
@@ -24,7 +25,69 @@ const (
 	DefaultJobTimeout = 5 * time.Minute
 	// DefaultRateLimitPerMinute bounds accepted webhooks per installation/repo.
 	DefaultRateLimitPerMinute = 30
+	// AutoFixIntentSchema is the structured intent schema embedded in failing
+	// non-degraded PR Gate Check Run summaries for Waylode Labs auto-fix.
+	AutoFixIntentSchema = "devcouncil.pr_gate.autofix_intent/v1"
+	// maxAutoFixIntentFindings bounds the number of findings serialized into
+	// an embedded autofix intent block.
+	maxAutoFixIntentFindings = 25
 )
+
+// AutoFixIntentFinding is one bounded, scrubbed finding entry embedded in a
+// failing PR Gate Check Run summary.
+type AutoFixIntentFinding struct {
+	Path       string `json:"path"`
+	Line       int    `json:"line"`
+	GapType    string `json:"gap_type"`
+	Severity   string `json:"severity"`
+	Blocking   bool   `json:"blocking"`
+	HardSafety bool   `json:"hard_safety"`
+	Message    string `json:"message"`
+}
+
+// AutoFixIntent matches GitPulse-labs's `PrGateAutoFixIntent` wire contract
+// (`devcouncil.pr_gate.autofix_intent/v1`).
+type AutoFixIntent struct {
+	Schema            string                 `json:"schema"`
+	Owner             string                 `json:"owner"`
+	Repo              string                 `json:"repo"`
+	PullNumber        int                    `json:"pull_number"`
+	BaseSHA           string                 `json:"base_sha"`
+	HeadSHA           string                 `json:"head_sha"`
+	HeadRef           string                 `json:"head_ref"`
+	IsCrossRepository bool                   `json:"is_cross_repository"`
+	CheckRunName      string                 `json:"check_run_name"`
+	Conclusion        string                 `json:"conclusion"`
+	BlockingFindings  int                    `json:"blocking_findings"`
+	DegradedCount     int                    `json:"degraded_count"`
+	Findings          []AutoFixIntentFinding `json:"findings"`
+	GeneratedAt       string                 `json:"generated_at"`
+}
+
+// pullCheckMeta carries webhook pull request metadata into buildReportCheckRun.
+type pullCheckMeta struct {
+	Owner             string
+	Repo              string
+	PullNumber        int
+	BaseSHA           string
+	HeadSHA           string
+	HeadRef           string
+	IsCrossRepository bool
+}
+
+func isCrossRepositoryPR(ev PullRequestEvent) bool {
+	headRepo := ev.PullRequest.Head.Repo
+	if headRepo == nil {
+		return false
+	}
+	if headRepo.ID != 0 && ev.Repository.ID != 0 {
+		return headRepo.ID != ev.Repository.ID
+	}
+	if headRepo.FullName != "" && ev.Repository.FullName != "" {
+		return !strings.EqualFold(strings.TrimSpace(headRepo.FullName), strings.TrimSpace(ev.Repository.FullName))
+	}
+	return false
+}
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
@@ -390,7 +453,16 @@ func (s *Server) processJob(job prGateJob) {
 		if runErr != nil {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+			meta := pullCheckMeta{
+				Owner:             job.owner,
+				Repo:              job.repoName,
+				PullNumber:        prNum,
+				BaseSHA:           ev.PullRequest.Base.SHA,
+				HeadSHA:           ev.PullRequest.Head.SHA,
+				HeadRef:           strings.TrimSpace(ev.PullRequest.Head.Ref),
+				IsCrossRepository: isCrossRepositoryPR(ev),
+			}
+			checkReq = s.buildReportCheckRun(ctx, meta, report)
 		}
 	}
 
@@ -458,7 +530,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 	return &req
 }
 
-func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {
+func (s *Server) buildReportCheckRun(ctx context.Context, meta pullCheckMeta, report prgate.Report) CheckRunRequest {
 	isDegraded := len(report.Degraded) > 0 ||
 		report.Summary.Degraded > 0 ||
 		len(report.Blast.Degraded) > 0 ||
@@ -482,9 +554,19 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 		title = "DevCouncil PR Gate: egress scrubbing failed (failing closed)"
 		summary = "Egress redaction failed while rendering the PR Gate summary; failing closed."
 	} else {
-		summary = rendered.Markdown
-		if len(summary) > MaxCheckRunSummaryBytes {
-			summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
+		var intentBlock string
+		if !isDegraded && conclusion == "failure" && report.Summary.BlockingFindings > 0 {
+			block, intentErr := s.buildScrubbedAutoFixIntentBlock(ctx, meta, report, conclusion)
+			if intentErr != nil {
+				conclusion = "failure"
+				title = "DevCouncil PR Gate: egress scrubbing failed (failing closed)"
+				summary = "Egress redaction failed while rendering the PR Gate autofix intent; failing closed."
+			} else {
+				intentBlock = block
+			}
+		}
+		if summary == "" {
+			summary = assembleCheckRunSummary(rendered.Markdown, intentBlock, MaxCheckRunSummaryBytes)
 		}
 	}
 
@@ -492,7 +574,7 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 
 	return CheckRunRequest{
 		Name:       CheckRunName,
-		HeadSHA:    headSHA,
+		HeadSHA:    meta.HeadSHA,
 		Status:     "completed",
 		Conclusion: conclusion,
 		Output: CheckRunOutput{
@@ -501,6 +583,95 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 			Annotations: annotations,
 		},
 	}
+}
+
+func (s *Server) buildScrubbedAutoFixIntentBlock(ctx context.Context, meta pullCheckMeta, report prgate.Report, conclusion string) (string, error) {
+	findings := make([]AutoFixIntentFinding, 0, min(len(report.Findings), maxAutoFixIntentFindings))
+	for _, f := range report.Findings {
+		if !f.Blocking && !f.HardSafety {
+			continue
+		}
+		if len(findings) >= maxAutoFixIntentFindings {
+			break
+		}
+		findings = append(findings, AutoFixIntentFinding{
+			Path:       f.Path,
+			Line:       f.Line,
+			GapType:    sanitizeCode(f.GapType),
+			Severity:   sanitizeCode(f.Severity),
+			Blocking:   f.Blocking,
+			HardSafety: f.HardSafety,
+			Message:    sanitizeAnnotationText(f.Message),
+		})
+	}
+	baseSHA := meta.BaseSHA
+	if baseSHA == "" {
+		baseSHA = report.BaseSHA
+	}
+	headSHA := meta.HeadSHA
+	if headSHA == "" {
+		headSHA = report.HeadSHA
+	}
+	intent := AutoFixIntent{
+		Schema:            AutoFixIntentSchema,
+		Owner:             meta.Owner,
+		Repo:              meta.Repo,
+		PullNumber:        meta.PullNumber,
+		BaseSHA:           baseSHA,
+		HeadSHA:           headSHA,
+		HeadRef:           meta.HeadRef,
+		IsCrossRepository: meta.IsCrossRepository,
+		CheckRunName:      CheckRunName,
+		Conclusion:        conclusion,
+		BlockingFindings:  report.Summary.BlockingFindings,
+		DegradedCount:     max(len(report.Degraded), report.Summary.Degraded),
+		Findings:          findings,
+		GeneratedAt:       time.Now().UTC().Format(time.RFC3339),
+	}
+	raw, err := json.Marshal(intent)
+	if err != nil {
+		return "", fmt.Errorf("marshal autofix intent: %w", err)
+	}
+	scrubbed, err := prgate.ScrubJSON(ctx, raw, s.cfg.Scrubber)
+	if err != nil {
+		return "", fmt.Errorf("scrub autofix intent: %w", err)
+	}
+	// Prevent any HTML comment breakout (`-->`) inside JSON string values using
+	// valid JSON unicode escaping (`\u003e`), which JSON parsers decode back to `>`.
+	safeJSON := strings.ReplaceAll(strings.TrimSpace(string(scrubbed)), "-->", `--\u003e`)
+	return "\n\n<!-- " + AutoFixIntentSchema + "\n" + safeJSON + "\n-->", nil
+}
+
+func assembleCheckRunSummary(markdown, intentBlock string, maxBytes int) string {
+	const truncNotice = "\n\n_(truncated)_"
+	if intentBlock == "" {
+		if len(markdown) <= maxBytes {
+			return markdown
+		}
+		return truncateUTF8(markdown, maxBytes) + truncNotice
+	}
+	if len(markdown)+len(intentBlock) <= maxBytes {
+		return markdown + intentBlock
+	}
+	proseBudget := maxBytes - len(intentBlock) - len(truncNotice)
+	if proseBudget <= 0 {
+		return strings.TrimPrefix(intentBlock, "\n\n")
+	}
+	return truncateUTF8(markdown, proseBudget) + truncNotice + intentBlock
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func buildDegradedCheckRun(headSHA, summary string) CheckRunRequest {
