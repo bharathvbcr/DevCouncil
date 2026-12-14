@@ -194,8 +194,6 @@ func TestClosedGitSubcommandAllowlistRefusesUnmodelledAndAliases(t *testing.T) {
 		{"git reflog -p", "reflog"},
 		{"git stash show -p", "stash"},
 		{"git stash pop", "stash"},
-		{"git config core.hooksPath ./hooks", "config"},
-		{"git update-ref HEAD HEAD", "update-ref"},
 		{"git am p.patch", "am"},
 		{"git difftool HEAD", "difftool"},
 		{"git archive HEAD .env", "archive"},
@@ -215,20 +213,51 @@ func TestClosedGitSubcommandAllowlistRefusesUnmodelledAndAliases(t *testing.T) {
 			}
 		}
 	}
+
+	// Hook-path config writes and raw ref plumbing are refused one rung
+	// earlier, as command.bypass_flag (hook-bypass blocks, #238).
+	for _, command := range []string{
+		"git config core.hooksPath ./hooks",
+		"git update-ref HEAD HEAD",
+	} {
+		for name, task := range map[string]*dc.Task{"no lease": nil, "git * lease": broadTask} {
+			d := gate.EvaluateCommand(command, task)
+			if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandBypassFlag {
+				t.Errorf("%s: %q = %s/%s/%s (%s); want deny/hard/%s",
+					name, command, d.Action, d.Severity, d.Rule, d.Reason, RuleCommandBypassFlag)
+			}
+		}
+	}
 }
 
 func TestGitGlobalOptionsAndEnvCheckedAcrossAllAllowlistedSubcommands(t *testing.T) {
 	gate := CommandGate{HardRules: true, Root: readOnlyRoot(t)}
 	broadTask := &dc.Task{ID: "t1", AllowedCommands: []string{"git *", "env *"}}
 
-	refused := []string{
-		// Writable core.hooksPath must be refused on every subcommand.
+	// Any core.hooksPath override, the null device included, and any
+	// GIT_CONFIG_* override are refused one rung earlier as
+	// command.bypass_flag (hook-bypass blocks, #238).
+	refusedAsHookBypass := []string{
 		"git -c core.hooksPath=./hooks status",
 		"git -c core.hooksPath=.githooks commit -m x",
 		"git -c core.hooksPath=.husky add a.go",
 		"git -c CORE.HOOKSPATH=./hooks status",
 		"git -c core.hooksPath status",
 		"git -c core.hooksPath=/dev/null/../hooks status",
+		"git -c core.hooksPath=/dev/null status",
+		"git -c core.hooksPath=NUL status",
+		"git -c core.hooksPath=/dev/null commit -m x",
+		"GIT_CONFIG_COUNT=0 git commit -m x",
+	}
+	for _, command := range refusedAsHookBypass {
+		d := gate.EvaluateCommand(command, broadTask)
+		if d.Action != Deny || d.Rule != RuleCommandBypassFlag {
+			t.Errorf("%q = %s/%s/%s (%s); want deny/%s",
+				command, d.Action, d.Severity, d.Rule, d.Reason, RuleCommandBypassFlag)
+		}
+	}
+
+	refused := []string{
 		// Non-false core.fsmonitor must be refused.
 		"git -c core.fsmonitor=./evil.sh status",
 		"git -c core.fsmonitor=true status",
@@ -247,7 +276,6 @@ func TestGitGlobalOptionsAndEnvCheckedAcrossAllAllowlistedSubcommands(t *testing
 		"GIT_EXTERNAL_DIFF=./evil.sh git commit -m x",
 		"GIT_EDITOR=./evil.sh git commit",
 		"GIT_EXEC_PATH=/tmp git add a.go",
-		"GIT_CONFIG_COUNT=0 git commit -m x",
 		"GIT_DIR=/etc git branch",
 		"env GIT_SSH_COMMAND='sh -c id' git push origin feat",
 	}
@@ -259,11 +287,8 @@ func TestGitGlobalOptionsAndEnvCheckedAcrossAllAllowlistedSubcommands(t *testing
 		}
 	}
 
-	// Null-device core.hooksPath and core.fsmonitor=false remain allowed.
+	// core.fsmonitor=false remains allowed.
 	for _, command := range []string{
-		"git -c core.hooksPath=/dev/null status",
-		"git -c core.hooksPath=NUL status",
-		"git -c core.hooksPath=/dev/null commit -m x",
 		"git -c core.fsmonitor=false status",
 		"git --version",
 		"git version",
@@ -298,7 +323,6 @@ func TestAllowlistedGitSubcommandsAndSecretContentChecks(t *testing.T) {
 		"git restore a.go",
 		"git switch main",
 		"git fetch origin",
-		"git push origin feature",
 		"git pull origin feature",
 		"git merge feature",
 		"git rebase main",
@@ -307,6 +331,12 @@ func TestAllowlistedGitSubcommandsAndSecretContentChecks(t *testing.T) {
 		if d.Action != Allow {
 			t.Errorf("%q = %s/%s (%s); want allow", command, d.Action, d.Rule, d.Reason)
 		}
+	}
+
+	// An ungranted push is admitted by the allowlist and then denied by the
+	// remote-push rule (#197), never by the closed git subcommand allowlist.
+	if d := gate.EvaluateCommand("git push origin feature", broadTask); d.Action != Deny || d.Rule != RuleCommandRemotePush {
+		t.Errorf("%q = %s/%s (%s); want deny/%s", "git push origin feature", d.Action, d.Rule, d.Reason, RuleCommandRemotePush)
 	}
 
 	// Allowlisted content-printing subcommands must still refuse credential operands.

@@ -286,9 +286,12 @@ func TestGateOnlyLetsGitReadAndRecordInARegisteredSiblingWorktree(t *testing.T) 
 	// closed git subcommand allowlist (command.git_read_argument).
 	refusedByGitAllowlist := []string{
 		"stash", "stash drop", "stash pop", "stash push -m x", "stash list", "stash show",
-		"am fix.patch", "read-tree HEAD", "update-ref -d refs/heads/feat",
+		"am fix.patch", "read-tree HEAD",
 		"worktree remove ../x", "worktree list", "gc",
 	}
+	// Raw ref plumbing is refused one rung earlier, as command.bypass_flag
+	// (hook-bypass blocks, #238).
+	refusedAsHookBypass := []string{"update-ref -d refs/heads/feat"}
 	allowed := []string{
 		"status", "status --short", "diff", "diff --stat HEAD", "log --oneline -5", "show HEAD",
 		"rev-parse HEAD", "ls-files", "blame README.md", "branch", "branch --list", "branch -a",
@@ -319,6 +322,19 @@ func TestGateOnlyLetsGitReadAndRecordInARegisteredSiblingWorktree(t *testing.T) 
 				if !d.Blocked() || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
 					t.Errorf("%s task: %q = %s/%s/%s (%s); want hard refusal by closed git subcommand allowlist",
 						name, cmd, d.Action, d.Severity, d.Rule, d.Reason)
+				}
+			}
+		}
+		for _, sub := range refusedAsHookBypass {
+			for _, target := range []string{"../wt-b", shellPath(wtB)} {
+				cmd := "git -C " + target + " " + sub
+				d, err := g.EvaluateCommand(cmd, task)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !d.Blocked() || d.Severity != policy.Hard || d.Rule != policy.RuleCommandBypassFlag {
+					t.Errorf("%s task: %q = %s/%s/%s (%s); want hard refusal as %s",
+						name, cmd, d.Action, d.Severity, d.Rule, d.Reason, policy.RuleCommandBypassFlag)
 				}
 			}
 		}
