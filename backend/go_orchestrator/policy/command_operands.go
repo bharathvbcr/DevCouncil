@@ -37,7 +37,7 @@ var inertCommands = map[string]bool{
 var pathWritingCommands = map[string]bool{
 	"sed": true, "tee": true, "cp": true, "mv": true, "rm": true, "rmdir": true, "unlink": true,
 	"shred": true, "mkdir": true, "chmod": true, "chown": true, "chgrp": true, "curl": true,
-	"wget": true, "ruby": true, "perl": true, "truncate": true, "touch": true, "install": true,
+	"wget": true, "truncate": true, "touch": true, "install": true,
 	"ln": true, "rsync": true, "patch": true, "dd": true, "xargs": true, "find": true,
 }
 
