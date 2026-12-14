@@ -63,6 +63,7 @@ fn edge_kind_name_is_the_spelling_traverse_graph_records() {
             edge_kind: name.to_string(),
             confidence: 1.0,
             resolution: None,
+            access_mode: None,
         })
         .expect("the store must parse back the name this table emits");
         assert_eq!(

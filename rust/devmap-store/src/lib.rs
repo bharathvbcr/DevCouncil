@@ -39,9 +39,9 @@ pub use db::{
     MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
 pub use edge_index::{
-    edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,
-    DirectedEdges, EdgeResolution, GenerationEdges, ResolutionSource, StoredResolutionKind,
-    UnknownEdgeKind, UnknownResolutionKind,
+    edge_kind_from_stored, edge_resolution, merge_access_mode_labels, resolution_kind_from_stored,
+    resolution_kind_label, AccessMode, DirectedEdges, EdgeResolution, GenerationEdges,
+    ResolutionSource, StoredResolutionKind, UnknownEdgeKind, UnknownResolutionKind,
 };
 #[cfg(feature = "parse")]
 pub use extract_cache::{

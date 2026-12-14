@@ -1564,6 +1564,9 @@ pub struct StoredEdge {
     /// column existed. Decoded by `edge_resolution`, which labels the `None`
     /// case as a reconstruction rather than a reading.
     pub resolution: Option<String>,
+    /// Optional read/write access mode (`"Read"`, `"Write"`, `"ReadWrite"`), or
+    /// `None` when unrecorded. Unrecorded access is never defaulted to `"Read"`.
+    pub access_mode: Option<String>,
 }
 
 /// One generation's `paths` rows, ordered once so a path comparison is a `u32`

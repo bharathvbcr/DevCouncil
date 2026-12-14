@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS delta_edges (
     target_symbol TEXT NOT NULL,
     edge_kind     TEXT NOT NULL,
     confidence    INTEGER NOT NULL CHECK (confidence BETWEEN 0 AND 100),
+    access_mode   TEXT,
     FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
 );
 
@@ -92,6 +93,8 @@ pub struct DeltaEdgeRecord {
     pub target_symbol: String,
     pub edge_kind: String,
     pub confidence: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -234,6 +237,12 @@ impl DeltaStore {
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .and_then(|tx| {
                 tx.execute_batch(DELTA_SCHEMA_DDL)?;
+                // Additive column migration for pre-existing `delta.sqlite` stores.
+                // Checked with read-only `PRAGMA table_info` first so reopening an
+                // already-migrated delta takes no write lock.
+                if !delta_edges_has_access_mode(&tx)? {
+                    tx.execute("ALTER TABLE delta_edges ADD COLUMN access_mode TEXT", [])?;
+                }
                 let has_meta: Option<String> = tx
                     .query_row(
                         "SELECT value FROM delta_meta WHERE key = ?1",
@@ -536,14 +545,15 @@ impl DeltaStore {
         }
         for edge in edges {
             tx.execute(
-                "INSERT INTO delta_edges (path, source_symbol, target_symbol, edge_kind, confidence)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO delta_edges (path, source_symbol, target_symbol, edge_kind, confidence, access_mode)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     rel_path,
                     edge.source_symbol,
                     edge.target_symbol,
                     edge.edge_kind,
                     i64::from(edge.confidence.min(100)),
+                    edge.access_mode.as_deref(),
                 ],
             )?;
         }
@@ -676,20 +686,39 @@ impl DeltaStore {
         };
 
         let edges = {
-            let mut stmt = conn.prepare(
-                "SELECT path, source_symbol, target_symbol, edge_kind, confidence
-                 FROM delta_edges ORDER BY id",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(DeltaEdgeRecord {
-                    path: row.get(0)?,
-                    source_symbol: row.get(1)?,
-                    target_symbol: row.get(2)?,
-                    edge_kind: row.get(3)?,
-                    confidence: u8::try_from(row.get::<_, i64>(4)?.clamp(0, 100)).unwrap_or(0),
-                })
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+            if delta_edges_has_access_mode(&conn)? {
+                let mut stmt = conn.prepare(
+                    "SELECT path, source_symbol, target_symbol, edge_kind, confidence, access_mode
+                     FROM delta_edges ORDER BY id",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(DeltaEdgeRecord {
+                        path: row.get(0)?,
+                        source_symbol: row.get(1)?,
+                        target_symbol: row.get(2)?,
+                        edge_kind: row.get(3)?,
+                        confidence: u8::try_from(row.get::<_, i64>(4)?.clamp(0, 100)).unwrap_or(0),
+                        access_mode: row.get(5)?,
+                    })
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT path, source_symbol, target_symbol, edge_kind, confidence
+                     FROM delta_edges ORDER BY id",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(DeltaEdgeRecord {
+                        path: row.get(0)?,
+                        source_symbol: row.get(1)?,
+                        target_symbol: row.get(2)?,
+                        edge_kind: row.get(3)?,
+                        confidence: u8::try_from(row.get::<_, i64>(4)?.clamp(0, 100)).unwrap_or(0),
+                        access_mode: None,
+                    })
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
         };
 
         let extraction_schema_version = read_extraction_schema_version(&conn)?;
@@ -701,6 +730,18 @@ impl DeltaStore {
             extraction_schema_version,
         })
     }
+}
+
+fn delta_edges_has_access_mode(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(delta_edges)")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == "access_mode" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_extraction_schema_version(conn: &Connection) -> Result<Option<String>> {
@@ -1286,6 +1327,101 @@ mod tests {
         assert_eq!(ver, None);
         assert_eq!(snap_ver, None);
         assert_eq!(file_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_delta_without_access_mode_reads_unrecorded_and_migrates_additively() {
+        let dir = temp_dir("legacy-access-mode");
+        let path = dir.join("delta.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE delta_files (path TEXT PRIMARY KEY, content_hash TEXT NOT NULL, \
+                 tombstoned INTEGER NOT NULL CHECK (tombstoned IN (0, 1)), extraction_json TEXT, \
+                 updated_at_ms INTEGER NOT NULL);
+                 CREATE TABLE delta_symbols (path TEXT NOT NULL, qualified_name TEXT NOT NULL, \
+                 name TEXT NOT NULL, kind TEXT NOT NULL, span_start INTEGER NOT NULL, \
+                 span_end INTEGER NOT NULL, is_exported INTEGER NOT NULL CHECK (is_exported IN (0, 1)), \
+                 content_hash INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (path, qualified_name));
+                 CREATE TABLE delta_edges (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, \
+                 source_symbol TEXT NOT NULL, target_symbol TEXT NOT NULL, edge_kind TEXT NOT NULL, \
+                 confidence INTEGER NOT NULL CHECK (confidence BETWEEN 0 AND 100), \
+                 FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE);
+                 INSERT INTO delta_files (path, content_hash, tombstoned, extraction_json, updated_at_ms) \
+                 VALUES ('src/a.rs', 'h1', 0, NULL, 1);
+                 INSERT INTO delta_edges (path, source_symbol, target_symbol, edge_kind, confidence) \
+                 VALUES ('src/a.rs', 'src/a.rs::f', 'src/b.rs::x', 'References', 90);",
+            )
+            .unwrap();
+        }
+
+        // Read-only open on pre-existing delta without `access_mode` column succeeds
+        // and treats legacy rows as unrecorded (`None`), never `"Read"`.
+        let ro = DeltaStore::open_read_only(&path).unwrap().unwrap();
+        let ro_snap = ro.load_snapshot().unwrap();
+        assert_eq!(ro_snap.edges.len(), 1);
+        assert_eq!(ro_snap.edges[0].edge_kind, "References");
+        assert_eq!(ro_snap.edges[0].access_mode, None);
+        drop(ro);
+
+        // Writable open migrates additively and preserves existing rows as `None`,
+        // while persisting new recorded and unrecorded access modes faithfully.
+        let rw = DeltaStore::open(&path).unwrap();
+        let migrated_snap = rw.load_snapshot().unwrap();
+        assert_eq!(migrated_snap.edges.len(), 1);
+        assert_eq!(migrated_snap.edges[0].access_mode, None);
+
+        let ext: Extraction = serde_json::from_str(
+            r#"{"file_path":"src/a.rs","language":"rust","content_hash":0,"parse_outcome":"Clean","symbols":[],"imports":[],"calls":[]}"#,
+        )
+        .unwrap();
+        let new_edges = vec![
+            DeltaEdgeRecord {
+                path: "src/a.rs".to_string(),
+                source_symbol: "src/a.rs::f".to_string(),
+                target_symbol: "src/b.rs::r".to_string(),
+                edge_kind: "References".to_string(),
+                confidence: 95,
+                access_mode: Some("Read".to_string()),
+            },
+            DeltaEdgeRecord {
+                path: "src/a.rs".to_string(),
+                source_symbol: "src/a.rs::f".to_string(),
+                target_symbol: "src/b.rs::w".to_string(),
+                edge_kind: "References".to_string(),
+                confidence: 95,
+                access_mode: Some("Write".to_string()),
+            },
+            DeltaEdgeRecord {
+                path: "src/a.rs".to_string(),
+                source_symbol: "src/a.rs::f".to_string(),
+                target_symbol: "src/b.rs::rw".to_string(),
+                edge_kind: "References".to_string(),
+                confidence: 95,
+                access_mode: Some("ReadWrite".to_string()),
+            },
+            DeltaEdgeRecord {
+                path: "src/a.rs".to_string(),
+                source_symbol: "src/a.rs::f".to_string(),
+                target_symbol: "src/b.rs::u".to_string(),
+                edge_kind: "References".to_string(),
+                confidence: 95,
+                access_mode: None,
+            },
+        ];
+        rw.upsert_extracted_file("src/a.rs", "h2", &ext, &new_edges, 2)
+            .unwrap();
+        let after = rw.load_snapshot().unwrap();
+        let modes: Vec<Option<&str>> = after
+            .edges
+            .iter()
+            .map(|e| e.access_mode.as_deref())
+            .collect();
+        assert_eq!(
+            modes,
+            vec![Some("Read"), Some("Write"), Some("ReadWrite"), None]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

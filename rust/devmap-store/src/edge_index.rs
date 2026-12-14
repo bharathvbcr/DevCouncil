@@ -36,8 +36,64 @@ use std::sync::Arc;
 use devmap_analyze::model::AnalysisDisclosure;
 use devmap_analyze::traversal::{EdgeView, GraphIndex};
 use devmap_extract::model::{confidence_millis, EdgeKind};
+use serde::{Deserialize, Serialize};
 
 use crate::db::StoredEdge;
+
+/// Read/write access mode recorded on a reference edge.
+///
+/// Unrecorded access is represented as `Option::None` (and SQL `NULL` /
+/// `NO_ACCESS_MODE`), never defaulted to [`AccessMode::Read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl AccessMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "Read",
+            Self::Write => "Write",
+            Self::ReadWrite => "ReadWrite",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "Read" => Some(Self::Read),
+            "Write" => Some(Self::Write),
+            "ReadWrite" => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+
+    /// Lattice join: `Read` + `Write` -> `ReadWrite`; identical modes stay unchanged;
+    /// `ReadWrite` absorbs both.
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Read, Self::Read) => Self::Read,
+            (Self::Write, Self::Write) => Self::Write,
+            _ => Self::ReadWrite,
+        }
+    }
+}
+
+/// Lattice-merge two optional access-mode labels:
+/// - `Read` + `Write` -> `Some("ReadWrite")`
+/// - a recorded mode overrides `None`
+/// - `None` + `None` -> `None`
+pub fn merge_access_mode_labels(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x.to_string()),
+        (Some(x), Some(y)) => match (AccessMode::from_label(x), AccessMode::from_label(y)) {
+            (Some(ma), Some(mb)) => Some(ma.join(mb).as_str().to_string()),
+            _ => Some(x.to_string()),
+        },
+    }
+}
 
 /// The stored spelling of an edge kind, as `EdgeKind`.
 ///
@@ -257,6 +313,10 @@ struct EdgeText {
     /// existed stays distinguishable from one that stored a tier, and it sorts
     /// where `Option::None` sorts.
     resolution_labels: Vec<Arc<str>>,
+    /// Distinct stored access-mode labels in ascending byte order. `None` is
+    /// not a label: it is [`NO_ACCESS_MODE`] in the column, so an edge with
+    /// unrecorded access stays distinguishable from `"Read"`.
+    access_mode_labels: Vec<Arc<str>>,
 }
 
 /// The sentinel for `generation_edges.resolution` being SQL NULL.
@@ -266,6 +326,12 @@ struct EdgeText {
 /// recorded, and `edge_resolution` answers the two differently — one is read,
 /// the other is reconstructed and says so.
 const NO_RESOLUTION: u32 = u32::MAX;
+
+/// The sentinel for an edge's `access_mode` being unrecorded (`None` / SQL NULL).
+///
+/// Mirrors [`NO_RESOLUTION`]: kept distinct from `"Read"` in the column so
+/// unrecorded references never silently default to read-only access.
+const NO_ACCESS_MODE: u32 = u32::MAX;
 
 /// A run-length adjacency: for each rank, the ids of its edges, contiguous.
 ///
@@ -362,6 +428,7 @@ fn edge_read_order(left: &EdgeSortKey, right: &EdgeSortKey) -> std::cmp::Orderin
         .then_with(|| left.target_symbol.cmp(&right.target_symbol))
         .then_with(|| left.kind.cmp(&right.kind))
         .then_with(|| left.resolution.cmp(&right.resolution))
+        .then_with(|| left.access_mode.cmp(&right.access_mode))
 }
 
 /// One row's keys under [`edge_read_order`], gathered so the sort moves 40
@@ -381,6 +448,7 @@ struct EdgeSortKey {
     target_symbol: u32,
     kind: u32,
     resolution: u32,
+    access_mode: u32,
     /// Where the row currently sits in the builder's columns.
     row: u32,
 }
@@ -388,6 +456,9 @@ struct EdgeSortKey {
 /// Where a row with no stored resolution sorts: before every row that has one,
 /// because that is where `None` sorts among `Option<String>`s.
 const NO_RESOLUTION_ORDER: u32 = 0;
+
+/// Where a row with no recorded access mode sorts: before every row that has one.
+const NO_ACCESS_MODE_ORDER: u32 = 0;
 
 /// Which ids a [`GenerationEdgesBuilder`] hands out.
 ///
@@ -424,12 +495,14 @@ pub struct GenerationEdgesBuilder {
     file_rank: HashMap<Arc<str>, u32>,
     kind_rank: HashMap<Arc<str>, u32>,
     resolution_rank: HashMap<Arc<str>, u32>,
+    access_mode_rank: HashMap<Arc<str>, u32>,
     source_symbol: Vec<u32>,
     target_symbol: Vec<u32>,
     source_file: Vec<u32>,
     target_file: Vec<u32>,
     kind: Vec<u32>,
     resolution: Vec<u32>,
+    access_mode: Vec<u32>,
     confidence: Vec<f64>,
 }
 
@@ -440,12 +513,14 @@ impl GenerationEdgesBuilder {
             file_rank: HashMap::new(),
             kind_rank: HashMap::new(),
             resolution_rank: HashMap::new(),
+            access_mode_rank: HashMap::new(),
             source_symbol: Vec::with_capacity(edges),
             target_symbol: Vec::with_capacity(edges),
             source_file: Vec::with_capacity(edges),
             target_file: Vec::with_capacity(edges),
             kind: Vec::with_capacity(edges),
             resolution: Vec::with_capacity(edges),
+            access_mode: Vec::with_capacity(edges),
             confidence: Vec::with_capacity(edges),
         }
     }
@@ -478,7 +553,7 @@ impl GenerationEdgesBuilder {
         Ok(rank)
     }
 
-    /// Push one row, with its file paths already interned.
+    /// Push one row, with its file paths already interned and no recorded access mode.
     #[allow(clippy::too_many_arguments)]
     pub fn push_ranked(
         &mut self,
@@ -489,6 +564,31 @@ impl GenerationEdgesBuilder {
         edge_kind: &str,
         confidence: f64,
         resolution: Option<&str>,
+    ) -> Result<(), UnknownEdgeKind> {
+        self.push_ranked_with_access_mode(
+            source_file,
+            target_file,
+            source_symbol,
+            target_symbol,
+            edge_kind,
+            confidence,
+            resolution,
+            None,
+        )
+    }
+
+    /// Push one row, with its file paths already interned and optional access-mode metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_ranked_with_access_mode(
+        &mut self,
+        source_file: u32,
+        target_file: u32,
+        source_symbol: &str,
+        target_symbol: &str,
+        edge_kind: &str,
+        confidence: f64,
+        resolution: Option<&str>,
+        access_mode: Option<&str>,
     ) -> Result<(), UnknownEdgeKind> {
         let kind = self.intern_kind(edge_kind)?;
         let source_symbol = intern(
@@ -509,12 +609,21 @@ impl GenerationEdgesBuilder {
             ),
             None => NO_RESOLUTION,
         };
+        let access_mode = match access_mode {
+            Some(label) => intern(
+                &mut self.access_mode_rank,
+                &mut self.text.access_mode_labels,
+                label,
+            ),
+            None => NO_ACCESS_MODE,
+        };
         self.source_file.push(source_file);
         self.target_file.push(target_file);
         self.source_symbol.push(source_symbol);
         self.target_symbol.push(target_symbol);
         self.kind.push(kind);
         self.resolution.push(resolution);
+        self.access_mode.push(access_mode);
         self.confidence.push(confidence);
         Ok(())
     }
@@ -582,6 +691,26 @@ impl GenerationEdgesBuilder {
                 .collect();
             for slot in self.resolution.iter_mut() {
                 if *slot != NO_RESOLUTION {
+                    *slot = new_rank[*slot as usize];
+                }
+            }
+        }
+        // Same sentinel guard for `access_mode`: `NO_ACCESS_MODE` is not a rank.
+        {
+            let names = &mut self.text.access_mode_labels;
+            let mut order: Vec<u32> = (0..names.len() as u32).collect();
+            order
+                .sort_unstable_by(|left, right| names[*left as usize].cmp(&names[*right as usize]));
+            let mut new_rank = vec![0u32; names.len()];
+            for (rank, old) in order.iter().enumerate() {
+                new_rank[*old as usize] = rank as u32;
+            }
+            *names = order
+                .iter()
+                .map(|old| Arc::clone(&names[*old as usize]))
+                .collect();
+            for slot in self.access_mode.iter_mut() {
+                if *slot != NO_ACCESS_MODE {
                     *slot = new_rank[*slot as usize];
                 }
             }
@@ -694,6 +823,10 @@ impl GenerationEdgesBuilder {
                         NO_RESOLUTION => NO_RESOLUTION_ORDER,
                         rank => rank + 1,
                     },
+                    access_mode: match self.access_mode[row] {
+                        NO_ACCESS_MODE => NO_ACCESS_MODE_ORDER,
+                        rank => rank + 1,
+                    },
                     row: row as u32,
                 })
                 .collect();
@@ -705,6 +838,7 @@ impl GenerationEdgesBuilder {
             permute(&mut self.target_file, &permutation);
             permute(&mut self.kind, &permutation);
             permute(&mut self.resolution, &permutation);
+            permute(&mut self.access_mode, &permutation);
             let confidence: Vec<f64> = permutation
                 .iter()
                 .map(|row| self.confidence[*row as usize])
@@ -766,6 +900,7 @@ impl GenerationEdgesBuilder {
             target_file: self.target_file,
             kind: self.kind,
             resolution: self.resolution,
+            access_mode: self.access_mode,
             confidence,
             resolutions,
             confidence_mismatches,
@@ -835,6 +970,7 @@ pub struct GenerationEdges {
     target_file: Vec<u32>,
     kind: Vec<u32>,
     resolution: Vec<u32>,
+    access_mode: Vec<u32>,
     confidence: Vec<f32>,
     /// The evidence tier behind each edge, decoded once, in edge-id order.
     ///
@@ -905,7 +1041,7 @@ impl GenerationEdges {
         for edge in edges.iter() {
             let source_file = builder.intern_file(&edge.source_file);
             let target_file = builder.intern_file(&edge.target_file);
-            builder.push_ranked(
+            builder.push_ranked_with_access_mode(
                 source_file,
                 target_file,
                 &edge.source_symbol,
@@ -913,6 +1049,7 @@ impl GenerationEdges {
                 &edge.edge_kind,
                 edge.confidence as f64,
                 edge.resolution.as_deref(),
+                edge.access_mode.as_deref(),
             )?;
         }
         Ok(builder.finish(analysis, EdgeOrder::AsPushed))
@@ -962,6 +1099,7 @@ impl GenerationEdges {
             edge_kind: self.kind_label(id).to_string(),
             confidence: self.confidence(id),
             resolution: self.resolution_label(id).map(str::to_string),
+            access_mode: self.access_mode_label(id).map(str::to_string),
         }
     }
 
@@ -1014,6 +1152,17 @@ impl GenerationEdges {
             None
         } else {
             Some(&self.text.resolution_labels[label as usize])
+        }
+    }
+
+    /// Optional access-mode label recorded on this edge (`"Read"`, `"Write"`,
+    /// `"ReadWrite"`), or `None` when unrecorded (`NO_ACCESS_MODE`).
+    pub fn access_mode_label(&self, id: u32) -> Option<&str> {
+        let label = self.access_mode[id as usize];
+        if label == NO_ACCESS_MODE {
+            None
+        } else {
+            Some(&self.text.access_mode_labels[label as usize])
         }
     }
 
@@ -1215,6 +1364,7 @@ mod tests {
             edge_kind: kind.to_string(),
             confidence,
             resolution: None,
+            access_mode: None,
         }
     }
 
@@ -1314,5 +1464,53 @@ mod tests {
         assert!(out.contains(&gamma_rank));
         let reach = reader.bfs_reachability(alpha_rank, 2);
         assert!(reach.contains(&delta_rank));
+    }
+
+    #[test]
+    fn access_mode_lattice_and_unrecorded_sentinel_round_trip() {
+        assert_eq!(merge_access_mode_labels(None, None), None);
+        assert_eq!(
+            merge_access_mode_labels(Some("Read"), None).as_deref(),
+            Some("Read")
+        );
+        assert_eq!(
+            merge_access_mode_labels(None, Some("Write")).as_deref(),
+            Some("Write")
+        );
+        assert_eq!(
+            merge_access_mode_labels(Some("Read"), Some("Write")).as_deref(),
+            Some("ReadWrite")
+        );
+        assert_eq!(
+            merge_access_mode_labels(Some("Write"), Some("Read")).as_deref(),
+            Some("ReadWrite")
+        );
+        assert_eq!(
+            merge_access_mode_labels(Some("Read"), Some("Read")).as_deref(),
+            Some("Read")
+        );
+        assert_eq!(
+            merge_access_mode_labels(Some("Write"), Some("Write")).as_deref(),
+            Some("Write")
+        );
+
+        let mut e_unrecorded = edge("a", "b", "References", 1.0);
+        e_unrecorded.access_mode = None;
+        let mut e_read = edge("a", "c", "References", 1.0);
+        e_read.access_mode = Some("Read".to_string());
+        let mut e_rw = edge("a", "d", "References", 1.0);
+        e_rw.access_mode = Some("ReadWrite".to_string());
+
+        let index = GenerationEdges::build(Arc::new(vec![e_unrecorded, e_read, e_rw]), None)
+            .expect("index");
+        assert_eq!(index.access_mode_label(0), None);
+        assert_eq!(index.stored_edge(0).access_mode, None);
+        assert_eq!(index.access_mode_label(1), Some("Read"));
+        assert_eq!(index.stored_edge(1).access_mode.as_deref(), Some("Read"));
+        assert_eq!(index.access_mode_label(2), Some("ReadWrite"));
+        assert_eq!(
+            index.stored_edge(2).access_mode.as_deref(),
+            Some("ReadWrite")
+        );
     }
 }

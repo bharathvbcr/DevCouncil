@@ -1003,6 +1003,7 @@ impl Store {
                     edge_kind: row.get(4)?,
                     confidence: row.get(5)?,
                     resolution: row.get(6)?,
+                    access_mode: None,
                 })
             })?;
             for row in rows {
@@ -1125,6 +1126,7 @@ impl Store {
                     edge_kind: row.get(4)?,
                     confidence: row.get(5)?,
                     resolution: row.get(6)?,
+                    access_mode: None,
                 })
             },
         )?;
