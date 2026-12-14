@@ -74,10 +74,10 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
         .unwrap();
     }
 
-    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts), migrate_to_v33, migrate_to_v34, migrate_to_v35, migrate_to_v36 and migrate_to_v37.
+    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts), migrate_to_v33, migrate_to_v34, migrate_to_v35, migrate_to_v36, migrate_to_v37 and migrate_to_v38.
     let store = Store::open(&db).unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 37);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 38);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 38);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let version: i32 = conn
@@ -88,8 +88,10 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 37);
-    assert_eq!(floor, 30, "v30 read-only readers must still be admitted");
+    assert_eq!(version, 38);
+    // v38 (payload_literals normalization) raised the floor; the v32 rung
+    // itself still records (32, 30) in SCHEMA_READER_FLOORS.
+    assert_eq!(floor, 38, "the writer records the current reader floor");
 
     // Querying by camelCase-split docstring terms ("llm", "cache", "timeout")
     // and symbol name terms ("http", "response") must find parseHTTPResponse.

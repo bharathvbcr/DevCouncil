@@ -127,4 +127,53 @@ fn every_declared_index_statement_is_idempotent_and_names_a_gated_index() {
         named, gated,
         "the statements replayed at open and the names the gate demands must be one set"
     );
+    assert!(
+        gated
+            .iter()
+            .any(|name| name == "idx_payload_literals_value"),
+        "idx_payload_literals_value must remain in the gated index set"
+    );
+}
+
+/// v31 normalizes `payload_literals` to a rowid-backed table referencing
+/// `payload_nodes(payload_id, ord_in_file)` via `symbol_ord` so SQLite does
+/// not duplicate symbol names into `idx_payload_literals_value`.
+#[test]
+fn payload_literals_is_rowid_backed_and_indexed_on_value() {
+    let dir = scratch("payload-literals-v31");
+    let path = dir.join("devmap.sqlite");
+    drop(Store::open(&path).expect("open store"));
+    let conn = Connection::open(&path).expect("connection");
+    let table_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payload_literals'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("payload_literals DDL");
+    assert!(
+        !table_sql.to_uppercase().contains("WITHOUT ROWID"),
+        "payload_literals must be rowid-backed in v31: {table_sql}"
+    );
+    assert!(
+        table_sql.contains("symbol_ord"),
+        "payload_literals must store symbol_ord: {table_sql}"
+    );
+    assert!(
+        !table_sql.contains("qualified_name") && !table_sql.contains("symbol_name"),
+        "payload_literals must not denormalize symbol names: {table_sql}"
+    );
+    let index_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_payload_literals_value'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("idx_payload_literals_value DDL");
+    assert!(
+        index_sql.contains("payload_literals (value)"),
+        "idx_payload_literals_value must index payload_literals(value): {index_sql}"
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
 }

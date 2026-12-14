@@ -22,7 +22,7 @@ use rusqlite::OptionalExtension;
 #[cfg(feature = "parse")]
 use rusqlite::{params, params_from_iter, Connection, Result, ToSql};
 #[cfg(feature = "parse")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "parse")]
 use std::path::Path;
 #[cfg(feature = "parse")]
@@ -63,8 +63,8 @@ const ASK_FTS_50_SQL: &str = concat!(
 
 #[cfg(feature = "parse")]
 const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
-    (payload_id, line, span_start, value, qualified_name, symbol_name)
- VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+    (payload_id, line, span_start, value, symbol_ord)
+ VALUES (?1, ?2, ?3, ?4, ?5)";
 
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
@@ -591,8 +591,8 @@ impl Store {
         // generation copy to reach separately.
         let mut withhold = tx.prepare(
             "INSERT OR IGNORE INTO payload_literals
-                (payload_id, line, span_start, value, qualified_name, symbol_name)
-             SELECT payload_id, line, span_start, ?2, qualified_name, symbol_name
+                (payload_id, line, span_start, value, symbol_ord)
+             SELECT payload_id, line, span_start, ?2, symbol_ord
                FROM payload_literals
               WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
                 AND value <> ?2",
@@ -696,8 +696,18 @@ impl Store {
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
         let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
             Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut symbol_ords: HashMap<(&str, &str), i64> = if extraction.literals.is_empty() {
+            HashMap::new()
+        } else {
+            HashMap::with_capacity(extraction.symbols.len())
+        };
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
+            if !extraction.literals.is_empty() {
+                symbol_ords
+                    .entry((sym.qualified_name.as_str(), sym.name.as_str()))
+                    .or_insert(ord_in_file as i64);
+            }
             {
                 let _charge = charge(&mut spent.nodes);
                 let sketch_blob = encode_sketch(sym.body_signature.and_then(|s| s.sketch));
@@ -815,18 +825,32 @@ impl Store {
             }
         }
         let _charge = charge(&mut spent.literals);
-        for lit in &extraction.literals {
-            if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
-                continue;
+        if !extraction.literals.is_empty() {
+            let mut lit_stmt = tx.prepare_cached(LITERAL_INSERT_SQL)?;
+            for lit in &extraction.literals {
+                if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
+                    continue;
+                }
+                let symbol_ord =
+                    if lit.enclosing_qualified_name.is_empty() && lit.enclosing_name.is_empty() {
+                        -1
+                    } else {
+                        symbol_ords
+                            .get(&(
+                                lit.enclosing_qualified_name.as_str(),
+                                lit.enclosing_name.as_str(),
+                            ))
+                            .copied()
+                            .unwrap_or(-1)
+                    };
+                lit_stmt.execute(params![
+                    payload_id,
+                    i64::from(lit.line),
+                    i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
+                    lit.value,
+                    symbol_ord,
+                ])?;
             }
-            tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
-                payload_id,
-                i64::from(lit.line),
-                i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
-                lit.value,
-                lit.enclosing_qualified_name,
-                lit.enclosing_name,
-            ])?;
         }
         for (ord_in_file, route) in extraction.routes.iter().enumerate() {
             let node_id = route.node_id(&extraction.file_path);

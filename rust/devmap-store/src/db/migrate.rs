@@ -12,7 +12,7 @@ use crate::schema::{
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
     MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
     MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
-    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
+    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
     MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
     MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
     SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
@@ -502,6 +502,16 @@ impl Store {
             conn.execute("ALTER TABLE payload_nodes ADD COLUMN body_sketch BLOB", [])?;
         }
         conn.execute_batch(MIGRATION_V36_TO_V37_TABLE)?;
+        Ok(())
+    }
+
+    /// The v38 rung: normalize `payload_literals` to a rowid-backed table
+    /// referencing `payload_nodes(payload_id, ord_in_file)` via `symbol_ord`
+    /// ([`MIGRATION_V37_TO_V38`]).
+    fn migrate_to_v38(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "payload_literals", "symbol_ord")? {
+            conn.execute_batch(MIGRATION_V37_TO_V38)?;
+        }
         Ok(())
     }
 
@@ -1051,6 +1061,7 @@ impl Store {
             Self::migrate_to_v35(tx)?;
             Self::migrate_to_v36(tx)?;
             Self::migrate_to_v37(tx)?;
+            Self::migrate_to_v38(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1513,6 +1524,11 @@ impl Store {
             Self::migrate_to_v37(conn)?;
             conn.execute("PRAGMA user_version = 37", [])?;
             version = 37;
+        }
+        if version == 37 {
+            Self::migrate_to_v38(conn)?;
+            conn.execute("PRAGMA user_version = 38", [])?;
+            version = 38;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
