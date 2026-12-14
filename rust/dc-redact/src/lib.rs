@@ -2078,8 +2078,10 @@ fn auth_header_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
     for header in HEADERS {
+        let mut scanned_until = 0usize;
         for (at, word) in lowered.match_indices(header) {
-            if !starts_a_token(line, at)
+            if at < scanned_until
+                || !starts_a_token(line, at)
                 || at.checked_sub(1).is_some_and(|prev| bytes[prev] == b'-')
             {
                 continue;
@@ -2101,15 +2103,25 @@ fn auth_header_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::
                 q
             });
             let start = pos;
-            let len = line[start..]
-                .find(|c: char| {
-                    if let Some(q) = quote {
-                        c as u32 == u32::from(q)
-                    } else {
-                        c.is_whitespace() || ",;\"'`)]".contains(c)
+            let len = if let Some(q) = quote {
+                let mut end = start;
+                while end < bytes.len() {
+                    if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                        end += 2;
+                        continue;
                     }
-                })
-                .unwrap_or(line.len() - start);
+                    if bytes[end] == q {
+                        break;
+                    }
+                    end += 1;
+                }
+                end - start
+            } else {
+                line[start..]
+                    .find(|c: char| c.is_whitespace() || ",;\"'`)]\\".contains(c))
+                    .unwrap_or(line.len() - start)
+            };
+            scanned_until = start + len;
             let value = &line[start..start + len];
             if value.len() >= 4 && !is_placeholder(value) {
                 spans.push(start..start + len);
