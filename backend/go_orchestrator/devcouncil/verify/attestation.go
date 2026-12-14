@@ -522,6 +522,22 @@ func goTestActionStatus(action string) (TestTargetStatus, bool) {
 	}
 }
 
+// runnerFlagTakesValue names test-runner flags, without leading dashes, whose
+// value is a separate argument.
+var runnerFlagTakesValue = map[string]bool{
+	// Selection flags shared by several runners. go's -run is matched
+	// separately: vitest's --run is a boolean (run once, no watch mode).
+	"m": true, "k": true, "o": true, "filter": true,
+	// pytest
+	"ignore": true, "ignore-glob": true, "deselect": true, "p": true, "rootdir": true,
+	"c": true, "junitxml": true, "junit-xml": true, "basetemp": true, "confcutdir": true,
+	// go test
+	"coverpkg": true, "coverprofile": true, "exec": true, "outputdir": true,
+	"cpuprofile": true, "memprofile": true, "blockprofile": true, "mutexprofile": true, "trace": true,
+	// jest / vitest
+	"exclude": true, "testPathIgnorePatterns": true, "config": true,
+}
+
 // extractCommandPathTargets returns explicit repository path or package target
 // arguments from a verification command (excluding flags and shell operators).
 func extractCommandPathTargets(cmd string) []string {
@@ -538,8 +554,14 @@ func extractCommandPathTargets(cmd string) []string {
 			continue
 		}
 		if tok == "" || strings.HasPrefix(tok, "-") {
-			// Flags that take a separate value argument (e.g. -run, -m, -k, --test).
-			if tok == "-run" || tok == "-m" || tok == "-k" || tok == "-o" || tok == "--filter" {
+			name := strings.TrimLeft(tok, "-")
+			// Everything after go test's -args goes to the test binary.
+			if name == "args" {
+				break
+			}
+			// The separate value of a value-taking flag is never a target
+			// the runner ran (an ignored file, a coverage package, a config).
+			if tok == "-run" || runnerFlagTakesValue[name] {
 				skipNext = true
 			}
 			continue
