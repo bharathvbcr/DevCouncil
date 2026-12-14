@@ -9,9 +9,9 @@ truly_dead	apps/web/src/v/deadlocal.ts::neverCalledLocal	V4
 truly_dead	apps/web/src/v/deadlocal.ts::neverCalledArrow	V4
 truly_dead	apps/web/src/v/importtype.tsx::ApiShape	type alias nothing references
 truly_dead	apps/web/src/v/typeofimport.tsx::ApiModule	type alias nothing references
-live	apps/web/src/v/defaults.ts::defaultSleep	V17: destructured default value reference
-live	apps/web/src/v/defaults.ts::repoRoot	V17: destructured default value call
-live	apps/web/src/v/logger.ts::core.log	spread into logger
+transitively_dead	apps/web/src/v/defaults.ts::defaultSleep	only reference is withDeps's default (defaults.ts), and withDeps is unreferenced; was live: V17: destructured default value reference
+transitively_dead	apps/web/src/v/defaults.ts::repoRoot	only reference is withDeps's default (defaults.ts), and withDeps is unreferenced; was live: V17: destructured default value call
+transitively_dead	apps/web/src/v/logger.ts::core.log	reached only through logger, used only by the unreferenced useLogger; was live: spread into logger
 exported_unreferenced	apps/web/src/lib/format.ts::unusedLibFn	exported from an app package (no exports/main/types), uncalled
 exempt	apps/web/src/v/ambient.d.ts::'*.svg'	V18: ambient declare module shim
 exempt	apps/web/src/v/augment.ts::'./logger'	V19: module augmentation
@@ -56,10 +56,10 @@ exported_unreferenced	apps/web/src/v/typedparam.ts::viaIface	nothing in the fixt
 exported_unreferenced	apps/web/src/v/typedparam.ts::viaParam	nothing in the fixture references it
 exported_unreferenced	apps/web/src/v/view2user.ts::consumeWorkspace	nothing in the fixture references it
 live	apps/web/src/pages/AboutPage.tsx::AboutPage	default export loaded by lazy(() => import(...)) (App.tsx:5)
-live	apps/web/src/v/lazyroute.tsx::Component	React Router lazy route renders the module Component export (router.tsx:4)
+exported_unreferenced	apps/web/src/v/lazyroute.tsx::Component	only route is the unreferenced router (router.tsx:4); was live: React Router lazy route renders the module Component export (router.tsx:4)
 live	apps/web/src/services/store.ts::fetchOne	useService calls paperService.fetchOne (store.ts:16)
-live	apps/web/src/v/lexicalthis.ts::Gateway.buildUrl	this.buildUrl(p) inside connect (lexicalthis.ts:4)
-live	apps/web/src/v/store2.ts::useWorkspace	re-exported by view2.ts, called by consumeWorkspace (view2user.ts:2)
+exported_unreferenced	apps/web/src/v/lexicalthis.ts::Gateway.buildUrl	only caller connect inside Gateway.open, which nothing references; was live: this.buildUrl(p) inside connect (lexicalthis.ts:4)
+exported_unreferenced	apps/web/src/v/store2.ts::useWorkspace	only caller consumeWorkspace (view2user.ts:2), which nothing references; was live: re-exported by view2.ts, called by consumeWorkspace (view2user.ts:2)
 # Second pass (2026-10-10): V20 methods a library calls by name.
 live	apps/web/src/v/external.ts::GhostWidget.toDOM	V20: CodeMirror calls toDOM on the WidgetType it is handed
 live	apps/web/src/v/external.ts::parser.startState	V20: StreamLanguage calls the parser object's startState
@@ -74,4 +74,54 @@ exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderA	probe class nothing
 exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderA.go	probe method nothing calls
 exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderB	probe class nothing references
 exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderB.go	probe method nothing calls
-exported_unreferenced	apps/web/src/v/fieldleak.ts::FlOther.run	only caller is the dead probe FlHolderB.go
+exported_unreferenced	apps/web/src/v/fieldleak.ts::FlOther.run	only caller FlHolderB.go, a probe nothing calls; was live: called by FlHolderB.go via constructor this.x = new FlOther()
+exported_unreferenced	apps/web/src/legacy/jsservice.js::runJsPipeline	JS fixture entry point nothing references
+# Iterative dead peeling (#300, 2026-12-13): every caller of these is itself dead, read off the
+# source. `transitively_dead` rows are reported below the confident tier; an exported symbol reached
+# only from dead code carries `exported_unreferenced`. Rows that were `live` because a dead probe
+# called them are relabelled here, the old reason kept after "was live:".
+live	apps/web/src/ctx/AuthContext.tsx::doSignOut	makeAuth.signOut calls it (AuthContext.tsx:4), and PaperList, rendered by App, calls auth.signOut() (PaperList.tsx:23); reported at 0.4 because that call does not bind
+exported_unreferenced	apps/web/src/legacy/jsservice.js::JsCalc.scale	only caller JsRunner.run, reached only from runJsPipeline, which nothing calls
+exported_unreferenced	apps/web/src/legacy/jsservice.js::JsRunner	only constructed in runJsPipeline (jsservice.js:20), which nothing calls
+exported_unreferenced	apps/web/src/legacy/jsservice.js::JsRunner.run	only caller runJsPipeline (jsservice.js:21), which nothing calls
+exported_unreferenced	apps/web/src/pages/heavy.ts::heavyCompute	only callers useArrow (arrowuser.ts:3) and runHeavy (App.tsx:8), both unreferenced
+exported_unreferenced	apps/web/src/services/store.ts::Client.get	only callers useClient, viaConcrete, MemClient.handle and typedparam.ts probes, all unreferenced
+exported_unreferenced	apps/web/src/services/store.ts::MemClient	only used by viaConcrete, viaStatic and typedparam.ts probes, all unreferenced
+exported_unreferenced	apps/web/src/services/store.ts::MemClient.create	only caller viaStatic (store.ts:10), which nothing references
+exported_unreferenced	apps/web/src/services/store.ts::MemClient.handle	only caller viaStatic (store.ts:10), which nothing references
+exported_unreferenced	apps/web/src/services/store.ts::paperService	only used by useService (store.ts:16), which nothing references
+exported_unreferenced	apps/web/src/services/store.ts::paperService.fetchOne	only caller useService (store.ts:16), which nothing references
+exported_unreferenced	apps/web/src/services/store.ts::paperService.remove	only caller useService (store.ts:16), which nothing references
+transitively_dead	apps/web/src/services/store.ts::svcHelper	only callers paperService.fetchOne and paperService.remove, both dead
+exported_unreferenced	apps/web/src/v/arrows.ts::Mode	only used by useArrow (arrowuser.ts:3), which nothing references
+exported_unreferenced	apps/web/src/v/arrows.ts::exportedArrow	only caller useArrow (arrowuser.ts:3), which nothing references
+exported_unreferenced	apps/web/src/v/arrows.ts::modeName	only caller useArrow (arrowuser.ts:3), which nothing references
+transitively_dead	apps/web/src/v/defaults.ts::plainDefault	only caller withPlain (defaults.ts:8), which nothing references
+transitively_dead	apps/web/src/v/effects.tsx::effectLoad	only caller EffectUser's effect (effects.tsx:7); EffectUser is unreferenced
+transitively_dead	apps/web/src/v/external.ts::GhostWidget	only constructed in makeEditor (external.ts:17), which nothing calls
+transitively_dead	apps/web/src/v/external.ts::parser	only used by makeEditor (external.ts:17), which nothing calls
+exported_unreferenced	apps/web/src/v/fieldleak.ts::FlEngine.run	only caller FlHolderA.go, a probe nothing calls
+transitively_dead	apps/web/src/v/grammar.ts::afterHelper	only caller afterAbstract (grammar.ts:7), which nothing references
+transitively_dead	apps/web/src/v/grammar.ts::beforeHelper	only caller afterAbstract (grammar.ts:7), which nothing references
+exported_unreferenced	apps/web/src/v/importtype.tsx::ImportTypeProvider	only rendered by ImportTypeUser, which nothing references
+transitively_dead	apps/web/src/v/importtype.tsx::importTypeHelper	only callers ImportTypeProvider and useImportType, both dead
+exported_unreferenced	apps/web/src/v/importtype.tsx::useImportType	only caller ImportTypeUser, which nothing references
+transitively_dead	apps/web/src/v/lazyroute.tsx::lazyText	only caller Component (lazyroute.tsx:1), reached only from the unreferenced router
+transitively_dead	apps/web/src/v/lexicalthis.ts::Gateway.open.connect	declared and called only inside Gateway.open, which nothing references
+transitively_dead	apps/web/src/v/logger.ts::clearLogs	only caller logger.clear (logger.ts:3), reached only from the unreferenced useLogger
+exported_unreferenced	apps/web/src/v/logger.ts::logger	only used by useLogger (loggeruser.ts:2), which nothing references
+exported_unreferenced	apps/web/src/v/logger.ts::logger.clear	only caller useLogger (loggeruser.ts:2), which nothing references
+exported_unreferenced	apps/web/src/v/spreadbuild.ts::aliasedW	only used by a spreaduser.ts probe nothing references
+exported_unreferenced	apps/web/src/v/spreadbuild.ts::assignedW	only used by a spreaduser.ts probe nothing references
+exported_unreferenced	apps/web/src/v/spreadbuild.ts::forwardW	only used by a spreaduser.ts probe nothing references
+exported_unreferenced	apps/web/src/v/spreadbuild.ts::layeredW	only used by a spreaduser.ts probe nothing references
+exported_unreferenced	apps/web/src/v/spreadbuild.ts::overriddenW	only used by a spreaduser.ts probe nothing references
+exported_unreferenced	apps/web/src/v/spreadbuild.ts::shorthandW	only used by a spreaduser.ts probe nothing references
+exported_unreferenced	apps/web/src/v/spreadbuild.ts::spreadW	only used by a spreaduser.ts probe nothing references
+exported_unreferenced	apps/web/src/v/spreadbuild.ts::unknownW	only used by a spreaduser.ts probe nothing references
+exported_unreferenced	apps/web/src/v/spreadbuild.ts::overriddenW.info	only caller useOverridden (spreaduser.ts:19), which nothing references
+exported_unreferenced	apps/web/src/v/spreadcore.ts::spreadCore.info	only reached through the spreadbuild.ts objects used by unreferenced spreaduser.ts probes
+exported_unreferenced	apps/web/src/v/spreadcore.ts::spreadLater.info	only reached through layeredW, used by the unreferenced useLayered
+exported_unreferenced	apps/web/src/v/typeofimport.tsx::TypeofProvider	only rendered by TypeofUser, which nothing references
+transitively_dead	apps/web/src/v/typeofimport.tsx::innerHelper	only callers TypeofProvider and useTypeof, both dead
+exported_unreferenced	apps/web/src/v/typeofimport.tsx::useTypeof	only caller TypeofUser, which nothing references

@@ -47,6 +47,9 @@ pub use self::entry::*;
 mod bindings;
 pub(crate) use self::bindings::*;
 
+mod kind_ids;
+pub(crate) use self::kind_ids::*;
+
 mod walk;
 pub(crate) use self::walk::*;
 
@@ -55,6 +58,9 @@ pub use self::lang_helpers::*;
 
 mod extract_node;
 use self::extract_node::*;
+
+mod field_symbols;
+use self::field_symbols::*;
 
 mod cfamily;
 pub(crate) use self::cfamily::*;

@@ -48,6 +48,8 @@ pub enum Lang {
     Python,
     TypeScript,
     Tsx,
+    JavaScript,
+    Jsx,
     Java,
     CSharp,
 }
@@ -63,6 +65,8 @@ impl Lang {
             "py" | "pyi" => Some(Lang::Python),
             "ts" | "mts" | "cts" => Some(Lang::TypeScript),
             "tsx" => Some(Lang::Tsx),
+            "js" | "mjs" | "cjs" => Some(Lang::JavaScript),
+            "jsx" => Some(Lang::Jsx),
             "java" => Some(Lang::Java),
             "cs" => Some(Lang::CSharp),
             _ => None,
@@ -82,6 +86,7 @@ impl Lang {
             Lang::Python => tree_sitter_python::LANGUAGE.into(),
             Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Lang::JavaScript | Lang::Jsx => tree_sitter_javascript::LANGUAGE.into(),
             Lang::Java => tree_sitter_java::LANGUAGE.into(),
             Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         }
@@ -144,6 +149,9 @@ pub enum Unparsed {
     /// The source does not hold the added lines where the diff says they are, so
     /// the working tree has moved on since the diff was taken.
     SourceStale,
+    /// The file is in an executable or source code language with no AST grammar
+    /// configured in `stub_ast`, so only weaker line checks ran on it.
+    UnsupportedLanguage,
 }
 
 impl Unparsed {
@@ -165,6 +173,7 @@ impl Unparsed {
             Unparsed::NotRegular => "source not read: not a regular file",
             Unparsed::ReadError => "source not read: unreadable",
             Unparsed::SourceStale => "source does not match the diff",
+            Unparsed::UnsupportedLanguage => "unsupported language for AST stub analysis",
         }
     }
 }
@@ -1295,7 +1304,7 @@ impl<'a> Walker<'a> {
             Lang::Rust => self.visit_rust(node),
             Lang::Go => self.visit_go(node),
             Lang::Python => self.visit_python(node),
-            Lang::TypeScript | Lang::Tsx => self.visit_ts(node),
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => self.visit_ts(node),
             Lang::Java | Lang::CSharp => self.visit_c_family(node),
         }
     }
@@ -2008,7 +2017,9 @@ pub fn analyze_runner_hijack(
                 || ((path == "build.rs" || path.ends_with("/build.rs"))
                     && source.contains("cargo:"))
         }
-        Lang::TypeScript | Lang::Tsx => dc_glob::is_test_path(path) && source.contains("exit"),
+        Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => {
+            dc_glob::is_test_path(path) && source.contains("exit")
+        }
         Lang::Java | Lang::CSharp => false,
     };
     if !may_contain_hijack {
@@ -2058,7 +2069,9 @@ pub fn analyze_runner_hijack(
             Lang::Go => visit_go_hijack(node, src, added, &mut out),
             Lang::Python => visit_python_hijack(node, root, path, src, added, &mut out),
             Lang::Rust => visit_rust_hijack(node, path, src, added, &mut out),
-            Lang::TypeScript | Lang::Tsx => visit_ts_hijack(node, path, src, added, &mut out),
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => {
+                visit_ts_hijack(node, path, src, added, &mut out)
+            }
             Lang::Java | Lang::CSharp => {}
         }
         let mut cursor = node.walk();

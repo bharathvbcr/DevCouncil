@@ -107,20 +107,6 @@ impl ErrorRanges {
             .get(at)
             .is_some_and(|&(range_start, _)| range_start < end)
     }
-
-    /// `[start, end)` overlaps an error range, or sits strictly between two
-    /// error ranges (e.g. when unpaired quotes in an earlier and later
-    /// statement swallow intervening statements into a single string literal
-    /// whose errors only land at the two boundaries).
-    fn covers_or_brackets(&self, start: usize, end: usize) -> bool {
-        if self.overlaps(start, end) {
-            return true;
-        }
-        let at = self
-            .merged
-            .partition_point(|&(_, range_end)| range_end <= start);
-        at > 0 && at < self.merged.len()
-    }
 }
 
 /// Put back relations whose statement overlaps a parse error and whose symbol
@@ -204,10 +190,11 @@ fn plan(
                 .push(index);
         }
     }
+    let damaged = damaged_ranges(extraction, errors);
     let mut installs = Vec::new();
     let mut reparses = 0usize;
     for statement in &scan.relations {
-        if !errors.covers_or_brackets(statement.start, statement.end) {
+        if !damaged.overlaps(statement.start, statement.end) {
             continue;
         }
         if past(deadline) {
@@ -233,6 +220,31 @@ fn plan(
         return Err(Abandon::Deadline);
     }
     Ok(Plan { scan, installs })
+}
+
+/// Where the grammar's reading is suspect: every error range, widened to the
+/// span of each declaration the grammar emitted across one.
+///
+/// The error range alone is not where the damage ends. tree-sitter 0.25 kept
+/// the tokens its recovery skipped inside the `ERROR` node, so after
+/// `DEFAULT 'O\'Brien');` the error ran on over the next statements. 0.26
+/// restarts recovery and confines the `ERROR` to the bad token (`'O\'`); the
+/// tokens after it are then read as a well-formed string that swallows the
+/// following `CREATE TABLE`s, inside a declaration that still starts at the
+/// broken statement. That declaration's span is the region the grammar
+/// misread, whichever runtime drew the error node. Only the install plan reads
+/// this: removal ([`drop_spurious`]) stays gated on the error ranges proper.
+fn damaged_ranges(extraction: &Extraction, errors: &ErrorRanges) -> ErrorRanges {
+    if errors.is_empty() {
+        return ErrorRanges::default();
+    }
+    let widened = extraction
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind != SymbolKind::File)
+        .map(|symbol| (symbol.span.start_byte, symbol.span.end_byte))
+        .filter(|&(start, end)| errors.overlaps(start, end));
+    ErrorRanges::new(errors.merged.iter().copied().chain(widened))
 }
 
 /// Qualified names that changed, old to new, and the symbols that hold each
@@ -474,6 +486,7 @@ fn synthesized(extraction: &Extraction, statement: &Statement) -> ExtractedSymbo
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     }
 }
 
@@ -1764,18 +1777,6 @@ CREATE TABLE work_events (id INT CHECK(json_valid(id)));
         assert!(!ranges.overlaps(0, 10) && !ranges.overlaps(25, 30));
         assert!(ranges.overlaps(30, 41) && !ranges.overlaps(30, 40));
         assert!(!ErrorRanges::default().overlaps(0, usize::MAX));
-
-        // Bracketed between two disjoint error ranges, but not before the first
-        // or after the last, and never on an empty (Clean) set.
-        assert!(ranges.covers_or_brackets(25, 30));
-        assert!(ranges.covers_or_brackets(30, 40));
-        assert!(!ranges.covers_or_brackets(0, 10));
-        assert!(!ranges.covers_or_brackets(40, 50));
-        assert!(!ErrorRanges::default().covers_or_brackets(0, usize::MAX));
-        let single = ErrorRanges::new([(10, 20)].into_iter());
-        assert!(!single.covers_or_brackets(0, 10));
-        assert!(single.covers_or_brackets(15, 25));
-        assert!(!single.covers_or_brackets(20, 30));
     }
 
     fn with_ctx<R>(delimiter: &str, run: impl FnOnce(Ctx) -> R) -> R {

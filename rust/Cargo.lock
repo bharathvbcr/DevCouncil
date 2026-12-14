@@ -275,6 +275,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-breaking-check"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "dc-glob",
+ "dc-proc",
+ "devmap-extract",
+ "devmap-query",
+ "devmap-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "dc-evidence"
 version = "0.2.5"
 dependencies = [
@@ -296,11 +312,29 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "libc",
+ "schemars",
  "serde",
  "serde_json",
  "tgrep-core",
  "unicode-normalization",
  "unicode-properties",
+]
+
+[[package]]
+name = "dc-parity"
+version = "0.2.5"
+dependencies = [
+ "dc-evidence",
+ "dc-grep",
+ "dc-proc",
+ "dc-store",
+ "dc-verify",
+ "devmap-extract",
+ "devmap-query",
+ "devmap-resolve",
+ "devmap-store",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -363,11 +397,13 @@ dependencies = [
  "dc-glob",
  "dc-proc",
  "dc-redact",
+ "serde",
  "serde_json",
  "tree-sitter",
  "tree-sitter-c-sharp",
  "tree-sitter-go",
  "tree-sitter-java",
+ "tree-sitter-javascript",
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
@@ -378,10 +414,12 @@ name = "devmap-analyze"
 version = "0.2.5"
 dependencies = [
  "anyhow",
+ "dc-glob",
  "devmap-extract",
  "devmap-resolve",
  "serde",
  "serde_json",
+ "toml",
  "tree-sitter",
  "tree-sitter-python",
 ]
@@ -392,6 +430,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "clap",
+ "dc-breaking-check",
  "dc-evidence",
  "dc-redact",
  "dc-regress",
@@ -402,6 +441,7 @@ dependencies = [
  "devmap-resolve",
  "devmap-serve",
  "devmap-store",
+ "devmap-wire-budget",
  "getrandom",
  "libc",
  "rayon",
@@ -453,6 +493,8 @@ dependencies = [
  "tree-sitter-objc",
  "tree-sitter-pascal",
  "tree-sitter-php",
+ "tree-sitter-powershell",
+ "tree-sitter-proto",
  "tree-sitter-python",
  "tree-sitter-r",
  "tree-sitter-ruby",
@@ -520,9 +562,11 @@ dependencies = [
  "devmap-query",
  "devmap-resolve",
  "devmap-store",
+ "devmap-wire-budget",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mcp-negotiation",
  "notify",
  "rusqlite",
  "serde",
@@ -556,6 +600,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "zstd",
 ]
 
@@ -570,6 +615,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "devmap-wire-budget"
+version = "0.2.5"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -578,6 +630,12 @@ dependencies = [
  "block-buffer",
  "crypto-common",
 ]
+
+[[package]]
+name = "dyn-clone"
+version = "1.0.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "either"
@@ -1012,6 +1070,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp-negotiation"
+version = "0.2.5"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1205,6 +1271,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ref-cast"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
+dependencies = [
+ "ref-cast-impl",
+]
+
+[[package]]
+name = "ref-cast-impl"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1274,6 +1360,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "schemars"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
+dependencies = [
+ "dyn-clone",
+ "ref-cast",
+ "schemars_derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1303,6 +1414,17 @@ name = "serde_derive"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "serde_derive_internals"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1834,6 +1956,26 @@ name = "tree-sitter-php"
 version = "0.24.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d8c17c3ab69052c5eeaa7ff5cd972dd1bc25d1b97ee779fec391ad3b5df5592"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-powershell"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa49d15e5b291030a548447445e0547992eff1438e7cd9133bfec99a9ba962a9"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-proto"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968b11baece8316bb26363c0c2c54900c35b71d4e85e5617dda2687bc4368c2d"
 dependencies = [
  "cc",
  "tree-sitter-language",

@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 use std::time::Instant;
 use tree_sitter::{ffi, Node};
@@ -14,10 +15,45 @@ use tree_sitter::{ffi, Node};
 const MAX_LINKS: usize = 131_072;
 const MAX_ACTIVE_TREES: usize = 8;
 
+/// Fast non-cryptographic hasher for tree-sitter `Node::id()` arena pointers
+/// and `(usize, usize)` byte spans.
+///
+/// `Node::id()` is an aligned pointer whose low bits are zero and high bits
+/// are shared within an arena. A 64-bit Fibonacci multiply plus high-to-low
+/// xorshift mixes entropy into both the low bucket bits and the top 7 H2 tag
+/// bits used by `hashbrown`'s SwissTable.
+#[derive(Default)]
+pub(crate) struct NodeIdHasher(u64);
+
+impl Hasher for NodeIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517cc1b727220a95).wrapping_add(b as u64);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        let mut h = (self.0 ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+        h ^= h >> 32;
+        self.0 = h;
+    }
+}
+
+pub(crate) type NodeIdBuildHasher = BuildHasherDefault<NodeIdHasher>;
+
 struct Frame {
     owner: Rc<()>,
     tree: *const ffi::TSTree,
-    links: HashMap<usize, Links>,
+    links: HashMap<usize, Links, NodeIdBuildHasher>,
 }
 
 /// One node's parent and previous sibling, as the cursor walk saw them.
@@ -53,7 +89,10 @@ impl<'tree> ParentIndex<'tree> {
         if FRAMES.with(|frames| frames.borrow().len() >= MAX_ACTIVE_TREES) {
             return guard;
         }
-        let mut links = HashMap::with_capacity(root.descendant_count().min(MAX_LINKS));
+        let mut links = HashMap::with_capacity_and_hasher(
+            root.descendant_count().min(MAX_LINKS),
+            NodeIdBuildHasher::default(),
+        );
         let mut ancestors = Vec::new();
         // The sibling the cursor left to reach the node it is on now.
         let mut prev_sibling = None;
@@ -157,24 +196,23 @@ fn cached_link(
 ) -> Option<Option<Node<'_>>> {
     let tree = node.into_raw().tree;
     FRAMES.with(|frames| {
-        frames
-            .borrow()
-            .iter()
-            .rev()
-            .find(|frame| frame.tree == tree)
-            .and_then(|frame| frame.links.get(&node.id()))
-            .map(|links| {
-                pick(links).map(|raw| {
-                    // SAFETY: entries come only from live cursor Nodes. A guard
-                    // borrows their immutable Tree and removes them before that
-                    // borrow ends. The checked tree identity matches the input
-                    // Node, so the returned Node may use the input's lifetime.
-                    // No pointer cast, transmute, or fabricated TSNode is used.
-                    debug_assert_eq!(raw.tree, tree);
-                    debug_assert!(!raw.id.is_null());
-                    unsafe { Node::from_raw(raw) }
-                })
-            })
+        let frames = frames.borrow();
+        let frame = match frames.last() {
+            Some(top) if top.tree == tree => top,
+            Some(_) => frames.iter().rev().skip(1).find(|f| f.tree == tree)?,
+            None => return None,
+        };
+        let links = frame.links.get(&node.id())?;
+        Some(pick(links).map(|raw| {
+            // SAFETY: entries come only from live cursor Nodes. A guard
+            // borrows their immutable Tree and removes them before that
+            // borrow ends. The checked tree identity matches the input
+            // Node, so the returned Node may use the input's lifetime.
+            // No pointer cast, transmute, or fabricated TSNode is used.
+            debug_assert_eq!(raw.tree, tree);
+            debug_assert!(!raw.id.is_null());
+            unsafe { Node::from_raw(raw) }
+        }))
     })
 }
 
