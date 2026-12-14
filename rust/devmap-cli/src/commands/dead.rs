@@ -465,6 +465,7 @@ mod tests {
             note: None,
             scope: None,
             recovery: None,
+            access_accounting: None,
         };
 
         // Populated unreachable files & unwired candidates

@@ -300,13 +300,13 @@ fn traversal_and_dependency_queries_normalize_dot_slash_and_absolute_paths() {
 
     // dependencies_at_rung on file path
     let deps_canon = engine
-        .dependencies_at_rung(req("src/caller.py".into()), None)
+        .dependencies_at_rung(req("src/caller.py".into()), None, None)
         .unwrap();
     let deps_dot = engine
-        .dependencies_at_rung(req("./src/caller.py".into()), None)
+        .dependencies_at_rung(req("./src/caller.py".into()), None, None)
         .unwrap();
     let deps_abs = engine
-        .dependencies_at_rung(req(abs_caller.clone()), None)
+        .dependencies_at_rung(req(abs_caller.clone()), None, None)
         .unwrap();
     assert!(!deps_canon.items.is_empty());
     assert_eq!(as_json(&deps_dot.items), as_json(&deps_canon.items));
