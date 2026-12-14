@@ -1,0 +1,10 @@
+# Normalized expected edges for C++ accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+cpp.CPP01	CPP01	src/main.cpp::run_service	src/math_util.cpp::fx.math_add	edge	must		cross-file namespaced function call
+cpp.CPP02	CPP02	src/math_util.cpp::fx.math_add	src/math_util.cpp::fx.math_scale	edge	must		same-file static helper call
+cpp.CPP03	CPP03	src/main.cpp::run_service	include/store.hpp::DataStore.fetch	edge	must		typed receiver method call
+cpp.CPP03.other	CPP03	src/main.cpp::run_service	src/other.cpp::OtherStore.fetch	forbid_any_tier	must		must not bind to namesake OtherStore.fetch
+cpp.CPP04	CPP04	include/store.hpp::DataStore.fetch	include/store.hpp::DataStore.normalize	edge	must		same-class private method call
+cpp.CPP05	CPP05	src/main.cpp::main	src/main.cpp::run_service	edge	must		entry point calling static service helper
+cpp.CPP06	CPP06	src/main.cpp	include/math_util.hpp	import	must		relative header include
+cpp.CPP07	CPP07	src/main.cpp	include/store.hpp	import	must		relative header include

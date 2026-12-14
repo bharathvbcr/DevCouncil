@@ -630,12 +630,14 @@ func (s *redirectScan) outputRedirection(i int) (int, error) {
 		// — because the refusal never reached the write gate — let the
 		// path itself go unjudged.
 		i++
-	} else if i < n && runes[i] == '&' { // >&N duplicates descriptors
+	} else if i < n && runes[i] == '&' {
+		// >&N, >&-, and >&N- duplicate or close a file descriptor. Any other
+		// word after >& (such as >&.env or >&1.env) redirects stdout and
+		// stderr to a file in bash and zsh, so fall through to readRedirectTarget.
 		i++
-		for i < n && runes[i] >= '0' && runes[i] <= '9' {
-			i++
+		if next, ok := scanDescriptorDupTarget(runes, i); ok {
+			return next, nil
 		}
-		return i, nil
 	}
 	target, raw, next, err := readRedirectTarget(runes, i)
 	if err != nil {
@@ -652,6 +654,39 @@ func (s *redirectScan) outputRedirection(i int) (int, error) {
 		s.opaque = true
 	}
 	return next, nil
+}
+
+// scanDescriptorDupTarget matches a full shell word after `>&` that names a
+// descriptor duplication or close: digits (`1`), a dash (`-`), or digits
+// followed by a dash (`1-`). Anything else (including `1.env` or `.env`)
+// returns ok=false so the caller reads it as a file redirect target.
+func scanDescriptorDupTarget(runes []rune, start int) (int, bool) {
+	n := len(runes)
+	j := start
+	for j < n && (runes[j] == ' ' || runes[j] == '\t') {
+		j++
+	}
+	if j >= n {
+		return 0, false
+	}
+	wordStart := j
+	for j < n && runes[j] >= '0' && runes[j] <= '9' {
+		j++
+	}
+	if j < n && runes[j] == '-' {
+		j++
+	}
+	if j == wordStart {
+		return 0, false
+	}
+	if j < n {
+		switch runes[j] {
+		case ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '<', '>', '`':
+		default:
+			return 0, false
+		}
+	}
+	return j, true
 }
 
 // readRedirectTarget reads the word an output redirection names, starting at

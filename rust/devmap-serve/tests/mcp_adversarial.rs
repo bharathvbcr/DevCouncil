@@ -418,8 +418,14 @@ async fn every_published_default_is_the_default_that_is_applied() {
                 .expect("object")
                 .insert(field.clone(), declared.clone());
 
-            let omitted = call(&store, &tool, base.clone()).await;
-            let explicit = call(&store, &tool, explicit).await;
+            let mut omitted = call(&store, &tool, base.clone()).await;
+            let mut explicit = call(&store, &tool, explicit).await;
+            // `devmap_status` declares a default (`summary`), so this gate
+            // runs `status`, which remembers a source-freshness verdict; every
+            // later answer then reports that verdict's age. The age is when
+            // each call read the verdict, not anything a default chose.
+            strip_verified_age(&mut omitted);
+            strip_verified_age(&mut explicit);
             checked += 1;
 
             assert_eq!(

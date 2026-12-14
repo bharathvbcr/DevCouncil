@@ -59,10 +59,16 @@ func curlWrites(args []shellWord) argWrites {
 	if p.has("-O", "--remote-name", "--remote-name-all") {
 		urls := append(append([]string(nil), p.operands...), p.values("--url")...)
 		for _, u := range urls {
-			if name := urlFileName(u); name != "" {
-				w.merge(literalWrites([]string{inDir(name)}))
+			name := urlFileName(u)
+			if name == "" {
+				w.opaque = true
+				continue
 			}
+			w.merge(literalWrites([]string{inDir(name)}))
 		}
+	}
+	if p.has("-J", "--remote-header-name") {
+		w.unjudged = "`curl -J/--remote-header-name` lets the server's Content-Disposition header choose the output file"
 	}
 	if p.has("-K", "--config") {
 		w.unjudged = "`curl --config` reads more options, output files included, from a file"
@@ -114,6 +120,10 @@ func wgetWrites(args []shellWord) argWrites {
 	}
 	prefix, _ := p.value("-P", "--directory-prefix")
 	for _, u := range p.operands {
+		if unresolvableWord(u) {
+			w.opaque = true
+			continue
+		}
 		name := urlFileName(u)
 		if name == "" {
 			name = "index.html"

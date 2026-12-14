@@ -241,6 +241,7 @@ def main():
             ["integrate", "codex", "--dry-run", "--project-root", str(root)],
             ["repair", "--fts", "--pending", "--page-size"],
             ["ask", "where is needle defined"], ["skeleton", "example.py"],
+            ["ask-evidence", "where is needle defined"],
             ["suspects", "needle", "--since", "HEAD"], ["blast", "--since", "HEAD"],
             ["literals", "needle"], ["doc-drift"], ["version"], ["logs"],
             # Offline forms only: `cache push`/`pull` need a relay and a token.
