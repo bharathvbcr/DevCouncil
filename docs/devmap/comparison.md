@@ -174,16 +174,31 @@ shows none. The difference was campaign conditions, not the release.
 
 ## What this benchmark does not establish
 
-- **Four repositories, one machine.** Three-to-five repetitions, three symbols,
-  five inspected caller pairs. No population-level accuracy claim follows.
+- **Four repositories, one machine (speed campaign only).** Three-to-five
+  repetitions, three symbols, five inspected caller pairs. No population-level
+  accuracy claim follows from the speed campaign itself; see the separate
+  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261214-multirepo/REPORT.md)
+  (113 real breaking PRs and 55 `git bisect` regressions across `BurntSushi/ripgrep`,
+  `uber-go/zap`, and `colinhacks/zod`) for measured precision, recall,
+  `walk_incomplete`, and regression-suspects accuracy. On that external corpus,
+  blast-radius completeness is **refuted** (`devmap impact` 32.7% micro recall /
+  87.6% `walk_incomplete`; `devmap blast` 45.4% recall / 100% `complete: false`
+  vs `rg` 84.9% recall), while `devmap suspects` **passed** against `git blame`
+  recency (78.2% vs 40.0% Hit@1; 85.5% vs 81.8% Hit@5; 0.816 vs 0.566 MRR).
 - **Latency is not analysis.** Output scopes differ: DevMap `explore` returns a
   broader neighbourhood, GitNexus returns source, CodeGraph and Gortex return
   narrower traversals. Equal milliseconds are not equal answers.
 - **Caller recall on five pairs is not graph accuracy.** Additional returned
-  edges are unjudged, so this is not a precision measurement.
+  edges in the speed campaign are unjudged; population-level precision/recall
+  and incomplete-walk rates are tracked in the [multi-repo accuracy report](../../benchmarks/results/accuracy/20261214-multirepo/REPORT.md).
 - **Persistent MCP latency is unmeasured** for every tool except Gortex.
-- **No coding-agent outcome** — task success, token savings, and answer
-  usefulness were not evaluated.
+- **Coding-agent token/cost outcome** — evaluated separately in
+  [`benchmarks/agenttokens/`](../../benchmarks/agenttokens/PREREG.md) with
+  committed summaries for [`cl-main`](../../benchmarks/agenttokens/results/cl-main/REPORT.md),
+  [`cl-trim-cold`](../../benchmarks/agenttokens/results/cl-trim-cold/REPORT.md), and
+  [`cl-trim2-cold`](../../benchmarks/agenttokens/results/cl-trim2-cold/REPORT.md)
+  (no statistically detectable token or cost saving vs vanilla Claude Code on
+  caller questions).
 - **DevMap reports 106,217 unexplained call-attribution sites** on this corpus,
   the largest coverage warning any tool here volunteers about itself.
 

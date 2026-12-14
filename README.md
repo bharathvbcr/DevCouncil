@@ -4,13 +4,22 @@
 
 # DevMap, by DevCouncil
 
-**Tell your coding agent what an edit will break before it makes it.**
+**Surface partial caller graphs and regression suspects for your coding agent locally.**
 
 DevMap is a local, symbol-level code graph for Claude Code, Cursor, Codex and
 other agents. It answers "who calls this?", "what does this change reach?",
 "which tests should I run?" and "what is dead?" in under a second, from the
 command line or over MCP. No model key, no account, no cloud: the index lives
 in a `.devmap/` directory in your repository (add it to `.gitignore`).
+In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261214-multirepo/REPORT.md)
+(113 breaking PRs and 55 `git bisect` regressions across `ripgrep`, `zap`, and
+`zod`), **blast-radius completeness is refuted** (`devmap impact` 32.7% micro
+recall with 87.6% `walk_incomplete`; `devmap blast` 45.4% recall with 100%
+`complete: false` vs `rg` 84.9% recall), so treat impact/blast output as a
+partial lower bound rather than a complete breakage check. **Regression suspects
+passed** against `git blame` recency (`78.2%` vs `40.0%` Hit@1; `85.5%` vs
+`81.8%` Hit@5; `0.816` vs `0.566` MRR; `0%` fatal refusal, `85.5%` partial-walk
+flags).
 
 [![Website](https://img.shields.io/badge/website-devcouncil.vbcr.dev-10B981?style=flat&logo=safari&logoColor=white)](https://devcouncil.vbcr.dev/)
 [![CI](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml/badge.svg)](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml)
@@ -85,7 +94,7 @@ devmap integrate claude             # or cursor, codex, antigravity, opencode, w
 | What would this unsaved edit break? | `devmap preview --file F --content -` | `devmap_preview` |
 | Which tests should I run? | `devmap affected NAME` | `devmap_affected_tests` |
 | What did my last commits reach? | `devmap blast --since REV` | `devmap_blast` |
-| Which commit could have caused this bug? | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
+| Which commit could have caused this bug? *(passed vs `git blame` recency: 85.5% vs 81.8% Hit@5; [report](benchmarks/results/accuracy/20261214-multirepo/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
 | Where is the code for a behaviour I can't name? | `devmap ask "QUESTION"` | `devmap_ask_evidence` |
 | What can I safely delete? | `devmap dead` | `devmap_dead_symbols` |
 
