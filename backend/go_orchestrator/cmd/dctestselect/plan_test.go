@@ -364,6 +364,34 @@ func TestAnUnindexedFileRunsEverything(t *testing.T) {
 	wantEverything(t, BuildPlan(inputs(withUnattributed("rust/ca/src/new.xyz", "file_not_indexed"), withTests("rust/ca/src/engine.rs"))), "not indexed")
 }
 
+func TestAPureRenameRunsEverything(t *testing.T) {
+	in := inputs(withChanged("rust/ca/src/new.rs"), withTests("rust/ca/src/new.rs"))
+	in.Blast.Unattributed = append(in.Blast.Unattributed, devmap.BlastUnattributed{
+		Path:   "rust/ca/src/new.rs",
+		Reason: "file_renamed",
+		From:   "rust/ca/src/old.rs",
+	})
+	in.Blast.Unavailable = append(in.Blast.Unavailable, devmap.BlastUnavailable{
+		Kind: "change_unattributed",
+		Raw:  []byte(`{"kind":"change_unattributed"}`),
+	})
+	wantEverything(t, BuildPlan(in), "renamed without content edits")
+}
+
+func TestADeletedFileRunsEverything(t *testing.T) {
+	in := inputs(withChanged("rust/ca/src/gone.rs"), withTests("rust/ca/src/engine.rs"))
+	in.Blast.Unattributed = append(in.Blast.Unattributed, devmap.BlastUnattributed{
+		Path:   "rust/ca/src/gone.rs",
+		Reason: "no_post_image_lines",
+		Status: "deleted",
+	})
+	in.Blast.Unavailable = append(in.Blast.Unavailable, devmap.BlastUnavailable{
+		Kind: "change_unattributed",
+		Raw:  []byte(`{"kind":"change_unattributed"}`),
+	})
+	wantEverything(t, BuildPlan(in), "was deleted")
+}
+
 func TestImpactIncompleteIsLoggedWithItsDepthAndDoesNotWiden(t *testing.T) {
 	p := BuildPlan(inputs(withLimit("impact_incomplete", 3, 238), withTests("rust/ca/src/engine.rs")))
 	if p.Everything || len(p.Widened) != 0 {
