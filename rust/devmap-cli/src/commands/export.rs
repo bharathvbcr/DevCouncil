@@ -1,11 +1,8 @@
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-
-use devmap_query::{resolved_edge_from_stored, FreshnessInfo, StampedFreshness};
-use devmap_store::Store;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::output::{emit_json, open_for_read};
-use crate::write_stdout;
 
 #[derive(clap::Args)]
 #[group(id = "Export")]
@@ -17,26 +14,71 @@ pub(crate) struct Args {
     pub(crate) out: Option<PathBuf>,
 }
 
+struct CountingWriter<W> {
+    inner: W,
+    bytes: usize,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, bytes: 0 }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes += written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args { path, out } = args;
     if cli.json && out.as_deref() == Some(std::path::Path::new("-")) {
         anyhow::bail!("--json cannot be combined with --out -: choose a JSON receipt with an output file, or raw GraphML on stdout");
     }
     let store = open_for_read(cli)?.require_plain()?;
-    let graph = graph_value_for_read(&store, &cli.db())?;
-    let gen_id = store.latest_generation_id()?.unwrap_or(0);
-    let (xml, report) = devmap_query::export::export_graphml(&graph);
+    let gen_id = store
+        .latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
 
     let to_stdout = out.as_deref() == Some(std::path::Path::new("-"));
     let destination = out
         .clone()
         .filter(|_| !to_stdout)
         .unwrap_or_else(|| devmap_extract::paths::state_dir(path).join("graph.graphml"));
-    if to_stdout {
-        write_stdout(format_args!("{xml}"));
+
+    let (report, bytes_written) = if to_stdout {
+        let stdout = std::io::stdout();
+        let mut writer = CountingWriter::new(BufWriter::new(stdout.lock()));
+        let report = match devmap_query::export::export_graphml_from_store(&store, &mut writer) {
+            Ok(report) => report,
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = writer.flush() {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+        (report, writer.bytes)
     } else {
-        devmap_query::write_atomic(&destination, xml.as_bytes())?;
-    }
+        devmap_query::write_atomic_streaming(&destination, |mut writer| {
+            devmap_query::export::export_graphml_from_store(&store, &mut writer)
+        })?
+    };
 
     if cli.json {
         emit_json(
@@ -57,7 +99,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 // twice, so those nodes are written as `<id>~<n>`.
                 "id_collisions": report.id_collisions,
                 "duplicate_nodes": report.duplicate_nodes,
-                "bytes": xml.len(),
+                "bytes": bytes_written,
             }),
         )?;
     } else if !to_stdout {
@@ -92,48 +134,4 @@ matched another node's id",
         }
     }
     Ok(())
-}
-
-/// The graph model, read from the store, for a surface that only wants to look.
-///
-/// One owner for `html` and `cypher`: both project the same value the artifact
-/// writer builds, so a picture and a query cannot describe different
-/// generations — and neither pays to parse a 20 MB `code_graph.json` back off
-/// disk to answer.
-///
-/// The freshness stamps are the store's own and are deliberately not computed
-/// here. These surfaces describe the generation, not the working tree, and
-/// digesting the tree would make rendering a picture cost a full rehash.
-pub(crate) fn graph_value_for_read(
-    store: &Store,
-    db: &std::path::Path,
-) -> anyhow::Result<serde_json::Value> {
-    let gen_id = store
-        .latest_generation_id()?
-        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
-    let extractions = store.latest_extractions()?;
-    let analysis = store
-        .latest_analysis()?
-        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
-    let edges = store
-        .latest_edges(0.0)?
-        .into_iter()
-        .map(resolved_edge_from_stored)
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let freshness = FreshnessInfo {
-        head_sha: store
-            .latest_generation_head()?
-            .unwrap_or_else(|| devmap_store::UNAVAILABLE_HEAD.to_string()),
-        generation_id: gen_id,
-        pending_count: store.status(&db.display().to_string())?.pending_count,
-        stamped: StampedFreshness::default(),
-    };
-    let repo_root = store.latest_repo_root()?;
-    devmap_query::build_code_graph_value(
-        &extractions,
-        &analysis,
-        &edges,
-        &freshness,
-        repo_root.as_deref(),
-    )
 }

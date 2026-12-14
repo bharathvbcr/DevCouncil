@@ -466,3 +466,40 @@ func TestStartupFlagsReachOnlyBoot(t *testing.T) {
 		t.Fatal("no startup flags in the catalogue; this test asserts nothing")
 	}
 }
+
+func TestOptionalEmptyDefaultEnum(t *testing.T) {
+	const (
+		modeFull     = "full"
+		modeDynamic  = "dynamic"
+		modeCoreOnly = "core_only"
+	)
+	r := New()
+	err := r.Define(Def{
+		Key:     "harness.tool_surface",
+		Kind:    KindEnum,
+		Default: "",
+		Values:  []string{modeFull, modeDynamic, modeCoreOnly},
+		Mutable: HumanOnly,
+	})
+	if err != nil {
+		t.Fatalf("Define optional enum failed: %v", err)
+	}
+	if got, _, err := r.String("harness.tool_surface"); err != nil || got != "" {
+		t.Fatalf("default = (%q, %v), want empty", got, err)
+	}
+	if err := r.Set(Human, "harness.tool_surface", modeCoreOnly); err != nil {
+		t.Fatalf("Set valid value failed: %v", err)
+	}
+	if err := r.Set(Human, "harness.tool_surface", ""); err != nil {
+		t.Fatalf("Set empty value to clear optional enum failed: %v", err)
+	}
+	err = r.Set(Human, "harness.tool_surface", "bogus")
+	if err == nil {
+		t.Fatal("Set invalid value succeeded, want error")
+	}
+	for _, allowed := range []string{modeFull, modeDynamic, modeCoreOnly} {
+		if !strings.Contains(err.Error(), allowed) {
+			t.Errorf("error %q does not name allowed value %q", err.Error(), allowed)
+		}
+	}
+}

@@ -313,6 +313,13 @@ type Retirement struct {
 // there may only be tightened, and a line that would loosen one fails the build
 // of the registry, naming the file, line and key. The environment is operator
 // scope and keeps full authority.
+// The environment is loaded here, before the caller holds the registry, so it
+// is checked against this catalogue and the runtime names in runtimeenv.go
+// only. A consumer that defines flags of its own on a custom-prefix registry
+// should construct it with New(opts...), register its flags, retirements, and
+// runtime variables, and call LoadEnv afterwards; a consumer using the default
+// prefix may also register additional variables with DeclareRuntimeEnv before
+// calling this.
 func NewHarnessRegistry(configPath string, opts ...Option) (*Registry, error) {
 	r := New(opts...)
 	if err := DefineHarnessFlags(r); err != nil {

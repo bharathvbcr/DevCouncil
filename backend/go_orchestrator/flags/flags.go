@@ -140,19 +140,23 @@ type Value struct {
 
 // Registry holds definitions and layered values.
 type Registry struct {
-	mu              sync.RWMutex
-	defs            map[string]Def
-	order           []string
-	config          map[string]string
-	env             map[string]string
-	overrides       map[string]string
-	sealed          bool
-	envPrefix       string
-	legacyEnvPrefix string
-	retirements     []Retirement
-	reachRules      []ReachRule
+	mu                 sync.RWMutex
+	defs               map[string]Def
+	order              []string
+	config             map[string]string
+	env                map[string]string
+	overrides          map[string]string
+	sealed             bool
+	envPrefix          string
+	legacyEnvPrefix    string
+	retirements        []Retirement
+	reachRules         []ReachRule
+	runtimeEnv         map[string]struct{}
+	deferredNamespaces []string
 	// envLookup is injected so tests do not mutate the process environment.
 	envLookup func(string) (string, bool)
+	// envList enumerates environment entries for stale/retired/unknown checks.
+	envList func() []string
 }
 
 // DefaultEnvPrefix is the environment variable prefix used by a Registry when
@@ -181,12 +185,14 @@ func WithLegacyEnvPrefix(prefix string) Option {
 // New returns an empty registry reading environment variables from the process.
 func New(opts ...Option) *Registry {
 	r := &Registry{
-		defs:      map[string]Def{},
-		config:    map[string]string{},
-		env:       map[string]string{},
-		overrides: map[string]string{},
-		envPrefix: DefaultEnvPrefix,
-		envLookup: os.LookupEnv,
+		defs:       map[string]Def{},
+		config:     map[string]string{},
+		env:        map[string]string{},
+		overrides:  map[string]string{},
+		envPrefix:  DefaultEnvPrefix,
+		runtimeEnv: map[string]struct{}{},
+		envLookup:  os.LookupEnv,
+		envList:    os.Environ,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -265,14 +271,15 @@ func (r *Registry) RegisterRetirements(retirements ...Retirement) {
 // its Env variable populated using the registry's env prefix, sorted by Key.
 func (r *Registry) Retirements() []Retirement {
 	r.mu.RLock()
-	prefix := r.envPrefix
-	list := append([]Retirement(nil), r.retirements...)
-	r.mu.RUnlock()
+	defer r.mu.RUnlock()
+	return r.retirementsLocked()
+}
 
-	out := make([]Retirement, 0, len(list))
-	for _, ret := range list {
+func (r *Registry) retirementsLocked() []Retirement {
+	out := make([]Retirement, 0, len(r.retirements))
+	for _, ret := range r.retirements {
 		if ret.Env == "" {
-			ret.Env = EnvKeyFor(prefix, ret.Key)
+			ret.Env = EnvKeyFor(r.envPrefix, ret.Key)
 		}
 		out = append(out, ret)
 	}
@@ -571,11 +578,80 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 	return nil
 }
 
-// LoadEnv reads the environment for every defined flag. An environment
-// variable that fails validation is an error, not a silently ignored value.
+// ValidateEnv rejects legacy-prefix variables, retired variables, and unknown
+// current-prefix variables against this registry's defined flags, registered
+// runtime environment variables, and open deferred namespaces.
+//
+// The three checks run in that order and the first to find something is the
+// one reported, so a runtime name can never excuse a legacy or retired one: a
+// name on the retired list is refused before the runtime list is consulted.
+func (r *Registry) ValidateEnv(environ []string) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.validateEnvLocked(environ)
+}
+
+func (r *Registry) validateEnvLocked(environ []string) error {
+	if stale := StaleEnvFor(environ, r.envPrefix, r.legacyEnvPrefix); len(stale) > 0 {
+		parts := make([]string, 0, len(stale))
+		for _, s := range stale {
+			parts = append(parts, fmt.Sprintf("%s (use %s)", s.Old, s.New))
+		}
+		return fmt.Errorf("flags: legacy %s environment variable(s) are no longer read: %s", r.legacyEnvPrefix, strings.Join(parts, ", "))
+	}
+	if retired := RetiredEnvFor(environ, r.retirementsLocked()); len(retired) > 0 {
+		parts := make([]string, 0, len(retired))
+		for _, rt := range retired {
+			parts = append(parts, fmt.Sprintf("%s (%s)", rt.Env, rt.Why))
+		}
+		return fmt.Errorf("flags: retired environment variable(s) are set: %s", strings.Join(parts, "; "))
+	}
+	if r.envPrefix == "" {
+		return nil
+	}
+	known := make(map[string]struct{}, len(r.defs))
+	for key := range r.defs {
+		known[EnvKeyFor(r.envPrefix, key)] = struct{}{}
+	}
+	var unknown []string
+	seenUnknown := map[string]struct{}{}
+	for _, kv := range environ {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(key, r.envPrefix) {
+			continue
+		}
+		if _, ok := known[key]; ok {
+			continue
+		}
+		if r.isRuntimeEnvLocked(key) || r.inOpenDeferredNamespaceLocked(key) {
+			continue
+		}
+		if _, dup := seenUnknown[key]; dup {
+			continue
+		}
+		seenUnknown[key] = struct{}{}
+		unknown = append(unknown, key)
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return fmt.Errorf("flags: unknown %s environment variable(s): %s", r.envPrefix, strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+// LoadEnv reads the environment for every defined flag. Legacy-prefix,
+// retired, unknown current-prefix, or invalid flag values are errors, never
+// silently ignored.
 func (r *Registry) LoadEnv() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	listFn := r.envList
+	if listFn == nil {
+		listFn = os.Environ
+	}
+	if err := r.validateEnvLocked(listFn()); err != nil {
+		return err
+	}
 	for key, d := range r.defs {
 		envKey := EnvKeyFor(r.envPrefix, key)
 		raw, ok := r.envLookup(envKey)
@@ -893,6 +969,9 @@ func validate(d Def, raw string) error {
 			return fmt.Errorf("expected a duration of at least %s, got %q", d.MinDuration, raw)
 		}
 	case KindEnum:
+		if raw == "" && d.Default == "" {
+			return nil
+		}
 		for _, v := range d.Values {
 			if v == raw {
 				return nil
