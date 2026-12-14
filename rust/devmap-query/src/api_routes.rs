@@ -1585,55 +1585,66 @@ pub fn route_map_from_store(
         .filter(|p| !p.is_empty())
         .collect();
 
-    let (sites, mut report, sources) =
-        match store.latest_route_sites_until(&mut || budget.cancel.check().is_err())? {
-            Some(indexed) => {
-                let mut report = ScanReport {
-                    files_eligible: indexed.files_eligible,
-                    files_attempted: indexed.files_eligible,
-                    files_read: indexed.files_eligible,
-                    source_bytes_read: indexed.source_bytes_read,
-                    ..Default::default()
-                };
-                let mut sites = Vec::new();
-                for row in indexed.rows {
-                    if row.unreadable_count > 0 && row.url.is_empty() {
-                        report.sites_unreadable_shape += row.unreadable_count;
-                        if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
-                            report
-                                .unreadable_shape_examples
-                                .push(format!("{}:{}", row.path, row.line));
-                        }
-                        continue;
+    // The indexed sites are what a scan of every eligible file found at build
+    // time. A caller who narrowed the file budget below the default and below
+    // the eligible count (`--max-files`) asked for a cut-short scan, so it gets
+    // the live, budgeted one and an answer that reports itself as incomplete
+    // rather than borrowing the build's complete one. At the default budget the
+    // indexed sites stand, including on a repository past the default cap.
+    let caller_narrowed_scan = |files_eligible: usize| {
+        budget.max_files < ScanBudget::default().max_files && budget.max_files < files_eligible
+    };
+    let indexed = store
+        .latest_route_sites_until(&mut || budget.cancel.check().is_err())?
+        .filter(|indexed| !caller_narrowed_scan(indexed.files_eligible));
+    let (sites, mut report, sources) = match indexed {
+        Some(indexed) => {
+            let mut report = ScanReport {
+                files_eligible: indexed.files_eligible,
+                files_attempted: indexed.files_eligible,
+                files_read: indexed.files_eligible,
+                source_bytes_read: indexed.source_bytes_read,
+                ..Default::default()
+            };
+            let mut sites = Vec::new();
+            for row in indexed.rows {
+                if row.unreadable_count > 0 && row.url.is_empty() {
+                    report.sites_unreadable_shape += row.unreadable_count;
+                    if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
+                        report
+                            .unreadable_shape_examples
+                            .push(format!("{}:{}", row.path, row.line));
                     }
-                    report.sites_found += 1;
-                    if sites.len() >= budget.max_sites.min(2_000) {
-                        report.sites_dropped_budget += 1;
-                        continue;
-                    }
-                    let accessed_keys: Vec<String> =
-                        serde_json::from_str(&row.keys_json).unwrap_or_default();
-                    sites.push(Site {
-                        path: row.path,
-                        line: row.line,
-                        url: row.url,
-                        verb: row.verb,
-                        response_var: row.response_var,
-                        accessed_keys,
-                    });
+                    continue;
                 }
-                let sources = read_handler_sources(root, &handler_paths, budget, &mut report);
-                (sites, report, sources)
+                report.sites_found += 1;
+                if sites.len() >= budget.max_sites.min(2_000) {
+                    report.sites_dropped_budget += 1;
+                    continue;
+                }
+                let accessed_keys: Vec<String> =
+                    serde_json::from_str(&row.keys_json).unwrap_or_default();
+                sites.push(Site {
+                    path: row.path,
+                    line: row.line,
+                    url: row.url,
+                    verb: row.verb,
+                    response_var: row.response_var,
+                    accessed_keys,
+                });
             }
-            None if budget.cancel.check().is_err() => {
-                budget.cancel.check()?;
-                unreachable!("cancel.check() just returned Err");
-            }
-            None => {
-                let indexed_files = store.latest_indexed_file_paths()?;
-                scan_sites_for_files(root, &indexed_files, budget, Some(&handler_paths))
-            }
-        };
+            let sources = read_handler_sources(root, &handler_paths, budget, &mut report);
+            (sites, report, sources)
+        }
+        None if budget.cancel.check().is_err() => {
+            budget.cancel.check()?;
+            unreachable!("cancel.check() just returned Err");
+        }
+        None => {
+            let indexed_files = store.latest_indexed_file_paths()?;
+            scan_sites_for_files(root, &indexed_files, budget, Some(&handler_paths))
+        }
+    };
 
     let mut handler_bytes_remaining = HANDLER_BYTES_LIMIT;
     let mut handler_cache = BTreeMap::new();
