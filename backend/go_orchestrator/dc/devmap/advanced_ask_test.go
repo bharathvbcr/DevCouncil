@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const askStatus = `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"is_fresh":true,"capabilities":{"ask_evidence":true}}`
+const askStatus = `{"host_contract_version":2,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"is_fresh":true,"capabilities":{"ask_evidence":true}}`
 
 const askPack = `{"files":[{"file_path":"a.go","role":"implementation","score":0.9,"units":[{"file_path":"a.go","symbol_name":"A","source_span":"func A() {}"}]}],"resolution":"Available","shown":1,"total":3,"hidden":2,"truncated":true,"tokens_used":40,"walk_incomplete":"weak match","related_tests":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0}}`
 
