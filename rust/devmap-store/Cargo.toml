@@ -224,3 +224,8 @@ required-features = ["parse"]
 [[test]]
 name = "v31_edge_snapshot_and_status_summary"
 required-features = ["parse"]
+
+# Targeted $.communities read test; writes its fixture generation with `save_generation`.
+[[test]]
+name = "communities_read"
+required-features = ["parse"]
