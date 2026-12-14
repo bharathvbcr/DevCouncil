@@ -131,16 +131,18 @@ func TestPRGateStructuralDiagnosticsPrivacyAndFailClosed(t *testing.T) {
 		t.Fatalf("expected OutcomeSuccess/ExitPass in advisory mode, got outcome=%s exit=%d", adv.Outcome, adv.ExitCode)
 	}
 
-	// Fail closed on degraded diagnostics error.
+	// Fail closed on degraded diagnostics error. The attestation is clean, so
+	// the only thing between this input and a pass is the diagnostics error.
 	degradedEv := Evaluate(EvalInput{
 		Range:          cleanRange(),
 		Blast:          cleanBlast(),
+		Attestation:    cleanAttestation(),
 		DiagnosticsErr: errors.New("SECRET_STDERR_PATH_/home/user/.secret"),
 		HeadSHA:        testHead,
 		Mode:           "enforce",
 	})
-	if degradedEv.Outcome != OutcomeError || degradedEv.ExitCode != ExitError {
-		t.Fatalf("expected OutcomeError/ExitError on diagnostics error, got outcome=%s exit=%d", degradedEv.Outcome, degradedEv.ExitCode)
+	if degradedEv.Outcome != OutcomeError || degradedEv.ExitCode != ExitError || degradedEv.ErrorCode != "degraded" {
+		t.Fatalf("expected OutcomeError/ExitError/degraded on diagnostics error, got outcome=%s exit=%d error_code=%s", degradedEv.Outcome, degradedEv.ExitCode, degradedEv.ErrorCode)
 	}
 	degradedMD := RenderMarkdown(degradedEv)
 	if strings.Contains(degradedMD, "SECRET_STDERR_PATH") {
