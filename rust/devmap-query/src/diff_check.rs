@@ -548,6 +548,8 @@ pub fn diff_check_store(
             store,
             root,
             &changed_eligible_paths,
+            indexed_head.as_deref(),
+            &head_sha,
             options,
             &mut findings,
             &mut degraded,
@@ -804,14 +806,100 @@ fn analyze_file_with_parser(
     Ok(())
 }
 
+/// Why the route pass's inputs may not be the post-image at `head_sha`, or
+/// `None` when they are. Routes and handlers come from the indexed graph and
+/// sources are read from the checkout, so both must be `head_sha`: the index
+/// built at it, the checkout at it, and no indexed file changed in the
+/// checkout since.
+fn route_inputs_unbound_reason(
+    store: &Store,
+    root: &Path,
+    indexed_head: Option<&str>,
+    head_sha: &str,
+) -> Result<Option<String>> {
+    if indexed_head != Some(head_sha) {
+        return Ok(Some(format!(
+            "the index was built at {}, not at {head_sha}; route declarations and handlers \
+             come from the index",
+            indexed_head.unwrap_or("an unknown commit")
+        )));
+    }
+    let checkout_head = match git_rev_parse(root, "HEAD") {
+        Ok(sha) => sha,
+        Err(err) => {
+            return Ok(Some(format!(
+                "could not resolve the checkout's HEAD: {err}"
+            )))
+        }
+    };
+    if checkout_head != head_sha {
+        return Ok(Some(format!(
+            "the checkout is at {checkout_head}, not at {head_sha}; route sources are read \
+             from the checkout"
+        )));
+    }
+    let out = match run_git(
+        root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        GIT_BOUNDS.stdout_cap,
+    ) {
+        Ok(out) if out.status.success() && !out.stdout_truncated => out,
+        Ok(out) => {
+            return Ok(Some(format!(
+                "could not list uncommitted changes in the checkout: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+        Err(err) => {
+            return Ok(Some(format!(
+                "could not list uncommitted changes in the checkout: {err}"
+            )))
+        }
+    };
+    let mut tokens = out.stdout.split(|&b| b == 0).filter(|tok| !tok.is_empty());
+    while let Some(entry) = tokens.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+        // A rename or copy entry is followed by its source path.
+        let source = if matches!(entry[0], b'R' | b'C') {
+            tokens
+                .next()
+                .map(|tok| String::from_utf8_lossy(tok).into_owned())
+        } else {
+            None
+        };
+        for candidate in std::iter::once(path).chain(source) {
+            if store.latest_extraction_for_path(&candidate)?.is_some() {
+                return Ok(Some(format!(
+                    "indexed file `{candidate}` has uncommitted changes in the checkout; route \
+                     sources are read from the checkout, not from {head_sha}"
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_route_shape_checks(
     store: &Store,
     root: &Path,
     changed_paths: &BTreeSet<String>,
+    indexed_head: Option<&str>,
+    head_sha: &str,
     options: &DiffCheckOptions,
     findings: &mut Vec<DiffCheckFinding>,
     degraded: &mut Vec<DiffCheckDegraded>,
 ) -> Result<()> {
+    if let Some(reason) = route_inputs_unbound_reason(store, root, indexed_head, head_sha)? {
+        degraded.push(DiffCheckDegraded {
+            code: "route_inputs_unbound".to_string(),
+            path: None,
+            reason,
+        });
+    }
     let graph = match graph_core_for_store_cancellable(store, &options.cancel) {
         Ok(graph) => graph,
         Err(err) => {
@@ -1180,6 +1268,83 @@ mod tests {
         assert_eq!(shape[0].path, "server.ts");
         assert_eq!(shape[0].missing_in_handler, vec!["nickname".to_string()]);
         assert!(report.complete, "degraded: {:?}", report.degraded);
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// The route pass reads routes from the index and sources from the
+    /// checkout. When either is not the requested head, the report must not
+    /// claim to be complete.
+    #[test]
+    fn route_inputs_not_at_the_requested_head_mark_the_report_incomplete() {
+        let (repo, _) = init_repo();
+        let base_sha = write_and_commit(
+            &repo,
+            &[
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            "base",
+        );
+        let server = route_server("meShort");
+        let head_sha = write_and_commit(&repo, &[("server.ts", &server)], "add route");
+
+        // Store indexed at base, explicit head: the added route is not in it.
+        let store = build_store(
+            &repo,
+            &[
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            &base_sha,
+        );
+        let options = DiffCheckOptions {
+            head: Some(head_sha.clone()),
+            ..DiffCheckOptions::default()
+        };
+        let report = diff_check_store(&store, &repo, &base_sha, &options).unwrap();
+        assert!(!report.complete, "report: {report:?}");
+        assert!(
+            report
+                .degraded
+                .iter()
+                .any(|d| d.code == "route_inputs_unbound"),
+            "degraded: {:?}",
+            report.degraded
+        );
+        drop(store);
+
+        // Store indexed at head, but the checkout edits an indexed file.
+        let store = build_store(
+            &repo,
+            &[
+                ("server.ts", &server),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            &head_sha,
+        );
+        let clean =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        assert!(clean.complete, "degraded: {:?}", clean.degraded);
+        assert_eq!(api_shape_findings(&clean).len(), 1, "{:?}", clean.findings);
+
+        fs::write(
+            repo.join("web/app.ts"),
+            "const res = await fetch('/api/me');\nconst data = await res.json();\nshow(data.name);\n",
+        )
+        .unwrap();
+        let dirty =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        assert!(!dirty.complete, "report: {dirty:?}");
+        assert!(
+            dirty
+                .degraded
+                .iter()
+                .any(|d| d.code == "route_inputs_unbound" && d.reason.contains("web/app.ts")),
+            "degraded: {:?}",
+            dirty.degraded
+        );
 
         let _ = fs::remove_dir_all(&repo);
     }
