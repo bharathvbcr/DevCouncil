@@ -28,7 +28,7 @@ func TestEveryClassifiedRuleHasASubject(t *testing.T) {
 func TestCommandRulesAreClassifiedAsCommands(t *testing.T) {
 	for _, rule := range []RuleID{
 		RuleCommandEmpty, RuleCommandNoLease, RuleCommandNotAllowed,
-		RuleCommandBypassFlag, RuleCommandForcePush,
+		RuleCommandBypassFlag, RuleCommandForcePush, RuleCommandRemotePush,
 		RuleCommandProtectedReset, RuleCommandProtectedPush,
 	} {
 		if !IsCommandRule(rule) {
@@ -57,6 +57,7 @@ func TestEveryCommandGateRuleIsReachableFromTheGate(t *testing.T) {
 		{"git commit --no-gpg-sign -m x", string(RuleCommandBypassFlag)},
 		{"git diff --output=x", string(RuleCommandGitReadArgument)},
 		{"git push origin --force", string(RuleCommandForcePush)},
+		{"git push origin feat/ok", string(RuleCommandRemotePush)},
 		{"git reset --hard origin/main", string(RuleCommandProtectedReset)},
 	} {
 		d := g.EvaluateCommand(tc.command, nil)

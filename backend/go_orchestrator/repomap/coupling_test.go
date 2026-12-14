@@ -114,3 +114,42 @@ func TestWidenedCouplingStillRequiresExtractedConfidence(t *testing.T) {
 			m.Stats().AmbiguousSkipped)
 	}
 }
+
+func TestTestEndpointsNeverCreateAdjacency(t *testing.T) {
+	m := load(t, map[string]any{
+		"nodes": []map[string]any{
+			{"id": "alpha/core.go", "kind": "file", "path": "alpha/core.go", "area": "alpha"},
+			{"id": "beta/app.go", "kind": "file", "path": "beta/app.go", "area": "beta"},
+			{"id": "gamma/suite_test.go::TestAll", "kind": "function", "path": "gamma/suite_test.go", "area": "gamma"},
+			{"id": "delta/mod_tests.rs", "kind": "file", "path": "delta/mod_tests.rs", "area": "delta"},
+			{"id": "tests/e2e.py", "kind": "file", "path": "tests/e2e.py", "area": "tests"},
+		},
+		"edges": []map[string]any{
+			// Real production edge: must create adjacency.
+			{"source": "beta/app.go", "target": "alpha/core.go", "kind": "calls", "confidence": ConfidenceExtracted},
+			// Test-originating and test-terminating edges: must be ignored.
+			{"source": "gamma/suite_test.go::TestAll", "target": "alpha/core.go", "kind": "calls", "confidence": ConfidenceExtracted},
+			{"source": "alpha/core.go", "target": "delta/mod_tests.rs", "kind": "imports", "confidence": ConfidenceExtracted},
+			{"source": "tests/e2e.py", "target": "beta/app.go", "kind": "calls", "confidence": ConfidenceExtracted},
+		},
+	})
+	if m == nil {
+		t.Fatal("the document was rejected")
+	}
+	if !m.AreNeighbors("alpha", "beta") || !m.AreNeighbors("beta", "alpha") {
+		t.Error("production-to-production edge must still create symmetric adjacency")
+	}
+	for _, pair := range [][2]string{
+		{"gamma", "alpha"},
+		{"alpha", "delta"},
+		{"tests", "beta"},
+	} {
+		if m.AreNeighbors(pair[0], pair[1]) {
+			t.Errorf("test edge must not link %q and %q", pair[0], pair[1])
+		}
+	}
+	// Test files remain indexed for area lookups.
+	if got, ok := m.AreaForPath("gamma/suite_test.go"); !ok || got != "gamma" {
+		t.Errorf("AreaForPath(gamma/suite_test.go) = (%q, %v), want (gamma, true)", got, ok)
+	}
+}

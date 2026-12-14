@@ -208,6 +208,9 @@ impl<'a> UsePosition<'a> {
     }
 }
 
+/// Member index keyed by `(LangFamily, type_name, member_name)` -> `(file, qualified_name)`.
+type TypeMemberIndex = TrackedMap<(LangFamily, String, String), Vec<(String, String)>>;
+
 /// Whether a file's stylesheet applies to the whole document.
 ///
 /// True for a standalone stylesheet and for a plain page; false for every
@@ -538,7 +541,8 @@ pub struct Resolver {
     /// Keys claimed by more than one type, in either map. Never resolved:
     /// abstaining is correct, answering with the winner of a race is not.
     poisoned_receiver_keys: TrackedSet<String>,
-    type_methods: TrackedMap<(LangFamily, String, String), Vec<(String, String)>>,
+    type_methods: TypeMemberIndex,
+    type_fields: TypeMemberIndex,
     /// `(family, type name)` -> the type names it declares as supertypes.
     ///
     /// X42. Built from the `Heritage` / `HeritageInterface` references the
@@ -922,6 +926,10 @@ pub struct Resolver {
     /// Composer manifests (`composer.json`), deepest directory first, carrying
     /// PSR-4 and PSR-0 namespace-prefix-to-directory mappings.
     composer_manifests: TrackedVec<devmap_extract::composer::ComposerManifest>,
+    /// Checked-in protocol and schema contract artifacts collected by
+    /// `devmap-extract` (`ProjectManifests::contracts`), materialized as
+    /// synthetic `contract:<repo-relative-path>` boundary nodes.
+    contracts: TrackedVec<devmap_extract::ContractArtifact>,
     /// module name → every indexed file that constitutes it.
     swift_module_files: TrackedMap<String, BTreeSet<String>>,
     /// `(module, bare name)` → the **file-level** declarations of that name.
@@ -1023,6 +1031,12 @@ pub struct Resolver {
     bucket_fingerprints: deps::BucketMap,
     /// Whether `bucket_fingerprints` has been built for the current snapshot.
     fingerprints_built: bool,
+    /// Workspace executable binaries collected from `Cargo.toml` and Go `cmd/`
+    /// entry packages, used by the post-resolution seam pass (`seams.rs`).
+    workspace_binaries: Vec<devmap_extract::WorkspaceBinary>,
+    /// Deterministic asset-bundle output -> source-entry mappings collected
+    /// from workspace build manifests, used by the post-resolution seam pass.
+    asset_bundles: Vec<devmap_extract::AssetBundleMapping>,
 }
 
 impl Default for Resolver {
@@ -1149,6 +1163,7 @@ impl Resolver {
             scoped_receiver_types: TrackedMap::new(TableId::ScopedReceiverTypes),
             poisoned_receiver_keys: TrackedSet::new(TableId::PoisonedReceiverKeys),
             type_methods: TrackedMap::new(TableId::TypeMethods),
+            type_fields: TrackedMap::new(TableId::TypeFields),
             supertypes: TrackedMap::new(TableId::Supertypes),
             python_bases: TrackedMap::new(TableId::PythonBases),
             python_import_binds: TrackedMap::new(TableId::PythonImportBinds),
@@ -1232,6 +1247,7 @@ impl Resolver {
             field_initializers: TrackedMap::new(TableId::FieldInitializers),
             gradle_module_dirs: TrackedVec::new(TableId::GradleModuleDirs),
             composer_manifests: TrackedVec::new(TableId::ComposerManifests),
+            contracts: TrackedVec::new(TableId::Contracts),
             swift_module_files: TrackedMap::new(TableId::SwiftModuleFiles),
             swift_module_symbols: TrackedMap::new(TableId::SwiftModuleSymbols),
             scope_locals: TrackedSet::new(TableId::ScopeLocals),
@@ -1254,6 +1270,8 @@ impl Resolver {
             php_index: php_namespace::PhpNamespaceIndex::default(),
             bucket_fingerprints: deps::BucketMap::default(),
             fingerprints_built: false,
+            workspace_binaries: Vec::new(),
+            asset_bundles: Vec::new(),
         }
     }
 
@@ -1315,6 +1333,7 @@ impl Resolver {
         self.scoped_receiver_types.write_fingerprints(&mut out);
         self.poisoned_receiver_keys.write_fingerprints(&mut out);
         self.type_methods.write_fingerprints(&mut out);
+        self.type_fields.write_fingerprints(&mut out);
         self.supertypes.write_fingerprints(&mut out);
         self.python_bases.write_fingerprints(&mut out);
         self.python_import_binds.write_fingerprints(&mut out);
@@ -1382,6 +1401,7 @@ impl Resolver {
         self.field_initializers.write_fingerprints(&mut out);
         self.gradle_module_dirs.write_debug_fingerprint(&mut out);
         self.composer_manifests.write_debug_fingerprint(&mut out);
+        self.contracts.write_debug_fingerprint(&mut out);
         self.swift_module_files.write_fingerprints(&mut out);
         self.swift_module_symbols.write_fingerprints(&mut out);
         self.scope_locals.write_fingerprints(&mut out);
@@ -1538,6 +1558,9 @@ fn hits_import_binding(
         .is_some_and(|(file, _)| file == target_file)
 }
 
+mod contracts;
+pub use contracts::{contract_node_id, CONTRACT_NODE_PREFIX};
+
 mod value_types;
 
 mod ts_mapping;
@@ -1576,6 +1599,8 @@ mod go_variants;
 mod imports;
 
 mod references;
+
+mod seams;
 
 mod import_path;
 
