@@ -626,11 +626,15 @@ func inPlaceWrites(args []shellWord, flavor inPlaceFlavor) ([]string, bool, stri
 // command is not an apply or only reads the patch. What apply changes is
 // named inside the patch, which is not on the command line.
 func gitApplyUnjudged(args []shellWord) string {
-	if gitSubcommand(args) != "apply" {
+	at := gitSubcommandAt(args)
+	if at < 0 || args[at].text != "apply" {
 		return ""
 	}
 	readOnly := false
-	for _, a := range args {
+	for _, a := range args[at+1:] {
+		if a.text == "--" {
+			break
+		}
 		switch a.text {
 		case "--apply":
 			return "`git apply` changes the files named inside the patch"

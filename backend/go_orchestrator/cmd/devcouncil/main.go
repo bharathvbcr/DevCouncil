@@ -155,7 +155,7 @@ Usage:
                                    the fallback when an MCP call errors or times out
   devcouncil hook <event>     Retired lifecycle compatibility (silent no-op)
   devcouncil hook status|disable [--project-root DIR] [--client HOST]
-  devcouncil integrate HOST [--apply|--check|--dry-run] [--project-root DIR] [--devmap-bin PATH]
+  devcouncil integrate HOST [--apply|--check|--dry-run] [--retire-duplicates] [--project-root DIR] [--devmap-bin PATH]
                          [--devmap-command PATH]
                                    default --check: exits 1 if a file differs or is missing, 3 if devmap refused;
                                    --devmap-command is the absolute devmap path written into host entries
@@ -446,7 +446,9 @@ func openGate(root string) (*gate.Gate, error) {
 	// instead of recording that it has none.
 	var subsystems policy.SubsystemMap
 	if m != nil {
-		subsystems = m
+		if areas := m.Areas(); len(areas) > 0 {
+			subsystems = m
+		}
 	}
 	// The gate's Matcher stays nil: fnmatch decides every pattern question
 	// (docs/gusset-candidates.md).
@@ -475,6 +477,11 @@ func openAnnouncedGate(root string, w io.Writer, who string) (*gate.Gate, error)
 		_, _ = fmt.Fprintf(w, "%s: write gate unavailable: %v\n", who, err)
 		return nil, err
 	}
+	if m, ok := g.Subsystems.(*repomap.Map); ok && m != nil {
+		if areas := m.Areas(); len(areas) > 0 {
+			_, _ = fmt.Fprintf(w, "%s: loaded DevMap subsystem map (%d area(s))\n", who, len(areas))
+		}
+	}
 	if weak := g.Report().WeakenedFlags; len(weak) > 0 {
 		_, _ = fmt.Fprintf(w, "%s: write gate running with weakened safety flags: %s\n", who, strings.Join(weak, "; "))
 	}
@@ -493,11 +500,11 @@ func astArgs(rest []string) []string {
 var devmapBoolFlags = map[string]struct{}{
 	"--json": {}, "--verbose": {}, "-v": {},
 	"--help": {}, "-h": {}, "--version": {}, "-V": {},
-	"--no-freshness-walk": {},
+	"--no-freshness-walk": {}, "--no-daemon": {},
 }
 
 var devmapValueFlags = map[string]struct{}{
-	"--db": {}, "-d": {}, "--root": {}, "--progress": {},
+	"--db": {}, "-d": {}, "--root": {}, "--progress": {}, "--max-json-bytes": {},
 }
 
 func mapArgs(rest []string) []string {
@@ -711,6 +718,8 @@ func runIntegrate(args []string) int {
 			if !setMode(integrate.ModeDryRun) {
 				return 2
 			}
+		case "--retire-duplicates":
+			opts.RetireDuplicates = true
 		case "--write-gate":
 			// Retired, not merely unsupported. Answered by name rather than
 			// left to "unknown flag" because it appears in existing scripts
@@ -766,6 +775,10 @@ func runIntegrate(args []string) int {
 			// --remove only cuts entries by name; it writes none, so the
 			// command would be ignored, and an ignored flag reads as obeyed.
 			console.Errorln("--devmap-command names the command an apply writes; --remove writes no entry")
+			return 2
+		}
+		if opts.RetireDuplicates {
+			console.Errorln("--retire-duplicates cannot be combined with --remove")
 			return 2
 		}
 		return runIntegrateRemove(opts)

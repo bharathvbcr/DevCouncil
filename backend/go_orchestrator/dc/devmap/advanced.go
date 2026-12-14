@@ -6,14 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os/exec"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 type QueryKind string
@@ -28,9 +24,11 @@ const (
 	// source, the call edges between the hits and the tests that reach them.
 	// It walks no fixed depth, so Depth must be zero for it.
 	QueryAskEvidence QueryKind = "ask_evidence"
+	// QuerySlicePR is the host-contract capability name for `devmap slice-pr`.
+	QuerySlicePR QueryKind = "slice_pr"
 
-	// Extended DevMap query kinds exposed alongside the core 5 over the same
-	// warm MCP transport and versioned host contract.
+	// Extended DevMap query kinds routed through Client.Advanced and the warm
+	// MCP session (with bounded CLI fallback).
 	QueryBlast     QueryKind = "blast"
 	QuerySuspects  QueryKind = "suspects"
 	QuerySkeleton  QueryKind = "skeleton"
@@ -43,6 +41,12 @@ const (
 
 	maxPreviewContentBytes = 512 << 10
 	maxCypherLimit         = 500
+	maxDocDriftTargets     = 64
+
+	// QueryDiagnostics returns the unified, diff-scoped structural diagnostics
+	// envelope (`devmap diagnostics`) over a single index generation. It takes
+	// no traversal depth, so Depth must be zero for it.
+	QueryDiagnostics QueryKind = "diagnostics"
 )
 
 // AdvancedQuery is the bounded, typed DevMap graph API exposed to embedding
@@ -57,16 +61,14 @@ type AdvancedQuery struct {
 	Budget        int
 	MinConfidence float64
 	MinRung       string
-
-	// Extended query parameters:
-	Since   string
-	At      string
-	File    string
-	Content string
-	Route   string
-	Filter  string
-	Exact   bool
-	Limit   int
+	Since         string
+	At            string
+	File          string
+	Content       string
+	Route         string
+	Filter        string
+	Exact         bool
+	Limit         int
 }
 
 // AdvancedResult preserves the producer's complete JSON envelope and pairs it
@@ -89,15 +91,18 @@ func isExtendedQueryKind(kind QueryKind) bool {
 	}
 }
 
-func validateSafeToken(name, value string, allowDash bool) error {
+func validateSafeToken(name, value string, allowLeadingDash bool) error {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
 		return nil
 	}
+	if len(trimmed) > 4096 {
+		return fmt.Errorf("%s must be at most 4096 bytes", name)
+	}
 	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, 0) {
 		return fmt.Errorf("%s contains invalid Unicode or NUL", name)
 	}
-	if !allowDash && strings.HasPrefix(trimmed, "-") {
+	if !allowLeadingDash && strings.HasPrefix(trimmed, "-") {
 		return fmt.Errorf("%s must not start with '-'", name)
 	}
 	return nil
@@ -108,19 +113,22 @@ func validateSafeToken(name, value string, allowDash bool) error {
 // configured default; all other bounds are complete here so every adapter can
 // classify caller errors the same way.
 func ValidateAdvancedQuery(q AdvancedQuery) error {
-	if isExtendedQueryKind(q.Kind) {
-		if q.Depth < 0 || q.Depth > 64 {
-			return fmt.Errorf("depth must be in 0..64, got %d", q.Depth)
-		}
-	} else if q.Kind == QueryAskEvidence {
+	switch {
+	case q.Kind == QueryAskEvidence || q.Kind == QueryDiagnostics:
 		// ask ranks by PageRank over the whole graph; it takes no depth, and
 		// a depth the producer would ignore is a bound the caller believes in
 		// and nothing enforces.
 		if q.Depth != 0 {
-			return fmt.Errorf("ask_evidence takes no depth, got %d", q.Depth)
+			return fmt.Errorf("%s takes no depth, got %d", q.Kind, q.Depth)
 		}
-	} else if q.Depth < 1 || q.Depth > 64 {
-		return fmt.Errorf("depth must be in 1..64, got %d", q.Depth)
+	case isExtendedQueryKind(q.Kind):
+		if q.Depth < 0 || q.Depth > 64 {
+			return fmt.Errorf("depth must be in 0..64, got %d", q.Depth)
+		}
+	default:
+		if q.Depth < 1 || q.Depth > 64 {
+			return fmt.Errorf("depth must be in 1..64, got %d", q.Depth)
+		}
 	}
 	if q.Budget < 0 || q.Budget > 1_000_000 {
 		return fmt.Errorf("budget must be zero (configured default) or in 1..1000000, got %d", q.Budget)
@@ -131,13 +139,40 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 	if q.MinRung != "" && q.MinRung != "deterministic" && q.MinRung != "high" && q.MinRung != "speculative" {
 		return fmt.Errorf("unknown min_rung %q", q.MinRung)
 	}
-	if len(q.Query) > 4096 || len(q.To) > 4096 {
-		return fmt.Errorf("query endpoints must be at most 4096 bytes")
-	}
 	if q.Limit < 0 || q.Limit > maxCypherLimit {
 		return fmt.Errorf("limit must be in 0..%d, got %d", maxCypherLimit, q.Limit)
 	}
-
+	if len(q.Query) > 4096 || len(q.To) > 4096 {
+		return fmt.Errorf("query endpoints must be at most 4096 bytes")
+	}
+	if isExtendedQueryKind(q.Kind) {
+		if err := validateSafeToken("query", q.Query, q.Kind == QueryLiterals); err != nil {
+			return err
+		}
+		if err := validateSafeToken("since", q.Since, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("at", q.At, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("file", q.File, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("route", q.Route, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("filter", q.Filter, false); err != nil {
+			return err
+		}
+		if q.Content != "" {
+			if !utf8.ValidString(q.Content) || strings.ContainsRune(q.Content, 0) {
+				return fmt.Errorf("content contains invalid Unicode or NUL")
+			}
+			if len(q.Content) > maxPreviewContentBytes {
+				return fmt.Errorf("preview content exceeds %d bytes", maxPreviewContentBytes)
+			}
+		}
+	}
 	switch q.Kind {
 	case QueryExplore:
 		if q.Query == "" {
@@ -165,14 +200,7 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 			}
 		}
 	case QueryBlast:
-		since := strings.TrimSpace(q.Since)
-		at := strings.TrimSpace(q.At)
-		if err := validateSafeToken("since", since, false); err != nil {
-			return err
-		}
-		if err := validateSafeToken("at", at, false); err != nil {
-			return err
-		}
+		since, at := strings.TrimSpace(q.Since), strings.TrimSpace(q.At)
 		if since == "" && at == "" {
 			return fmt.Errorf("blast requires since or at")
 		}
@@ -180,91 +208,178 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 			return fmt.Errorf("blast accepts either since or at, not both")
 		}
 	case QuerySuspects:
-		if err := validateSafeToken("query", q.Query, false); err != nil {
-			return err
+		if strings.TrimSpace(q.Query) == "" {
+			return fmt.Errorf("suspects requires query (symptom)")
 		}
-		if err := validateSafeToken("since", q.Since, false); err != nil {
-			return err
-		}
-		if strings.TrimSpace(q.Query) == "" || strings.TrimSpace(q.Since) == "" {
-			return fmt.Errorf("suspects requires query (symptom) and since")
+		if strings.TrimSpace(q.Since) == "" {
+			return fmt.Errorf("suspects requires since")
 		}
 	case QuerySkeleton:
 		file := strings.TrimSpace(q.File)
 		if file == "" {
 			file = strings.TrimSpace(q.Query)
 		}
-		if err := validateSafeToken("file", file, false); err != nil {
-			return err
-		}
 		if file == "" {
 			return fmt.Errorf("skeleton requires file (or query)")
 		}
 	case QueryLiterals:
-		if err := validateSafeToken("query", q.Query, true); err != nil {
-			return err
-		}
 		if strings.TrimSpace(q.Query) == "" {
 			return fmt.Errorf("literals requires query")
 		}
 	case QueryDocDrift:
-		if len(q.Targets) > 64 {
-			return fmt.Errorf("doc_drift accepts at most 64 targets, got %d", len(q.Targets))
+		if len(q.Targets) > maxDocDriftTargets {
+			return fmt.Errorf("doc_drift accepts at most %d targets, got %d", maxDocDriftTargets, len(q.Targets))
 		}
 		for _, target := range q.Targets {
 			if err := validateSafeToken("targets", target, false); err != nil {
 				return err
 			}
-			if len(target) > 4096 {
-				return fmt.Errorf("doc_drift targets must be at most 4096 bytes each")
-			}
 		}
 	case QueryRoutes:
-		filter := strings.TrimSpace(q.Filter)
-		if filter == "" {
-			filter = strings.TrimSpace(q.Query)
-		}
-		if err := validateSafeToken("filter", filter, false); err != nil {
-			return err
-		}
+		// Optional filter (or query) and budget.
 	case QueryAPIImpact:
 		route := strings.TrimSpace(q.Route)
 		if route == "" {
 			route = strings.TrimSpace(q.Query)
 		}
-		if err := validateSafeToken("route", route, false); err != nil {
-			return err
-		}
 		if route == "" {
 			return fmt.Errorf("api_impact requires route (or query)")
 		}
 	case QueryCypher:
-		if err := validateSafeToken("query", q.Query, false); err != nil {
-			return err
-		}
 		if strings.TrimSpace(q.Query) == "" {
 			return fmt.Errorf("cypher requires query")
 		}
 	case QueryPreview:
-		if err := validateSafeToken("file", q.File, false); err != nil {
-			return err
-		}
 		if strings.TrimSpace(q.File) == "" {
 			return fmt.Errorf("preview requires file")
 		}
 		if q.Content == "" {
 			return fmt.Errorf("preview requires content")
 		}
-		if !utf8.ValidString(q.Content) || strings.ContainsRune(q.Content, 0) {
-			return fmt.Errorf("content contains invalid Unicode or NUL")
+	case QueryDiagnostics:
+		if len(q.Targets) > 256 {
+			return fmt.Errorf("diagnostics accepts at most 256 path targets, got %d", len(q.Targets))
 		}
-		if len(q.Content) > maxPreviewContentBytes {
-			return fmt.Errorf("preview content exceeds %d bytes", maxPreviewContentBytes)
+		for _, target := range q.Targets {
+			if target == "" || len(target) > 4096 {
+				return fmt.Errorf("diagnostics targets must be 1..4096 bytes each")
+			}
 		}
 	default:
 		return fmt.Errorf("unsupported advanced query %q", q.Kind)
 	}
 	return nil
+}
+
+func advancedCLIArgs(q AdvancedQuery, budget int) (args []string, stdin []byte) {
+	switch q.Kind {
+	case QueryExplore:
+		return []string{"explore", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth),
+			"--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--", q.Query}, nil
+	case QueryImpact:
+		args = []string{"impact", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
+		if q.MinRung != "" {
+			args = append(args, "--min-rung", q.MinRung)
+		}
+		return append(args, "--", q.Query), nil
+	case QueryTrace:
+		args = []string{"trace", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
+		if q.MinRung != "" {
+			args = append(args, "--min-rung", q.MinRung)
+		}
+		return append(args, "--", q.Query, q.To), nil
+	case QueryAffected:
+		args = []string{"affected", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth),
+			"--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--"}
+		return append(args, q.Targets...), nil
+	case QueryAskEvidence:
+		args = []string{"ask", "--evidence", "--budget", strconv.Itoa(budget)}
+		// MinConfidence zero means the producer's default (the deterministic
+		// rung), not "every speculative edge": an unset float is not a choice.
+		if q.MinConfidence > 0 {
+			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
+		}
+		return append(args, "--", q.Query), nil
+	case QueryDiagnostics:
+		args = []string{"diagnostics", "--budget", strconv.Itoa(budget)}
+		for _, target := range q.Targets {
+			args = append(args, "--path", target)
+		}
+		return args, nil
+	case QueryBlast:
+		args = []string{"blast"}
+		if since := strings.TrimSpace(q.Since); since != "" {
+			args = append(args, "--since", since)
+		}
+		if at := strings.TrimSpace(q.At); at != "" {
+			args = append(args, "--at", at)
+		}
+		if q.Depth > 0 {
+			args = append(args, "--depth", strconv.Itoa(q.Depth))
+		}
+		return args, nil
+	case QuerySuspects:
+		args = []string{"suspects", "--since", strings.TrimSpace(q.Since)}
+		if q.Depth > 0 {
+			args = append(args, "--depth", strconv.Itoa(q.Depth))
+		}
+		return append(args, "--", strings.TrimSpace(q.Query)), nil
+	case QuerySkeleton:
+		file := strings.TrimSpace(q.File)
+		if file == "" {
+			file = strings.TrimSpace(q.Query)
+		}
+		return []string{"skeleton", "--budget", strconv.Itoa(budget), "--", file}, nil
+	case QueryLiterals:
+		args = []string{"literals"}
+		if q.Exact {
+			args = append(args, "--exact")
+		}
+		return append(args, "--budget", strconv.Itoa(budget), "--", strings.TrimSpace(q.Query)), nil
+	case QueryDocDrift:
+		args = []string{"doc-drift", "--budget", strconv.Itoa(budget)}
+		var cleanTargets []string
+		for _, target := range q.Targets {
+			if tok := strings.TrimSpace(target); tok != "" {
+				cleanTargets = append(cleanTargets, tok)
+			}
+		}
+		if len(cleanTargets) > 0 {
+			args = append(args, "--")
+			args = append(args, cleanTargets...)
+		}
+		return args, nil
+	case QueryRoutes:
+		args = []string{"routes", "--budget", strconv.Itoa(budget)}
+		filter := strings.TrimSpace(q.Filter)
+		if filter == "" {
+			filter = strings.TrimSpace(q.Query)
+		}
+		if filter != "" {
+			args = append(args, "--filter", filter)
+		}
+		return args, nil
+	case QueryAPIImpact:
+		route := strings.TrimSpace(q.Route)
+		if route == "" {
+			route = strings.TrimSpace(q.Query)
+		}
+		return []string{"api-impact", "--", route}, nil
+	case QueryCypher:
+		args = []string{"cypher"}
+		if q.Limit > 0 {
+			args = append(args, "--limit", strconv.Itoa(q.Limit))
+		}
+		return append(args, "--", strings.TrimSpace(q.Query)), nil
+	case QueryPreview:
+		args = []string{"preview", "--file", strings.TrimSpace(q.File), "--content", "-", "--budget", strconv.Itoa(budget)}
+		if q.MinConfidence > 0 {
+			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
+		}
+		return args, []byte(q.Content)
+	default:
+		return nil, nil
+	}
 }
 
 func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult, error) {
@@ -300,7 +415,7 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 	}
 
 	// CLI fallback for non-warm clients (or binaries without MCP support).
-	args, stdinContent := buildAdvancedCLIArgs(q, budget)
+	args, stdin := advancedCLIArgs(q, budget)
 
 	statusCtx := withCLIStatus(ctx)
 	before, err := c.Status(statusCtx)
@@ -312,12 +427,7 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 	}
 
 	var data json.RawMessage
-	if q.Kind == QueryPreview {
-		data, err = c.runCLIWithStdin(ctx, timeout, stdinContent, args...)
-	} else {
-		_, err = c.decode(ctx, &data, c.Timeout, args...)
-	}
-	if err != nil {
+	if _, err := c.decodeWithStdin(ctx, &data, c.Timeout, stdin, args...); err != nil {
 		return AdvancedResult{}, err
 	}
 	if err := validateAdvancedEnvelope(q.Kind, data); err != nil {
@@ -335,165 +445,6 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 			q.Kind, before.DBPath, before.GenerationID, status.DBPath, status.GenerationID)
 	}
 	return AdvancedResult{Data: data, Index: status}, nil
-}
-
-func buildAdvancedCLIArgs(q AdvancedQuery, budget int) (args []string, stdinContent string) {
-	switch q.Kind {
-	case QueryExplore:
-		return []string{
-			"explore", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth),
-			"--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--", q.Query,
-		}, ""
-	case QueryImpact:
-		out := []string{"impact", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
-		if q.MinRung != "" {
-			out = append(out, "--min-rung", q.MinRung)
-		}
-		return append(out, "--", q.Query), ""
-	case QueryTrace:
-		out := []string{"trace", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
-		if q.MinRung != "" {
-			out = append(out, "--min-rung", q.MinRung)
-		}
-		return append(out, "--", q.Query, q.To), ""
-	case QueryAffected:
-		out := []string{
-			"affected", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth),
-			"--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--",
-		}
-		return append(out, q.Targets...), ""
-	case QueryAskEvidence:
-		out := []string{"ask", "--evidence", "--budget", strconv.Itoa(budget)}
-		if q.MinConfidence > 0 {
-			out = append(out, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
-		}
-		return append(out, "--", q.Query), ""
-	case QueryBlast:
-		out := []string{"blast"}
-		if since := strings.TrimSpace(q.Since); since != "" {
-			out = append(out, "--since", since)
-		}
-		if at := strings.TrimSpace(q.At); at != "" {
-			out = append(out, "--at", at)
-		}
-		if q.Depth > 0 {
-			out = append(out, "--depth", strconv.Itoa(q.Depth))
-		}
-		return out, ""
-	case QuerySuspects:
-		out := []string{"suspects", "--since", strings.TrimSpace(q.Since)}
-		if q.Depth > 0 {
-			out = append(out, "--depth", strconv.Itoa(q.Depth))
-		}
-		return append(out, strings.TrimSpace(q.Query)), ""
-	case QuerySkeleton:
-		file := strings.TrimSpace(q.File)
-		if file == "" {
-			file = strings.TrimSpace(q.Query)
-		}
-		return []string{"skeleton", "--budget", strconv.Itoa(budget), file}, ""
-	case QueryLiterals:
-		out := []string{"literals"}
-		if q.Exact {
-			out = append(out, "--exact")
-		}
-		return append(out, "--budget", strconv.Itoa(budget), "--", strings.TrimSpace(q.Query)), ""
-	case QueryDocDrift:
-		out := []string{"doc-drift", "--budget", strconv.Itoa(budget)}
-		return append(out, q.Targets...), ""
-	case QueryRoutes:
-		filter := strings.TrimSpace(q.Filter)
-		if filter == "" {
-			filter = strings.TrimSpace(q.Query)
-		}
-		out := []string{"routes"}
-		if filter != "" {
-			out = append(out, "--filter", filter)
-		}
-		return out, ""
-	case QueryAPIImpact:
-		route := strings.TrimSpace(q.Route)
-		if route == "" {
-			route = strings.TrimSpace(q.Query)
-		}
-		return []string{"api-impact", route}, ""
-	case QueryCypher:
-		out := []string{"cypher"}
-		if q.Limit > 0 {
-			out = append(out, "--limit", strconv.Itoa(q.Limit))
-		}
-		return append(out, strings.TrimSpace(q.Query)), ""
-	case QueryPreview:
-		out := []string{"preview", "--file", strings.TrimSpace(q.File), "--content", "-", "--budget", strconv.Itoa(budget)}
-		if q.MinConfidence > 0 {
-			out = append(out, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'f', -1, 64))
-		}
-		return out, q.Content
-	default:
-		return nil, ""
-	}
-}
-
-func (c *Client) runCLIWithStdin(ctx context.Context, timeout time.Duration, stdinContent string, args ...string) (json.RawMessage, error) {
-	if c.Binary == "" {
-		return nil, fmt.Errorf("no devmap binary configured")
-	}
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	fullArgs := append([]string{"--json"}, args...)
-	// #nosec G204 -- c.Binary is the operator-configured devmap binary; args are validated above.
-	cmd := exec.CommandContext(runCtx, c.Binary, fullArgs...)
-	proc.ConfigureGroup(cmd)
-	cmd.Dir = c.Root
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Stdin = strings.NewReader(stdinContent)
-	outLimit := c.maxOutput
-	if outLimit <= 0 {
-		outLimit = defaultMaxOutput
-	}
-	errLimit := c.maxStderr
-	if errLimit <= 0 {
-		errLimit = defaultMaxStderr
-	}
-	stdout := &proc.CappedBuffer{Limit: outLimit}
-	stderr := &proc.CappedBuffer{Limit: errLimit}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	var returned atomic.Bool
-	runErr, timedOut := proc.RunBoundedWithCleanup(runCtx, func() error {
-		defer returned.Store(true)
-		return cmd.Run()
-	})
-	if timedOut {
-		if returned.Load() {
-			return nil, fmt.Errorf("devmap %s was cancelled or passed its %s deadline; the child was stopped and reaped: %w",
-				args[0], timeout, runCtx.Err())
-		}
-		return nil, fmt.Errorf("devmap %s did not return within %s and its child was not reaped within the cleanup wait (the process could not be started or reaped): %w",
-			args[0], timeout, runCtx.Err())
-	}
-	if runErr != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = strings.TrimSpace(stdout.String())
-		}
-		if detail != "" {
-			return nil, fmt.Errorf("devmap %s failed: %w: %s", args[0], runErr, detail)
-		}
-		return nil, fmt.Errorf("devmap %s failed: %w", args[0], runErr)
-	}
-	if stdout.Overflowed() {
-		return nil, fmt.Errorf("devmap %s failed: %w", args[0], errCapped)
-	}
-	raw := bytes.TrimSpace(stdout.Bytes())
-	if !json.Valid(raw) {
-		return nil, fmt.Errorf("devmap %s returned invalid JSON", args[0])
-	}
-	return json.RawMessage(append([]byte(nil), raw...)), nil
 }
 
 // ValidateAdvancedResult checks an interchangeable adapter's success value at
@@ -557,6 +508,24 @@ func validateAdvancedEnvelope(kind QueryKind, data json.RawMessage) error {
 		if err := validateCountedEnvelope(kind, "blast_radius.layers", blast["layers"]); err != nil {
 			return err
 		}
+	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		// Extended kinds return structured JSON objects whose per-kind shapes
+		// vary (e.g. routes, findings, rows, symbols, found). Top-level object
+		// decoding above already verified a valid JSON object.
+		return nil
+	case QueryDiagnostics:
+		if err := validateCountedEnvelope(kind, "dead", top["dead"]); err != nil {
+			return err
+		}
+		if !rawJSONObject(top["unwired"]) || !rawJSONObject(top["graph_intel"]) || !rawJSONObject(top["clones"]) {
+			return fmt.Errorf("devmap diagnostics envelope lacks unwired, clones, or graph_intel objects")
+		}
+		var clones map[string]json.RawMessage
+		if err := json.Unmarshal(top["clones"], &clones); err != nil {
+			return fmt.Errorf("devmap diagnostics clones is malformed: %w", err)
+		}
+		return validateCountedEnvelope(kind, "clones.groups", clones["groups"])
 	default:
 		return fmt.Errorf("unsupported advanced query %q", kind)
 	}
@@ -670,6 +639,14 @@ func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if strings.TrimSpace(status.DBPath) == "" || status.GenerationID <= 0 {
 		return fmt.Errorf("devmap status lacks a concrete snapshot identity (db_path=%q generation_id=%d)",
 			status.DBPath, status.GenerationID)
+	}
+	if isExtendedQueryKind(kind) {
+		if raw, exists := status.Capabilities[string(kind)]; exists {
+			if available, ok := raw.(bool); !ok || !available {
+				return fmt.Errorf("devmap did not advertise capability %q; this operation is unavailable", kind)
+			}
+		}
+		return nil
 	}
 	available, ok := status.Capabilities[string(kind)].(bool)
 	if !ok || !available {

@@ -18,6 +18,7 @@ var ContentBearingKeys = []string{
 	"signature",
 	"value",
 	"receiver",
+	"was",
 }
 
 // IsResolutionSource reports whether value is a DevMap ResolutionSource
