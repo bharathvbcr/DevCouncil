@@ -3,14 +3,18 @@ use std::collections::HashSet;
 use devmap_query::Request;
 
 use crate::cli::Cli;
-use crate::output::{emit_blast_radius, emit_edges, open_for_read};
+use crate::daemon_client::{try_query, DaemonQueryOutcome};
+use crate::output::{emit_blast_radius, emit_daemon_answer, emit_edges, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "Impact")]
 pub(crate) struct Args {
+    /// File path or symbol to compute inbound impact for.
     pub(crate) target: String,
+    /// Maximum token budget for the response.
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Maximum traversal depth for inbound callers.
     #[arg(long, default_value_t = 3)]
     pub(crate) depth: usize,
     /// Keep only edges at or above a named rung on the resolution ladder:
@@ -156,6 +160,42 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             "--no-tests filters the text answer; with --json, filter the edges on \
              their source_file and source_symbol instead, so the counts stay the engine's"
         );
+    }
+    if !*no_tests {
+        match try_query(
+            cli,
+            serde_json::json!({
+                "version": devmap_serve::PROTOCOL_VERSION,
+                "cmd": "impact",
+                "target": target,
+                "budget": *budget,
+                "depth": *depth,
+                "min_rung": min_rung,
+                "layers": *layers,
+            }),
+        ) {
+            DaemonQueryOutcome::Answered(value) => {
+                if cli.json {
+                    emit_daemon_answer(cli, &cli.db(), value)?;
+                    return Ok(());
+                }
+                if *layers {
+                    if let Ok(resp) = serde_json::from_value::<devmap_query::LayeredImpact>(value) {
+                        emit_edges(&resp.edges, cli.verbose);
+                        emit_blast_radius(&resp.blast_radius, cli.verbose);
+                        return Ok(());
+                    }
+                } else if let Ok(resp) = serde_json::from_value::<
+                    devmap_query::Response<devmap_resolve::ResolvedEdge>,
+                >(value)
+                {
+                    emit_edges(&resp, cli.verbose);
+                    return Ok(());
+                }
+            }
+            DaemonQueryOutcome::Rejected(err) => return Err(err),
+            DaemonQueryOutcome::Fallback => {}
+        }
     }
     let store = open_for_read(cli)?;
     let engine = store.engine();
