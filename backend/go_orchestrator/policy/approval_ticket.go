@@ -369,7 +369,9 @@ func (v *TicketVerifier) VerifyTicket(ticket *ApprovalTicket) error {
 // VerifyAndConsumeForCommand verifies the ticket, confirms the remote PR
 // mutation command matches an item pinned in the signed plan (including
 // repository, PR number, action, merge method, branch deletion and head_oid),
-// and atomically consumes the single-use nonce.
+// and atomically consumes the single-use nonce. The command must be exactly
+// one simple gh invocation (see requireSimpleGhInvocation); anything else is
+// rejected before the nonce is touched.
 //
 // checkoutRepo is the repository ([HOST/]OWNER/REPO) gh resolves for a
 // command that names none itself: the checkout's resolved repository. The
@@ -377,6 +379,9 @@ func (v *TicketVerifier) VerifyTicket(ticket *ApprovalTicket) error {
 // takes precedence; when neither is known the command is rejected.
 func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, command string, headOIDHint string, checkoutRepo string) error {
 	if err := v.VerifyTicket(ticket); err != nil {
+		return err
+	}
+	if err := requireSimpleGhInvocation(command); err != nil {
 		return err
 	}
 	mut, ok := ParseRemotePrMutation(command)
@@ -391,9 +396,6 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 	}
 	if mut.Number == 0 {
 		return errors.New("remote PR mutation command does not name a concrete PR number")
-	}
-	if strings.Contains(command, "GH_REPO") || strings.Contains(command, "GH_HOST") {
-		return errors.New("remote PR mutation command overrides the gh repository or host through the environment")
 	}
 	wantRepo, ok := normalizeRepoRef(ticket.Repo)
 	if !ok {
@@ -457,4 +459,51 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 	}
 
 	return v.ledger.Consume(ticket.Nonce, ticket.TicketID, ticket.PlanDigest, v.nowFn())
+}
+
+// requireSimpleGhInvocation rejects a command that is not exactly one simple
+// gh invocation: one command with gh as its first word, no assignment words,
+// env or wrapper prefix, cd/pushd, grouping, redirection, comment or shell
+// expansion. Anything else around the gh call can change which repository,
+// host or pull request it acts on (`GH_REPO=…`, `cd elsewhere &&`, `gh repo
+// set-default …;`) or run a second mutation the ticket never covered, and the
+// verifier reads only the gh words.
+func requireSimpleGhInvocation(command string) error {
+	segments := commandSegments(command)
+	if len(segments) != 1 {
+		return errors.New("remote PR mutation command must be a single gh invocation, not a command list or pipeline")
+	}
+	runes := []rune(segments[0])
+	quote := rune(0)
+	for i := 0; i < len(runes); {
+		if next, nq, handled := shellQuoteStep(runes, i, quote); handled {
+			quote, i = nq, next
+			continue
+		}
+		switch r := runes[i]; {
+		case r == '$' || r == '`':
+			return errors.New("remote PR mutation command must not contain a shell expansion or command substitution")
+		case quote == 0 && strings.ContainsRune("*?[", r):
+			return errors.New("remote PR mutation command must not contain a shell glob")
+		case quote == 0 && strings.ContainsRune("()<>", r):
+			return errors.New("remote PR mutation command must be a single simple gh invocation without grouping or redirection")
+		}
+		i++
+	}
+	words := shellWords(segments[0])
+	if len(words) == 0 || strings.ContainsAny(words[0].text[:1], "({") || !isGhBinary(words[0].text) {
+		return errors.New("remote PR mutation command must start with gh itself, with no environment assignment, wrapper or directory change before it")
+	}
+	for _, w := range words {
+		// The scan above refused every other expansion, so a word still
+		// marked as expanding holds unquoted braces: literal for gh's
+		// {owner}/{repo} placeholders, brace expansion with ',' or '..'.
+		if w.ansiC || (w.expands && (strings.Contains(w.text, ",") || strings.Contains(w.text, ".."))) {
+			return fmt.Errorf("remote PR mutation command word %q is expanded by the shell", w.text)
+		}
+		if !w.quotedHead && strings.HasPrefix(w.text, "#") {
+			return errors.New("remote PR mutation command must not contain a shell comment")
+		}
+	}
+	return nil
 }

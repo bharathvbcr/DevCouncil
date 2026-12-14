@@ -455,3 +455,50 @@ func TestCommandGateFindsTheGhPrVerbAfterFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestApprovalTicketRequiresOneSimpleGhInvocation(t *testing.T) {
+	oid := "0123456789abcdef0123456789abcdef01234567"
+	items := []BulkPlanItem{
+		{Number: 42, Action: "close", HeadOID: oid},
+		{Number: 43, Action: "close", HeadOID: oid},
+	}
+	rejected := []string{
+		`export GH_RE""PO=other/repo; gh pr close 42`,
+		`export GH_RE""PO=other/repo
+gh pr close 42`,
+		`GH_RE""PO=other/repo gh pr close 42`,
+		`GH_REP\O=other/repo gh pr close 42`,
+		"cd /x && gh pr close 42",
+		"pushd /x; gh pr close 42",
+		"gh repo set-default other/repo; gh pr close 42",
+		"env gh pr close 42",
+		"command gh pr close 42",
+		"eval gh pr close 42",
+		"(gh pr close 42)",
+		"{ gh pr close 42; }",
+		"gh pr close 42 && gh pr close 43",
+		"gh pr close 42; gh pr merge 43 --squash",
+		"gh pr close 42 | cat",
+		"gh pr close $(echo 42)",
+		"gh pr close `echo 42`",
+		"gh pr close 42 #",
+		"gh pr close #42",
+		"$GH pr close 42",
+		`gh pr close "$N"`,
+		"gh pr close 4[2]",
+		"gh pr close {42,43}",
+		"gh pr close 42 <(true)",
+		"gh pr close $'42'",
+	}
+	for _, cmd := range rejected {
+		ticket, verifier := newTestTicketVerifier(t, "acme/waylode", items)
+		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, oid, "acme/waylode"); err == nil {
+			t.Errorf("VerifyAndConsumeForCommand(%q) accepted a command that is not one simple gh invocation", cmd)
+			continue
+		}
+		// The rejection did not consume the nonce.
+		if err := verifier.VerifyAndConsumeForCommand(ticket, "gh pr close 42", oid, "acme/waylode"); err != nil {
+			t.Errorf("after rejecting %q, VerifyAndConsumeForCommand(gh pr close 42) = %v, want success", cmd, err)
+		}
+	}
+}
