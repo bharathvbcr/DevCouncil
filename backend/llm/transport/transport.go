@@ -1328,6 +1328,46 @@ func NewSSEWithLimits(body io.ReadCloser, done string, firstToken, idle time.Dur
 	return NewSSE(body, done)
 }
 
+// WatchStall bounds silence on a streaming body that is not SSE, such as a
+// binary event stream, with the same watchdog and limits NewSSEWithLimits
+// uses. Every byte read counts as output, since such framing has no
+// heartbeat. When a limit expires the body is closed and reads report
+// *ErrStalled. Close stops the watchdog and releases the body once. A
+// non-positive limit or a nil body returns body unchanged, and a nil clock
+// means real time.
+func WatchStall(body io.ReadCloser, firstToken, idle time.Duration, clock StallClock) io.ReadCloser {
+	if firstToken <= 0 || idle <= 0 || body == nil {
+		return body
+	}
+	shared := &closeOnceBody{ReadCloser: body}
+	return &stallWatchedBody{body: shared, watchdog: newStallWatchdog(shared, firstToken, idle, clock)}
+}
+
+// stallWatchedBody is the reader WatchStall returns.
+type stallWatchedBody struct {
+	body     *closeOnceBody
+	watchdog *stallWatchdog
+}
+
+func (b *stallWatchedBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if n > 0 {
+		b.watchdog.progress()
+	}
+	if err != nil {
+		if stalled := b.watchdog.stalled(); stalled != nil {
+			// The body was closed under the read; report why.
+			return n, stalled
+		}
+	}
+	return n, err
+}
+
+func (b *stallWatchedBody) Close() error {
+	b.watchdog.stop()
+	return b.body.Close()
+}
+
 // closeOnceBody closes the wrapped body at most once, however many owners
 // call Close, and reports the first Close's error to every caller.
 type closeOnceBody struct {

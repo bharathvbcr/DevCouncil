@@ -247,6 +247,9 @@ type Adapter struct {
 	cfg         Config
 	client      *transport.Client
 	now         func() time.Time
+	// stallClock drives the stream's stall watchdog; nil is real time. Only
+	// tests set it.
+	stallClock transport.StallClock
 }
 
 // New constructs a Bedrock Runtime adapter for region.
@@ -356,8 +359,13 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		return nil, err
 	}
 
+	// Response headers stop the transport's header timer, and the client has
+	// no overall timeout, so bound silence in the body with the hosted stall
+	// limits the SSE providers use.
+	idle := transport.DefaultHostedStallTimeout
+	body := transport.WatchStall(resp.Body, transport.FirstTokenBudget(idle), idle, a.stallClock)
 	return &eventStream{
-		body:             resp.Body,
+		body:             body,
 		model:            req.Model,
 		maxTokensApplied: maxTokens,
 		toolCalls:        map[int]*pendingToolCall{},

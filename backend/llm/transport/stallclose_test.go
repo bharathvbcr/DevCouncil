@@ -1,6 +1,7 @@
 package transport_test
 
 import (
+	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -34,5 +35,23 @@ func TestAStalledStreamReleasesItsBodyOnce(t *testing.T) {
 	_ = sse.Close()
 	if n := body.closes.Load(); n != 1 {
 		t.Fatalf("the body was closed %d times after a stall and Close, want exactly 1", n)
+	}
+}
+
+// TestWatchStallAbandonsASilentBodyAndReleasesItOnce. A non-SSE stream gets
+// the same watchdog: silence past the limit ends the read with ErrStalled, and
+// the watchdog's close plus the caller's Close release the body once.
+func TestWatchStallAbandonsASilentBodyAndReleasesItOnce(t *testing.T) {
+	body := &silentBody{}
+	clock := transporttest.NewClock()
+	watched := transport.WatchStall(body, time.Second, time.Second, clock)
+	clock.Advance(2 * time.Second)
+	var stalled *transport.ErrStalled
+	if _, err := watched.Read(make([]byte, 8)); !errors.As(err, &stalled) || !stalled.BeforeFirstToken {
+		t.Fatalf("Read error = %v, want a first-token *ErrStalled", err)
+	}
+	_ = watched.Close()
+	if n := body.closes.Load(); n != 1 {
+		t.Fatalf("the body was closed %d times, want exactly 1", n)
 	}
 }
