@@ -19,7 +19,9 @@
 //! notice is reported rather than silently claiming clean.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(any(target_os = "linux", windows))]
+use std::time::Instant;
+use std::time::{Duration, SystemTime};
 
 /// Total wall-clock budget for process table inspection.
 const PROCESS_INSPECT_BUDGET: Duration = Duration::from_secs(4);
@@ -58,7 +60,9 @@ pub(crate) struct BinaryRef {
 pub(crate) enum ExePathReading {
     /// Executable path as reported by the OS.
     Path(PathBuf),
-    /// Linux `/proc/<pid>/exe` ended with `" (deleted)"`.
+    /// Linux `/proc/<pid>/exe` ended with `" (deleted)"`. Only the Linux
+    /// reader (and the unit tests) can observe a deleted inode by path.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     DeletedInode(PathBuf),
     /// OS permissions or sandboxing blocked reading the executable path.
     Unavailable(String),
