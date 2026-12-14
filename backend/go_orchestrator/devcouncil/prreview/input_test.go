@@ -158,3 +158,15 @@ func TestRunnerRequiresExplicitFindingsArray(t *testing.T) {
 		t.Fatalf("explicit empty findings array must count as a completed review: %v", err)
 	}
 }
+
+func TestSliceContextKeepsDirectivesAndAttributes(t *testing.T) {
+	diff := "diff --git a/pkg/os.go b/pkg/os.go\n--- a/pkg/os.go\n+++ b/pkg/os.go\n@@ -1,1 +1,3 @@\n+//go:build linux\n+//go:linkname now runtime.nanotime\n package pkg\n" +
+		"diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n+#[cfg(test)]\n mod tests;\n" +
+		"diff --git a/c/a.c b/c/a.c\n--- a/c/a.c\n+++ b/c/a.c\n@@ -1,1 +1,2 @@\n+#include <stdlib.h>\n int x;\n"
+	sliced := SliceContext(diff, nil, SliceOptions{})
+	for _, want := range []string{"+//go:build linux", "+//go:linkname now runtime.nanotime", "+#[cfg(test)]", "+#include <stdlib.h>"} {
+		if !strings.Contains(sliced.PromptText, want+"\n") {
+			t.Fatalf("expected %q verbatim in reviewer input, got:\n%s", want, sliced.PromptText)
+		}
+	}
+}

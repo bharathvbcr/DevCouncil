@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
 
 // DefaultMaxSliceBytes bounds the sliced prompt context emitted to reviewer
@@ -61,7 +60,7 @@ type SlicedContext struct {
 
 // SliceContext builds a compact review prompt containing only changed hunks
 // (narrowed to IncrementalDiff on PR re-pushes) and impacted DevMap call-graph
-// symbols, stripping comments and extraneous unchanged lines.
+// symbols, trimming extraneous unchanged lines.
 func SliceContext(fullDiff string, blast *devmap.Blast, opts SliceOptions) SlicedContext {
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
@@ -159,7 +158,9 @@ func SliceContext(fullDiff string, blast *devmap.Blast, opts SliceOptions) Slice
 		}
 	}
 
-	promptText := verify.StripComments(b.String())
+	// Hunk lines are sent verbatim: comment stripping erased build
+	// constraints, compiler directives and attributes that change semantics.
+	promptText := b.String()
 	if len(promptText) > maxBytes {
 		promptText = promptText[:maxBytes]
 	}
