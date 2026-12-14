@@ -46,8 +46,9 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// range. v33 added two more, each keyed by `generation_id` as its primary key:
 /// the persisted edge snapshot and the status summary. v36 (#295) added the four
 /// normalized architecture tables, each with `generation_id` leading its
-/// primary key.
-const PRUNED_PER_GENERATION: [&str; 8] = [
+/// primary key. v39 (#353) added the three package-boundary tables, again with
+/// `generation_id` leading each primary key.
+const PRUNED_PER_GENERATION: [&str; 11] = [
     "generation_coverage_gaps",
     "generation_dead_symbols",
     "generation_edge_snapshots",
@@ -56,6 +57,9 @@ const PRUNED_PER_GENERATION: [&str; 8] = [
     "generation_subsystems",
     "generation_file_subsystems",
     "generation_subsystem_edges",
+    "generation_package_deps",
+    "generation_package_members",
+    "generation_packages",
 ];
 
 /// What a generation *reads*, through the compatibility views and the
