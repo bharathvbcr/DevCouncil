@@ -46,6 +46,10 @@ impl Resolver {
                 .then_with(|| left.dir.cmp(&right.dir))
         });
         self.composer_manifests.replace(composer_manifests);
+        let mut contracts = manifests.contracts.clone();
+        contracts.sort();
+        contracts.dedup();
+        self.contracts.replace(contracts);
         let mut projects = manifests.ts_projects.clone();
         // Deepest first, whatever order arrived: the nearest config governs.
         projects.sort_by(|left, right| {

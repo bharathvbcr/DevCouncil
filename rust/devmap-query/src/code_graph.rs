@@ -263,6 +263,21 @@ pub(crate) fn confidence_label(value: f32) -> &'static str {
     }
 }
 
+fn contract_language(rel_path: &str) -> &'static str {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".json") {
+        "json"
+    } else if lower.ends_with(".md") {
+        "markdown"
+    } else if lower.ends_with(".proto") {
+        "proto"
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        "yaml"
+    } else {
+        "contract"
+    }
+}
+
 /// Bucket label for a file, shared with `repo_map.json`'s `files[].area`.
 /// A symbol's identity relative to its own file: `MyClass.execute`.
 ///
@@ -420,7 +435,11 @@ pub(crate) fn compute_store_file_flags(
                 }
                 continue;
             }
-            if dst_file.starts_with("module:") {
+            // A synthetic `contract:<path>` boundary node is not a file a
+            // production importer depends on; its member files carry the wiring.
+            if dst_file.starts_with("module:")
+                || dst_file.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+            {
                 continue;
             }
             depended_on_by_production.insert(dst_file.to_string());
@@ -467,6 +486,10 @@ struct GraphProvenance {
     /// cannot find them by kind, because a symbol of kind Route or Endpoint is
     /// labelled `route` too.
     route_nodes: usize,
+    /// Synthetic contract boundary nodes (`contract:<repo-relative-path>`)
+    /// written from resolved contract edges. Like `route_nodes`, they are not
+    /// symbols in the index.
+    contract_nodes: usize,
     /// The part of `duplicate_node_ids_dropped` that was route ids, for the same
     /// comparison: only a dropped symbol is a symbol the index holds and the
     /// artifact does not.
@@ -810,6 +833,66 @@ fn graph_core(
                 "extras": Value::Object(extras),
             }));
         }
+    }
+
+    // Synthetic structural contract boundary nodes (`contract:<repo-relative-path>`).
+    let mut contract_ids: BTreeSet<&str> = BTreeSet::new();
+    for edge in edges {
+        if edge
+            .source_file
+            .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
+            contract_ids.insert(edge.source_file.as_str());
+        }
+        if edge
+            .target_file
+            .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
+            contract_ids.insert(edge.target_file.as_str());
+        }
+    }
+    if !contract_ids.is_empty() {
+        for contract_id in contract_ids {
+            if node_index.contains_key(contract_id) {
+                continue;
+            }
+            let rel_path = contract_id
+                .strip_prefix(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                .unwrap_or(contract_id);
+            let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            let area = file_area(rel_path);
+            let community = communities.get(contract_id).copied().unwrap_or_default();
+            let language = contract_language(rel_path);
+            let kind = node_kind_label(SymbolKind::Interface);
+            let mut extras = Map::new();
+            extras.insert("contract".to_string(), Value::Bool(true));
+            extras.insert("synthetic".to_string(), Value::Bool(true));
+            extras.insert(
+                "contract_path".to_string(),
+                Value::String(rel_path.to_string()),
+            );
+            node_index.insert(contract_id.to_string(), (0, kind));
+            provenance.contract_nodes += 1;
+            nodes.push(json!({
+                "id": contract_id,
+                "kind": kind,
+                "path": rel_path,
+                "name": name,
+                "line": 0,
+                "end_line": 0,
+                "area": area,
+                "language": language,
+                "exported": true,
+                "community": community,
+                "extras": Value::Object(extras),
+            }));
+        }
+        // Keep `nodes` in sorted `id` order (pinned by artifact ordering tests).
+        nodes.sort_by(|left, right| {
+            let l = left.get("id").and_then(Value::as_str).unwrap_or("");
+            let r = right.get("id").and_then(Value::as_str).unwrap_or("");
+            l.cmp(r)
+        });
     }
 
     // (source, target, kind, confidence, resolution, resolution_source) —
@@ -1161,6 +1244,7 @@ pub fn build_code_graph_value(
                 // that this artifact and the index describe the same tree
                 // (repomap.DisagreementsWith) compares symbols with symbols.
                 "route_nodes": provenance.route_nodes,
+                "contract_nodes": provenance.contract_nodes,
                 "duplicate_route_ids_dropped": provenance.duplicate_route_ids_dropped,
                 "duplicate_edges_dropped": provenance.duplicate_edges_dropped,
                 "edge_endpoints_without_node": provenance.edge_endpoints_without_node,

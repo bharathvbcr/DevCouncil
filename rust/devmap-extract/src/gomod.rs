@@ -196,6 +196,10 @@ pub struct ProjectManifests {
     /// Every Composer manifest (`composer.json`) this pass read, with its
     /// PSR-4 and PSR-0 namespace-prefix-to-directory mappings.
     pub composer_manifests: Vec<crate::composer::ComposerManifest>,
+    /// Checked-in protocol and schema contract artifacts (`protocols/`,
+    /// `.proto`, OpenAPI, and JSON Schema files) that act as structural
+    /// cross-language boundary nodes in `devmap-resolve`.
+    pub contracts: Vec<crate::contracts::ContractArtifact>,
 }
 
 /// One `settings.gradle(.kts)`: the directory it sits in and the module
@@ -610,6 +614,7 @@ struct Found {
     gradle_modules: Vec<GradleSettings>,
     csharp_projects: Vec<crate::csproj::CSharpProjectManifest>,
     composer_manifests: Vec<crate::composer::ComposerManifest>,
+    contracts: Vec<crate::contracts::ContractArtifact>,
     ts_configs: Vec<String>,
     package_manifests: Vec<(String, crate::workspaces::PackageManifest)>,
     examined: BTreeSet<String>,
@@ -648,7 +653,9 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return;
     };
-    if !is_resolution_input_name(file_name) {
+    let is_manifest = is_resolution_input_name(file_name);
+    let maybe_contract = crate::contracts::is_potential_contract_file_name(file_name);
+    if !is_manifest && !maybe_contract {
         return;
     }
     let is_go_mod = file_name == "go.mod";
@@ -674,6 +681,28 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
         return;
     };
     let rel_str = rel_str.replace('\\', "/");
+    let is_contract = maybe_contract && crate::contracts::is_contract_artifact_path(&rel_str);
+    if !is_manifest && !is_contract {
+        return;
+    }
+    if is_contract && !is_manifest {
+        let read = read_manifest(root, &rel_str, crate::MAX_SOURCE_BYTES);
+        let mut found = crate::recover_lock(found);
+        found.examined.insert(rel_str.clone());
+        match read {
+            ManifestRead::Read(source) => {
+                let ids = crate::contracts::parse_contract_ids(&rel_str, &source);
+                found
+                    .contracts
+                    .push(crate::contracts::ContractArtifact { path: rel_str, ids });
+            }
+            ManifestRead::Absent | ManifestRead::Skipped => {}
+            ManifestRead::Refused(reason) => found
+                .refusals
+                .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+        }
+        return;
+    }
     if is_python_manifest {
         visit_python_manifest(root, &rel_str, found);
         return;
@@ -1082,6 +1111,7 @@ fn collect_project_manifests_with(
         mut gradle_modules,
         mut csharp_projects,
         mut composer_manifests,
+        mut contracts,
         mut ts_configs,
         mut package_manifests,
         mut examined,
@@ -1132,6 +1162,8 @@ fn collect_project_manifests_with(
             .then_with(|| left.path.cmp(&right.path))
     });
     composer_manifests.sort_by(|left, right| left.dir.cmp(&right.dir));
+    contracts.sort();
+    contracts.dedup();
     let ts = crate::tsconfig::build_ts_projects(root, &ts_configs);
     examined.extend(ts.examined);
     refusals.extend(
@@ -1152,6 +1184,7 @@ fn collect_project_manifests_with(
         gradle_modules,
         csharp_projects,
         composer_manifests,
+        contracts,
     })
 }
 
