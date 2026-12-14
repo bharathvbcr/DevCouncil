@@ -99,6 +99,7 @@ mod cache_archive;
 mod claude;
 mod cli;
 mod commands;
+mod daemon_client;
 mod digest_cache;
 mod filelog;
 mod hook;
@@ -107,6 +108,7 @@ mod integrate;
 mod interrupt;
 mod output;
 mod presentation;
+mod process_inspect;
 mod progress;
 mod reporter;
 mod session;
@@ -238,6 +240,22 @@ fn restore_default_sigpipe() {
 #[cfg(not(unix))]
 fn restore_default_sigpipe() {}
 
+/// Bound glibc's malloc arena count to 1 for persistent MCP servers on Linux.
+///
+/// Without this, glibc creates a separate arena per Tokio blocking worker
+/// thread and retains transient `SemanticIndex` allocations in each arena.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn bound_mcp_malloc_arenas() {
+    // SAFETY: `mallopt(M_ARENA_MAX, 1)` is a process-wide glibc tuning knob
+    // called once during MCP startup before worker threads perform queries.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn bound_mcp_malloc_arenas() {}
+
 /// Clap's generated command builder reserves nearly 1 MiB in debug builds.
 /// Both argument parsing and capability introspection use it, so both need a
 /// bounded larger stack than Windows' executable entry stack. Keep command I/O
@@ -258,66 +276,114 @@ fn on_command_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn bound_allocator_arenas() {
-    // Cap glibc per-thread malloc arenas before spawning runtime worker threads
-    // so long-lived MCP/daemon processes do not retain 1+ GiB per worker thread
-    // in fragmented arenas.
-    // SAFETY: `mallopt(M_ARENA_MAX, 2)` is a standard glibc tuning call invoked
-    // once at process startup before worker threads are created.
-    unsafe {
-        libc::mallopt(libc::M_ARENA_MAX, 2);
+/// Whether `token` names a flag on `cmd` (or the matched `subcmd`) that
+/// consumes the following argv element as its value.
+fn option_takes_value(cmd: &clap::Command, subcmd: Option<&clap::Command>, token: &str) -> bool {
+    if token.contains('=') {
+        return false;
     }
+    let check = |c: &clap::Command| {
+        c.get_arguments().any(|arg| {
+            if !arg.get_action().takes_values() {
+                return false;
+            }
+            if let Some(long) = token.strip_prefix("--") {
+                arg.get_long() == Some(long)
+            } else if let Some(short) = token.strip_prefix('-') {
+                short.len() == 1 && short.chars().next() == arg.get_short()
+            } else {
+                false
+            }
+        })
+    };
+    check(cmd) || subcmd.is_some_and(check)
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn bound_allocator_arenas() {}
+/// Detect whether raw argv (excluding argv[0]) requested `--json` as a flag,
+/// ignoring `--json` after `--` or when consumed as the value of a preceding
+/// value-taking option.
+fn raw_args_request_json(cmd: &clap::Command, args: &[String]) -> bool {
+    let mut subcmd: Option<&clap::Command> = None;
+    let mut skip_value = false;
+    for arg in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
+        }
+        if arg.starts_with('-') {
+            if option_takes_value(cmd, subcmd, arg) {
+                skip_value = true;
+            }
+            continue;
+        }
+        if let Some(found) = subcmd
+            .and_then(|current| current.find_subcommand(arg))
+            .or_else(|| {
+                if subcmd.is_none() {
+                    cmd.find_subcommand(arg)
+                } else {
+                    None
+                }
+            })
+        {
+            subcmd = Some(found);
+        }
+    }
+    false
+}
 
-fn main() -> std::process::ExitCode {
-    bound_allocator_arenas();
+fn handle_clap_error(
+    cmd: &clap::Command,
+    error: clap::Error,
+    matches: Option<&clap::ArgMatches>,
+) -> ! {
+    // `--help` and `--version` exit 0 and must keep their plain output.
+    if error.exit_code() == 0 {
+        error.exit();
+    }
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // Cursor/Codex treat exit 2 as "block the agent". A clap usage
+    // error under `devmap hook` must never surface as 2.
+    let hookish = raw_args.first().map(String::as_str) == Some("hook")
+        || matches.and_then(|m| m.subcommand_name()) == Some("hook");
+    let exit_code = if hookish { 1 } else { error.exit_code() };
+    let _ = error.print();
+    if raw_args_request_json(cmd, &raw_args) {
+        let message = error.render().to_string();
+        outln!("{}", serde_json::json!({ "error": message.trim() }));
+    }
+    std::process::exit(exit_code);
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    devmap_serve::mcp::set_build_id(env!("DEVMAP_BUILD_ID"));
     // Held to the end of `main`: a detached hook build on Windows removes its
     // coalescing lock when it finishes (see `hook::spawn_detached_with_cleanup`).
     let _owned_lock = hook::OwnedLock::from_env();
     let started = Instant::now();
     let (cli, matches) = on_command_stack(|| {
-        let matches = Cli::command().get_matches();
-        let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| {
-            // Cursor/Codex treat exit 2 as "block the agent". A clap usage
-            // error under `devmap hook` must never surface as 2.
-            let hookish = std::env::args().nth(1).as_deref() == Some("hook")
-                || matches.subcommand_name() == Some("hook");
-            if hookish {
-                let _ = error.print();
-                std::process::exit(1);
-            }
-            error.exit()
-        });
+        let cmd = Cli::command();
+        let matches = match cmd.clone().try_get_matches() {
+            Ok(matches) => matches,
+            Err(error) => handle_clap_error(&cmd, error, None),
+        };
+        let cli = Cli::from_arg_matches(&matches)
+            .unwrap_or_else(|error| handle_clap_error(&cmd, error, Some(&matches)));
         (cli, matches)
     });
     if !cli.command.serves() {
         restore_default_sigpipe();
     }
-    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
-    rt_builder.enable_all();
-    if cli.command.serves() {
-        // Bound the blocking thread pool for long-lived MCP and daemon
-        // processes to prevent per-thread allocator arena proliferation.
-        rt_builder.max_blocking_threads(4);
+    if matches!(cli.command, Commands::Mcp(ref args) if !args.print_config) {
+        bound_mcp_malloc_arenas();
     }
-    let runtime = rt_builder.build().unwrap_or_else(|error| {
-        diagnostic(format_args!(
-            "DevMap could not start async runtime: {error}"
-        ));
-        std::process::exit(1);
-    });
-    runtime.block_on(async_main(cli, matches, started))
-}
-
-async fn async_main(
-    cli: Cli,
-    matches: clap::ArgMatches,
-    started: Instant,
-) -> std::process::ExitCode {
     let progress = matches!(cli.command, Commands::Build(_))
         .then(|| ProgressReporter::new(cli.progress, cli.json, cli.verbose));
     let presentation = presentation::Session::start(&cli);
@@ -443,13 +509,13 @@ async fn async_main(
                 if let Some(session) = &presentation {
                     session.finish(false);
                 }
-                if cli.json {
+                if cli.json && !error.is::<commands::cypher::JsonRefusal>() {
                     outln!(
                         "{}",
                         serde_json::json!({ "error": render_error(&error), "diagnostic_context": context,
                             "progress_output": display.output_json() })
                     );
-                } else {
+                } else if !cli.json {
                     for line in display.output_json()["diagnostics"]["unrendered"]
                         .as_array()
                         .into_iter()
@@ -468,5 +534,43 @@ async fn async_main(
                 std::process::ExitCode::FAILURE
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn raw_args_request_json_ignores_terminator_and_option_values() {
+        let cmd = Cli::command();
+        assert!(raw_args_request_json(
+            &cmd,
+            &vec_args(&["--json", "search"])
+        ));
+        assert!(raw_args_request_json(
+            &cmd,
+            &vec_args(&["search", "--unknown", "--json"])
+        ));
+        assert!(!raw_args_request_json(
+            &cmd,
+            &vec_args(&["search", "--", "--json"])
+        ));
+        assert!(!raw_args_request_json(
+            &cmd,
+            &vec_args(&["--db", "--json", "search"])
+        ));
+        assert!(!raw_args_request_json(
+            &cmd,
+            &vec_args(&["savings", "--query", "--json"])
+        ));
+        assert!(!raw_args_request_json(
+            &cmd,
+            &vec_args(&["--db=--json", "search"])
+        ));
     }
 }

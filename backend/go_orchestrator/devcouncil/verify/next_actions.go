@@ -54,6 +54,8 @@ func actionText(g Gap, file *string) string {
 		return "Fix the gate config named in the gap (gates.mode is off, advisory or enforce), then re-verify."
 	case VerifyEnvConfigInvalid:
 		return "Write verify.env_allow in .devcouncil/config.yaml as an inline list, [NAME, NAME], then re-verify."
+	case VerificationConfigInvalid:
+		return "Fix the invalid or unknown verification.*/execution.* setting in .devcouncil/config.yaml, then re-verify."
 	case "invalid_verification_command":
 		return "Replace the unrunnable verification command with a single runnable command, then re-verify."
 	case "diff_not_exercised":
@@ -115,6 +117,12 @@ func actionText(g Gap, file *string) string {
 	case "stranded_code":
 		return "Restore the import/call that kept `" + target + "` live, or delete the " +
 			"stranded module if it is intentionally unused."
+	case "duplicate_code":
+		return "Extract shared logic or consolidate duplicated symbol bodies touching `" + target +
+			"`, or document why the parallel implementation is intentional, then re-verify."
+	case "structural_bloat":
+		return "Review structural complexity, import cycles, or churn-coupling hotspots involving `" + target +
+			"` and decompose or decouple where appropriate, then re-verify."
 	case "unsupported_verification_method":
 		criterion, method := "this acceptance criterion", "its verification method"
 		if g.AcceptanceCriterionID != nil {

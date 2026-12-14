@@ -99,18 +99,18 @@ fn v30_store_migrates_to_v31_backfills_docstrings_and_keeps_v30_reader_floor() {
         assert_eq!(none.docstring, None);
     }
 
-    // Downgrade the file to schema v30 (dropping `payload_nodes.docstring`).
+    // Downgrade the file to schema v39 (dropping `payload_nodes.docstring`).
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch(
             "ALTER TABLE payload_nodes DROP COLUMN docstring;
              UPDATE reader_compat SET min_reader_schema = 30;
-             PRAGMA user_version = 30;",
+             PRAGMA user_version = 39;",
         )
         .unwrap();
     }
 
-    // Reopening as a writer migrates v30 -> v31 and backfills docstrings.
+    // Reopening as a writer migrates v39 -> v40 and backfills docstrings.
     {
         let store = Store::open(&db).unwrap();
         let symbols = store.all_symbols().unwrap();
@@ -121,7 +121,7 @@ fn v30_store_migrates_to_v31_backfills_docstrings_and_keeps_v30_reader_floor() {
         assert_eq!(
             freshness.docstring.as_deref(),
             Some("Recomputes stale cache entries on demand."),
-            "v30 -> v31 migration must backfill payload_nodes.docstring"
+            "v39 -> v40 migration must backfill payload_nodes.docstring"
         );
         let blank = symbols
             .iter()
@@ -130,7 +130,7 @@ fn v30_store_migrates_to_v31_backfills_docstrings_and_keeps_v30_reader_floor() {
         assert_eq!(blank.docstring, None);
     }
 
-    // Verify user_version == 31 and reader_compat.min_reader_schema == 30 so
+    // Verify user_version == 40 and reader_compat.min_reader_schema == 30 so
     // v30 read-only embedders remain admitted.
     {
         let conn = Connection::open(&db).unwrap();
@@ -143,7 +143,7 @@ fn v30_store_migrates_to_v31_backfills_docstrings_and_keeps_v30_reader_floor() {
             })
             .unwrap();
         assert_eq!(user_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 31);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 40);
         assert_eq!(floor, MIN_READER_SCHEMA_VERSION);
         assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     }

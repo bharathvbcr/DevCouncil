@@ -13,6 +13,32 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v40's nullable `payload_nodes.docstring` column.
+#[allow(dead_code)]
+pub const REDUCE_V40_TO_V39: &str = "ALTER TABLE payload_nodes DROP COLUMN docstring;";
+
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
+
+/// v34's `payload_routes` table.
+#[allow(dead_code)]
+pub const REDUCE_V34_TO_V33: &str = "DROP TABLE IF EXISTS payload_routes;";
+
+/// v33's two generation-keyed precomputed tables and partial indexes.
+#[allow(dead_code)]
+pub const REDUCE_V33_TO_V32: &str = "DROP INDEX IF EXISTS idx_file_payloads_unconverted;
+     DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
+     DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
+     DROP TABLE IF EXISTS generation_edge_snapshots;
+     DROP TABLE IF EXISTS generation_status_summary;";
+
+/// v32's `ask_fts` virtual table.
+#[allow(dead_code)]
+pub const REDUCE_V32_TO_V31: &str = "DROP TABLE IF EXISTS ask_fts;";
+
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 

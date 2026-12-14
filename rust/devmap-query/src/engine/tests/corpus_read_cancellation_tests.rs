@@ -71,6 +71,13 @@ fn corrupt_extraction(root: &Path, path: &str) {
     assert!(changed > 0, "the fixture holds a payload for {path}");
 }
 
+/// Drop `ask_fts` so any store read by `ask` / `ask_evidence` fails unless
+/// cancellation stopped it before the FTS5 query ran.
+fn corrupt_ask_fts(root: &Path) {
+    let conn = rusqlite::Connection::open(root.join("devmap.sqlite")).unwrap();
+    conn.execute("DROP TABLE ask_fts", []).unwrap();
+}
+
 /// A flag that trips on its `trip_at`-th check (1-based), counting every check.
 fn cancel_at(trip_at: usize) -> (Cancel, Arc<AtomicUsize>) {
     let cancel = Cancel::new();
@@ -96,85 +103,88 @@ fn assert_cancelled(outcome: anyhow::Result<impl std::fmt::Debug>, what: &str) {
 #[test]
 fn a_cancelled_ask_stops_before_decoding_the_generation() {
     let (root, store) = fixture("ask");
-    // Since v31 persists docstrings on `payload_nodes`, an uncancelled `ask`
-    // never reads `file_payloads.extraction_json` at all — even a corrupted
-    // extraction blob does not affect it.
+    // `ask` seeds from the `ask_fts` index and never decodes the stored
+    // extraction payloads (PR #132), so a corrupted payload row does not
+    // break an uncancelled ask: it answers from the index.
     corrupt_extraction(&root, "z.py");
     let uncancelled = StoreQueryEngine::new(&store)
-        .ask("compute rows", 8_000, 0.0)
-        .expect("ask must not decode file_payloads.extraction_json");
+        .ask("compute", 8_000, 0.0)
+        .expect("ask answers from ask_fts without decoding the corrupted payload");
     assert!(
         !uncancelled.items.is_empty(),
-        "uncancelled ask should still rank symbols from payload_nodes"
+        "the uncancelled ask finds the seeded symbol: {uncancelled:?}"
     );
 
-    // The entry check passes; the caller gives up on the next one (before
-    // index build / scoring).
-    let (cancel, _checks) = cancel_at(2);
+    // Sanity: dropping `ask_fts` is what an uncancelled ask trips on, so the
+    // cancelled ask below can only pass if the FTS5 store read never ran.
+    corrupt_ask_fts(&root);
+    let error = StoreQueryEngine::new(&store)
+        .ask("compute", 8_000, 0.0)
+        .expect_err("the damaged ask_fts table is read by ask");
+    assert!(
+        error.downcast_ref::<QueryCancelled>().is_none(),
+        "an uncancelled ask must not report cancellation: {error:#}"
+    );
+
+    // The entry check passes; the caller gives up on the next one, before
+    // `ask_fts` is read, and no later check runs.
+    let (cancel, checks) = cancel_at(2);
     let outcome = StoreQueryEngine::new(&store)
         .with_cancel(cancel)
-        .ask("compute rows", 8_000, 0.0);
-    assert_cancelled(outcome, "a cancelled ask must stop before scoring");
-    std::fs::remove_dir_all(&root).ok();
-}
-
-#[test]
-fn ask_evidence_reuses_cached_semantic_index_on_same_generation() {
-    let (root, store) = fixture("ask-cache");
-    let generation = store.latest_generation_id().unwrap().unwrap();
-    assert!(
-        store
-            .cached_semantic_index::<CachedAskCorpus>(generation)
-            .is_none(),
-        "cache starts empty before first ask"
-    );
-
-    let first = StoreQueryEngine::new(&store)
-        .ask_evidence("compute rows", 8_000, 0.0)
-        .unwrap();
-    let cached_after_first = store
-        .cached_semantic_index::<CachedAskCorpus>(generation)
-        .expect("first ask_evidence must populate generation-scoped SemanticIndex cache");
-
-    let second = StoreQueryEngine::new(&store)
-        .ask_evidence("compute rows", 8_000, 0.0)
-        .unwrap();
-    let cached_after_second = store
-        .cached_semantic_index::<CachedAskCorpus>(generation)
-        .expect("cache remains populated on second call");
-
-    assert!(
-        Arc::ptr_eq(&cached_after_first.index, &cached_after_second.index),
-        "consecutive ask_evidence calls on the same generation must reuse the cached Arc<SemanticIndex>"
-    );
-    assert_eq!(first.files.len(), second.files.len());
-    assert_eq!(first.walk_incomplete, second.walk_incomplete);
-    let first_names: Vec<_> = first
-        .files
-        .iter()
-        .flat_map(|f| f.units.iter().map(|u| u.qualified_name.clone()))
-        .collect();
-    let second_names: Vec<_> = second
-        .files
-        .iter()
-        .flat_map(|f| f.units.iter().map(|u| u.qualified_name.clone()))
-        .collect();
-    assert_eq!(first_names, second_names);
+        .ask("compute", 8_000, 0.0);
+    assert_cancelled(outcome, "a cancelled ask must stop before reading ask_fts");
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
     std::fs::remove_dir_all(&root).ok();
 }
 
 #[test]
 fn ask_evidence_shares_the_check_before_the_decode() {
     let (root, store) = fixture("ask-evidence");
-    corrupt_extraction(&root, "z.py");
+    corrupt_ask_fts(&root);
     let (cancel, _checks) = cancel_at(2);
     let outcome = StoreQueryEngine::new(&store)
         .with_cancel(cancel)
         .ask_evidence("total rows", 8_000, 0.0);
     assert_cancelled(
         outcome,
-        "a cancelled ask_evidence must stop before the decode",
+        "a cancelled ask_evidence must stop before reading ask_fts",
     );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn search_semantic_reuses_cached_semantic_index_on_same_generation() {
+    let (root, store) = fixture("semantic-cache");
+    let generation = store.latest_generation_id().unwrap().unwrap();
+    assert!(
+        store
+            .cached_semantic_index::<CachedSemanticCorpus>(generation)
+            .is_none(),
+        "cache starts empty before first semantic search"
+    );
+
+    let first = StoreQueryEngine::new(&store)
+        .search_semantic("compute", 8_000)
+        .unwrap();
+    let cached_after_first = store
+        .cached_semantic_index::<CachedSemanticCorpus>(generation)
+        .expect("first search_semantic must populate generation-scoped SemanticIndex cache");
+
+    let second = StoreQueryEngine::new(&store)
+        .search_semantic("compute", 8_000)
+        .unwrap();
+    let cached_after_second = store
+        .cached_semantic_index::<CachedSemanticCorpus>(generation)
+        .expect("cache remains populated on second call");
+
+    assert!(
+        std::sync::Arc::ptr_eq(&cached_after_first.index, &cached_after_second.index),
+        "consecutive search_semantic calls on the same generation must reuse the cached Arc<SemanticIndex>"
+    );
+    assert_eq!(first.items.len(), second.items.len());
+    let first_names: Vec<_> = first.items.iter().map(|h| h.symbol_name.clone()).collect();
+    let second_names: Vec<_> = second.items.iter().map(|h| h.symbol_name.clone()).collect();
+    assert_eq!(first_names, second_names);
     std::fs::remove_dir_all(&root).ok();
 }
 
