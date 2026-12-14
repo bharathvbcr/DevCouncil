@@ -53,6 +53,7 @@ fn manifest() -> serde_json::Value {
             name: format!("community-{index}"),
             members: vec![(*path).to_string()],
             cohesion_score: 1.0,
+            ..Default::default()
         })
         .collect();
     let analysis = AnalysisSummary {
@@ -197,6 +198,7 @@ fn no_neighbour_is_a_synthetic_node_the_consumer_can_never_match() {
             name: format!("community-{index}"),
             members: vec![(*path).to_string()],
             cohesion_score: 1.0,
+            ..Default::default()
         })
         .collect();
     let analysis = AnalysisSummary {

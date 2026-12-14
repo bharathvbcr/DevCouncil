@@ -71,6 +71,13 @@ fn corrupt_extraction(root: &Path, path: &str) {
     assert!(changed > 0, "the fixture holds a payload for {path}");
 }
 
+/// Drop `ask_fts` so any store read by `ask` / `ask_evidence` fails unless
+/// cancellation stopped it before the FTS5 query ran.
+fn corrupt_ask_fts(root: &Path) {
+    let conn = rusqlite::Connection::open(root.join("devmap.sqlite")).unwrap();
+    conn.execute("DROP TABLE ask_fts", []).unwrap();
+}
+
 /// A flag that trips on its `trip_at`-th check (1-based), counting every check.
 fn cancel_at(trip_at: usize) -> (Cancel, Arc<AtomicUsize>) {
     let cancel = Cancel::new();
@@ -97,10 +104,8 @@ fn assert_cancelled(outcome: anyhow::Result<impl std::fmt::Debug>, what: &str) {
 fn a_cancelled_ask_stops_before_decoding_the_generation() {
     let (root, store) = fixture("ask");
     // `ask` seeds from the `ask_fts` index and never decodes the stored
-    // extraction payloads (PR #132), so a corrupted payload row no longer
-    // breaks an uncancelled ask: it answers from the index. That is the
-    // read this check now guards — the cancelled ask below must stop at the
-    // check after the seed page, before ranking over the generation's edges.
+    // extraction payloads (PR #132), so a corrupted payload row does not
+    // break an uncancelled ask: it answers from the index.
     corrupt_extraction(&root, "z.py");
     let uncancelled = StoreQueryEngine::new(&store)
         .ask("compute", 8_000, 0.0)
@@ -110,13 +115,24 @@ fn a_cancelled_ask_stops_before_decoding_the_generation() {
         "the uncancelled ask finds the seeded symbol: {uncancelled:?}"
     );
 
-    // The entry check passes; the caller gives up on the next one, and no
-    // later check runs.
+    // Sanity: dropping `ask_fts` is what an uncancelled ask trips on, so the
+    // cancelled ask below can only pass if the FTS5 store read never ran.
+    corrupt_ask_fts(&root);
+    let error = StoreQueryEngine::new(&store)
+        .ask("compute", 8_000, 0.0)
+        .expect_err("the damaged ask_fts table is read by ask");
+    assert!(
+        error.downcast_ref::<QueryCancelled>().is_none(),
+        "an uncancelled ask must not report cancellation: {error:#}"
+    );
+
+    // The entry check passes; the caller gives up on the next one, before
+    // `ask_fts` is read, and no later check runs.
     let (cancel, checks) = cancel_at(2);
     let outcome = StoreQueryEngine::new(&store)
         .with_cancel(cancel)
         .ask("compute", 8_000, 0.0);
-    assert_cancelled(outcome, "a cancelled ask must stop before ranking");
+    assert_cancelled(outcome, "a cancelled ask must stop before reading ask_fts");
     assert_eq!(checks.load(Ordering::Relaxed), 2);
     std::fs::remove_dir_all(&root).ok();
 }
@@ -124,14 +140,14 @@ fn a_cancelled_ask_stops_before_decoding_the_generation() {
 #[test]
 fn ask_evidence_shares_the_check_before_the_decode() {
     let (root, store) = fixture("ask-evidence");
-    corrupt_extraction(&root, "z.py");
+    corrupt_ask_fts(&root);
     let (cancel, _checks) = cancel_at(2);
     let outcome = StoreQueryEngine::new(&store)
         .with_cancel(cancel)
         .ask_evidence("total rows", 8_000, 0.0);
     assert_cancelled(
         outcome,
-        "a cancelled ask_evidence must stop before the decode",
+        "a cancelled ask_evidence must stop before reading ask_fts",
     );
     std::fs::remove_dir_all(&root).ok();
 }

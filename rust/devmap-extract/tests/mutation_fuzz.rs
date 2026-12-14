@@ -827,6 +827,16 @@ const ALL_LINKED_GRAMMAR_SEEDS: &[(&str, &str, &str)] = &[
         "<?php\nfunction helper($x) { return $x + 1; }\nfunction run($y) { return helper($y); }\n",
     ),
     (
+        "powershell",
+        "seed.ps1",
+        "function Get-Helper { param($x) return $x }\nfunction Invoke-Run { Get-Helper -x 1 }\n",
+    ),
+    (
+        "protobuf",
+        "seed.proto",
+        "syntax = \"proto3\";\nmessage Req { string id = 1; }\nmessage Resp { string id = 1; }\nservice Seed { rpc Run(Req) returns (Resp); }\n",
+    ),
+    (
         "python",
         "seed.py",
         "# 日本語\ndef helper(x: int) -> int:\n    return x + 1\n\ndef run(y: int) -> int:\n    return helper(y)\n",
