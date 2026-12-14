@@ -32,12 +32,16 @@ import (
 // criterionExecutor names the evidence that discharges a criterion.
 type criterionExecutor string
 
-// executorCommands discharges a criterion when the task's verification
-// commands (expected_tests, falling back to allowed_commands) all ran and
-// passed. That is task-level evidence, not a check of this criterion in
-// particular, so a criterion discharged this way is also reported as a
-// non-blocking coarse_acceptance_proof.
+// executorCommands discharges a static_check criterion when the task's
+// verification commands (expected_tests, falling back to allowed_commands) all
+// ran and passed.
 const executorCommands criterionExecutor = "verification_commands"
+
+// executorTestCommands discharges unit_test and integration_test criteria only
+// when all verification commands passed AND at least one of them is a
+// recognized, attested test-runner command (preventing trivial exit-0 commands
+// such as `true` from discharging test criteria).
+const executorTestCommands criterionExecutor = "test_runner_commands"
 
 // executorReview discharges a criterion from a recorded review
 // (dc.ReviewRecord) of exactly the content under verification; see
@@ -53,8 +57,8 @@ const executorReview criterionExecutor = "review_record"
 // dc.VerificationMethods must be added here or it lands in the unsupported
 // branch; criteria_test.go walks the whole list.
 var criterionExecutors = map[dc.VerificationMethod]criterionExecutor{
-	dc.VerifyUnitTest:        executorCommands,
-	dc.VerifyIntegrationTest: executorCommands,
+	dc.VerifyUnitTest:        executorTestCommands,
+	dc.VerifyIntegrationTest: executorTestCommands,
 	dc.VerifyStaticCheck:     executorCommands,
 	dc.VerifyLLMReview:       executorReview,
 }
@@ -409,12 +413,16 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 			} else if g := reviewFindingsGap(taskID, acID, &reqID, record); g != nil {
 				gaps = append(gaps, *g)
 			}
+		case executor == executorTestCommands && commandsPassed && hasAttestedTestRunner(commands):
+			discharged = append(discharged, acID)
 		case executor == executorCommands && commandsPassed:
 			discharged = append(discharged, acID)
 		default:
 			why := "a verification command failed or could not run"
 			if len(commands) == 0 {
 				why = "the task has no expected_tests or allowed_commands to run"
+			} else if executor == executorTestCommands && commandsPassed {
+				why = "no attested test-runner command ran (commands such as 'true' cannot discharge " + method + " criteria)"
 			}
 			gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
 				"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+why+".",
@@ -435,6 +443,15 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 		})
 	}
 	return gaps
+}
+
+func hasAttestedTestRunner(commands []string) bool {
+	for _, cmd := range commands {
+		if len(classifyTestRunnerStages(cmd)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func unprovenCriterion(taskID, acID string, reqID, method *string, blocking bool, description string, evidence []string) Gap {
