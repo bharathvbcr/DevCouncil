@@ -290,39 +290,7 @@ pub(super) enum ParseAttempt {
 /// `parse` on it would *resume* that state instead of starting on the new
 /// text. The probes reuse one parser per thread, so a cancel resets it here
 /// rather than relying on every caller to.
-pub(crate) fn parse_until(
-    parser: &mut Parser,
-    source: &str,
-    deadline: std::time::Instant,
-) -> (Option<tree_sitter::Tree>, bool) {
-    let mut cancelled = false;
-    let tree = {
-        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
-            if std::time::Instant::now() >= deadline {
-                cancelled = true;
-                return std::ops::ControlFlow::Break(());
-            }
-            std::ops::ControlFlow::Continue(())
-        };
-        let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
-        let bytes = source.as_bytes();
-        parser.parse_with_options(
-            &mut |offset: usize, _| {
-                if offset < bytes.len() {
-                    &bytes[offset..]
-                } else {
-                    &[][..]
-                }
-            },
-            None,
-            Some(options),
-        )
-    };
-    if cancelled {
-        parser.reset();
-    }
-    (tree, cancelled)
-}
+pub(crate) use dc_parse_repair::parse_until;
 
 /// Parse an in-memory fragment — a macro body, a macro's expansion — against
 /// the deadline of the file whose walk asked for it.
