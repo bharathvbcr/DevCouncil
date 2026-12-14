@@ -359,7 +359,13 @@ async fn every_published_default_is_the_default_that_is_applied() {
         // Minimum arguments that make each tool answerable, so a difference is
         // attributable to the defaulted field and not to a missing required one.
         let base = match tool.as_str() {
-            "devmap_status" | "devmap_dead_symbols" | "devmap_clones" => json!({}),
+            "devmap_status"
+            | "devmap_dead_symbols"
+            | "devmap_clones"
+            | "devmap_bloat"
+            | "devmap_intel"
+            | "devmap_architecture" => json!({}),
+            "devmap_diagnostics" => json!({"check": "dead_symbols"}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_dependencies" | "devmap_impact" => json!({"target": "core.py"}),
             "devmap_trace" => json!({"from": "helper"}),
@@ -401,6 +407,10 @@ async fn every_published_default_is_the_default_that_is_applied() {
             "devmap_workspace_search" => json!({"repo_path": app, "query": "shared_helper"}),
             "devmap_workspace_links" => json!({"repo_path": app}),
             "devmap_federate_impact" => json!({"repo_path": app, "symbol": "shared_helper"}),
+            // Diffs two git refs, and this in-memory corpus has no checkout, so
+            // both arms refuse alike — the same plain statement as for the
+            // git-joined pair above.
+            "devmap_semantic_conflicts" => json!({"target_a": "main", "target_b": "HEAD"}),
             other => panic!("tool {other} has no fixture in this gate"),
         };
 
@@ -523,6 +533,8 @@ async fn the_two_transports_answer_the_same_question_identically() {
         ),
         ("devmap_dead_symbols", json!({}), json!({"cmd": "dead"})),
         ("devmap_clones", json!({}), json!({"cmd": "clones"})),
+        ("devmap_bloat", json!({}), json!({"cmd": "bloat"})),
+        ("devmap_intel", json!({}), json!({"cmd": "intel"})),
         (
             "devmap_preview",
             json!({"file": "core.py", "content": "def gone():\n    pass\n"}),

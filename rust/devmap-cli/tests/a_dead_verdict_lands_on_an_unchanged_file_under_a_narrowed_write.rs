@@ -60,7 +60,10 @@ fn deleting_the_only_caller_makes_a_symbol_in_an_unchanged_file_dead() {
     std::fs::write(root.join("lib.py"), "def x():\n    return 1\n").unwrap();
     std::fs::write(
         root.join("b.py"),
-        "from lib import x\n\n\ndef use():\n    return x()\n",
+        // `use` runs as the script's entry, so `x`'s caller is live: under
+        // iterative dead peeling (#300) a caller that is itself uncalled would
+        // not keep `x` off the dead list, and the precondition would be moot.
+        "from lib import x\n\n\ndef use():\n    return x()\n\n\nif __name__ == \"__main__\":\n    use()\n",
     )
     .unwrap();
     run(&root, &["build", "."]);
@@ -70,7 +73,11 @@ fn deleting_the_only_caller_makes_a_symbol_in_an_unchanged_file_dead() {
         dead(&root)
     );
 
-    std::fs::write(root.join("b.py"), "def use():\n    return 2\n").unwrap();
+    std::fs::write(
+        root.join("b.py"),
+        "def use():\n    return 2\n\n\nif __name__ == \"__main__\":\n    use()\n",
+    )
+    .unwrap();
     run(&root, &["build", ".", "--affected", "b.py"]);
     let narrowed = dead(&root);
     assert!(
