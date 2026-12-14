@@ -1,11 +1,11 @@
-static int used_helper(void) {
-    return 1;
-}
+#include "../include/math_util.h"
+#include "../include/store.h"
 
-static int dead_helper(void) {
-    return 2;
+static int run_service(int seed) {
+    int sum = math_add(seed, 2);
+    return store_fetch(sum);
 }
 
 int main(void) {
-    return used_helper();
+    return run_service(3);
 }

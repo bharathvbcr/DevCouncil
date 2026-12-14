@@ -1,4 +1,0 @@
-# Dead-code truth for JavaScript fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
-truly_dead	src/index.js::deadPrivate	unexported, uncalled helper
-live	src/index.js::usedHelper	called at module top level
-exported_unreferenced	src/index.js::exportedUnused	exported in private package, uncalled

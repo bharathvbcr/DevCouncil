@@ -1,11 +1,12 @@
-static int used_helper() {
-    return 1;
-}
+#include "../include/math_util.hpp"
+#include "../include/store.hpp"
 
-static int dead_helper() {
-    return 2;
+static int run_service(int seed, DataStore& store) {
+    int sum = fx::math_add(seed, 2);
+    return store.fetch(sum);
 }
 
 int main() {
-    return used_helper();
+    DataStore store;
+    return run_service(3, store);
 }

@@ -43,7 +43,6 @@ var (
 	// A plain CI_URL or API_URL (no credential by convention) stays admitted.
 	credentialNameRE = regexp.MustCompile(`(?i)((^|_)(DSN|PAT|JWT|PASS|HOOK|WEBHOOKS?)($|_)|DSN$|WEBHOOK|PGPASS|PASSPHRASE|NETRC|ASKPASS|CONNECTION_?STRING|CONNSTR|PROXY$|((^|_)(DATABASE|DB|REDIS|AMQP|MONGO|MONGODB|POSTGRES|POSTGRESQL|PG|JDBC|DATASOURCE|MYSQL|MARIADB|MSSQL|SQLSERVER|SQLITE|COUCHDB|NEO4J|ELASTICSEARCH|OPENSEARCH|CLICKHOUSE|KAFKA|RABBITMQ|NATS|MEMCACHED|SMTP|LDAP|BROKER|CACHE)(_[A-Z0-9]+)*|_INDEX)_(URL|URI)($|_|[0-9]))`)
 	pwdTokenRE       = regexp.MustCompile(`(?i)(^|_)PWD($|_)`)
-	blockListRE      = regexp.MustCompile(`(?m)^\s*env_allow:\s*(#.*)?$`)
 )
 
 // isCredentialName is the one name rule for what a repository's own config may
@@ -83,22 +82,64 @@ type EnvPolicy struct {
 // hide a setting the operator wrote.
 func LoadEnvPolicy(root string) EnvPolicy {
 	path := filepath.Join(root, ".devcouncil", "config.yaml")
-	data, err := os.ReadFile(path)
+	f, err := flags.OpenRegular(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return EnvPolicy{}
 		}
 		return EnvPolicy{Err: fmt.Sprintf("%s: %v", path, err)}
 	}
-	values, err := flags.ParseConfig(strings.NewReader(string(data)))
+	defer func() { _ = f.Close() }()
+	layer, err := flags.ParseConfigLayer(f)
 	if err != nil {
 		return EnvPolicy{Err: fmt.Sprintf("%s: %v", path, err)}
 	}
-	raw, present := values[envAllowKey]
-	if !present {
-		if blockListRE.Match(data) {
-			return EnvPolicy{Err: fmt.Sprintf("%s: verify.env_allow must be written inline, as [NAME, NAME]; block lists are not read", path)}
+	if _, scalar := layer.Values["verify"]; scalar {
+		if line, ok := layer.Lines["verify"]; ok {
+			return EnvPolicy{Err: fmt.Sprintf("%s:%d: verify must be a mapping, not a scalar or empty section", path, line)}
 		}
+		return EnvPolicy{Err: fmt.Sprintf("%s: verify must be a mapping, not a scalar", path)}
+	}
+	if line, listed := layer.Lists["verify"]; listed {
+		return EnvPolicy{Err: fmt.Sprintf("%s:%d: verify must be a mapping, not a block list", path, line)}
+	}
+	if line, listed := layer.Lists[envAllowKey]; listed {
+		return EnvPolicy{Err: fmt.Sprintf("%s:%d: verify.env_allow must be written inline, as [NAME, NAME]; block lists are not read", path, line)}
+	}
+	var unknown []string
+	seenUnknown := map[string]struct{}{}
+	recordUnknown := func(k string, line int) {
+		if _, dup := seenUnknown[k]; dup {
+			return
+		}
+		seenUnknown[k] = struct{}{}
+		if line > 0 {
+			unknown = append(unknown, fmt.Sprintf("%s (line %d)", k, line))
+		} else {
+			unknown = append(unknown, k)
+		}
+	}
+	for k := range layer.Values {
+		if strings.HasPrefix(k, "verify.") && k != envAllowKey {
+			recordUnknown(k, layer.Lines[k])
+		}
+	}
+	for k, line := range layer.Lines {
+		if strings.HasPrefix(k, "verify.") && k != envAllowKey {
+			recordUnknown(k, line)
+		}
+	}
+	for k, line := range layer.Lists {
+		if strings.HasPrefix(k, "verify.") && k != envAllowKey {
+			recordUnknown(k, line)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return EnvPolicy{Err: fmt.Sprintf("%s: unknown verify config key(s): %s (allowed: %s)", path, strings.Join(unknown, ", "), envAllowKey)}
+	}
+	raw, present := layer.Values[envAllowKey]
+	if !present {
 		return EnvPolicy{}
 	}
 	var p EnvPolicy

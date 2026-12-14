@@ -1,4 +1,7 @@
-# Dead-code truth for Java fixture, read by devmap-cli/tests/dead_tier_eligibility.rs.
-truly_dead	src/main/java/app/Main.java::Main.deadHelper	private static method, uncalled
-live	src/main/java/app/Main.java::Main.usedHelper	called from Main.main
-exempt	src/main/java/app/Main.java::Main.main	JVM entry point
+# Dead-code truth for Java accuracy fixture.
+# verdict	symbol_id	why
+truly_dead	src/com/fx/util/MathUtil.java::MathUtil.unusedHelper	private static helper, uncalled
+truly_dead	src/com/fx/store/DataStore.java::DataStore.deadCleanup	private method, uncalled
+exempt	src/com/fx/other/OtherStore.java::OtherStore	public class
+exempt	src/com/fx/other/OtherStore.java::OtherStore.fetch	public method
+exempt	src/com/fx/service/AppService.java::AppService.main	entry point

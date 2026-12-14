@@ -181,14 +181,16 @@ pub fn scan(source: &str, references: bool) -> Result<FileFacts, String> {
             }
             "index_expression" => {
                 let bracket = (0..node.child_count())
-                    .filter_map(|i| node.child(i))
+                    .filter_map(|i| u32::try_from(i).ok().and_then(|idx| node.child(idx)))
                     .find(|c| c.kind() == "[");
                 if let Some(op) = bracket {
                     operator(op, node, source, &mut facts);
                 }
             }
             "try_expression" => {
-                let last = node.child(node.child_count().saturating_sub(1));
+                let last = u32::try_from(node.child_count().saturating_sub(1))
+                    .ok()
+                    .and_then(|idx| node.child(idx));
                 if let Some(op) = last.filter(|c| c.kind() == "?") {
                     operator(op, node, source, &mut facts);
                 }
@@ -197,7 +199,7 @@ pub fn scan(source: &str, references: bool) -> Result<FileFacts, String> {
             _ => {}
         }
         for i in (0..node.child_count()).rev() {
-            if let Some(child) = node.child(i) {
+            if let Some(child) = u32::try_from(i).ok().and_then(|idx| node.child(idx)) {
                 stack.push(child);
             }
         }
@@ -344,7 +346,7 @@ fn value(node: Node, source: &str, facts: &mut FileFacts) {
 fn list_identifiers(item: Node, skip: Option<Node>, source: &str, facts: &mut FileFacts) {
     let mut found = BTreeSet::new();
     let mut stack: Vec<Node> = (0..item.child_count())
-        .filter_map(|i| item.child(i))
+        .filter_map(|i| u32::try_from(i).ok().and_then(|idx| item.child(idx)))
         .collect();
     while let Some(node) = stack.pop() {
         if skip.is_some_and(|s| s.id() == node.id()) {
@@ -354,7 +356,7 @@ fn list_identifiers(item: Node, skip: Option<Node>, source: &str, facts: &mut Fi
             found.insert(text(node, source).to_string());
         }
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
+            if let Some(child) = u32::try_from(i).ok().and_then(|idx| node.child(idx)) {
                 stack.push(child);
             }
         }

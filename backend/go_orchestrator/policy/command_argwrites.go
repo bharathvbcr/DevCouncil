@@ -282,6 +282,8 @@ func teeWrites(args []shellWord) ([]string, bool) {
 func copyWrites(args []shellWord, move bool) ([]string, bool) {
 	targetDir, haveTargetDir := "", false
 	noTargetDir, endOfOptions := false, false
+	backup, backupOpaque := false, false
+	suffix := "~"
 	var operands []string
 	for k := 0; k < len(args); k++ {
 		w := args[k].text
@@ -305,10 +307,35 @@ func copyWrites(args []shellWord, move bool) ([]string, bool) {
 					value = args[k].text
 				}
 				haveTargetDir, targetDir = true, value
+			case "backup":
+				if !hasValue {
+					backup = true
+				} else {
+					switch value {
+					case "none", "off":
+						backup = false
+						backupOpaque = false
+					case "simple", "never", "existing", "nil":
+						backup = true
+					case "numbered", "t":
+						backup = true
+						backupOpaque = true
+					default:
+						backup = true
+						if unresolvableWord(value) {
+							backupOpaque = true
+						}
+					}
+				}
 			case "suffix":
 				if !hasValue {
+					if k+1 >= len(args) {
+						return nil, false // cp/mv refuse a missing argument and write nothing
+					}
 					k++
+					value = args[k].text
 				}
+				suffix = value
 			case "no-target-directory":
 				noTargetDir = true
 			}
@@ -317,6 +344,8 @@ func copyWrites(args []shellWord, move bool) ([]string, bool) {
 		cluster := w[1:]
 		for c := 0; c < len(cluster); c++ {
 			switch cluster[c] {
+			case 'b':
+				backup = true
 			case 'T':
 				noTargetDir = true
 			case 't', 'S':
@@ -330,13 +359,42 @@ func copyWrites(args []shellWord, move bool) ([]string, bool) {
 				}
 				if cluster[c] == 't' {
 					haveTargetDir, targetDir = true, value
+				} else {
+					suffix = value
 				}
 				c = len(cluster)
 			}
 		}
 	}
 
-	return copyTargets(operands, haveTargetDir, targetDir, noTargetDir, move, false)
+	destTargets, opaque := copyTargets(operands, haveTargetDir, targetDir, noTargetDir, false, false)
+	targets := destTargets
+	if backup && len(destTargets) > 0 {
+		if backupOpaque || unresolvableWord(suffix) {
+			opaque = true
+		} else {
+			effSuffix := suffix
+			if effSuffix == "" {
+				effSuffix = "~"
+			}
+			for _, dst := range destTargets {
+				targets = append(targets, dst+effSuffix)
+			}
+		}
+	}
+	if move {
+		var sources []string
+		switch {
+		case haveTargetDir:
+			sources = operands
+		case len(operands) >= 2:
+			sources = operands[:len(operands)-1]
+		}
+		var moveOpaque bool
+		targets, moveOpaque = appendResolvable(targets, sources)
+		opaque = opaque || moveOpaque
+	}
+	return targets, opaque
 }
 
 // copyTargets names what cp (or, with move, mv) writes once the options are

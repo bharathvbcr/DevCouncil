@@ -90,21 +90,38 @@ fn shape(conn: &Connection, table: &str) -> TableShape {
     TableShape { columns, indexes }
 }
 
+fn user_tables(conn: &Connection) -> Vec<String> {
+    conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table'
+           AND name NOT LIKE 'sqlite_%'
+           AND name NOT LIKE 'work_items_fts_%'
+         ORDER BY name",
+    )
+    .unwrap()
+    .query_map([], |row| row.get(0))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
 /// Every difference between what the document builds and what the crate builds,
-/// for each table the document creates.
+/// across every table either side creates.
 fn drift(document_sql: &str, store: &Connection) -> (Vec<String>, Vec<String>) {
     let documented = Connection::open_in_memory().unwrap();
     documented
         .execute_batch(document_sql)
         .expect("the contract's SQL must itself execute");
-    let tables: Vec<String> = documented
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+    let tables = user_tables(&documented);
+    let store_tables = user_tables(store);
     let mut problems = Vec::new();
+    for table in &store_tables {
+        if !tables.contains(table) {
+            problems.push(format!(
+                "{table}: built by dc-store, but missing from lease.schema.md"
+            ));
+        }
+    }
     for table in &tables {
         let want = shape(&documented, table);
         let have = shape(store, table);
@@ -133,7 +150,11 @@ fn drift(document_sql: &str, store: &Connection) -> (Vec<String>, Vec<String>) {
 fn real_store() -> (tempfile_dir::Dir, Connection) {
     let dir = tempfile_dir::Dir::new();
     let path = dir.0.join("state.sqlite");
-    drop(dc_store::Store::open(&path).expect("dc-store creates its schema"));
+    let store = dc_store::Store::open(&path).expect("dc-store creates its schema");
+    store
+        .workbench_request("store.upgrade", "{}")
+        .expect("dc-store creates its workbench schema");
+    drop(store);
     let conn = Connection::open(&path).unwrap();
     (dir, conn)
 }
@@ -144,16 +165,16 @@ fn the_lease_contract_describes_the_tables_dc_store_builds() {
         .unwrap_or_else(|err| panic!("reading {}: {err}", contract_path().display()));
     let (_dir, store) = real_store();
     let (tables, problems) = drift(&sql_blocks(&markdown), &store);
-    // The document creates `tasks` and `task_leases`. Finding fewer means the
-    // fence parse stopped working, and an empty comparison must not pass.
+    // 11 core tables from schema.rs + 23 workbench tables + work_items_fts = 35.
     assert!(
-        tables.len() >= 2,
-        "found only {tables:?} in the contract's SQL; the parse is broken"
+        tables.len() >= 35,
+        "found only {} tables ({tables:?}) in the contract's SQL; expected all 11 core + 23 workbench + work_items_fts",
+        tables.len()
     );
     assert!(
         problems.is_empty(),
         "lease.schema.md no longer describes what dc-store builds — update the \
-         document (schema.rs wins):\n  {}",
+         document (schema.rs / workbench/*.sql win):\n  {}",
         problems.join("\n  ")
     );
 }

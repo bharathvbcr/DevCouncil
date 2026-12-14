@@ -1,27 +1,48 @@
-//! Python facts (extract-v98+): the one seam every Python-only fact is emitted
-//! through.
+//! Python facts (extract-v113): the one seam every Python-only side-table fact
+//! is emitted through.
 //!
 //! `treesitter::entry` makes exactly one call, [`collect`], for every file; it
 //! answers for Python and returns an empty [`PyFacts`] for the rest.
+//!
+//! Emitted side-table facts (all sorted and deduplicated before return):
+//! - `local_rebindings` / `multi_bound_locals`: non-import local bindings and
+//!   multi-site local bindings inside each Python callable scope (`py.AR1`,
+//!   rebind abstentions for `py.Z4`/`py.Z5`/`py.Z6e`).
+//! - `attr_assigns`: `target = receiver.attribute` links (`py.Z6e`).
+//! - `pytest_fixtures` / `pytest_parametrize`: `@pytest.fixture` declarations
+//!   and `@pytest.mark.parametrize` overrides (`py.Z5`, `py.C23b`).
+//! - `tuple_unpacks` / `return_shapes`: `a, b = callee(...)` unpack targets and
+//!   direct `return`/`yield` expression shapes (`py.Z4`, `py.C23b`).
+//!
+//! Every walk checks `deadline` and enforces [`MAX_PY_FACTS_PER_FILE`]; hitting
+//! either sets `capped = true` and records a diagnostic rather than truncating
+//! silently.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use tree_sitter::Node;
 
-use crate::model::{DynamicDispatch, ExtractedSymbol, PythonExtraFacts};
-fn get_node_text(node: Node, source: &str) -> String {
-    node.utf8_text(source.as_bytes()).unwrap_or("").to_string()
-}
+use crate::model::{
+    DynamicDispatch, ExtractedSymbol, PyAttrAssign, PyFixtureFact, PyLocalRebind,
+    PyParametrizeFact, PyReturnExpr, PyReturnFact, PyTupleUnpack, PythonFacts, SymbolKind,
+    MAX_PY_FACTS_PER_FILE,
+};
 
-/// What [`collect`] hands back, one field per `Extraction` field it fills.
+/// What [`collect`] hands back: `Extraction::dynamic_dispatch`,
+/// `Extraction::py_facts`, and any cap/deadline diagnostics.
 #[derive(Debug, Default)]
 pub(crate) struct PyFacts {
     pub(crate) dynamic_dispatch: Vec<DynamicDispatch>,
-    pub(crate) extra: Option<PythonExtraFacts>,
+    pub(crate) py_facts: Option<PythonFacts>,
+    pub(crate) diagnostics: Vec<String>,
 }
 
 /// The Python facts of one parsed file.
+///
+/// `symbols` are the file's emitted symbols, which scope names and decorated
+/// declarations join to; `deadline` is the one clock every other stage of the
+/// file is checked against.
 pub(crate) fn collect(
     root: Node,
     source: &str,
@@ -33,650 +54,1021 @@ pub(crate) fn collect(
         return PyFacts::default();
     }
 
-    // Build lookup from function start_byte -> qualified_name from emitted symbols.
-    let mut fn_by_start: BTreeMap<usize, String> = BTreeMap::new();
-    for sym in symbols {
-        if matches!(
-            sym.kind,
-            crate::model::SymbolKind::Function | crate::model::SymbolKind::Method
-        ) {
-            fn_by_start.insert(sym.span.start_byte, sym.qualified_name.clone());
+    let mut collector = PyFactsCollector::new(source, symbols, deadline);
+    collector.walk_module(root);
+    collector.finish()
+}
+
+const MAX_WALK_DEPTH: usize = 256;
+
+struct PyFactsCollector<'a> {
+    source: &'a str,
+    symbols: &'a [ExtractedSymbol],
+    deadline: Instant,
+    nodes_visited: usize,
+    depth: usize,
+    facts: PythonFacts,
+    diagnostics: Vec<String>,
+    /// Per-scope binding site counts (including imports, parameters,
+    /// assignments, loops, etc.) used to emit `multi_bound_locals`.
+    binding_counts: BTreeMap<(String, String), usize>,
+    /// `(scope, name)` pairs an import has bound so far in source order, so a
+    /// later `global`/`nonlocal` of the name counts as rebinding that import
+    /// while an earlier one only redirects where the import binds.
+    imported: BTreeSet<(String, String)>,
+}
+
+impl<'a> PyFactsCollector<'a> {
+    fn new(source: &'a str, symbols: &'a [ExtractedSymbol], deadline: Instant) -> Self {
+        Self {
+            source,
+            symbols,
+            deadline,
+            nodes_visited: 0,
+            depth: 0,
+            facts: PythonFacts::default(),
+            diagnostics: Vec::new(),
+            binding_counts: BTreeMap::new(),
+            imported: BTreeSet::new(),
         }
     }
 
-    let has_pytest_import = file_imports_pytest(root, source);
-    let mut extra = PythonExtraFacts::default();
+    fn text(&self, node: Node) -> &'a str {
+        node.utf8_text(self.source.as_bytes()).unwrap_or("")
+    }
 
-    let mut stack = vec![root];
-    let mut steps = 0usize;
-    while let Some(node) = stack.pop() {
-        steps += 1;
-        if steps.is_multiple_of(512) && Instant::now() >= deadline {
-            break;
+    fn check_limits(&mut self) -> bool {
+        if self.facts.capped {
+            return false;
         }
-        if node.kind() == "function_definition" {
-            if let Some(qname) = fn_qualified_name(node, &fn_by_start) {
-                collect_safe_local_import_aliases(node, source, &qname, &mut extra);
-                collect_pytest_decorators(node, source, &qname, has_pytest_import, &mut extra);
-                collect_return_facts(node, source, &qname, &mut extra);
+        self.nodes_visited += 1;
+        if self.nodes_visited.is_multiple_of(64) && Instant::now() >= self.deadline {
+            self.facts.capped = true;
+            self.diagnostics.push(
+                "pyfacts: extraction stopped at per-file deadline; Python side-table facts marked capped"
+                    .to_string(),
+            );
+            return false;
+        }
+        let total = self.facts.local_rebindings.len()
+            + self.facts.attr_assigns.len()
+            + self.facts.pytest_fixtures.len()
+            + self.facts.pytest_parametrize.len()
+            + self.facts.tuple_unpacks.len()
+            + self.facts.return_shapes.len();
+        if total >= MAX_PY_FACTS_PER_FILE {
+            self.facts.capped = true;
+            self.diagnostics.push(format!(
+                "pyfacts: reached cap of {MAX_PY_FACTS_PER_FILE} facts; Python side-table facts marked capped"
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn symbol_qname_for(&self, def_node: Node, outer_node: Option<Node>) -> Option<String> {
+        let name_node = def_node.child_by_field_name("name")?;
+        let name = self.text(name_node);
+        let def_start = def_node.start_byte();
+        let outer_start = outer_node.map(|n| n.start_byte());
+        let expected_kinds = match def_node.kind() {
+            "function_definition" => [SymbolKind::Function, SymbolKind::Method].as_slice(),
+            "class_definition" => [SymbolKind::Class].as_slice(),
+            _ => return None,
+        };
+        self.symbols
+            .iter()
+            .find(|sym| {
+                expected_kinds.contains(&sym.kind)
+                    && sym.name == name
+                    && (sym.span.start_byte == def_start
+                        || outer_start.is_some_and(|s| sym.span.start_byte == s))
+            })
+            .map(|sym| sym.qualified_name.clone())
+    }
+
+    /// Count a binding site of `name` in `scope` without recording it as a
+    /// non-import rebinding.
+    fn note_binding_site(&mut self, scope: Option<&str>, name: &str) {
+        let Some(scope) = scope else {
+            return;
+        };
+        if name.is_empty() || !is_plain_ident(name) {
+            return;
+        }
+        *self
+            .binding_counts
+            .entry((scope.to_string(), name.to_string()))
+            .or_insert(0) += 1;
+    }
+
+    fn note_binding(&mut self, scope: Option<&str>, name: &str, is_import: bool) {
+        let Some(scope) = scope else {
+            return;
+        };
+        if name.is_empty() || !is_plain_ident(name) {
+            return;
+        }
+        let key = (scope.to_string(), name.to_string());
+        *self.binding_counts.entry(key.clone()).or_insert(0) += 1;
+        if is_import {
+            self.imported.insert(key);
+        } else {
+            self.facts.local_rebindings.push(PyLocalRebind {
+                scope: scope.to_string(),
+                name: name.to_string(),
+            });
+        }
+    }
+
+    fn walk_module(&mut self, root: Node) {
+        self.walk_children(root, None);
+    }
+
+    fn walk_children(&mut self, node: Node, scope: Option<&str>) {
+        if self.depth >= MAX_WALK_DEPTH {
+            if !self.facts.capped {
+                self.facts.capped = true;
+                self.diagnostics.push(
+                    "pyfacts: recursion depth limit reached; Python side-table facts marked capped"
+                        .to_string(),
+                );
             }
+            return;
         }
+        self.depth += 1;
         let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-
-    extra.safe_local_import_aliases.sort();
-    extra.safe_local_import_aliases.dedup();
-    extra.pytest_fixtures.sort();
-    extra.pytest_fixtures.dedup();
-    extra.parametrized_params.sort();
-    extra.parametrized_params.dedup();
-    extra.inferred_returns.sort();
-    extra.inferred_returns.dedup();
-    extra.tuple_returns.sort();
-    extra.tuple_returns.dedup();
-
-    let has_any = !extra.safe_local_import_aliases.is_empty()
-        || !extra.pytest_fixtures.is_empty()
-        || !extra.parametrized_params.is_empty()
-        || !extra.inferred_returns.is_empty()
-        || !extra.tuple_returns.is_empty();
-
-    PyFacts {
-        dynamic_dispatch: Vec::new(),
-        extra: has_any.then_some(extra),
-    }
-}
-
-fn fn_qualified_name(func: Node, fn_by_start: &BTreeMap<usize, String>) -> Option<String> {
-    if let Some(q) = fn_by_start.get(&func.start_byte()) {
-        return Some(q.clone());
-    }
-    if let Some(parent) = func.parent() {
-        if parent.kind() == "decorated_definition" {
-            if let Some(q) = fn_by_start.get(&parent.start_byte()) {
-                return Some(q.clone());
+        for child in node.children(&mut cursor) {
+            if !self.check_limits() {
+                break;
             }
+            self.visit_node(child, scope);
         }
+        self.depth -= 1;
     }
-    None
-}
 
-fn file_imports_pytest(root: Node, source: &str) -> bool {
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        match child.kind() {
-            "import_statement" => {
-                let text = get_node_text(child, source);
-                if text
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .any(|tok| tok == "pytest")
-                {
-                    return true;
-                }
-            }
-            "import_from_statement" => {
-                if let Some(module) = child.child_by_field_name("module_name") {
-                    if get_node_text(module, source) == "pytest" {
-                        return true;
-                    }
-                }
-            }
-            _ => {}
+    fn visit_node(&mut self, node: Node, scope: Option<&str>) {
+        if !self.check_limits() {
+            return;
         }
-    }
-    false
-}
-
-/// Collects unconditional, non-rebound function-local import aliases (`from . import m as cr`).
-fn collect_safe_local_import_aliases(
-    func: Node,
-    source: &str,
-    qname: &str,
-    extra: &mut PythonExtraFacts,
-) {
-    let Some(body) = func.child_by_field_name("body") else {
-        return;
-    };
-
-    let mut non_import_bound: BTreeSet<String> = BTreeSet::new();
-    // Parameters bind names.
-    if let Some(params) = func.child_by_field_name("parameters") {
-        collect_python_pattern_names(params, source, &mut non_import_bound);
+        if self.depth >= MAX_WALK_DEPTH {
+            if !self.facts.capped {
+                self.facts.capped = true;
+                self.diagnostics.push(
+                    "pyfacts: recursion depth limit reached; Python side-table facts marked capped"
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        self.depth += 1;
+        self.visit_node_inner(node, scope);
+        self.depth -= 1;
     }
 
-    // Track imports: alias -> (count, top_level_start_byte_if_unconditional)
-    let mut imports: BTreeMap<String, (usize, Option<usize>)> = BTreeMap::new();
-
-    // Walk statements inside `func` body, stopping at nested function/class/lambda/comprehension.
-    let mut work: Vec<(Node, bool)> = Vec::new();
-    let mut cursor = body.walk();
-    for stmt in body.named_children(&mut cursor) {
-        work.push((stmt, true));
-    }
-    while let Some((node, is_top_level)) = work.pop() {
+    fn visit_node_inner(&mut self, node: Node, scope: Option<&str>) {
         match node.kind() {
+            "decorated_definition" => {
+                self.visit_decorated_definition(node, scope);
+            }
             "function_definition" => {
-                if let Some(n) = node.child_by_field_name("name") {
-                    non_import_bound.insert(get_node_text(n, source));
-                }
-                continue;
+                self.visit_function_definition(node, None, scope);
             }
             "class_definition" => {
-                if let Some(n) = node.child_by_field_name("name") {
-                    non_import_bound.insert(get_node_text(n, source));
-                }
-                continue;
+                self.visit_class_definition(node, None, scope);
             }
             "lambda" => {
+                // References inside a lambda are attributed to the enclosing
+                // callable by the extractor, so a lambda parameter shadows an
+                // enclosing import alias or local name. Do not walk the body
+                // for return_shapes.
                 if let Some(params) = node.child_by_field_name("parameters") {
-                    collect_python_pattern_names(params, source, &mut non_import_bound);
+                    self.collect_param_rebindings(params, scope);
                 }
-                continue;
             }
             "for_in_clause" => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    collect_python_target_names(left, source, &mut non_import_bound);
+                    self.collect_pattern_bindings(left, scope);
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    self.visit_node(right, scope);
                 }
             }
-            "import_statement" | "import_from_statement" => {
-                let mut aliases = Vec::new();
-                collect_python_import_local_names(node, source, &mut aliases);
-                for alias in aliases {
-                    let entry = imports.entry(alias).or_insert((0, None));
-                    entry.0 += 1;
-                    if is_top_level && entry.0 == 1 {
-                        entry.1 = Some(node.start_byte());
+            "case_clause" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "case_pattern" {
+                        self.collect_case_pattern_bindings(child, scope);
                     } else {
-                        entry.1 = None;
+                        self.visit_node(child, scope);
                     }
                 }
-                continue;
+            }
+            "global_statement" | "nonlocal_statement" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "identifier" {
+                        let name = self.text(child);
+                        // `import x` then `global x` rebinds the import, but
+                        // `global x` then `import x` makes the import bind the
+                        // outer name: the scope still reads what it imported.
+                        // Either way it is a binding site of the name.
+                        let before_import = scope.is_some_and(|s| {
+                            !self.imported.contains(&(s.to_string(), name.to_string()))
+                        });
+                        if before_import {
+                            self.note_binding_site(scope, name);
+                        } else {
+                            self.note_binding(scope, name, false);
+                        }
+                    }
+                }
             }
             "assignment" => {
-                if let Some(left) = node.child_by_field_name("left") {
-                    collect_python_target_names(left, source, &mut non_import_bound);
-                }
+                self.visit_assignment(node, scope);
             }
             "augmented_assignment" => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    collect_python_target_names(left, source, &mut non_import_bound);
+                    if left.kind() == "identifier" {
+                        self.note_binding(scope, self.text(left), false);
+                    }
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    self.visit_node(right, scope);
                 }
             }
             "named_expression" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    collect_python_target_names(name, source, &mut non_import_bound);
+                    if name.kind() == "identifier" {
+                        self.note_binding(scope, self.text(name), false);
+                    }
+                }
+                if let Some(value) = node.child_by_field_name("value") {
+                    self.visit_node(value, scope);
                 }
             }
             "for_statement" => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    collect_python_target_names(left, source, &mut non_import_bound);
+                    self.collect_pattern_bindings(left, scope);
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    self.visit_node(right, scope);
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.walk_children(body, scope);
+                }
+                if let Some(alt) = node.child_by_field_name("alternative") {
+                    self.walk_children(alt, scope);
                 }
             }
-            "with_item" => {
-                if let Some(value) = node.child_by_field_name("value") {
-                    if value.kind() == "as_pattern" {
-                        if let Some(alias) = value.child_by_field_name("alias") {
-                            collect_python_target_names(alias, source, &mut non_import_bound);
+            "with_statement" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "with_clause" {
+                        self.collect_with_clause_bindings(child, scope);
+                    } else {
+                        self.visit_node(child, scope);
+                    }
+                }
+            }
+            "except_clause" | "except_group_clause" => {
+                self.collect_except_bindings(node, scope);
+                self.walk_children(node, scope);
+            }
+            "delete_statement" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "identifier" {
+                        self.note_binding(scope, self.text(child), false);
+                    }
+                }
+            }
+            "import_statement" | "import_from_statement" => {
+                self.collect_import_bindings(node, scope);
+            }
+            "return_statement" => {
+                if let Some(fn_qname) = scope {
+                    self.record_return_or_yield(node, fn_qname, false);
+                }
+                self.walk_children(node, scope);
+            }
+            "yield" => {
+                if let Some(fn_qname) = scope {
+                    self.record_return_or_yield(node, fn_qname, true);
+                }
+                self.walk_children(node, scope);
+            }
+            _ => {
+                self.walk_children(node, scope);
+            }
+        }
+    }
+
+    fn visit_decorated_definition(&mut self, node: Node, enclosing_scope: Option<&str>) {
+        let Some(def) = node.child_by_field_name("definition") else {
+            return;
+        };
+        let target_qname = self.symbol_qname_for(def, Some(node));
+        if let Some(qname) = &target_qname {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "decorator" {
+                    self.visit_decorator(child, def, qname);
+                }
+            }
+        }
+        match def.kind() {
+            "function_definition" => {
+                self.visit_function_definition(def, Some(node), enclosing_scope)
+            }
+            "class_definition" => self.visit_class_definition(def, Some(node), enclosing_scope),
+            _ => self.walk_children(def, enclosing_scope),
+        }
+    }
+
+    fn visit_function_definition(
+        &mut self,
+        node: Node,
+        outer: Option<Node>,
+        enclosing_scope: Option<&str>,
+    ) {
+        if let Some(name_node) = node.child_by_field_name("name") {
+            self.note_binding(enclosing_scope, self.text(name_node), false);
+        }
+        let fn_qname = self.symbol_qname_for(node, outer);
+        if let Some(params) = node.child_by_field_name("parameters") {
+            self.collect_parameter_bindings(params, fn_qname.as_deref());
+        }
+        if let Some(body) = node.child_by_field_name("body") {
+            self.walk_children(body, fn_qname.as_deref());
+        }
+    }
+
+    fn visit_class_definition(
+        &mut self,
+        node: Node,
+        outer: Option<Node>,
+        enclosing_scope: Option<&str>,
+    ) {
+        if let Some(name_node) = node.child_by_field_name("name") {
+            self.note_binding(enclosing_scope, self.text(name_node), false);
+        }
+        // Methods inside a class look up their own symbol_qname_for; statements
+        // directly in the class body have no callable scope.
+        let _ = outer;
+        if let Some(body) = node.child_by_field_name("body") {
+            self.walk_children(body, None);
+        }
+    }
+
+    fn visit_decorator(&mut self, decorator: Node, def_node: Node, target_qname: &str) {
+        let mut cursor = decorator.walk();
+        let Some(expr) = decorator.named_children(&mut cursor).next() else {
+            return;
+        };
+        let fn_name = def_node
+            .child_by_field_name("name")
+            .map(|n| self.text(n))
+            .unwrap_or("");
+
+        // 1. @pytest.fixture / @pytest.fixture(...) / @fixture / @fixture(...)
+        if def_node.kind() == "function_definition" {
+            let (is_fixture, call_args) = match expr.kind() {
+                "identifier" => (self.text(expr) == "fixture", None),
+                "attribute" => (
+                    dotted_chain(expr, self.source)
+                        .is_some_and(|c| c == "pytest.fixture" || c.ends_with(".fixture")),
+                    None,
+                ),
+                "call" => {
+                    let callee = expr
+                        .child_by_field_name("function")
+                        .and_then(|f| dotted_chain(f, self.source));
+                    let matched = callee.as_deref().is_some_and(|c| {
+                        c == "fixture" || c == "pytest.fixture" || c.ends_with(".fixture")
+                    });
+                    (matched, expr.child_by_field_name("arguments"))
+                }
+                _ => (false, None),
+            };
+            if is_fixture && !fn_name.is_empty() {
+                let fixture_name = call_args
+                    .and_then(|args| self.keyword_string_arg(args, "name"))
+                    .unwrap_or_else(|| fn_name.to_string());
+                self.facts.pytest_fixtures.push(PyFixtureFact {
+                    function_qname: target_qname.to_string(),
+                    fixture_name,
+                    start_byte: decorator.start_byte(),
+                });
+                return;
+            }
+        }
+
+        // 2. @pytest.mark.parametrize(...) / @mark.parametrize(...) / @parametrize(...)
+        if expr.kind() == "call" {
+            let callee = expr
+                .child_by_field_name("function")
+                .and_then(|f| dotted_chain(f, self.source));
+            let is_parametrize = callee.as_deref().is_some_and(|c| {
+                c == "parametrize" || c == "mark.parametrize" || c.ends_with(".mark.parametrize")
+            });
+            if is_parametrize {
+                if let Some(args) = expr.child_by_field_name("arguments") {
+                    let (param_names, opaque) = self.extract_parametrize_names(args);
+                    self.facts.pytest_parametrize.push(PyParametrizeFact {
+                        target_qname: target_qname.to_string(),
+                        param_names,
+                        opaque,
+                        start_byte: decorator.start_byte(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn keyword_string_arg(&self, args: Node, kw_name: &str) -> Option<String> {
+        let mut cursor = args.walk();
+        for child in args.named_children(&mut cursor) {
+            if child.kind() == "keyword_argument" {
+                let name = child.child_by_field_name("name").map(|n| self.text(n));
+                if name == Some(kw_name) {
+                    if let Some(val) = child.child_by_field_name("value") {
+                        return extract_string_literal(val, self.source);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn extract_parametrize_names(&self, args: Node) -> (Vec<String>, bool) {
+        let mut cursor = args.walk();
+        let mut first_arg: Option<Node> = None;
+        for child in args.named_children(&mut cursor) {
+            if child.kind() == "keyword_argument" {
+                if child.child_by_field_name("name").map(|n| self.text(n)) == Some("argnames") {
+                    first_arg = child.child_by_field_name("value");
+                    break;
+                }
+            } else if first_arg.is_none() {
+                first_arg = Some(child);
+                break;
+            }
+        }
+        let Some(arg) = first_arg else {
+            return (Vec::new(), true);
+        };
+        if let Some(s) = extract_string_literal(arg, self.source) {
+            let mut names: Vec<String> = s
+                .split(',')
+                .map(str::trim)
+                .filter(|part| is_plain_ident(part))
+                .map(str::to_string)
+                .collect();
+            names.sort();
+            names.dedup();
+            return (names, false);
+        }
+        if matches!(arg.kind(), "tuple" | "list") {
+            let mut names = Vec::new();
+            let mut c = arg.walk();
+            for item in arg.named_children(&mut c) {
+                match extract_string_literal(item, self.source) {
+                    Some(s) if is_plain_ident(s.trim()) => names.push(s.trim().to_string()),
+                    _ => return (Vec::new(), true),
+                }
+            }
+            names.sort();
+            names.dedup();
+            return (names, false);
+        }
+        (Vec::new(), true)
+    }
+
+    fn visit_assignment(&mut self, node: Node, scope: Option<&str>) {
+        if let Some(left) = node.child_by_field_name("left") {
+            self.collect_pattern_bindings(left, scope);
+
+            if let Some(right) = node.child_by_field_name("right") {
+                // 1. Attribute-read assignment: `log = result.loss_log` (`py.Z6e`)
+                if left.kind() == "identifier" && right.kind() == "attribute" {
+                    if let (Some(obj), Some(attr)) = (
+                        right.child_by_field_name("object"),
+                        right.child_by_field_name("attribute"),
+                    ) {
+                        if let Some(receiver) = dotted_chain(obj, self.source) {
+                            let attribute = self.text(attr);
+                            if is_plain_ident(attribute) {
+                                self.facts.attr_assigns.push(PyAttrAssign {
+                                    scope: scope.map(str::to_string),
+                                    target: self.text(left).to_string(),
+                                    receiver,
+                                    attribute: attribute.to_string(),
+                                    start_byte: node.start_byte(),
+                                });
+                            }
                         }
                     }
+                }
+
+                // 2. Tuple-unpack assignment: `table, other = unannotated_pair()` (`py.Z4`)
+                if matches!(
+                    left.kind(),
+                    "pattern_list" | "tuple_pattern" | "list_pattern"
+                ) && right.kind() == "call"
+                {
+                    if let Some(targets) = self.plain_unpack_targets(left) {
+                        if targets.len() >= 2 {
+                            if let Some(callee) = right
+                                .child_by_field_name("function")
+                                .and_then(|f| dotted_chain(f, self.source))
+                            {
+                                self.facts.tuple_unpacks.push(PyTupleUnpack {
+                                    scope: scope.map(str::to_string),
+                                    targets,
+                                    callee,
+                                    start_byte: node.start_byte(),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                self.visit_node(right, scope);
+            }
+        }
+    }
+
+    fn plain_unpack_targets(&self, node: Node) -> Option<Vec<String>> {
+        let mut targets = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "identifier" {
+                let name = self.text(child);
+                if is_plain_ident(name) {
+                    targets.push(name.to_string());
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        Some(targets)
+    }
+
+    fn note_param(&mut self, scope: Option<&str>, name: &str) {
+        self.note_binding(scope, name, false);
+        if let Some(scope) = scope {
+            if !name.is_empty() && is_plain_ident(name) {
+                self.facts.callable_params.push(PyLocalRebind {
+                    scope: scope.to_string(),
+                    name: name.to_string(),
+                });
+            }
+        }
+    }
+
+    fn collect_parameter_bindings(&mut self, params: Node, scope: Option<&str>) {
+        let mut cursor = params.walk();
+        for child in params.named_children(&mut cursor) {
+            match child.kind() {
+                "identifier" => self.note_param(scope, self.text(child)),
+                "typed_parameter" => {
+                    let mut c = child.walk();
+                    let ident = child
+                        .named_children(&mut c)
+                        .find(|n| n.kind() == "identifier");
+                    if let Some(ident) = ident {
+                        self.note_param(scope, self.text(ident));
+                    }
+                }
+                "default_parameter" | "typed_default_parameter" => {
+                    if let Some(name) = child.child_by_field_name("name") {
+                        if name.kind() == "identifier" {
+                            self.note_param(scope, self.text(name));
+                        }
+                    }
+                }
+                "list_splat_pattern" | "dictionary_splat_pattern" => {
+                    let mut c = child.walk();
+                    let ident = child
+                        .named_children(&mut c)
+                        .find(|n| n.kind() == "identifier");
+                    if let Some(ident) = ident {
+                        self.note_param(scope, self.text(ident));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_param_rebindings(&mut self, params: Node, scope: Option<&str>) {
+        let mut cursor = params.walk();
+        for child in params.named_children(&mut cursor) {
+            match child.kind() {
+                "identifier" => self.note_binding(scope, self.text(child), false),
+                "typed_parameter" | "list_splat_pattern" | "dictionary_splat_pattern" => {
+                    let mut c = child.walk();
+                    let ident = child
+                        .named_children(&mut c)
+                        .find(|n| n.kind() == "identifier");
+                    if let Some(ident) = ident {
+                        self.note_binding(scope, self.text(ident), false);
+                    }
+                }
+                "default_parameter" | "typed_default_parameter" => {
+                    if let Some(name) = child.child_by_field_name("name") {
+                        if name.kind() == "identifier" {
+                            self.note_binding(scope, self.text(name), false);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_case_pattern_bindings(&mut self, node: Node, scope: Option<&str>) {
+        if self.depth >= MAX_WALK_DEPTH {
+            if !self.facts.capped {
+                self.facts.capped = true;
+                self.diagnostics.push(
+                    "pyfacts: recursion depth limit reached; Python side-table facts marked capped"
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        self.depth += 1;
+        match node.kind() {
+            "identifier" => {
+                let text = self.text(node);
+                if text != "_" {
+                    self.note_binding(scope, text, false);
+                }
+            }
+            "dotted_name" => {
+                // A single-identifier `dotted_name` inside `case_pattern` is a
+                // capture pattern (`case cr:`); a multi-segment dotted name
+                // (`case Color.RED:`) is a value pattern and binds nothing.
+                let text = self.text(node);
+                if !text.contains('.') && text != "_" {
+                    self.note_binding(scope, text, false);
+                }
+            }
+            "as_pattern" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_case_pattern_bindings(child, scope);
+                }
+            }
+            "case_pattern" | "union_pattern" | "list_pattern" | "tuple_pattern"
+            | "splat_pattern" | "dict_pattern" | "keyword_pattern" | "class_pattern" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    // For `class_pattern`, skip the class name itself (first
+                    // `dotted_name` child), only capture argument patterns.
+                    if node.kind() == "class_pattern"
+                        && child.kind() == "dotted_name"
+                        && node.named_child(0).map(|n| n.id()) == Some(child.id())
+                    {
+                        continue;
+                    }
+                    self.collect_case_pattern_bindings(child, scope);
+                }
+            }
+            _ => {}
+        }
+        self.depth -= 1;
+    }
+
+    fn collect_pattern_bindings(&mut self, node: Node, scope: Option<&str>) {
+        if self.depth >= MAX_WALK_DEPTH {
+            if !self.facts.capped {
+                self.facts.capped = true;
+                self.diagnostics.push(
+                    "pyfacts: recursion depth limit reached; Python side-table facts marked capped"
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        self.depth += 1;
+        match node.kind() {
+            "identifier" => self.note_binding(scope, self.text(node), false),
+            "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_pattern_bindings(child, scope);
                 }
             }
             "as_pattern" => {
                 if let Some(alias) = node.child_by_field_name("alias") {
-                    collect_python_target_names(alias, source, &mut non_import_bound);
+                    self.collect_pattern_bindings(alias, scope);
                 }
             }
-            "except_clause" => {
-                let mut c = node.walk();
-                for child in node.named_children(&mut c) {
+            "as_pattern_target" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_pattern_bindings(child, scope);
+                }
+            }
+            // `self.x = ...` and `d[k] = ...` mutate attributes/subscripts,
+            // they do NOT rebind the variable `self` or `d`.
+            "attribute" | "subscript" => {}
+            _ => {}
+        }
+        self.depth -= 1;
+    }
+
+    fn collect_with_clause_bindings(&mut self, with_clause: Node, scope: Option<&str>) {
+        let mut cursor = with_clause.walk();
+        for item in with_clause.named_children(&mut cursor) {
+            if item.kind() == "with_item" {
+                let mut c = item.walk();
+                for child in item.named_children(&mut c) {
                     if child.kind() == "as_pattern" {
                         if let Some(alias) = child.child_by_field_name("alias") {
-                            collect_python_target_names(alias, source, &mut non_import_bound);
+                            self.collect_pattern_bindings(alias, scope);
                         }
                     }
                 }
             }
-            "delete_statement" | "global_statement" | "nonlocal_statement" => {
-                let mut c = node.walk();
-                for child in node.named_children(&mut c) {
-                    collect_python_target_names(child, source, &mut non_import_bound);
-                }
-            }
-            "case_clause" => {
-                let mut c = node.walk();
-                for child in node.named_children(&mut c) {
-                    if child.kind() == "case_pattern" {
-                        collect_python_pattern_names(child, source, &mut non_import_bound);
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        let child_top_level = is_top_level
-            && !matches!(
-                node.kind(),
-                "if_statement"
-                    | "try_statement"
-                    | "for_statement"
-                    | "while_statement"
-                    | "with_statement"
-                    | "match_statement"
-                    | "elif_clause"
-                    | "else_clause"
-                    | "except_clause"
-                    | "finally_clause"
-                    | "case_clause"
-            );
-        let mut c = node.walk();
-        for child in node.named_children(&mut c) {
-            work.push((child, child_top_level));
         }
     }
 
-    for (alias, (count, start_byte)) in imports {
-        if count == 1 && !non_import_bound.contains(&alias) {
-            if let Some(start) = start_byte {
-                extra
-                    .safe_local_import_aliases
-                    .push((qname.to_string(), alias, start));
-            }
-        }
-    }
-}
-
-fn collect_python_import_local_names(node: Node, source: &str, out: &mut Vec<String>) {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        match child.kind() {
-            "aliased_import" => {
+    fn collect_except_bindings(&mut self, except_node: Node, scope: Option<&str>) {
+        let mut cursor = except_node.walk();
+        for child in except_node.named_children(&mut cursor) {
+            if child.kind() == "as_pattern" {
                 if let Some(alias) = child.child_by_field_name("alias") {
-                    out.push(get_node_text(alias, source));
+                    self.collect_pattern_bindings(alias, scope);
                 }
-            }
-            "dotted_name" => {
-                if node.kind() == "import_from_statement"
-                    && node
-                        .child_by_field_name("module_name")
-                        .is_some_and(|m| m.id() == child.id())
-                {
-                    continue;
+            } else if child.kind() == "identifier" {
+                // `except E, e:` or named target child
+                if except_node.child_by_field_name("value").map(|n| n.id()) != Some(child.id()) {
+                    self.note_binding(scope, self.text(child), false);
                 }
-                let text = get_node_text(child, source);
-                let local = if node.kind() == "import_statement" {
-                    text.split('.').next().unwrap_or(&text)
-                } else {
-                    text.rsplit('.').next().unwrap_or(&text)
-                };
-                if !local.is_empty() {
-                    out.push(local.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_python_target_names(node: Node, source: &str, out: &mut BTreeSet<String>) {
-    match node.kind() {
-        "identifier" => {
-            let name = get_node_text(node, source);
-            if !name.is_empty() && name != "_" {
-                out.insert(name);
-            }
-        }
-        "attribute" | "subscript" => {
-            // `x.y = 1` or `x[0] = 1` mutates `x`, does not rebind `x`.
-        }
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                collect_python_target_names(child, source, out);
             }
         }
     }
-}
 
-fn collect_python_pattern_names(node: Node, source: &str, out: &mut BTreeSet<String>) {
-    match node.kind() {
-        "identifier" => {
-            let name = get_node_text(node, source);
-            if !name.is_empty() && name != "_" {
-                out.insert(name);
-            }
-        }
-        "typed_parameter" | "default_parameter" | "typed_default_parameter" => {
-            if let Some(name) = node.child_by_field_name("name") {
-                collect_python_pattern_names(name, source, out);
-            } else if let Some(first) = node.named_child(0) {
-                collect_python_pattern_names(first, source, out);
-            }
-        }
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                collect_python_pattern_names(child, source, out);
-            }
-        }
-    }
-}
-
-/// Collects `@pytest.fixture` and `@pytest.mark.parametrize(...)` decorators.
-fn collect_pytest_decorators(
-    func: Node,
-    source: &str,
-    qname: &str,
-    has_pytest_import: bool,
-    extra: &mut PythonExtraFacts,
-) {
-    let Some(parent) = func.parent().filter(|p| p.kind() == "decorated_definition") else {
-        return;
-    };
-    let mut cursor = parent.walk();
-    for child in parent.named_children(&mut cursor) {
-        if child.kind() != "decorator" {
-            continue;
-        }
-        let text = get_node_text(child, source);
-        let head = text.trim().trim_start_matches('@').trim();
-        if has_pytest_import
-            && (head == "pytest.fixture"
-                || head.starts_with("pytest.fixture(")
-                || head == "fixture"
-                || head.starts_with("fixture("))
-        {
-            extra.pytest_fixtures.push(qname.to_string());
-        }
-        if head.contains("parametrize(") {
-            // Find the call node inside the decorator and read its first argument.
-            if let Some(call) = find_first_kind(child, "call") {
-                if let Some(args) = call.child_by_field_name("arguments") {
-                    if let Some(first_arg) = args.named_child(0) {
-                        for param in extract_parametrize_names(first_arg, source) {
-                            extra.parametrized_params.push((qname.to_string(), param));
-                        }
+    fn collect_import_bindings(&mut self, node: Node, scope: Option<&str>) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "aliased_import" => {
+                    if let Some(alias) = child.child_by_field_name("alias") {
+                        self.note_binding(scope, self.text(alias), true);
                     }
                 }
+                "dotted_name" => {
+                    // For `import a.b`, Python binds `a`; for `from x import y`,
+                    // `module_name` is `x` (skip) and imported name is `y`.
+                    if node.kind() == "import_from_statement"
+                        && node.child_by_field_name("module_name").map(|n| n.id())
+                            == Some(child.id())
+                    {
+                        continue;
+                    }
+                    let text = self.text(child);
+                    let bound = if node.kind() == "import_statement" {
+                        text.split('.').next().unwrap_or(text)
+                    } else {
+                        text
+                    };
+                    self.note_binding(scope, bound, true);
+                }
+                _ => {}
             }
+        }
+    }
+
+    fn record_return_or_yield(&mut self, node: Node, fn_qname: &str, is_yield: bool) {
+        let mut cursor = node.walk();
+        let value = node.named_children(&mut cursor).next();
+        let Some(val) = value else {
+            // Bare `return` or `yield` returns `None` -> opaque single value.
+            if !is_yield {
+                self.facts.return_shapes.push(PyReturnFact {
+                    function_qname: fn_qname.to_string(),
+                    elements: vec![PyReturnExpr::Opaque],
+                    is_tuple: false,
+                    start_byte: node.start_byte(),
+                });
+            }
+            return;
+        };
+        if matches!(val.kind(), "expression_list" | "tuple") {
+            let mut elements = Vec::new();
+            let mut c = val.walk();
+            for elem in val.named_children(&mut c) {
+                elements.push(self.classify_return_expr(elem));
+            }
+            if !elements.is_empty() {
+                self.facts.return_shapes.push(PyReturnFact {
+                    function_qname: fn_qname.to_string(),
+                    elements,
+                    is_tuple: true,
+                    start_byte: node.start_byte(),
+                });
+            }
+        } else {
+            let expr = self.classify_return_expr(val);
+            self.facts.return_shapes.push(PyReturnFact {
+                function_qname: fn_qname.to_string(),
+                elements: vec![expr],
+                is_tuple: false,
+                start_byte: node.start_byte(),
+            });
+        }
+    }
+
+    fn classify_return_expr(&self, node: Node) -> PyReturnExpr {
+        match node.kind() {
+            "identifier" => {
+                let name = self.text(node);
+                if is_plain_ident(name) {
+                    PyReturnExpr::Local(name.to_string())
+                } else {
+                    PyReturnExpr::Opaque
+                }
+            }
+            "call" => node
+                .child_by_field_name("function")
+                .and_then(|f| dotted_chain(f, self.source))
+                .map(PyReturnExpr::Call)
+                .unwrap_or(PyReturnExpr::Opaque),
+            "parenthesized_expression" => {
+                let mut c = node.walk();
+                let inner = node.named_children(&mut c).next();
+                inner
+                    .map(|inner| self.classify_return_expr(inner))
+                    .unwrap_or(PyReturnExpr::Opaque)
+            }
+            _ => PyReturnExpr::Opaque,
+        }
+    }
+
+    fn finish(mut self) -> PyFacts {
+        for ((scope, name), count) in self.binding_counts {
+            if count > 1 {
+                self.facts
+                    .multi_bound_locals
+                    .push(PyLocalRebind { scope, name });
+            }
+        }
+        self.facts.local_rebindings.sort();
+        self.facts.local_rebindings.dedup();
+        self.facts.multi_bound_locals.sort();
+        self.facts.multi_bound_locals.dedup();
+        self.facts.callable_params.sort();
+        self.facts.callable_params.dedup();
+        self.facts.attr_assigns.sort();
+        self.facts.attr_assigns.dedup();
+        self.facts.pytest_fixtures.sort();
+        self.facts.pytest_fixtures.dedup();
+        self.facts.pytest_parametrize.sort();
+        self.facts.pytest_parametrize.dedup();
+        self.facts.tuple_unpacks.sort();
+        self.facts.tuple_unpacks.dedup();
+        self.facts.return_shapes.sort();
+        self.facts.return_shapes.dedup();
+
+        PyFacts {
+            dynamic_dispatch: Vec::new(),
+            py_facts: Some(self.facts),
+            diagnostics: self.diagnostics,
         }
     }
 }
 
-fn find_first_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
-    if node.kind() == kind {
-        return Some(node);
+fn is_plain_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn dotted_chain(node: Node, source: &str) -> Option<String> {
+    dotted_chain_bounded(node, source, 0)
+}
+
+fn dotted_chain_bounded(node: Node, source: &str, depth: usize) -> Option<String> {
+    if depth >= 32 {
+        return None;
     }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if let Some(found) = find_first_kind(child, kind) {
-            return Some(found);
+    match node.kind() {
+        "identifier" => {
+            let text = node.utf8_text(source.as_bytes()).ok()?;
+            is_plain_ident(text).then(|| text.to_string())
+        }
+        "attribute" => {
+            let obj = dotted_chain_bounded(node.child_by_field_name("object")?, source, depth + 1)?;
+            let attr = node
+                .child_by_field_name("attribute")?
+                .utf8_text(source.as_bytes())
+                .ok()?;
+            is_plain_ident(attr).then(|| format!("{obj}.{attr}"))
+        }
+        _ => None,
+    }
+}
+
+fn extract_string_literal(node: Node, source: &str) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let raw = node.utf8_text(source.as_bytes()).ok()?;
+    // Reject f-strings and byte strings.
+    let prefix_end = raw.find(['\'', '"'])?;
+    let prefix = &raw[..prefix_end];
+    if prefix.contains('f') || prefix.contains('F') || prefix.contains('b') || prefix.contains('B')
+    {
+        return None;
+    }
+    let body = &raw[prefix_end..];
+    for delim in ["\"\"\"", "'''", "\"", "'"] {
+        if body.len() >= delim.len() * 2 && body.starts_with(delim) && body.ends_with(delim) {
+            return Some(body[delim.len()..body.len() - delim.len()].to_string());
         }
     }
     None
 }
 
-fn extract_parametrize_names(node: Node, source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    match node.kind() {
-        "string" => {
-            let raw = get_node_text(node, source);
-            let stripped = raw.trim().trim_matches(|c| c == '"' || c == '\'');
-            for part in stripped.split(',') {
-                let p = part.trim();
-                if !p.is_empty() {
-                    out.push(p.to_string());
-                }
-            }
-        }
-        "list" | "tuple" => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "string" {
-                    let raw = get_node_text(child, source);
-                    let stripped = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-                    if !stripped.is_empty() {
-                        out.push(stripped.to_string());
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
 
-/// Collects unannotated single-call returns (`return make_engine()`) and
-/// tuple-of-constructed-locals returns (`table = ZqTable(); return table, other`).
-fn collect_return_facts(func: Node, source: &str, qname: &str, extra: &mut PythonExtraFacts) {
-    // Only for unannotated functions.
-    if func.child_by_field_name("return_type").is_some() {
-        return;
-    }
-    let Some(body) = func.child_by_field_name("body") else {
-        return;
-    };
-
-    // Collect unambiguous local `x = Callee(...)` assignments in `func`'s body.
-    let mut local_calls: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut returns: Vec<Node> = Vec::new();
-    let mut stack = vec![body];
-    while let Some(node) = stack.pop() {
-        match node.kind() {
-            "function_definition" | "class_definition" | "lambda" => continue,
-            "return_statement" => {
-                returns.push(node);
-                continue;
-            }
-            "assignment" => {
-                if let (Some(left), Some(right)) = (
-                    node.child_by_field_name("left"),
-                    node.child_by_field_name("right"),
-                ) {
-                    if left.kind() == "identifier" {
-                        let name = get_node_text(left, source);
-                        let callee = bare_call_name(right, source);
-                        match local_calls.entry(name) {
-                            std::collections::btree_map::Entry::Vacant(slot) => {
-                                slot.insert(callee);
-                            }
-                            std::collections::btree_map::Entry::Occupied(mut slot) => {
-                                if *slot.get() != callee {
-                                    slot.insert(None);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
+    fn parse_python(src: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .expect("python grammar");
+        parser.parse(src, None).expect("parse")
     }
 
-    if returns.is_empty() {
-        return;
+    #[test]
+    fn collect_emits_sorted_deterministic_facts() {
+        let src = r#"
+import pytest
+
+@pytest.fixture
+def env() -> Env:
+    return Env()
+
+@pytest.mark.parametrize("z,a", [(1, 2)])
+def test_it(env, z, a):
+    b = env.field_b
+    a_val = env.field_a
+    x, y = make_pair()
+    return x, y
+"#;
+        let ext = crate::extract_file("tests/test_ex.py", src);
+        let tree = parse_python(src);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let first = collect(tree.root_node(), src, "python", &ext.symbols, deadline);
+        let second = collect(tree.root_node(), src, "python", &ext.symbols, deadline);
+        assert_eq!(first.py_facts, second.py_facts);
+        let facts = first.py_facts.expect("py_facts present");
+        assert!(!facts.capped);
+        assert!(first.diagnostics.is_empty());
+        assert_eq!(facts.pytest_fixtures.len(), 1);
+        assert_eq!(facts.pytest_fixtures[0].fixture_name, "env");
+        assert_eq!(facts.pytest_parametrize.len(), 1);
+        assert_eq!(facts.pytest_parametrize[0].param_names, vec!["a", "z"]);
+        assert_eq!(facts.attr_assigns.len(), 2);
+        assert!(facts.attr_assigns.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(facts.tuple_unpacks.len(), 1);
+        assert_eq!(
+            facts.tuple_unpacks[0].targets,
+            vec!["x".to_string(), "y".to_string()]
+        );
     }
 
-    // 1. Single bare-call return (`return make_engine()`, `return Engine(5)`).
-    let mut single_callee: Option<String> = None;
-    let mut single_ok = true;
-    for ret in &returns {
-        let Some(expr) = ret.named_child(0) else {
-            single_ok = false;
-            break;
-        };
-        let callee = bare_call_name(expr, source).or_else(|| {
-            (expr.kind() == "identifier")
-                .then(|| {
-                    local_calls
-                        .get(&get_node_text(expr, source))
-                        .cloned()
-                        .flatten()
-                })
-                .flatten()
-        });
-        match (&single_callee, callee) {
-            (None, Some(c)) => single_callee = Some(c),
-            (Some(prev), Some(c)) if *prev == c => {}
-            _ => {
-                single_ok = false;
-                break;
-            }
+    #[test]
+    fn collect_records_diagnostic_and_caps_on_expired_deadline() {
+        // Generate > 64 AST nodes so the periodic deadline check fires.
+        let mut src = String::from("def big(x):\n");
+        for i in 0..40 {
+            src.push_str(&format!("    v{i} = x.a{i}\n"));
         }
+        let ext = crate::extract_file("pkg/big.py", &src);
+        let tree = parse_python(&src);
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let out = collect(tree.root_node(), &src, "python", &ext.symbols, expired);
+        let facts = out.py_facts.expect("py_facts present");
+        assert!(facts.capped, "expired deadline must set capped = true");
+        assert!(
+            !out.diagnostics.is_empty(),
+            "expired deadline must emit a diagnostic"
+        );
     }
-    if single_ok {
-        if let Some(callee) = single_callee {
-            extra.inferred_returns.push((qname.to_string(), callee));
-            return;
-        }
-    }
-
-    // 2. Tuple return (`return table, other` or `return (table, other)`).
-    let mut tuple_types: Option<Vec<Option<String>>> = None;
-    let mut tuple_ok = true;
-    for ret in &returns {
-        let Some(expr) = ret.named_child(0) else {
-            tuple_ok = false;
-            break;
-        };
-        if !matches!(expr.kind(), "expression_list" | "tuple") {
-            tuple_ok = false;
-            break;
-        }
-        let mut elems = Vec::new();
-        let mut c = expr.walk();
-        for elem in expr.named_children(&mut c) {
-            let ty = bare_call_name(elem, source).or_else(|| {
-                (elem.kind() == "identifier")
-                    .then(|| {
-                        local_calls
-                            .get(&get_node_text(elem, source))
-                            .cloned()
-                            .flatten()
-                    })
-                    .flatten()
-            });
-            elems.push(ty);
-        }
-        if elems.len() < 2 {
-            tuple_ok = false;
-            break;
-        }
-        match &tuple_types {
-            None => tuple_types = Some(elems),
-            Some(prev) if *prev == elems => {}
-            _ => {
-                tuple_ok = false;
-                break;
-            }
-        }
-    }
-    if tuple_ok {
-        if let Some(elems) = tuple_types {
-            if elems.iter().any(Option::is_some) {
-                extra.tuple_returns.push((qname.to_string(), elems));
-            }
-        }
-    }
-}
-
-fn bare_call_name(node: Node, source: &str) -> Option<String> {
-    if node.kind() != "call" {
-        return None;
-    }
-    let func = node.child_by_field_name("function")?;
-    if func.kind() == "identifier" {
-        let name = get_node_text(func, source);
-        (!name.is_empty()).then_some(name)
-    } else {
-        None
-    }
-}
-
-/// Returns an initializer hint for a Python local variable `name` inside `scope`
-/// when `name` is assigned unambiguously once in `scope` by:
-/// - an attribute read (`log = result.loss_log`) -> `"attr_read:result.loss_log"`
-/// - a tuple unpack of a bare call (`table, other = unannotated_pair()`) -> `"tuple_elem:0:unannotated_pair"`
-pub(crate) fn local_initializer_hint(scope: Node, source: &str, name: &str) -> Option<String> {
-    if scope.kind() != "function_definition" {
-        return None;
-    }
-    let body = scope.child_by_field_name("body")?;
-    let mut found: Option<String> = None;
-    let mut stack = vec![body];
-    while let Some(node) = stack.pop() {
-        match node.kind() {
-            "function_definition" | "class_definition" | "lambda" => continue,
-            "assignment" => {
-                let (Some(left), Some(right)) = (
-                    node.child_by_field_name("left"),
-                    node.child_by_field_name("right"),
-                ) else {
-                    continue;
-                };
-                // Case 1: `log = result.loss_log`
-                if left.kind() == "identifier" && get_node_text(left, source) == name {
-                    if right.kind() == "attribute" {
-                        if let (Some(obj), Some(attr)) = (
-                            right.child_by_field_name("object"),
-                            right.child_by_field_name("attribute"),
-                        ) {
-                            if obj.kind() == "identifier" && attr.kind() == "identifier" {
-                                let obj_t = get_node_text(obj, source);
-                                let attr_t = get_node_text(attr, source);
-                                let hint = format!("attr_read:{obj_t}.{attr_t}");
-                                if found.as_ref().is_some_and(|prev| prev != &hint) {
-                                    return None;
-                                }
-                                found = Some(hint);
-                                continue;
-                            }
-                        }
-                    }
-                    // Assigned something else -> not a single unambiguous hint.
-                    return None;
-                }
-                // Case 2: `table, other = unannotated_pair()`
-                if matches!(left.kind(), "pattern_list" | "tuple_pattern") {
-                    let mut c = left.walk();
-                    let targets: Vec<Node> = left.named_children(&mut c).collect();
-                    if let Some(idx) = targets
-                        .iter()
-                        .position(|t| t.kind() == "identifier" && get_node_text(*t, source) == name)
-                    {
-                        if let Some(callee) = bare_call_name(right, source) {
-                            let hint = format!("tuple_elem:{idx}:{callee}");
-                            if found.as_ref().is_some_and(|prev| prev != &hint) {
-                                return None;
-                            }
-                            found = Some(hint);
-                            continue;
-                        }
-                        return None;
-                    }
-                }
-            }
-            "augmented_assignment" | "for_statement" => {
-                if let Some(left) = node.child_by_field_name("left") {
-                    let mut names = BTreeSet::new();
-                    collect_python_target_names(left, source, &mut names);
-                    if names.contains(name) {
-                        return None;
-                    }
-                }
-            }
-            _ => {}
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    found
 }

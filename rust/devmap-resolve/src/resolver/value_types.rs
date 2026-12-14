@@ -13,10 +13,23 @@ impl Resolver {
                 .iter()
                 .filter(|(_, kind, candidate_family, _)| {
                     family.admits(*candidate_family)
-                        && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
+                        && (matches!(kind, SymbolKind::Class | SymbolKind::Struct)
+                            || (family == LangFamily::Kotlin && *kind == SymbolKind::Interface))
                 })
                 .count()
                 == 1
+        })
+    }
+
+    pub(super) fn has_any_indexed_type(&self, family: LangFamily, name: &str) -> bool {
+        self.symbol_index.get(name).is_some_and(|candidates| {
+            candidates.iter().any(|(_, kind, candidate_family, _)| {
+                family.admits(*candidate_family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
+                    )
+            })
         })
     }
 
@@ -310,12 +323,11 @@ impl Resolver {
             self.unique_type_method(family, owner, function)
         } else if let Some((receiver, function)) = shape.rsplit_once('.') {
             let root = Self::path_root(receiver);
-            if !Self::is_plain_ident(function)
-                || scope.is_some_and(|scope| self.scope_shadows(family, file, scope, root))
-            {
+            let shadowed = scope.is_some_and(|scope| self.scope_shadows(family, file, scope, root));
+            if !Self::is_plain_ident(function) || (shadowed && family != LangFamily::CSharp) {
                 return None;
             }
-            if Self::is_plain_ident(receiver) {
+            if Self::is_plain_ident(receiver) && !shadowed {
                 let module = self
                     .import_binding_at(family, file, scope, receiver)
                     .filter(|_| !self.is_value_import(file, receiver));
@@ -343,31 +355,41 @@ impl Resolver {
             {
                 return None;
             }
+            if family == LangFamily::Kotlin {
+                if let Some(owner) = scope
+                    .and_then(|s| self.self_type_at(file, LangFamily::Kotlin, s))
+                    .or_else(|| {
+                        scope
+                            .and_then(|s| s.strip_prefix(&format!("{file}::")))
+                            .filter(|rest| !rest.is_empty() && !rest.contains('.'))
+                            .map(str::to_string)
+                    })
+                {
+                    if let Some(hits) =
+                        self.type_methods
+                            .get(&(LangFamily::Kotlin, owner, shape.to_string()))
+                    {
+                        let same_file: Vec<_> =
+                            hits.iter().filter(|(path, _)| path == file).collect();
+                        if same_file.len() == 1 {
+                            return Some(same_file[0].clone());
+                        }
+                        if same_file.len() > 1 {
+                            return None;
+                        }
+                    }
+                }
+            }
             match self.lookup_in_package(file, shape) {
                 Some(found) => Some(found),
                 None => {
-                    // Kotlin member factory inside the same class (`private val svc = zqBuild()`).
-                    if family == LangFamily::Kotlin {
-                        if let Some(owner) = scope.and_then(|s| {
-                            self.declaring_type_of(file, s)
-                                .map(str::to_string)
-                                .or_else(|| self.self_type_at(file, LangFamily::Kotlin, s))
-                                .or_else(|| {
-                                    let tail = s.rsplit("::").next().unwrap_or(s);
-                                    Some(tail.rsplit('.').next().unwrap_or(tail).to_string())
-                                })
-                        }) {
-                            if let Some(hits) = self.type_methods.get(&(
-                                LangFamily::Kotlin,
-                                owner,
-                                shape.to_string(),
-                            )) {
-                                let local: Vec<_> =
-                                    hits.iter().filter(|(p, _)| p == file).collect();
-                                if local.len() == 1 {
-                                    return Some(local[0].clone());
-                                }
-                            }
+                    if family == LangFamily::Swift {
+                        if let Some((target_file, target_sym, _)) =
+                            self.same_swift_module_target(file, shape, |kind| {
+                                matches!(kind, SymbolKind::Function | SymbolKind::Method)
+                            })
+                        {
+                            return Some((target_file, target_sym));
                         }
                     }
                     if family == LangFamily::Python
@@ -461,16 +483,27 @@ impl Resolver {
         scope: Option<&str>,
         shape: &str,
     ) -> Option<String> {
-        // Kotlin stdlib String-returning methods (`title.lowercase()`, `kg.Z1`).
+        self.factory_return_type_with_args(family, file, scope, shape, None)
+    }
+
+    pub(super) fn factory_return_type_with_args(
+        &self,
+        family: LangFamily,
+        file: &str,
+        scope: Option<&str>,
+        shape: &str,
+        call_type_args: Option<&devmap_extract::model::KotlinCallTypeArg>,
+    ) -> Option<String> {
+        let (awaited, shape) = match shape.strip_prefix("await ") {
+            Some(rest) => (true, rest),
+            None => (false, shape),
+        };
         if family == LangFamily::Kotlin {
             if let Some((recv, method)) = shape.trim().rsplit_once('.') {
-                if Self::is_plain_ident(recv) && Self::is_kotlin_string_returning_method(method) {
-                    let recv_ty = self
-                        .receiver_type_for(file, scope, recv, None)
-                        .or_else(|| self.lookup_declared_type_name(file, scope, recv));
-                    if matches!(recv_ty.as_deref(), Some("String" | "kotlin.String")) {
-                        return Some("String".to_string());
-                    }
+                if Self::kotlin_stdlib_string_method(method)
+                    && self.receiver_type_for(file, scope, recv, None).as_deref() == Some("String")
+                {
+                    return Some("String".to_string());
                 }
             }
         }
@@ -484,72 +517,105 @@ impl Resolver {
         {
             return None;
         }
-        let Some(written) = self
+        let written = self
             .return_types
-            .get(&(callee_file.clone(), callee.clone()))
-        else {
-            // Kotlin expression-body return inference (`private fun zqBuild() = ZqService()`, `kg.Z4`).
-            if family == LangFamily::Kotlin {
-                let inferred = self
-                    .kotlin_inferred_returns
-                    .get(&(callee_file.clone(), callee))?;
-                if Self::is_plain_ident(inferred)
-                    && (self.unique_indexed_type(LangFamily::Kotlin, inferred)
-                        || self.names_one_type_in_both(file, &callee_file, inferred))
-                {
-                    return Some(inferred.clone());
-                }
-            }
-            return None;
-        };
-        let Some(mut nominal) = Self::admissible_nominal_type(written) else {
-            // Kotlin generic collection/stdlib return (`List<String>` -> `List`, `kg.Z3`).
-            // Nullable (`List<String>?`), platform (`List<String>!`), and star-projected
-            // (`List<*>`) types abstain, as does any base name the corpus itself declares.
-            if family == LangFamily::Kotlin {
-                let trimmed = written.trim();
-                if !trimmed.ends_with('?') && !trimmed.ends_with('!') && !trimmed.contains('*') {
-                    if let Some((base, _)) = trimmed.split_once('<') {
-                        let base = base.trim().rsplit('.').next().unwrap_or(base.trim());
-                        let declared_in_corpus = self.symbol_index.get(base).is_some_and(|cands| {
-                            cands.iter().any(|(_, kind, fam, _)| {
-                                LangFamily::Kotlin.admits(*fam)
-                                    && matches!(
-                                        kind,
-                                        SymbolKind::Class
-                                            | SymbolKind::Struct
-                                            | SymbolKind::Interface
-                                    )
-                            })
-                        });
-                        if !declared_in_corpus
-                            && matches!(
-                                base,
-                                "List"
-                                    | "MutableList"
-                                    | "Set"
-                                    | "MutableSet"
-                                    | "Map"
-                                    | "MutableMap"
-                                    | "Collection"
-                                    | "Iterable"
-                                    | "Sequence"
-                                    | "Array"
-                                    | "Flow"
-                                    | "StateFlow"
-                                    | "SharedFlow"
-                                    | "String"
-                            )
-                        {
-                            return Some(base.to_string());
-                        }
-                    }
-                }
-            }
-            return None;
+            .get(&(callee_file.clone(), callee.clone()))?;
+        let mut nominal = if awaited {
+            Self::admissible_awaited_nominal_type_for(Some(family), written)?
+        } else {
+            Self::admissible_nominal_type_for(Some(family), written)?
         };
         if nominal == "Self" {
             nominal = self.declaring_type_of(&callee_file, &callee)?.to_string();
+        }
+        let mut from_call_site = false;
+        if family == LangFamily::Kotlin {
+            if let Some(fact) = self
+                .kotlin_fn_facts
+                .get(&(callee_file.clone(), callee.clone()))
+            {
+                if let Some(tp_idx) = fact.type_params.iter().position(|tp| tp == &nominal) {
+                    let cta = call_type_args?;
+                    let instantiated = cta.type_args.get(tp_idx).or_else(|| {
+                        fact.class_type_params.iter().find_map(|(arg_idx, tp)| {
+                            (tp == &nominal).then(|| {
+                                cta.class_arg_types
+                                    .iter()
+                                    .find_map(|(idx, ty)| (idx == arg_idx).then_some(ty))
+                            })?
+                        })
+                    })?;
+                    nominal = Self::admissible_nominal_type(instantiated)?;
+                    from_call_site = true;
+                }
+            }
+            // Validate Kotlin return types against the lexical/package/import
+            // scope where the type name was written so external imports,
+            // aliases, nested classes, and other packages' namesakes never
+            // hijack the receiver type.
+            let type_site_file = if from_call_site {
+                file
+            } else {
+                callee_file.as_str()
+            };
+            let site = names::NameSite {
+                file: type_site_file,
+                language: "kotlin",
+                enclosing: None,
+                byte_offset: 0,
+                call: false,
+            };
+            match self.resolve_name(&site, &nominal, names::Namespace::Type) {
+                names::NameVerdict::Decl(id) => {
+                    // Only accept top-level Kotlin classes/interfaces (never a
+                    // Java class, a nested type reached bare, or a `typealias`
+                    // which the Kotlin extractor records as `SymbolKind::Struct`).
+                    let is_kotlin_top_level = id.file.ends_with(".kt")
+                        && self.jvm_row_of(&id).is_some_and(|idx| {
+                            let row = &self.jvm_decl_rows[idx];
+                            row.top_level
+                                && matches!(row.kind, SymbolKind::Class | SymbolKind::Interface)
+                        });
+                    if !is_kotlin_top_level {
+                        return None;
+                    }
+                    // Must still be unique or resolve to the same type in both files.
+                    if self.unique_indexed_type(LangFamily::Kotlin, &nominal)
+                        || (id.file.as_ref() == file && id.file.as_ref() == callee_file.as_str())
+                    {
+                        return Some(nominal);
+                    }
+                    return None;
+                }
+                names::NameVerdict::External(fqn) if fqn.starts_with("kotlin.") => {
+                    // Default-imported Kotlin stdlib receiver type (e.g.
+                    // `List<String>`, `Map<String, List<Int>>`, `String`).
+                    if !self.has_any_indexed_type(LangFamily::Kotlin, &nominal) {
+                        return Some(nominal);
+                    }
+                    return None;
+                }
+                names::NameVerdict::Unbound | names::NameVerdict::MaybeExternal => {
+                    // Unindexed receiver type in the same file when no repo
+                    // Kotlin type or external import shares the name.
+                    if !from_call_site
+                        && callee_file == file
+                        && !self.has_any_indexed_type(LangFamily::Kotlin, &nominal)
+                        && !self
+                            .external_imports
+                            .get(type_site_file)
+                            .is_some_and(|m| m.contains_key(&nominal))
+                        && !self
+                            .unindexed_local_imports
+                            .get(type_site_file)
+                            .is_some_and(|m| m.contains_key(&nominal))
+                    {
+                        return Some(nominal);
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
         }
         // The annotation is a name in the callee's file, which the caller may
         // not share: read it there (an alias is the class it aliases).
@@ -562,69 +628,6 @@ impl Resolver {
         .then_some(nominal)
     }
 
-    fn is_kotlin_string_returning_method(method: &str) -> bool {
-        matches!(
-            method,
-            "lowercase"
-                | "uppercase"
-                | "trim"
-                | "trimStart"
-                | "trimEnd"
-                | "substring"
-                | "substringBefore"
-                | "substringAfter"
-                | "substringBeforeLast"
-                | "substringAfterLast"
-                | "replace"
-                | "replaceFirst"
-                | "removePrefix"
-                | "removeSuffix"
-                | "removeSurrounding"
-                | "drop"
-                | "dropLast"
-                | "take"
-                | "takeLast"
-                | "padStart"
-                | "padEnd"
-                | "reversed"
-                | "repeat"
-                | "toLowerCase"
-                | "toUpperCase"
-                | "capitalize"
-                | "decapitalize"
-        )
-    }
-
-    /// Resolves `element_of:<factory>` for Swift closures over a collection
-    /// returned by a factory (`let xs = loadItems(); xs.map { $0.weight() }`).
-    /// Unwraps `[T]` or `Array<T>` from the resolved callee's return type.
-    pub(super) fn collection_factory_element_type(
-        &self,
-        family: LangFamily,
-        file: &str,
-        scope: Option<&str>,
-        shape: &str,
-    ) -> Option<String> {
-        let (callee_file, callee) = self.resolve_factory_callee(family, file, scope, shape)?;
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?;
-        let trimmed = written.trim().trim_end_matches(['?', '!']).trim();
-        let inner = trimmed
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .or_else(|| {
-                trimmed
-                    .strip_prefix("Array<")
-                    .and_then(|s| s.strip_suffix('>'))
-            })?
-            .trim();
-        let nominal = Self::admissible_nominal_type(inner)?;
-        (self.unique_indexed_type(family, &nominal)
-            || self.names_one_type_in_both(file, &callee_file, &nominal))
-        .then_some(nominal)
-    }
-
     pub(super) fn unique_js_ts_interface(&self, name: &str) -> bool {
         let Some(candidates) = self.symbol_index.get(name) else {
             return false;
@@ -632,28 +635,6 @@ impl Resolver {
         let mut count = 0usize;
         for (_, kind, candidate_family, _) in candidates {
             if !LangFamily::JsTs.admits(*candidate_family) {
-                continue;
-            }
-            if matches!(
-                kind,
-                SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
-            ) {
-                count += 1;
-                if count > 1 {
-                    return false;
-                }
-            }
-        }
-        count == 1
-    }
-
-    pub(super) fn unique_kotlin_type_or_interface(&self, name: &str) -> bool {
-        let Some(candidates) = self.symbol_index.get(name) else {
-            return false;
-        };
-        let mut count = 0usize;
-        for (_, kind, candidate_family, _) in candidates {
-            if !LangFamily::Kotlin.admits(*candidate_family) {
                 continue;
             }
             if matches!(
@@ -713,11 +694,15 @@ impl Resolver {
             return false;
         }
         self.symbol_index.get(nominal).is_some_and(|candidates| {
-            candidates.iter().any(|(path, kind, _, identity)| {
-                *path == here.0
-                    && **identity == *here.1
-                    && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
-            })
+            candidates
+                .iter()
+                .any(|(path, kind, candidate_family, identity)| {
+                    *path == here.0
+                        && **identity == *here.1
+                        && (matches!(kind, SymbolKind::Class | SymbolKind::Struct)
+                            || (*kind == SymbolKind::Interface
+                                && LangFamily::JsTs.admits(*candidate_family)))
+                })
         })
     }
 
@@ -854,8 +839,8 @@ impl Resolver {
     /// than a missing one: the loser of the race still got resolved, at
     /// DETERMINISTIC confidence, to the wrong type.
     pub(super) fn bind_receiver(
-        map: &mut BTreeMap<String, String>,
-        poisoned: &mut BTreeSet<String>,
+        map: &mut deps::TrackedMap<String, String>,
+        poisoned: &mut deps::TrackedSet<String>,
         key: String,
         type_name: &str,
     ) {
