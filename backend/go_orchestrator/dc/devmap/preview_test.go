@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 const samplePreviewJSON = `{
@@ -331,5 +332,38 @@ func TestClientPreviewWarmServesPreviewUnderCoreDefault(t *testing.T) {
 	}
 	if got := previewPaths(t, logPath); got != "mcp" {
 		t.Fatalf("preview answered by %q, want the warm session (mcp)", got)
+	}
+}
+
+// A preview whose encoded request frame does not fit the server's 1 MiB frame
+// limit must go to the CLI instead of waiting out the timeout on a refusal the
+// client cannot match to its request; one that fits stays warm.
+func TestClientPreviewOverFrameLimitUsesCLI(t *testing.T) {
+	c, logPath := realServerPreviewClient(t)
+	c.Timeout = 5 * time.Second
+
+	for _, tc := range []struct{ name, content string }{
+		// A source at the accepted maximum: the envelope alone pushes it over.
+		{"max-size source", strings.Repeat("a", PreviewMaxSourceBytes)},
+		// Well under the source cap, but json.Marshal escapes '<' to 6 bytes.
+		{"escape-heavy source", strings.Repeat("<", 200<<10)},
+	} {
+		start := time.Now()
+		rep, err := c.Preview(context.Background(), "pkg/a.go", tc.content)
+		if err != nil {
+			t.Fatalf("%s: Preview: %v", tc.name, err)
+		}
+		if !rep.DeltaAvailable {
+			t.Fatalf("%s: unexpected report: %+v", tc.name, rep)
+		}
+		if elapsed := time.Since(start); elapsed >= c.Timeout {
+			t.Fatalf("%s: Preview took %s, the whole timeout", tc.name, elapsed)
+		}
+	}
+	if _, err := c.Preview(context.Background(), "pkg/a.go", "package a\n"); err != nil {
+		t.Fatalf("small Preview after oversized ones: %v", err)
+	}
+	if got := previewPaths(t, logPath); got != "cli,cli,mcp" {
+		t.Fatalf("preview paths = %q, want cli,cli,mcp", got)
 	}
 }
