@@ -77,12 +77,14 @@ func withSeed(file, name string) blastOpt {
 
 func withLimit(kind string, depth, reached int) blastOpt {
 	return func(b *devmap.Blast) {
+		b.Complete = false
 		b.Unavailable = append(b.Unavailable, devmap.BlastUnavailable{Kind: kind, Depth: &depth, Reached: &reached, Raw: []byte(`{"kind":"` + kind + `"}`)})
 	}
 }
 
 func withUnattributed(path, reason string) blastOpt {
 	return func(b *devmap.Blast) {
+		b.Complete = false
 		b.Unattributed = append(b.Unattributed, devmap.BlastUnattributed{Path: path, Reason: reason})
 		b.Unavailable = append(b.Unavailable, devmap.BlastUnavailable{Kind: "change_unattributed", Raw: []byte(`{"kind":"change_unattributed"}`)})
 	}
@@ -98,7 +100,7 @@ func withChanged(paths ...string) blastOpt {
 
 // inputs is a healthy set of answers; each test changes one thing.
 func inputs(opts ...blastOpt) Inputs {
-	b := &devmap.Blast{Change: baseSHA + ".." + headSHA}
+	b := &devmap.Blast{Change: baseSHA + ".." + headSHA, Complete: true}
 	for _, o := range opts {
 		o(b)
 	}
@@ -380,6 +382,7 @@ func TestAPureRenameRunsEverything(t *testing.T) {
 
 func TestADeletedFileRunsEverything(t *testing.T) {
 	in := inputs(withChanged("rust/ca/src/gone.rs"), withTests("rust/ca/src/engine.rs"))
+	in.Blast.Complete = false
 	in.Blast.Unattributed = append(in.Blast.Unattributed, devmap.BlastUnattributed{
 		Path:   "rust/ca/src/gone.rs",
 		Reason: "no_post_image_lines",
@@ -390,6 +393,83 @@ func TestADeletedFileRunsEverything(t *testing.T) {
 		Raw:  []byte(`{"kind":"change_unattributed"}`),
 	})
 	wantEverything(t, BuildPlan(in), "was deleted")
+}
+
+func TestUnattributedIntegrityFailuresAndUnknownReasonsRunEverything(t *testing.T) {
+	cases := []struct {
+		name     string
+		path     string
+		reason   string
+		status   string
+		wantPart string
+	}{
+		{"basis_mismatch_rust", "rust/ca/src/lib.rs", "basis_mismatch", "", "basis mismatch"},
+		{"basis_mismatch_go", "go/pkga/a.go", "basis_mismatch", "", "basis mismatch"},
+		{"content_unavailable", "rust/ca/src/lib.rs", "content_unavailable", "", "read file content"},
+		{"beyond_end_of_file", "go/pkga/a.go", "beyond_end_of_file", "", "beyond indexed file length"},
+		{"no_post_image_lines_empty_status", "rust/ca/src/lib.rs", "no_post_image_lines", "", "no post-image lines"},
+		{"no_post_image_lines_modified", "go/pkga/a.go", "no_post_image_lines", "modified", "no post-image lines"},
+		{"no_post_image_lines_binary", "rust/ca/src/lib.rs", "no_post_image_lines", "binary", "no post-image lines"},
+		{"no_post_image_lines_deleted", "rust/ca/src/lib.rs", "no_post_image_lines", "deleted", "was deleted"},
+		{"file_not_indexed", "rust/ca/src/lib.rs", "file_not_indexed", "", "not indexed"},
+		{"file_renamed", "rust/ca/src/lib.rs", "file_renamed", "", "renamed without content edits"},
+		{"unknown_reason", "go/pkga/a.go", "future_unattributed_reason", "", "unrecognized unattributed reason"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := inputs(withChanged(tc.path), withTests("rust/ca/src/engine.rs"))
+			in.Blast.Complete = false
+			in.Blast.Unavailable = append(in.Blast.Unavailable, devmap.BlastUnavailable{
+				Kind: "change_unattributed",
+				Raw:  []byte(`{"kind":"change_unattributed"}`),
+			})
+			in.Blast.Unattributed = append(in.Blast.Unattributed, devmap.BlastUnattributed{
+				Path:   tc.path,
+				Reason: tc.reason,
+				Status: tc.status,
+			})
+			wantEverything(t, BuildPlan(in), tc.wantPart)
+		})
+	}
+}
+
+func TestPartialCoverageAndUnexplainedIncompleteBlastRunEverything(t *testing.T) {
+	t.Run("partial_coverage", func(t *testing.T) {
+		in := inputs(withChanged("rust/ca/src/engine.rs"), withTests("rust/ca/src/engine.rs"))
+		in.Blast.Complete = false
+		in.Blast.Unavailable = []devmap.BlastUnavailable{{Kind: "partial_coverage", Raw: []byte(`{"kind":"partial_coverage"}`)}}
+		wantEverything(t, BuildPlan(in), "partial_coverage")
+	})
+
+	t.Run("unexplained_incomplete", func(t *testing.T) {
+		in := inputs(withChanged("rust/ca/src/engine.rs"), withTests("rust/ca/src/engine.rs"))
+		in.Blast.Complete = false
+		wantEverything(t, BuildPlan(in), "complete=false without an explained cause")
+	})
+}
+
+func TestSummarizeRecordsUnattributedDetailsForBenignWidening(t *testing.T) {
+	in := inputs(
+		withChanged("rust/ca/src/lib.rs"),
+		withUnattributed("rust/ca/src/lib.rs", "outside_every_symbol"),
+		withTests("rust/ca/src/engine.rs"),
+	)
+	in.Blast.Unavailable = append(in.Blast.Unavailable, devmap.BlastUnavailable{
+		Kind: "owners_unavailable",
+		Raw:  []byte(`{"kind":"owners_unavailable"}`),
+	})
+	p := BuildPlan(in)
+	if p.Everything {
+		t.Fatalf("benign outside_every_symbol + owners_unavailable must stay narrow: %v", p.Widened)
+	}
+	wantCmd(t, p, "cargo test --locked -p ca --no-fail-fast")
+	if p.Blast == nil || len(p.Blast.Unattributed) != 1 {
+		t.Fatalf("Blast.Unattributed = %+v, want 1 entry", p.Blast)
+	}
+	want := BlastUnattributedSummary{Path: "rust/ca/src/lib.rs", Reason: "outside_every_symbol"}
+	if p.Blast.Unattributed[0] != want {
+		t.Fatalf("Blast.Unattributed[0] = %+v, want %+v", p.Blast.Unattributed[0], want)
+	}
 }
 
 func TestImpactIncompleteIsLoggedWithItsDepthAndDoesNotWiden(t *testing.T) {
