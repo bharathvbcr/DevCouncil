@@ -31,6 +31,19 @@ const (
 	maxDevMapBlastStdout     = 64 << 20 // 64 MiB cap matching devmap.DecodeBlast
 )
 
+const (
+	// defaultInitialFetchDepth is the initial shallow fetch depth for PR base
+	// and head commits, large enough to resolve merge-base in one fetch for
+	// typical PRs without downloading full repository history.
+	defaultInitialFetchDepth = 50
+	// defaultMaxFetchDepth caps the cumulative shallow depth fetched per commit
+	// across the initial fetch and all deepen retries.
+	defaultMaxFetchDepth = 2000
+	// defaultMaxDeepenAttempts caps how many `--deepen` retries Run will make
+	// after the initial fetch.
+	defaultMaxDeepenAttempts = 8
+)
+
 // RunRequest carries the validated PR or merge_group parameters handed to a gate Runner.
 type RunRequest struct {
 	Owner        string
@@ -82,15 +95,22 @@ type ExtendedRunner interface {
 // temporary directory (treating the checkout strictly as untrusted data) and
 // runs the pinned external `devcouncil pr-gate` binary.
 type CLIRunner struct {
-	DevCouncilBin string
-	DevMapBin     string
-	DCVerifyBin   string
-	DCRedactBin   string
-	BuildIndex    bool
-	Timeout       time.Duration
+	DevCouncilBin     string
+	DevMapBin         string
+	DCVerifyBin       string
+	DCRedactBin       string
+	BuildIndex        bool
+	Timeout           time.Duration
+	InitialFetchDepth int
+	MaxFetchDepth     int
+	MaxDeepenAttempts int
 }
 
-// Run executes `devcouncil pr-gate` and returns the parsed report.
+// Run performs an ephemeral shallow fetch of base and head commits — deepening
+// in bounded exponential steps until `git merge-base` succeeds — with hooks,
+// fsmonitor, global/system gitconfig, and file:// protocol disabled, strict
+// allowlisted subprocess environment, and credentials deleted immediately after
+// the fetch loop before `git checkout` or `devcouncil pr-gate` runs.
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
 	res, err := r.RunExtended(ctx, req)
 	if err != nil {
@@ -102,12 +122,13 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	return res.Report, nil
 }
 
-// RunExtended performs an ephemeral shallow fetch of base, head, and (for
-// merge_group) peer commits with hooks, fsmonitor, global/system gitconfig,
-// and file:// protocol disabled, strict allowlisted subprocess environment,
-// and credentials deleted immediately after `git fetch` — before `git checkout`,
-// `git diff`, `git patch-id`, `git merge-tree`, `devcouncil pr-gate`, or
-// `devmap blast` execute.
+// RunExtended performs an ephemeral shallow fetch of base and head commits —
+// deepening in bounded exponential steps until `git merge-base` succeeds —
+// followed by (for merge_group) peer commits, with hooks, fsmonitor,
+// global/system gitconfig, and file:// protocol disabled, strict allowlisted
+// subprocess environment, and credentials deleted immediately after `git fetch`
+// — before `git checkout`, `git diff`, `git patch-id`, `git merge-tree`,
+// `devcouncil pr-gate`, or `devmap blast` execute.
 func (r *CLIRunner) RunExtended(ctx context.Context, req RunRequest) (RunResult, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
 		return RunResult{}, errors.New("invalid base or head commit SHA")
@@ -190,15 +211,81 @@ func (r *CLIRunner) RunExtended(ctx context.Context, req RunRequest) (RunResult,
 
 	peerSHAs := uniqueValidPeerSHAs(req.PeerHeadSHAs, req.BaseSHA, req.HeadSHA)
 
+	initialDepth := r.InitialFetchDepth
+	if initialDepth <= 0 {
+		initialDepth = defaultInitialFetchDepth
+	}
+	maxDepth := r.MaxFetchDepth
+	if maxDepth <= 0 {
+		maxDepth = defaultMaxFetchDepth
+	}
+	if maxDepth < initialDepth {
+		maxDepth = initialDepth
+	}
+	maxDeepenAttempts := r.MaxDeepenAttempts
+	if maxDeepenAttempts <= 0 {
+		maxDeepenAttempts = defaultMaxDeepenAttempts
+	}
+
+	noAuthGitEnv := append(append([]string(nil), baseEnv...),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	)
+
 	if _, err := gitRun(fetchEnv, "init", "--quiet"); err != nil {
 		return RunResult{}, err
 	}
 	if _, err := gitRun(fetchEnv, "remote", "add", "origin", req.CloneURL); err != nil {
 		return RunResult{}, err
 	}
-	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.BaseSHA, req.HeadSHA); err != nil {
+	// Avoid --filter=blob:none: partial clones configure a promisor remote that
+	// triggers lazy network fetches during checkout and `devcouncil pr-gate`,
+	// breaking private repositories after purgeAuthFiles() deletes the token.
+	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", req.BaseSHA, req.HeadSHA); err != nil {
 		return RunResult{}, err
 	}
+
+	shallowPath := filepath.Join(repoDir, ".git", "shallow")
+	fetchedDepth := initialDepth
+	deepenStep := initialDepth
+	for attempt := 0; ; attempt++ {
+		mb, mbErr := gitRun(noAuthGitEnv, "merge-base", req.BaseSHA, req.HeadSHA)
+		if mbErr == nil && gitrev.IsSHA40(mb) {
+			break
+		}
+		if runCtx.Err() != nil {
+			if mbErr != nil {
+				return RunResult{}, mbErr
+			}
+			return RunResult{}, runCtx.Err()
+		}
+		if _, statErr := os.Stat(shallowPath); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				if mbErr != nil {
+					return RunResult{}, fmt.Errorf("git merge-base failed after fetching full reachable history (unrelated histories): %w", mbErr)
+				}
+				return RunResult{}, fmt.Errorf("git merge-base returned invalid commit SHA %q after fetching full reachable history", mb)
+			}
+			return RunResult{}, fmt.Errorf("stat shallow marker: %w", statErr)
+		}
+		if attempt >= maxDeepenAttempts || fetchedDepth >= maxDepth {
+			if mbErr != nil {
+				return RunResult{}, fmt.Errorf("git merge-base did not resolve within shallow fetch depth limit (%d): %w", fetchedDepth, mbErr)
+			}
+			return RunResult{}, fmt.Errorf("git merge-base returned invalid commit SHA %q within shallow fetch depth limit (%d)", mb, fetchedDepth)
+		}
+		step := deepenStep
+		if remaining := maxDepth - fetchedDepth; step > remaining {
+			step = remaining
+		}
+		if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin", req.BaseSHA, req.HeadSHA); err != nil {
+			return RunResult{}, err
+		}
+		fetchedDepth += step
+		deepenStep *= 2
+	}
+
 	if req.EventKind == IndexKindMergeGroup && len(peerSHAs) > 0 {
 		fetchArgs := append([]string{"fetch", "--no-tags", "--depth=1", "origin"}, peerSHAs...)
 		if _, err := gitRun(fetchEnv, fetchArgs...); err != nil {
@@ -212,11 +299,6 @@ func (r *CLIRunner) RunExtended(ctx context.Context, req RunRequest) (RunResult,
 	// `devcouncil pr-gate`, or `devmap blast`.
 	purgeAuthFiles()
 
-	noAuthGitEnv := append(append([]string(nil), baseEnv...),
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null",
-	)
 	if _, err := gitRun(noAuthGitEnv, "checkout", "--detach", "--force", req.HeadSHA); err != nil {
 		return RunResult{}, err
 	}
