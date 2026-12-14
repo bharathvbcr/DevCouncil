@@ -37,6 +37,7 @@ func runPRGate(args []string) int {
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
+                     [--strict-unattributed] [--full-suite-verified SHA]
                      [--coverage PATH] [--timeout 5m]
 
 Exit codes:
@@ -48,22 +49,24 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
-		emitAnnotations bool
-		buildIndex      bool
-		coveragePath    string
-		timeout         time.Duration
+		baseFlag              string
+		headFlag              string
+		repoFlag              string
+		projectRootFlag       string
+		modeFlag              string
+		devmapFlag            string
+		dcverifyFlag          string
+		dcredactFlag          string
+		formatFlag            string
+		jsonOut               string
+		markdownOut           string
+		sarifOut              string
+		emitAnnotations       bool
+		buildIndex            bool
+		strictUnattributed    bool
+		fullSuiteVerifiedFlag string
+		coveragePath          string
+		timeout               time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -79,6 +82,8 @@ Exit codes:
 	fs.StringVar(&sarifOut, "sarif-out", "", "write SARIF 2.1.0 report to PATH")
 	fs.BoolVar(&emitAnnotations, "annotations", false, "also print GitHub workflow annotations")
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
+	fs.BoolVar(&strictUnattributed, "strict-unattributed", false, "promote outside_every_symbol blast notices to degraded checks")
+	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 
@@ -161,6 +166,10 @@ Exit codes:
 	}
 	if headFlag != "" && !gitrev.IsSHA40(headFlag) {
 		console.Errorf("pr-gate: --head must be a 40-character lowercase hex commit SHA (got %q)\n", headFlag)
+		return prgate.ExitUsage
+	}
+	if fullSuiteVerifiedFlag != "" && !gitrev.IsSHA40(fullSuiteVerifiedFlag) {
+		console.Errorf("pr-gate: --full-suite-verified must be a 40-character lowercase hex commit SHA (got %q)\n", fullSuiteVerifiedFlag)
 		return prgate.ExitUsage
 	}
 
@@ -332,25 +341,27 @@ Exit codes:
 	repoMap, _ := repomap.LoadForRoot(root)
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:           mode,
-		BaseSHA:        baseFlag,
-		HeadSHA:        headSHA,
-		MergeBaseSHA:   mergeBaseSHA,
-		Range:          rangeRes,
-		Blast:          blast,
-		BlastErr:       blastErr,
-		DiffCheck:      diffCheck,
-		DiffCheckErr:   diffCheckErr,
-		Previews:       previews,
-		ShapeCheck:     shapeCheck,
-		ShapeCheckErr:  shapeCheckErr,
-		RepoMap:        repoMap,
-		Diagnostics:    diag,
-		DiagnosticsErr: diagErr,
-		Breaking:       breaking,
-		BreakingErr:    breakingErr,
-		StructuralGaps: structuralGaps,
-		Structural:     structuralReport,
+		Mode:                 mode,
+		BaseSHA:              baseFlag,
+		HeadSHA:              headSHA,
+		MergeBaseSHA:         mergeBaseSHA,
+		Range:                rangeRes,
+		Blast:                blast,
+		BlastErr:             blastErr,
+		DiffCheck:            diffCheck,
+		DiffCheckErr:         diffCheckErr,
+		Previews:             previews,
+		ShapeCheck:           shapeCheck,
+		ShapeCheckErr:        shapeCheckErr,
+		RepoMap:              repoMap,
+		Diagnostics:          diag,
+		DiagnosticsErr:       diagErr,
+		Breaking:             breaking,
+		BreakingErr:          breakingErr,
+		StructuralGaps:       structuralGaps,
+		Structural:           structuralReport,
+		StrictUnattributed:   strictUnattributed,
+		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {

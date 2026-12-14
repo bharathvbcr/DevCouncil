@@ -46,6 +46,13 @@ const (
 	MaxStatusDescription = 140   // GitHub commit status description limit
 	MaxEvidenceBytes     = 256
 	MaxMarkdownRows      = 100
+
+	BlastCompletenessTierDefault = "tiered"
+	BlastCompletenessTierStrict  = "strict_unattributed"
+
+	FullSuiteFallbackNone     = "none"
+	FullSuiteFallbackVerified = "verified"
+	FullSuiteFallbackApplied  = "applied"
 )
 
 // PreviewCheckResult holds the outcome of running `devmap preview` on one
@@ -86,6 +93,14 @@ type EvalInput struct {
 	Structural     *verify.StructuralReport
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
+	// StrictUnattributed promotes `outside_every_symbol` blast signals from
+	// advisory notices to hard degraded checks.
+	StrictUnattributed bool
+	// FullSuiteVerifiedSHA is the trusted 40-hex commit SHA verified by a CI
+	// full test suite fallback run. It must equal HeadSHA to resolve hard blast
+	// completeness gaps (`impact_incomplete`, `affected_tests_incomplete`,
+	// `no_post_image_lines`).
+	FullSuiteVerifiedSHA string
 }
 
 // BreakingQualification summarizes structured breaking-change results from
@@ -146,6 +161,10 @@ type StructuralSummary struct {
 type BlastQualification struct {
 	Available          bool             `json:"available"`
 	Complete           bool             `json:"complete"`
+	CompletenessTier   string           `json:"completeness_tier,omitempty"`
+	FullSuiteVerified  bool             `json:"full_suite_verified,omitempty"`
+	FullSuiteFallback  string           `json:"full_suite_fallback,omitempty"`
+	FallbackResolved   int              `json:"fallback_resolved,omitempty"`
 	HeadSHA            string           `json:"head_sha,omitempty"`
 	Error              bool             `json:"error,omitempty"`
 	ErrorCode          string           `json:"error_code,omitempty"`
@@ -220,30 +239,33 @@ type SummaryCounts struct {
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.
 type Report struct {
-	Schema            string                  `json:"schema"`
-	Outcome           string                  `json:"outcome"`
-	ExitCode          int                     `json:"exit_code"`
-	ShouldPost        bool                    `json:"should_post"`
-	StatusContext     string                  `json:"status_context"`
-	StatusState       string                  `json:"status_state,omitempty"`
-	StatusDescription string                  `json:"status_description,omitempty"`
-	Mode              string                  `json:"mode"`
-	BaseSHA           string                  `json:"base_sha,omitempty"`
-	HeadSHA           string                  `json:"head_sha,omitempty"`
-	MergeBaseSHA      string                  `json:"merge_base_sha,omitempty"`
-	ErrorCode         string                  `json:"error_code,omitempty"`
-	Summary           SummaryCounts           `json:"summary"`
-	GatesRun          []string                `json:"gates_run"`
-	Coverage          CoverageSummary         `json:"coverage"`
-	Blast             BlastQualification      `json:"blast"`
-	Breaking          *BreakingQualification  `json:"breaking,omitempty"`
-	DiffCheck         *DiffCheckQualification `json:"diff_check,omitempty"`
-	Structural        *StructuralSummary      `json:"structural,omitempty"`
-	Findings          []FindingItem           `json:"findings"`
-	StubAllowed       []StubAllowedItem       `json:"stub_allowed"`
-	Degraded          []DegradedItem          `json:"degraded"`
-	Notices           []NoticeItem            `json:"notices"`
-	SensitivePaths    []string                `json:"sensitive_paths"`
-	DependencyPaths   []string                `json:"dependency_paths"`
-	UnscannedPaths    []string                `json:"unscanned_paths,omitempty"`
+	Schema                string                  `json:"schema"`
+	Outcome               string                  `json:"outcome"`
+	ExitCode              int                     `json:"exit_code"`
+	ShouldPost            bool                    `json:"should_post"`
+	StatusContext         string                  `json:"status_context"`
+	StatusState           string                  `json:"status_state,omitempty"`
+	StatusDescription     string                  `json:"status_description,omitempty"`
+	Mode                  string                  `json:"mode"`
+	BaseSHA               string                  `json:"base_sha,omitempty"`
+	HeadSHA               string                  `json:"head_sha,omitempty"`
+	MergeBaseSHA          string                  `json:"merge_base_sha,omitempty"`
+	ErrorCode             string                  `json:"error_code,omitempty"`
+	BlastCompletenessTier string                  `json:"blast_completeness_tier,omitempty"`
+	FullSuiteVerified     bool                    `json:"full_suite_verified,omitempty"`
+	FullSuiteFallback     string                  `json:"full_suite_fallback,omitempty"`
+	Summary               SummaryCounts           `json:"summary"`
+	GatesRun              []string                `json:"gates_run"`
+	Coverage              CoverageSummary         `json:"coverage"`
+	Blast                 BlastQualification      `json:"blast"`
+	Breaking              *BreakingQualification  `json:"breaking,omitempty"`
+	DiffCheck             *DiffCheckQualification `json:"diff_check,omitempty"`
+	Structural            *StructuralSummary      `json:"structural,omitempty"`
+	Findings              []FindingItem           `json:"findings"`
+	StubAllowed           []StubAllowedItem       `json:"stub_allowed"`
+	Degraded              []DegradedItem          `json:"degraded"`
+	Notices               []NoticeItem            `json:"notices"`
+	SensitivePaths        []string                `json:"sensitive_paths"`
+	DependencyPaths       []string                `json:"dependency_paths"`
+	UnscannedPaths        []string                `json:"unscanned_paths,omitempty"`
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -154,7 +155,17 @@ func Evaluate(in EvalInput) Report {
 		return errorReport(in, "checkout_head_mismatch", "devcouncil pr-gate: checked-out HEAD does not match PR head SHA")
 	}
 
-	blastQ := QualifyBlastWithMap(in.Blast, in.BlastErr, in.HeadSHA, in.RepoMap)
+	if in.FullSuiteVerifiedSHA != "" {
+		if !gitrev.IsSHA40(in.FullSuiteVerifiedSHA) || !gitrev.IsSHA40(in.HeadSHA) || in.FullSuiteVerifiedSHA != in.HeadSHA {
+			return errorReport(in, "full_suite_head_mismatch", "devcouncil pr-gate: full-suite fallback SHA does not match PR head SHA")
+		}
+	}
+
+	blastPolicy := BlastPolicy{
+		StrictUnattributed:   in.StrictUnattributed,
+		FullSuiteVerifiedSHA: in.FullSuiteVerifiedSHA,
+	}
+	blastQ := QualifyBlastWithPolicyAndMap(in.Blast, in.BlastErr, in.HeadSHA, blastPolicy, in.RepoMap)
 
 	var structEval verify.StructuralEvalResult
 	hasStructuralDiagnostics := in.Diagnostics != nil || in.DiagnosticsErr != nil
@@ -570,26 +581,29 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	rep := Report{
-		Schema:          SchemaVersion,
-		ShouldPost:      true,
-		StatusContext:   StatusContext,
-		Mode:            mode,
-		BaseSHA:         in.BaseSHA,
-		HeadSHA:         in.HeadSHA,
-		MergeBaseSHA:    in.MergeBaseSHA,
-		GatesRun:        gatesRun,
-		Coverage:        cov,
-		Blast:           blastQ,
-		Breaking:        breakingQ,
-		DiffCheck:       diffCheckQ,
-		Structural:      structuralSummary,
-		Findings:        findings,
-		StubAllowed:     stubAllowed,
-		Degraded:        degraded,
-		Notices:         notices,
-		SensitivePaths:  sensitive,
-		DependencyPaths: deps,
-		UnscannedPaths:  unscanned,
+		Schema:                SchemaVersion,
+		ShouldPost:            true,
+		StatusContext:         StatusContext,
+		Mode:                  mode,
+		BaseSHA:               in.BaseSHA,
+		HeadSHA:               in.HeadSHA,
+		MergeBaseSHA:          in.MergeBaseSHA,
+		BlastCompletenessTier: blastQ.CompletenessTier,
+		FullSuiteVerified:     blastQ.FullSuiteVerified,
+		FullSuiteFallback:     blastQ.FullSuiteFallback,
+		GatesRun:              gatesRun,
+		Coverage:              cov,
+		Blast:                 blastQ,
+		Breaking:              breakingQ,
+		DiffCheck:             diffCheckQ,
+		Structural:            structuralSummary,
+		Findings:              findings,
+		StubAllowed:           stubAllowed,
+		Degraded:              degraded,
+		Notices:               notices,
+		SensitivePaths:        sensitive,
+		DependencyPaths:       deps,
+		UnscannedPaths:        unscanned,
 		Summary: SummaryCounts{
 			ChangedFiles:            len(in.Range.ChangedFiles),
 			BlockingFindings:        blockingCount,
@@ -663,6 +677,12 @@ func Evaluate(in EvalInput) Report {
 		rep.StatusState = "error"
 		rep.ErrorCode = "degraded"
 		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: degraded (%d incomplete check(s))", len(degraded)))
+	case blastQ.Available && !blastQ.Complete && len(blastQ.Notices) == 0:
+		rep.Outcome = OutcomeError
+		rep.ExitCode = ExitError
+		rep.StatusState = "error"
+		rep.ErrorCode = BlastDegIncompleteUnexplained
+		rep.StatusDescription = clampDescription("devcouncil pr-gate: blast incomplete without explained cause")
 	case in.Range.Status != "verified" || !in.Range.Passed:
 		rep.Outcome = OutcomeError
 		rep.ExitCode = ExitError
@@ -673,7 +693,14 @@ func Evaluate(in EvalInput) Report {
 		rep.Outcome = OutcomeSuccess
 		rep.ExitCode = ExitPass
 		rep.StatusState = "success"
-		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed (%d file(s), %d advisory, %d allow-stub)", rep.Summary.ChangedFiles, advisoryCount, len(stubAllowed)))
+		switch {
+		case blastQ.FullSuiteFallback == FullSuiteFallbackApplied:
+			rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed with full-suite fallback (%d file(s), %d notice(s))", rep.Summary.ChangedFiles, len(notices)))
+		case len(notices) > 0:
+			rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed (%d file(s), %d advisory, %d allow-stub, %d notice(s))", rep.Summary.ChangedFiles, advisoryCount, len(stubAllowed), len(notices)))
+		default:
+			rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed (%d file(s), %d advisory, %d allow-stub)", rep.Summary.ChangedFiles, advisoryCount, len(stubAllowed)))
+		}
 	}
 
 	return rep
