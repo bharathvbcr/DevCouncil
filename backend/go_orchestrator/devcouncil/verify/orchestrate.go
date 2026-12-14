@@ -308,6 +308,17 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	externalAtt := att != nil || attErr != nil
 	if !externalAtt && len(commandExecs) > 0 {
 		att = captureCommandAttestation(in.HeadSHA, in.SubjectHash, commandExecs)
+		// The captured attestation is bound to the subject named before the
+		// commands ran; it proves nothing about content they changed.
+		if in.SubjectRecheck != nil {
+			if in.SubjectHash == "" {
+				attErr = errors.New("the content under verification could not be named before the verification commands ran, so their test results cannot be bound to it")
+			} else if after, err := in.SubjectRecheck(); err != nil {
+				attErr = fmt.Errorf("the content could not be named again after the verification commands: %w", err)
+			} else if after != in.SubjectHash {
+				attErr = fmt.Errorf("the content changed while the verification commands ran (%s before, %s after), so their test results are not bound to it", in.SubjectHash, after)
+			}
+		}
 	}
 	meta.TestAttestation = att
 	critResult := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews, criterionAttestationEvidence{
@@ -1254,6 +1265,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 	// index, which a task with nothing to review should not pay for.
 	var reviews ReviewEvidence
 	var subjectHash, headSHA string
+	var subjectRecheck func() (string, error)
 	if linkedErr == nil {
 		if ids := ReviewsNeeded(task.AcceptanceCriterionIDs, linked); len(ids) > 0 {
 			reviews = LoadReviewEvidence(ctx, root, client, taskID, ids)
@@ -1268,6 +1280,11 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 					subjectHash = s
 				}
 			}
+			// Named again after the commands run, so a command that rewrites
+			// tracked files cannot have its tests credited to the old content.
+			// Set even when the name above failed: Run then refuses to bind
+			// the captured attestation rather than skipping the binding.
+			subjectRecheck = func() (string, error) { return WorkingTreeSubject(ctx, root) }
 			if gitSess, gErr := proc.NewGitSession(root); gErr == nil {
 				if h, hErr := gitrev.ResolveRevSession(ctx, gitSess, "HEAD"); hErr == nil {
 					headSHA = h
@@ -1305,6 +1322,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		RequirementsErr:    linkedErr,
 		Reviews:            reviews,
 		SubjectHash:        subjectHash,
+		SubjectRecheck:     subjectRecheck,
 		HeadSHA:            headSHA,
 		Root:               root,
 		Task:               task,

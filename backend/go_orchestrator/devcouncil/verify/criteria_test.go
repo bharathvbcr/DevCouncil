@@ -345,3 +345,41 @@ func TestMappedFileTargetNotProvedByFilteredRun(t *testing.T) {
 		t.Fatalf("a -k filtered run proved the whole file: %+v", unproven)
 	}
 }
+
+// An attestation captured from this run's commands binds mapped test targets
+// to the content those commands saw. When the content is named again after
+// the commands and differs, could not be named, or was never named before
+// them, mapped criteria are not discharged.
+func TestMappedTargetsRequireUnchangedSubjectAfterCommands(t *testing.T) {
+	before := "tree-sha256:" + strings.Repeat("a", 64)
+	after := "tree-sha256:" + strings.Repeat("b", 64)
+	run := func(subject string, recheck func() (string, error)) []verify.Gap {
+		in := criterionInputWithTargets(dc.VerifyUnitTest, true, []string{"go test ./..."}, 0, "go test ./...")
+		in.SubjectHash = subject
+		in.SubjectRecheck = recheck
+		gaps, _ := verify.Run(context.Background(), in)
+		return gapsOfType(gaps, "acceptance_criteria_unproven")
+	}
+	if unproven := run(before, func() (string, error) { return before, nil }); len(unproven) != 0 {
+		t.Fatalf("an unchanged subject must keep the mapped result: %+v", unproven)
+	}
+	for name, tc := range map[string]struct {
+		subject string
+		recheck func() (string, error)
+		want    string
+	}{
+		"changed":     {before, func() (string, error) { return after, nil }, "changed"},
+		"recheck_err": {before, func() (string, error) { return "", errors.New("index locked") }, "index locked"},
+		"never_named": {"", func() (string, error) { return before, nil }, "could not be named"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			unproven := run(tc.subject, tc.recheck)
+			if len(unproven) != 1 || !unproven[0].Blocking {
+				t.Fatalf("mapped criterion discharged: %+v", unproven)
+			}
+			if ev := strings.Join(unproven[0].Evidence, " "); !strings.Contains(ev, tc.want) {
+				t.Fatalf("evidence %q does not mention %q", ev, tc.want)
+			}
+		})
+	}
+}
