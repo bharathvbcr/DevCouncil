@@ -682,15 +682,25 @@ pub(crate) fn unwired_candidates(
     }
 }
 
-/// Lightweight per-file flags (`unwired`, `entry_roots`, `file_liveness`)
-/// computed by streaming `file_payloads` one row at a time (decoding only
-/// `wiring`) and reading `Store::generation_edges` directly — zero retained
-/// `Extraction` or `serde_json::Value` graph DOM.
+/// Lightweight per-file flags (`unwired`, `entry_roots`, `file_liveness`,
+/// full `UnwiredScan`, file language list, `import_blind_files`, and
+/// extraction coverage counts) computed by streaming `file_payloads.wiring_json`
+/// one row at a time and reading `Store::generation_edges` directly — zero
+/// `extraction_json` decompressions and zero retained `Extraction` or
+/// `serde_json::Value` graph DOM.
 pub(crate) struct StoreFileFlags {
     pub(crate) unwired: BTreeSet<String>,
+    pub(crate) unwired_scan: UnwiredScan,
     pub(crate) entry_roots: BTreeSet<String>,
     /// File path -> `(liveness_label, liveness_reason)`.
     pub(crate) file_liveness: BTreeMap<String, (&'static str, String)>,
+    /// `(file_path, effective_language)` for every file in the latest
+    /// generation (with `c` resolved via `code_language_of`).
+    pub(crate) files: Vec<(String, String)>,
+    /// Sorted, deduplicated paths matching `ExtractionGap::ImportBlind`.
+    pub(crate) import_blind_files: Vec<String>,
+    pub(crate) regex_fallback_files: usize,
+    pub(crate) parse_failed_files: usize,
 }
 
 pub(crate) fn compute_store_file_flags(
@@ -700,7 +710,7 @@ pub(crate) fn compute_store_file_flags(
     struct FileMeta {
         path: String,
         language: String,
-        liveness_candidate: bool,
+        liveness: devmap_extract::model::FileLiveness,
         parse_loss: bool,
         has_imports_cap: bool,
     }
@@ -709,6 +719,10 @@ pub(crate) fn compute_store_file_flags(
     let mut dynamic_forms: BTreeSet<String> = BTreeSet::new();
     let mut entry_roots: BTreeSet<String> = BTreeSet::new();
     let mut file_liveness: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+    let mut file_langs: Vec<(String, String)> = Vec::new();
+    let mut import_blind_files: Vec<String> = Vec::new();
+    let mut regex_fallback_files = 0usize;
+    let mut parse_failed_files = 0usize;
     let mut files: Vec<FileMeta> = Vec::new();
 
     store.for_each_latest_file_wiring_until(
@@ -750,28 +764,58 @@ pub(crate) fn compute_store_file_flags(
                 }
                 devmap_extract::model::FileLiveness::Candidate => String::new(),
             };
-            let liveness_candidate =
-                matches!(liveness, devmap_extract::model::FileLiveness::Candidate);
             file_liveness.insert(path.to_string(), (liveness.label(), why));
+
+            let effective_lang = if language == "c" {
+                devmap_extract::model::code_language_of(language, engine)
+            } else {
+                language
+            };
+            file_langs.push((path.to_string(), effective_lang.to_string()));
 
             let is_parse_failure = matches!(parse_outcome, ParseOutcome::Failed { .. })
                 && !matches!(
                     engine,
                     devmap_extract::model::ExtractionEngine::NotApplicable { .. }
                 );
-            let parse_loss =
-                is_parse_failure || matches!(parse_outcome, ParseOutcome::Fallback { .. });
+            let is_fallback = matches!(parse_outcome, ParseOutcome::Fallback { .. });
+            let is_declarationless = matches!(
+                engine,
+                devmap_extract::model::ExtractionEngine::NotApplicable { .. }
+            ) && matches!(
+                parse_outcome,
+                ParseOutcome::Skipped { reason }
+                    if reason.starts_with(devmap_extract::model::DECLARATIONLESS_FORMAT_PREFIX)
+            );
+            let is_skipped = matches!(parse_outcome, ParseOutcome::Skipped { .. });
             let has_imports_cap = devmap_extract::model::capabilities_of(language, engine)
                 .contains(Capability::Imports);
+
+            if is_parse_failure {
+                parse_failed_files += 1;
+            } else if is_fallback {
+                regex_fallback_files += 1;
+            } else if !is_declarationless
+                && !is_skipped
+                && devmap_extract::model::grammar_read(engine, parse_outcome)
+                && !has_imports_cap
+            {
+                import_blind_files.push(path.to_string());
+            }
+
+            let parse_loss = is_parse_failure || is_fallback;
             files.push(FileMeta {
                 path: path.to_string(),
                 language: language.to_string(),
-                liveness_candidate,
+                liveness,
                 parse_loss,
                 has_imports_cap,
             });
         },
     )?;
+
+    import_blind_files.sort();
+    import_blind_files.dedup();
 
     let mut depended_on_by_production: BTreeSet<String> = BTreeSet::new();
     let mut imported_go_packages: BTreeSet<String> = BTreeSet::new();
@@ -809,6 +853,15 @@ pub(crate) fn compute_store_file_flags(
 
     let dynamic_refs: BTreeSet<&str> = dynamic_forms.iter().map(String::as_str).collect();
     let mut unwired: BTreeSet<String> = BTreeSet::new();
+    let mut candidates: Vec<String> = Vec::new();
+    let mut excluded_coverage_loss = 0usize;
+    let mut excluded_import_blind = 0usize;
+    let mut excluded_import_blind_paths: Vec<String> = Vec::new();
+    let mut excluded_not_code = 0usize;
+    let mut excluded_not_code_reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut excluded_exempt = 0usize;
+    let mut excluded_directory_unit = 0usize;
+
     for file in &files {
         if depended_on_by_production.contains(file.path.as_str()) {
             continue;
@@ -822,16 +875,55 @@ pub(crate) fn compute_store_file_flags(
         if reached_dynamically(&file.path, &dynamic_refs) {
             continue;
         }
-        if !file.liveness_candidate || file.parse_loss || !file.has_imports_cap {
+        match &file.liveness {
+            devmap_extract::model::FileLiveness::NotCode { reason } => {
+                excluded_not_code += 1;
+                *excluded_not_code_reasons.entry(reason).or_default() += 1;
+                continue;
+            }
+            devmap_extract::model::FileLiveness::Exempt { kind, .. } => {
+                excluded_exempt += 1;
+                if *kind == WiringKind::DirectoryUnit {
+                    excluded_directory_unit += 1;
+                }
+                continue;
+            }
+            devmap_extract::model::FileLiveness::Candidate => {}
+        }
+        if file.parse_loss {
+            excluded_coverage_loss += 1;
+            continue;
+        }
+        if !file.has_imports_cap {
+            excluded_import_blind += 1;
+            excluded_import_blind_paths.push(file.path.clone());
             continue;
         }
         unwired.insert(file.path.clone());
+        candidates.push(file.path.clone());
     }
+    candidates.sort();
+    candidates.dedup();
+    excluded_import_blind_paths.sort();
 
     Ok(StoreFileFlags {
         unwired,
+        unwired_scan: UnwiredScan {
+            paths: candidates,
+            excluded_coverage_loss,
+            excluded_import_blind,
+            excluded_import_blind_paths,
+            excluded_not_code,
+            excluded_not_code_reasons,
+            excluded_exempt,
+            excluded_directory_unit,
+        },
         entry_roots,
         file_liveness,
+        files: file_langs,
+        import_blind_files,
+        regex_fallback_files,
+        parse_failed_files,
     })
 }
 
@@ -2123,6 +2215,791 @@ fn read_previous_layout(path: &Path) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 <= CODE_GRAPH_EXPORT_MAX_BYTES).then_some(bytes)
+}
+
+/// Bounded in-memory sink that stores bytes up to `limit` and continues
+/// counting total bytes beyond `limit` without allocating further, so an
+/// oversized export reports its exact byte size in the stub without blowing
+/// peak RSS.
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    total: u64,
+    limit: u64,
+}
+
+impl BoundedVecWriter {
+    fn new(limit: u64) -> Self {
+        Self {
+            buf: Vec::new(),
+            total: 0,
+            limit,
+        }
+    }
+
+    fn exceeded(&self) -> bool {
+        self.total > self.limit
+    }
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let next = self.total.saturating_add(bytes.len() as u64);
+        if next <= self.limit {
+            self.buf.extend_from_slice(bytes);
+        } else if self.total <= self.limit {
+            // Crossing the ceiling: free the buffered bytes immediately so peak
+            // RSS drops back while we finish counting the exact byte length.
+            self.buf.clear();
+            self.buf.shrink_to_fit();
+        }
+        self.total = next;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+const LINE_RESOLUTION_UNAVAILABLE: &str =
+    "unavailable: source file could not be read from the indexed repository root";
+
+#[derive(serde::Serialize)]
+struct StreamSymbolExtras<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_resolution: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    liveness: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    liveness_reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qualname: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct StreamRouteExtras<'a> {
+    framework: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_resolution: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    middleware: Option<Value>,
+    route: &'a str,
+    verb: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct StreamNode<'a, E: serde::Serialize> {
+    area: &'a str,
+    community: &'a str,
+    end_line: u32,
+    exported: bool,
+    extras: E,
+    id: &'a str,
+    kind: &'static str,
+    language: &'a str,
+    line: u32,
+    name: &'a str,
+    path: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct EmptyExtras {}
+
+#[derive(serde::Serialize)]
+struct StreamEdge<'a> {
+    confidence: &'static str,
+    extras: EmptyExtras,
+    kind: &'static str,
+    reason: &'static str,
+    resolution: &'static str,
+    resolution_source: &'static str,
+    source: &'a str,
+    target: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct StreamDeadCode<'a> {
+    confidence: &'static str,
+    id: &'a str,
+    kind: &'static str,
+    line: u32,
+    path: &'a str,
+    reason: &'a str,
+}
+
+/// Stream `code_graph.json` (and optionally the compact interned encoding)
+/// directly from indexed SQLite tables (`file_payloads.wiring_json`,
+/// `payload_nodes`, `payload_routes`, `GenerationEdges`) without decompressing
+/// `file_payloads.extraction_json` or constructing a `serde_json::Value` DOM
+/// for nodes and edges.
+#[allow(clippy::too_many_arguments)]
+pub fn write_code_graph_from_store(
+    store: &devmap_store::Store,
+    analysis: &AnalysisSummary,
+    edge_index: Option<&devmap_store::GenerationEdges>,
+    freshness: &FreshnessInfo,
+    repo_root: Option<&str>,
+    verbose_path: &Path,
+    compact_path: Option<&Path>,
+    force: bool,
+    inventory_capped_from: Option<usize>,
+) -> anyhow::Result<bool> {
+    let flags = compute_store_file_flags(store, edge_index)?;
+    write_code_graph_from_store_with_flags_and_limit(
+        store,
+        analysis,
+        edge_index,
+        &flags,
+        freshness,
+        repo_root,
+        verbose_path,
+        compact_path,
+        force,
+        inventory_capped_from,
+        CODE_GRAPH_EXPORT_MAX_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_code_graph_from_store_with_limit(
+    store: &devmap_store::Store,
+    analysis: &AnalysisSummary,
+    edge_index: Option<&devmap_store::GenerationEdges>,
+    freshness: &FreshnessInfo,
+    repo_root: Option<&str>,
+    verbose_path: &Path,
+    compact_path: Option<&Path>,
+    force: bool,
+    inventory_capped_from: Option<usize>,
+    limit: u64,
+) -> anyhow::Result<bool> {
+    let flags = compute_store_file_flags(store, edge_index)?;
+    write_code_graph_from_store_with_flags_and_limit(
+        store,
+        analysis,
+        edge_index,
+        &flags,
+        freshness,
+        repo_root,
+        verbose_path,
+        compact_path,
+        force,
+        inventory_capped_from,
+        limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_code_graph_from_store_with_flags_and_limit(
+    store: &devmap_store::Store,
+    analysis: &AnalysisSummary,
+    edge_index: Option<&devmap_store::GenerationEdges>,
+    flags: &StoreFileFlags,
+    freshness: &FreshnessInfo,
+    repo_root: Option<&str>,
+    verbose_path: &Path,
+    compact_path: Option<&Path>,
+    force: bool,
+    inventory_capped_from: Option<usize>,
+    limit: u64,
+) -> anyhow::Result<bool> {
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    if freshness.generation_id == 0 {
+        anyhow::bail!("code graph unavailable: no committed generation (build a generation first)");
+    }
+
+    refuse_foreign_artifact(verbose_path, force, "/meta/map_engine", "code graph")?;
+
+    let mut provenance = GraphProvenance {
+        regex_fallback_files: flags.regex_fallback_files,
+        parse_failed_files: flags.parse_failed_files,
+        unwired_excluded_coverage_loss: flags.unwired_scan.excluded_coverage_loss,
+        unwired_excluded_import_blind: flags.unwired_scan.excluded_import_blind,
+        unwired_excluded_import_blind_files: flags.unwired_scan.excluded_import_blind_paths.clone(),
+        unwired_excluded_not_code: flags.unwired_scan.excluded_not_code,
+        unwired_excluded_not_code_reasons: flags.unwired_scan.excluded_not_code_reasons.clone(),
+        unwired_excluded_exempt: flags.unwired_scan.excluded_exempt,
+        unwired_excluded_directory_unit: flags.unwired_scan.excluded_directory_unit,
+        ..GraphProvenance::default()
+    };
+
+    let mut writer = BoundedVecWriter::new(limit);
+    writer.write_all(b"{\"schema_version\":")?;
+    serde_json::to_writer(&mut writer, &CODE_GRAPH_SCHEMA_VERSION)?;
+
+    // 1. Stream `nodes` (symbols + routes merged by sorted file path, matching
+    //    `graph_core` ordering). Drop raw_nodes / raw_routes immediately after.
+    let mut node_index: HashMap<String, (u32, &'static str)> = HashMap::new();
+    {
+        let communities = community_by_file(analysis);
+        let raw_nodes = store
+            .latest_graph_nodes_until(&mut || false)?
+            .unwrap_or_default();
+        let raw_routes = store
+            .latest_routes_until(&mut || false)?
+            .unwrap_or_default();
+        node_index.reserve(raw_nodes.len() + raw_routes.len());
+
+        writer.write_all(b",\"nodes\":[")?;
+        let mut first_node = true;
+        let mut ni = 0usize;
+        let mut ri = 0usize;
+
+        // Lazy single-file LineIndex cache, populated ONLY when a non-File
+        // symbol or route has NULL start_line/end_line in SQLite.
+        let mut cached_path = String::new();
+        let mut cached_lines: Option<LineIndex> = None;
+        let mut cached_attempted = false;
+        let mut unreadable_files_counted: BTreeSet<String> = BTreeSet::new();
+
+        let resolve_fallback_line = |path: &str,
+                                     content_hash: u64,
+                                     span_start: usize,
+                                     span_end: usize,
+                                     cached_path: &mut String,
+                                     cached_lines: &mut Option<LineIndex>,
+                                     cached_attempted: &mut bool,
+                                     unreadable_files_counted: &mut BTreeSet<String>,
+                                     provenance: &mut GraphProvenance|
+         -> (u32, u32, Option<&'static str>) {
+            if cached_path != path || !*cached_attempted {
+                cached_path.clear();
+                cached_path.push_str(path);
+                *cached_attempted = true;
+                *cached_lines = devmap_extract::safe_fs::read_repo_source(
+                    repo_root.map(Path::new),
+                    path,
+                    devmap_extract::MAX_SOURCE_BYTES,
+                )
+                .ok()
+                .filter(|text| devmap_extract::source_identity(text) == content_hash)
+                .map(|text| LineIndex::new(&text));
+            }
+            match cached_lines.as_ref() {
+                Some(lines) => {
+                    let span = devmap_extract::model::Span {
+                        start_byte: span_start,
+                        end_byte: span_end,
+                    };
+                    let (s, e) = byte_span_to_line_range_in(lines, &span);
+                    (s, e, None)
+                }
+                None => {
+                    if unreadable_files_counted.insert(path.to_string()) {
+                        provenance.files_without_readable_source += 1;
+                    }
+                    (0, 0, Some(LINE_RESOLUTION_UNAVAILABLE))
+                }
+            }
+        };
+
+        while ni < raw_nodes.len() || ri < raw_routes.len() {
+            let next_path: &str = match (raw_nodes.get(ni), raw_routes.get(ri)) {
+                (Some(n), Some(r)) => {
+                    if n.path.as_str() <= r.path.as_str() {
+                        n.path.as_str()
+                    } else {
+                        r.path.as_str()
+                    }
+                }
+                (Some(n), None) => n.path.as_str(),
+                (None, Some(r)) => r.path.as_str(),
+                (None, None) => break,
+            };
+            let area = file_area(next_path);
+            let community = communities.get(next_path).copied().unwrap_or_default();
+
+            // Emit all symbol nodes for `next_path`.
+            while ni < raw_nodes.len() && raw_nodes[ni].path == next_path {
+                let node = &raw_nodes[ni];
+                ni += 1;
+                if node_index.contains_key(&node.id) {
+                    provenance.duplicate_node_ids_dropped += 1;
+                    continue;
+                }
+                let is_file = node.kind == "File";
+                let (line, end_line, line_resolution) = if is_file {
+                    (0, 0, None)
+                } else if let (Some(s), Some(e)) = (node.start_line, node.end_line) {
+                    (s, e, None)
+                } else {
+                    resolve_fallback_line(
+                        &node.path,
+                        node.content_hash,
+                        node.span_start,
+                        node.span_end,
+                        &mut cached_path,
+                        &mut cached_lines,
+                        &mut cached_attempted,
+                        &mut unreadable_files_counted,
+                        &mut provenance,
+                    )
+                };
+
+                let (liveness, liveness_reason, qualname) = if is_file {
+                    match flags.file_liveness.get(&node.path) {
+                        Some((label, why)) => (
+                            Some(*label),
+                            if why.is_empty() {
+                                None
+                            } else {
+                                Some(why.as_str())
+                            },
+                            None,
+                        ),
+                        None => (Some("candidate"), None, None),
+                    }
+                } else {
+                    let rel = node
+                        .id
+                        .strip_prefix(node.path.as_str())
+                        .and_then(|rest| rest.strip_prefix("::"))
+                        .unwrap_or(node.name.as_str());
+                    (None, None, Some(rel))
+                };
+
+                let kind = node_kind_label_from_str(&node.kind);
+                node_index.insert(node.id.clone(), (line, kind));
+                if !first_node {
+                    writer.write_all(b",")?;
+                }
+                first_node = false;
+                serde_json::to_writer(
+                    &mut writer,
+                    &StreamNode {
+                        area: &area,
+                        community,
+                        end_line,
+                        exported: node.is_exported,
+                        extras: StreamSymbolExtras {
+                            line_resolution,
+                            liveness,
+                            liveness_reason,
+                            qualname,
+                        },
+                        id: &node.id,
+                        kind,
+                        language: &node.language,
+                        line,
+                        name: &node.name,
+                        path: &node.path,
+                    },
+                )?;
+            }
+
+            // Emit all route nodes for `next_path`.
+            while ri < raw_routes.len() && raw_routes[ri].path == next_path {
+                let route = &raw_routes[ri];
+                ri += 1;
+                if node_index.contains_key(&route.node_id) {
+                    provenance.duplicate_node_ids_dropped += 1;
+                    provenance.duplicate_route_ids_dropped += 1;
+                    continue;
+                }
+                let (line, end_line, line_resolution) =
+                    if let (Some(s), Some(e)) = (route.start_line, route.end_line) {
+                        (s, e, None)
+                    } else {
+                        resolve_fallback_line(
+                            &route.path,
+                            route.content_hash,
+                            route.span_start,
+                            route.span_end,
+                            &mut cached_path,
+                            &mut cached_lines,
+                            &mut cached_attempted,
+                            &mut unreadable_files_counted,
+                            &mut provenance,
+                        )
+                    };
+                let middleware = route
+                    .middleware_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                let kind = node_kind_label(SymbolKind::Route);
+                let route_name = format!("{} {}", route.http_method, route.path_pattern);
+                node_index.insert(route.node_id.clone(), (line, kind));
+                provenance.route_nodes += 1;
+                if !first_node {
+                    writer.write_all(b",")?;
+                }
+                first_node = false;
+                serde_json::to_writer(
+                    &mut writer,
+                    &StreamNode {
+                        area: &area,
+                        community,
+                        end_line,
+                        exported: true,
+                        extras: StreamRouteExtras {
+                            framework: &route.framework,
+                            line_resolution,
+                            middleware,
+                            route: &route.path_pattern,
+                            verb: &route.http_method,
+                        },
+                        id: &route.node_id,
+                        kind,
+                        language: &route.language,
+                        line,
+                        name: &route_name,
+                        path: &route.path,
+                    },
+                )?;
+            }
+        }
+        writer.write_all(b"]")?;
+    }
+
+    // 2. Stream `edges` directly from `GenerationEdges`, sorted & deduped.
+    writer.write_all(b",\"edges\":[")?;
+    if let Some(edge_index) = edge_index {
+        let mut edge_keys: Vec<(
+            &str,
+            &str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        )> = Vec::with_capacity(edge_index.len());
+        for eid in 0..edge_index.len() as u32 {
+            let evidence = edge_index.resolution(eid);
+            edge_keys.push((
+                edge_index.source_symbol(eid),
+                edge_index.target_symbol(eid),
+                edge_kind_label(edge_index.kind(eid)),
+                confidence_label(edge_index.confidence(eid)),
+                evidence.kind.label(),
+                evidence.source.label(),
+            ));
+        }
+        edge_keys.sort_unstable();
+        let before_dedup = edge_keys.len();
+        edge_keys.dedup_by(|left, right| {
+            (left.0, left.1, left.2, left.3) == (right.0, right.1, right.2, right.3)
+        });
+        provenance.duplicate_edges_dropped = before_dedup - edge_keys.len();
+
+        let mut missing_endpoints: BTreeSet<&str> = BTreeSet::new();
+        for (idx, (source, target, kind, confidence, resolution, resolution_source)) in
+            edge_keys.into_iter().enumerate()
+        {
+            let source_missing = !node_index.contains_key(source);
+            let target_missing = !node_index.contains_key(target);
+            if source_missing || target_missing {
+                provenance.edge_endpoints_without_node += 1;
+            }
+            if source_missing {
+                missing_endpoints.insert(source);
+            }
+            if target_missing {
+                missing_endpoints.insert(target);
+            }
+            if idx > 0 {
+                writer.write_all(b",")?;
+            }
+            serde_json::to_writer(
+                &mut writer,
+                &StreamEdge {
+                    confidence,
+                    extras: EmptyExtras {},
+                    kind,
+                    reason: "",
+                    resolution,
+                    resolution_source,
+                    source,
+                    target,
+                },
+            )?;
+        }
+        provenance.distinct_edge_endpoints_without_node = missing_endpoints.len();
+    }
+    writer.write_all(b"]")?;
+
+    // 3. Stream `dead_code` and drop `node_index` immediately after.
+    let mut legacy_dead: Vec<String> = Vec::new();
+    {
+        let mut dead_rows: Vec<&_> = analysis
+            .dead_symbols
+            .iter()
+            .filter(|report| {
+                if report.is_exempt {
+                    provenance.dead_code_exempt_omitted += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        dead_rows.sort_by(|left, right| {
+            left.file_path
+                .cmp(&right.file_path)
+                .then_with(|| left.symbol_name.cmp(&right.symbol_name))
+        });
+
+        writer.write_all(b",\"dead_code\":[")?;
+        let mut dead_seen: BTreeSet<String> = BTreeSet::new();
+        let mut first_dead = true;
+        for report in dead_rows {
+            let id = format!("{}::{}", report.file_path, report.symbol_name);
+            if !dead_seen.insert(id.clone()) {
+                provenance.dead_code_duplicates_dropped += 1;
+                continue;
+            }
+            let mut reason = report
+                .exemption_reason
+                .clone()
+                .unwrap_or_else(|| "no inbound call edges and not exported".to_string());
+            let (line, kind) = match node_index.get(&id) {
+                Some((line, kind)) => (*line, *kind),
+                None => {
+                    provenance.dead_code_without_node += 1;
+                    reason.push_str(" [line and kind unavailable: no matching graph node]");
+                    (0, "")
+                }
+            };
+            legacy_dead.push(id.clone());
+            if !first_dead {
+                writer.write_all(b",")?;
+            }
+            first_dead = false;
+            serde_json::to_writer(
+                &mut writer,
+                &StreamDeadCode {
+                    confidence: confidence_label(report.confidence),
+                    id: &id,
+                    kind,
+                    line,
+                    path: &report.file_path,
+                    reason: &reason,
+                },
+            )?;
+        }
+        writer.write_all(b"]")?;
+    }
+    drop(node_index);
+
+    // 4. Stream remaining top-level scalar/array fields.
+    writer.write_all(b",\"dead_clusters\":")?;
+    serde_json::to_writer(&mut writer, &analysis.dead_clusters.reported_clusters())?;
+    writer.write_all(b",\"dead_clusters_truncated\":")?;
+    serde_json::to_writer(&mut writer, &analysis.dead_clusters.truncated_clusters)?;
+    writer.write_all(b",\"dead_clusters_incomplete\":")?;
+    serde_json::to_writer(&mut writer, &analysis.dead_clusters.incomplete_reason())?;
+    let entry_roots: Vec<&str> = flags.entry_roots.iter().map(String::as_str).collect();
+    writer.write_all(b",\"entry_roots\":")?;
+    serde_json::to_writer(&mut writer, &entry_roots)?;
+    writer.write_all(b",\"unwired_candidates\":")?;
+    serde_json::to_writer(&mut writer, &flags.unwired_scan.paths)?;
+    writer.write_all(b",\"unreachable_files\":")?;
+    serde_json::to_writer(&mut writer, &analysis.dead_clusters.unreachable_files)?;
+    writer.write_all(b",\"generated_head\":")?;
+    serde_json::to_writer(&mut writer, &freshness.generated_head())?;
+    writer.write_all(b",\"indexed_hash\":")?;
+    serde_json::to_writer(
+        &mut writer,
+        &freshness
+            .stamped
+            .indexed_hash
+            .as_deref()
+            .unwrap_or_default(),
+    )?;
+    writer.write_all(b",\"content_fingerprint\":")?;
+    serde_json::to_writer(
+        &mut writer,
+        &freshness
+            .stamped
+            .content_fingerprint
+            .as_deref()
+            .unwrap_or_default(),
+    )?;
+
+    // 5. Compute graph intel via single-pass `graph_intel_from_iter` and stream `meta`.
+    let analysis_status = match &analysis.status {
+        AnalysisStatus::Ok => "ok".to_string(),
+        AnalysisStatus::Partial { reason } => format!("partial: {reason}"),
+        AnalysisStatus::Timeout { reason } => format!("timeout: {reason}"),
+    };
+    let unreachable_unreliable = analysis.dead_clusters.refused_oversized_graph
+        || !matches!(analysis.status, AnalysisStatus::Ok);
+
+    let mut unavailable = Map::new();
+    if unreachable_unreliable {
+        unavailable.insert(
+            "unreachable_files".to_string(),
+            json!(
+                "the component pass could not answer reachability for this \
+                 generation: it refused an oversized graph, or call coverage \
+                 had a hole and one missing edge into a component invalidates \
+                 the whole finding"
+            ),
+        );
+    }
+    unavailable.insert(
+        "edge_reason".to_string(),
+        json!(
+            "generation_edges persists no reason string, so every edge \
+             reports the empty reason Python's compact tier also uses"
+        ),
+    );
+    unavailable.insert(
+        "edge_extras".to_string(),
+        json!("no per-edge extras are persisted"),
+    );
+    unavailable.insert(
+        "node_extras_bases_implements_decorators".to_string(),
+        json!(
+            "the extractor records no base/interface/decorator lists on a \
+             symbol; the keys are omitted rather than emitted empty"
+        ),
+    );
+    if freshness.stamped.indexed_hash.is_none() {
+        unavailable.insert(
+            "indexed_hash".to_string(),
+            json!(
+                "the Rust kernel computes no SHA-1 file-list digest; \
+                 consumers treat the empty string as 'not fingerprinted' and \
+                 skip the check rather than concluding freshness"
+            ),
+        );
+    }
+    if freshness.stamped.content_fingerprint.is_none() {
+        unavailable.insert(
+            "content_fingerprint".to_string(),
+            json!(
+                "the Rust kernel computes no SHA-1 size+mtime digest; see \
+                 indexed_hash"
+            ),
+        );
+    }
+
+    let churn = match repo_root {
+        Some(root) => crate::inventory::churn(Path::new(root)),
+        None => devmap_analyze::FileChurn::unavailable(
+            "no repository root was recorded for this generation, so no history \
+             was read",
+        ),
+    };
+    let known_files: BTreeSet<&str> = flags.files.iter().map(|(p, _)| p.as_str()).collect();
+    let intel = match edge_index {
+        Some(ei) => devmap_analyze::graph_intel_from_iter(
+            (0..ei.len() as u32).map(|eid| devmap_analyze::IntelEdge {
+                source_file: ei.source_file(eid),
+                target_file: ei.target_file(eid),
+                source_symbol: ei.source_symbol(eid),
+                target_symbol: ei.target_symbol(eid),
+                edge_kind: ei.kind(eid),
+                confidence_millis: confidence_millis(ei.confidence(eid)),
+            }),
+            &churn,
+            &known_files,
+        ),
+        None => devmap_analyze::graph_intel_from_iter(std::iter::empty(), &churn, &known_files),
+    };
+
+    let mut devmap_rust = json!({
+        "engine": CONSUMER_MAP_ENGINE,
+        "generation_id": freshness.generation_id,
+        "analysis_status": analysis_status,
+        "dead_code_scope": "non_exempt_only",
+        "dead_code_exempt_omitted": provenance.dead_code_exempt_omitted,
+        "dead_code_without_node": provenance.dead_code_without_node,
+        "dead_code_duplicates_dropped": provenance.dead_code_duplicates_dropped,
+        "duplicate_node_ids_dropped": provenance.duplicate_node_ids_dropped,
+        "route_nodes": provenance.route_nodes,
+        "duplicate_route_ids_dropped": provenance.duplicate_route_ids_dropped,
+        "duplicate_edges_dropped": provenance.duplicate_edges_dropped,
+        "edge_endpoints_without_node": provenance.edge_endpoints_without_node,
+        "distinct_edge_endpoints_without_node":
+            provenance.distinct_edge_endpoints_without_node,
+        "files_without_readable_source": provenance.files_without_readable_source,
+        "regex_fallback_files": provenance.regex_fallback_files,
+        "parse_failed_files": provenance.parse_failed_files,
+        "unwired_excluded_coverage_loss": provenance.unwired_excluded_coverage_loss,
+        "unwired_excluded_import_blind": provenance.unwired_excluded_import_blind,
+        "unwired_excluded_not_code": provenance.unwired_excluded_not_code,
+        "unwired_excluded_not_code_reasons": provenance
+            .unwired_excluded_not_code_reasons
+            .iter()
+            .map(|(reason, count)| (reason.to_string(), json!(count)))
+            .collect::<Map<String, Value>>(),
+        "unwired_excluded_exempt": provenance.unwired_excluded_exempt,
+        "unwired_excluded_directory_unit": provenance.unwired_excluded_directory_unit,
+        "unwired_excluded_import_blind_files": provenance
+            .unwired_excluded_import_blind_files
+            .iter()
+            .take(UNWIRED_CANDIDATE_CAP)
+            .cloned()
+            .collect::<Vec<_>>(),
+        "god_nodes_computed": true,
+        "god_nodes_shown": intel.god_nodes.len(),
+        "god_nodes_total": intel.god_nodes_total,
+        "god_nodes_truncated": intel.god_nodes_truncated(),
+        "circular_imports_computed": true,
+        "circular_imports_shown": intel.circular_imports.len(),
+        "circular_imports_total": intel.circular_imports_total,
+        "circular_imports_truncated": intel.circular_imports_truncated(),
+        "hotspots_computed": intel.hotspots_computed,
+        "hotspots_unavailable_reason": intel.hotspots_unavailable_reason,
+        "hotspots_shown": intel.hotspots.len(),
+        "hotspots_total": intel.hotspots_total,
+        "hotspots_truncated": intel.hotspots_truncated(),
+        "hotspots_churn_truncated": intel.hotspots_churn_truncated,
+        "unavailable": unavailable,
+    });
+    if let Some(capped_from) = inventory_capped_from {
+        if let Some(obj) = devmap_rust.as_object_mut() {
+            obj.insert("inventory_capped_from".to_string(), json!(capped_from));
+        }
+    }
+
+    let meta = json!({
+        "map_engine": CONSUMER_MAP_ENGINE,
+        "liveness_unreachable_unreliable": unreachable_unreliable,
+        "legacy_dead_symbol_candidates": legacy_dead,
+        "god_nodes": intel.god_nodes,
+        "circular_imports": intel.circular_imports,
+        "hotspots": intel.hotspots,
+        "devmap_rust": devmap_rust,
+    });
+    writer.write_all(b",\"meta\":")?;
+    serde_json::to_writer(&mut writer, &meta)?;
+    writer.write_all(b"}")?;
+
+    // 6. Write verbose artifact (using block_layout streaming) or oversized stub.
+    if writer.exceeded() {
+        let stub = oversized_code_graph_stub(writer.total, limit, freshness);
+        let previous = read_previous_layout(verbose_path);
+        crate::artifacts::write_atomic_streaming(verbose_path, |out| {
+            crate::block_layout::lay_out_to_writer(stub.as_bytes(), previous.as_deref(), limit, out)
+                .map_err(anyhow::Error::from)
+        })?;
+        return Ok(true);
+    }
+
+    let compact_json = String::from_utf8(writer.buf)
+        .map_err(|err| anyhow::anyhow!("code_graph.json buffer is not valid UTF-8: {err}"))?;
+    let previous = read_previous_layout(verbose_path);
+    crate::artifacts::write_atomic_streaming(verbose_path, |out| {
+        crate::block_layout::lay_out_to_writer(
+            compact_json.as_bytes(),
+            previous.as_deref(),
+            limit,
+            out,
+        )
+        .map_err(anyhow::Error::from)
+    })?;
+
+    // 7. Optional compact interned encoding (only when not oversized).
+    if let Some(compact_dest) = compact_path {
+        let payload: Value = serde_json::from_str(&compact_json)?;
+        let encoded = serde_json::to_string(&encode_compact(&payload)?)?;
+        write_code_graph_atomically(compact_dest, &encoded, force)?;
+    }
+
+    Ok(true)
 }
 
 #[cfg(all(test, feature = "parse"))]

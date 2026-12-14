@@ -193,6 +193,67 @@ fn pad_to(out: &mut Vec<u8>, len: usize) {
     }
 }
 
+trait LayoutSink {
+    fn len(&self) -> usize;
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    fn pad_to(&mut self, target_len: usize) -> std::io::Result<()>;
+}
+
+struct CountingSink(usize);
+
+impl LayoutSink for CountingSink {
+    fn len(&self) -> usize {
+        self.0
+    }
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.0 += bytes.len();
+        Ok(())
+    }
+    fn pad_to(&mut self, target_len: usize) -> std::io::Result<()> {
+        if self.0 < target_len {
+            self.0 = target_len;
+        }
+        Ok(())
+    }
+}
+
+struct WriterSink<'a, W: std::io::Write + ?Sized> {
+    writer: &'a mut W,
+    written: usize,
+}
+
+impl<W: std::io::Write + ?Sized> LayoutSink for WriterSink<'_, W> {
+    fn len(&self) -> usize {
+        self.written
+    }
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(bytes)?;
+        self.written += bytes.len();
+        Ok(())
+    }
+    fn pad_to(&mut self, target_len: usize) -> std::io::Result<()> {
+        const SPACES: [u8; 4096] = [b' '; 4096];
+        let mut remaining = target_len.saturating_sub(self.written);
+        while remaining > 0 {
+            let chunk = remaining.min(SPACES.len());
+            self.writer.write_all(&SPACES[..chunk])?;
+            self.written += chunk;
+            remaining -= chunk;
+        }
+        Ok(())
+    }
+}
+
+fn fresh_into<S: LayoutSink>(bytes: &[u8], new: &[Segment], sink: &mut S) -> std::io::Result<()> {
+    for segment in new {
+        let content = &bytes[segment.start..segment.content_end];
+        sink.write_bytes(content)?;
+        let at = sink.len() + gutter_for(content.len());
+        sink.pad_to(at)?;
+    }
+    Ok(())
+}
+
 /// Every segment with a fresh gutter.
 fn fresh(bytes: &[u8], new: &[Segment]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + bytes.len() / GUTTER_DIVISOR + 1024);
@@ -214,6 +275,70 @@ fn is_usable(old: &[Segment]) -> bool {
     let total = last.end.max(1);
     let permille = gutters * 1000 / total;
     (MIN_GUTTER_PERMILLE..=MAX_GUTTER_PERMILLE).contains(&permille)
+}
+
+fn relayout_into<S: LayoutSink>(
+    bytes: &[u8],
+    new: &[Segment],
+    old: &[Segment],
+    sink: &mut S,
+) -> std::io::Result<()> {
+    let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (j, segment) in old.iter().enumerate() {
+        by_hash.entry(segment.hash).or_default().push(j);
+    }
+    let mut anchors: Vec<(usize, usize)> = Vec::new();
+    let mut floor = 0usize;
+    for (i, segment) in new.iter().enumerate() {
+        let Some(candidates) = by_hash.get(&segment.hash) else {
+            continue;
+        };
+        let at = candidates.partition_point(|&j| j < floor);
+        if let Some(&j) = candidates.get(at) {
+            anchors.push((i, j));
+            floor = j + 1;
+        }
+    }
+
+    let content = |i: usize| &bytes[new[i].start..new[i].content_end];
+    let (mut next_new, mut next_old) = (0usize, 0usize);
+    for (anchor_new, anchor_old) in anchors
+        .iter()
+        .copied()
+        .chain(std::iter::once((new.len(), old.len())))
+    {
+        let new_run = next_new..anchor_new;
+        let old_run = next_old..anchor_old;
+        if !new_run.is_empty() {
+            let required: usize = new_run.clone().map(|i| content(i).len()).sum();
+            let span =
+                (!old_run.is_empty()).then(|| (old[old_run.start].start, old[old_run.end - 1].end));
+            if let Some((region_start, _)) = span {
+                sink.pad_to(region_start)?;
+            }
+            let room = span.map_or(0, |(_, region_end)| region_end.saturating_sub(sink.len()));
+            let count = new_run.len();
+            for (k, i) in new_run.enumerate() {
+                sink.write_bytes(content(i))?;
+                let gutter = if room >= required {
+                    let spare = room - required;
+                    spare / count + if k + 1 == count { spare % count } else { 0 }
+                } else {
+                    gutter_for(content(i).len())
+                };
+                let at = sink.len() + gutter;
+                sink.pad_to(at)?;
+            }
+        }
+        if anchor_new < new.len() {
+            sink.pad_to(old[anchor_old].start)?;
+            sink.write_bytes(content(anchor_new))?;
+            sink.pad_to(old[anchor_old].end)?;
+        }
+        next_new = anchor_new + 1;
+        next_old = anchor_old + 1;
+    }
+    Ok(())
 }
 
 /// Lay `new` out over the offsets of `old`.
@@ -314,6 +439,42 @@ pub fn lay_out(compact: &str, previous: Option<&[u8]>, max_bytes: u64) -> Vec<u8
         return bytes.to_vec();
     }
     out
+}
+
+/// Stream the exact bytes [`lay_out`] would produce directly into `writer`
+/// without allocating a second full copy of `compact` in memory.
+pub fn lay_out_to_writer<W: std::io::Write + ?Sized>(
+    compact: &[u8],
+    previous: Option<&[u8]>,
+    max_bytes: u64,
+    writer: &mut W,
+) -> std::io::Result<usize> {
+    if compact.len() < MIN_LAID_OUT_BYTES {
+        writer.write_all(compact)?;
+        return Ok(compact.len());
+    }
+    let Some(new) = scan(compact) else {
+        writer.write_all(compact)?;
+        return Ok(compact.len());
+    };
+    let old = previous.and_then(scan).filter(|old| is_usable(old));
+    let mut counter = CountingSink(0);
+    if let Some(ref old) = old {
+        relayout_into(compact, &new, old, &mut counter)?;
+    } else {
+        fresh_into(compact, &new, &mut counter)?;
+    }
+    if counter.len() as u64 > max_bytes && compact.len() as u64 <= max_bytes {
+        writer.write_all(compact)?;
+        return Ok(compact.len());
+    }
+    let mut sink = WriterSink { writer, written: 0 };
+    if let Some(ref old) = old {
+        relayout_into(compact, &new, old, &mut sink)?;
+    } else {
+        fresh_into(compact, &new, &mut sink)?;
+    }
+    Ok(sink.written)
 }
 
 #[cfg(test)]

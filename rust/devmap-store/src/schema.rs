@@ -1914,7 +1914,27 @@ CREATE TABLE IF NOT EXISTS payload_routes (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 34;
+/// v35: persist full per-file wiring metadata (`file_payloads.wiring_json`) and
+/// 1-based line ranges (`start_line`, `end_line`) on `payload_nodes` and
+/// `payload_routes` so `manifest`, `snapshots`, `export`, and `html` read
+/// directly from indexed SQLite columns with zero `extraction_json` zstd
+/// decompressions and zero per-file disk `LineIndex` scans.
+///
+/// All five columns are nullable and additive, so `MIN_READER_SCHEMA_VERSION`
+/// stays at 30. `NULL` on `wiring_json` means "not yet populated" (fallback to
+/// decoding `extraction_json`); `'[]'` means "computed, none". `NULL` on
+/// `start_line`/`end_line` means source was unreadable at build/migration time,
+/// preserving `files_without_readable_source` and `line_resolution` fallback
+/// semantics.
+pub const MIGRATION_V34_TO_V35: &str = r#"
+ALTER TABLE file_payloads ADD COLUMN wiring_json TEXT;
+ALTER TABLE payload_nodes ADD COLUMN start_line INTEGER;
+ALTER TABLE payload_nodes ADD COLUMN end_line INTEGER;
+ALTER TABLE payload_routes ADD COLUMN start_line INTEGER;
+ALTER TABLE payload_routes ADD COLUMN end_line INTEGER;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 35;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1962,6 +1982,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (32, 30),
     (33, 30),
     (34, 30),
+    (35, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2050,6 +2071,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V32_TO_V33,
     // v34 adds `payload_routes` for direct indexed route queries.
     MIGRATION_V33_TO_V34,
+    // v35 adds `wiring_json` on `file_payloads` and `start_line`/`end_line` on
+    // `payload_nodes` and `payload_routes`.
+    MIGRATION_V34_TO_V35,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

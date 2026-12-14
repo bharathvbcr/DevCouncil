@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use devmap_query::freshness::InventoryLimits;
 use devmap_query::{
-    freshness, generate_manifest_with_edges, resolve_manifest_output, resolved_edge_from_stored,
-    write_code_graph_atomically, write_manifest_atomically, write_verbose_code_graph_atomically,
-    ArtifactStamp, FreshnessInfo, StampedFreshness, CODE_GRAPH_SCHEMA_VERSION,
+    freshness, generate_manifest_from_store, generate_manifest_from_store_with_inventory_cap,
+    resolve_manifest_output, write_code_graph_from_store, write_manifest_atomically, ArtifactStamp,
+    FreshnessInfo, StampedFreshness, CODE_GRAPH_SCHEMA_VERSION,
 };
 use devmap_store::Store;
 
@@ -198,15 +198,10 @@ fn write_guides_if_requested(
     let Some(hand_written) = request.guides else {
         return Ok(Vec::new());
     };
-    let extractions = store.latest_extractions()?;
     let analysis = store
         .latest_analysis()?
         .ok_or_else(|| anyhow::anyhow!("guides unavailable: build a persisted generation first"))?;
-    let edges = store
-        .latest_edges(0.0)?
-        .into_iter()
-        .map(resolved_edge_from_stored)
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let edge_index = store.generation_edges()?;
     // Stamps the guide never reads. Passing the real ones would mean computing
     // the digests first, which is the ordering this whole function exists to
     // avoid; passing placeholders is safe precisely because `guides.rs` reads
@@ -217,8 +212,13 @@ fn write_guides_if_requested(
         pending_count: 0,
         stamped: StampedFreshness::default(),
     };
-    let (_manifest, json_str) =
-        generate_manifest_with_edges(&extractions, &analysis, placeholder, &edges, Some(tree));
+    let (_manifest, json_str) = generate_manifest_from_store(
+        store,
+        &analysis,
+        edge_index.as_deref(),
+        placeholder,
+        Some(tree),
+    )?;
     let map: serde_json::Value = serde_json::from_str(&json_str)?;
 
     let relative = |absolute: &std::path::Path| -> String {
@@ -421,17 +421,12 @@ pub(crate) fn write_consumer_artifacts(
         });
     }
 
-    let (extractions, analysis, edges) = phase(request.progress, "artifacts:load", || {
-        let extractions = store.latest_extractions()?;
+    let (analysis, edge_index) = phase(request.progress, "artifacts:load", || {
         let analysis = store.latest_analysis()?.ok_or_else(|| {
             anyhow::anyhow!("manifest unavailable: build a persisted generation first")
         })?;
-        let edges = store
-            .latest_edges(0.0)?
-            .into_iter()
-            .map(resolved_edge_from_stored)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok((extractions, analysis, edges))
+        let edge_index = store.generation_edges()?;
+        Ok((analysis, edge_index))
     })?;
     // One freshness identity for both artifacts: a map and a graph stamped from
     // different generations is the drift the single command exists to prevent.
@@ -441,49 +436,37 @@ pub(crate) fn write_consumer_artifacts(
         pending_count: status.pending_count,
         stamped,
     };
-    let (json_str, graph_json, compact_graph_json) =
-        phase(request.progress, "artifacts:render", || {
-            let (_manifest, json_str) =
-                devmap_query::manifest::generate_manifest_with_edges_and_inventory_cap(
-                    &extractions,
-                    &analysis,
-                    freshness.clone(),
-                    &edges,
-                    Some(tree.as_path()),
-                    inventory_capped_from,
-                );
-            let (graph_json, compact_graph_json) = if request.include_code_graph {
-                let (graph, compact) =
-                    devmap_query::code_graph::generate_code_graph_encodings_with_inventory_cap(
-                        &extractions,
-                        &analysis,
-                        &edges,
-                        &freshness,
-                        repo_root.as_deref(),
-                        compact_dest.is_some(),
-                        inventory_capped_from,
-                    )?;
-                (Some(graph), compact)
-            } else {
-                (None, None)
-            };
-            Ok((json_str, graph_json, compact_graph_json))
-        })?;
+    let json_str = phase(request.progress, "artifacts:render", || {
+        let (_manifest, json_str) = generate_manifest_from_store_with_inventory_cap(
+            store,
+            &analysis,
+            edge_index.as_deref(),
+            freshness.clone(),
+            Some(tree.as_path()),
+            inventory_capped_from,
+        )?;
+        Ok(json_str)
+    })?;
 
     phase(request.progress, "artifacts:write", || {
         ensure_parent(&dest)?;
         write_manifest_atomically(&dest, &json_str, request.force)?;
-        if let Some(graph_json) = &graph_json {
+        if request.include_code_graph {
             ensure_parent(&graph_dest)?;
-            write_verbose_code_graph_atomically(&graph_dest, graph_json, request.force)?;
-        }
-        // Written through the same clobber guard as the verbose artifact. A
-        // foreign file at this path is refused for the same reason: the guard's
-        // question is "did this kernel write what is already here", and the
-        // answer does not depend on the encoding.
-        if let (Some(destination), Some(json)) = (&compact_dest, &compact_graph_json) {
-            ensure_parent(destination)?;
-            write_code_graph_atomically(destination, json, request.force)?;
+            if let Some(destination) = &compact_dest {
+                ensure_parent(destination)?;
+            }
+            write_code_graph_from_store(
+                store,
+                &analysis,
+                edge_index.as_deref(),
+                &freshness,
+                repo_root.as_deref(),
+                &graph_dest,
+                compact_dest.as_deref(),
+                request.force,
+                inventory_capped_from,
+            )?;
         }
         Ok(())
     })?;

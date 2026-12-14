@@ -481,6 +481,146 @@ impl Store {
         Ok(())
     }
 
+    /// The v35 rung: add `file_payloads.wiring_json` and `start_line`/`end_line`
+    /// on `payload_nodes` and `payload_routes` ([`MIGRATION_V34_TO_V35`]),
+    /// backfilling `wiring_json` from `extraction_json` and line ranges from
+    /// readable source files under the store's `repo_root`.
+    fn migrate_to_v35(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "file_payloads", "wiring_json")? {
+            conn.execute_batch("ALTER TABLE file_payloads ADD COLUMN wiring_json TEXT;")?;
+        }
+        if !Self::has_column(conn, "payload_nodes", "start_line")? {
+            conn.execute_batch("ALTER TABLE payload_nodes ADD COLUMN start_line INTEGER;")?;
+        }
+        if !Self::has_column(conn, "payload_nodes", "end_line")? {
+            conn.execute_batch("ALTER TABLE payload_nodes ADD COLUMN end_line INTEGER;")?;
+        }
+        if !Self::has_column(conn, "payload_routes", "start_line")? {
+            conn.execute_batch("ALTER TABLE payload_routes ADD COLUMN start_line INTEGER;")?;
+        }
+        if !Self::has_column(conn, "payload_routes", "end_line")? {
+            conn.execute_batch("ALTER TABLE payload_routes ADD COLUMN end_line INTEGER;")?;
+        }
+
+        let payloads: Vec<(i64, String, u64, bool)> = {
+            let mut stmt = conn.prepare(
+                "SELECT fp.payload_id, pa.path, fp.content_hash, fp.wiring_json IS NULL
+                   FROM file_payloads fp
+                   JOIN paths pa ON pa.id = fp.file_id
+                  ORDER BY fp.payload_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? as u64,
+                    row.get::<_, i64>(3)? != 0,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+        if payloads.is_empty() {
+            return Ok(());
+        }
+
+        let repo_root: Option<String> = match Self::seeded_repo_root_in(conn)? {
+            Some(root) => Some(root),
+            None if Self::has_column(conn, "generations", "repo_root")? => conn
+                .query_row(
+                    "SELECT repo_root FROM generations ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .filter(|root| !root.is_empty()),
+            None => None,
+        };
+
+        let mut read_doc =
+            conn.prepare("SELECT extraction_json FROM file_payloads WHERE payload_id = ?1")?;
+        let mut update_wiring =
+            conn.prepare("UPDATE file_payloads SET wiring_json = ?2 WHERE payload_id = ?1")?;
+        let mut read_nodes = conn.prepare(
+            "SELECT ord_in_file, kind, span_start, span_end
+               FROM payload_nodes
+              WHERE payload_id = ?1 AND start_line IS NULL",
+        )?;
+        let mut update_node = conn.prepare(
+            "UPDATE payload_nodes SET start_line = ?3, end_line = ?4
+              WHERE payload_id = ?1 AND ord_in_file = ?2",
+        )?;
+        let mut read_routes = conn.prepare(
+            "SELECT ord_in_file, span_start, span_end
+               FROM payload_routes
+              WHERE payload_id = ?1 AND start_line IS NULL",
+        )?;
+        let mut update_route = conn.prepare(
+            "UPDATE payload_routes SET start_line = ?3, end_line = ?4
+              WHERE payload_id = ?1 AND ord_in_file = ?2",
+        )?;
+
+        for (payload_id, path, content_hash, needs_wiring) in payloads {
+            if needs_wiring {
+                let doc = read_doc.query_row(params![payload_id], |row| {
+                    crate::payload_codec::decode_value(row.get_ref(0)?, &path)
+                        .map(std::borrow::Cow::into_owned)
+                })?;
+                let wiring_json = crate::payload_codec::all_wiring_of_document(&doc, &path)?;
+                update_wiring.execute(params![payload_id, wiring_json])?;
+            }
+
+            let pending_nodes: Vec<(i64, String, usize, usize)> = read_nodes
+                .query_map(params![payload_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        usize::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0),
+                        usize::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>>>()?;
+            let pending_routes: Vec<(i64, usize, usize)> = read_routes
+                .query_map(params![payload_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0),
+                        usize::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>>>()?;
+            if pending_nodes.is_empty() && pending_routes.is_empty() {
+                continue;
+            }
+            let Some(lines) = repo_root.as_deref().and_then(|root| {
+                devmap_extract::safe_fs::read_repo_source(
+                    Some(Path::new(root)),
+                    &path,
+                    devmap_extract::MAX_SOURCE_BYTES,
+                )
+                .ok()
+                .filter(|text| devmap_extract::source_identity(text) == content_hash)
+                .map(|text| devmap_extract::model::LineIndex::new(&text))
+            }) else {
+                continue;
+            };
+            for (ord_in_file, kind, span_start, span_end) in pending_nodes {
+                let (start_line, end_line) = if kind.eq_ignore_ascii_case("file") {
+                    (0i64, 0i64)
+                } else {
+                    super::clamped_line_range(&lines, span_start, span_end)
+                };
+                update_node.execute(params![payload_id, ord_in_file, start_line, end_line])?;
+            }
+            for (ord_in_file, span_start, span_end) in pending_routes {
+                let (start_line, end_line) =
+                    super::clamped_line_range(&lines, span_start, span_end);
+                update_route.execute(params![payload_id, ord_in_file, start_line, end_line])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Compress every stored extraction that is still text and give every
     /// payload that has none its `entry_wiring_json`, one payload at a time.
     ///
@@ -1024,6 +1164,7 @@ impl Store {
             Self::migrate_to_v32(tx)?;
             Self::migrate_to_v33(tx)?;
             Self::migrate_to_v34(tx)?;
+            Self::migrate_to_v35(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1471,6 +1612,11 @@ impl Store {
             Self::migrate_to_v34(conn)?;
             conn.execute("PRAGMA user_version = 34", [])?;
             version = 34;
+        }
+        if version == 34 {
+            Self::migrate_to_v35(conn)?;
+            conn.execute("PRAGMA user_version = 35", [])?;
+            version = 35;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

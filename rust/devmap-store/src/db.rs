@@ -2920,6 +2920,9 @@ struct StoredPayload<'a> {
     extraction_frame: &'a [u8],
     /// `RuntimeEntryPoint` wiring, promoted out of the compressed document.
     entry_wiring_json: &'a str,
+    /// Full file wiring annotations (`wiring`), promoted out of the compressed
+    /// document (schema 35).
+    wiring_json: &'a str,
     /// [`payload_digest`] of the three documents above *as text*, before the
     /// extraction was compressed: the sixth part of the payload's identity.
     payload_digest: &'a [u8],
@@ -2966,6 +2969,22 @@ pub(super) fn serialize_route_middleware(
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
+/// Clamped 1-based line range matching `devmap_query::engine::byte_span_to_line_range_in`.
+pub(super) fn clamped_line_range(
+    lines: &devmap_extract::model::LineIndex,
+    start_byte: usize,
+    end_byte: usize,
+) -> (i64, i64) {
+    let len = lines.len();
+    let clamped_start = start_byte.min(len);
+    let clamped = devmap_extract::model::Span {
+        start_byte: clamped_start,
+        end_byte: end_byte.min(len).max(clamped_start),
+    };
+    let (start_line, end_line) = lines.line_range(&clamped);
+    (i64::from(start_line), i64::from(end_line))
+}
+
 /// Compact node record read directly from `payload_nodes` + `file_rows` +
 /// `file_payloads` without decoding `extraction_json`.
 #[derive(Debug, Clone)]
@@ -2977,6 +2996,8 @@ pub struct StoredGraphNode {
     pub language: String,
     pub span_start: usize,
     pub span_end: usize,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
     pub content_hash: u64,
     pub is_exported: bool,
 }
@@ -2994,7 +3015,28 @@ pub struct StoredGraphRoute {
     pub framework: String,
     pub span_start: usize,
     pub span_end: usize,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
     pub middleware_json: Option<String>,
+}
+
+/// Compact symbol record read from `payload_nodes` for direct-store semantic snapshots.
+#[derive(Debug, Clone)]
+pub struct StoredSnapshotSymbol {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub is_exported: bool,
+}
+
+/// Compact file header read from `file_rows` + `paths` + `file_payloads` for
+/// direct-store semantic snapshots.
+#[derive(Debug, Clone)]
+pub struct StoredSnapshotFile {
+    pub payload_id: i64,
+    pub file_path: String,
+    pub language: String,
+    pub engine_json: String,
 }
 
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
@@ -3076,6 +3118,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "extraction_json",
             "payload_digest",
             "entry_wiring_json",
+            "wiring_json",
         ],
     ),
     (
@@ -3222,6 +3265,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_exact",
             "body_structural",
             "body_nodes",
+            "start_line",
+            "end_line",
         ],
     ),
     (
@@ -3247,6 +3292,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "span_start",
             "span_end",
             "middleware_json",
+            "start_line",
+            "end_line",
         ],
     ),
     (

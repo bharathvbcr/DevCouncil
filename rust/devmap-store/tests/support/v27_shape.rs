@@ -13,6 +13,15 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v35's `file_payloads.wiring_json` and `start_line`/`end_line` on
+/// `payload_nodes` and `payload_routes`.
+#[allow(dead_code)]
+pub const REDUCE_V35_TO_V34: &str = "ALTER TABLE file_payloads DROP COLUMN wiring_json;
+     ALTER TABLE payload_nodes DROP COLUMN start_line;
+     ALTER TABLE payload_nodes DROP COLUMN end_line;
+     ALTER TABLE payload_routes DROP COLUMN start_line;
+     ALTER TABLE payload_routes DROP COLUMN end_line;";
+
 /// v34's `payload_routes` table.
 #[allow(dead_code)]
 pub const REDUCE_V34_TO_V33: &str = "DROP TABLE IF EXISTS payload_routes;";

@@ -37,12 +37,25 @@
 //! one it declared) or by chaining frames (the second frame has no room).
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use devmap_extract::model::{WiringAnnotation, WiringKind};
 use rusqlite::types::ValueRef;
 
 use crate::db::refusal;
+
+thread_local! {
+    /// Per-thread count of `extraction_json` zstd frame decompressions performed
+    /// via [`inflate_document`]. Thread-local so parallel instrumentation tests
+    /// can assert exact zero-decompression counts without cross-thread noise.
+    static EXTRACTION_DECOMPRESSION_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns the cumulative count of `extraction_json` zstd decompressions on the
+/// current thread.
+pub fn extraction_decompression_count() -> u64 {
+    EXTRACTION_DECOMPRESSION_COUNT.with(Cell::get)
+}
 
 /// zstd level for a stored document.
 ///
@@ -113,6 +126,7 @@ pub(crate) fn compress_document(json: &str) -> rusqlite::Result<Vec<u8>> {
 
 /// Decompress a stored frame. `what` names the payload for the refusal.
 pub(crate) fn inflate_document(frame: &[u8], what: &str) -> rusqlite::Result<String> {
+    EXTRACTION_DECOMPRESSION_COUNT.with(|c| c.set(c.get() + 1));
     let declared = match zstd::zstd_safe::get_frame_content_size(frame) {
         Ok(Some(declared)) => declared,
         Ok(None) => {
@@ -283,4 +297,24 @@ pub(crate) fn entry_wiring_of_document(json: &str, what: &str) -> rusqlite::Resu
     let parsed: Wiring = serde_json::from_str(json)
         .map_err(|error| refusal(format!("stored extraction for {what} is invalid: {error}")))?;
     entry_wiring_json(&parsed.wiring)
+}
+
+/// All `wiring` annotations of an extraction, as the JSON array
+/// `file_payloads.wiring_json` stores (schema 35).
+pub(crate) fn all_wiring_json(wiring: &[WiringAnnotation]) -> rusqlite::Result<String> {
+    serde_json::to_string(wiring)
+        .map_err(|error| refusal(format!("file wiring could not be serialized: {error}")))
+}
+
+/// [`all_wiring_json`] of a stored extraction's JSON text. `what` names the
+/// payload for the refusal.
+pub(crate) fn all_wiring_of_document(json: &str, what: &str) -> rusqlite::Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Wiring {
+        #[serde(default)]
+        wiring: Vec<WiringAnnotation>,
+    }
+    let parsed: Wiring = serde_json::from_str(json)
+        .map_err(|error| refusal(format!("stored extraction for {what} is invalid: {error}")))?;
+    all_wiring_json(&parsed.wiring)
 }

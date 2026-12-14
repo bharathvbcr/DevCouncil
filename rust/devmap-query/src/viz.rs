@@ -629,6 +629,7 @@ pub fn build_payload_from_store(
         language: String,
         span_start: usize,
         span_end: usize,
+        start_line: Option<u32>,
         content_hash: u64,
     }
 
@@ -673,6 +674,7 @@ pub fn build_payload_from_store(
                     language: n.language.clone(),
                     span_start: n.span_start,
                     span_end: n.span_end,
+                    start_line: n.start_line,
                     content_hash: n.content_hash,
                 });
             }
@@ -693,6 +695,7 @@ pub fn build_payload_from_store(
                     language: r.language.clone(),
                     span_start: r.span_start,
                     span_end: r.span_end,
+                    start_line: r.start_line,
                     content_hash: r.content_hash,
                 });
             }
@@ -907,6 +910,8 @@ pub fn build_payload_from_store(
             };
             let line = if node.kind == "file" {
                 0u64
+            } else if let Some(start_line) = node.start_line {
+                u64::from(start_line)
             } else {
                 let lines = line_cache.entry(path).or_insert_with(|| {
                     devmap_extract::safe_fs::read_repo_source(

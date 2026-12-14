@@ -16,7 +16,7 @@ pub mod reuse_cache;
 pub mod schema;
 pub mod seed;
 
-pub use payload_codec::{compress_json_frame, inflate_json_frame};
+pub use payload_codec::{compress_json_frame, extraction_decompression_count, inflate_json_frame};
 
 pub use delta::{
     DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord, DeltaFileRecord, DeltaSnapshot,
@@ -41,10 +41,10 @@ pub use db::{
     PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
     QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
     SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute,
-    StoredLiteral, StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName,
-    UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
-    WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
-    UNAVAILABLE_HEAD,
+    StoredLiteral, StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
+    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
+    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait,
+    MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

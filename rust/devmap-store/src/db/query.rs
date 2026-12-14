@@ -3017,7 +3017,8 @@ impl Store {
         let mut nodes = Vec::new();
         let sql = if kind_filter.is_some() {
             "SELECT n.qualified_name, n.name, p.path, n.kind, fp.language,
-                    n.span_start, n.span_end, fp.content_hash, n.is_exported
+                    n.span_start, n.span_end, fp.content_hash, n.is_exported,
+                    n.start_line, n.end_line
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
@@ -3027,7 +3028,8 @@ impl Store {
               ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC, n.span_end ASC"
         } else {
             "SELECT n.qualified_name, n.name, p.path, n.kind, fp.language,
-                    n.span_start, n.span_end, fp.content_hash, n.is_exported
+                    n.span_start, n.span_end, fp.content_hash, n.is_exported,
+                    n.start_line, n.end_line
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
@@ -3046,6 +3048,12 @@ impl Store {
             if seen.is_multiple_of(256) && stop() {
                 return Ok(None);
             }
+            let start_line = row
+                .get::<_, Option<i64>>(9)?
+                .and_then(|v| u32::try_from(v).ok());
+            let end_line = row
+                .get::<_, Option<i64>>(10)?
+                .and_then(|v| u32::try_from(v).ok());
             nodes.push(super::StoredGraphNode {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -3054,6 +3062,8 @@ impl Store {
                 language: row.get(4)?,
                 span_start: usize::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
                 span_end: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+                start_line,
+                end_line,
                 content_hash: row.get::<_, i64>(7)? as u64,
                 is_exported: row.get::<_, i64>(8)? != 0,
             });
@@ -3079,7 +3089,8 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT pr.node_id, p.path, fp.language, fp.content_hash,
                     pr.path_pattern, pr.http_method, pr.framework,
-                    pr.span_start, pr.span_end, pr.middleware_json
+                    pr.span_start, pr.span_end, pr.middleware_json,
+                    pr.start_line, pr.end_line
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
@@ -3095,6 +3106,12 @@ impl Store {
             if seen.is_multiple_of(256) && stop() {
                 return Ok(None);
             }
+            let start_line = row
+                .get::<_, Option<i64>>(10)?
+                .and_then(|v| u32::try_from(v).ok());
+            let end_line = row
+                .get::<_, Option<i64>>(11)?
+                .and_then(|v| u32::try_from(v).ok());
             routes.push(super::StoredGraphRoute {
                 node_id: row.get(0)?,
                 path: row.get(1)?,
@@ -3105,6 +3122,8 @@ impl Store {
                 framework: row.get(6)?,
                 span_start: usize::try_from(row.get::<_, i64>(7)?.max(0)).unwrap_or(0),
                 span_end: usize::try_from(row.get::<_, i64>(8)?.max(0)).unwrap_or(0),
+                start_line,
+                end_line,
                 middleware_json: row.get(9)?,
             });
         }
@@ -3152,7 +3171,8 @@ impl Store {
         // to the handful of referenced handler/middleware symbols).
         let mut stmt = conn.prepare(
             "SELECT n.qualified_name, n.name, p.path, n.kind, fp.language,
-                    n.span_start, n.span_end, fp.content_hash, n.is_exported
+                    n.span_start, n.span_end, fp.content_hash, n.is_exported,
+                    n.start_line, n.end_line
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
@@ -3173,6 +3193,12 @@ impl Store {
             if !ids.contains(qname) && !names.contains(name) {
                 continue;
             }
+            let start_line = row
+                .get::<_, Option<i64>>(9)?
+                .and_then(|v| u32::try_from(v).ok());
+            let end_line = row
+                .get::<_, Option<i64>>(10)?
+                .and_then(|v| u32::try_from(v).ok());
             matched.push(super::StoredGraphNode {
                 id: qname.to_string(),
                 name: name.to_string(),
@@ -3181,6 +3207,8 @@ impl Store {
                 language: row.get(4)?,
                 span_start: usize::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
                 span_end: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+                start_line,
+                end_line,
                 content_hash: row.get::<_, i64>(7)? as u64,
                 is_exported: row.get::<_, i64>(8)? != 0,
             });
@@ -3189,9 +3217,11 @@ impl Store {
     }
 
     /// Stream lightweight per-file metadata (`path`, `language`, `parse_outcome`,
-    /// `engine`, `wiring`) for the latest generation one row at a time,
-    /// decoding only the `wiring` field from `extraction_json` and dropping
-    /// each payload immediately so peak memory stays bounded.
+    /// `engine`, `wiring`) for the latest generation one row at a time from
+    /// `file_payloads.wiring_json`, without decompressing `extraction_json`.
+    ///
+    /// Falls back to decoding `extraction_json` only for legacy/hand-inserted
+    /// rows whose `wiring_json` is `NULL`.
     ///
     /// Returns `Ok(false)` if `stop` returned `true` before completion.
     pub fn for_each_latest_file_wiring_until<F>(
@@ -3222,23 +3252,27 @@ impl Store {
             return Ok(true);
         };
         let mut stmt = conn.prepare(
-            "SELECT p.path, fp.language, fp.parse_outcome_json, fp.engine_json, fp.extraction_json
+            "SELECT fp.payload_id, p.path, fp.language, fp.parse_outcome_json,
+                    fp.engine_json, fp.wiring_json
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
               WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
               ORDER BY p.path ASC",
         )?;
+        let mut fallback_stmt =
+            conn.prepare("SELECT extraction_json FROM file_payloads WHERE payload_id = ?1")?;
         let mut rows = stmt.query(params![gen_id])?;
         while let Some(row) = rows.next()? {
             if stop() {
                 return Ok(false);
             }
-            let path: String = row.get(0)?;
-            let language: String = row.get(1)?;
-            let parse_outcome_json: String = row.get(2)?;
-            let engine_json: String = row.get(3)?;
-            let doc = crate::payload_codec::decode_value(row.get_ref(4)?, &path)?;
+            let payload_id: i64 = row.get(0)?;
+            let path: String = row.get(1)?;
+            let language: String = row.get(2)?;
+            let parse_outcome_json: String = row.get(3)?;
+            let engine_json: String = row.get(4)?;
+            let wiring_json: Option<String> = row.get(5)?;
             let parse_outcome: devmap_extract::model::ParseOutcome =
                 serde_json::from_str(&parse_outcome_json).map_err(|error| {
                     refusal(format!(
@@ -3251,18 +3285,154 @@ impl Store {
                         "stored engine_json for {path} is invalid JSON: {error}"
                     ))
                 })?;
-            let wiring_only: WiringOnly = serde_json::from_str(doc.as_ref()).map_err(|error| {
-                refusal(format!(
-                    "stored extraction for {path} is invalid JSON: {error}"
-                ))
-            })?;
-            cb(
-                &path,
-                &language,
-                &parse_outcome,
-                &engine,
-                &wiring_only.wiring,
-            );
+            let wiring: Vec<devmap_extract::model::WiringAnnotation> = match wiring_json {
+                Some(ref json) if json == "[]" => Vec::new(),
+                Some(ref json) => serde_json::from_str(json).map_err(|error| {
+                    refusal(format!(
+                        "stored wiring_json for {path} is invalid JSON: {error}"
+                    ))
+                })?,
+                None => {
+                    let doc = fallback_stmt.query_row(params![payload_id], |frow| {
+                        crate::payload_codec::decode_value(frow.get_ref(0)?, &path)
+                            .map(std::borrow::Cow::into_owned)
+                    })?;
+                    let wiring_only: WiringOnly = serde_json::from_str(&doc).map_err(|error| {
+                        refusal(format!(
+                            "stored extraction for {path} is invalid JSON: {error}"
+                        ))
+                    })?;
+                    wiring_only.wiring
+                }
+            };
+            cb(&path, &language, &parse_outcome, &engine, &wiring);
+        }
+        Ok(true)
+    }
+
+    /// Distinct sorted non-empty framework names from `payload_routes` for the
+    /// latest generation, without reading `extraction_json`.
+    pub fn latest_route_frameworks(&self) -> Result<Vec<String>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT pr.framework
+               FROM file_rows r
+               JOIN payload_routes pr ON pr.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                AND pr.framework <> ''
+              ORDER BY pr.framework ASC",
+        )?;
+        let rows = stmt.query_map(params![gen_id], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    /// Count of files in the latest generation matching an optional exact
+    /// `path_filter`, without decoding `extraction_json`.
+    pub fn latest_snapshot_file_count(&self, path_filter: Option<&str>) -> Result<u32> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(0);
+        };
+        let count: i64 = if let Some(filter) = path_filter {
+            conn.query_row(
+                "SELECT COUNT(*)
+                   FROM file_rows r
+                   JOIN paths p ON p.id = r.file_id
+                  WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                    AND p.path = ?2",
+                params![gen_id, filter],
+                |row| row.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*)
+                   FROM file_rows r
+                  WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+                params![gen_id],
+                |row| row.get(0),
+            )?
+        };
+        Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+    }
+
+    /// Stream `(StoredSnapshotFile, &[StoredSnapshotSymbol])` for the latest
+    /// generation ordered by `p.path ASC`, reading directly from `file_rows`,
+    /// `file_payloads`, and `payload_nodes` without decoding `extraction_json`.
+    ///
+    /// Stops early and returns `Ok(true)` if `cb` returns `false` (for example,
+    /// when a token budget is exhausted). Returns `Ok(false)` if `stop` returns
+    /// `true`.
+    pub fn for_each_latest_snapshot_file_until<F>(
+        &self,
+        path_filter: Option<&str>,
+        stop: &mut dyn FnMut() -> bool,
+        mut cb: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(&super::StoredSnapshotFile, &[super::StoredSnapshotSymbol]) -> bool,
+    {
+        if stop() {
+            return Ok(false);
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(true);
+        };
+        let sql = if path_filter.is_some() {
+            "SELECT r.payload_id, p.path, fp.language, fp.engine_json
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                AND p.path = ?2
+              ORDER BY p.path ASC"
+        } else {
+            "SELECT r.payload_id, p.path, fp.language, fp.engine_json
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC"
+        };
+        let mut file_stmt = conn.prepare(sql)?;
+        let mut sym_stmt = conn.prepare(
+            "SELECT name, qualified_name, kind, is_exported
+               FROM payload_nodes
+              WHERE payload_id = ?1
+              ORDER BY ord_in_file ASC",
+        )?;
+        let mut file_rows = match path_filter {
+            Some(filter) => file_stmt.query(params![gen_id, filter])?,
+            None => file_stmt.query(params![gen_id])?,
+        };
+        let mut symbols = Vec::new();
+        while let Some(row) = file_rows.next()? {
+            if stop() {
+                return Ok(false);
+            }
+            let payload_id: i64 = row.get(0)?;
+            let file = super::StoredSnapshotFile {
+                payload_id,
+                file_path: row.get(1)?,
+                language: row.get(2)?,
+                engine_json: row.get(3)?,
+            };
+            symbols.clear();
+            let mut sym_rows = sym_stmt.query(params![payload_id])?;
+            while let Some(srow) = sym_rows.next()? {
+                symbols.push(super::StoredSnapshotSymbol {
+                    name: srow.get(0)?,
+                    qualified_name: srow.get(1)?,
+                    kind: srow.get(2)?,
+                    is_exported: srow.get::<_, i64>(3)? != 0,
+                });
+            }
+            if !cb(&file, &symbols) {
+                break;
+            }
         }
         Ok(true)
     }

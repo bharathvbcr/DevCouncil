@@ -7,7 +7,7 @@ use super::{
 };
 #[cfg(feature = "parse")]
 use crate::payload_codec::{
-    compress_document, decode_value, entry_wiring_json, entry_wiring_of_document,
+    all_wiring_json, compress_document, decode_value, entry_wiring_json, entry_wiring_of_document,
 };
 #[cfg(feature = "parse")]
 use crate::schema::BUILD_HISTORY_RETENTION;
@@ -136,6 +136,8 @@ pub(super) struct PayloadJson {
     extraction_json_bytes: usize,
     /// [`entry_wiring_json`] of the extraction.
     entry_wiring: String,
+    /// [`all_wiring_json`] of the extraction (schema 35).
+    wiring: String,
     /// [`payload_digest`] of the three documents *as text*, taken before the
     /// extraction is compressed, where they are made, so that it is computed on
     /// a serializer thread and never on the one holding the writer lock, and so
@@ -152,6 +154,7 @@ impl PayloadJson {
         engine: String,
         extraction: &str,
         entry_wiring: String,
+        wiring: String,
     ) -> Result<Self> {
         let digest = payload_digest(&parse_outcome, &engine, extraction);
         Ok(Self {
@@ -160,6 +163,7 @@ impl PayloadJson {
             extraction: compress_document(extraction)?,
             extraction_json_bytes: extraction.len(),
             entry_wiring,
+            wiring,
             digest,
         })
     }
@@ -174,6 +178,7 @@ impl PayloadJson {
             String::new(),
             String::new(),
             &"x".repeat(bytes),
+            "[]".to_string(),
             "[]".to_string(),
         )
         .expect("a document of x's compresses")
@@ -264,7 +269,14 @@ pub(super) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> 
         ))
     })?;
     let entry_wiring = entry_wiring_json(&durable_extraction.wiring)?;
-    PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)
+    let wiring = all_wiring_json(&durable_extraction.wiring)?;
+    PayloadJson::new(
+        parse_outcome,
+        engine,
+        &extraction_json,
+        entry_wiring,
+        wiring,
+    )
 }
 
 /// Runs `serialize` on `extraction`, turning a panic into the extraction's
@@ -506,6 +518,7 @@ impl Store {
             engine_json,
             extraction_frame,
             entry_wiring_json,
+            wiring_json,
             payload_digest,
         } = payload;
         if let Some(id) = tx
@@ -535,8 +548,8 @@ impl Store {
             "INSERT INTO file_payloads
              (file_id, content_hash, language, grammar_version, analyzer_version,
               parse_outcome_json, engine_json, extraction_json, payload_digest,
-              entry_wiring_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              entry_wiring_json, wiring_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(params![
             file_id,
@@ -548,7 +561,8 @@ impl Store {
             engine_json,
             extraction_frame,
             payload_digest,
-            entry_wiring_json
+            entry_wiring_json,
+            wiring_json
         ])?;
         Ok((tx.last_insert_rowid(), PayloadState::New))
     }
@@ -663,6 +677,7 @@ impl Store {
         payload_id: i64,
         state: PayloadState,
         extraction: &Extraction,
+        repo_root: Option<&Path>,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         if state == PayloadState::Reused {
@@ -679,18 +694,50 @@ impl Store {
             }
             Self::delete_payload_rows(tx, payload_id)?;
         }
+        let line_index = extraction
+            .source_code
+            .as_deref()
+            .map(devmap_extract::model::LineIndex::new)
+            .or_else(|| {
+                repo_root.and_then(|root| {
+                    devmap_extract::safe_fs::read_repo_source(
+                        Some(root),
+                        &extraction.file_path,
+                        devmap_extract::MAX_SOURCE_BYTES,
+                    )
+                    .ok()
+                    .filter(|text| devmap_extract::source_identity(text) == extraction.content_hash)
+                    .map(|text| devmap_extract::model::LineIndex::new(&text))
+                })
+            });
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
         let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
             Vec::with_capacity(FTS_CHUNK_SIZE);
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
+            let (start_line, end_line) = match &line_index {
+                Some(lines) => {
+                    if sym.kind == devmap_extract::model::SymbolKind::File {
+                        (Some(0i64), Some(0i64))
+                    } else {
+                        let (s, e) = super::clamped_line_range(
+                            lines,
+                            sym.span.start_byte,
+                            sym.span.end_byte,
+                        );
+                        (Some(s), Some(e))
+                    }
+                }
+                None => (None, None),
+            };
             {
                 let _charge = charge(&mut spent.nodes);
                 tx.prepare_cached(
                     "INSERT INTO payload_nodes
                         (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                         span_end, is_exported, body_exact, body_structural, body_nodes)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                         span_end, is_exported, body_exact, body_structural, body_nodes,
+                         start_line, end_line)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?
                 .execute(params![
                     payload_id,
@@ -711,6 +758,8 @@ impl Store {
                     sym.body_signature.map(|s| s.exact as i64),
                     sym.body_signature.map(|s| s.structural as i64),
                     sym.body_signature.map(|s| i64::from(s.nodes)),
+                    start_line,
+                    end_line,
                 ])?;
             }
             fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
@@ -786,11 +835,22 @@ impl Store {
         for (ord_in_file, route) in extraction.routes.iter().enumerate() {
             let node_id = route.node_id(&extraction.file_path);
             let middleware_json = super::serialize_route_middleware(route.middleware.as_deref())?;
+            let (start_line, end_line) = match &line_index {
+                Some(lines) => {
+                    let (s, e) = super::clamped_line_range(
+                        lines,
+                        route.span.start_byte,
+                        route.span.end_byte,
+                    );
+                    (Some(s), Some(e))
+                }
+                None => (None, None),
+            };
             tx.prepare_cached(
                 "INSERT INTO payload_routes
                     (payload_id, ord_in_file, node_id, path_pattern, http_method,
-                     framework, span_start, span_end, middleware_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     framework, span_start, span_end, middleware_json, start_line, end_line)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?
             .execute(params![
                 payload_id,
@@ -806,6 +866,8 @@ impl Store {
                     rusqlite::Error::ToSqlConversionFailure(Box::new(error))
                 })?,
                 middleware_json,
+                start_line,
+                end_line,
             ])?;
         }
         Ok(())
@@ -1413,6 +1475,7 @@ impl Store {
                             extraction: extraction_frame,
                             extraction_json_bytes: _,
                             entry_wiring,
+                            wiring,
                             digest,
                         } = documents?;
                         let file_id =
@@ -1436,6 +1499,7 @@ impl Store {
                                     engine_json: &engine_json,
                                     extraction_frame: &extraction_frame,
                                     entry_wiring_json: &entry_wiring,
+                                    wiring_json: &wiring,
                                     payload_digest: &digest,
                                 },
                             )?
@@ -1447,6 +1511,7 @@ impl Store {
                             payload_id,
                             payload_state,
                             extraction,
+                            opts.repo_root.as_deref().map(Path::new),
                             &mut spent,
                         )?;
                         // This file's membership as a delta: nothing when its open

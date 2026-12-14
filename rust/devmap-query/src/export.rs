@@ -385,6 +385,7 @@ pub fn export_graphml_from_store<W: std::io::Write>(
         language: String,
         span_start: usize,
         span_end: usize,
+        start_line: Option<u32>,
         content_hash: u64,
     }
 
@@ -428,6 +429,7 @@ pub fn export_graphml_from_store<W: std::io::Write>(
                     language: n.language.clone(),
                     span_start: n.span_start,
                     span_end: n.span_end,
+                    start_line: n.start_line,
                     content_hash: n.content_hash,
                 });
             }
@@ -448,6 +450,7 @@ pub fn export_graphml_from_store<W: std::io::Write>(
                     language: r.language.clone(),
                     span_start: r.span_start,
                     span_end: r.span_end,
+                    start_line: r.start_line,
                     content_hash: r.content_hash,
                 });
             }
@@ -507,6 +510,8 @@ pub fn export_graphml_from_store<W: std::io::Write>(
         };
         let line = if node.kind == "file" {
             0u64
+        } else if let Some(start_line) = node.start_line {
+            u64::from(start_line)
         } else {
             let need_load = current_line_file
                 .as_ref()
