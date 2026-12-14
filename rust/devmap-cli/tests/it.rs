@@ -118,6 +118,9 @@ mod passive_diagnostics;
 mod paths_answers_about_one_repository;
 mod paths_answers_without_opening_a_store;
 mod phase1_status_doctor_mcp;
+// Both of its tests read Linux `/proc`; on other targets it would compile to
+// nothing but unused helpers.
+#[cfg(target_os = "linux")]
 mod process_inspection_hardening;
 mod record_names_no_private_identity;
 mod redirected_stdout_has_no_terminal_control_bytes;

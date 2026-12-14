@@ -938,7 +938,8 @@ fn unindexed_worktree_notice_with_status(
     })
 }
 
-#[cfg(test)]
+// Every caller is a unix-only test.
+#[cfg(all(test, unix))]
 fn unindexed_worktree_notice(payload: &Value, executable: &Path) -> Option<Value> {
     unindexed_worktree_notice_with_status(payload, executable).map(|notice| notice.stdout)
 }
