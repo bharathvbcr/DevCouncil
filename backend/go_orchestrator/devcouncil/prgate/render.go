@@ -114,6 +114,9 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "- **Error code:** `%s`\n", safeWord(r.ErrorCode))
 	}
 	fmt.Fprintf(&b, "- **Coverage:** %s\n", safeCoverageLabel(r.Coverage))
+	fmt.Fprintf(&b, "- **Blast complete:** %s\n", safeBlastCompleteLabel(r.Blast))
+	fmt.Fprintf(&b, "- **Blast policy:** `%s`\n", safeBlastTierLabel(r))
+	fmt.Fprintf(&b, "- **Full-suite fallback:** %s\n", safeFullSuiteFallbackLabel(r))
 	if len(r.GatesRun) > 0 {
 		safeGates := make([]string, 0, len(r.GatesRun))
 		for _, g := range r.GatesRun {
@@ -128,6 +131,7 @@ func RenderMarkdown(r Report) string {
 	fmt.Fprintf(&b, "| Advisory findings | %d |\n", r.Summary.AdvisoryFindings)
 	fmt.Fprintf(&b, "| Author `allow-stub` markers | %d |\n", r.Summary.StubAllowed)
 	fmt.Fprintf(&b, "| Degraded checks | %d |\n", r.Summary.Degraded)
+	fmt.Fprintf(&b, "| Notices | %d |\n", r.Summary.Notices)
 	fmt.Fprintf(&b, "| Sensitive config/workflow paths | %d |\n", r.Summary.SensitivePaths)
 	fmt.Fprintf(&b, "| Affected test files (DevMap) | %d |\n", r.Summary.AffectedTests)
 	if r.Breaking != nil && r.Breaking.Available {
@@ -268,6 +272,48 @@ func safeCoverageLabel(c CoverageSummary) string {
 	return "not measured"
 }
 
+func safeBlastCompleteLabel(b BlastQualification) string {
+	if !b.Available || b.Error {
+		return "unavailable"
+	}
+	if b.Complete {
+		return "yes"
+	}
+	return "no"
+}
+
+func safeBlastTierLabel(r Report) string {
+	tier := r.BlastCompletenessTier
+	if tier == "" {
+		tier = r.Blast.CompletenessTier
+	}
+	if tier == "" {
+		return BlastCompletenessTierDefault
+	}
+	return safeWord(tier)
+}
+
+func safeFullSuiteFallbackLabel(r Report) string {
+	state := r.FullSuiteFallback
+	if state == "" {
+		state = r.Blast.FullSuiteFallback
+	}
+	switch state {
+	case FullSuiteFallbackApplied:
+		if r.Blast.FallbackResolved > 0 {
+			return fmt.Sprintf("applied (%d gap(s) resolved)", r.Blast.FallbackResolved)
+		}
+		return "applied"
+	case FullSuiteFallbackVerified:
+		return "verified"
+	default:
+		if r.FullSuiteVerified || r.Blast.FullSuiteVerified {
+			return "verified"
+		}
+		return "not supplied"
+	}
+}
+
 func shortSHA(sha string) string {
 	if !gitrev.IsFullSHA(sha) {
 		return ""
@@ -399,11 +445,12 @@ type sarifRegion struct {
 	StartLine int `json:"startLine"`
 }
 
-// RenderSARIF renders a deterministic SARIF 2.1.0 document containing findings
-// and degraded checks using ONLY fixed per-gate messages and URI-encoded relative paths.
+// RenderSARIF renders a deterministic SARIF 2.1.0 document containing findings,
+// degraded checks, and note-level notices using ONLY fixed per-gate messages and
+// URI-encoded relative paths.
 func RenderSARIF(r Report) ([]byte, error) {
 	rulesMap := map[string]sarifRule{}
-	results := make([]sarifResult, 0, len(r.Findings)+len(r.Degraded))
+	results := make([]sarifResult, 0, len(r.Findings)+len(r.Degraded)+len(r.Notices))
 
 	addRule := func(id, desc string) {
 		if _, exists := rulesMap[id]; !exists {
@@ -459,6 +506,24 @@ func RenderSARIF(r Report) ([]byte, error) {
 			Message: sarifMessage{Text: d.Message},
 		}
 		if uri := sarifURI(d.Path); uri != "" {
+			res.Locations = []sarifLocation{{
+				PhysicalLocation: sarifPhysicalLocation{
+					ArtifactLocation: sarifArtifactLocation{URI: uri},
+				},
+			}}
+		}
+		results = append(results, res)
+	}
+
+	for _, n := range r.Notices {
+		ruleID := "notice/" + safeWord(n.Code)
+		addRule(ruleID, n.Message)
+		res := sarifResult{
+			RuleID:  ruleID,
+			Level:   "note",
+			Message: sarifMessage{Text: n.Message},
+		}
+		if uri := sarifURI(n.Path); uri != "" {
 			res.Locations = []sarifLocation{{
 				PhysicalLocation: sarifPhysicalLocation{
 					ArtifactLocation: sarifArtifactLocation{URI: uri},
