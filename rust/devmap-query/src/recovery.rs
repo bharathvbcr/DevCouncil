@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use devmap_resolve::model::ResolvedEdge;
 use devmap_store::GenerationEdges;
 use serde_json::Value;
 
@@ -379,6 +380,121 @@ impl TopKCandidates {
     }
 }
 
+struct SymbolQueryPlan<'a> {
+    has_qualifier: bool,
+    sym_query_lower: String,
+    sym_query_tokens: Vec<String>,
+    bare_query_lower: String,
+    bare_tokens: Vec<String>,
+    score_full_symbol: bool,
+    file_query_lower: String,
+    file_query_tokens: Vec<String>,
+    file_query_dir: Option<&'a str>,
+    file_query_base_lower: String,
+    file_query_base_tokens: Vec<String>,
+}
+
+impl<'a> SymbolQueryPlan<'a> {
+    fn new(trimmed: &'a str) -> Self {
+        let has_qualifier =
+            trimmed.contains("::") || trimmed.contains('/') || trimmed.contains('.');
+        let split_colon = trimmed
+            .rsplit_once("::")
+            .filter(|(prefix, sym)| !prefix.is_empty() && !sym.is_empty());
+        let file_qualified =
+            split_colon.is_some_and(|(prefix, _)| prefix.contains('/') || prefix.contains('.'));
+
+        let sym_query = if file_qualified {
+            split_colon.map(|(_, sym)| sym).unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        let sym_query_lower = sym_query.to_ascii_lowercase();
+        let sym_query_tokens = tokenize(sym_query);
+        let bare_query = bare_symbol(sym_query);
+        let bare_query_lower = bare_query.to_ascii_lowercase();
+        let bare_tokens = tokenize(bare_query);
+        let score_full_symbol = sym_query_lower != bare_query_lower;
+
+        let (
+            file_query_lower,
+            file_query_tokens,
+            file_query_dir,
+            file_query_base_lower,
+            file_query_base_tokens,
+        ) = if has_qualifier {
+            let file_query = split_colon.map(|(prefix, _)| prefix).unwrap_or(trimmed);
+            let file_query_base = file_query.rsplit('/').next().unwrap_or(file_query);
+            (
+                file_query.to_ascii_lowercase(),
+                tokenize(file_query),
+                file_query.rsplit_once('/').map(|(dir, _)| dir),
+                file_query_base.to_ascii_lowercase(),
+                tokenize(file_query_base),
+            )
+        } else {
+            (String::new(), Vec::new(), None, String::new(), Vec::new())
+        };
+
+        Self {
+            has_qualifier,
+            sym_query_lower,
+            sym_query_tokens,
+            bare_query_lower,
+            bare_tokens,
+            score_full_symbol,
+            file_query_lower,
+            file_query_tokens,
+            file_query_dir,
+            file_query_base_lower,
+            file_query_base_tokens,
+        }
+    }
+
+    fn score_file(&self, file: &str, scratch: &mut ScoreScratch) -> u32 {
+        let file_base = file.rsplit('/').next().unwrap_or(file);
+        let full_score = similarity_score(
+            &self.file_query_lower,
+            &self.file_query_tokens,
+            file,
+            scratch,
+        );
+        let base_score = similarity_score(
+            &self.file_query_base_lower,
+            &self.file_query_base_tokens,
+            file_base,
+            scratch,
+        );
+        let mut fscore = full_score.max(base_score);
+        if fscore > 0 {
+            if let Some(qdir) = self.file_query_dir {
+                if file
+                    .rsplit_once('/')
+                    .is_some_and(|(fdir, _)| fdir.eq_ignore_ascii_case(qdir))
+                {
+                    fscore = fscore.saturating_add(300);
+                }
+            }
+        }
+        fscore
+    }
+
+    fn score_symbol(&self, symbol: &str, scratch: &mut ScoreScratch) -> u32 {
+        let sym_bare = bare_symbol(symbol);
+        let mut base_sym_score =
+            similarity_score(&self.bare_query_lower, &self.bare_tokens, sym_bare, scratch);
+        if self.score_full_symbol {
+            base_sym_score = base_sym_score.max(similarity_score(
+                &self.sym_query_lower,
+                &self.sym_query_tokens,
+                symbol,
+                scratch,
+            ));
+        }
+        base_sym_score
+    }
+}
+
 /// Rank up to [`MAX_RECOVERY_SUGGESTIONS`] close `file::symbol` candidates
 /// from an already-loaded [`GenerationEdges`] index.
 pub fn suggest_symbols_from_edges(
@@ -391,25 +507,7 @@ pub fn suggest_symbols_from_edges(
         return Ok(Vec::new());
     }
 
-    let has_qualifier = trimmed.contains("::") || trimmed.contains('/') || trimmed.contains('.');
-    let split_colon = trimmed
-        .rsplit_once("::")
-        .filter(|(prefix, sym)| !prefix.is_empty() && !sym.is_empty());
-    let file_qualified =
-        split_colon.is_some_and(|(prefix, _)| prefix.contains('/') || prefix.contains('.'));
-
-    let sym_query = if file_qualified {
-        split_colon.map(|(_, sym)| sym).unwrap_or(trimmed)
-    } else {
-        trimmed
-    };
-    let sym_query_lower = sym_query.to_ascii_lowercase();
-    let sym_query_tokens = tokenize(sym_query);
-    let bare_query = bare_symbol(sym_query);
-    let bare_query_lower = bare_query.to_ascii_lowercase();
-    let bare_tokens = tokenize(bare_query);
-    let score_full_symbol = sym_query_lower != bare_query_lower;
-
+    let plan = SymbolQueryPlan::new(trimmed);
     let mut scratch = ScoreScratch::default();
     let mut top_k = TopKCandidates::new(MAX_RECOVERY_SUGGESTIONS);
     let mut step = 0usize;
@@ -418,15 +516,7 @@ pub fn suggest_symbols_from_edges(
     // once across both directions before expanding any symbol edges.
     let mut matched_files: HashMap<&str, u32> = HashMap::new();
     let mut max_file_score = 0u32;
-    if has_qualifier {
-        let file_query = split_colon.map(|(prefix, _)| prefix).unwrap_or(trimmed);
-        let file_query_lower = file_query.to_ascii_lowercase();
-        let file_query_tokens = tokenize(file_query);
-        let file_query_dir = file_query.rsplit_once('/').map(|(dir, _)| dir);
-        let file_query_base = file_query.rsplit('/').next().unwrap_or(file_query);
-        let file_query_base_lower = file_query_base.to_ascii_lowercase();
-        let file_query_base_tokens = tokenize(file_query_base);
-
+    if plan.has_qualifier {
         let mut seen_files: HashSet<&str> = HashSet::new();
         for reverse in [false, true] {
             for (file, _) in index.files(reverse) {
@@ -436,25 +526,8 @@ pub fn suggest_symbols_from_edges(
                 step += 1;
                 cancel.check_every(step)?;
 
-                let file_base = file.rsplit('/').next().unwrap_or(file);
-                let full_score =
-                    similarity_score(&file_query_lower, &file_query_tokens, file, &mut scratch);
-                let base_score = similarity_score(
-                    &file_query_base_lower,
-                    &file_query_base_tokens,
-                    file_base,
-                    &mut scratch,
-                );
-                let mut fscore = full_score.max(base_score);
+                let fscore = plan.score_file(file, &mut scratch);
                 if fscore > 0 {
-                    if let Some(qdir) = file_query_dir {
-                        if file
-                            .rsplit_once('/')
-                            .is_some_and(|(fdir, _)| fdir.eq_ignore_ascii_case(qdir))
-                        {
-                            fscore = fscore.saturating_add(300);
-                        }
-                    }
                     max_file_score = max_file_score.max(fscore);
                     matched_files.insert(file, fscore);
                 }
@@ -472,17 +545,7 @@ pub fn suggest_symbols_from_edges(
         let Some(symbol) = index.symbol_at_rank(rank) else {
             continue;
         };
-        let sym_bare = bare_symbol(symbol);
-        let mut base_sym_score =
-            similarity_score(&bare_query_lower, &bare_tokens, sym_bare, &mut scratch);
-        if score_full_symbol {
-            base_sym_score = base_sym_score.max(similarity_score(
-                &sym_query_lower,
-                &sym_query_tokens,
-                symbol,
-                &mut scratch,
-            ));
-        }
+        let base_sym_score = plan.score_symbol(symbol, &mut scratch);
 
         // Never expand edge endpoints for zero-similarity symbols during the
         // symbol pass, and skip symbols that cannot beat the bounded heap even
@@ -497,7 +560,7 @@ pub fn suggest_symbols_from_edges(
             if !symbol_files.insert(file) {
                 continue;
             }
-            let file_bonus = if has_qualifier {
+            let file_bonus = if plan.has_qualifier {
                 matched_files.get(file).copied().unwrap_or(0) / 4
             } else {
                 0
@@ -512,7 +575,7 @@ pub fn suggest_symbols_from_edges(
             if !symbol_files.insert(file) {
                 continue;
             }
-            let file_bonus = if has_qualifier {
+            let file_bonus = if plan.has_qualifier {
                 matched_files.get(file).copied().unwrap_or(0) / 4
             } else {
                 0
@@ -527,7 +590,7 @@ pub fn suggest_symbols_from_edges(
     // Qualified fallback: if the bounded heap is not yet saturated above the
     // best file match score (e.g., path-only miss or nonexistent symbol in a
     // close file), inspect only the top matched files.
-    if has_qualifier && top_k.can_accept(max_file_score) {
+    if plan.has_qualifier && top_k.can_accept(max_file_score) {
         let mut ranked_files: Vec<(u32, &str)> = matched_files
             .iter()
             .filter(|(_, &score)| top_k.can_accept(score))
@@ -574,6 +637,96 @@ pub fn suggest_symbols_from_edges(
     }
 
     Ok(top_k.into_sorted_vec())
+}
+
+/// Rank up to [`MAX_RECOVERY_SUGGESTIONS`] close `file::symbol` candidates
+/// from an in-memory slice of [`ResolvedEdge`]s using the exact same scoring
+/// and tie-breaking as [`suggest_symbols_from_edges`].
+pub fn suggest_symbols_from_resolved_edges(edges: &[ResolvedEdge], query: &str) -> Vec<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let plan = SymbolQueryPlan::new(trimmed);
+    let mut scratch = ScoreScratch::default();
+    let mut top_k = TopKCandidates::new(MAX_RECOVERY_SUGGESTIONS);
+
+    let mut matched_files: HashMap<&str, u32> = HashMap::new();
+    let mut max_file_score = 0u32;
+    if plan.has_qualifier {
+        let mut seen_files: HashSet<&str> = HashSet::new();
+        for edge in edges {
+            for file in [edge.source_file.as_str(), edge.target_file.as_str()] {
+                if !seen_files.insert(file) {
+                    continue;
+                }
+                let fscore = plan.score_file(file, &mut scratch);
+                if fscore > 0 {
+                    max_file_score = max_file_score.max(fscore);
+                    matched_files.insert(file, fscore);
+                }
+            }
+        }
+    }
+    let max_file_bonus = max_file_score / 4;
+
+    let mut symbol_scores: HashMap<&str, u32> = HashMap::new();
+    for edge in edges {
+        for (symbol, file) in [
+            (edge.source_symbol.as_str(), edge.source_file.as_str()),
+            (edge.target_symbol.as_str(), edge.target_file.as_str()),
+        ] {
+            let base_sym_score = *symbol_scores
+                .entry(symbol)
+                .or_insert_with(|| plan.score_symbol(symbol, &mut scratch));
+            if base_sym_score == 0 || !top_k.can_accept(base_sym_score + max_file_bonus) {
+                continue;
+            }
+            let file_bonus = if plan.has_qualifier {
+                matched_files.get(file).copied().unwrap_or(0) / 4
+            } else {
+                0
+            };
+            let total_score = base_sym_score + file_bonus;
+            if top_k.can_accept(total_score) {
+                top_k.insert(total_score, format_node_id(file, symbol));
+            }
+        }
+    }
+
+    if plan.has_qualifier && top_k.can_accept(max_file_score) {
+        let mut ranked_files: Vec<(u32, &str)> = matched_files
+            .iter()
+            .filter(|(_, &score)| top_k.can_accept(score))
+            .map(|(&file, &score)| (score, file))
+            .collect();
+        ranked_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        ranked_files.truncate(MAX_QUALIFIED_FALLBACK_FILES);
+
+        let top_file_scores: HashMap<&str, u32> = ranked_files
+            .into_iter()
+            .map(|(score, file)| (file, score))
+            .collect();
+
+        if !top_file_scores.is_empty() {
+            for edge in edges {
+                for (file, symbol) in [
+                    (edge.source_file.as_str(), edge.source_symbol.as_str()),
+                    (edge.target_file.as_str(), edge.target_symbol.as_str()),
+                ] {
+                    let Some(&fscore) = top_file_scores.get(file) else {
+                        continue;
+                    };
+                    if top_k.can_accept(fscore) {
+                        top_k.insert(fscore, format_node_id(file, symbol));
+                    }
+                }
+            }
+        }
+    }
+
+    top_k.into_sorted_vec()
 }
 
 /// Rank up to [`MAX_RECOVERY_SUGGESTIONS`] close indexed file paths.
