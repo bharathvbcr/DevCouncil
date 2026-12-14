@@ -7,6 +7,11 @@
         "minLength": 1,
         "maxLength": 4096,
         "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer."
+      },
+      "summary": {
+        "type": "boolean",
+        "default": false,
+        "description": "Omit per-file path lists inside coverage_gaps, returning only counts (total, shown: 0, truncated)."
       }
     },
     "required": ["repo_path"],
@@ -66,13 +71,61 @@
       },
       "kind": {
         "type": "string",
+        "enum": [
+          "file",
+          "module",
+          "class",
+          "struct",
+          "enum",
+          "interface",
+          "trait",
+          "function",
+          "method",
+          "field",
+          "variable",
+          "route",
+          "endpoint",
+          "eventsubscriber",
+          "markupanchor",
+          "stylerule",
+          "macro",
+          "dependency",
+          "subsystem",
+          "community"
+        ],
         "minLength": 1,
-        "maxLength": 4096,
+        "maxLength": 64,
         "description": "One symbol kind, ignoring case (function, struct). Same as a single entry of kinds."
       },
       "kinds": {
         "type": "array",
-        "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "items": {
+          "type": "string",
+          "enum": [
+            "file",
+            "module",
+            "class",
+            "struct",
+            "enum",
+            "interface",
+            "trait",
+            "function",
+            "method",
+            "field",
+            "variable",
+            "route",
+            "endpoint",
+            "eventsubscriber",
+            "markupanchor",
+            "stylerule",
+            "macro",
+            "dependency",
+            "subsystem",
+            "community"
+          ],
+          "minLength": 1,
+          "maxLength": 64
+        },
         "minItems": 1,
         "maxItems": 16,
         "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass."
@@ -109,12 +162,29 @@
         "default": 1.0,
         "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced."
       },
+      "min_rung": {
+        "type": "string",
+        "enum": ["deterministic", "high", "speculative"],
+        "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored."
+      },
+      "path": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "description": "One repository-relative path prefix. Same as a single entry of paths."
+      },
       "paths": {
         "type": "array",
         "items": { "type": "string", "minLength": 1, "maxLength": 4096 },
         "minItems": 1,
         "maxItems": 32,
         "description": "Restrict the question to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes."
+      },
+      "language": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "description": "One language, as the index labels it. Same as a single entry of languages."
       },
       "languages": {
         "type": "array",
@@ -155,12 +225,29 @@
         "default": 1.0,
         "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced."
       },
+      "min_rung": {
+        "type": "string",
+        "enum": ["deterministic", "high", "speculative"],
+        "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored."
+      },
+      "path": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "description": "One repository-relative path prefix. Same as a single entry of paths."
+      },
       "paths": {
         "type": "array",
         "items": { "type": "string", "minLength": 1, "maxLength": 4096 },
         "minItems": 1,
         "maxItems": 32,
         "description": "Restrict the question to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes."
+      },
+      "language": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "description": "One language, as the index labels it. Same as a single entry of languages."
       },
       "languages": {
         "type": "array",
@@ -185,7 +272,7 @@
       "target": {
         "type": "string",
         "maxLength": 4096,
-        "description": "File path or symbol name."
+        "description": "File path, symbol name, or `file::symbol` to disambiguate a common name."
       },
       "budget": {
         "type": "integer",
@@ -222,7 +309,7 @@
       "target": {
         "type": "string",
         "maxLength": 4096,
-        "description": "File path or symbol name."
+        "description": "File path, symbol name, or `file::symbol` to disambiguate a common name."
       },
       "budget": {
         "type": "integer",
@@ -271,12 +358,12 @@
       "from": {
         "type": "string",
         "maxLength": 4096,
-        "description": "Origin symbol or file."
+        "description": "Origin symbol, file path, or `file::symbol` to disambiguate a common name."
       },
       "to": {
         "type": "string",
         "maxLength": 4096,
-        "description": "Optional destination; when set, returns paths between the two."
+        "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two."
       },
       "budget": {
         "type": "integer",
@@ -322,7 +409,7 @@
         "items": { "type": "string", "maxLength": 4096 },
         "minItems": 1,
         "maxItems": 16,
-        "description": "Symbols or file paths. More than the maximum is refused, never silently trimmed."
+        "description": "Symbols, file paths, or `file::symbol` IDs to disambiguate common names. More than the maximum is refused, never silently trimmed."
       },
       "budget": {
         "type": "integer",
@@ -513,13 +600,61 @@
       },
       "kind": {
         "type": "string",
+        "enum": [
+          "file",
+          "module",
+          "class",
+          "struct",
+          "enum",
+          "interface",
+          "trait",
+          "function",
+          "method",
+          "field",
+          "variable",
+          "route",
+          "endpoint",
+          "eventsubscriber",
+          "markupanchor",
+          "stylerule",
+          "macro",
+          "dependency",
+          "subsystem",
+          "community"
+        ],
         "minLength": 1,
-        "maxLength": 4096,
+        "maxLength": 64,
         "description": "One symbol kind, ignoring case. Same as a single entry of kinds."
       },
       "kinds": {
         "type": "array",
-        "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "items": {
+          "type": "string",
+          "enum": [
+            "file",
+            "module",
+            "class",
+            "struct",
+            "enum",
+            "interface",
+            "trait",
+            "function",
+            "method",
+            "field",
+            "variable",
+            "route",
+            "endpoint",
+            "eventsubscriber",
+            "markupanchor",
+            "stylerule",
+            "macro",
+            "dependency",
+            "subsystem",
+            "community"
+          ],
+          "minLength": 1,
+          "maxLength": 64
+        },
         "minItems": 1,
         "maxItems": 16,
         "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass."
@@ -551,6 +686,11 @@
         "maximum": 1.0,
         "default": 0.0,
         "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced."
+      },
+      "min_rung": {
+        "type": "string",
+        "enum": ["deterministic", "high", "speculative"],
+        "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored."
       }
     },
     "required": ["repo_path", "query"],
@@ -638,7 +778,7 @@
         "items": { "type": "string", "maxLength": 4096 },
         "minItems": 1,
         "maxItems": 16,
-        "description": "Symbols or file paths the change touches. More than the maximum is refused, never silently trimmed."
+        "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the maximum is refused, never silently trimmed."
       },
       "budget": {
         "type": "integer",
@@ -660,6 +800,11 @@
         "maximum": 1.0,
         "default": 0.0,
         "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced."
+      },
+      "min_rung": {
+        "type": "string",
+        "enum": ["deterministic", "high", "speculative"],
+        "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored."
       }
     },
     "required": ["repo_path", "targets"],

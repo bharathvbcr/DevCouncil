@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -53,15 +54,66 @@ func ResolveWorkbenchDB(root string) (WorkbenchDB, error) {
 		return out, fmt.Errorf("%s: %w", configPath, err)
 	}
 	defer func() { _ = f.Close() }()
-	values, err := flags.ParseConfig(f)
+	layer, err := flags.ParseConfigLayer(f)
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", configPath, err)
 	}
-	raw, set := values[WorkbenchDBKey]
-	if !set || strings.TrimSpace(raw) == "" {
+	if _, scalar := layer.Values["workbench"]; scalar {
+		if line, ok := layer.Lines["workbench"]; ok {
+			return out, fmt.Errorf("%s:%d: workbench must be a mapping with a db key, not a scalar or empty section", configPath, line)
+		}
+		return out, fmt.Errorf("%s: workbench must be a mapping with a db key, not a scalar", configPath)
+	}
+	if line, listed := layer.Lists["workbench"]; listed {
+		return out, fmt.Errorf("%s:%d: workbench must be a mapping with a db key, not a block list", configPath, line)
+	}
+	if line, listed := layer.Lists[WorkbenchDBKey]; listed {
+		return out, fmt.Errorf("%s:%d: %s must be a file path, not a block list", configPath, line, WorkbenchDBKey)
+	}
+	var unknown []string
+	seenUnknown := map[string]struct{}{}
+	recordUnknown := func(k string, line int) {
+		if _, dup := seenUnknown[k]; dup {
+			return
+		}
+		seenUnknown[k] = struct{}{}
+		if line > 0 {
+			unknown = append(unknown, fmt.Sprintf("%s (line %d)", k, line))
+		} else {
+			unknown = append(unknown, k)
+		}
+	}
+	for k := range layer.Values {
+		if strings.HasPrefix(k, "workbench.") && k != WorkbenchDBKey {
+			recordUnknown(k, layer.Lines[k])
+		}
+	}
+	for k, line := range layer.Lines {
+		if strings.HasPrefix(k, "workbench.") && k != WorkbenchDBKey {
+			recordUnknown(k, line)
+		}
+	}
+	for k, line := range layer.Lists {
+		if strings.HasPrefix(k, "workbench.") && k != WorkbenchDBKey {
+			recordUnknown(k, line)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return out, fmt.Errorf("%s: unknown workbench config key(s): %s (allowed: %s)", configPath, strings.Join(unknown, ", "), WorkbenchDBKey)
+	}
+	raw, set := layer.Values[WorkbenchDBKey]
+	line, hasLine := layer.Lines[WorkbenchDBKey]
+	if !set && !hasLine {
 		return out, checkRepoLocal(root, out.Path)
 	}
 	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		if hasLine {
+			return out, fmt.Errorf("%s:%d: %s must not be empty", configPath, line, WorkbenchDBKey)
+		}
+		return out, fmt.Errorf("%s: %s must not be empty", configPath, WorkbenchDBKey)
+	}
 	if strings.ContainsAny(raw, "\x00$~") {
 		return out, fmt.Errorf("%s: %s %q contains a character that is never expanded (NUL, $ or ~); name a path inside .devcouncil/", configPath, WorkbenchDBKey, raw)
 	}
