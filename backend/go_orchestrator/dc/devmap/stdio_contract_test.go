@@ -12,9 +12,9 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-// contractPath is protocols/devmap/stdio.v1.json, the document that says what
+// contractPath is protocols/devmap/stdio.v2.json, the document that says what
 // devmap's stdout promises this package.
-var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v1.json")
+var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v2.json")
 
 type contractDoc struct {
 	Required map[string]string            `json:"required"`
@@ -22,22 +22,23 @@ type contractDoc struct {
 	Absent   []string                     `json:"absent"`
 }
 
-func loadContract(t *testing.T) map[string]contractDoc {
+func loadContract(t *testing.T) (int, map[string]contractDoc) {
 	t.Helper()
 	raw, err := os.ReadFile(contractPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var contract struct {
-		Documents map[string]contractDoc `json:"documents"`
+		HostContractVersion int                    `json:"host_contract_version"`
+		Documents           map[string]contractDoc `json:"documents"`
 	}
 	if err := json.Unmarshal(raw, &contract); err != nil {
 		t.Fatal(err)
 	}
 	if len(contract.Documents) == 0 {
-		t.Fatal("the contract names no documents")
+		t.Fatal("protocols/devmap/stdio.v2.json names no documents")
 	}
-	return contract.Documents
+	return contract.HostContractVersion, contract.Documents
 }
 
 func jsonType(v any) string {
@@ -131,7 +132,7 @@ func TestStdioHarnessNeverReachesSeatConfig(t *testing.T) {
 		t.Fatalf("the apply wrote no integrate report (check_ok missing, got %v): %v", ok, doc)
 	}
 	// IntegrateReport names the documents it touched under "path" in each of
-	// these arrays (protocols/devmap/stdio.v1.json, integrate_report). DevMap
+	// these arrays (protocols/devmap/stdio.v2.json, integrate_report). DevMap
 	// reports them canonical, which on Windows is the verbatim `\\?\C:\...`
 	// spelling, so they are read through PlainPath as every reader must.
 	var paths []string
@@ -287,15 +288,71 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	if problems := conforms(forbidden, want); len(problems) == 0 {
 		t.Fatal("expected forbidden absent field to fail conforms")
 	}
+
+	statusWant := contractDoc{
+		Required: map[string]string{
+			"host_contract_version": "number",
+			"source_freshness":      "object",
+		},
+		Nested: map[string]map[string]string{
+			"source_freshness": {
+				"fresh":           "boolean",
+				"generation_id":   "number",
+				"verified_age_ms": "number",
+			},
+		},
+	}
+	statusGood := map[string]any{
+		"host_contract_version": float64(2),
+		"source_freshness": map[string]any{
+			"fresh":           true,
+			"generation_id":   float64(1),
+			"verified_age_ms": float64(0),
+		},
+	}
+	if problems := conforms(statusGood, statusWant); len(problems) != 0 {
+		t.Fatalf("expected valid status doc to conform, got %v", problems)
+	}
+	statusBoolFreshness := map[string]any{
+		"host_contract_version": float64(2),
+		"source_freshness":      true,
+	}
+	if problems := conforms(statusBoolFreshness, statusWant); len(problems) == 0 {
+		t.Fatal("expected v1 boolean source_freshness to fail conforms")
+	}
+	statusMissingNested := map[string]any{
+		"host_contract_version": float64(2),
+		"source_freshness": map[string]any{
+			"fresh": true,
+		},
+	}
+	if problems := conforms(statusMissingNested, statusWant); len(problems) == 0 {
+		t.Fatal("expected missing nested source_freshness fields to fail conforms")
+	}
+	statusRetypedNested := map[string]any{
+		"host_contract_version": float64(2),
+		"source_freshness": map[string]any{
+			"fresh":           "yes",
+			"generation_id":   float64(1),
+			"verified_age_ms": float64(0),
+		},
+	}
+	if problems := conforms(statusRetypedNested, statusWant); len(problems) == 0 {
+		t.Fatal("expected retyped nested source_freshness.fresh to fail conforms")
+	}
 }
 
-// TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v1.json against
+// TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v2.json against
 // the real binary: every document the contract names is produced by a real
 // command and checked against it, and the error envelope is shown to be
 // distinguishable from a report.
 func TestTheLiveStdioContractReplay(t *testing.T) {
 	bin := devmapBinary(t)
-	contract := loadContract(t)
+	wantHostContractVersion, contract := loadContract(t)
+	if wantHostContractVersion != HostContractVersion {
+		t.Fatalf("protocols/devmap/stdio.v2.json declares host_contract_version=%d, want HostContractVersion=%d",
+			wantHostContractVersion, HostContractVersion)
+	}
 	home := t.TempDir()
 	root := gitFixtureRepo(t)
 	t.Cleanup(func() { makeWritableTree(root) })
@@ -308,11 +365,11 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 		t.Helper()
 		want, ok := contract[name]
 		if !ok {
-			t.Fatalf("the contract has no %q document", name)
+			t.Fatalf("protocols/devmap/stdio.v2.json has no %q document", name)
 		}
 		replayed[name] = true
 		if problems := conforms(doc, want); len(problems) > 0 {
-			t.Errorf("%s departs from protocols/devmap/stdio.v1.json: %v\n%v", name, problems, doc)
+			t.Errorf("%s departs from protocols/devmap/stdio.v2.json: %v\n%v", name, problems, doc)
 		}
 	}
 
@@ -361,7 +418,15 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 		"--graph-output", filepath.Join(artifactDir, "code_graph.json")))
 
 	// 8-10. Status, paths, doctor
-	check("status_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "status"))
+	statusDoc := devmapStdout(t, bin, home, nil, "--root", root, "--json", "status")
+	check("status_result", statusDoc)
+	if got, ok := statusDoc["host_contract_version"].(float64); !ok || int(got) != wantHostContractVersion || int(got) != HostContractVersion {
+		t.Errorf("status_result.host_contract_version = %v, contract declares %d and HostContractVersion = %d",
+			statusDoc["host_contract_version"], wantHostContractVersion, HostContractVersion)
+	}
+	if dbPath, ok := statusDoc["db_path"].(string); !ok || strings.TrimSpace(dbPath) == "" {
+		t.Errorf("status_result.db_path = %v, want nonblank string", statusDoc["db_path"])
+	}
 	check("paths_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "paths"))
 	check("doctor_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "doctor"))
 
@@ -404,7 +469,7 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	// Guard against unexercised contract documents.
 	for name := range contract {
 		if !replayed[name] {
-			t.Errorf("protocols/devmap/stdio.v1.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
+			t.Errorf("protocols/devmap/stdio.v2.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
 		}
 	}
 }
