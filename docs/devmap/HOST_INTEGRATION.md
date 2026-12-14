@@ -113,7 +113,9 @@ explicit database path must obtain it from `paths::store_path(root)` through
 its Rust adapter or configuration; it must not reconstruct the state directory
 name itself.
 
-`host_contract_version` is `1`. A v1 status has these compatibility fields:
+`host_contract_version` is `2`. Version 2 replaced version 1 when status
+`source_freshness` became the same object query envelopes carry. A v2 status
+has these compatibility fields:
 
 | Field | Meaning |
 |---|---|
@@ -126,12 +128,13 @@ name itself.
 | `generation_id` | Latest committed generation, or `null`; a query host requires a positive integer. |
 | `db_path` | Resolved store path; a query host requires a nonblank value. |
 | `is_fresh` | A committed generation has no pending work and current source inventory, content hashes, and analyzer payload identity were verified. Independent of schema readiness and extraction completeness. |
-| `source_freshness` | Status: current source inventory/bytes vs stored generation (`true`/`false`/`null`). Query envelopes: `{fresh, generation_id?, reason?}` — `fresh: null` means unverified. |
+| `source_freshness` | Current source inventory/bytes vs stored generation, as an object: `{fresh, generation_id?, reason?, verified_age_ms?}` on status and on query envelopes. `fresh: null` means unverified. |
+| `source_freshness_verified` | Status only, optional: the v1 boolean, kept as a compatibility alias during the deprecation window. |
 | `analyzer_freshness` | Stored parser/analyzer identity matches this binary; `null` for a reader unable to compare it. |
 | `degraded_reason` | Coverage, freshness, or compatibility problem; `null` only when none is known. |
 | `capabilities` | Operations and flags derived from the executable's command parser. |
 
-Proceed only when `host_contract_version == 1`, `reader_ready == true`, the
+Proceed only when `host_contract_version == 2`, `reader_ready == true`, the
 required capability is `true`, and `query_ready == true` for a query. Treat an
 unknown contract version, missing field, `null`, and `false` as unavailable.
 When `query_ready` is true, also require a positive integer `generation_id` and
@@ -225,6 +228,7 @@ list is `devmap_query::model::CONTENT_BEARING_KEYS`:
 | `signature` | `skeleton` items | Declaration text. |
 | `value` | `literals` sites | The constant as the file writes it. |
 | `receiver` | `impact` `unresolved_namesakes.sites` | The expression an unresolved call was made on, as the file writes it (at most 64 characters, one line). |
+| `was` | `preview` symbols | On-disk declaration text being diffed against (caller-supplied `now` is not on-disk content). |
 
 Receiver text is published only under `receiver`. No prose field (`walk_incomplete`,
 `coverage_gap`, `note`, `notes`) embeds it: the unresolved-call samples there name
@@ -240,8 +244,8 @@ came from and never file text. And `impact`, `trace` and
 text is added to the list in the same change; the contract test
 `rust/devmap-cli/tests/content_bearing_keys_are_published.rs` walks real
 `explore`, `impact`, `trace`, `affected`, `ask --evidence`, `search`,
-`skeleton` and `literals` output and fails when file text shows up under any
-other key.
+`skeleton`, `literals` and `preview` output and fails when file text shows up
+under any other key or without an attributable file path.
 
 A file under a secret path is located but not read out. The content key stays
 and its value is empty, and a sibling `"withheld": "secret_path"` says that

@@ -1,6 +1,7 @@
 package integrate
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -68,6 +69,8 @@ type Options struct {
 	// leaves the choice to devmap, which names itself. It is written, never
 	// run, so it must be absolute but need not exist yet.
 	DevmapCommand string
+	// RetireDuplicates forwards `--retire-duplicates` to `devmap integrate`.
+	RetireDuplicates bool
 }
 
 // Receipt records what was written or would be written.
@@ -206,8 +209,11 @@ func Run(opts Options) (*Receipt, error) {
 		foldAgents(receipt, root, mode, agentsReport)
 	}
 
-	report, err := client.Integrate(context.Background(), host, installMode,
-		[]devmap.Server{devcouncilServer(selfBin, root)}, opts.DevmapCommand)
+	report, err := client.IntegrateWithOptions(context.Background(), host, installMode,
+		[]devmap.Server{devcouncilServer(selfBin)}, devmap.IntegrateOptions{
+			Command:          opts.DevmapCommand,
+			RetireDuplicates: opts.RetireDuplicates,
+		})
 	if err != nil {
 		// Agents that landed stay landed. The receipt names them; the error
 		// is the MCP install that did not. An empty receipt still reads as
@@ -245,16 +251,92 @@ func Run(opts Options) (*Receipt, error) {
 
 // devcouncilServer is DevCouncil's own MCP entry: this binary by absolute
 // path, so a host runs the build that configured it rather than whichever
-// wins on PATH, scoped to the repository it was configured for.
-func devcouncilServer(selfBin, root string) devmap.Server {
+// wins on PATH. Tracked host configs omit DEVCOUNCIL_PROJECT_ROOT and Cwd
+// so entries can be shared across git worktrees without pinning to one
+// checkout; `devcouncil mcp` resolves the repository from the host's working
+// directory when DEVCOUNCIL_PROJECT_ROOT is unset, and all devcouncil_*
+// tools accept an optional per-call repo_path (alias: root).
+func devcouncilServer(selfBin string) devmap.Server {
 	return devmap.Server{
 		Name:    "devcouncil",
 		Command: selfBin,
 		Args:    []string{"mcp"},
-		Env:     map[string]string{"DEVCOUNCIL_PROJECT_ROOT": root},
-		// Written only for hosts that honour it; DevMap's table decides.
-		Cwd: root,
 	}
+}
+
+const codexConfigRel = ".codex/config.toml"
+
+// CheckCodexRegistration inspects `.devcouncil-integrate-codex.json` and
+// `.codex/config.toml` in read-only mode. When Codex integration is present,
+// it checks `[mcp_servers.devcouncil]` via `devmap integrate codex --scope
+// project --check` and returns any parse errors, refusals, or drift without
+// modifying any files.
+func CheckCodexRegistration(root, selfBin, devmapBin string) []string {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return []string{"codex integration: " + err.Error()}
+	}
+	repo, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return []string{"codex integration: " + err.Error()}
+	}
+	defer func() { _ = repo.Close() }()
+
+	var problems []string
+	receipt, receiptErr := readAppliedReceipt(repo, "codex")
+	if receiptErr != nil {
+		problems = append(problems, "codex integration: "+receiptErr.Error())
+	}
+	configBytes, _, configErr := readHookFile(repo, codexConfigRel)
+	if configErr != nil && !errors.Is(configErr, fs.ErrNotExist) {
+		problems = append(problems, fmt.Sprintf("codex integration: %s: %v", codexConfigRel, configErr))
+		return problems
+	}
+
+	hasReceipt := receipt != nil || receiptErr != nil
+	hasConfig := configErr == nil
+	if !hasReceipt && !hasConfig {
+		return nil
+	}
+
+	if selfBin == "" {
+		if selfBin, err = os.Executable(); err != nil {
+			problems = append(problems, "codex integration: cannot name this devcouncil binary: "+err.Error())
+			return problems
+		}
+	}
+	runnable, err := devmap.ResolveOutside(devmapBin, absRoot)
+	if err != nil {
+		problems = append(problems, "codex integration: cannot check "+codexConfigRel+": "+err.Error())
+		return problems
+	}
+	report, err := devmap.New(runnable, absRoot).IntegrateProject(
+		context.Background(),
+		"codex",
+		devmap.InstallCheck,
+		[]devmap.Server{devcouncilServer(selfBin)},
+		"",
+	)
+	if err != nil {
+		problems = append(problems, "codex integration: "+err.Error())
+		return problems
+	}
+
+	// Without an apply receipt, a valid user-owned `.codex/config.toml` that
+	// does not mention `devcouncil` is not drift.
+	if !hasReceipt && !bytes.Contains(configBytes, []byte("devcouncil")) {
+		return problems
+	}
+
+	for _, asset := range report.Servers {
+		if devmap.RelativeTo(absRoot, asset.Path) == codexConfigRel && asset.Changed {
+			problems = append(problems, fmt.Sprintf(
+				"codex integration: %s: [mcp_servers.devcouncil] drifted (%s); run `devcouncil integrate codex --apply`",
+				codexConfigRel, asset.Note,
+			))
+		}
+	}
+	return problems
 }
 
 func (m Mode) install() (devmap.InstallMode, error) {
@@ -313,11 +395,25 @@ func foldReport(receipt *Receipt, root string, mode Mode, report *devmap.Integra
 	for _, differing := range report.SkillsDiffering {
 		receipt.Files[rel(differing)] = action(true)
 	}
+	for _, retired := range report.SkillsRetired {
+		receipt.Files[rel(retired)] = action(true)
+	}
+	for _, dup := range report.SkillsDuplicate {
+		receipt.Files[rel(dup)] = "needs_attention"
+	}
 	for _, group := range [][]devmap.Asset{report.GlobalMCP, report.ProjectMCP, report.Hooks, report.Servers} {
 		for _, asset := range group {
 			key := rel(asset.Path)
+			if asset.NeedsAttention {
+				receipt.Files[key] = "needs_attention"
+				continue
+			}
 			// One file can carry two entries (DevMap's and ours); a change to
-			// either is a change to the file.
+			// either is a change to the file, but never hide a needs_attention
+			// verdict on the same file.
+			if receipt.Files[key] == "needs_attention" {
+				continue
+			}
 			if receipt.Files[key] == "" || asset.Changed {
 				receipt.Files[key] = action(asset.Changed)
 			}
