@@ -220,12 +220,12 @@ fn many_distinct_parameters_keep_distinct_qualifiers() {
 #[test]
 fn a_truncated_fallback_scan_survives_the_durable_store() {
     let total = devmap_extract::fallback::MAX_FALLBACK_SYMBOLS + 500;
-    let mut source = String::from("syntax = \"proto3\";\n");
+    let mut source = String::new();
     for i in 0..total {
-        source.push_str(&format!("message Msg{i} {{\n}}\n"));
+        source.push_str(&format!("Class Msg{i}\nEnd Class\n"));
     }
 
-    let extraction = devmap_extract::extract_file("big.proto", &source);
+    let extraction = devmap_extract::extract_file("big.vb", &source);
     let durable = extraction.for_durable_store();
 
     let reason = match &durable.parse_outcome {

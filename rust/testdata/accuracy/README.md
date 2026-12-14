@@ -36,6 +36,15 @@ the bare-name global rung, which offers `dup.py`'s namesake too — though
 and S2's bare-name binding (ft-32522da4) own it; until then the miss keeps
 Python unproven on its fixture as well as on the record.
 
+`transitively_dead` (added with iterative dead peeling, #300, 2026-12-13) labels a
+symbol whose every caller is itself dead: nothing that runs reaches it, but it
+is reported only through its dead callers, capped below the confident tier, so
+it can never be a `truly_dead` marker a listed language must publish at 0.9.
+Both tests require it to be reported and keep it out of the confident branch.
+Rows that had been labelled `live` because a dead probe called them were
+relabelled in the same change (the old reason is kept after "was live:"); an
+exported symbol reached only from dead code is labelled `exported_unreferenced`.
+
 `dead_unconfirmed_record.tsv` is the recorded 0.4-tier false-positive rate per
 language (rows labelled `live` or `exempt` among the 0.4 rows). It has no gate,
 since 0.4 is "unconfirmed" by contract, but the test binds it to the fixtures so
