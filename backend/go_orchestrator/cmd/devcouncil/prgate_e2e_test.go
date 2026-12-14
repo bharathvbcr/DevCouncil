@@ -879,7 +879,7 @@ func TestPRGateE2EIncrementalRangeDiffAndFallback(t *testing.T) {
 	git("commit", "-m", "commit 2: update b.go")
 	head := git("rev-parse", "HEAD")
 
-	dcverifyB := makeFakeDCVerifyForPRGate(t, `{"ok":true,"files":1,"in_scope":[],"orphans":["b.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["b.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"b.go","added_lines":1,"substantive_lines":1}]}}`)
+	dcverifyB := makeFakeDCVerifyForPRGate(t, `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["b.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["b.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"b.go","added_lines":1,"substantive_lines":1}]}}`)
 
 	// 1. Fast-forward incremental path: only b.go is analyzed.
 	devmapInc := makeFakeDevmapForFile(t, reviewed, head, "b.go")
