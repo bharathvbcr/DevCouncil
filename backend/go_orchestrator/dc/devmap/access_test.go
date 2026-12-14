@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-const accessStatus = `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"is_fresh":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true,"access":true,"writers":true}}`
+const accessStatus = `{"host_contract_version":2,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"is_fresh":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true,"access":true,"writers":true}}`
 
 const accessValidEnvelope = `{"items":[{"source_file":"pkg/a.go","source_symbol":"pkg/a.go::Update","target_file":"pkg/state.go","target_symbol":"pkg/state.go::State.count","access_kind":"write","confidence":1.0}],"resolution":"Available","shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":24,"walk_incomplete":"","unrecorded_sites":0}`
 

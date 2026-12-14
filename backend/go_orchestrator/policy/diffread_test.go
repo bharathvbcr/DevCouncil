@@ -8,7 +8,8 @@ import (
 const ordinarySection = "diff --git a/src/a.go b/src/a.go\nindex 1..2 100644\n--- a/src/a.go\n+++ b/src/a.go\n@@ -1 +1 @@\n-a\n+b\n"
 
 func TestWithholdSecretDiffKeepsOrdinarySectionsByteForByte(t *testing.T) {
-	in := ordinarySection + "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
+	colonSection := "diff --git a/foo:bar.txt b/foo:bar.txt\n--- a/foo:bar.txt\n+++ b/foo:bar.txt\n@@ -1 +1 @@\n-old\n+new\n"
+	in := ordinarySection + colonSection + "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
 	got, withheld := WithholdSecretDiff(in)
 	if got != in || withheld != nil {
 		t.Fatalf("an ordinary diff changed: %q withheld=%v", got, withheld)
@@ -28,6 +29,10 @@ func TestWithholdSecretDiffRemovesEverySpellingOfASecretSection(t *testing.T) {
 		"rename out":      "diff --git a/secrets/p b/config/p\nsimilarity index 80%\nrename from secrets/p\nrename to config/p\n--- a/secrets/p\n+++ b/config/p\n@@ -1 +1 @@\n-x\n+hunter2\n",
 		"case folded":     "diff --git a/.ENV b/.ENV\n--- a/.ENV\n+++ b/.ENV\n@@ -1 +1 @@\n-x\n+hunter2\n",
 		"combined":        "diff --cc .env\nindex 1,2..3\n--- a/.env\n+++ b/.env\n@@@ -1,1 -1,1 +1,1 @@@\n- x\n -y\n++hunter2\n",
+		"ntfs default":    "diff --git a/.env::$DATA b/.env::$DATA\n--- a/.env::$DATA\n+++ b/.env::$DATA\n@@ -1 +1 @@\n-x\n+hunter2\n",
+		"ntfs key stream": "diff --git a/server.key::$DATA b/server.key::$DATA\n--- a/server.key::$DATA\n+++ b/server.key::$DATA\n@@ -1 +1 @@\n-x\n+hunter2\n",
+		"ntfs named ads":  "diff --git a/.env:ads b/.env:ads\n--- a/.env:ads\n+++ b/.env:ads\n@@ -1 +1 @@\n-x\n+hunter2\n",
+		"ntfs dir stream": "diff --git a/dir:stream/.env b/dir:stream/.env\n--- a/dir:stream/.env\n+++ b/dir:stream/.env\n@@ -1 +1 @@\n-x\n+hunter2\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, withheld := WithholdSecretDiff(ordinarySection + section + ordinarySection)
