@@ -1578,6 +1578,7 @@ mod imports;
 mod references;
 
 mod import_path;
+use import_path::{ImportMatchKind, ResolvedImportTarget};
 
 mod java_routes;
 mod jvm_imports;
