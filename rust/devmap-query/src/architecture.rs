@@ -16,7 +16,7 @@ use crate::artifacts::file_area;
 use crate::cancel::Cancel;
 use crate::engine::{BYTES_PER_TOKEN, MAX_TOKEN_BUDGET};
 use crate::manifest::is_entry_root;
-use crate::model::{Budget, SourceFreshness};
+use crate::model::{Budget, IndexState, RecoveryAction, SourceFreshness};
 use crate::stacked::StackedStore;
 
 /// Maximum live files examined during a cold architectural projection before
@@ -137,6 +137,10 @@ pub struct ArchitectureProjection {
 /// DevMap envelope fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArchitectureResponse {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub source_freshness: SourceFreshness,
     pub generation_id: Option<u32>,
     pub layers: Vec<LayerSummary>,
@@ -303,6 +307,8 @@ impl ArchitectureProjection {
         };
 
         ArchitectureResponse {
+            index_state: IndexState::Ready,
+            recovery_action: None,
             source_freshness,
             generation_id: self.generation_id,
             layers,

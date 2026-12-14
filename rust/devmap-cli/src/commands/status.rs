@@ -1,6 +1,7 @@
 use devmap_store::Store;
 
 use crate::cli::Cli;
+use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::emit_json;
 use crate::{on_command_stack, write_stdout_raw};
 
@@ -13,10 +14,80 @@ pub(crate) struct Args {
     /// report-only; only payload-obsolete and schema-behind auto-rebuild.
     #[arg(long)]
     pub(crate) auto_rebuild: bool,
+    /// Omit per-file path lists inside `coverage_gaps` and `budget_refused`,
+    /// returning only counts (`total`, `shown: 0`, `truncated`).
+    #[arg(long)]
+    pub(crate) summary: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let Args { auto_rebuild } = args;
+    let Args {
+        auto_rebuild,
+        summary,
+    } = args;
+    if !*auto_rebuild {
+        if let DaemonQueryOutcome::Answered(serde_json::Value::Object(mut payload)) = try_query(
+            cli,
+            serde_json::json!({
+                "version": devmap_serve::PROTOCOL_VERSION,
+                "cmd": "status",
+                "summary": *summary,
+            }),
+        ) {
+            let db = cli.db();
+            // `cache_sync` describes the answering daemon's background relay
+            // sync (#199) and is meant for clients that talk to the socket
+            // directly. The CLI's local path has no daemon to describe, and a
+            // routed `status` must print what `--no-daemon` prints (#111).
+            payload.remove("cache_sync");
+            dedup_budget_refused_from_parse_failed(&mut payload);
+            let generation_u32 = payload
+                .get("generation_id")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            let generation_i64 = payload
+                .get("generation_id")
+                .and_then(serde_json::Value::as_i64);
+            let search_index_damaged = payload
+                .get("search_index_damaged")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            payload.insert(
+                "db_path".into(),
+                serde_json::json!(db.display().to_string()),
+            );
+            payload.insert(
+                "artifacts".into(),
+                serde_json::to_value(devmap_query::ArtifactCurrency::of(
+                    devmap_query::ArtifactStamp::read(
+                        &crate::commands::manifest::artifact_stamp_path(&db),
+                    )
+                    .as_ref(),
+                    generation_u32,
+                ))?,
+            );
+            payload.insert("schema_outdated".into(), serde_json::json!(false));
+            payload.insert(
+                "schema_version".into(),
+                serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION),
+            );
+            payload.insert(
+                "expected_schema_version".into(),
+                serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION),
+            );
+            payload.insert("capabilities".into(), kernel_capabilities());
+            attach_rebuild_fields(&mut payload, false);
+            payload.extend(host_contract_fields(
+                Some(devmap_store::CURRENT_SCHEMA_VERSION),
+                generation_i64,
+                search_index_damaged,
+                false,
+            ));
+            attach_session_log_warning(&mut payload, &db);
+            emit_json(cli, &serde_json::Value::Object(payload))?;
+            return Ok(());
+        }
+    }
     // Answers even with no store, but never creates one. The client
     // treats a missing store as "not built yet"; creating it here made
     // that a race (see `Store::open_existing`).
@@ -36,7 +107,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 Ok(Some(stacked)) => {
                     let st = stacked.status()?;
                     let base_path = std::path::PathBuf::from(&st.base_dir).join("base.sqlite");
-                    let mut payload = store_status_fields(stacked.base_store(), &base_path)?;
+                    let mut payload = store_status_fields_with_summary(
+                        stacked.base_store(),
+                        &base_path,
+                        *summary,
+                    )?;
                     payload.insert("stacked".into(), serde_json::to_value(&st)?);
                     payload.insert("schema_outdated".into(), serde_json::json!(false));
                     payload.insert(
@@ -58,20 +133,28 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                             .get("search_index_damaged")
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false),
+                        false,
                     ));
                     attach_session_log_warning(&mut payload, &cli.db());
                     emit_json(cli, &serde_json::Value::Object(payload))?;
                     return Ok(());
                 }
                 Err(err) => {
+                    let err_reason = format!("stacked worktree store unreadable: {err:#}");
                     let mut payload = serde_json::json!({
                         "generation_id": serde_json::Value::Null,
                         "pending_count": 0,
                         "node_count": 0,
                         "edge_count": 0,
                         "is_fresh": false,
+                        "source_freshness": devmap_query::contract::status_source_freshness(
+                            None,
+                            None,
+                            Some(err_reason.clone()),
+                        ),
+                        "source_freshness_verified": serde_json::Value::Null,
                         "db_path": cli.db().display().to_string(),
-                        "degraded_reason": format!("stacked worktree store unreadable: {err:#}"),
+                        "degraded_reason": err_reason,
                         "quarantined_count": 0,
                         "quarantined_paths": Vec::<String>::new(),
                         "coverage_gaps": serde_json::Value::Null,
@@ -93,14 +176,21 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 }
             }
         }
+        let missing_reason = "no devmap store at this path (run `devmap build`)";
         let mut payload = serde_json::json!({
             "generation_id": serde_json::Value::Null,
             "pending_count": 0,
             "node_count": 0,
             "edge_count": 0,
             "is_fresh": false,
+            "source_freshness": devmap_query::contract::status_source_freshness(
+                None,
+                None,
+                Some(missing_reason.to_string()),
+            ),
+            "source_freshness_verified": serde_json::Value::Null,
             "db_path": cli.db().display().to_string(),
-            "degraded_reason": "no devmap store at this path (run `devmap build`)",
+            "degraded_reason": missing_reason,
             "quarantined_count": 0,
             "quarantined_paths": Vec::<String>::new(),
             // `null`, never three empty lists. Nothing was measured
@@ -130,44 +220,51 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if stored_schema != devmap_store::CURRENT_SCHEMA_VERSION {
         let version = stored_schema;
         let migratable = Store::schema_is_migratable(version);
+        let schema_reason = if version == devmap_store::PYTHON_INDEX_SCHEMA_VERSION {
+            format!(
+                "store schema is {version}: this is the Python engine's database \
+                 (`.devcouncil/codeintel/index.sqlite`), not a devmap store, and \
+                 this kernel cannot convert it — point `--db` at `devmap.sqlite` \
+                 (this binary speaks {})",
+                devmap_store::CURRENT_SCHEMA_VERSION
+            )
+        } else if version > devmap_store::CURRENT_SCHEMA_VERSION {
+            format!(
+                "store schema is {version}, newer than the {} this binary speaks; \
+                 install a matching or newer devmap binary",
+                devmap_store::CURRENT_SCHEMA_VERSION
+            )
+        } else if migratable {
+            format!(
+                "store schema is {version}, this binary speaks {}; \
+                 run `devmap build` to migrate it",
+                devmap_store::CURRENT_SCHEMA_VERSION
+            )
+        } else {
+            format!(
+                "store schema is {version}, unsupported by this binary (which speaks {})",
+                devmap_store::CURRENT_SCHEMA_VERSION
+            )
+        };
         let mut payload = serde_json::json!({
             "generation_id": serde_json::Value::Null,
             "pending_count": 0,
             "node_count": 0,
             "edge_count": 0,
             "is_fresh": false,
+            "source_freshness": devmap_query::contract::status_source_freshness(
+                None,
+                None,
+                Some(schema_reason.clone()),
+            ),
+            "source_freshness_verified": serde_json::Value::Null,
             "db_path": cli.db().display().to_string(),
             // `user_version = 2` is the Python engine's `index.sqlite`, a
             // schema this kernel has no migration for. `devmap build`
             // against it already refuses by name (the store's own
             // message); telling `status` readers to run it is advice
             // that cannot work, for a file the other command names.
-            "degraded_reason": if version == devmap_store::PYTHON_INDEX_SCHEMA_VERSION {
-                format!(
-                    "store schema is {version}: this is the Python engine's database \
-                     (`.devcouncil/codeintel/index.sqlite`), not a devmap store, and \
-                     this kernel cannot convert it — point `--db` at `devmap.sqlite` \
-                     (this binary speaks {})",
-                    devmap_store::CURRENT_SCHEMA_VERSION
-                )
-            } else if version > devmap_store::CURRENT_SCHEMA_VERSION {
-                format!(
-                    "store schema is {version}, newer than the {} this binary speaks; \
-                     install a matching or newer devmap binary",
-                    devmap_store::CURRENT_SCHEMA_VERSION
-                )
-            } else if migratable {
-                format!(
-                    "store schema is {version}, this binary speaks {}; \
-                     run `devmap build` to migrate it",
-                    devmap_store::CURRENT_SCHEMA_VERSION
-                )
-            } else {
-                format!(
-                    "store schema is {version}, unsupported by this binary (which speaks {})",
-                    devmap_store::CURRENT_SCHEMA_VERSION
-                )
-            },
+            "degraded_reason": schema_reason,
             "quarantined_count": 0,
             "quarantined_paths": Vec::<String>::new(),
             // Same reason as the no-store case: this binary refused to
@@ -201,7 +298,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     // falling through is awkward; re-exec status.
                     let exe = std::env::current_exe()?;
                     let mut cmd = std::process::Command::new(exe);
-                    cmd.arg("--json").arg("--db").arg(cli.db()).arg("status");
+                    cmd.arg("--json")
+                        .arg("--max-json-bytes")
+                        .arg(cli.max_json_bytes.to_string())
+                        .arg("--db")
+                        .arg(cli.db())
+                        .arg("status");
+                    if *summary {
+                        cmd.arg("--summary");
+                    }
                     let out = cmd.output()?;
                     write_stdout_raw(format_args!("{}", String::from_utf8_lossy(&out.stdout)));
                     return Ok(());
@@ -228,12 +333,74 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     // reason's `devmap repair --fts` rebuilds the index without curing it (the
     // repair itself failing on config or data page damage is ft-72758783). Damage
     // the schema check can see in another table still fails the open, here as before.
+    let mut auto_rebuilt = false;
     let opened = match Store::open_existing(cli.db()) {
         Err(error) if Store::sqlite_error_is_full_text_damage(&error) => {
             Some(Store::open_read_only_with(
                 cli.db(),
                 devmap_store::ReaderMemory::CURRENT.tolerating_full_text_damage(),
             )?)
+        }
+        Err(error) if Store::missing_declared_indexes(&error).is_some() => {
+            let missing_indexes = Store::missing_declared_indexes(&error)
+                .unwrap_or_default()
+                .to_vec();
+            let mut payload = serde_json::json!({
+                "generation_id": serde_json::Value::Null,
+                "pending_count": 0,
+                "node_count": 0,
+                "edge_count": 0,
+                "is_fresh": false,
+                "db_path": cli.db().display().to_string(),
+                "degraded_reason": error.to_string(),
+                "missing_indexes": missing_indexes,
+                "quarantined_count": 0,
+                "quarantined_paths": Vec::<String>::new(),
+                "coverage_gaps": serde_json::Value::Null,
+                "edge_resolution_source": serde_json::Value::Null,
+                "edge_confidence_mismatches": serde_json::Value::Null,
+                "resolution_rate": serde_json::Value::Null,
+                "schema_outdated": false,
+                "schema_version": stored_schema,
+                "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "capabilities": kernel_capabilities(),
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                attach_rebuild_fields(obj, false);
+                attach_session_log_warning(obj, &cli.db());
+            }
+            if *auto_rebuild
+                && payload
+                    .get("rebuild_required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
+                match run_auto_rebuild(cli) {
+                    Ok(()) => {
+                        auto_rebuilt = true;
+                        Store::open_existing(cli.db())?
+                    }
+                    Err(err) => {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("auto_rebuild_error".into(), serde_json::json!(err));
+                            obj.extend(host_contract_fields(
+                                Some(stored_schema),
+                                None,
+                                false,
+                                true,
+                            ));
+                        }
+                        emit_json(cli, &payload)?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.extend(host_contract_fields(Some(stored_schema), None, false, true));
+                }
+                emit_json(cli, &payload)?;
+                return Ok(());
+            }
         }
         other => other?,
     };
@@ -246,7 +413,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.db.is_none() {
         store.validate_repo_root(&cli.root_hint())?;
     }
-    let mut payload = store_status_fields(&store, &cli.db())?;
+    let mut payload = store_status_fields_with_summary(&store, &cli.db(), *summary)?;
     payload.insert("schema_outdated".into(), serde_json::json!(false));
     payload.insert("schema_version".into(), serde_json::json!(stored_schema));
     payload.insert(
@@ -255,6 +422,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     );
     payload.insert("capabilities".into(), kernel_capabilities());
     attach_rebuild_fields(&mut payload, false);
+    if auto_rebuilt {
+        payload.insert("auto_rebuilt".into(), serde_json::json!(true));
+    }
     if *auto_rebuild
         && payload
             .get("rebuild_required")
@@ -265,7 +435,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             Ok(()) => {
                 // Refresh fields after rebuild.
                 if let Some(store) = Store::open_existing(cli.db())? {
-                    payload = store_status_fields(&store, &cli.db())?;
+                    payload = store_status_fields_with_summary(&store, &cli.db(), *summary)?;
                     payload.insert("schema_outdated".into(), serde_json::json!(false));
                     payload.insert("schema_version".into(), serde_json::json!(stored_schema));
                     payload.insert(
@@ -291,6 +461,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             .get("search_index_damaged")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        false,
     ));
     attach_session_log_warning(&mut payload, &cli.db());
     emit_json(cli, &serde_json::Value::Object(payload))?;
@@ -374,6 +545,7 @@ fn host_contract_fields(
     stored_schema: Option<i32>,
     generation_id: Option<i64>,
     search_index_damaged: bool,
+    missing_indexes: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
     let relation = match stored_schema {
         None => "missing",
@@ -383,9 +555,12 @@ fn host_contract_fields(
         Some(version) if Store::schema_is_migratable(version) => "upgradeable",
         Some(_) => "unsupported",
     };
-    let reader_ready = relation == "current";
+    let reader_ready = relation == "current" && !missing_indexes;
     serde_json::Map::from_iter([
-        ("host_contract_version".into(), serde_json::json!(1)),
+        (
+            "host_contract_version".into(),
+            serde_json::json!(devmap_query::contract::HOST_CONTRACT_VERSION),
+        ),
         (
             "binary_version".into(),
             serde_json::json!(env!("CARGO_PKG_VERSION")),
@@ -408,13 +583,74 @@ fn extend_host_contract(
     generation_id: Option<i64>,
 ) {
     if let Some(fields) = value.as_object_mut() {
-        fields.extend(host_contract_fields(stored_schema, generation_id, false));
+        fields.extend(host_contract_fields(
+            stored_schema,
+            generation_id,
+            false,
+            false,
+        ));
     }
+}
+
+/// The daemon-answered half of the `budget_refused` deduplication the local
+/// path does in [`store_status_fields_with_summary`]: drop budget-refused rows
+/// from `coverage_gaps.parse_failed` and recount it, so a status routed through
+/// the daemon names each file once, as a local one does.
+fn dedup_budget_refused_from_parse_failed(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let refused_total = payload
+        .get("budget_refused")
+        .and_then(|value| value.get("total"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if refused_total == 0 {
+        return;
+    }
+    let Some(parse_failed) = payload
+        .get_mut("coverage_gaps")
+        .and_then(|gaps| gaps.get_mut("parse_failed"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let non_budget_total = parse_failed
+        .get("total")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        .saturating_sub(refused_total);
+    let prefix = devmap_extract::model::BUDGET_REFUSAL_PREFIX;
+    let Some(paths) = parse_failed
+        .get_mut("paths")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    paths.retain(|row| {
+        !row.get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|r| r.starts_with(prefix))
+    });
+    let shown = paths.len() as u64;
+    parse_failed.insert("shown".into(), serde_json::json!(shown));
+    parse_failed.insert("total".into(), serde_json::json!(non_budget_total));
+    parse_failed.insert(
+        "truncated".into(),
+        serde_json::json!(non_budget_total > shown),
+    );
 }
 
 pub(crate) fn store_status_fields(
     store: &Store,
     db: &std::path::Path,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    store_status_fields_with_summary(store, db, false)
+}
+
+pub(crate) fn store_status_fields_with_summary(
+    store: &Store,
+    db: &std::path::Path,
+    summary: bool,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
     let status = store.status(&db.display().to_string())?;
     // K-A2: the graph's own degradation belongs in the answer a health check
@@ -436,16 +672,58 @@ pub(crate) fn store_status_fields(
     let degraded_reason =
         devmap_serve::store_degraded_reason(store, &status, budget_refused.as_ref())?;
     let budget_refused_json = budget_refused.as_ref().map(|sample| {
-        serde_json::json!({
-            "total": sample.total,
-            "shown": sample.shown.len(),
-            "truncated": sample.truncated(),
-            "paths": sample.shown.iter().map(|row| serde_json::json!({
-                "path": row.path,
-                "reason": row.reason,
-            })).collect::<Vec<_>>(),
-        })
+        if summary {
+            serde_json::json!({
+                "total": sample.total,
+                "shown": 0,
+                "truncated": sample.total > 0,
+                "paths": [],
+            })
+        } else {
+            serde_json::json!({
+                "total": sample.total,
+                "shown": sample.shown.len(),
+                "truncated": sample.truncated(),
+                "paths": sample.shown.iter().map(|row| serde_json::json!({
+                    "path": row.path,
+                    "reason": row.reason,
+                })).collect::<Vec<_>>(),
+            })
+        }
     });
+    // Deduplicate `budget_refused` rows out of `coverage_gaps.parse_failed` so
+    // the same files are not emitted twice in one status payload.
+    let mut coverage_gaps = devmap_serve::coverage_gaps_json_with_summary(&status, summary);
+    if let Some(sample) = budget_refused.as_ref().filter(|s| s.total > 0) {
+        if let Some(parse_failed) = coverage_gaps
+            .get_mut("parse_failed")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let prefix = devmap_extract::model::BUDGET_REFUSAL_PREFIX;
+            let non_budget_total = status
+                .coverage_gaps
+                .parse_failed
+                .total
+                .saturating_sub(sample.total);
+            if let Some(paths) = parse_failed
+                .get_mut("paths")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                paths.retain(|row| {
+                    !row.get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|r| r.starts_with(prefix))
+                });
+                let shown = paths.len();
+                parse_failed.insert("shown".into(), serde_json::json!(shown));
+                parse_failed.insert("total".into(), serde_json::json!(non_budget_total));
+                parse_failed.insert(
+                    "truncated".into(),
+                    serde_json::json!(non_budget_total > shown),
+                );
+            }
+        }
+    }
     let serde_json::Value::Object(fields) = serde_json::json!({
         "generation_id": status.latest_generation,
         "pending_count": status.pending_count,
@@ -455,7 +733,12 @@ pub(crate) fn store_status_fields(
         // Computing it here as `pending_count == 0` is what let a store with no
         // generation at all report as current.
         "is_fresh": devmap_serve::index_is_fresh(&status),
-        "source_freshness": status.source_freshness,
+        "source_freshness": devmap_query::contract::status_source_freshness(
+            status.source_freshness,
+            status.latest_generation,
+            degraded_reason.clone(),
+        ),
+        "source_freshness_verified": status.source_freshness,
         "analyzer_freshness": status.analyzer_freshness,
         "db_path": status.db_path,
         "degraded_reason": degraded_reason,
@@ -480,7 +763,9 @@ pub(crate) fn store_status_fields(
         // `parser.c` against a 1 MiB ceiling — from a broken one without
         // opening the database. Rendered by `devmap_serve::coverage_gaps_json`,
         // shared with the daemon's own `status`.
-        "coverage_gaps": devmap_serve::coverage_gaps_json(&status),
+        // Built from the typed `devmap_store::CoverageGapSummary` (through
+        // `coverage_gaps_json_with_summary`), with budget refusals deduplicated.
+        "coverage_gaps": coverage_gaps,
         "policy_rule_set": status.policy_rule_set,
         "policy_stamp_current": status.policy_stamp_current,
         // The budget-refused subset of `coverage_gaps.parse_failed`, capped

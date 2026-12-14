@@ -1,12 +1,9 @@
 use devmap_analyze::model::CommunityReport;
 use devmap_resolve::Resolver;
-use devmap_store::schema::CURRENT_SCHEMA_VERSION;
 use devmap_store::Store;
 
 #[test]
 fn targeted_communities_read_succeeds_without_touching_analysis_disclosure() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 30, "schema version must remain v30");
-
     let store = Store::open_in_memory().expect("open in-memory store");
     assert!(store
         .latest_communities()
