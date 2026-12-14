@@ -596,3 +596,47 @@ func TestRunFiltersUnadvertisedFlagsAndRetriesClapMismatch(t *testing.T) {
 		}
 	})
 }
+
+// The probe runs the binary with Dir set to the repository root, so a relative
+// binary path names a file under that root. The cache must key on that file:
+// keyed on a same-named file under the process's working directory, a change
+// to the binary that actually runs never invalidates the cached answer.
+func TestProbeCacheKeysARelativeBinaryOnTheFileThatRuns(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	root := t.TempDir()
+	cwd := t.TempDir()
+	supported := "#!/bin/sh\necho 'Usage: devmap writers <SYM>'\nexit 0\n"
+	unsupported := "#!/bin/sh\necho \"error: unrecognized subcommand '$1'\" >&2\nexit 2\n"
+	for _, d := range []string{root, cwd} {
+		if err := os.MkdirAll(filepath.Join(d, "bin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	real := filepath.Join(root, "bin", "devmap")
+	if err := os.WriteFile(real, []byte(supported), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	// A decoy at the same relative path under the working directory, which
+	// the probe never runs.
+	if err := os.WriteFile(filepath.Join(cwd, "bin", "devmap"), []byte(supported), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	t.Chdir(cwd)
+
+	c := devmap.New(filepath.Join("bin", "devmap"), root)
+	if !SupportsSubcommand(context.Background(), c, "writers") {
+		t.Fatal("first probe = unsupported; want the root's binary, which supports writers")
+	}
+	if err := os.WriteFile(real, []byte(unsupported), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(real, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if SupportsSubcommand(context.Background(), c, "writers") {
+		t.Fatal("the binary that runs no longer supports writers, but the probe answered from a cache keyed on the working directory's file")
+	}
+}

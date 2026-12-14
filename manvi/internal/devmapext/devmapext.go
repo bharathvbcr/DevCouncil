@@ -439,10 +439,22 @@ var (
 	probeCache   = make(map[probeCacheKey]subcommandProbe)
 )
 
-func probeKeyFor(binary, subcmd string) (probeCacheKey, bool) {
-	resolved, err := exec.LookPath(binary)
-	if err != nil {
+// probeKeyFor names the file a probe of binary run from dir executes. It
+// resolves binary the way exec.Cmd does (a bare name through PATH, a path
+// as given) rather than with a lookup of its own, and a relative result is
+// taken from dir, since the probe and the query run with Dir set to the
+// repository root: keying on the process's working directory instead would
+// cache one file's answer under another file's identity, and a change to the
+// binary that runs would then never invalidate it.
+func probeKeyFor(binary, dir, subcmd string) (probeCacheKey, bool) {
+	// #nosec G204 -- never started: only its resolved Path is read.
+	resolver := exec.Command(binary)
+	if resolver.Err != nil {
 		return probeCacheKey{}, false
+	}
+	resolved := resolver.Path
+	if !filepath.IsAbs(resolved) {
+		resolved = filepath.Join(dir, resolved)
 	}
 	if abs, err := filepath.Abs(resolved); err == nil {
 		resolved = abs
@@ -495,7 +507,7 @@ func probeSubcommand(ctx context.Context, client *devmap.Client, subcmd string) 
 	if client == nil || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(subcmd) == "" {
 		return subcommandProbe{}
 	}
-	key, cacheable := probeKeyFor(client.Binary, subcmd)
+	key, cacheable := probeKeyFor(client.Binary, client.Root, subcmd)
 	if cacheable {
 		probeCacheMu.RLock()
 		cached, ok := probeCache[key]
