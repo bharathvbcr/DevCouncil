@@ -83,7 +83,7 @@ case "$1" in
     printf '%s\n' '` + breakingJSON + `'
     exit 0
     ;;
-  preview)
+` + prGateFakeDevmapRangeCases(baseSHA, headSHA) + `  preview)
     cat >/dev/null
     echo '{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
     exit 0
@@ -102,6 +102,19 @@ esac
 		t.Fatal(err)
 	}
 	return bin
+}
+
+// prGateFakeDevmapRangeCases returns the shell case arms a fake devmap needs
+// for the two range stages pr-gate requires of a real devmap: diff-check
+// (PR #277: an unavailable answer is an error outcome that outranks every
+// finding) and diagnostics (PR #305: an unavailable answer is a degraded
+// item). Both answers are complete and clean, so a fake that includes them
+// leaves the outcome to the stage the test is about.
+func prGateFakeDevmapRangeCases(baseSHA, headSHA string) string {
+	diffCheckJSON := `{"change":"` + baseSHA + `..` + headSHA + `","base_sha":"` + baseSHA + `","head_sha":"` + headSHA + `","complete":true,"cancelled":false,"files_total":1,"files_checked":1,"files_skipped_non_source":0,"findings":[],"degraded":[]}`
+	diagnosticsJSON := `{"schema_version":1,"generation_id":1,"resolution":"Resolved","dead":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved","dead_clusters":[]},"unwired":{"paths":[],"total":0},"clones":{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved"},"signed_symbols":0,"unsigned_symbols":0},"graph_intel":{"god_nodes":[],"god_nodes_total":0,"god_nodes_truncated":false,"circular_imports":[],"circular_imports_total":0,"circular_imports_truncated":false,"hotspots":[],"hotspots_total":0,"hotspots_truncated":false,"hotspots_computed":true,"hotspots_churn_truncated":false}}`
+	return "  diff-check)\n    printf '%s\\n' '" + diffCheckJSON + "'\n    exit 0\n    ;;\n" +
+		"  diagnostics)\n    printf '%s\\n' '" + diagnosticsJSON + "'\n    exit 0\n    ;;\n"
 }
 
 func makeFakeDCVerifyForPRGate(t *testing.T, jsonReply string) string {
@@ -402,7 +415,7 @@ case "$1" in
   build) echo '{"nodes":1,"edges":0}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":1,"edge_count":0,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
-  *) exit 1 ;;
+` + prGateFakeDevmapRangeCases(base, head) + `  *) exit 1 ;;
 esac
 `
 	if err := os.WriteFile(devmapBin, []byte(dmScript), 0o755); err != nil {
@@ -529,7 +542,7 @@ case "$1" in
   build) echo '{"nodes":1,"edges":0}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":1,"edge_count":0,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
-  *) exit 1 ;;
+` + prGateFakeDevmapRangeCases(base, head) + `  *) exit 1 ;;
 esac
 `
 	if err := os.WriteFile(devmapBin, []byte(dmScript), 0o755); err != nil {
@@ -970,7 +983,7 @@ case "$1" in
     printf '%s\n' '` + blastJSON + `'
     exit 0
     ;;
-  preview)
+` + prGateFakeDevmapRangeCases(baseSHA, headSHA) + `  preview)
     ` + previewBody + `
     ;;
   shape-check)
