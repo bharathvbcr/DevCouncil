@@ -371,11 +371,8 @@ func resolvePRGateWaylodeMCP(root, flagPath string) (bin string, explicit bool, 
 		}
 		return bin, true, nil
 	}
-	bin, err = exec.LookPath("waylode-mcp")
+	bin, err = proc.ResolveComponent("waylode-mcp", root, proc.Override{})
 	if err != nil {
-		return "", false, err
-	}
-	if err := ensureOutsideRepo(root, bin, "waylode-mcp"); err != nil {
 		return "", false, err
 	}
 	return bin, false, nil

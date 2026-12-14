@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -157,7 +158,17 @@ func TestPRGateE2ERemoteCollisionDegradedReturnsExitError(t *testing.T) {
 	}
 
 	// Missing waylode-mcp under --remote-collision=enforce also returns ExitError.
-	t.Setenv("PATH", t.TempDir())
+	// Keep git available on PATH so pr-gate reaches the remote collision check.
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("locate git: %v", err)
+	}
+	restrictedBin := t.TempDir()
+	if err := os.Symlink(gitPath, filepath.Join(restrictedBin, "git")); err != nil {
+		t.Fatalf("symlink git: %v", err)
+	}
+	t.Setenv("PATH", restrictedBin)
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("WAYLODE_MCP_BIN", "")
 	stdout2, restoreOut2 := swapStdout(t)
 	stderr2, restoreErr2 := swapStderr(t)
@@ -177,6 +188,54 @@ func TestPRGateE2ERemoteCollisionDegradedReturnsExitError(t *testing.T) {
 
 	if code2 != prgate.ExitError {
 		t.Fatalf("missing waylode-mcp under --remote-collision=enforce: exit=%d want %d\nstderr=%s\nstdout=%s", code2, prgate.ExitError, stderr2.String(), stdout2.String())
+	}
+	var rep2 prgate.Report
+	if err := json.Unmarshal(stdout2.Bytes(), &rep2); err != nil {
+		t.Fatalf("unmarshal missing-waylode report: %v\n%s", err, stdout2.String())
+	}
+	foundGate := false
+	for _, g := range rep2.GatesRun {
+		if g == "remote_collision" {
+			foundGate = true
+		}
+	}
+	if !foundGate {
+		t.Fatalf("expected remote_collision in gates_run, got %v", rep2.GatesRun)
+	}
+	foundUnavailable := false
+	for _, d := range rep2.Degraded {
+		if d.Code == "remote_collision_checker_unavailable" {
+			foundUnavailable = true
+		}
+	}
+	if !foundUnavailable {
+		t.Fatalf("expected remote_collision_checker_unavailable in degraded, got %+v", rep2.Degraded)
+	}
+}
+
+func TestResolvePRGateWaylodeMCPRefusesRepoOwnedSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require unix")
+	}
+	repo := t.TempDir()
+	extDir := t.TempDir()
+	extBin := filepath.Join(extDir, "waylode-real")
+	if err := os.WriteFile(extBin, []byte("#!/bin/sh\nprintf '{}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoBinDir := filepath.Join(repo, "bin")
+	if err := os.MkdirAll(repoBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extBin, filepath.Join(repoBinDir, "waylode-mcp")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", repoBinDir)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("WAYLODE_MCP_BIN", "")
+
+	if bin, _, err := resolvePRGateWaylodeMCP(repo, ""); err == nil {
+		t.Fatalf("expected resolvePRGateWaylodeMCP to refuse repo-owned symlink, got %q", bin)
 	}
 }
 

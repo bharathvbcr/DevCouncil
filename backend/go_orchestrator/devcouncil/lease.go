@@ -131,16 +131,20 @@ const (
 )
 
 // WaylodeMCPCollisionChecker queries `waylode-mcp call waylode_collision_risk`
-// passing `repo_path` and `planned_paths`. When `waylode-mcp` is absent from
-// PATH it returns ErrRemoteCollisionCheckerUnavailable so callers in enforce
-// mode fail closed.
+// passing `repo_path` and `planned_paths`. It resolves `waylode-mcp` via
+// proc.ResolveComponent (refusing repository-local binaries and symlinks on
+// PATH). When `waylode-mcp` is absent it returns
+// ErrRemoteCollisionCheckerUnavailable so callers in enforce mode fail closed.
 func WaylodeMCPCollisionChecker(ctx context.Context, repoRoot string, plannedPaths []string) (*RemoteCollisionReport, error) {
 	if strings.TrimSpace(repoRoot) == "" {
 		return nil, nil
 	}
-	binPath, err := exec.LookPath("waylode-mcp")
+	binPath, err := proc.ResolveComponent("waylode-mcp", repoRoot, proc.EnvOverride("WAYLODE_MCP_BIN"))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRemoteCollisionCheckerUnavailable, err)
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %v", ErrRemoteCollisionCheckerUnavailable, err)
+		}
+		return nil, err
 	}
 	return WaylodeMCPCollisionCheckerWithBinary(ctx, binPath, repoRoot, plannedPaths)
 }
@@ -153,6 +157,10 @@ func WaylodeMCPCollisionCheckerWithBinary(ctx context.Context, binPath, repoRoot
 	}
 	if strings.TrimSpace(binPath) == "" {
 		return nil, ErrRemoteCollisionCheckerUnavailable
+	}
+	resolvedBin, err := proc.ResolveComponent("waylode-mcp", repoRoot, proc.Override{Path: binPath, Source: "waylode-mcp"})
+	if err != nil {
+		return nil, err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, waylodeCollisionTimeout)
 	defer cancel()
@@ -173,7 +181,11 @@ func WaylodeMCPCollisionCheckerWithBinary(ctx context.Context, binPath, repoRoot
 		}
 	}
 
-	cmd := exec.CommandContext(callCtx, binPath, args...)
+	// resolvedBin is validated via proc.ResolveComponent (refusing repository-local
+	// binaries on PATH) and invoked directly without a shell.
+	// #nosec G204 -- resolvedBin is a validated waylode-mcp binary path.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command
+	cmd := exec.CommandContext(callCtx, resolvedBin, args...)
 	proc.EnforceSubprocessInvariants(cmd)
 	stdout := &proc.CappedBuffer{Limit: waylodeCollisionOutputLimit}
 	cmd.Stdout = stdout
@@ -193,14 +205,17 @@ func WaylodeMCPCollisionCheckerWithBinary(ctx context.Context, binPath, repoRoot
 	if stdout.Overflowed() {
 		return nil, errors.New("waylode-mcp collision output exceeded byte limit")
 	}
-	var report RemoteCollisionReport
+	var report *RemoteCollisionReport
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		return nil, err
+	}
+	if report == nil {
+		return nil, errors.New("waylode-mcp returned invalid JSON: expected object, got null")
 	}
 	if partialExit && strings.TrimSpace(report.RemoteBlastError) == "" {
 		report.RemoteBlastError = "waylode-mcp returned partial collision results (exit code 3)"
 	}
-	return filterCollisionReportForPlanned(repoRoot, &report, planned), nil
+	return filterCollisionReportForPlanned(repoRoot, report, planned), nil
 }
 
 func filterCollisionReportForPlanned(repoRoot string, report *RemoteCollisionReport, planned []dc.PlannedFile) *RemoteCollisionReport {

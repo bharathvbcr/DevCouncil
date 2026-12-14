@@ -191,6 +191,8 @@ func TestWaylodeMCPCollisionCheckerForwardsPlannedPathsAndFailsClosed(t *testing
 	// 1. Missing waylode-mcp in enforce mode fails closed with remote_collision_checker_unavailable.
 	emptyPathDir := t.TempDir()
 	t.Setenv("PATH", emptyPathDir)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("WAYLODE_MCP_BIN", "")
 
 	svcMissing := leaseServiceWithTask(t, "enforce", []dc.PlannedFile{
 		{Path: "src/auth.rs", AllowedChange: dc.ChangeModify},
@@ -476,5 +478,39 @@ func TestVerifyTaskFailsClosedOnUnwaivedRemoteCollisionAndDegradedChecker(t *tes
 	}
 	if !foundDegradedGap {
 		t.Fatalf("expected blocking remote_collision_degraded gap in verify payload, got %v", ver2["blocking_gaps"])
+	}
+}
+
+func TestWaylodeMCPCollisionCheckerRefusesRepoLocalAndRejectsNullJSON(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+
+	// 1. A waylode-mcp binary inside the repository under analysis is refused.
+	repoRoot := t.TempDir()
+	repoBinDir := filepath.Join(repoRoot, "bin")
+	if err := os.MkdirAll(repoBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoBin := filepath.Join(repoBinDir, "waylode-mcp")
+	if err := os.WriteFile(repoBin, []byte("#!/bin/sh\nprintf '{}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", repoBinDir)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("WAYLODE_MCP_BIN", "")
+
+	if _, err := devcouncil.WaylodeMCPCollisionChecker(context.Background(), repoRoot, []string{"src/auth.rs"}); err == nil {
+		t.Fatalf("expected WaylodeMCPCollisionChecker to refuse repository-local waylode-mcp on PATH")
+	}
+
+	// 2. JSON `null` output from waylode-mcp fails closed instead of passing as clean.
+	extDir := t.TempDir()
+	nullBin := filepath.Join(extDir, "waylode-mcp")
+	if err := os.WriteFile(nullBin, []byte("#!/bin/sh\nprintf 'null\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devcouncil.WaylodeMCPCollisionCheckerWithBinary(context.Background(), nullBin, repoRoot, []string{"src/auth.rs"}); err == nil {
+		t.Fatalf("expected WaylodeMCPCollisionCheckerWithBinary to reject JSON null output")
 	}
 }
