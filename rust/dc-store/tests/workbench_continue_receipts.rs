@@ -1,4 +1,4 @@
-//! Schema 18: durable continuation receipts keyed by `(run_id, request_id)`.
+//! Schema 19: durable continuation receipts keyed by `(run_id, request_id)`.
 
 use dc_store::Store;
 use rusqlite::Connection;
@@ -72,17 +72,17 @@ fn setup_store_with_run(path: &std::path::Path) -> (Scratch, Store) {
 }
 
 #[test]
-fn schema_17_to_18_migration_preserves_runs_and_creates_continue_receipts_table() {
+fn schema_18_to_19_migration_preserves_runs_and_creates_continue_receipts_table() {
     let dir = Scratch::new();
     let path = dir.0.join("profile.sqlite");
     let (_checkout, store) = setup_store_with_run(&path);
     drop(store);
 
-    // Simulate a schema-17 profile before the continue_receipts table existed.
+    // Simulate a schema-18 profile before the continue_receipts table existed.
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE work_run_continue_receipts; UPDATE work_meta SET version = 17 WHERE id = 1;",
+            "DROP TABLE work_run_continue_receipts; UPDATE work_meta SET version = 18 WHERE id = 1;",
         )
         .unwrap();
     }
@@ -94,8 +94,8 @@ fn schema_17_to_18_migration_preserves_runs_and_creates_continue_receipts_table(
     assert_eq!(err.code, "schema_upgrade_required");
 
     let upgrade = call(&store, "store.upgrade", "{}");
-    assert_eq!(field(&store, &upgrade, "$.item.from"), "17");
-    assert_eq!(field(&store, &upgrade, "$.item.to"), "18");
+    assert_eq!(field(&store, &upgrade, "$.item.from"), "18");
+    assert_eq!(field(&store, &upgrade, "$.item.to"), "19");
     assert_eq!(field(&store, &upgrade, "$.item.upgraded"), "1");
 
     // Existing run is intact.

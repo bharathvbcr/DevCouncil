@@ -22,7 +22,7 @@ pub fn dispatch_ambiguous_sites(resolution: &mut ResolutionResult) -> usize {
         .unresolved
         .iter()
         .enumerate()
-        .filter_map(|(index, row)| match &row.resolution {
+        .filter_map(|(index, row)| match row.resolution.as_ref() {
             Resolution::AmbiguousGlobal { candidates, .. } => Some((
                 index,
                 Resolution::LanguageServerDispatch {
@@ -62,7 +62,7 @@ pub fn add_dispatch_edges(root: &std::path::Path, db: &std::path::Path, files: &
         .expect("fixture resolves");
     let mut seen = std::collections::BTreeSet::new();
     resolution.unresolved.retain(|row| {
-        !matches!(row.resolution, Resolution::AmbiguousGlobal { .. })
+        !matches!(row.resolution.as_ref(), Resolution::AmbiguousGlobal { .. })
             || seen.insert((
                 row.source_file.clone(),
                 row.source_symbol.clone(),

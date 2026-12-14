@@ -1,4 +1,4 @@
--- Schema 18: durable continuation receipts for managed runs, keyed by
+-- Schema 19: durable continuation receipts for managed runs, keyed by
 -- (run_id, request_id). Allows idempotent work.runs.managed.continue
 -- retries to return the exact prior outcome (delivered or error) after
 -- job eviction or daemon restart. Older hosts do not know this table
@@ -19,4 +19,4 @@ CREATE TABLE IF NOT EXISTS work_run_continue_receipts (
 CREATE INDEX IF NOT EXISTS work_run_continue_receipts_run
     ON work_run_continue_receipts(run_id, recorded_at);
 
-UPDATE work_meta SET version = 18 WHERE id = 1;
+UPDATE work_meta SET version = 19 WHERE id = 1;

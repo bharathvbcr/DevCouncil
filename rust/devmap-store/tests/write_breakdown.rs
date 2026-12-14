@@ -466,3 +466,269 @@ fn the_regions_that_hid_in_other_are_named_and_other_is_a_remainder() {
         );
     }
 }
+
+fn literal_index_rootpage(conn: &rusqlite::Connection) -> Option<i64> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT rootpage FROM sqlite_master
+          WHERE type = 'index' AND name = 'idx_payload_literals_value'
+            AND tbl_name = 'payload_literals'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .unwrap()
+}
+
+fn schema_version(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row("PRAGMA schema_version", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn assert_integrity_ok(conn: &rusqlite::Connection) {
+    let status: String = conn
+        .query_row("PRAGMA integrity_check(payload_literals)", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        status, "ok",
+        "SQLite integrity_check(payload_literals) failed: {status}"
+    );
+}
+
+/// Cold writes into an empty `payload_literals` table drop and rebuild
+/// `idx_payload_literals_value` once, while incremental writes keep it live
+/// without dropping it and continue indexing new literals on the same `Store`.
+#[test]
+fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
+    let dir = tmp_dir("write-breakdown-literal-index-cold-inc");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+
+    let inspect = rusqlite::Connection::open(&db).unwrap();
+    assert!(
+        literal_index_rootpage(&inspect).is_some(),
+        "schema creation must install idx_payload_literals_value"
+    );
+    let schema_before_cold = schema_version(&inspect);
+
+    let first = literal_tree(0, 40);
+    let (extractions, resolution, analysis) = pipeline(&as_refs(&first));
+    assert!(
+        resolution.unresolved.is_empty(),
+        "fixture must not trigger callee index DDL"
+    );
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .unwrap();
+
+    let rootpage_after_cold = literal_index_rootpage(&inspect)
+        .expect("cold write must rebuild idx_payload_literals_value");
+    let schema_after_cold = schema_version(&inspect);
+    assert!(
+        schema_after_cold > schema_before_cold,
+        "cold write with literals must drop and rebuild idx_payload_literals_value \
+         (schema_version stayed at {schema_after_cold})"
+    );
+    assert_integrity_ok(&inspect);
+
+    let plan: Vec<String> = inspect
+        .prepare("EXPLAIN QUERY PLAN SELECT symbol_name FROM payload_literals WHERE value = ?1")
+        .unwrap()
+        .query_map(["value-0-0"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        plan.iter()
+            .any(|detail| detail.contains("idx_payload_literals_value")),
+        "query by literal value must use idx_payload_literals_value: {plan:?}"
+    );
+    let cold_hits: i64 = inspect
+        .query_row(
+            "SELECT COUNT(*) FROM payload_literals WHERE value = 'value-0-0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cold_hits, 1, "cold literal must be queryable via index");
+
+    let second = literal_tree(1, 40);
+    let (extractions, resolution, analysis) = pipeline(&as_refs(&second));
+    let opts = GenerationWriteOpts {
+        affected_paths: vec!["lit_0.py".to_string()],
+        ..Default::default()
+    };
+    store
+        .save_generation_with_opts(&extractions, &resolution, &analysis, opts)
+        .unwrap();
+
+    let rootpage_after_inc = literal_index_rootpage(&inspect)
+        .expect("incremental write must keep idx_payload_literals_value");
+    let schema_after_inc = schema_version(&inspect);
+    assert_eq!(
+        rootpage_after_inc, rootpage_after_cold,
+        "incremental write must not drop and recreate idx_payload_literals_value"
+    );
+    assert_eq!(
+        schema_after_inc, schema_after_cold,
+        "incremental write must not run index DDL when payload_literals is non-empty"
+    );
+    assert_integrity_ok(&inspect);
+
+    for wanted in ["value-0-1", "value-1-0"] {
+        let hits: i64 = inspect
+            .query_row(
+                "SELECT COUNT(*) FROM payload_literals WHERE value = ?1",
+                [wanted],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            hits, 1,
+            "literal {wanted:?} must be indexed after incremental write on the same Store"
+        );
+    }
+
+    drop(inspect);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A cold write with no insertable literals (empty or NUL-only) leaves
+/// `idx_payload_literals_value` untouched instead of dropping and rebuilding it.
+#[test]
+fn cold_write_with_no_insertable_literals_leaves_literal_index_untouched() {
+    let dir = tmp_dir("write-breakdown-literal-index-zero");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+
+    let inspect = rusqlite::Connection::open(&db).unwrap();
+    let rootpage_before = literal_index_rootpage(&inspect)
+        .expect("schema creation must install idx_payload_literals_value");
+    let schema_before = schema_version(&inspect);
+
+    let files = [("plain.py", "def plain():\n    return 42\n")];
+    let (mut extractions, resolution, analysis) = pipeline(&files);
+    assert!(
+        resolution.unresolved.is_empty(),
+        "fixture must not trigger callee index DDL"
+    );
+    // Ensure only non-insertable literals are present so the filter is exercised.
+    extractions[0].literals.clear();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        literal_index_rootpage(&inspect),
+        Some(rootpage_before),
+        "zero-literal cold write must leave idx_payload_literals_value untouched"
+    );
+    assert_eq!(
+        schema_version(&inspect),
+        schema_before,
+        "zero-literal cold write must not run DDL"
+    );
+    assert_integrity_ok(&inspect);
+
+    drop(inspect);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// If a cold write fails mid-insert after dropping `idx_payload_literals_value`,
+/// transaction rollback restores the index cleanly and a subsequent write on
+/// the same `Store` succeeds.
+#[test]
+fn failed_cold_write_rolls_back_literal_index_drop_cleanly() {
+    let dir = tmp_dir("write-breakdown-literal-index-rollback");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+
+    let inspect = rusqlite::Connection::open(&db).unwrap();
+    let rootpage_before = literal_index_rootpage(&inspect)
+        .expect("schema creation must install idx_payload_literals_value");
+    // Fail on the second literal insert so the first insert populates the
+    // cached statement while the index is absent before the write aborts.
+    inspect
+        .execute_batch(
+            "CREATE TRIGGER fail_second_literal
+             BEFORE INSERT ON payload_literals
+             WHEN (SELECT COUNT(*) FROM payload_literals) >= 1
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected literal failure');
+             END;",
+        )
+        .unwrap();
+
+    let files = literal_tree(0, 10);
+    let (extractions, resolution, analysis) = pipeline(&as_refs(&files));
+    let err = store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .expect_err("trigger must abort the cold write mid-insert");
+    assert!(
+        err.to_string().contains("injected literal failure"),
+        "unexpected error: {err}"
+    );
+
+    assert_eq!(
+        literal_index_rootpage(&inspect),
+        Some(rootpage_before),
+        "transaction rollback must restore idx_payload_literals_value"
+    );
+    let remaining: i64 = inspect
+        .query_row("SELECT COUNT(*) FROM payload_literals", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(remaining, 0, "rolled-back write must leave no literal rows");
+    assert_integrity_ok(&inspect);
+
+    // Removing the fault lets the same Store complete the cold write cleanly.
+    inspect
+        .execute_batch("DROP TRIGGER fail_second_literal;")
+        .unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .unwrap();
+
+    assert!(
+        literal_index_rootpage(&inspect).is_some(),
+        "recovered cold write must rebuild idx_payload_literals_value"
+    );
+    assert_integrity_ok(&inspect);
+    let hits: i64 = inspect
+        .query_row(
+            "SELECT COUNT(*) FROM payload_literals WHERE value = 'value-0-0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(hits, 1, "recovered cold write must index all literals");
+
+    drop(inspect);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
