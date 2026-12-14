@@ -19,6 +19,7 @@ const (
 	BlastDegBasisMismatch      = "blast_basis_mismatch"
 	BlastDegContentUnavailable = "blast_content_unavailable"
 	BlastDegBeyondEndOfFile    = "blast_beyond_end_of_file"
+	BlastDegPartialCoverage    = "blast_partial_coverage"
 	BlastDegUnknownUnavailable = "blast_unknown_unavailable"
 	BlastDegUnknownUnattrib    = "blast_unknown_unattributed"
 
@@ -134,6 +135,11 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 			})
 		case "change_unattributed":
 			// Resolved per-entry via blast.Unattributed below.
+		case "partial_coverage":
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegPartialCoverage,
+				Message: "DevMap blast analyzed a prioritized subset of changed files; impact is a lower bound.",
+			})
 		default:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegUnknownUnavailable,

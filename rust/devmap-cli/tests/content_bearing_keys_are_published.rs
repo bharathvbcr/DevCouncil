@@ -112,6 +112,32 @@ fn fixture() -> PathBuf {
     root
 }
 
+fn run_with_stdin(root: &Path, args: &[&str], stdin_text: &str) -> Output {
+    let mut child = Command::new(devmap())
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("devmap {args:?}: {error}"));
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(stdin_text.as_bytes())
+        .unwrap_or_else(|error| panic!("write stdin for devmap {args:?}: {error}"));
+    let output = child
+        .wait_with_output()
+        .unwrap_or_else(|error| panic!("wait devmap {args:?}: {error}"));
+    assert!(
+        output.status.success(),
+        "devmap {args:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
 fn json(root: &Path, args: &[&str]) -> Value {
     let mut full = vec!["--json"];
     full.extend_from_slice(args);
@@ -120,29 +146,10 @@ fn json(root: &Path, args: &[&str]) -> Value {
         .unwrap_or_else(|error| panic!("devmap {full:?} is not one JSON value: {error}"))
 }
 
-fn json_with_stdin(root: &Path, args: &[&str], stdin_body: &str) -> Value {
+fn json_with_stdin(root: &Path, args: &[&str], stdin_text: &str) -> Value {
     let mut full = vec!["--json"];
     full.extend_from_slice(args);
-    let mut child = Command::new(devmap())
-        .args(&full)
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| panic!("devmap {full:?}: {error}"));
-    child
-        .stdin
-        .take()
-        .expect("stdin piped")
-        .write_all(stdin_body.as_bytes())
-        .expect("write stdin");
-    let output = child.wait_with_output().expect("wait devmap");
-    assert!(
-        output.status.success(),
-        "devmap {full:?} failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = run_with_stdin(root, &full, stdin_text);
     serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("devmap {full:?} is not one JSON value: {error}"))
 }
@@ -242,11 +249,24 @@ fn the_walker_reports_file_text_under_an_unlisted_key() {
     assert_eq!(leaks(&bad, ALL_TOKENS), vec!["$.items.note".to_string()]);
     let good: Value = serde_json::json!({"items": [{"source": "x bodytoken_zq81 y"}]});
     assert!(leaks(&good, ALL_TOKENS).is_empty());
+
+    let unattributed: Value =
+        serde_json::json!({"file": "src/lib.rs", "items": [{"signature": "fn f()"}]});
+    assert_eq!(
+        unattributable_content_objects(&unattributed),
+        vec!["$.items.signature".to_string()]
+    );
+    let attributed: Value =
+        serde_json::json!({"items": [{"file_path": "src/lib.rs", "signature": "fn f()"}]});
+    assert!(unattributable_content_objects(&attributed).is_empty());
 }
 
 #[test]
 fn file_text_appears_only_under_published_content_keys() {
     let root = fixture();
+    let ordinary_preview_candidate = "pub fn compute(updated: u64) -> u64 {\n    updated\n}\n";
+    let secret_preview_candidate =
+        "package secrets\n\nfunc OpenVault(updated int) string {\n\treturn \"candidate\"\n}\n";
     let answers: Vec<(&str, Value)> = vec![
         (
             "explore LoadConfig",
@@ -273,19 +293,19 @@ fn file_text_appears_only_under_published_content_keys() {
         ("skeleton", json(&root, &["skeleton", "src/lib.rs"])),
         ("literals", json(&root, &["literals", "literaltoken"])),
         (
-            "preview src/lib.rs",
+            "preview ordinary",
             json_with_stdin(
                 &root,
                 &["preview", "--file", "src/lib.rs", "--content", "-"],
-                "pub fn compute(renamed: u32) -> u32 {\n    renamed\n}\n",
+                ordinary_preview_candidate,
             ),
         ),
         (
-            "preview secrets/vault.go",
+            "preview secret",
             json_with_stdin(
                 &root,
                 &["preview", "--file", "secrets/vault.go", "--content", "-"],
-                "package secrets\n\nfunc OpenVault(newArg int) string {\n\treturn \"ok\"\n}\n",
+                secret_preview_candidate,
             ),
         ),
     ];
@@ -308,7 +328,37 @@ fn file_text_appears_only_under_published_content_keys() {
     assert!(!carried(by("ask --evidence"), &[BODY_TOKEN, LITERAL_TOKEN]).is_empty());
     assert!(!carried(by("skeleton"), &[SIGNATURE_TOKEN]).is_empty());
     assert!(!carried(by("literals"), &[LITERAL_TOKEN]).is_empty());
-    assert!(!carried(by("preview src/lib.rs"), &[SIGNATURE_TOKEN]).is_empty());
+    assert_eq!(
+        carried(by("preview ordinary"), &[SIGNATURE_TOKEN]),
+        vec!["$.symbols.was".to_string()]
+    );
+    // Ordinary preview carries no withheld marker; secret preview withholds on-disk `was`.
+    let ordinary_symbols = by("preview ordinary")["symbols"].as_array().unwrap();
+    assert!(!ordinary_symbols.is_empty());
+    for sym in ordinary_symbols {
+        assert!(
+            sym.get("withheld").is_none(),
+            "ordinary preview symbol unexpectedly marked withheld: {sym}"
+        );
+    }
+    let secret_preview = by("preview secret");
+    let secret_symbols = secret_preview["symbols"].as_array().unwrap();
+    let open_vault = secret_symbols
+        .iter()
+        .find(|sym| sym["symbol_name"] == "OpenVault")
+        .unwrap_or_else(|| panic!("no OpenVault symbol in secret preview: {secret_preview}"));
+    assert!(
+        open_vault.get("was").is_none(),
+        "secret preview must withhold on-disk `was`: {open_vault}"
+    );
+    assert_eq!(
+        open_vault["withheld"], "secret_path",
+        "secret preview must mark withheld=secret_path: {open_vault}"
+    );
+    assert!(
+        !secret_preview.to_string().contains(SECRET_TOKEN),
+        "secret text reached preview answer: {secret_preview}"
+    );
     // A receiver is file text and is published as such.
     assert_eq!(
         carried(by("impact resolve_with"), &[RECEIVER_TOKEN]),
@@ -507,7 +557,11 @@ fn a_secret_path_preview_withholds_was_and_an_ordinary_one_does_not() {
 fn status_publishes_content_bearing_keys_and_path_keys() {
     let root = fixture();
     let status = json(&root, &["status"]);
-    assert_eq!(status["host_contract_version"], 1, "{status}");
+    assert_eq!(
+        status["host_contract_version"],
+        devmap_query::contract::HOST_CONTRACT_VERSION,
+        "{status}"
+    );
     let published_content: Vec<&str> = status["content_bearing_keys"]
         .as_array()
         .expect("content_bearing_keys array in status")
