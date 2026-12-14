@@ -2,6 +2,7 @@ package integrate
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -170,7 +171,8 @@ func anyFileUnder(t *testing.T, dir, want string) bool {
 }
 
 // registersDevCouncil reports whether some file the receipt names carries
-// DevCouncil's entry: this binary, scoped to this repository.
+// DevCouncil's unpinned entry: this binary with ["mcp"], without pinning
+// DEVCOUNCIL_PROJECT_ROOT, cwd, or the checkout root.
 func registersDevCouncil(t *testing.T, root string, receipt *Receipt) bool {
 	t.Helper()
 	for path := range receipt.Files {
@@ -181,12 +183,183 @@ func registersDevCouncil(t *testing.T, root string, receipt *Receipt) bool {
 		if err != nil {
 			continue
 		}
-		text := string(body)
-		if strings.Contains(text, fakeSelf) && strings.Contains(text, "DEVCOUNCIL_PROJECT_ROOT") {
-			return true
+		entryText, found, err := inspectDevCouncilEntry(path, body)
+		if !found {
+			continue
 		}
+		if err != nil {
+			t.Errorf("%s: invalid devcouncil entry: %v\n%s", path, err, entryText)
+			return false
+		}
+		if err := assertUnpinnedDevCouncilEntry(entryText, root); err != nil {
+			t.Errorf("%s: %v\n%s", path, err, entryText)
+			return false
+		}
+		return true
 	}
 	return false
+}
+
+// inspectDevCouncilEntry locates the `devcouncil` MCP server entry inside a
+// JSON or TOML host config and verifies it registers fakeSelf with ["mcp"].
+func inspectDevCouncilEntry(path string, body []byte) (entryText string, found bool, err error) {
+	switch {
+	case strings.HasSuffix(path, ".json"):
+		var doc map[string]any
+		if uerr := json.Unmarshal(body, &doc); uerr != nil {
+			return "", false, nil
+		}
+		var entry map[string]any
+		for _, container := range []string{"mcpServers", "mcp"} {
+			if m, ok := doc[container].(map[string]any); ok {
+				if candidate, ok := m["devcouncil"].(map[string]any); ok {
+					entry = candidate
+					break
+				}
+			}
+		}
+		if entry == nil {
+			if candidate, ok := doc["devcouncil"].(map[string]any); ok {
+				entry = candidate
+			}
+		}
+		if entry == nil {
+			return "", false, nil
+		}
+		raw, merr := json.Marshal(entry)
+		if merr != nil {
+			return "", true, merr
+		}
+		entryText = string(raw)
+		if _, hasEnv := entry["env"]; hasEnv {
+			return entryText, true, errors.New("entry unexpectedly sets env")
+		}
+		if _, hasEnv := entry["environment"]; hasEnv {
+			return entryText, true, errors.New("entry unexpectedly sets environment")
+		}
+		if _, hasCwd := entry["cwd"]; hasCwd {
+			return entryText, true, errors.New("entry unexpectedly sets cwd")
+		}
+		if cmdStr, ok := entry["command"].(string); ok {
+			args, _ := entry["args"].([]any)
+			if cmdStr != fakeSelf || len(args) != 1 || args[0] != "mcp" {
+				return entryText, true, errors.New("want command=" + fakeSelf + " and args=[\"mcp\"]")
+			}
+			return entryText, true, nil
+		}
+		if cmdArr, ok := entry["command"].([]any); ok {
+			if len(cmdArr) != 2 || cmdArr[0] != fakeSelf || cmdArr[1] != "mcp" {
+				return entryText, true, errors.New("want command=[" + fakeSelf + ", \"mcp\"]")
+			}
+			return entryText, true, nil
+		}
+		return entryText, true, errors.New("entry has no recognizable command")
+
+	case strings.HasSuffix(path, ".toml"):
+		section, ok := extractTOMLTable(string(body), "mcp_servers.devcouncil")
+		if !ok {
+			return "", false, nil
+		}
+		if !containsPathSpelling(section, fakeSelf) {
+			return section, true, errors.New("TOML entry missing binary " + fakeSelf)
+		}
+		if !regexp.MustCompile(`(?m)^\s*args\s*=\s*\[\s*"mcp"\s*\]`).MatchString(section) {
+			return section, true, errors.New(`TOML entry missing args = ["mcp"]`)
+		}
+		return section, true, nil
+	}
+	return "", false, nil
+}
+
+func extractTOMLTable(text, table string) (string, bool) {
+	lines := strings.Split(text, "\n")
+	header := "[" + table + "]"
+	subPrefix := "[" + table + "."
+	var out []string
+	inSection := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			if trimmed == header || strings.HasPrefix(trimmed, subPrefix) {
+				inSection = true
+			} else if inSection {
+				break
+			}
+		}
+		if inSection {
+			out = append(out, line)
+		}
+	}
+	if len(out) == 0 {
+		return "", false
+	}
+	return strings.Join(out, "\n"), true
+}
+
+func assertUnpinnedDevCouncilEntry(entryText, root string) error {
+	if strings.Contains(entryText, "DEVCOUNCIL_PROJECT_ROOT") {
+		return errors.New("devcouncil entry must not set DEVCOUNCIL_PROJECT_ROOT")
+	}
+	if strings.Contains(strings.ToLower(entryText), "cwd") {
+		return errors.New("devcouncil entry must not set cwd")
+	}
+	if containsPathSpelling(entryText, root) {
+		return errors.New("devcouncil entry must not pin checkout root " + root)
+	}
+	return nil
+}
+
+// Tracked host configs share one entry across git worktrees, so `integrate`
+// must never pin `devcouncil` to a single checkout via DEVCOUNCIL_PROJECT_ROOT,
+// `cwd`, or the repository path, and `Remove` must cleanly remove that entry.
+func TestDevCouncilEntryIsUnpinnedAcrossAllHostsAndRemovable(t *testing.T) {
+	bin := devmapForTest(t)
+	for _, host := range devmapHosts(t, bin) {
+		t.Run(host, func(t *testing.T) {
+			testsupport.IsolateHostConfig(t)
+			root := newRepo(t)
+			receipt := apply(t, bin, root, host)
+
+			found := false
+			for path := range receipt.Files {
+				if !filepath.IsAbs(path) {
+					path = filepath.Join(root, path)
+				}
+				body, err := os.ReadFile(path)
+				if err != nil {
+					continue
+				}
+				entryText, ok, ierr := inspectDevCouncilEntry(path, body)
+				if !ok {
+					continue
+				}
+				found = true
+				if ierr != nil {
+					t.Fatalf("%s (%s): %v\n%s", host, path, ierr, entryText)
+				}
+				if err := assertUnpinnedDevCouncilEntry(entryText, root); err != nil {
+					t.Fatalf("%s (%s): %v\n%s", host, path, err, entryText)
+				}
+			}
+			if !found {
+				t.Fatalf("%s: no written file carries a devcouncil entry: %v", host, receipt.Files)
+			}
+
+			removed, err := Remove(RemoveOptions{Root: root, Host: host, Mode: ModeApply, DevmapBin: bin, SelfBin: fakeSelf})
+			if err != nil {
+				t.Fatalf("%s: Remove failed: %v", host, err)
+			}
+			if len(removed.Files) == 0 {
+				t.Fatalf("%s: Remove reported no cleaned files: %+v", host, removed)
+			}
+			if registersDevCouncil(t, root, receipt) {
+				t.Fatalf("%s: devcouncil entry survived Remove: %+v", host, removed)
+			}
+			if _, err := Remove(RemoveOptions{Root: root, Host: host, Mode: ModeCheck, DevmapBin: bin, SelfBin: fakeSelf}); !errors.Is(err, ErrNoReceipt) {
+				t.Fatalf("%s: post-remove check err = %v, want ErrNoReceipt", host, err)
+			}
+		})
+	}
 }
 
 // anyWrittenFileContains reports whether some file the receipt names holds

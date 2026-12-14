@@ -178,6 +178,7 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let store = open_store(cli, &mut signals).await?;
     let daemon = Daemon::new(store, root)
         .with_shutdown_signals(signals)
+        .with_build_id(env!("DEVMAP_BUILD_ID"))
         // So the daemon can notice its own store being deleted or
         // replaced at the same path and exit, instead of serving a
         // removed inode until its idle bound expires half an hour later.

@@ -743,8 +743,8 @@ mod tests {
                 ext.parse_outcome
             );
             assert!(
-                matches!(ext.parse_outcome, ParseOutcome::Failed { .. }),
-                "{} expected Failed outcome with NotApplicable engine, got {:?}",
+                matches!(ext.parse_outcome, ParseOutcome::Skipped { .. }),
+                "{} expected Skipped outcome with NotApplicable engine, got {:?}",
                 ext.file_path,
                 ext.parse_outcome
             );
