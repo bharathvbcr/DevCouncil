@@ -206,6 +206,8 @@ impl Cli {
             Commands::Dead(_) => "dead",
             Commands::Clones(_) => "clones",
             Commands::Preview(_) => "preview",
+            Commands::Access(_) => "access",
+            Commands::Writers(_) => "writers",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc-drift",
             Commands::Affected(_) => "affected-tests",
@@ -634,6 +636,10 @@ pub(crate) enum Commands {
     /// added, removed and re-declared, plus the calls from other files that a
     /// removal or re-declaration would break.
     Preview(commands::preview::Args),
+    /// Read and write access provenance for a symbol, field, or file.
+    Access(commands::access::Args),
+    /// Writer set for a symbol, field, global, or file.
+    Writers(commands::writers::Args),
     /// Manage the workspace registry and query across every repository in it.
     ///
     /// `devmap serve` indexes one root, which is the right unit for a build and
@@ -1177,6 +1183,30 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
+        Commands::Access(commands::access::Args {
+            depth,
+            budget,
+            limit,
+            ..
+        }) => {
+            if *limit == 0 {
+                return Err("--limit must be at least 1".to_string());
+            }
+            check_budget(*budget)?;
+            check_depth(*depth)
+        }
+        Commands::Writers(commands::writers::Args {
+            depth,
+            budget,
+            limit,
+            ..
+        }) => {
+            if *limit == 0 {
+                return Err("--limit must be at least 1".to_string());
+            }
+            check_budget(*budget)?;
+            check_depth(*depth)
+        }
         Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
         Commands::Architecture(commands::architecture::Args { budget, depth, .. }) => {
             check_budget(*budget)?;
@@ -1307,6 +1337,8 @@ impl Commands {
             Commands::DocDrift(_) => "doc_drift",
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
+            Commands::Access(_) => "access",
+            Commands::Writers(_) => "writers",
             Commands::Clones(_) => "clones",
             Commands::Architecture(_) => "architecture",
             Commands::Bloat(_) => "bloat",
@@ -1450,6 +1482,8 @@ mod tests {
                 "api_impact",
                 "devmap_api_impact",
             ),
+            (&["devmap", "access", "foo"], "access", "devmap_access"),
+            (&["devmap", "writers", "foo"], "writers", "devmap_writers"),
         ];
 
         for (argv, expected_tag, expected_tool) in query_invocations {

@@ -96,6 +96,8 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Explore(_) => ("Explore", "Unfolding the map"),
         Commands::Affected(_) => ("Affected tests", "Following the test trails"),
         Commands::Preview(_) => ("Edit preview", "Trying the next shape"),
+        Commands::Access(_) => ("Access", "Tracing read and write provenance"),
+        Commands::Writers(_) => ("Writers", "Finding state mutations"),
         Commands::Workspace(_) => ("Workspace", "Connecting your repositories"),
         Commands::Federate(_) => ("Federate", "Querying across repositories"),
         Commands::Cache(_) => ("Cache", "Syncing store cache"),

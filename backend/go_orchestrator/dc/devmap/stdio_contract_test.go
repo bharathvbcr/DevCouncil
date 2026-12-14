@@ -398,6 +398,8 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	previewDoc := devmapStdout(t, bin, home, previewCandidate, "--root", root, "--json", "preview", "--file", "pkga/a.go", "--content", "-")
 	check("preview_result", previewDoc)
 	assertItemsCarryFilePath(t, "preview_result.symbols", previewDoc["symbols"], "pkga/a.go")
+	check("access_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "access", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
+	check("writers_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "writers", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
 
 	// Error envelope: a refusal writes the envelope, and the envelope is not a report.
 	jsonc := filepath.Join(home, ".cursor", "mcp.json")

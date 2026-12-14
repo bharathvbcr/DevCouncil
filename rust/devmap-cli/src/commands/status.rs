@@ -524,6 +524,8 @@ fn kernel_capabilities() -> serde_json::Value {
             "ask_evidence": accepts("ask", "evidence"),
             "diagnostics": has_command("diagnostics"),
             "slice_pr": has_command("slice-pr"),
+            "access": has_command("access"),
+            "writers": has_command("writers"),
             "html": has_command("html"),
             "seed": has_command("seed"),
             "manifest_graph_output": accepts("manifest", "graph-output"),
@@ -890,6 +892,8 @@ mod tests {
             "ask_evidence",
             "diagnostics",
             "slice_pr",
+            "access",
+            "writers",
         ] {
             assert_eq!(
                 caps[kind],

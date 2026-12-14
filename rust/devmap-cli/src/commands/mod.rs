@@ -4,6 +4,7 @@
 use crate::cli::{Cli, Commands};
 use crate::reporter::ProgressReporter;
 
+pub(crate) mod access;
 pub(crate) mod affected;
 pub(crate) mod agents;
 pub(crate) mod api_impact;
@@ -62,6 +63,7 @@ pub(crate) mod suspects;
 pub(crate) mod trace;
 pub(crate) mod version;
 pub(crate) mod workspace;
+pub(crate) mod writers;
 
 /// Resolve the MCP tool name for a CLI query tag, falling back to `devmap_<tag>`
 /// for CLI-only query commands that have no MCP twin.
@@ -125,6 +127,8 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::DocDrift(args) => doc_drift::run(cli, args),
         Commands::Affected(args) => affected::run(cli, args),
         Commands::Preview(args) => preview::run(cli, args),
+        Commands::Access(args) => access::run(cli, args),
+        Commands::Writers(args) => writers::run(cli, args),
         Commands::Workspace(args) => workspace::run(cli, args),
         Commands::Federate(args) => federate::run(cli, args),
         Commands::Savings(args) => savings::run(cli, args),
