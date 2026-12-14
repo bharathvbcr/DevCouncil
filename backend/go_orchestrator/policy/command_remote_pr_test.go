@@ -190,3 +190,86 @@ func TestCommandGateDeniesUninspectableGraphQLPayloadHard(t *testing.T) {
 		}
 	}
 }
+
+// newTestTicketVerifier signs a ticket for repo over items and returns it with
+// a verifier whose clock sits inside the ticket's validity window.
+func newTestTicketVerifier(t *testing.T, repo string, items []BulkPlanItem) (*ApprovalTicket, *TicketVerifier) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+	ticket, err := SignApprovalTicket(priv, repo, items, "human:alice", now, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("SignApprovalTicket: %v", err)
+	}
+	ledger, err := NewNonceLedger("")
+	if err != nil {
+		t.Fatalf("NewNonceLedger: %v", err)
+	}
+	verifier := NewTicketVerifier([]ed25519.PublicKey{pub}, ledger).WithClock(func() time.Time { return now.Add(time.Minute) })
+	return ticket, verifier
+}
+
+func TestParseRemotePrMutationClassifiesOnlyExactRestForms(t *testing.T) {
+	oid := "0123456789abcdef0123456789abcdef01234567"
+	cases := []struct {
+		cmd    string
+		action string
+	}{
+		{"gh api -X PUT repos/acme/app/pulls/42/merge -f sha=" + oid + " -f merge_method=squash", "merge"},
+		{"gh api --method PATCH repos/acme/app/pulls/42 -f state=closed", "close"},
+		{"gh api -X PATCH repos/acme/app/pulls/42 -F state=closed", "close"},
+		// Anything else that mutates a PR stays unclassified.
+		{"gh api -X PATCH repos/acme/app/pulls/42 -f base=evil", "api_mutation"},
+		{"gh api -X PATCH repos/acme/app/pulls/42 -f state=closed -f base=evil", "api_mutation"},
+		{"gh api -X PATCH repos/acme/app/pulls/42 -f state=open", "api_mutation"},
+		{"gh api -X PATCH repos/acme/app/pulls/42 --input body.json", "api_mutation"},
+		{"gh api -X PATCH repos/acme/app/pulls/42 -F state=@state.txt", "api_mutation"},
+		{"gh api repos/acme/app/pulls/42 -f state=closed", "api_mutation"},
+		{"gh api -X POST repos/acme/app/pulls/42/requested_reviewers -f reviewers[]=mallory", "api_mutation"},
+		{"gh api -X DELETE repos/acme/app/pulls/42/merge", "api_mutation"},
+		{"gh api -X PUT repos/acme/app/pulls/42/merge -f sha=" + oid + " -f base=evil", "api_mutation"},
+		{"gh api -X PUT repos/acme/app/pulls/42/merge --input body.json", "api_mutation"},
+	}
+	for _, tc := range cases {
+		mut, ok := ParseRemotePrMutation(tc.cmd)
+		if !ok {
+			t.Errorf("ParseRemotePrMutation(%q) reported no mutation", tc.cmd)
+			continue
+		}
+		if mut.Action != tc.action {
+			t.Errorf("ParseRemotePrMutation(%q).Action = %q, want %q", tc.cmd, mut.Action, tc.action)
+		}
+	}
+}
+
+func TestApprovalTicketRejectsUnclassifiedRestMutation(t *testing.T) {
+	oid := "0123456789abcdef0123456789abcdef01234567"
+	closeOID := "fedcba9876543210fedcba9876543210fedcba98"
+	ticket, verifier := newTestTicketVerifier(t, "acme/waylode", []BulkPlanItem{
+		{Number: 42, Action: "merge", HeadOID: oid, Method: "merge"},
+		{Number: 43, Action: "close", HeadOID: closeOID},
+	})
+
+	rejected := []string{
+		"gh api -X PATCH repos/acme/waylode/pulls/42 -f base=evil",
+		"gh api -X PATCH repos/acme/waylode/pulls/42 -f sha=" + oid + " -f base=evil",
+		"gh api -X POST repos/acme/waylode/pulls/42/requested_reviewers -f reviewers[]=mallory",
+		"gh api -X PATCH repos/acme/waylode/pulls/43 -f state=closed -f title=pwned",
+		"gh api -X PATCH repos/acme/waylode/pulls/43 -f base=evil",
+	}
+	for _, cmd := range rejected {
+		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, ""); err == nil {
+			t.Fatalf("VerifyAndConsumeForCommand(%q) authorized an unclassified REST mutation", cmd)
+		}
+	}
+
+	// The nonce was not consumed by any rejected command: the exact signed
+	// close still verifies.
+	closeCmd := "gh api -X PATCH repos/acme/waylode/pulls/43 -f state=closed"
+	if err := verifier.VerifyAndConsumeForCommand(ticket, closeCmd, closeOID); err != nil {
+		t.Fatalf("VerifyAndConsumeForCommand(%q) = %v, want success", closeCmd, err)
+	}
+}

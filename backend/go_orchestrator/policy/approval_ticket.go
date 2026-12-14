@@ -377,6 +377,9 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 	if !ok {
 		return errors.New("command is not a recognized remote PR mutation")
 	}
+	if mut.Action != "merge" && mut.Action != "close" {
+		return fmt.Errorf("remote PR mutation (%s) does not resolve to an exact signed plan action", mut.Action)
+	}
 	if mut.Number == 0 {
 		return errors.New("remote PR mutation command does not name a concrete PR number")
 	}
@@ -394,7 +397,7 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 			continue
 		}
 		itemAction := strings.ToLower(strings.TrimSpace(item.Action))
-		if mut.Action != "api_mutation" && itemAction != mut.Action {
+		if itemAction != mut.Action {
 			continue
 		}
 		if effectiveHead != "" && !strings.EqualFold(item.HeadOID, effectiveHead) {

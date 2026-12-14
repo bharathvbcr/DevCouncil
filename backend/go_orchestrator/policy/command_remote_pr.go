@@ -240,6 +240,8 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 	// read from a file (`key=@path`, `key=@-`), or a field computed by a
 	// shell expansion.
 	bodyOpaque := false
+	// fields holds the key=value text of every -f/-F/--field/--raw-field.
+	var fields []string
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i].text
@@ -266,8 +268,11 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			}
 			if i+1 < len(args) {
 				val := args[i+1].text
-				if tok != "--input" && apiFieldOpaque(args[i+1], val) {
-					bodyOpaque = true
+				if tok != "--input" {
+					fields = append(fields, val)
+					if apiFieldOpaque(args[i+1], val) {
+						bodyOpaque = true
+					}
 				}
 				if oid := extractShaField(val); oid != "" {
 					headOID = oid
@@ -280,8 +285,13 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		case strings.HasPrefix(tok, "--field=") || strings.HasPrefix(tok, "--raw-field=") ||
 			strings.HasPrefix(tok, "--input=") || strings.HasPrefix(tok, "-f") || strings.HasPrefix(tok, "-F"):
 			hasBodyField = true
-			if strings.HasPrefix(tok, "--input=") || apiFieldOpaque(args[i], apiInlineFieldText(tok)) {
+			if strings.HasPrefix(tok, "--input=") {
 				bodyOpaque = true
+			} else {
+				fields = append(fields, apiInlineFieldText(tok))
+				if apiFieldOpaque(args[i], apiInlineFieldText(tok)) {
+					bodyOpaque = true
+				}
 			}
 			if oid := extractShaField(tok); oid != "" {
 				headOID = oid
@@ -338,9 +348,8 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 	}
 
 	action := "api_mutation"
-	lowerEp := strings.ToLower(endpoint)
-	if strings.HasSuffix(lowerEp, "/merge") {
-		action = "merge"
+	if !bodyOpaque {
+		action = classifyApiPrMutation(method, endpoint, fields)
 	}
 	return RemotePrMutation{
 		Action:  action,
@@ -371,6 +380,44 @@ func apiFieldOpaque(word shellWord, field string) bool {
 	}
 	_, value, _ := strings.Cut(field, "=")
 	return strings.HasPrefix(value, "@")
+}
+
+// classifyApiPrMutation names the exact ticket action a REST pull-request
+// call performs, or "api_mutation" when it is anything else. Only two forms
+// are recognised: `PUT repos/{o}/{r}/pulls/{n}/merge` carrying no fields but
+// sha, merge_method, commit_title and commit_message, and
+// `PATCH repos/{o}/{r}/pulls/{n}` whose sole field is state=closed. Any other
+// method, path or field leaves the call unclassified, and an unclassified
+// call is never matched against a signed plan.
+func classifyApiPrMutation(method, endpoint string, fields []string) string {
+	ep := strings.TrimLeft(strings.TrimSpace(endpoint), "/")
+	if strings.ContainsAny(ep, "?#") {
+		return "api_mutation"
+	}
+	parts := strings.Split(ep, "/")
+	if len(parts) < 5 || !strings.EqualFold(parts[0], "repos") || !strings.EqualFold(parts[3], "pulls") {
+		return "api_mutation"
+	}
+	if n, err := strconv.ParseUint(parts[4], 10, 64); err != nil || n == 0 {
+		return "api_mutation"
+	}
+	switch {
+	case len(parts) == 6 && strings.EqualFold(parts[5], "merge") && method == "PUT":
+		for _, field := range fields {
+			key, _, _ := strings.Cut(field, "=")
+			switch key {
+			case "sha", "merge_method", "commit_title", "commit_message":
+			default:
+				return "api_mutation"
+			}
+		}
+		return "merge"
+	case len(parts) == 5 && method == "PATCH":
+		if len(fields) == 1 && fields[0] == "state=closed" {
+			return "close"
+		}
+	}
+	return "api_mutation"
 }
 
 func parseApiPrEndpoint(endpoint string) (uint64, bool) {
