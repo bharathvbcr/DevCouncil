@@ -1,26 +1,31 @@
-//! Bounded, fsmonitor-free git reads for `build.rs`.
+//! Bounded, fsmonitor-free git reads for `build.rs` scripts across the
+//! DevCouncil workspace.
 //!
-//! This file is shared: `build.rs` declares it as a module and
-//! `tests/the_build_script_bounds_its_git_reads.rs` includes it by path, so the
-//! build script's behaviour under a git that never answers is tested on the code
-//! the build script runs, not on a copy.
-//!
-//! Why it exists: this repository sets `core.fsmonitor=true`. When a worktree's
-//! builtin fsmonitor daemon stops answering, `git status` blocks forever in
-//! `fsmonitor_ipc__send_query`, and an unbounded read here froze every build of
-//! `devmap-cli` (and the gate behind it) with no output. A build identifier is
-//! never worth a hung build, so every read is told not to use fsmonitor, not to
-//! take optional locks, and is killed and reaped when it overruns its bound.
+//! Why this crate exists: this repository sets `core.fsmonitor=true`. When a
+//! worktree's builtin fsmonitor daemon stops answering, `git status` blocks
+//! forever in `fsmonitor_ipc__send_query`, and an unbounded read in a build
+//! script freezes every build with no output. A build identifier is never worth
+//! a hung build, so every read is told not to use fsmonitor, not to take
+//! optional locks, and is killed and reaped when it overruns its bound.
 
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long one build-time git read may run before it is killed.
 pub const GIT_BOUND: Duration = Duration::from_secs(10);
+
+/// Collected build-time git and timestamp metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildInfo {
+    pub git_hash: String,
+    pub git_dirty: &'static str,
+    pub build_time: String,
+    pub build_id: String,
+}
 
 /// Run `git <args>` in `repo` and return its trimmed stdout.
 ///
@@ -86,8 +91,8 @@ pub fn dirty_state(program: &OsStr, repo: &Path, bound: Duration) -> Option<bool
     bounded_git(program, repo, &["status", "--porcelain"], bound).map(|text| !text.is_empty())
 }
 
-/// The `DEVMAP_GIT_DIRTY` value: `"1"`, `"0"`, or `"unknown"` when the state
-/// could not be read. Consumers must treat anything but `"0"` as possibly dirty.
+/// The `*_GIT_DIRTY` value: `"1"`, `"0"`, or `"unknown"` when the state could
+/// not be read. Consumers must treat anything but `"0"` as possibly dirty.
 pub fn dirty_env(dirty: Option<bool>) -> &'static str {
     match dirty {
         Some(true) => "1",
@@ -106,4 +111,58 @@ pub fn build_id(hash: Option<&str>, dirty: Option<bool>) -> String {
         (Some(hash), Some(false)) => hash.to_string(),
         (Some(hash), None) => format!("{hash}-dirty-unknown"),
     }
+}
+
+/// Collects git hash, dirty state, UTC build time, and unified build ID from `repo`.
+pub fn collect(repo: &Path) -> BuildInfo {
+    let git = OsStr::new("git");
+    let hash = bounded_git(git, repo, &["rev-parse", "--short=12", "HEAD"], GIT_BOUND);
+    // `None` is "could not be read in time" (a hung fsmonitor daemon, say), which
+    // is not the same claim as clean. With no hash there is no checkout to be
+    // dirty or clean, so the state is unknown too.
+    let dirty = match hash {
+        Some(_) => dirty_state(git, repo, GIT_BOUND),
+        None => None,
+    };
+    let id = build_id(hash.as_deref(), dirty);
+    let git_hash = hash.unwrap_or_else(|| "unknown".to_string());
+    let build_time = unix_utc();
+    BuildInfo {
+        git_hash,
+        git_dirty: dirty_env(dirty),
+        build_time,
+        build_id: id,
+    }
+}
+
+/// Emits `cargo:rerun-if-changed` and `cargo:rustc-env={prefix}_*` directives
+/// for a crate's `build.rs`.
+///
+/// Emits:
+/// - `{prefix}_GIT_HASH`
+/// - `{prefix}_GIT_DIRTY`
+/// - `{prefix}_BUILD_TIME`
+/// - `{prefix}_BUILD_ID`
+pub fn emit_cargo_env(repo: &Path, prefix: &str) {
+    println!(
+        "cargo:rerun-if-changed={}",
+        repo.join(".git/HEAD").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        repo.join(".git/index").display()
+    );
+    let info = collect(repo);
+    println!("cargo:rustc-env={prefix}_GIT_HASH={}", info.git_hash);
+    println!("cargo:rustc-env={prefix}_GIT_DIRTY={}", info.git_dirty);
+    println!("cargo:rustc-env={prefix}_BUILD_TIME={}", info.build_time);
+    println!("cargo:rustc-env={prefix}_BUILD_ID={}", info.build_id);
+}
+
+fn unix_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
 }

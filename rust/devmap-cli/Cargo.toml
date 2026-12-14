@@ -66,7 +66,11 @@ libc.workspace = true
 sha2.workspace = true
 getrandom = "0.4.3"
 
+[build-dependencies]
+dc-build-info = { path = "../dc-build-info" }
+
 [dev-dependencies]
+dc-build-info = { path = "../dc-build-info" }
 # Retention tests assert that pruned generations leave no rows in any
 # generation-scoped table. That is a per-table row-count question with no
 # equivalent on the public Store API, and exposing a raw-SQL escape hatch on

@@ -8,6 +8,9 @@ description = "One bounded subprocess, shared by every place this workspace shel
 [dependencies]
 libc.workspace = true
 
+[build-dependencies]
+dc-build-info = { path = "../dc-build-info" }
+
 # Not `[lints] workspace = true`. That sets `unsafe_code = "forbid"`, which no
 # `allow` can override, and delivering a signal to a process group is one
 # `libc::kill` call that cannot be written in safe Rust. `deny` keeps the same

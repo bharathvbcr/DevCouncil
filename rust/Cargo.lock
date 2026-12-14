@@ -275,6 +275,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-build-info"
+version = "0.2.5"
+
+[[package]]
 name = "dc-evidence"
 version = "0.2.5"
 dependencies = [
@@ -325,6 +329,7 @@ dependencies = [
 name = "dc-proc"
 version = "0.2.5"
 dependencies = [
+ "dc-build-info",
  "libc",
 ]
 
@@ -412,6 +417,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "clap",
+ "dc-build-info",
  "dc-evidence",
  "dc-redact",
  "dc-regress",

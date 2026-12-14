@@ -3,10 +3,7 @@
 //! the build script's own git reader (included by path) against a fake `git`
 //! that never answers, and against one that answers normally.
 
-// `GIT_BOUND` is the build script's constant; the tests pass their own bounds.
-#[allow(dead_code)]
-#[path = "../build_git.rs"]
-mod build_git;
+use dc_build_info as build_git;
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;

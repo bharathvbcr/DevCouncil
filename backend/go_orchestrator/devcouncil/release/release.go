@@ -727,9 +727,37 @@ func ReleasePutsAnnouncementBodyInEnv(yaml string) bool {
 	return announcementRe.MatchString(yaml)
 }
 
-// ReleaseUsesNotesFile reports that release notes come from docs/releases.
+// ReleaseUsesNotesFile reports that release notes come from docs/releases or
+// root CHANGELOG.md via --notes-file.
 func ReleaseUsesNotesFile(yaml string) bool {
-	return strings.Contains(yaml, "docs/releases/") && strings.Contains(yaml, "--notes-file")
+	return (strings.Contains(yaml, "docs/releases/") || strings.Contains(yaml, "CHANGELOG.md")) &&
+		strings.Contains(yaml, "--notes-file")
+}
+
+var changelogHeadingRe = regexp.MustCompile(`^#{2,3}\s+\[?v?([0-9]+\.[0-9]+\.[0-9]+)\]?(?:\([^)]*\))?(?:\s|$)`)
+
+// ExtractChangelogSection returns the markdown section for version from a
+// release-please / Keep-a-Changelog CHANGELOG.md file.
+func ExtractChangelogSection(changelog, version string) (string, bool) {
+	lines := splitLines(changelog)
+	start := -1
+	for i, line := range lines {
+		m := changelogHeadingRe.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		if start == -1 {
+			if m[1] == version {
+				start = i
+			}
+			continue
+		}
+		return strings.TrimSpace(strings.Join(lines[start:i], "\n")), true
+	}
+	if start == -1 {
+		return "", false
+	}
+	return strings.TrimSpace(strings.Join(lines[start:], "\n")), true
 }
 
 // ReleaseIsIdempotent reports the view/edit/upload path an existing tag takes.
@@ -817,6 +845,7 @@ type Sources struct {
 	NpmPublishPath      string
 	ReleaseWorkflowPath string
 	NotesDir            string
+	ChangelogPath       string
 }
 
 // DefaultSources is where the gate reads from in a checkout rooted at root.
@@ -841,6 +870,7 @@ func DefaultSources(root string) Sources {
 		NpmPublishPath:      filepath.Join(root, ".github", "workflows", "npm-publish.yml"),
 		ReleaseWorkflowPath: filepath.Join(root, ".github", "workflows", "release.yml"),
 		NotesDir:            filepath.Join(root, "docs", "releases"),
+		ChangelogPath:       filepath.Join(root, "CHANGELOG.md"),
 	}
 }
 
@@ -951,16 +981,25 @@ func Inspect(src Sources, opts Options) Result {
 
 	if identity != "" {
 		notesPath := filepath.Join(src.NotesDir, "v"+identity+".md")
-		notes, ok := readText(notesPath)
-		switch {
-		case !ok:
+		if notes, ok := readText(notesPath); ok {
+			switch {
+			case strings.TrimSpace(notes) == "":
+				errs = append(errs, "release notes are empty: "+notesPath)
+			case !strings.Contains(notes, identity):
+				errs = append(errs, fmt.Sprintf("release notes do not mention %s: %s", identity, notesPath))
+			case utf8.RuneCountInString(notes) > notesLimit:
+				errs = append(errs, fmt.Sprintf("release notes exceed %d characters: %s", notesLimit, notesPath))
+			}
+		} else if changelog, ok := readText(src.ChangelogPath); ok && src.ChangelogPath != "" {
+			section, found := ExtractChangelogSection(changelog, identity)
+			switch {
+			case !found || strings.TrimSpace(section) == "":
+				errs = append(errs, fmt.Sprintf("missing release notes: %s (and no section for %s in %s)", notesPath, identity, src.ChangelogPath))
+			case utf8.RuneCountInString(section) > notesLimit:
+				errs = append(errs, fmt.Sprintf("release notes exceed %d characters: %s", notesLimit, src.ChangelogPath))
+			}
+		} else {
 			errs = append(errs, "missing release notes: "+notesPath)
-		case strings.TrimSpace(notes) == "":
-			errs = append(errs, "release notes are empty: "+notesPath)
-		case !strings.Contains(notes, identity):
-			errs = append(errs, fmt.Sprintf("release notes do not mention %s: %s", identity, notesPath))
-		case utf8.RuneCountInString(notes) > notesLimit:
-			errs = append(errs, fmt.Sprintf("release notes exceed %d characters: %s", notesLimit, notesPath))
 		}
 	}
 

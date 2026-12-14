@@ -23,7 +23,7 @@ import (
 
 // Version must match package.json, package-lock.json, rust/Cargo.toml
 // [workspace.package], and the release tag.
-const Version = "0.2.5"
+const Version = "0.2.5" // x-release-please-version
 
 // Optional ldflags overrides when VCS metadata is stripped from the build
 // (for example, source-tarball builds without a .git directory).

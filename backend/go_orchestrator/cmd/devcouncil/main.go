@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/mcp"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/skills"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/version"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
@@ -46,11 +48,7 @@ func dispatch(args []string) int {
 		return 2
 	}
 	if args[0] == "--json" && len(args) > 1 && isVersionArg(args[1]) {
-		if _, err := console.Println(`{"ok":true,"id":"host","component":"devcouncil","version":"` + Version + `"}`); err != nil {
-			console.Errorf("version: %v\n", err)
-			return 1
-		}
-		return 0
+		return printVersionJSON()
 	}
 	run, ok := commands[args[0]]
 	if !ok {
@@ -106,14 +104,39 @@ var commands = map[string]func(args []string) int{
 	"--help":       runHelp,
 }
 
+func printVersionJSON() int {
+	payload := struct {
+		OK        bool   `json:"ok"`
+		ID        string `json:"id"`
+		Component string `json:"component"`
+		Version   string `json:"version"`
+		BuildID   string `json:"build_id"`
+	}{
+		OK:        true,
+		ID:        "host",
+		Component: "devcouncil",
+		Version:   Version,
+		BuildID:   version.BuildID(),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		console.Errorf("version: %v\n", err)
+		return 1
+	}
+	if _, err := console.Println(string(raw)); err != nil {
+		console.Errorf("version: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func runVersion(args []string) int {
 	for _, arg := range args {
 		if arg == "--json" {
-			console.Println(`{"ok":true,"id":"host","component":"devcouncil","version":"` + Version + `"}`)
-			return 0
+			return printVersionJSON()
 		}
 	}
-	console.Println("devcouncil " + Version)
+	console.Println("devcouncil " + Version + " (build " + version.BuildID() + ")")
 	return 0
 }
 

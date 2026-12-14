@@ -19,7 +19,8 @@ on:
       # include!'d by devmap-cli tests. Not a workspace member, so the member
       # check never asks for it, and a change here would not start this job.
       - "rust/testsupport/**"
-      # Every devmap crate depends on these three.
+      # Every devmap crate depends on these.
+      - "rust/dc-build-info/**"
       - "rust/dc-proc/**"
       - "rust/dc-regress/**"
       - "rust/dc-regress-store/**"
@@ -58,7 +59,8 @@ on:
       # include!'d by devmap-cli tests. Not a workspace member, so the member
       # check never asks for it, and a change here would not start this job.
       - "rust/testsupport/**"
-      # Every devmap crate depends on these three.
+      # Every devmap crate depends on these.
+      - "rust/dc-build-info/**"
       - "rust/dc-proc/**"
       - "rust/dc-regress/**"
       - "rust/dc-regress-store/**"

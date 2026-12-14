@@ -681,8 +681,9 @@ jobs:
         # fail the release loudly — never publish a partial set of platforms.
         run: go -C backend/go_orchestrator run ./cmd/dcrelease --artifacts artifacts
       - name: Publish GitHub Release notes and archives
-        # Notes come from docs/releases/vX.Y.Z.md via --notes-file. They must
-        # not travel through GITHUB_ENV (48 KB cap). cargo-dist's
+        # Notes come from docs/releases/vX.Y.Z.md when present, or the matching
+        # release-please section extracted from root CHANGELOG.md, always via
+        # --notes-file (never through GITHUB_ENV's 48 KB cap). cargo-dist's
         # `host --steps=release` has already opened the tag, so this step
         # edits the notes first. Upload is second, with --clobber: a failed
         # upload must not skip the notes edit, and a retry must not die
@@ -696,8 +697,29 @@ jobs:
           set -euo pipefail
           NOTES_FILE="docs/releases/${RELEASE_TAG}.md"
           if [[ ! -f "$NOTES_FILE" ]]; then
-            echo "ERROR: missing release notes file: $NOTES_FILE" >&2
-            exit 1
+            if [[ -f "CHANGELOG.md" ]]; then
+              ver="${RELEASE_TAG#v}"
+              extracted="${RUNNER_TEMP}/release-notes-${RELEASE_TAG}.md"
+              awk -v ver="$ver" '
+                BEGIN { found = 0 }
+                /^##(#)?[[:space:]]+\[?v?[0-9]+\.[0-9]+\.[0-9]+\]?/ {
+                  if (found) exit
+                  if ($0 ~ ("^##(#)?[[:space:]]+\\[?v?" ver "(\\][^(]*\\(|\\]?([[:space:]]|$))")) {
+                    found = 1
+                  }
+                }
+                found { print }
+              ' CHANGELOG.md > "$extracted"
+              if [[ -s "$extracted" ]]; then
+                NOTES_FILE="$extracted"
+              else
+                echo "ERROR: missing release notes file docs/releases/${RELEASE_TAG}.md and no section for ${ver} in CHANGELOG.md" >&2
+                exit 1
+              fi
+            else
+              echo "ERROR: missing release notes file: $NOTES_FILE (and no CHANGELOG.md)" >&2
+              exit 1
+            fi
           fi
           mapfile -t files < <(find artifacts -type f ! -name '*-dist-manifest.json' | sort)
           if [[ "${#files[@]}" -eq 0 ]]; then

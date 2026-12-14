@@ -71,18 +71,34 @@ pub fn wants_version(args: &[String]) -> bool {
     matches!(args, [only] if is_version_arg(only))
 }
 
-/// Builds the canonical version JSON payload with optional extra raw JSON fields.
+/// Embedded git build identifier compiled into `dc-proc` via `dc-build-info`.
+pub const BUILD_ID: &str = env!("DC_BUILD_ID");
+
+/// Builds the canonical version JSON payload with `build_id` and optional extra
+/// raw JSON fields.
 pub fn version_object(
     id: &str,
     component: &str,
     version: &str,
     extra_raw_fields: &[(&str, &str)],
 ) -> String {
+    version_object_with_build_id(id, component, version, BUILD_ID, extra_raw_fields)
+}
+
+/// Like [`version_object`], with an explicit `build_id` value.
+pub fn version_object_with_build_id(
+    id: &str,
+    component: &str,
+    version: &str,
+    build_id: &str,
+    extra_raw_fields: &[(&str, &str)],
+) -> String {
     let mut json = format!(
-        "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{}",
+        "{{\"ok\":true,\"id\":{},\"component\":{},\"version\":{},\"build_id\":{}",
         quote(id),
         quote(component),
-        quote(version)
+        quote(version),
+        quote(build_id)
     );
     for (key, raw_value) in extra_raw_fields {
         json.push(',');
@@ -157,18 +173,25 @@ mod tests {
     #[test]
     fn version_object_formats_base_and_extra_fields() {
         assert_eq!(
-            version_object("dcverify", "dc-verify", "0.2.5", &[]),
-            "{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"0.2.5\"}"
+            version_object_with_build_id("dcverify", "dc-verify", "0.2.5", "abc123def456", &[]),
+            "{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"0.2.5\",\"build_id\":\"abc123def456\"}"
         );
         assert_eq!(
-            version_object(
+            version_object_with_build_id(
                 "dcstore",
                 "dc-store",
                 "0.2.5",
+                "abc123def456-dirty",
                 &[("workbench_schema", "16")]
             ),
-            "{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.5\",\"workbench_schema\":16}"
+            "{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.5\",\"build_id\":\"abc123def456-dirty\",\"workbench_schema\":16}"
         );
+        let live = version_object("dcgrep", "dc-grep", "0.2.5", &[]);
+        assert!(
+            live.contains(&format!("\"build_id\":{}", quote(BUILD_ID))),
+            "expected live build_id in {live}"
+        );
+        assert!(!BUILD_ID.is_empty(), "BUILD_ID must not be empty");
     }
 
     #[cfg(unix)]

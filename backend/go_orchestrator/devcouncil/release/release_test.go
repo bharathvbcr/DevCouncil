@@ -728,3 +728,44 @@ func TestAMemberTheParserCannotReadFailsClosed(t *testing.T) {
 		t.Fatalf("errors: %v", errs)
 	}
 }
+
+func TestExtractChangelogSectionParsesReleasePleaseHeadings(t *testing.T) {
+	changelog := "# Changelog\n\n## [0.3.0](https://github.com/bharathvbcr/DevCouncil/compare/v0.2.5...v0.3.0) (2026-12-15)\n\n### Features\n\n* schema 35\n\n## [0.2.5] - 2026-12-14\n\nBaseline.\n"
+	sec, ok := ExtractChangelogSection(changelog, "0.3.0")
+	mustEqual(t, ok, true)
+	if !strings.Contains(sec, "schema 35") || strings.Contains(sec, "Baseline.") {
+		t.Fatalf("unexpected 0.3.0 section: %q", sec)
+	}
+	sec2, ok2 := ExtractChangelogSection(changelog, "0.2.5")
+	mustEqual(t, ok2, true)
+	if !strings.Contains(sec2, "Baseline.") {
+		t.Fatalf("unexpected 0.2.5 section: %q", sec2)
+	}
+	if _, ok3 := ExtractChangelogSection(changelog, "0.9.9"); ok3 {
+		t.Fatal("expected missing version 0.9.9 to return false")
+	}
+}
+
+func TestInspectAcceptsChangelogWhenManualDraftIsAbsent(t *testing.T) {
+	tr := defaultTree()
+	tr.notes = false
+	root := scratchTree(t, tr)
+	write(t, filepath.Join(root, "CHANGELOG.md"), "# Changelog\n\n## [0.2.0] - 2026-12-14\n\n* Automated release notes.\n")
+	mustEqual(t, Inspect(DefaultSources(root), Options{}).Errors, []string(nil))
+}
+
+func TestInspectFailsWhenNeitherDraftNorChangelogHasVersion(t *testing.T) {
+	tr := defaultTree()
+	tr.notes = false
+	root := scratchTree(t, tr)
+	write(t, filepath.Join(root, "CHANGELOG.md"), "# Changelog\n\n## [0.1.9] - 2026-12-01\n\n* Older release.\n")
+	errs := Inspect(DefaultSources(root), Options{}).Errors
+	if !anyContains(errs, "missing release notes", "CHANGELOG.md") {
+		t.Fatalf("errors: %v", errs)
+	}
+}
+
+func TestReleaseUsesNotesFileAcceptsChangelogFallback(t *testing.T) {
+	yaml := "steps:\n  - run: gh release edit \"$TAG\" --notes-file CHANGELOG.md\n"
+	mustEqual(t, ReleaseUsesNotesFile(yaml), true)
+}

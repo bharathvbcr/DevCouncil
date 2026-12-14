@@ -7,6 +7,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/release"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/version"
 )
 
 func TestVersionCommandPrintsTheProductVersion(t *testing.T) {
@@ -18,7 +21,7 @@ func TestVersionCommandPrintsTheProductVersion(t *testing.T) {
 			t.Fatalf("%s exit %d, want 0", flag, code)
 		}
 		got := strings.TrimSpace(stdout.String())
-		want := "devcouncil " + Version
+		want := "devcouncil " + Version + " (build " + version.BuildID() + ")"
 		if got != want {
 			t.Fatalf("%s stdout = %q, want %q", flag, got, want)
 		}
@@ -46,12 +49,14 @@ func TestVersionCommandJSONOutput(t *testing.T) {
 			ID        string `json:"id"`
 			Component string `json:"component"`
 			Version   string `json:"version"`
+			BuildID   string `json:"build_id"`
 		}
 		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &payload); err != nil {
 			t.Fatalf("%v returned non-JSON: %v (%s)", args, err, stdout.String())
 		}
-		if !payload.OK || payload.ID != "host" || payload.Component != "devcouncil" || payload.Version != Version {
-			t.Fatalf("%v returned unexpected payload: %+v", args, payload)
+		wantBuild := version.BuildID()
+		if !payload.OK || payload.ID != "host" || payload.Component != "devcouncil" || payload.Version != Version || payload.BuildID != wantBuild || payload.BuildID == "" {
+			t.Fatalf("%v returned unexpected payload: %+v (want build_id=%q)", args, payload, wantBuild)
 		}
 	}
 }
@@ -75,16 +80,24 @@ func TestVersionAgreesWithNpmAndRustWorkspace(t *testing.T) {
 func TestProductVersionHasReleaseNotes(t *testing.T) {
 	root := repoRoot(t)
 	notes := filepath.Join(root, "docs", "releases", "v"+Version+".md")
-	raw, err := os.ReadFile(notes)
+	if raw, err := os.ReadFile(notes); err == nil {
+		text := string(raw)
+		if strings.TrimSpace(text) == "" {
+			t.Fatalf("release notes are empty: %s", notes)
+		}
+		if !strings.Contains(text, Version) {
+			t.Fatalf("release notes do not mention %s: %s", Version, notes)
+		}
+		return
+	}
+	changelogPath := filepath.Join(root, "CHANGELOG.md")
+	raw, err := os.ReadFile(changelogPath)
 	if err != nil {
-		t.Fatalf("GitHub Release notes missing for %s: %v", Version, err)
+		t.Fatalf("GitHub Release notes missing for %s (checked %s and %s): %v", Version, notes, changelogPath, err)
 	}
-	text := string(raw)
-	if strings.TrimSpace(text) == "" {
-		t.Fatalf("release notes are empty: %s", notes)
-	}
-	if !strings.Contains(text, Version) {
-		t.Fatalf("release notes do not mention %s: %s", Version, notes)
+	section, ok := release.ExtractChangelogSection(string(raw), Version)
+	if !ok || strings.TrimSpace(section) == "" {
+		t.Fatalf("CHANGELOG.md has no section for %s: %s", Version, changelogPath)
 	}
 }
 
