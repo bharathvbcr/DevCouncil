@@ -36,6 +36,7 @@ type fakeGitHub struct {
 	writeTokenCalls  int
 	createCalls      []CheckRunRequest
 	updateCalls      []CheckRunRequest
+	updateIDs        []int64
 	reviewCalls      []PullRequestReviewRequest
 	tokenToReturn    string
 	writeTokenReturn string
@@ -86,6 +87,7 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 		return nil, f.checkErr
 	}
 	f.updateCalls = append(f.updateCalls, req)
+	f.updateIDs = append(f.updateIDs, id)
 	return &CheckRunResponse{ID: id}, nil
 }
 
@@ -102,6 +104,19 @@ func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
 	out := make([]CheckRunRequest, len(f.updateCalls))
 	copy(out, f.updateCalls)
 	return out
+}
+
+// verdictCheckRuns splits the recorded updates into verdicts and the
+// "cancelled" completions a superseded job posts on its replaced commit.
+func (f *fakeGitHub) verdictCheckRuns() (verdicts, cancelled []CheckRunRequest) {
+	for _, cr := range f.finalCheckRuns() {
+		if cr.Conclusion == "cancelled" {
+			cancelled = append(cancelled, cr)
+		} else {
+			verdicts = append(verdicts, cr)
+		}
+	}
+	return verdicts, cancelled
 }
 
 type fakeEntitlement struct {

@@ -130,7 +130,10 @@ func TestSynchronizeResetToEarlierHeadStillSupersedes(t *testing.T) {
 	if !wasCanceled {
 		t.Fatalf("reset push from %s to %s should supersede the running job", testHeadSHA3, testHeadSHA2)
 	}
-	finals := gh.finalCheckRuns()
+	finals, cancelled := gh.verdictCheckRuns()
+	if len(cancelled) != 1 || cancelled[0].HeadSHA != testHeadSHA3 {
+		t.Fatalf("expected the superseded run for %s completed as cancelled, got %+v", testHeadSHA3, cancelled)
+	}
 	if len(finals) != 1 || finals[0].HeadSHA != testHeadSHA2 {
 		t.Fatalf("expected one final check run for %s, got %+v", testHeadSHA2, finals)
 	}

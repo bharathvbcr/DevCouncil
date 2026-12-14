@@ -523,6 +523,7 @@ func (s *Server) processJob(job prGateJob) {
 		checkRunID = initialResp.ID
 	}
 	if job.isSuperseded() {
+		s.cancelSupersededCheckRun(installToken, job, checkRunID)
 		return
 	}
 
@@ -554,6 +555,7 @@ func (s *Server) processJob(job prGateJob) {
 		ent, deniedCheck = s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName)
 		if deniedCheck != nil {
 			if job.isSuperseded() {
+				s.cancelSupersededCheckRun(installToken, job, checkRunID)
 				return
 			}
 			_, _ = publishFinal(*deniedCheck)
@@ -561,6 +563,7 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 	if job.isSuperseded() {
+		s.cancelSupersededCheckRun(installToken, job, checkRunID)
 		return
 	}
 
@@ -575,6 +578,7 @@ func (s *Server) processJob(job prGateJob) {
 	if job.isSuperseded() {
 		// Superseded commit: exit cleanly without publishing a degraded
 		// failure Check Run or advancing PRStateStore.
+		s.cancelSupersededCheckRun(installToken, job, checkRunID)
 		return
 	}
 	var runReport *prgate.Report
@@ -630,6 +634,29 @@ func (s *Server) processJob(job prGateJob) {
 		return
 	}
 	s.runStage2MeteredReview(ctx, installToken, job, ent, report)
+}
+
+// cancelSupersededCheckRun completes the in_progress Check Run of a job that a
+// newer push superseded, so the replaced commit does not show a run that stays
+// "running" forever. The job context is already cancelled, so the update uses a
+// short-lived context derived from the server base context. It publishes no
+// verdict and never touches PRStateStore.
+func (s *Server) cancelSupersededCheckRun(installToken string, job prGateJob, checkRunID int64) {
+	if checkRunID <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.baseCtx, 10*time.Second)
+	defer cancel()
+	_, _ = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, CheckRunRequest{
+		Name:       CheckRunName,
+		HeadSHA:    job.event.PullRequest.Head.SHA,
+		Status:     "completed",
+		Conclusion: "cancelled",
+		Output: CheckRunOutput{
+			Title:   "DevCouncil PR Gate: superseded",
+			Summary: "A newer push to this pull request replaced this commit before verification finished. The gate runs on the new head instead.",
+		},
+	})
 }
 
 // runStage1StaticChecks runs the deterministic PR Gate. ok reports that the

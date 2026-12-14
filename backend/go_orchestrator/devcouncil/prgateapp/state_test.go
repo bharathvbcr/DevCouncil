@@ -189,8 +189,12 @@ func TestSynchronizeCancelsInFlightJobAndPreservesState(t *testing.T) {
 	}
 
 	// Verify no degraded failure Check Run was published for the superseded commit,
-	// and only the newer commit published a completed Check Run.
-	finals := gh.finalCheckRuns()
+	// and only the newer commit published a verdict. The superseded commit's
+	// in_progress run is completed as cancelled.
+	finals, cancelled := gh.verdictCheckRuns()
+	if len(cancelled) != 1 || cancelled[0].HeadSHA != testHeadSHA || cancelled[0].Status != "completed" {
+		t.Fatalf("expected the superseded run for %s completed as cancelled, got %+v", testHeadSHA, cancelled)
+	}
 	if len(finals) != 1 {
 		t.Fatalf("expected exactly 1 final check run (for latest commit), got %d: %+v", len(finals), finals)
 	}
