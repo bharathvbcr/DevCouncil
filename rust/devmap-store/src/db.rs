@@ -2923,6 +2923,9 @@ struct StoredPayload<'a> {
     /// [`payload_digest`] of the three documents above *as text*, before the
     /// extraction was compressed: the sixth part of the payload's identity.
     payload_digest: &'a [u8],
+    /// Byte length of the source text scanned for HTTP client call sites, or
+    /// `None` when source text was not available at write time.
+    route_sites_bytes: Option<i64>,
 }
 
 /// Relations the current schema creates that a reader must tolerate *absent*,
@@ -2995,6 +2998,27 @@ pub struct StoredGraphRoute {
     pub span_start: usize,
     pub span_end: usize,
     pub middleware_json: Option<String>,
+}
+
+/// One indexed HTTP client call site row (or unreadable-shape marker row when
+/// `url` is empty and `unreadable_count > 0`) read from `payload_route_sites`.
+#[derive(Debug, Clone)]
+pub struct StoredRouteSite {
+    pub path: String,
+    pub line: usize,
+    pub url: String,
+    pub verb: String,
+    pub response_var: String,
+    pub keys_json: String,
+    pub unreadable_count: usize,
+}
+
+/// Indexed HTTP client call sites and file totals for the latest generation.
+#[derive(Debug, Clone, Default)]
+pub struct StoredRouteSiteScan {
+    pub files_eligible: usize,
+    pub source_bytes_read: u64,
+    pub rows: Vec<StoredRouteSite>,
 }
 
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
@@ -3076,6 +3100,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "extraction_json",
             "payload_digest",
             "entry_wiring_json",
+            "route_sites_bytes",
         ],
     ),
     (
@@ -3247,6 +3272,19 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "span_start",
             "span_end",
             "middleware_json",
+        ],
+    ),
+    (
+        "payload_route_sites",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "line",
+            "url",
+            "verb",
+            "response_var",
+            "keys_json",
+            "unreadable_count",
         ],
     ),
     (

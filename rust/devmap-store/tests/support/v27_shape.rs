@@ -13,6 +13,13 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v35's `payload_route_sites` table, `idx_payload_nodes_name`, and
+/// `file_payloads.route_sites_bytes` column.
+#[allow(dead_code)]
+pub const REDUCE_V35_TO_V34: &str = "DROP TABLE IF EXISTS payload_route_sites;
+     DROP INDEX IF EXISTS idx_payload_nodes_name;
+     ALTER TABLE file_payloads DROP COLUMN route_sites_bytes;";
+
 /// v34's `payload_routes` table.
 #[allow(dead_code)]
 pub const REDUCE_V34_TO_V33: &str = "DROP TABLE IF EXISTS payload_routes;";

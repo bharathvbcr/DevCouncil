@@ -143,6 +143,9 @@ pub(super) struct PayloadJson {
     /// identity: the digest a v28 store stamped on a payload is the digest of
     /// the same payload at v29.
     digest: [u8; 16],
+    /// HTTP client call sites scanned from `extraction.source_code` on the
+    /// serializer thread, or `None` when `source_code` was absent.
+    route_sites: Option<devmap_extract::route_sites::ScannedRouteSites>,
 }
 
 #[cfg(feature = "parse")]
@@ -161,6 +164,7 @@ impl PayloadJson {
             extraction_json_bytes: extraction.len(),
             entry_wiring,
             digest,
+            route_sites: None,
         })
     }
 }
@@ -264,7 +268,13 @@ pub(super) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> 
         ))
     })?;
     let entry_wiring = entry_wiring_json(&durable_extraction.wiring)?;
-    PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)
+    let route_sites = extraction
+        .source_code
+        .as_deref()
+        .map(devmap_extract::route_sites::scan_source);
+    let mut payload = PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)?;
+    payload.route_sites = route_sites;
+    Ok(payload)
 }
 
 /// Runs `serialize` on `extraction`, turning a panic into the extraction's
@@ -507,6 +517,7 @@ impl Store {
             extraction_frame,
             entry_wiring_json,
             payload_digest,
+            route_sites_bytes,
         } = payload;
         if let Some(id) = tx
             .prepare_cached(
@@ -535,8 +546,8 @@ impl Store {
             "INSERT INTO file_payloads
              (file_id, content_hash, language, grammar_version, analyzer_version,
               parse_outcome_json, engine_json, extraction_json, payload_digest,
-              entry_wiring_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              entry_wiring_json, route_sites_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(params![
             file_id,
@@ -548,7 +559,8 @@ impl Store {
             engine_json,
             extraction_frame,
             payload_digest,
-            entry_wiring_json
+            entry_wiring_json,
+            route_sites_bytes
         ])?;
         Ok((tx.last_insert_rowid(), PayloadState::New))
     }
@@ -658,11 +670,41 @@ impl Store {
     /// disagrees rewrites the rows from the extraction in hand, which equals
     /// the one the payload was made from.
     #[cfg(feature = "parse")]
+    fn write_payload_route_sites(
+        tx: &Connection,
+        payload_id: i64,
+        scanned: &devmap_extract::route_sites::ScannedRouteSites,
+    ) -> Result<()> {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO payload_route_sites
+                (payload_id, ord_in_file, line, url, verb, response_var,
+                 keys_json, unreadable_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for (ord_in_file, site) in scanned.rows.iter().enumerate() {
+            let keys_json = serde_json::to_string(&site.accessed_keys)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            insert.execute(params![
+                payload_id,
+                ord_in_file as i64,
+                i64::try_from(site.line).unwrap_or(i64::MAX),
+                site.url,
+                site.verb,
+                site.response_var,
+                keys_json,
+                i64::try_from(site.unreadable_count).unwrap_or(i64::MAX),
+            ])?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "parse")]
     fn write_payload_rows(
         tx: &Connection,
         payload_id: i64,
         state: PayloadState,
         extraction: &Extraction,
+        route_sites: Option<&devmap_extract::route_sites::ScannedRouteSites>,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         if state == PayloadState::Reused {
@@ -675,9 +717,40 @@ impl Store {
             if usize::try_from(stored).ok() == Some(extraction.symbols.len())
                 && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
             {
+                if let Some(scanned) = route_sites {
+                    let stored_bytes: Option<i64> = tx
+                        .prepare_cached(
+                            "SELECT route_sites_bytes FROM file_payloads WHERE payload_id = ?1",
+                        )?
+                        .query_row(params![payload_id], |row| row.get(0))?;
+                    let stored_sites: i64 = tx
+                        .prepare_cached(
+                            "SELECT COUNT(*) FROM payload_route_sites WHERE payload_id = ?1",
+                        )?
+                        .query_row(params![payload_id], |row| row.get(0))?;
+                    let expected_bytes = i64::try_from(scanned.source_bytes).unwrap_or(i64::MAX);
+                    if stored_bytes != Some(expected_bytes)
+                        || usize::try_from(stored_sites).ok() != Some(scanned.rows.len())
+                    {
+                        tx.prepare_cached("DELETE FROM payload_route_sites WHERE payload_id = ?1")?
+                            .execute(params![payload_id])?;
+                        Self::write_payload_route_sites(tx, payload_id, scanned)?;
+                        tx.prepare_cached(
+                            "UPDATE file_payloads SET route_sites_bytes = ?2 WHERE payload_id = ?1",
+                        )?
+                        .execute(params![payload_id, expected_bytes])?;
+                    }
+                }
                 return Ok(());
             }
             Self::delete_payload_rows(tx, payload_id)?;
+            if let Some(scanned) = route_sites {
+                let expected_bytes = i64::try_from(scanned.source_bytes).unwrap_or(i64::MAX);
+                tx.prepare_cached(
+                    "UPDATE file_payloads SET route_sites_bytes = ?2 WHERE payload_id = ?1",
+                )?
+                .execute(params![payload_id, expected_bytes])?;
+            }
         }
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
         let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
@@ -807,6 +880,9 @@ impl Store {
                 })?,
                 middleware_json,
             ])?;
+        }
+        if let Some(scanned) = route_sites {
+            Self::write_payload_route_sites(tx, payload_id, scanned)?;
         }
         Ok(())
     }
@@ -1414,7 +1490,11 @@ impl Store {
                             extraction_json_bytes: _,
                             entry_wiring,
                             digest,
+                            route_sites,
                         } = documents?;
+                        let route_sites_bytes = route_sites
+                            .as_ref()
+                            .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
                         let file_id =
                             Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
                         // The identity this payload was produced with, so a stored
@@ -1437,6 +1517,7 @@ impl Store {
                                     extraction_frame: &extraction_frame,
                                     entry_wiring_json: &entry_wiring,
                                     payload_digest: &digest,
+                                    route_sites_bytes,
                                 },
                             )?
                         };
@@ -1447,6 +1528,7 @@ impl Store {
                             payload_id,
                             payload_state,
                             extraction,
+                            route_sites.as_ref(),
                             &mut spent,
                         )?;
                         // This file's membership as a delta: nothing when its open

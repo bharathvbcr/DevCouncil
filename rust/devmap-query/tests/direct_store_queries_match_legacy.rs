@@ -375,3 +375,147 @@ fn direct_store_queries_respect_cancellation() {
         .expect_err("cancelled shape_check must error");
     assert!(err.is::<devmap_query::QueryCancelled>());
 }
+
+#[test]
+fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v34() {
+    let dir = scratch_dir("route-sites-v35");
+    let root = dir.join("repo");
+    std::fs::create_dir_all(root.join("api")).unwrap();
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+
+    let files: &[(&str, &str)] = &[
+        (
+            "api/server.js",
+            "function getUser(req, res) {\n\
+                 res.json({ id: 1, name: 'alice' });\n\
+             }\n\
+             app.get('/api/users/:id', getUser);\n",
+        ),
+        (
+            "web/users.ts",
+            "export async function loadUser(userId: string, dynamicUrl: string) {\n\
+                 const res = await fetch(`/api/users/${userId}`);\n\
+                 const data = await res.json();\n\
+                 await fetch(dynamicUrl);\n\
+                 return [data.id, data.missingKey];\n\
+             }\n",
+        ),
+        ("lib/noise.ts", "export const answer = 42;\n"),
+    ];
+
+    let mut extractions = Vec::new();
+    for (rel, content) in files {
+        std::fs::write(root.join(rel), content).unwrap();
+        extractions.push(extract_file(rel, content));
+    }
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = analyze(&extractions, &resolution);
+
+    let db_path = dir.join("devmap.sqlite");
+    let store = Store::open(&db_path).unwrap();
+    store
+        .save_generation_with_metadata(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            "deadbeef",
+        )
+        .unwrap();
+
+    let core_graph = graph_core_for_store(&store).unwrap();
+    let budget = ScanBudget::default();
+
+    let legacy_routes = route_map(&root, &core_graph, &budget);
+    let direct_routes = route_map_from_store(&root, &store, &budget, None).unwrap();
+    assert_eq!(direct_routes, legacy_routes, "v35 routes must match legacy");
+
+    let legacy_shape = shape_check(&root, &core_graph, &budget, None);
+    let direct_shape = shape_check_from_store(&root, &store, &budget, None).unwrap();
+    assert_eq!(
+        direct_shape, legacy_shape,
+        "v35 shape-check must match legacy"
+    );
+
+    // Verify template literal consumer and unreadable dynamic fetch were indexed.
+    assert_eq!(direct_routes["scan"]["sites_found"], 1);
+    assert_eq!(direct_routes["scan"]["sites_unreadable_shape"], 1);
+    assert_eq!(
+        direct_routes["routes"][0]["consumers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Remove non-handler files from disk: v35 route_map_from_store and
+    // shape_check_from_store must still return the exact same output using
+    // indexed `payload_route_sites` without reading client files from disk.
+    std::fs::remove_file(root.join("web/users.ts")).unwrap();
+    std::fs::remove_file(root.join("lib/noise.ts")).unwrap();
+
+    let no_disk_routes = route_map_from_store(&root, &store, &budget, None).unwrap();
+    assert_eq!(
+        no_disk_routes, legacy_routes,
+        "v35 routes must serve indexed sites without reading non-handler files from disk"
+    );
+    let no_disk_shape = shape_check_from_store(&root, &store, &budget, None).unwrap();
+    assert_eq!(
+        no_disk_shape, legacy_shape,
+        "v35 shape-check must serve indexed sites without reading non-handler files from disk"
+    );
+
+    // Restore files on disk and simulate a migrated v34->v35 store whose
+    // payloads have `route_sites_bytes = NULL` and no `payload_route_sites` rows.
+    for (rel, content) in files {
+        std::fs::write(root.join(rel), content).unwrap();
+    }
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DELETE FROM payload_route_sites;
+             UPDATE file_payloads SET route_sites_bytes = NULL;",
+        )
+        .unwrap();
+    }
+    let migrated_store = Store::open_read_only(&db_path).unwrap();
+    let migrated_routes = route_map_from_store(&root, &migrated_store, &budget, None).unwrap();
+    assert_eq!(
+        migrated_routes, legacy_routes,
+        "migrated v34->v35 store must fall back cleanly to scan_sites_for_files"
+    );
+    drop(migrated_store);
+
+    // Simulate a true v34 store migrated to v35 on open (pre-v35 payloads lack
+    // `payload_route_sites` rows and have `route_sites_bytes = NULL`).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE payload_route_sites;
+             DROP INDEX idx_payload_nodes_name;
+             ALTER TABLE file_payloads DROP COLUMN route_sites_bytes;
+             PRAGMA user_version = 34;",
+        )
+        .unwrap();
+    }
+    let v34_migrated_store = Store::open(&db_path).unwrap();
+    let v34_routes = route_map_from_store(&root, &v34_migrated_store, &budget, None).unwrap();
+    assert_eq!(
+        v34_routes, legacy_routes,
+        "legacy v34 store migrated to v35 must fall back cleanly to scan_sites_for_files"
+    );
+    let v34_shape = shape_check_from_store(&root, &v34_migrated_store, &budget, None).unwrap();
+    assert_eq!(
+        v34_shape, legacy_shape,
+        "legacy v34 store migrated to v35 shape-check must match legacy"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
