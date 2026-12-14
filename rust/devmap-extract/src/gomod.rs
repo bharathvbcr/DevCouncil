@@ -1045,7 +1045,8 @@ fn visit_python_manifest(root: &Path, rel_str: &str, found: &std::sync::Mutex<Fo
 /// One walk for every manifest kind, so a build pays for the tree once: this
 /// is already the second walk of it on the build path.
 pub fn collect_project_manifests(root: &Path) -> anyhow::Result<ProjectManifests> {
-    collect_project_manifests_with(root, None)
+    let policy = crate::PathPolicy::for_root(root);
+    collect_project_manifests_with(root, policy, None)
 }
 
 /// [`collect_project_manifests`] that stops between directory entries when
@@ -1054,11 +1055,23 @@ pub fn collect_project_manifests_cancellable(
     root: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<ProjectManifests> {
-    collect_project_manifests_with(root, Some(cancel))
+    let policy = crate::PathPolicy::for_root(root);
+    collect_project_manifests_with(root, policy, Some(cancel))
+}
+
+/// [`collect_project_manifests`] reusing a prebuilt [`crate::PathPolicy`], so
+/// callers that already scanned `git ls-files` for source discovery can share
+/// one policy instance.
+pub fn collect_project_manifests_with_policy(
+    root: &Path,
+    policy: &crate::PathPolicy,
+) -> anyhow::Result<ProjectManifests> {
+    collect_project_manifests_with(root, policy.clone(), None)
 }
 
 fn collect_project_manifests_with(
     root: &Path,
+    policy: crate::PathPolicy,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<ProjectManifests> {
     let walk_root = root.to_path_buf();
@@ -1067,12 +1080,22 @@ fn collect_project_manifests_with(
         String,
     >::new()));
     let marker_error_writer = std::sync::Arc::clone(&marker_errors);
-    // The same rule sources as discovery, from the same owner: a manifest the
-    // cold walk skips must not be read by this one, or a `.ignore`d `go.mod`
-    // would map modules for sources the graph never holds.
+    // The same rule sources and `PathPolicy` as discovery (`walk_candidates`),
+    // from the same owner: a manifest under an ignored or policy-excluded
+    // directory must not be read by this walk, or a `.ignore`d or `testdata/`
+    // manifest would leak packages for sources the graph never holds.
     let walker = crate::walk_builder_with_filter(root, None, move |entry| {
         if entry.path() == walk_root || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
             return true;
+        }
+        if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+            if let Some(rel_str) = relative.to_str() {
+                if let Ok(rel_key) = crate::repo_relative_key(rel_str) {
+                    if policy.evaluate_dir(&rel_key).is_some() {
+                        return false;
+                    }
+                }
+            }
         }
         match crate::is_cache_directory(entry.path()) {
             Ok(tagged) => !tagged,

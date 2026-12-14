@@ -563,14 +563,14 @@ fn a_dangling_or_looping_manifest_link_is_refused_not_passed_over() {
         );
     }
 
-    // A `go.mod` that dangles, in a directory discovery does not walk.
+    // A `go.mod` that dangles, in a directory the manifest walk visits.
     let root = scratch("gomod-dangling");
-    fs::create_dir_all(root.join("build")).unwrap();
-    std::os::unix::fs::symlink(root.join("build/nowhere"), root.join("build/go.mod")).unwrap();
+    fs::create_dir_all(root.join("svc")).unwrap();
+    std::os::unix::fs::symlink(root.join("svc/nowhere"), root.join("svc/go.mod")).unwrap();
     let manifests = devmap_extract::collect_project_manifests(&root).unwrap();
     assert_eq!(
         refused_paths(&manifests),
-        vec!["build/go.mod"],
+        vec!["svc/go.mod"],
         "{manifests:?}"
     );
 }
@@ -584,12 +584,12 @@ fn a_manifest_that_is_not_utf8_is_refused_with_the_decode_error() {
         b"{ \"compilerOptions\": { \"baseUrl\": \"caf\xe9\" } }",
     )
     .unwrap();
-    fs::create_dir_all(root.join("dist")).unwrap();
-    fs::write(root.join("dist/go.mod"), b"module example.com/caf\xe9\n").unwrap();
+    fs::create_dir_all(root.join("app")).unwrap();
+    fs::write(root.join("app/go.mod"), b"module example.com/caf\xe9\n").unwrap();
     let manifests = devmap_extract::collect_project_manifests(&root).unwrap();
     assert_eq!(
         refused_paths(&manifests),
-        vec!["dist/go.mod", "node_modules/@acme/base/tsconfig.json"],
+        vec!["app/go.mod", "node_modules/@acme/base/tsconfig.json"],
         "sorted by path, both named: {manifests:?}"
     );
     for (_, reason) in &manifests.refusals {
@@ -663,12 +663,12 @@ fn fifo_manifest_child() {
     }
     // A link to a FIFO survives both of the walk's own filters — its entry is
     // a symlink — and so is the shape that reaches `read_manifest` itself.
-    fs::create_dir_all(root.join("build")).unwrap();
-    std::os::unix::fs::symlink(root.join("svc/go.mod"), root.join("build/go.mod")).unwrap();
+    fs::create_dir_all(root.join("linked")).unwrap();
+    std::os::unix::fs::symlink(root.join("svc/go.mod"), root.join("linked/go.mod")).unwrap();
     let manifests = devmap_extract::collect_project_manifests(&root).unwrap();
     assert!(manifests.go_modules.is_empty() && manifests.ts_projects.is_empty());
     assert!(
-        manifests.examined.contains("build/go.mod"),
+        manifests.examined.contains("linked/go.mod"),
         "fixture assumption: the linked FIFO reached the read decision — {manifests:?}"
     );
     // Not a source and not a hole — discovery steps over a FIFO without a
