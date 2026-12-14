@@ -22,10 +22,10 @@ grants:
 		t.Fatalf("ParseConfig: %v", err)
 	}
 	want := map[string]string{
-		"harness.posture":          "strict",
-		"policy.file.mode":         "advisory",
+		"harness.posture":           "strict",
+		"policy.file.mode":          "advisory",
 		"policy.hard_rules.enabled": "true",
-		"grants.agent.max_ttl":     "10m",
+		"grants.agent.max_ttl":      "10m",
 	}
 	for k, w := range want {
 		if got := vals[k]; got != w {

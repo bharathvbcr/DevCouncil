@@ -52,7 +52,7 @@ type PolicySettings interface {
 type Gate struct {
 	Settings PolicySettings
 	Ledger   *grants.Ledger
-	Root   string
+	Root     string
 	// Subsystems may be nil; the policy layer reports that as a degradation.
 	Subsystems policy.SubsystemMap
 	// GlobalAllowedCommands supplement every task's own command allowlist.
