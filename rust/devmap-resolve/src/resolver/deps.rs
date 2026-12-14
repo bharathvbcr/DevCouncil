@@ -352,6 +352,7 @@ pub(super) enum TableId {
     PhpTypeMembers = 143,
     TypeFields = 144,
     Contracts = 145,
+    CSharpNamespaceFiles = 146,
 }
 
 #[inline]

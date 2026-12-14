@@ -361,6 +361,17 @@ impl Resolver {
             }
         }
 
+        if lang == "powershell" {
+            if let Some(rule) = crate::importpath::rule_for(lang) {
+                if let Some(found) = self.resolve_powershell_import_path(&dir, rule, clean_spec) {
+                    return Some(found);
+                }
+                if crate::importpath::is_relative_specifier(clean_spec) {
+                    return None;
+                }
+            }
+        }
+
         // W0.3 move 2: the thirteen languages whose import extraction landed
         // with this rung. Table-driven rather than thirteen more blocks above,
         // because they differ only in separator, extensions and build roots —
@@ -560,5 +571,89 @@ impl Resolver {
             }
         }
         out
+    }
+
+    /// Targeted PowerShell import resolver for dot-sources and `Import-Module`.
+    ///
+    /// Probes:
+    /// 1. The importing file's own directory (`<base><ext>` and module-directory
+    ///    entry files `<base>/<Name>.psm1`, `<base>/<Name>.psd1`).
+    /// 2. For relative specifiers (`./`, `../`, `.\`, `..\`), stops immediately
+    ///    so a missing relative path never falls back to ancestor directories,
+    ///    repository roots, or unique-basename matching.
+    /// 3. Ancestor directories of the importing file (nearest parent first) for
+    ///    non-relative dot-sources and module imports.
+    /// 4. Conventional PowerShell script/module roots (`rule.roots`) for both
+    ///    direct files and module-directory entry files.
+    fn resolve_powershell_import_path(
+        &self,
+        dir: &str,
+        rule: &crate::importpath::ImportPathRule,
+        spec: &str,
+    ) -> Option<String> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return None;
+        }
+        let probe_base = |base: &str| -> Option<String> {
+            if base.is_empty() {
+                return None;
+            }
+            for ext in rule.extensions {
+                let candidate = format!("{base}{ext}");
+                if self.file_symbols.contains_key(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            let leaf = base.rsplit('/').next().unwrap_or(base);
+            let has_ps_ext = leaf.rsplit_once('.').is_some_and(|(_, ext)| {
+                ext.eq_ignore_ascii_case("ps1")
+                    || ext.eq_ignore_ascii_case("psm1")
+                    || ext.eq_ignore_ascii_case("psd1")
+            });
+            if !leaf.is_empty() && !has_ps_ext {
+                for entry_ext in [".psm1", ".psd1"] {
+                    let candidate = format!("{base}/{leaf}{entry_ext}");
+                    if self.file_symbols.contains_key(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+            None
+        };
+
+        // 1. Importing file's own directory first.
+        if let Some(base) = Self::normalize_rel(dir, spec) {
+            if let Some(found) = probe_base(&base) {
+                return Some(found);
+            }
+        }
+        if crate::importpath::is_relative_specifier(spec) {
+            return None;
+        }
+
+        // 2. Ancestor directories of the importing file (nearest parent first).
+        let mut ancestor = dir;
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            if let Some(base) = Self::normalize_rel(parent, spec) {
+                if let Some(found) = probe_base(&base) {
+                    return Some(found);
+                }
+            }
+            ancestor = parent;
+        }
+
+        // 3. Conventional PowerShell script/module roots.
+        for root in rule.roots {
+            if let Some(base) = Self::normalize_rel(root, spec) {
+                if let Some(found) = probe_base(&base) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 }
