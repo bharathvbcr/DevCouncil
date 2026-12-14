@@ -63,7 +63,8 @@ fn kept_literal_value(secret: bool, value: &str) -> Cow<'_, str> {
 
 /// Replaces the credential values an extraction carries.
 ///
-/// Every literal passes through [`literal_value_for`]. The references made
+/// Every literal, and every HTTP client call's URL, passes through
+/// [`literal_value_for`]. The references made
 /// from string text — a selector string, an identifier-shaped literal read as
 /// a runtime entry name — have the literal as their `name`, so they follow
 /// it: dropped from a secret file, and dropped elsewhere when the name carries
@@ -78,6 +79,15 @@ pub fn withhold_secret_values(extraction: &mut Extraction) {
         if kept != literal.value.as_str() {
             let kept = kept.into_owned();
             literal.value = kept;
+        }
+    }
+    // An HTTP client call's URL is a string literal the file writes, and can
+    // carry a credential (`?password=`, `user:pass@host`).
+    for site in &mut extraction.http_client_calls {
+        let kept = kept_literal_value(secret, &site.url);
+        if kept != site.url.as_str() {
+            let kept = kept.into_owned();
+            site.url = kept;
         }
     }
     extraction.references.retain(|reference| {
@@ -103,7 +113,8 @@ pub fn withhold_secret_values(extraction: &mut Extraction) {
 /// For the store's own scrub of payload rows written before values were
 /// withheld. Those rows may come from an older payload schema this build
 /// cannot deserialize into an [`Extraction`], so the same three rules are
-/// applied to the JSON itself — a test holds the two forms to one output.
+/// applied to the JSON itself (with HTTP client call URLs withheld like
+/// literals) — a test holds the two forms to one output.
 /// Returns whether anything changed. A file that is not a secret path is left
 /// untouched: its literals' credential shapes are redacted when the file is
 /// next extracted, and at query time until then.
@@ -117,6 +128,19 @@ pub fn withhold_secret_values_json(path: &str, payload: &mut serde_json::Value) 
             if let Some(value) = literal.get_mut("value") {
                 if value.as_str() != Some(WITHHELD_LITERAL_VALUE) {
                     *value = serde_json::Value::from(WITHHELD_LITERAL_VALUE);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(sites) = payload
+        .get_mut("http_client_calls")
+        .and_then(|v| v.as_array_mut())
+    {
+        for site in sites {
+            if let Some(url) = site.get_mut("url") {
+                if url.as_str() != Some(WITHHELD_LITERAL_VALUE) {
+                    *url = serde_json::Value::from(WITHHELD_LITERAL_VALUE);
                     changed = true;
                 }
             }
@@ -276,7 +300,13 @@ def slack():
         withhold_secret_values(&mut raw);
         let structured = serde_json::to_value(&raw).unwrap();
         let empty = serde_json::Value::Array(Vec::new());
-        for field in ["literals", "symbols", "references", "module_docstring"] {
+        for field in [
+            "literals",
+            "symbols",
+            "references",
+            "module_docstring",
+            "http_client_calls",
+        ] {
             assert_eq!(
                 json.get(field).unwrap_or(&empty),
                 structured.get(field).unwrap_or(&empty),
@@ -287,5 +317,64 @@ def slack():
 
         let mut ordinary = serde_json::to_value(crate::extract_file("src/db.py", SOURCE)).unwrap();
         assert!(!withhold_secret_values_json("src/db.py", &mut ordinary));
+    }
+
+    /// Obviously fake credentials planted in HTTP client URLs: a query value
+    /// and a URL userinfo password. It avoids the words `dc-redact` reads as a
+    /// placeholder, so a credential shape in an ordinary file is redacted.
+    const URL_SENTINEL: &str = "SENTINEL-0nly-n0t-a-real-pw-0000";
+    const URL_SOURCE: &str = r#"export async function load() {
+  await fetch('/api/items?password=SENTINEL-0nly-n0t-a-real-pw-0000');
+  await fetch('https://svc:SENTINEL-0nly-n0t-a-real-pw-0000@example.invalid/api/items');
+}
+"#;
+
+    /// An HTTP client call's URL is a value the file writes: a secret file's
+    /// is withheld, and a credential shape in any file's is redacted, in the
+    /// extraction, its durable copy and the store's JSON scrub alike.
+    #[test]
+    fn http_client_call_urls_are_withheld_like_literals() {
+        let secret = crate::extract_file("secrets/client.ts", URL_SOURCE);
+        assert!(
+            !secret.http_client_calls.is_empty(),
+            "the call sites are still indexed"
+        );
+        for site in &secret.http_client_calls {
+            assert_eq!(site.url, WITHHELD_LITERAL_VALUE);
+        }
+        let mut durable = secret.for_durable_store();
+        durable.source_code = None;
+        let stored = serde_json::to_string(&durable).unwrap();
+        assert!(!stored.contains(URL_SENTINEL), "{stored}");
+
+        let mut raw = crate::extract_file("src/client.ts", URL_SOURCE);
+        assert!(raw
+            .http_client_calls
+            .iter()
+            .any(|site| site.url.contains("/api/items?password=")));
+        raw.file_path = "secrets/client.ts".to_string();
+        raw.source_code = None;
+        let mut json = serde_json::to_value(&raw).unwrap();
+        assert!(withhold_secret_values_json(&raw.file_path, &mut json));
+        withhold_secret_values(&mut raw);
+        assert_eq!(
+            json.get("http_client_calls"),
+            serde_json::to_value(&raw).unwrap().get("http_client_calls")
+        );
+        assert!(!json.to_string().contains(URL_SENTINEL), "{json}");
+
+        let ordinary = crate::extract_file("src/client.ts", URL_SOURCE);
+        let mut durable = ordinary.for_durable_store();
+        durable.source_code = None;
+        let stored = serde_json::to_string(&durable.http_client_calls).unwrap();
+        assert!(!stored.contains(URL_SENTINEL), "{stored}");
+        assert!(
+            ordinary
+                .http_client_calls
+                .iter()
+                .any(|site| site.url.starts_with("/api/items")),
+            "the route path is kept: {:?}",
+            ordinary.http_client_calls
+        );
     }
 }
