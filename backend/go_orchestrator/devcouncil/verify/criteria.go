@@ -344,8 +344,11 @@ func hasAutomatedCriteria(claimed []string, linked store.LinkedRequirements) boo
 }
 
 // judgeMappedTargets verifies that every mapped test target in criterion has a
-// passing entry in the validated, subject-bound test attestation.
-func judgeMappedTargets(criterion dc.AcceptanceCriterion, ev criterionAttestationEvidence) []string {
+// passing entry in the validated, subject-bound test attestation. With
+// requireRunner, an entry captured from this run's own commands counts only
+// when the command that produced it is made entirely of test-runner stages,
+// so a command that merely names or prints a target cannot prove a test ran.
+func judgeMappedTargets(criterion dc.AcceptanceCriterion, ev criterionAttestationEvidence, requireRunner bool) []string {
 	if ev.AttestationErr != nil {
 		return []string{"test attestation could not be read: " + ev.AttestationErr.Error()}
 	}
@@ -375,6 +378,11 @@ func judgeMappedTargets(criterion dc.AcceptanceCriterion, ev criterionAttestatio
 		if entry.Status != TestTargetPassed {
 			reasons = append(reasons, fmt.Sprintf("mapped test target %s did not pass (status=%s, exit_code=%d)",
 				target, entry.Status, entry.ExitCode))
+			continue
+		}
+		if requireRunner && !ev.External && !isPureTestRunnerCommand(entry.Command) {
+			reasons = append(reasons, fmt.Sprintf("mapped test target %s was not attested by a test-runner command (command: %q)",
+				target, entry.Command))
 		}
 	}
 	return reasons
@@ -510,7 +518,7 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 				}
 				continue
 			}
-			reasons := judgeMappedTargets(found.criterion, attEv)
+			reasons := judgeMappedTargets(found.criterion, attEv, executor == executorTestCommands)
 			if len(reasons) == 0 {
 				res.mappedDischarged++
 			} else {

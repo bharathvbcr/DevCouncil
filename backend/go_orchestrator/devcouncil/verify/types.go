@@ -269,6 +269,12 @@ type Input struct {
 	// SubjectHash is WorkingTreeSubject for the content under verification,
 	// used to bind captured or supplied test attestations.
 	SubjectHash string
+	// SubjectRecheck names the content again after the verification commands
+	// ran. When set, an attestation captured from those commands proves mapped
+	// test targets only if SubjectHash was named and is unchanged: a command
+	// that rewrites tracked files would otherwise have its tests credited to
+	// content they never saw. Nil skips the recheck.
+	SubjectRecheck func() (string, error)
 	// HeadSHA is the current HEAD commit SHA when available, recorded in
 	// captured test attestations.
 	HeadSHA string

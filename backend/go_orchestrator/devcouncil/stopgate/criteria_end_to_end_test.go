@@ -91,7 +91,10 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 		// Unmapped unit_test blocks in enforce mode instead of silently passing via commandsPassed.
 		{"unit_test_unmapped", "unit_test", false, nil, "blocked", "acceptance_criteria_unproven", "coarse"},
 		// Mapped unit_test discharges via the attested target and sets mapped_attestation mode.
-		{"unit_test_mapped", "unit_test", false, []string{"true"}, "verified", "", "mapped_attestation"},
+		{"unit_test_mapped", "unit_test", true, []string{"go test ./..."}, "verified", "", "mapped_attestation"},
+		// A mapped target attested only by a command that is not a test
+		// runner (`true`) does not discharge a unit_test criterion.
+		{"unit_test_mapped_non_runner", "unit_test", false, []string{"true"}, "blocked", "acceptance_criteria_unproven", "coarse"},
 		// A passing expected test is not a review: with none recorded, an
 		// llm_review criterion blocks.
 		{"llm_review", "llm_review", false, nil, "blocked", "llm_review_unproven", "coarse"},
