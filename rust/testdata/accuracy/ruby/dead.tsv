@@ -1,0 +1,8 @@
+# Dead-code truth for Ruby accuracy fixture.
+# verdict	symbol_id	why
+truly_dead	lib/math_util.rb::MathUtil.unused_rb_helper	private helper, uncalled
+truly_dead	lib/data_store.rb::DataStore.dead_cleanup	private method, uncalled
+exempt	lib/app_service.rb::AppService	public class
+exempt	lib/app_service.rb::AppService.load_item	public method
+exempt	lib/other_store.rb::OtherStore	public class
+exempt	lib/other_store.rb::OtherStore.fetch	public method
