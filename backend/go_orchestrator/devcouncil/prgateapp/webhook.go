@@ -9,7 +9,9 @@
 //     delivery ID on transient failure so GitHub redeliveries can retry.
 //   - DeliveryCache is held in-memory per replica (single-replica deployment;
 //     restarts clear recent delivery IDs, which is safe because Check Runs are
-//     idempotent per commit SHA).
+//     idempotent per commit SHA). File-backed PRIndex snapshots likewise target
+//     single-replica deployments while exposing prdedup.IndexStore for future
+//     shared backends.
 //   - Webhook deliveries return `202 Accepted` immediately and execute on a
 //     bounded worker pool with per-installation/repo rate limiting so long
 //     analyses never hit GitHub's 10-second webhook delivery timeout.
@@ -56,10 +58,35 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// GitCommitRef identifies a commit SHA, optional branch ref, and its repository.
 type GitCommitRef struct {
+	Ref  string          `json:"ref,omitempty"`
 	SHA  string          `json:"sha"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
+// consumed by the PR Gate GitHub App for merge queue gating.
+type MergeGroupEvent struct {
+	Action       string          `json:"action"`
+	MergeGroup   MergeGroupBody  `json:"merge_group"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// MergeGroupBody carries the merge queue candidate ref and base/head SHAs.
+type MergeGroupBody struct {
+	HeadSHA    string            `json:"head_sha"`
+	HeadRef    string            `json:"head_ref"`
+	BaseSHA    string            `json:"base_sha"`
+	BaseRef    string            `json:"base_ref"`
+	HeadCommit *MergeGroupCommit `json:"head_commit,omitempty"`
+}
+
+// MergeGroupCommit holds minimal head commit metadata from a merge_group event.
+type MergeGroupCommit struct {
+	ID      string `json:"id,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // RepositoryBody identifies the target repository and its visibility.

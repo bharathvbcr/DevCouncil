@@ -25,6 +25,8 @@ const (
 	DefaultGitHubAPIBase = "https://api.github.com"
 	// CheckRunName is the GitHub Checks API check name posted by this App.
 	CheckRunName = "devcouncil/pr-gate"
+	// MergeQueueCheckRunName is the GitHub Checks API check name posted on merge_group events.
+	MergeQueueCheckRunName = "devcouncil/merge-queue-gate"
 	// MaxCheckRunAnnotations matches GitHub's per-request Checks API ceiling.
 	MaxCheckRunAnnotations = 50
 	// MaxCheckRunSummaryBytes stays safely below GitHub's 65,535-byte summary cap.
@@ -64,12 +66,24 @@ type CheckRunResponse struct {
 	HTMLURL string `json:"html_url,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange and Checks API publishing
-// so unit tests can inject a mock or `httptest` server.
+// OpenPullRequest holds minimal read-only metadata for bounded cold-start
+// PRIndex backfill via `GET /repos/{owner}/{repo}/pulls?state=open`.
+type OpenPullRequest struct {
+	Number  int    `json:"number"`
+	State   string `json:"state"`
+	BaseRef string `json:"base_ref"`
+	BaseSHA string `json:"base_sha"`
+	HeadSHA string `json:"head_sha"`
+}
+
+// GitHubClient abstracts GitHub App token exchange, read-only open-PR listing,
+// and Checks API publishing so unit tests can inject a mock or `httptest` server.
+// By design, this interface contains NO merge, close, or branch-deletion methods.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
+	ListOpenPullRequests(ctx context.Context, token, owner, repo string, limit int) ([]OpenPullRequest, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -171,8 +185,9 @@ func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installa
 	}
 	reqBody := map[string]any{
 		"permissions": map[string]string{
-			"contents": "read",
-			"checks":   "write",
+			"contents":      "read",
+			"checks":        "write",
+			"pull_requests": "read",
 		},
 	}
 	if strings.TrimSpace(repoName) != "" {
@@ -272,4 +287,74 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 		return nil, fmt.Errorf("decode check run response: %w", err)
 	}
 	return &out, nil
+}
+
+// ListOpenPullRequests fetches up to `limit` (clamped to [1, 100]) open pull
+// requests for bounded cold-start PRIndex backfill. Strictly read-only.
+func (c *HTTPGitHubClient) ListOpenPullRequests(ctx context.Context, token, owner, repo string, limit int) ([]OpenPullRequest, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), limit)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("list open pull requests: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read open pull requests response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github list open pull requests failed (HTTP %d)", resp.StatusCode)
+	}
+
+	var raw []struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+		Base   struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"base"`
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("decode open pull requests response: %w", err)
+	}
+	out := make([]OpenPullRequest, 0, len(raw))
+	for _, item := range raw {
+		if item.Number <= 0 {
+			continue
+		}
+		out = append(out, OpenPullRequest{
+			Number:  item.Number,
+			State:   item.State,
+			BaseRef: item.Base.Ref,
+			BaseSHA: item.Base.SHA,
+			HeadSHA: item.Head.SHA,
+		})
+	}
+	return out, nil
 }

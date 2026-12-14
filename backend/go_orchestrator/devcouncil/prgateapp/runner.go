@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prdedup"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
@@ -41,16 +42,44 @@ type RunRequest struct {
 	Repo         string
 	CloneURL     string
 	InstallToken string
+	BaseRef      string
 	BaseSHA      string
 	HeadSHA      string
 	PullNumber   int
 	Private      bool
 }
 
+// MergeGroupRunRequest carries the validated merge_group parameters handed to a
+// MergeGroupRunner.
+type MergeGroupRunRequest struct {
+	Owner        string
+	Repo         string
+	CloneURL     string
+	InstallToken string
+	BaseRef      string
+	BaseSHA      string
+	HeadRef      string
+	HeadSHA      string
+	Private      bool
+}
+
+// MergeGroupRunResult holds the textual merge-tree conflict simulation and the
+// qualified PR Gate / DevMap blast report for a merge_group candidate.
+type MergeGroupRunResult struct {
+	MergeTree prdedup.MergeTreeResult
+	Report    prgate.Report
+}
+
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
 // parsed `devcouncil.pr_gate/v1` report.
 type Runner interface {
 	Run(ctx context.Context, req RunRequest) (prgate.Report, error)
+}
+
+// MergeGroupRunner executes `git merge-tree --write-tree --no-messages` and
+// DevMap blast analysis against a GitHub `merge_group` candidate.
+type MergeGroupRunner interface {
+	RunMergeGroup(ctx context.Context, req MergeGroupRunRequest) (MergeGroupRunResult, error)
 }
 
 // CLIRunner shallow-clones the PR head and base commits into an ephemeral
@@ -72,40 +101,109 @@ type CLIRunner struct {
 // in bounded exponential steps until `git merge-base` succeeds — with hooks,
 // fsmonitor, global/system gitconfig, and file:// protocol disabled, strict
 // allowlisted subprocess environment, and credentials deleted immediately after
-// the fetch loop before `git checkout` or `devcouncil pr-gate` runs.
+// the fetch loop before `git checkout`, `git patch-id`, or `devcouncil pr-gate` runs.
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
-	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
-		return prgate.Report{}, errors.New("invalid base or head commit SHA")
-	}
-	if strings.TrimSpace(r.DevCouncilBin) == "" {
-		return prgate.Report{}, errors.New("devcouncil binary path is not configured")
-	}
-	if strings.TrimSpace(req.CloneURL) == "" {
-		return prgate.Report{}, errors.New("repository clone URL is empty")
-	}
-	if !strings.HasPrefix(req.CloneURL, "https://") && !isLoopbackHTTP(req.CloneURL) {
-		return prgate.Report{}, errors.New("refusing non-HTTPS repository clone URL")
-	}
-
-	timeout := r.Timeout
-	if timeout <= 0 {
-		timeout = 5 * time.Minute
-	}
+	timeout := r.effectiveTimeout()
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	ephem, cleanup, err := r.prepareEphemeralCheckout(runCtx, req.CloneURL, req.InstallToken, req.BaseSHA, req.HeadSHA)
+	if err != nil {
+		return prgate.Report{}, err
+	}
+	defer cleanup()
+
+	report, err := r.runPRGateCLI(runCtx, ephem, req.BaseSHA, req.HeadSHA, timeout)
+	if err != nil {
+		return prgate.Report{}, err
+	}
+	if pid, pidErr := prdedup.ComputeCanonicalPatchID(runCtx, ephem.repoDir, ephem.mergeBase, req.HeadSHA); pidErr == nil {
+		report.PatchID = pid.PatchID
+		report.EmptyDiff = pid.Empty
+	}
+	return report, nil
+}
+
+// RunMergeGroup runs `git merge-tree --write-tree --no-messages` conflict
+// simulation and `devcouncil pr-gate` (for DevMap blast qualification & symbol
+// hashes) in an ephemeral checkout with credentials purged immediately after fetch.
+func (r *CLIRunner) RunMergeGroup(ctx context.Context, req MergeGroupRunRequest) (MergeGroupRunResult, error) {
+	timeout := r.effectiveTimeout()
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	ephem, cleanup, err := r.prepareEphemeralCheckout(runCtx, req.CloneURL, req.InstallToken, req.BaseSHA, req.HeadSHA)
+	if err != nil {
+		return MergeGroupRunResult{}, err
+	}
+	defer cleanup()
+
+	mtRes, err := prdedup.SimulateMergeConflicts(runCtx, ephem.repoDir, req.BaseSHA, req.HeadSHA)
+	if err != nil {
+		return MergeGroupRunResult{}, fmt.Errorf("simulate merge conflicts: %w", err)
+	}
+
+	report, err := r.runPRGateCLI(runCtx, ephem, req.BaseSHA, req.HeadSHA, timeout)
+	if err != nil {
+		return MergeGroupRunResult{}, err
+	}
+	if pid, pidErr := prdedup.ComputeCanonicalPatchID(runCtx, ephem.repoDir, ephem.mergeBase, req.HeadSHA); pidErr == nil {
+		report.PatchID = pid.PatchID
+		report.EmptyDiff = pid.Empty
+	}
+	return MergeGroupRunResult{
+		MergeTree: mtRes,
+		Report:    report,
+	}, nil
+}
+
+func (r *CLIRunner) effectiveTimeout() time.Duration {
+	if r.Timeout > 0 {
+		return r.Timeout
+	}
+	return 5 * time.Minute
+}
+
+type ephemeralCheckout struct {
+	workDir   string
+	repoDir   string
+	baseEnv   []string
+	mergeBase string
+}
+
+func (r *CLIRunner) prepareEphemeralCheckout(runCtx context.Context, cloneURL, installToken, baseSHA, headSHA string) (ephemeralCheckout, func(), error) {
+	noop := func() {}
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
+		return ephemeralCheckout{}, noop, errors.New("invalid base or head commit SHA")
+	}
+	if strings.TrimSpace(r.DevCouncilBin) == "" {
+		return ephemeralCheckout{}, noop, errors.New("devcouncil binary path is not configured")
+	}
+	if strings.TrimSpace(cloneURL) == "" {
+		return ephemeralCheckout{}, noop, errors.New("repository clone URL is empty")
+	}
+	if !strings.HasPrefix(cloneURL, "https://") && !isLoopbackHTTP(cloneURL) {
+		return ephemeralCheckout{}, noop, errors.New("refusing non-HTTPS repository clone URL")
+	}
+
 	workDir, err := os.MkdirTemp("", "devcouncil-app-run-*")
 	if err != nil {
-		return prgate.Report{}, fmt.Errorf("create ephemeral workdir: %w", err)
+		return ephemeralCheckout{}, noop, fmt.Errorf("create ephemeral workdir: %w", err)
 	}
-	defer os.RemoveAll(workDir)
+	cleanup := func() { _ = os.RemoveAll(workDir) }
+	success := false
+	defer func() {
+		if !success {
+			cleanup()
+		}
+	}()
 
 	repoDir := filepath.Join(workDir, "repo")
 	homeDir := filepath.Join(workDir, "home")
 	tmpSubDir := filepath.Join(workDir, "tmp")
 	for _, d := range []string{repoDir, homeDir, tmpSubDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
-			return prgate.Report{}, err
+			return ephemeralCheckout{}, noop, err
 		}
 	}
 
@@ -120,16 +218,16 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	)
 
 	var askpassPath, tokenPath string
-	if strings.TrimSpace(req.InstallToken) != "" {
+	if strings.TrimSpace(installToken) != "" {
 		askpassPath = filepath.Join(workDir, "askpass.sh")
 		tokenPath = filepath.Join(workDir, "token")
-		if err := os.WriteFile(tokenPath, []byte(req.InstallToken), 0o600); err != nil {
-			return prgate.Report{}, err
+		if err := os.WriteFile(tokenPath, []byte(installToken), 0o600); err != nil {
+			return ephemeralCheckout{}, noop, err
 		}
 		script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n  *) cat %q ;;\nesac\n", tokenPath)
 		if err := os.WriteFile(askpassPath, []byte(script), 0o700); err != nil {
 			_ = os.Remove(tokenPath)
-			return prgate.Report{}, err
+			return ephemeralCheckout{}, noop, err
 		}
 		fetchEnv = append(fetchEnv, "GIT_ASKPASS="+askpassPath)
 	}
@@ -193,53 +291,55 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	)
 
 	if _, err := gitRun(fetchEnv, "init", "--quiet"); err != nil {
-		return prgate.Report{}, err
+		return ephemeralCheckout{}, noop, err
 	}
-	if _, err := gitRun(fetchEnv, "remote", "add", "origin", req.CloneURL); err != nil {
-		return prgate.Report{}, err
+	if _, err := gitRun(fetchEnv, "remote", "add", "origin", cloneURL); err != nil {
+		return ephemeralCheckout{}, noop, err
 	}
 	// Avoid --filter=blob:none: partial clones configure a promisor remote that
 	// triggers lazy network fetches during checkout and `devcouncil pr-gate`,
 	// breaking private repositories after purgeAuthFiles() deletes the token.
-	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", req.BaseSHA, req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", baseSHA, headSHA); err != nil {
+		return ephemeralCheckout{}, noop, err
 	}
 
 	shallowPath := filepath.Join(repoDir, ".git", "shallow")
 	fetchedDepth := initialDepth
 	deepenStep := initialDepth
+	var resolvedMergeBase string
 	for attempt := 0; ; attempt++ {
-		mb, mbErr := gitRun(noAuthGitEnv, "merge-base", req.BaseSHA, req.HeadSHA)
+		mb, mbErr := gitRun(noAuthGitEnv, "merge-base", baseSHA, headSHA)
 		if mbErr == nil && gitrev.IsSHA40(mb) {
+			resolvedMergeBase = mb
 			break
 		}
 		if runCtx.Err() != nil {
 			if mbErr != nil {
-				return prgate.Report{}, mbErr
+				return ephemeralCheckout{}, noop, mbErr
 			}
-			return prgate.Report{}, runCtx.Err()
+			return ephemeralCheckout{}, noop, runCtx.Err()
 		}
 		if _, statErr := os.Stat(shallowPath); statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
 				if mbErr != nil {
-					return prgate.Report{}, fmt.Errorf("git merge-base failed after fetching full reachable history (unrelated histories): %w", mbErr)
+					return ephemeralCheckout{}, noop, fmt.Errorf("git merge-base failed after fetching full reachable history (unrelated histories): %w", mbErr)
 				}
-				return prgate.Report{}, fmt.Errorf("git merge-base returned invalid commit SHA %q after fetching full reachable history", mb)
+				return ephemeralCheckout{}, noop, fmt.Errorf("git merge-base returned invalid commit SHA %q after fetching full reachable history", mb)
 			}
-			return prgate.Report{}, fmt.Errorf("stat shallow marker: %w", statErr)
+			return ephemeralCheckout{}, noop, fmt.Errorf("stat shallow marker: %w", statErr)
 		}
 		if attempt >= maxDeepenAttempts || fetchedDepth >= maxDepth {
 			if mbErr != nil {
-				return prgate.Report{}, fmt.Errorf("git merge-base did not resolve within shallow fetch depth limit (%d): %w", fetchedDepth, mbErr)
+				return ephemeralCheckout{}, noop, fmt.Errorf("git merge-base did not resolve within shallow fetch depth limit (%d): %w", fetchedDepth, mbErr)
 			}
-			return prgate.Report{}, fmt.Errorf("git merge-base returned invalid commit SHA %q within shallow fetch depth limit (%d)", mb, fetchedDepth)
+			return ephemeralCheckout{}, noop, fmt.Errorf("git merge-base returned invalid commit SHA %q within shallow fetch depth limit (%d)", mb, fetchedDepth)
 		}
 		step := deepenStep
 		if remaining := maxDepth - fetchedDepth; step > remaining {
 			step = remaining
 		}
-		if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin", req.BaseSHA, req.HeadSHA); err != nil {
-			return prgate.Report{}, err
+		if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin", baseSHA, headSHA); err != nil {
+			return ephemeralCheckout{}, noop, err
 		}
 		fetchedDepth += step
 		deepenStep *= 2
@@ -250,15 +350,15 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	// untrusted tree data or invoking `devcouncil pr-gate`.
 	purgeAuthFiles()
 
-	if _, err := gitRun(noAuthGitEnv, "checkout", "--detach", "--force", req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+	if _, err := gitRun(noAuthGitEnv, "checkout", "--detach", "--force", headSHA); err != nil {
+		return ephemeralCheckout{}, noop, err
 	}
 	actualHead, err := gitRun(noAuthGitEnv, "rev-parse", "HEAD")
 	if err != nil {
-		return prgate.Report{}, err
+		return ephemeralCheckout{}, noop, err
 	}
-	if actualHead != req.HeadSHA {
-		return prgate.Report{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
+	if actualHead != headSHA {
+		return ephemeralCheckout{}, noop, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, headSHA)
 	}
 
 	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
@@ -267,16 +367,26 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 			continue
 		}
 		if err := ensurePathOutside(repoDir, bin); err != nil {
-			return prgate.Report{}, err
+			return ephemeralCheckout{}, noop, err
 		}
 	}
 
-	jsonOut := filepath.Join(workDir, "pr-gate.json")
+	success = true
+	return ephemeralCheckout{
+		workDir:   workDir,
+		repoDir:   repoDir,
+		baseEnv:   baseEnv,
+		mergeBase: resolvedMergeBase,
+	}, cleanup, nil
+}
+
+func (r *CLIRunner) runPRGateCLI(runCtx context.Context, ephem ephemeralCheckout, baseSHA, headSHA string, timeout time.Duration) (prgate.Report, error) {
+	jsonOut := filepath.Join(ephem.workDir, "pr-gate.json")
 	args := []string{
 		"pr-gate",
-		"--repo", repoDir,
-		"--base", req.BaseSHA,
-		"--head", req.HeadSHA,
+		"--repo", ephem.repoDir,
+		"--base", baseSHA,
+		"--head", headSHA,
 		"--mode", "enforce",
 		"--format", "json",
 		"--json-out", jsonOut,
@@ -296,8 +406,8 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	cmd := exec.CommandContext(runCtx, r.DevCouncilBin, args...)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = workDir
-	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	cmd.Dir = ephem.workDir
+	cmd.Env = append(append([]string(nil), ephem.baseEnv...), "GOTOOLCHAIN=local")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

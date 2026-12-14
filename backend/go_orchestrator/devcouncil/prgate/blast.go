@@ -1,12 +1,33 @@
 package prgate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
+
+const symbolDigestDomain = "devcouncil.prgate.symbol.v1"
+
+// HashSymbolDigest returns a deterministic one-way SHA-256 hex digest for a
+// DevMap qualified symbol name so raw symbol names never appear in prgate.Report
+// or Check Run egress.
+func HashSymbolDigest(qualifiedName string) string {
+	name := strings.TrimSpace(qualifiedName)
+	if name == "" {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte(symbolDigestDomain))
+	h.Write([]byte{0})
+	h.Write([]byte(name))
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // Blast error, degraded, and notice codes (fixed vocabulary).
 const (
@@ -111,6 +132,45 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 		}
 	}
 	sort.Strings(q.AffectedTests)
+
+	seenChanged := make(map[string]struct{}, len(blast.ChangedFiles))
+	for _, f := range blast.ChangedFiles {
+		p := f.Path
+		if policy.SecretPathSpelling(p) {
+			p = policy.WithheldSecretPath
+		}
+		if _, dup := seenChanged[p]; !dup {
+			seenChanged[p] = struct{}{}
+			q.ChangedFiles = append(q.ChangedFiles, p)
+		}
+	}
+	sort.Strings(q.ChangedFiles)
+
+	seenSeeds := make(map[string]struct{}, len(blast.Seeds))
+	for _, s := range blast.Seeds {
+		d := HashSymbolDigest(s.QualifiedName)
+		if d == "" {
+			continue
+		}
+		if _, dup := seenSeeds[d]; !dup {
+			seenSeeds[d] = struct{}{}
+			q.SeedSymbolHashes = append(q.SeedSymbolHashes, d)
+		}
+	}
+	sort.Strings(q.SeedSymbolHashes)
+
+	seenImpacted := make(map[string]struct{}, len(blast.Impacted))
+	for _, im := range blast.Impacted {
+		d := HashSymbolDigest(im.QualifiedName)
+		if d == "" {
+			continue
+		}
+		if _, dup := seenImpacted[d]; !dup {
+			seenImpacted[d] = struct{}{}
+			q.ImpactSymbolHashes = append(q.ImpactSymbolHashes, d)
+		}
+	}
+	sort.Strings(q.ImpactSymbolHashes)
 
 	for _, u := range blast.Unavailable {
 		switch u.Kind {

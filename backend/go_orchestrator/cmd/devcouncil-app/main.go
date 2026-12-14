@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prdedup"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
 )
 
@@ -39,6 +40,8 @@ type appConfig struct {
 	workers            int
 	queueCapacity      int
 	rateLimitPerMinute int
+	prIndexSnapshot    string
+	backfillLimit      int
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -98,11 +101,22 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	prIndex, snapErr := prdedup.OpenPRIndex(prdedup.PRIndexConfig{
+		SnapshotPath: strings.TrimSpace(cfg.prIndexSnapshot),
+	})
+	if snapErr != nil {
+		// Fall back cleanly to empty index + bounded cold-start backfill on corrupt snapshot.
+		fmt.Fprintf(os.Stderr, "devcouncil-app: warning: PRIndex snapshot load failed (%v); falling back to bounded backfill\n", snapErr)
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
 		Runner:             runner,
+		MergeGroupRunner:   runner,
+		PRIndex:            prIndex,
+		BackfillLimit:      cfg.backfillLimit,
 		Scrubber:           scrubber,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
@@ -128,6 +142,8 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.StringVar(&cfg.prIndexSnapshot, "pr-index-snapshot", os.Getenv("DEVCOUNCIL_PR_INDEX_SNAPSHOT"), "Optional file path for single-replica PRIndex snapshot persistence")
+	fs.IntVar(&cfg.backfillLimit, "pr-index-backfill-limit", prgateapp.DefaultBackfillLimit, "Bounded open-PR backfill limit on cold start")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

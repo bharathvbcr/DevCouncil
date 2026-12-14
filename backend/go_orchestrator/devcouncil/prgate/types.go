@@ -62,18 +62,21 @@ type EvalInput struct {
 
 // BlastQualification is the qualified blast summary and its completeness signals.
 type BlastQualification struct {
-	Available         bool           `json:"available"`
-	Complete          bool           `json:"complete"`
-	HeadSHA           string         `json:"head_sha,omitempty"`
-	Error             bool           `json:"error,omitempty"`
-	ErrorCode         string         `json:"error_code,omitempty"`
-	ChangedFilesCount int            `json:"changed_files_count"`
-	SeedsCount        int            `json:"seeds_count"`
-	ImpactedCount     int            `json:"impacted_count"`
-	AffectedTests     []string       `json:"affected_tests"`
-	UnattributedCount int            `json:"unattributed_count"`
-	Degraded          []DegradedItem `json:"degraded"`
-	Notices           []NoticeItem   `json:"notices"`
+	Available          bool           `json:"available"`
+	Complete           bool           `json:"complete"`
+	HeadSHA            string         `json:"head_sha,omitempty"`
+	Error              bool           `json:"error,omitempty"`
+	ErrorCode          string         `json:"error_code,omitempty"`
+	ChangedFilesCount  int            `json:"changed_files_count"`
+	SeedsCount         int            `json:"seeds_count"`
+	ImpactedCount      int            `json:"impacted_count"`
+	AffectedTests      []string       `json:"affected_tests"`
+	UnattributedCount  int            `json:"unattributed_count"`
+	ChangedFiles       []string       `json:"changed_files,omitempty"`
+	SeedSymbolHashes   []string       `json:"seed_symbol_hashes,omitempty"`
+	ImpactSymbolHashes []string       `json:"impact_symbol_hashes,omitempty"`
+	Degraded           []DegradedItem `json:"degraded"`
+	Notices            []NoticeItem   `json:"notices"`
 }
 
 // FindingItem is one privacy-safe finding in the PR Gate report.
@@ -143,6 +146,8 @@ type Report struct {
 	BaseSHA           string             `json:"base_sha,omitempty"`
 	HeadSHA           string             `json:"head_sha,omitempty"`
 	MergeBaseSHA      string             `json:"merge_base_sha,omitempty"`
+	PatchID           string             `json:"patch_id,omitempty"`
+	EmptyDiff         bool               `json:"empty_diff,omitempty"`
 	ErrorCode         string             `json:"error_code,omitempty"`
 	Summary           SummaryCounts      `json:"summary"`
 	GatesRun          []string           `json:"gates_run"`

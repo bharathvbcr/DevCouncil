@@ -535,3 +535,26 @@ func TestEvaluateBudgetedPartialScanExitCodes(t *testing.T) {
 			repErr.Outcome, repErr.ExitCode, repErr.StatusState)
 	}
 }
+
+func TestQualifyBlastSymbolHashesDeterministicAndPrivacySafe(t *testing.T) {
+	b := cleanBlast()
+	b.Seeds = append(b.Seeds, devmap.BlastSeed{FilePath: "pkg/a.go", QualifiedName: "SECRET_SYMBOL_NAME_DO_NOT_LEAK", StartLine: 10, EndLine: 20})
+	q1 := QualifyBlast(b, nil, testHead)
+	q2 := QualifyBlast(b, nil, testHead)
+
+	if len(q1.SeedSymbolHashes) != 1 || len(q1.ImpactSymbolHashes) != 1 {
+		t.Fatalf("expected deduplicated symbol hashes, got seeds=%v impact=%v", q1.SeedSymbolHashes, q1.ImpactSymbolHashes)
+	}
+	if q1.SeedSymbolHashes[0] != q2.SeedSymbolHashes[0] || q1.ImpactSymbolHashes[0] != q2.ImpactSymbolHashes[0] {
+		t.Fatalf("symbol hashes must be deterministic")
+	}
+	if len(q1.SeedSymbolHashes[0]) != 64 || len(q1.ImpactSymbolHashes[0]) != 64 {
+		t.Fatalf("expected 64-hex SHA-256 digests, got seed=%q impact=%q", q1.SeedSymbolHashes[0], q1.ImpactSymbolHashes[0])
+	}
+	if q1.SeedSymbolHashes[0] != HashSymbolDigest("SECRET_SYMBOL_NAME_DO_NOT_LEAK") {
+		t.Fatalf("seed digest mismatch: got %q", q1.SeedSymbolHashes[0])
+	}
+	if strings.Contains(q1.SeedSymbolHashes[0], "SECRET_SYMBOL") || strings.Contains(q1.ImpactSymbolHashes[0], "IMPACTED_SYMBOL") {
+		t.Fatalf("raw symbol name leaked into hash")
+	}
+}

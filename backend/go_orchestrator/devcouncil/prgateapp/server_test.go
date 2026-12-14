@@ -15,11 +15,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prdedup"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
@@ -33,8 +36,11 @@ const (
 type fakeGitHub struct {
 	mu            sync.Mutex
 	tokenCalls    int
+	listPRCalls   int
 	createCalls   []CheckRunRequest
 	updateCalls   []CheckRunRequest
+	openPRs       []OpenPullRequest
+	listPRErr     error
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
@@ -71,6 +77,19 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	}
 	f.updateCalls = append(f.updateCalls, req)
 	return &CheckRunResponse{ID: id}, nil
+}
+
+func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _ string, limit int) ([]OpenPullRequest, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listPRCalls++
+	if f.listPRErr != nil {
+		return nil, f.listPRErr
+	}
+	if limit > 0 && len(f.openPRs) > limit {
+		return append([]OpenPullRequest(nil), f.openPRs[:limit]...), nil
+	}
+	return append([]OpenPullRequest(nil), f.openPRs...), nil
 }
 
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
@@ -736,6 +755,15 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"id":55501,"html_url":"https://github.com/acme/widget/runs/55501"}`))
 
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls":
+			if r.Header.Get("Authorization") != "Bearer ghs_minted_scoped_token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"number":7,"state":"open","base":{"ref":"main","sha":"1111111111111111111111111111111111111111"},"head":{"sha":"2222222222222222222222222222222222222222"}}]`))
+
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -754,6 +782,13 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	}
 	if token != "ghs_minted_scoped_token" {
 		t.Fatalf("unexpected token %q", token)
+	}
+	openPRs, err := client.ListOpenPullRequests(context.Background(), token, "acme", "widget", 10)
+	if err != nil {
+		t.Fatalf("ListOpenPullRequests: %v", err)
+	}
+	if len(openPRs) != 1 || openPRs[0].Number != 7 || openPRs[0].BaseRef != "main" {
+		t.Fatalf("unexpected openPRs: %+v", openPRs)
 	}
 	created, err := client.CreateCheckRun(context.Background(), token, "acme", "widget", CheckRunRequest{
 		Name:    CheckRunName,
@@ -776,5 +811,453 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	}
 	if created.ID != 55501 || updated.ID != 55501 || gotCreate.Status != "in_progress" || gotUpdate.Conclusion != "success" {
 		t.Fatalf("unexpected check run exchange: created=%+v updated=%+v create=%+v update=%+v", created, updated, gotCreate, gotUpdate)
+	}
+}
+
+type fakeMergeGroupRunner struct {
+	mu    sync.Mutex
+	calls []MergeGroupRunRequest
+	res   MergeGroupRunResult
+	err   error
+}
+
+func (f *fakeMergeGroupRunner) RunMergeGroup(_ context.Context, req MergeGroupRunRequest) (MergeGroupRunResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, req)
+	return f.res, f.err
+}
+
+type dynamicRunner struct {
+	mu      sync.Mutex
+	calls   []RunRequest
+	reports map[int]prgate.Report
+}
+
+func (d *dynamicRunner) Run(_ context.Context, req RunRequest) (prgate.Report, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, req)
+	if rep, ok := d.reports[req.PullNumber]; ok {
+		return rep, nil
+	}
+	return passingReport(), nil
+}
+
+func makePRPayloadWith(t *testing.T, action string, prNum int, baseSHA, headSHA string) []byte {
+	t.Helper()
+	ev := PullRequestEvent{
+		Action: action,
+		Number: prNum,
+		PullRequest: PullRequestBody{
+			Number: prNum,
+			State:  "open",
+			Base:   GitCommitRef{Ref: "main", SHA: baseSHA},
+			Head:   GitCommitRef{Ref: "feat/branch", SHA: headSHA},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner: AccountOwner{
+				ID:    1001,
+				Login: "acme",
+				Type:  "Organization",
+			},
+		},
+		Installation: InstallationRef{ID: 777},
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal PR payload: %v", err)
+	}
+	return b
+}
+
+func makeMergeGroupPayload(t *testing.T, action, headRef, baseSHA, headSHA string) []byte {
+	t.Helper()
+	ev := MergeGroupEvent{
+		Action: action,
+		MergeGroup: MergeGroupBody{
+			HeadSHA: headSHA,
+			HeadRef: headRef,
+			BaseSHA: baseSHA,
+			BaseRef: "refs/heads/main",
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner: AccountOwner{
+				ID:    1001,
+				Login: "acme",
+				Type:  "Organization",
+			},
+		},
+		Installation: InstallationRef{ID: 777},
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal merge_group payload: %v", err)
+	}
+	return b
+}
+
+func TestPullRequestDuplicateSymbolOverlapClosedEvictionAndPrivacy(t *testing.T) {
+	snapPath := filepath.Join(t.TempDir(), "prindex.json")
+	idx, err := prdedup.OpenPRIndex(prdedup.PRIndexConfig{SnapshotPath: snapPath})
+	if err != nil {
+		t.Fatalf("open index: %v", err)
+	}
+
+	rawSymbol := "billing::SecretCalculateInvoice_DO_NOT_LEAK"
+	symDigest := prgate.HashSymbolDigest(rawSymbol)
+	sharedPatchID := strings.Repeat("9", 40)
+
+	rep10 := passingReport()
+	rep10.PatchID = sharedPatchID
+	rep10.Blast.ChangedFiles = []string{"pkg/billing/calc.go"}
+	rep10.Blast.SeedSymbolHashes = []string{symDigest}
+
+	// PR #11 edits a different file (pkg/api/handler.go) whose BlastImpact references the same symbol
+	rep11 := passingReport()
+	rep11.PatchID = strings.Repeat("8", 40)
+	rep11.Blast.ChangedFiles = []string{"pkg/api/handler.go"}
+	rep11.Blast.ImpactSymbolHashes = []string{symDigest}
+
+	// PR #12 has the exact same patch-ID as PR #10
+	rep12 := passingReport()
+	rep12.PatchID = sharedPatchID
+	rep12.Blast.ChangedFiles = []string{"pkg/billing/calc.go"}
+
+	runner := &dynamicRunner{
+		reports: map[int]prgate.Report{
+			10: rep10,
+			11: rep11,
+			12: rep12,
+		},
+	}
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		PRIndex:       idx,
+	})
+	defer srv.Shutdown(context.Background())
+
+	// 1. PR #10 opens -> indexed cleanly
+	p10 := makePRPayloadWith(t, "opened", 10, testBaseSHA, strings.Repeat("a", 40))
+	rec := postWebhook(srv.Handler(), p10, ComputeWebhookSignature(testSecret, p10), "d-pr-10", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("PR #10 expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	// 2. PR #11 opens -> detects cross-file symbol overlap with PR #10
+	p11 := makePRPayloadWith(t, "opened", 11, testBaseSHA, strings.Repeat("b", 40))
+	rec = postWebhook(srv.Handler(), p11, ComputeWebhookSignature(testSecret, p11), "d-pr-11", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("PR #11 expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	// 3. PR #12 opens -> detects exact patch-ID duplicate of canonical PR #10
+	p12 := makePRPayloadWith(t, "opened", 12, testBaseSHA, strings.Repeat("c", 40))
+	rec = postWebhook(srv.Handler(), p12, ComputeWebhookSignature(testSecret, p12), "d-pr-12", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("PR #12 expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	finals := gh.finalCheckRuns()
+	if len(finals) != 3 {
+		t.Fatalf("expected 3 final check runs, got %d", len(finals))
+	}
+	if !strings.Contains(finals[1].Output.Summary, "#10") || !strings.Contains(finals[1].Output.Summary, "pkg/billing/calc.go") {
+		t.Fatalf("PR #11 check run must report overlap with PR #10 and validated path:\n%s", finals[1].Output.Summary)
+	}
+	if !strings.Contains(finals[2].Output.Summary, "Exact patch-ID duplicate") || !strings.Contains(finals[2].Output.Summary, "#10") {
+		t.Fatalf("PR #12 check run must report exact patch-ID duplicate of #10:\n%s", finals[2].Output.Summary)
+	}
+
+	// Privacy invariant: raw symbol name must NEVER appear in any Check Run markdown or PRIndex snapshot.
+	for i, cr := range finals {
+		if strings.Contains(cr.Output.Summary, rawSymbol) || strings.Contains(cr.Output.Title, rawSymbol) {
+			t.Fatalf("Check Run %d leaked raw symbol name %q", i, rawSymbol)
+		}
+	}
+	snapBytes, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatalf("read PRIndex snapshot: %v", err)
+	}
+	if strings.Contains(string(snapBytes), rawSymbol) {
+		t.Fatalf("PRIndex snapshot leaked raw symbol name %q", rawSymbol)
+	}
+
+	// 4. Close PR #10 -> evicts cleanly from PRIndex
+	p10Closed := makePRPayloadWith(t, "closed", 10, testBaseSHA, strings.Repeat("a", 40))
+	rec = postWebhook(srv.Handler(), p10Closed, ComputeWebhookSignature(testSecret, p10Closed), "d-pr-10-closed", "pull_request")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PR #10 closed expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if _, exists := idx.Get("acme/widget", 10); exists {
+		t.Fatalf("PR #10 must be evicted from PRIndex after pull_request closed webhook")
+	}
+
+	// 5. Re-sync PR #12 -> no longer flagged as duplicate of #10
+	p12Sync := makePRPayloadWith(t, "synchronize", 12, testBaseSHA, strings.Repeat("d", 40))
+	rec = postWebhook(srv.Handler(), p12Sync, ComputeWebhookSignature(testSecret, p12Sync), "d-pr-12-sync", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("PR #12 sync expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+	finals = gh.finalCheckRuns()
+	if strings.Contains(finals[len(finals)-1].Output.Summary, "Exact patch-ID duplicate") {
+		t.Fatalf("stale duplicate alert remained after PR #10 closed:\n%s", finals[len(finals)-1].Output.Summary)
+	}
+}
+
+func TestMergeGroupChecksRequestedGatingAndFailClosed(t *testing.T) {
+	symDigest := prgate.HashSymbolDigest("billing::ChargeCard")
+
+	// Seed PR #10 in PRIndex with ChargeCard as a changed BlastSeed
+	seedIndex := func(t *testing.T) *prdedup.PRIndex {
+		t.Helper()
+		idx := prdedup.NewPRIndex(prdedup.PRIndexConfig{})
+		if err := idx.Upsert(prdedup.PREntry{
+			Repo:             "acme/widget",
+			Number:           10,
+			BaseBranch:       "main",
+			HeadSHA:          strings.Repeat("a", 40),
+			PatchID:          strings.Repeat("1", 40),
+			ChangedFiles:     []string{"pkg/billing/charge.go"},
+			SeedSymbolHashes: prdedup.ScopeDigests("acme/widget", []string{symDigest}),
+		}); err != nil {
+			t.Fatalf("seed index: %v", err)
+		}
+		return idx
+	}
+
+	t.Run("semantic_symbol_overlap_blocks_merge_queue", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		rep := passingReport()
+		rep.Blast.ChangedFiles = []string{"pkg/checkout/flow.go"}
+		rep.Blast.ImpactSymbolHashes = []string{symDigest}
+		mgRunner := &fakeMergeGroupRunner{
+			res: MergeGroupRunResult{
+				MergeTree: prdedup.MergeTreeResult{HasConflicts: false, TreeOID: strings.Repeat("e", 40)},
+				Report:    rep,
+			},
+		}
+		srv := NewServer(ServerConfig{
+			WebhookSecret:    testSecret,
+			GitHub:           gh,
+			MergeGroupRunner: mgRunner,
+			PRIndex:          seedIndex(t),
+		})
+		defer srv.Shutdown(context.Background())
+
+		body := makeMergeGroupPayload(t, "checks_requested", "refs/heads/gh-readonly-queue/main/pr-25-abcdef", testBaseSHA, testHeadSHA)
+		rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "mg-overlap-1", "merge_group")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		waitIdle(t, srv)
+
+		finals := gh.finalCheckRuns()
+		if len(finals) != 1 {
+			t.Fatalf("expected 1 check run, got %d", len(finals))
+		}
+		cr := finals[0]
+		if cr.Name != MergeQueueCheckRunName || cr.Conclusion != "failure" {
+			t.Fatalf("expected %s failure on semantic overlap, got name=%q conclusion=%q", MergeQueueCheckRunName, cr.Name, cr.Conclusion)
+		}
+		if !strings.Contains(cr.Output.Summary, "#10") || !strings.Contains(cr.Output.Summary, "pkg/billing/charge.go") {
+			t.Fatalf("expected colliding PR #10 and path in summary:\n%s", cr.Output.Summary)
+		}
+	})
+
+	t.Run("textual_merge_tree_conflict_blocks_merge_queue", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		mgRunner := &fakeMergeGroupRunner{
+			res: MergeGroupRunResult{
+				MergeTree: prdedup.MergeTreeResult{
+					HasConflicts:  true,
+					ConflictFiles: []string{"pkg/core/router.go"},
+				},
+				Report: passingReport(),
+			},
+		}
+		srv := NewServer(ServerConfig{
+			WebhookSecret:    testSecret,
+			GitHub:           gh,
+			MergeGroupRunner: mgRunner,
+			PRIndex:          seedIndex(t),
+		})
+		defer srv.Shutdown(context.Background())
+
+		body := makeMergeGroupPayload(t, "checks_requested", "refs/heads/gh-readonly-queue/main/pr-26-abcdef", testBaseSHA, testHeadSHA)
+		rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "mg-conflict-1", "merge_group")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+		waitIdle(t, srv)
+
+		cr := gh.finalCheckRuns()[0]
+		if cr.Name != MergeQueueCheckRunName || cr.Conclusion != "failure" {
+			t.Fatalf("expected failure on merge-tree conflict, got %+v", cr)
+		}
+		if !strings.Contains(cr.Output.Summary, "pkg/core/router.go") {
+			t.Fatalf("expected conflict path in summary:\n%s", cr.Output.Summary)
+		}
+	})
+
+	t.Run("clean_merge_tree_and_no_overlap_passes", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		mgRunner := &fakeMergeGroupRunner{
+			res: MergeGroupRunResult{
+				MergeTree: prdedup.MergeTreeResult{HasConflicts: false, TreeOID: strings.Repeat("e", 40)},
+				Report:    passingReport(),
+			},
+		}
+		srv := NewServer(ServerConfig{
+			WebhookSecret:    testSecret,
+			GitHub:           gh,
+			MergeGroupRunner: mgRunner,
+			PRIndex:          seedIndex(t),
+		})
+		defer srv.Shutdown(context.Background())
+
+		body := makeMergeGroupPayload(t, "checks_requested", "refs/heads/gh-readonly-queue/main/pr-27-abcdef", testBaseSHA, testHeadSHA)
+		rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "mg-clean-1", "merge_group")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+		waitIdle(t, srv)
+
+		cr := gh.finalCheckRuns()[0]
+		if cr.Name != MergeQueueCheckRunName || cr.Conclusion != "success" {
+			t.Fatalf("expected clean merge_group pass, got %+v", cr)
+		}
+	})
+
+	t.Run("uninitialized_index_with_failed_backfill_fails_closed", func(t *testing.T) {
+		gh := &fakeGitHub{listPRErr: errors.New("github 503")}
+		mgRunner := &fakeMergeGroupRunner{
+			res: MergeGroupRunResult{
+				MergeTree: prdedup.MergeTreeResult{HasConflicts: false},
+				Report:    passingReport(),
+			},
+		}
+		srv := NewServer(ServerConfig{
+			WebhookSecret:    testSecret,
+			GitHub:           gh,
+			MergeGroupRunner: mgRunner,
+			PRIndex:          prdedup.NewPRIndex(prdedup.PRIndexConfig{}),
+		})
+		defer srv.Shutdown(context.Background())
+
+		body := makeMergeGroupPayload(t, "checks_requested", "refs/heads/gh-readonly-queue/main/pr-28-abcdef", testBaseSHA, testHeadSHA)
+		rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "mg-uninit-1", "merge_group")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+		waitIdle(t, srv)
+
+		cr := gh.finalCheckRuns()[0]
+		if cr.Name != MergeQueueCheckRunName || cr.Conclusion != "failure" {
+			t.Fatalf("uninitialized index must fail closed with failure (never neutral/success), got %+v", cr)
+		}
+	})
+}
+
+func TestColdStartBoundedBackfillPopulatesPRIndex(t *testing.T) {
+	symDigest := prgate.HashSymbolDigest("orders::CreateOrder")
+	repPeer := passingReport()
+	repPeer.PatchID = strings.Repeat("7", 40)
+	repPeer.Blast.ChangedFiles = []string{"pkg/orders/create.go"}
+	repPeer.Blast.SeedSymbolHashes = []string{symDigest}
+
+	repCurrent := passingReport()
+	repCurrent.PatchID = strings.Repeat("7", 40)
+
+	gh := &fakeGitHub{
+		openPRs: []OpenPullRequest{
+			{Number: 5, State: "open", BaseRef: "main", BaseSHA: testBaseSHA, HeadSHA: strings.Repeat("5", 40)},
+			{Number: 6, State: "open", BaseRef: "main", BaseSHA: testBaseSHA, HeadSHA: strings.Repeat("6", 40)},
+			{Number: 7, State: "open", BaseRef: "main", BaseSHA: testBaseSHA, HeadSHA: strings.Repeat("7", 40)},
+		},
+	}
+	runner := &dynamicRunner{
+		reports: map[int]prgate.Report{
+			5:  repPeer,
+			6:  passingReport(),
+			42: repCurrent,
+		},
+	}
+	idx := prdedup.NewPRIndex(prdedup.PRIndexConfig{})
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		PRIndex:       idx,
+		BackfillLimit: 2, // bounded to at most 2 peer PRs
+	})
+	defer srv.Shutdown(context.Background())
+
+	body := makePRPayloadWith(t, "opened", 42, testBaseSHA, testHeadSHA)
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "d-backfill-1", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	if gh.listPRCalls != 1 {
+		t.Fatalf("expected 1 ListOpenPullRequests backfill call on cold start, got %d", gh.listPRCalls)
+	}
+	// BackfillLimit=2 indexed PR #5 and #6, plus PR #42 itself = 3 total (PR #7 skipped by bound).
+	if idx.RepoCount("acme/widget") != 3 {
+		t.Fatalf("expected 3 indexed PRs (2 backfilled + current), got %d", idx.RepoCount("acme/widget"))
+	}
+	if !strings.Contains(gh.finalCheckRuns()[0].Output.Summary, "#5") {
+		t.Fatalf("expected PR #42 to detect duplicate of backfilled PR #5:\n%s", gh.finalCheckRuns()[0].Output.Summary)
+	}
+}
+
+func TestNoAutonomousMergeCloseOrBranchDeleteAPIsInPRGateApp(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read prgateapp dir: %v", err)
+	}
+	forbidden := []string{
+		"/merge\"",
+		"/git/refs/",
+		`"state":"closed"`,
+		`"state": "closed"`,
+		"http.MethodPut",
+		"http.MethodDelete",
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		src := string(raw)
+		for _, tok := range forbidden {
+			if strings.Contains(src, tok) {
+				t.Fatalf("prgateapp/%s contains forbidden autonomous mutation token %q", name, tok)
+			}
+		}
 	}
 }
