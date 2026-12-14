@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -180,6 +181,10 @@ func startMCPSession(ctx, owner context.Context, binary, root string, maxOut, ma
 	}
 	procCtx, procCancel := context.WithCancel(owner)
 	cmd := exec.CommandContext(procCtx, binary, "--root", root, "mcp")
+	// `devmap mcp` serves only its core tool set by default, and that set has
+	// no devmap_preview. Ask for every tool through the environment rather
+	// than `--tools all`, which a binary from before the flag would refuse.
+	cmd.Env = append(os.Environ(), "DEVMAP_MCP_TOOLS=all")
 	proc.ConfigureGroup(cmd)
 	cmd.Dir = root
 	cmd.WaitDelay = 500 * time.Millisecond
