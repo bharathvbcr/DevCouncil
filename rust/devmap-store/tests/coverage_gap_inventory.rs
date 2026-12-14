@@ -184,20 +184,17 @@ fn status_names_the_paths_behind_every_coverage_number() {
     let db = dir.join("index.sqlite");
     let store = Store::open(&db).unwrap();
 
-    // A `.proto` has no linked grammar in this build, so its declarations are
+    // A `.vb` has no linked grammar in this build, so its declarations are
     // recovered by line pattern: names and spans, no calls. That is a real hole
     // in call coverage and `extraction_gaps` records it as one.
     let extractions = vec![
         python("lib.py", "def helper():\n    return 1\n"),
-        python(
-            "svc.proto",
-            "syntax = \"proto3\";\nmessage Ping { string id = 1; }\n",
-        ),
+        python("svc.vb", "Class Ping\nEnd Class\n"),
         // The same language with nothing the pattern scanner can recover: a
         // grammar was wanted, none is linked, and no declaration came back —
         // which `Extraction::is_parse_failure` calls a parse failure, unlike a
         // `.md` where no grammar was ever expected.
-        python("empty.proto", "// nothing but a comment\n"),
+        python("empty.vb", "' nothing but a comment\n"),
     ];
     let mut resolver = devmap_resolve::Resolver::new();
     resolver.index_extractions(&extractions);
@@ -240,7 +237,7 @@ fn status_names_the_paths_behind_every_coverage_number() {
             .iter()
             .map(|row| row.path.as_str())
             .collect::<Vec<_>>(),
-        vec!["empty.proto"],
+        vec!["empty.vb"],
         "the third number in `degraded_reason` needs a path too: {:?}",
         status.coverage_gaps
     );
@@ -253,7 +250,7 @@ fn status_names_the_paths_behind_every_coverage_number() {
             .iter()
             .map(|row| row.path.as_str())
             .collect::<Vec<_>>(),
-        vec!["svc.proto"],
+        vec!["svc.vb"],
         "the count in `degraded_reason` has always been there; the path is what \
          was missing"
     );

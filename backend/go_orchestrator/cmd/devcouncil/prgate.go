@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 func runPRGate(args []string) int {
@@ -263,37 +265,92 @@ Exit codes:
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast on mergeBase..headSHA.
-	var blast *devmap.Blast
-	var blastErr error
+	// Run DevMap build (if requested) + blast + breaking-check + diff-check + preview + shape-check on mergeBase..headSHA,
+	// plus advisory multi-query structural diagnostics scoped to changed files.
+	var (
+		blast            *devmap.Blast
+		blastErr         error
+		diffCheck        *devmap.DiffCheck
+		diffCheckErr     error
+		previews         []prgate.PreviewCheckResult
+		shapeCheck       *devmap.ShapeCheckReport
+		shapeCheckErr    error
+		breaking         *devmap.BreakingCheckReport
+		breakingErr      error
+		structuralGaps   []verify.Gap
+		structuralReport *verify.StructuralReport
+	)
+	var (
+		diag    *devmap.Diagnostics
+		diagErr error
+	)
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
+		diffCheckErr = rangeGitErr
+		diagErr = rangeGitErr
 	} else {
 		dmBin, dmErr := resolvePRGateDevmap(root, devmapFlag)
 		if dmErr != nil {
 			blastErr = dmErr
+			diffCheckErr = dmErr
+			diagErr = dmErr
 		} else {
+			gateCtx, gateCancel := context.WithTimeout(ctx, timeout)
+			defer gateCancel()
+
 			dm := devmap.New(dmBin, root)
 			dm.Timeout = timeout
 			if buildIndex {
-				if _, buildErr := dm.Build(ctx, timeout); buildErr != nil {
+				if _, buildErr := dm.Build(gateCtx, timeout); buildErr != nil {
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
+					diffCheckErr = blastErr
+					diagErr = blastErr
 				}
 			}
 			if blastErr == nil {
-				blast, blastErr = dm.Blast(ctx, mergeBaseSHA)
+				blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
+				diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
+				breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
+				diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
+					Paths: state.Changed,
+				})
+			}
+			if blastErr == nil {
+				previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
+				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
+			}
+			if blastErr == nil && len(rangeRes.ChangedFiles) > 0 {
+				gaps, srep := verify.EvaluateStructural(ctx, dm, "", rangeRes.ChangedFiles, verify.StructuralOptions{
+					Advisory: true,
+				})
+				structuralGaps = gaps
+				structuralReport = &srep
 			}
 		}
 	}
 
+	repoMap, _ := repomap.LoadForRoot(root)
+
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:         mode,
-		BaseSHA:      baseFlag,
-		HeadSHA:      headSHA,
-		MergeBaseSHA: mergeBaseSHA,
-		Range:        rangeRes,
-		Blast:        blast,
-		BlastErr:     blastErr,
+		Mode:           mode,
+		BaseSHA:        baseFlag,
+		HeadSHA:        headSHA,
+		MergeBaseSHA:   mergeBaseSHA,
+		Range:          rangeRes,
+		Blast:          blast,
+		BlastErr:       blastErr,
+		DiffCheck:      diffCheck,
+		DiffCheckErr:   diffCheckErr,
+		Previews:       previews,
+		ShapeCheck:     shapeCheck,
+		ShapeCheckErr:  shapeCheckErr,
+		RepoMap:        repoMap,
+		Diagnostics:    diag,
+		DiagnosticsErr: diagErr,
+		Breaking:       breaking,
+		BreakingErr:    breakingErr,
+		StructuralGaps: structuralGaps,
+		Structural:     structuralReport,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
@@ -301,6 +358,176 @@ Exit codes:
 		return prgate.ExitError
 	}
 	return rep.ExitCode
+}
+
+const (
+	prGatePreviewWorkers        = 4
+	prGatePreviewPerFileTimeout = 30 * time.Second
+	prGatePreviewMaxFileBytes   = 1 << 20 // 1 MiB, matching devmap-extract::MAX_SOURCE_BYTES
+)
+
+func runPRGatePreviews(
+	ctx context.Context,
+	git *proc.GitSession,
+	dm *devmap.Client,
+	mergeBaseSHA string,
+	changedFiles []string,
+	blast *devmap.Blast,
+) []prgate.PreviewCheckResult {
+	statusByPath := make(map[string]string)
+	if blast != nil {
+		for _, f := range blast.ChangedFiles {
+			statusByPath[f.Path] = f.Status
+		}
+	}
+	candidates := changedFiles
+	if len(candidates) == 0 && blast != nil {
+		for _, f := range blast.ChangedFiles {
+			candidates = append(candidates, f.Path)
+		}
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	var targets []string
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		if statusByPath[p] == "added" || statusByPath[p] == "binary" {
+			continue
+		}
+		if !isPRGatePreviewSourcePath(p) {
+			continue
+		}
+		targets = append(targets, p)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	perFileTimeout := prGatePreviewPerFileTimeout
+	if dm.Timeout > 0 && dm.Timeout < perFileTimeout {
+		perFileTimeout = dm.Timeout
+	}
+
+	results := make([]prgate.PreviewCheckResult, len(targets))
+	hasResult := make([]bool, len(targets))
+
+	jobs := make(chan int, len(targets))
+	for i := range targets {
+		jobs <- i
+	}
+	close(jobs)
+
+	workers := prGatePreviewWorkers
+	if len(targets) < workers {
+		workers = len(targets)
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			workerClient := devmap.New(dm.Binary, dm.Root)
+			workerClient.Timeout = perFileTimeout
+			for idx := range jobs {
+				p := targets[idx]
+				if ctx.Err() != nil {
+					results[idx] = prgate.PreviewCheckResult{Path: p, Skipped: true}
+					hasResult[idx] = true
+					continue
+				}
+				fileCtx, cancel := context.WithTimeout(ctx, perFileTimeout)
+				// Check whether the file existed at mergeBaseSHA; newly added files
+				// have no prior symbols to remove or break.
+				existsRes, existsErr := git.Run(fileCtx, 1024, "cat-file", "-e", mergeBaseSHA+":"+p)
+				if existsErr != nil || existsRes.ExitCode != 0 {
+					cancel()
+					if ctx.Err() != nil {
+						results[idx] = prgate.PreviewCheckResult{Path: p, Skipped: true}
+						hasResult[idx] = true
+					}
+					continue
+				}
+				baseRes, baseErr := git.Run(fileCtx, prGatePreviewMaxFileBytes, "show", mergeBaseSHA+":"+p)
+				if baseErr != nil || baseRes.ExitCode != 0 {
+					cancel()
+					if ctx.Err() != nil {
+						results[idx] = prgate.PreviewCheckResult{Path: p, Skipped: true}
+					} else {
+						if baseErr == nil {
+							baseErr = fmt.Errorf("git show %s:%s exited %d", mergeBaseSHA, p, baseRes.ExitCode)
+						}
+						results[idx] = prgate.PreviewCheckResult{Path: p, Err: baseErr}
+					}
+					hasResult[idx] = true
+					continue
+				}
+				rep, err := workerClient.Preview(fileCtx, p, baseRes.Stdout)
+				cancel()
+				if err != nil {
+					if ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+						results[idx] = prgate.PreviewCheckResult{Path: p, Skipped: true}
+					} else {
+						results[idx] = prgate.PreviewCheckResult{Path: p, Err: err}
+					}
+					hasResult[idx] = true
+					continue
+				}
+				normalizePRGatePreviewDirection(rep)
+				results[idx] = prgate.PreviewCheckResult{Path: p, Report: rep}
+				hasResult[idx] = true
+			}
+		}()
+	}
+	wg.Wait()
+
+	out := make([]prgate.PreviewCheckResult, 0, len(targets))
+	for i := range results {
+		if hasResult[i] {
+			out = append(out, results[i])
+		}
+	}
+	return out
+}
+
+// normalizePRGatePreviewDirection converts a `devmap preview` report computed
+// with headSHA on disk and mergeBaseSHA on stdin into PR direction (base -> head).
+// Symbols present in mergeBaseSHA (stdin) but absent in headSHA (disk) are
+// reported by devmap preview as Added; in PR direction they are Removed.
+func normalizePRGatePreviewDirection(rep *devmap.PreviewReport) {
+	if rep == nil {
+		return
+	}
+	for i := range rep.Symbols {
+		switch rep.Symbols[i].Change {
+		case devmap.PreviewChangeAdded:
+			rep.Symbols[i].Change = devmap.PreviewChangeRemoved
+		case devmap.PreviewChangeRemoved:
+			rep.Symbols[i].Change = devmap.PreviewChangeAdded
+		}
+	}
+}
+
+func isPRGatePreviewSourcePath(p string) bool {
+	lower := strings.ToLower(p)
+	for _, seg := range strings.Split(lower, "/") {
+		if seg == "testdata" || seg == "fixtures" || seg == "__fixtures__" || seg == "vendor" || seg == "node_modules" {
+			return false
+		}
+	}
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".go", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+		".py", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
+		".cs", ".rb", ".php", ".swift", ".scala", ".ex", ".exs", ".zig", ".lua":
+		return true
+	default:
+		return false
+	}
 }
 
 func resolvePRGateDCRedact(root, flagPath string) (*redact.Scrubber, error) {
