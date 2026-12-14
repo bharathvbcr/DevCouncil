@@ -7,11 +7,11 @@ use std::process::{Command, Stdio};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 
-/// The edges of the newest generation, one row per edge, in a stable order.
+/// The edge snapshot of the newest generation.
 /// `devmap-store`'s gate-script SQL test prepares this literal against the
 /// current schema, so a column rename fails `cargo test` rather than a soak.
-const EDGES: &str = "SELECT source_symbol||'>'||target_symbol||':'||edge_kind FROM generation_edges
-     WHERE generation_id=(SELECT max(id) FROM generations) ORDER BY 1";
+const EDGES: &str = "SELECT snapshot_blob, edge_count FROM generation_edge_snapshots
+     WHERE generation_id=(SELECT max(id) FROM generations)";
 
 /// Ask the kernel where it put its store.
 ///
@@ -62,18 +62,20 @@ pub fn digest(store: &Path) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let mut statement = conn.prepare(EDGES).map_err(|e| e.to_string())?;
     let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })
         .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<String>, _>>()
+        .collect::<Result<Vec<(Vec<u8>, i64)>, _>>()
         .map_err(|e| e.to_string())?;
-    if rows.is_empty() {
+    let Some((blob, edge_count)) = rows.into_iter().next() else {
+        return Err("no graph edges were measured".into());
+    };
+    if edge_count <= 0 || blob.is_empty() {
         return Err("no graph edges were measured".into());
     }
     let mut hasher = Sha256::new();
-    for row in &rows {
-        hasher.update(row.as_bytes());
-        hasher.update(b"\n");
-    }
+    hasher.update(&blob);
     Ok(hasher
         .finalize()
         .iter()
@@ -110,20 +112,35 @@ mod tests {
         let conn = Connection::open(&path).expect("create");
         conn.execute_batch(
             "CREATE TABLE generations(id INTEGER PRIMARY KEY);
-             CREATE TABLE generation_edges(generation_id INTEGER, source_symbol TEXT, target_symbol TEXT, edge_kind TEXT);",
+             CREATE TABLE generation_edge_snapshots(
+                 generation_id INTEGER PRIMARY KEY,
+                 format_version INTEGER NOT NULL,
+                 edge_count INTEGER NOT NULL,
+                 snapshot_blob BLOB NOT NULL
+             );",
         )
         .expect("schema");
+        let mut by_gen: std::collections::BTreeMap<i64, Vec<String>> =
+            std::collections::BTreeMap::new();
         for (s, t, k, generation) in edges {
+            by_gen
+                .entry(*generation)
+                .or_default()
+                .push(format!("{s}>{t}:{k}"));
+        }
+        for (generation, mut rows) in by_gen {
+            rows.sort();
             conn.execute(
                 "INSERT OR IGNORE INTO generations(id) VALUES (?1)",
                 [generation],
             )
             .expect("generation");
+            let blob = rows.join("\n").into_bytes();
             conn.execute(
-                "INSERT INTO generation_edges VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![generation, s, t, k],
+                "INSERT INTO generation_edge_snapshots VALUES (?1, 2, ?2, ?3)",
+                rusqlite::params![generation, rows.len() as i64, blob],
             )
-            .expect("edge");
+            .expect("snapshot");
         }
         path
     }

@@ -504,8 +504,7 @@ impl Store {
     }
 
     /// All edges valid at a specific retained `generation_id` whose confidence
-    /// meets `min_confidence`, queried directly from `edge_rows` using
-    /// `valid_from` / `valid_to` ranges.
+    /// meets `min_confidence`, decoded from `generation_edge_snapshots`.
     ///
     /// Returns `Ok(None)` when `generation_id` is not present in `generations`
     /// (for example, when it was pruned by retention).
@@ -515,7 +514,6 @@ impl Store {
         min_confidence: f32,
     ) -> Result<Option<Vec<crate::StoredEdge>>> {
         let min_confidence = crate::checked_min_confidence(min_confidence)?;
-        let floor_millis = devmap_extract::model::confidence_millis(min_confidence);
         let conn = lock_conn(&self.conn)?;
         let exists: bool = conn
             .query_row(
@@ -528,30 +526,49 @@ impl Store {
         if !exists {
             return Ok(None);
         }
-        let mut stmt = conn.prepare(
-            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                    e.edge_kind, e.confidence, e.resolution
-               FROM edge_rows e
-               JOIN paths sp ON sp.id = e.source_file_id
-               JOIN paths tp ON tp.id = e.target_file_id
-              WHERE e.valid_from <= ?1
-                AND (e.valid_to IS NULL OR ?1 < e.valid_to)
-                AND CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= ?2
-              ORDER BY sp.path, tp.path, e.source_symbol, e.target_symbol,
-                       e.edge_kind, e.confidence, e.resolution",
-        )?;
-        let rows = stmt.query_map(params![generation_id, floor_millis], |row| {
-            Ok(crate::StoredEdge {
-                source_file: row.get(0)?,
-                target_file: row.get(1)?,
-                source_symbol: row.get(2)?,
-                target_symbol: row.get(3)?,
-                edge_kind: row.get(4)?,
-                confidence: row.get::<_, f64>(5)? as f32,
-                resolution: row.get(6)?,
-            })
-        })?;
-        let edges: Vec<crate::StoredEdge> = rows.collect::<Result<_>>()?;
+        let snapshot_row: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT snapshot_blob
+                   FROM generation_edge_snapshots
+                  WHERE generation_id = ?1",
+                params![generation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(blob) = snapshot_row else {
+            return Ok(Some(Vec::new()));
+        };
+        let index = crate::edge_index::GenerationEdges::decode_snapshot(&blob, generation_id, None)
+            .map_err(|msg| {
+                refusal(format!(
+                    "corrupt edge snapshot for generation {generation_id}: {msg}"
+                ))
+            })?;
+        let mut edges = Vec::new();
+        for eid in 0..index.len() as u32 {
+            if !index.admits(eid, min_confidence) {
+                continue;
+            }
+            edges.push(crate::StoredEdge {
+                source_file: index.source_file(eid).to_owned(),
+                target_file: index.target_file(eid).to_owned(),
+                source_symbol: index.source_symbol(eid).to_owned(),
+                target_symbol: index.target_symbol(eid).to_owned(),
+                edge_kind: index.kind_label(eid).to_owned(),
+                confidence: index.confidence(eid),
+                resolution: index.resolution_label(eid).map(str::to_owned),
+            });
+        }
+        edges.sort_by(|a, b| {
+            a.source_file
+                .cmp(&b.source_file)
+                .then_with(|| a.target_file.cmp(&b.target_file))
+                .then_with(|| a.source_symbol.cmp(&b.source_symbol))
+                .then_with(|| a.target_symbol.cmp(&b.target_symbol))
+                .then_with(|| a.edge_kind.cmp(&b.edge_kind))
+                .then_with(|| a.confidence.total_cmp(&b.confidence))
+                .then_with(|| a.resolution.cmp(&b.resolution))
+        });
         Ok(Some(edges))
     }
 
@@ -1508,23 +1525,19 @@ impl Store {
     /// Test-facing: proving incremental output equals cold output needs the
     /// whole edge set, not a count.
     pub fn latest_edges_for_test(&self) -> Result<Vec<String>> {
-        let conn = lock_conn(&self.conn)?;
-        let mut stmt = conn.prepare(
-            "SELECT source_symbol, target_symbol, edge_kind, printf('%.5f', confidence)
-             FROM generation_edges
-             WHERE generation_id = (SELECT max(id) FROM generations)",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(format!(
-                    "{}>{}:{}:{}",
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?
-                ))
-            })?
-            .collect::<Result<Vec<_>>>()?;
+        let Some(index) = self.generation_edges()? else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::with_capacity(index.len());
+        for eid in 0..index.len() as u32 {
+            rows.push(format!(
+                "{}>{}:{}:{:.5}",
+                index.source_symbol(eid),
+                index.target_symbol(eid),
+                index.kind_label(eid),
+                index.confidence(eid),
+            ));
+        }
         Ok(rows)
     }
 
@@ -1617,11 +1630,14 @@ impl Store {
                     params![generation],
                     |row| row.get::<_, i64>(0).map(|n| n as usize),
                 )?;
-                let edges: usize = snapshot.query_row(
-                    "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
-                    params![generation],
-                    |row| row.get::<_, i64>(0).map(|n| n as usize),
-                )?;
+                let edges: usize = snapshot
+                    .query_row(
+                        "SELECT edge_count FROM generation_edge_snapshots WHERE generation_id = ?1",
+                        params![generation],
+                        |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
                 (nodes, edges)
             }
         };
@@ -3483,19 +3499,13 @@ generation {latest}; run `devmap status` to re-verify",
     /// them. `None` when there is no generation, or when it holds no edges —
     /// which is "nothing to say", not "reconstructed".
     pub fn latest_edge_resolution_source(&self) -> Result<Option<ResolutionSource>> {
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+        let Some(index) = self.generation_edges()? else {
             return Ok(None);
         };
-        let stored: Option<Option<String>> = snapshot
-            .query_row(
-                "SELECT resolution FROM generation_edges
-                 WHERE generation_id = ?1 ORDER BY ordinal LIMIT 1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(stored.map(|resolution| match resolution {
+        if index.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(match index.resolution_label(0) {
             Some(_) => ResolutionSource::Stored,
             None => ResolutionSource::Reconstructed,
         }))
@@ -3815,7 +3825,6 @@ generation {latest}; run `devmap status` to re-verify",
     /// judged: a reconstruction cannot convict the row. `None` when there is no
     /// generation.
     pub fn edge_confidence_mismatches(&self) -> Result<Option<usize>> {
-        use devmap_resolve::model::ResolutionKind;
         let conn = lock_conn(&self.conn)?;
         let stamp = Self::connection_stamp(&conn)?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
@@ -3837,40 +3846,36 @@ generation {latest}; run `devmap status` to re-verify",
                     |row| row.get(0),
                 )
                 .optional()?;
-            if persisted == Some(0) {
-                let has_mismatch: bool = snapshot.query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})",
-                        crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL
-                    ),
-                    [],
-                    |row| row.get::<_, i64>(0).map(|v| v != 0),
-                )?;
-                if !has_mismatch {
-                    if let Ok(mut checks) = self.generation_checks.lock() {
-                        checks.edge_confidence_mismatches = Some(Keyed::new(generation, stamp, 0));
-                    }
-                    return Ok(Some(0));
+            if let Some(count) = persisted {
+                let count = count.max(0) as usize;
+                if let Ok(mut checks) = self.generation_checks.lock() {
+                    checks.edge_confidence_mismatches = Some(Keyed::new(generation, stamp, count));
                 }
+                return Ok(Some(count));
             }
         }
-        let ladder: String = ResolutionKind::ALL
-            .iter()
-            .map(|kind| {
-                format!(
-                    " WHEN '{}' THEN {}",
-                    kind.label(),
-                    kind.confidence().to_millis()
-                )
-            })
-            .collect();
-        let sql = format!(
-            "SELECT COUNT(*) FROM generation_edges
-             WHERE generation_id = ?1 AND resolution IS NOT NULL
-               AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution{ladder} ELSE -1 END"
-        );
-        let count: i64 = snapshot.query_row(&sql, params![generation], |row| row.get(0))?;
-        let count = count.max(0) as usize;
+        let row: Option<Vec<u8>> = snapshot
+            .query_row(
+                "SELECT snapshot_blob
+                   FROM generation_edge_snapshots
+                  WHERE generation_id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let count = match row {
+            Some(blob) => {
+                let index =
+                    crate::edge_index::GenerationEdges::decode_snapshot(&blob, generation, None)
+                        .map_err(|msg| {
+                            refusal(format!(
+                                "corrupt edge snapshot for generation {generation}: {msg}"
+                            ))
+                        })?;
+                index.confidence_mismatches()
+            }
+            None => 0,
+        };
         if let Ok(mut checks) = self.generation_checks.lock() {
             checks.edge_confidence_mismatches = Some(Keyed::new(generation, stamp, count));
         }
@@ -5035,6 +5040,12 @@ mod generation_checks_memo {
             .expect("drop view");
     }
 
+    fn drop_table(store: &Store, table: &str) {
+        let conn = lock_conn(&store.conn).expect("connection");
+        conn.execute(&format!("DROP TABLE {table}"), [])
+            .expect("drop table");
+    }
+
     /// Within the age bound a warm repeat runs no SQL on the table (it is
     /// dropped, so any would fail); past the bound it is read again and the
     /// failure that a held pass would have hidden is reported.
@@ -5043,11 +5054,11 @@ mod generation_checks_memo {
         let store = seeded();
         let first = store.edge_confidence_mismatches().expect("first");
         assert_eq!(first, Some(0));
-        drop_view(&store, "generation_edges");
+        drop_table(&store, "generation_edge_snapshots");
         advance_to_just_inside_the_bound();
         let second = store
             .edge_confidence_mismatches()
-            .expect("within the bound a repeat must not touch generation_edges");
+            .expect("within the bound a repeat must not touch generation_edge_snapshots");
         assert_eq!(second, first);
         advance_past_the_bound();
         assert!(
@@ -5180,7 +5191,7 @@ mod generation_checks_memo {
         store.latest_file_hashes_shared().expect("held");
         // Another connection commits after the answers above were held.
         foreign
-            .execute("DROP VIEW generation_edges", [])
+            .execute("DROP TABLE generation_edge_snapshots", [])
             .expect("drop");
         foreign
             .execute("DROP VIEW generation_files", [])
@@ -5213,7 +5224,7 @@ mod generation_checks_memo {
             )
             .expect("generation");
         }
-        drop_view(&store, "generation_edges");
+        drop_table(&store, "generation_edge_snapshots");
         drop_view(&store, "generation_files");
         assert!(
             store.edge_confidence_mismatches().is_err(),
@@ -5355,14 +5366,13 @@ mod generation_checks_staleness {
         let changed = write(
             &f,
             writer,
-            "UPDATE edge_rows SET confidence = 0.2
-              WHERE valid_to IS NULL AND resolution IS NOT NULL",
+            "UPDATE generation_status_summary SET edge_confidence_mismatches = 1",
         );
-        assert!(changed > 0, "the fixture must hold a resolved edge");
+        assert!(changed > 0, "the fixture must hold a status summary row");
         assert_eq!(
             f.store.edge_confidence_mismatches().expect("reread"),
             Some(changed),
-            "{writer:?}: the held count outlived rewritten edge confidences"
+            "{writer:?}: the held count outlived rewritten edge confidence mismatches"
         );
     }
 

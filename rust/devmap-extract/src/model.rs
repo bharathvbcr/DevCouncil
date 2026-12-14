@@ -280,7 +280,7 @@ pub const DB_SIZE_GATE_STEADY_PER_FILE: u64 = 116 * 1024;
 /// which this crate cannot depend on; `retention_matches_the_store_constant` in
 /// devmap-store asserts the two agree so they cannot drift. It documents what
 /// the steady-state figure was measured under; it is no longer a multiplier.
-pub const DB_SIZE_GATE_RETAINED_GENERATIONS: u64 = 2;
+pub const DB_SIZE_GATE_RETAINED_GENERATIONS: u64 = 1;
 pub const DB_SIZE_GATE_FLOOR: u64 = 60 * 1024 * 1024;
 
 pub fn db_size_gate_bytes(file_count: u64) -> u64 {
@@ -3862,7 +3862,7 @@ mod gate_and_binding_tests {
         // SC27: the steady-state budget is its own measured figure (the
         // plateau after the retention ceiling), and is what a running
         // repository is measured against.
-        assert_eq!(DB_SIZE_GATE_RETAINED_GENERATIONS, 2, "2 generations kept");
+        assert_eq!(DB_SIZE_GATE_RETAINED_GENERATIONS, 1, "1 generation kept");
         assert_eq!(
             db_size_gate_steady_bytes(10_000),
             1_187_840_000,

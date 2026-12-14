@@ -12,7 +12,8 @@ use crate::schema::{
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
     MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
     MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
-    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V3_TO_V4,
+    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
+    MIGRATION_V3_TO_V4,
     MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
     MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
     READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
@@ -410,7 +411,28 @@ impl Store {
     /// The v33 rung: create the precomputed edge-snapshot and generation status
     /// summary tables ([`MIGRATION_V32_TO_V33`]).
     fn migrate_to_v33(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        if Self::relation_is_table(conn, "edge_rows")? {
+            conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        } else {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS generation_edge_snapshots (
+                     generation_id  INTEGER PRIMARY KEY,
+                     format_version INTEGER NOT NULL,
+                     edge_count     INTEGER NOT NULL,
+                     snapshot_blob  BLOB NOT NULL
+                 ) WITHOUT ROWID;
+                 CREATE TABLE IF NOT EXISTS generation_status_summary (
+                     generation_id              INTEGER PRIMARY KEY,
+                     node_count                 INTEGER NOT NULL,
+                     edge_count                 INTEGER NOT NULL,
+                     edge_confidence_mismatches INTEGER NOT NULL,
+                     payload_encoding_clean     INTEGER NOT NULL
+                 ) WITHOUT ROWID;
+                 CREATE INDEX IF NOT EXISTS idx_file_payloads_unconverted
+                     ON file_payloads(payload_id)
+                  WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL;",
+            )?;
+        }
         Ok(())
     }
 
@@ -518,6 +540,182 @@ impl Store {
     /// ([`MIGRATION_V38_TO_V39`]).
     fn migrate_to_v39(conn: &Connection) -> Result<()> {
         conn.execute_batch(MIGRATION_V38_TO_V39)
+    }
+
+    /// Stamp `store_metadata.extraction_dict_id` with the active trained zstd
+    /// dictionary ID so readers can verify dictionary availability.
+    pub(super) fn stamp_extraction_dict_id(conn: &Connection) -> Result<()> {
+        if !Self::relation_is_table(conn, "store_metadata")? {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO store_metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value
+             WHERE value IS NOT excluded.value",
+            params![
+                crate::payload_codec::STORE_METADATA_EXTRACTION_DICT_ID_KEY,
+                crate::payload_codec::EXTRACTION_DICT_ID_V1.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The v40 rung: compact store migration ([`MIGRATION_V39_TO_V40`]).
+    ///
+    /// Converts any retained generations' `edge_rows` into v2 CSR blobs in
+    /// `generation_edge_snapshots`, normalizes `payload_literals` and
+    /// `payload_clone_blocks`, drops `edge_rows`/`generation_edges`/`payload_literals`/
+    /// `generation_literals`, recreates contentless FTS5 (`nodes_fts`, `ask_fts`),
+    /// backfills FTS if `payload_nodes` is non-empty, and stamps `store_metadata`.
+    fn migrate_to_v40(conn: &Connection) -> Result<()> {
+        let is_v39_layout = Self::relation_is_table(conn, "payload_literals")?
+            && Self::has_column(conn, "payload_clone_blocks", "owner_name")?;
+        if !is_v39_layout {
+            // Already at v40 layout (e.g., a v40 store re-stamped to an earlier
+            // version and walked back up the ladder). Earlier rungs (such as v18
+            // and v31) may have recreated empty `edge_rows`/`generation_edges` or
+            // `generation_literals` artifacts; remove them so the schema matches
+            // a fresh v40 store.
+            for name in [
+                "generation_edges",
+                "edge_rows",
+                "generation_literals",
+                "payload_literals",
+            ] {
+                if Self::relation_is_table(conn, name)? {
+                    conn.execute(&format!("DROP TABLE IF EXISTS {name}"), [])?;
+                } else if Self::relation_exists(conn, name)? {
+                    conn.execute(&format!("DROP VIEW IF EXISTS {name}"), [])?;
+                }
+            }
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS store_metadata (
+                     key   TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 ) WITHOUT ROWID;",
+            )?;
+            Self::stamp_extraction_dict_id(conn)?;
+            return Ok(());
+        }
+
+        // Convert retained generations' `edge_rows` into v2 CSR snapshots before
+        // `MIGRATION_V39_TO_V40` drops `edge_rows`.
+        if Self::relation_is_table(conn, "edge_rows")? {
+            let gen_ids: Vec<i64> = {
+                let mut stmt = conn.prepare("SELECT id FROM generations ORDER BY id")?;
+                let rows = stmt.query_map([], |row| row.get(0))?;
+                rows.collect::<Result<Vec<_>>>()?
+            };
+            let mut edge_stmt = conn.prepare(
+                "SELECT src.path, tgt.path, e.source_symbol, e.target_symbol, e.edge_kind,
+                        e.confidence, e.resolution
+                   FROM edge_rows e
+                   JOIN paths src ON src.id = e.source_file_id
+                   JOIN paths tgt ON tgt.id = e.target_file_id
+                  WHERE e.valid_from <= ?1 AND (e.valid_to IS NULL OR ?1 < e.valid_to)
+                  ORDER BY e.edge_id",
+            )?;
+            let mut upsert_snap = conn.prepare(
+                "INSERT OR REPLACE INTO generation_edge_snapshots
+                    (generation_id, format_version, edge_count, snapshot_blob)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut upsert_summary = conn.prepare(
+                "INSERT INTO generation_status_summary
+                    (generation_id, node_count, edge_count, edge_confidence_mismatches, payload_encoding_clean)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(generation_id) DO UPDATE SET
+                    edge_count = excluded.edge_count,
+                    edge_confidence_mismatches = excluded.edge_confidence_mismatches",
+            )?;
+            let unconverted_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM file_payloads
+                  WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            let payload_encoding_clean = i64::from(unconverted_count == 0);
+            for gen_id in gen_ids {
+                let mut builder = crate::edge_index::GenerationEdgesBuilder::with_capacity(0);
+                let mut rows = edge_stmt.query(params![gen_id])?;
+                while let Some(row) = rows.next()? {
+                    let src_path: String = row.get(0)?;
+                    let tgt_path: String = row.get(1)?;
+                    let src_sym: String = row.get(2)?;
+                    let tgt_sym: String = row.get(3)?;
+                    let edge_kind: String = row.get(4)?;
+                    let confidence: f64 = row.get(5)?;
+                    let resolution: Option<String> = row.get(6)?;
+                    let src_id = builder.intern_file(&src_path);
+                    let tgt_id = builder.intern_file(&tgt_path);
+                    builder
+                        .push_ranked(
+                            src_id,
+                            tgt_id,
+                            &src_sym,
+                            &tgt_sym,
+                            &edge_kind,
+                            confidence,
+                            resolution.as_deref(),
+                        )
+                        .map_err(|err| refusal(format!("migrate_to_v40 edge error: {err}")))?;
+                }
+                let edges = builder
+                    .finish_with_stored_evidence(None, crate::edge_index::EdgeOrder::ReadOrder)
+                    .map_err(|err| refusal(format!("migrate_to_v40 edge resolution error: {err}")))?;
+                let gen_u32 = u32::try_from(gen_id)
+                    .map_err(|err| refusal(format!("generation_id out of range: {err}")))?;
+                let blob = edges
+                    .encode_snapshot(gen_u32)
+                    .map_err(|err| refusal(format!("migrate_to_v40 CSR encode failed: {err}")))?;
+                let edge_count = i64::try_from(edges.len())
+                    .map_err(|err| refusal(format!("edge_count overflow: {err}")))?;
+                let mismatches = i64::try_from(edges.confidence_mismatches())
+                    .map_err(|err| refusal(format!("mismatch overflow: {err}")))?;
+                upsert_snap.execute(params![
+                    gen_id,
+                    i64::from(crate::edge_index::EDGE_SNAPSHOT_FORMAT_VERSION),
+                    edge_count,
+                    blob,
+                ])?;
+                let node_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM payload_nodes n
+                       JOIN file_rows r ON r.payload_id = n.payload_id
+                      WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+                    params![gen_id],
+                    |row| row.get(0),
+                )?;
+                upsert_summary.execute(params![
+                    gen_id,
+                    node_count,
+                    edge_count,
+                    mismatches,
+                    payload_encoding_clean,
+                ])?;
+            }
+        }
+
+        conn.execute_batch(MIGRATION_V39_TO_V40)?;
+
+        // Repopulate contentless FTS5 indexes when migrating a populated store.
+        let has_nodes: bool = conn
+            .query_row("SELECT 1 FROM payload_nodes LIMIT 1", [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if has_nodes {
+            conn.execute_batch(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 SELECT (n.payload_id << 24) | n.ord_in_file, n.name, n.qualified_name, p.path
+                   FROM payload_nodes n
+                   JOIN file_payloads fp ON fp.payload_id = n.payload_id
+                   JOIN paths p ON p.id = fp.file_id
+                  ORDER BY n.payload_id, n.ord_in_file;",
+            )?;
+            Self::backfill_ask_fts(conn)?;
+        }
+
+        Self::stamp_extraction_dict_id(conn)?;
+        Self::release_free_pages(conn)
     }
 
     /// Compress every stored extraction that is still text and give every
@@ -1068,6 +1266,7 @@ impl Store {
             Self::migrate_to_v37(tx)?;
             Self::migrate_to_v38(tx)?;
             Self::migrate_to_v39(tx)?;
+            Self::migrate_to_v40(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1540,6 +1739,11 @@ impl Store {
             Self::migrate_to_v39(conn)?;
             conn.execute("PRAGMA user_version = 39", [])?;
             version = 39;
+        }
+        if version == 39 {
+            Self::migrate_to_v40(conn)?;
+            conn.execute("PRAGMA user_version = 40", [])?;
+            version = 40;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

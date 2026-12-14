@@ -74,10 +74,10 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
         .unwrap();
     }
 
-    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts), migrate_to_v33, migrate_to_v34, migrate_to_v35, migrate_to_v36, migrate_to_v37, migrate_to_v38 and migrate_to_v39.
+    // Re-opening as writer runs the migration ladder up to CURRENT_SCHEMA_VERSION (40).
     let store = Store::open(&db).unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 40);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let version: i32 = conn
@@ -89,7 +89,10 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
         })
         .unwrap();
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(floor, 30, "v30 read-only readers must still be admitted");
+    assert_eq!(
+        floor, MIN_READER_SCHEMA_VERSION,
+        "v40 requires readers at schema 40 or newer"
+    );
 
     // Querying by camelCase-split docstring terms ("llm", "cache", "timeout")
     // and symbol name terms ("http", "response") must find parseHTTPResponse.
@@ -294,16 +297,28 @@ fn docstring_tokens_in_ask_fts_are_bounded() {
     write_sample_store(&db, &huge_doc);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
-    let stored_doc: String = conn
+    let last_included = format!("word{:04}", MAX_ASK_FTS_DOCSTRING_TOKENS - 1);
+    let first_excluded = format!("word{:04}", MAX_ASK_FTS_DOCSTRING_TOKENS);
+    let included_hits: i64 = conn
         .query_row(
-            "SELECT docstring FROM ask_fts WHERE name LIKE '%http%'",
-            [],
+            "SELECT COUNT(*) FROM ask_fts WHERE ask_fts MATCH ?1",
+            [format!("docstring:{last_included}")],
             |row| row.get(0),
         )
         .unwrap();
-    let count = stored_doc.split_whitespace().count();
+    let excluded_hits: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ask_fts WHERE ask_fts MATCH ?1",
+            [format!("docstring:{first_excluded}")],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(
-        count, MAX_ASK_FTS_DOCSTRING_TOKENS,
-        "docstring tokens must be bounded at MAX_ASK_FTS_DOCSTRING_TOKENS"
+        included_hits, 1,
+        "token #{last_included} within MAX_ASK_FTS_DOCSTRING_TOKENS must be indexed"
+    );
+    assert_eq!(
+        excluded_hits, 0,
+        "token #{first_excluded} past MAX_ASK_FTS_DOCSTRING_TOKENS must be truncated"
     );
 }

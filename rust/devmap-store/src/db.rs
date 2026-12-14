@@ -1745,71 +1745,6 @@ pub struct StoredEdge {
     pub resolution: Option<String>,
 }
 
-/// One generation's `paths` rows, ordered once so a path comparison is a `u32`
-/// comparison.
-///
-/// The edge read orders ~100k rows on two path strings. Interning them here
-/// costs one scan of a 1,567-row table and turns both keys into ranks whose
-/// integer order *is* the byte order of the paths they stand for — see
-/// [`edge_read_order`].
-struct PathRanks {
-    /// Paths in ascending byte order. A rank indexes this.
-    ordered: Vec<String>,
-    /// `paths.id` to its rank in [`Self::ordered`].
-    rank_by_id: std::collections::HashMap<i64, u32>,
-}
-
-impl PathRanks {
-    fn read(conn: &Connection) -> Result<Self> {
-        let mut stmt = conn.prepare("SELECT id, path FROM paths")?;
-        let mut rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>>>()?;
-        // Byte order, which is what SQLite's default BINARY collation compares
-        // and therefore what the `ORDER BY sp.path, tp.path` this replaces was.
-        rows.sort_unstable_by(|left, right| left.1.cmp(&right.1));
-        let rank_by_id = rows
-            .iter()
-            .enumerate()
-            .map(|(rank, (id, _))| (*id, rank as u32))
-            .collect();
-        Ok(Self {
-            ordered: rows.into_iter().map(|(_, path)| path).collect(),
-            rank_by_id,
-        })
-    }
-
-    /// The rank of a `paths.id`, or an error.
-    ///
-    /// An edge naming a path row that is not there is a **refusal**, not a
-    /// dropped edge. The `INNER JOIN` this replaces answered the same question
-    /// by omitting the row, so a store whose `paths` table had lost an entry
-    /// answered "nothing depends on this" from a graph it had only partly
-    /// read — the same failure `edge_kind_from_stored` refuses for an unknown
-    /// kind. `generation_edges.source_file_id` is `REFERENCES paths(id)`, so a
-    /// well-formed store cannot reach this.
-    fn rank_of(&self, id: i64) -> Result<u32> {
-        self.rank_by_id.get(&id).copied().ok_or_else(|| {
-            refusal(format!(
-                "generation edge names path id {id}, which is not in `paths`; \
-                 the store is inconsistent and answering over the edges that \
-                 remain would be a wrong answer rather than a partial one"
-            ))
-        })
-    }
-
-    fn path_of(&self, rank: u32) -> &str {
-        &self.ordered[rank as usize]
-    }
-
-    /// How many distinct `paths` rows this generation's store holds.
-    fn len(&self) -> usize {
-        self.ordered.len()
-    }
-}
-
 /// Everything about an edge that a generation stores, as one hashable value.
 ///
 /// The identity a v18 validity range is keyed on: two rows with this tuple are
@@ -2203,6 +2138,9 @@ pub struct GenerationWriteOpts {
     /// Normalized package boundaries, member prefixes, and declared inter-package
     /// dependencies to persist for this generation.
     pub package_manifests: Option<devmap_extract::PackageManifestSet>,
+    /// Opt-in 16-bit b-bit MinHash sketches (128 bytes instead of 256 bytes per
+    /// sketch). Off by default to preserve exact 32-bit MinHash Jaccard estimates.
+    pub compact_sketch_16bit: bool,
 }
 
 /// What one generation write spent, charged to the relation that spent it.
@@ -2664,7 +2602,8 @@ fn append_kinds(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, kinds: &[Str
 /// The literal sites of one generation, as `l`, under the file row `r` that
 /// brings each payload into it. Binds the generation with the first `?`; a
 /// caller adds `JOIN paths p ON p.id = r.file_id` for the path.
-pub(crate) const LITERAL_SITES: &str = "payload_literals l
+pub(crate) const LITERAL_SITES: &str = "payload_literals_norm l
+     JOIN literal_symbols ls ON ls.symbol_id = l.symbol_id
      JOIN file_rows r ON r.payload_id = l.payload_id
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
@@ -3071,21 +3010,6 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "analyzer_version",
         ],
     ),
-    (
-        "generation_edges",
-        &[
-            "generation_id",
-            "ordinal",
-            "source_file_id",
-            "target_file_id",
-            "source_symbol",
-            "target_symbol",
-            "edge_kind",
-            "confidence",
-            "resolution",
-            "candidate_total",
-        ],
-    ),
     // The v17 payload split's two base tables. They were validated only
     // transitively, through the `generation_files` view that joins them — so a
     // migration that produced the view over the wrong shape, or dropped one of
@@ -3112,27 +3036,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "generation_file_rows",
         &["generation_id", "file_id", "payload_id"],
     ),
-    // v18's two base tables, listed for the same reason v17's are: the views
-    // above are validated through `PRAGMA table_info`, which answers for a view
-    // without saying anything about what it is a view *over*. A migration that
-    // built the view over the wrong shape would pass the check above and fail at
-    // the first write.
-    (
-        "edge_rows",
-        &[
-            "edge_id",
-            "source_file_id",
-            "target_file_id",
-            "source_symbol",
-            "target_symbol",
-            "edge_kind",
-            "confidence",
-            "resolution",
-            "candidate_total",
-            "valid_from",
-            "valid_to",
-        ],
-    ),
+    // v18's unresolved base table (edges moved to compact CSR snapshots in v40).
     (
         "unresolved_rows",
         &[
@@ -3220,18 +3124,6 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "evidence_sites",
             "evidence_path",
             "evidence_byte",
-        ],
-    ),
-    (
-        "generation_literals",
-        &[
-            "generation_id",
-            "file_id",
-            "line",
-            "span_start",
-            "value",
-            "qualified_name",
-            "symbol_name",
         ],
     ),
     (
@@ -3327,31 +3219,30 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_sketch",
         ],
     ),
+    ("store_metadata", &["key", "value"]),
+    ("literal_symbols", &["symbol_id", "qualified_name", "symbol_name"]),
+    (
+        "payload_literals_norm",
+        &["payload_id", "line", "span_start", "value", "symbol_id"],
+    ),
+    (
+        "clone_block_owners",
+        &["owner_id", "owner_name", "owner_qualified_name"],
+    ),
+    ("clone_block_kinds", &["kind_id", "block_kind"]),
     (
         "payload_clone_blocks",
         &[
             "payload_id",
             "ord_in_file",
-            "owner_name",
-            "owner_qualified_name",
-            "block_kind",
+            "owner_id",
+            "kind_id",
             "span_start",
             "span_end",
             "body_exact",
             "body_structural",
             "body_nodes",
             "body_sketch",
-        ],
-    ),
-    (
-        "payload_literals",
-        &[
-            "payload_id",
-            "line",
-            "span_start",
-            "value",
-            "qualified_name",
-            "symbol_name",
         ],
     ),
     (

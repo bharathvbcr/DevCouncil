@@ -684,35 +684,54 @@ fn file_record(file: &File, sha256: String) -> Result<FileRecord> {
     }
 }
 
-/// Refuse `file` unless it is the one the lease recorded: same length, times,
-/// inode and device. An in-place edit that restores `mtime` still moves
-/// `ctime`, which user space cannot set.
+/// Refuse `file` unless it is the one the lease recorded: same length, mtime,
+/// inode, and device.
+///
+/// Fast path: when `ctime_ns` also matches, return immediately without reading
+/// file bytes. Because sealed immutable bases are hardlinked across stacked
+/// worktrees, creating a new lane's link or GC unlinking the cache entry
+/// updates `nlink` on the shared inode, which POSIX requires to advance
+/// `ctime`. When only `ctime_ns` differs, verify the file's SHA-256 against
+/// `record.sha256` so benign link-count changes succeed while an in-place edit
+/// with a restored `mtime` is still refused.
 fn check_identity(file: &File, record: &FileRecord, what: &str, lease_path: &Path) -> Result<()> {
     let now = file_record(file, record.sha256.clone())?;
-    if now != *record {
-        bail!(
-            "the lane's {what} was replaced or modified after it was admitted \
-             (recorded len/mtime_ns/ctime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
-            (
-                record.len,
-                record.mtime_ns,
-                record.ctime_ns,
-                record.ino,
-                record.dev,
-                record.ino_hi
-            ),
-            (
-                now.len,
-                now.mtime_ns,
-                now.ctime_ns,
-                now.ino,
-                now.dev,
-                now.ino_hi
-            ),
-            restack_hint(lease_path)
-        );
+    if now == *record {
+        return Ok(());
     }
-    Ok(())
+    let only_ctime_changed = now.sha256 == record.sha256
+        && now.len == record.len
+        && now.mtime_ns == record.mtime_ns
+        && now.ino == record.ino
+        && now.dev == record.dev
+        && now.ino_hi == record.ino_hi;
+    if only_ctime_changed {
+        let actual_sha = sha256_of_open_file(file)?;
+        if actual_sha == record.sha256 {
+            return Ok(());
+        }
+    }
+    bail!(
+        "the lane's {what} was replaced or modified after it was admitted \
+         (recorded len/mtime_ns/ctime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
+        (
+            record.len,
+            record.mtime_ns,
+            record.ctime_ns,
+            record.ino,
+            record.dev,
+            record.ino_hi
+        ),
+        (
+            now.len,
+            now.mtime_ns,
+            now.ctime_ns,
+            now.ino,
+            now.dev,
+            now.ino_hi
+        ),
+        restack_hint(lease_path)
+    );
 }
 
 /// Open `name` in `dir` by descriptor and refuse it unless it is sealed. With
@@ -1127,14 +1146,38 @@ fn admit_published_base(
         }
     };
 
-    // Clone the open file, then admit the clone: it is a separate inode in the
-    // lane's own directory, so what is hashed is what will be served.
+    // Hardlink the sealed read-only base file on the same filesystem so stacked
+    // worktrees share a single inode without duplicating hundreds of MiB per
+    // lane. Verify the linked entry's (dev, ino) matches the pinned `source`
+    // descriptor to prevent TOCTOU swaps, and fall back to `clone_or_copy_file`
+    // across filesystems or if linking fails.
     let admit_clone = |source: &File,
                        name: &str,
                        expected_sha: &str|
      -> Result<(File, PathBuf, FileRecord)> {
         let path = private.join(name);
-        clone_or_copy_file(source, &path)?;
+        let mut linked = false;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(src_meta) = source.metadata() {
+                let src_path = entry.join(name);
+                if std::fs::hard_link(&src_path, &path).is_ok() {
+                    if let Ok(dst_meta) = std::fs::symlink_metadata(&path) {
+                        if dst_meta.dev() == src_meta.dev() && dst_meta.ino() == src_meta.ino() {
+                            linked = true;
+                        } else {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        if !linked {
+            clone_or_copy_file(source, &path)?;
+        }
         set_file_readonly(&path)?;
         let clone = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
         let sha = sha256_of_open_file(&clone)?;
@@ -1638,31 +1681,31 @@ fn remove_readonly_tree(dir: &Path) -> Result<()> {
     if fs::symlink_metadata(dir).is_err() {
         return Ok(());
     }
+    #[cfg(unix)]
+    make_dirs_writable_best_effort(dir);
+    #[cfg(not(unix))]
     make_tree_writable_best_effort(dir);
     fs::remove_dir_all(dir)?;
     Ok(())
 }
 
-fn make_tree_writable_best_effort(path: &Path) {
+/// On Unix, unlinking a read-only file only requires write permission on its
+/// parent directory. Chmodding the files themselves would strip the `0o444`
+/// immutability seal from any hardlinked lane sharing the same inode.
+#[cfg(unix)]
+fn make_dirs_writable_best_effort(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return;
     }
-    if meta.is_dir() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            make_dirs_writable_best_effort(&entry.path());
         }
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                make_tree_writable_best_effort(&entry.path());
-            }
-        }
-    } else {
-        let _ = set_file_writable(path);
     }
 }
 
@@ -7128,15 +7171,23 @@ mod tests {
         bases_root_dir(&registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap())
     }
 
-    /// Flip the last byte of `file` (made writable first), then reseal it.
+    /// Replace `file` with a copy whose last byte is flipped, then reseal it.
+    ///
+    /// Unlinking before writing avoids mutating or chmodding a shared hardlinked
+    /// inode that an already-admitted lane holds.
     #[cfg(feature = "parse")]
     fn corrupt_last_byte(file: &Path) {
-        make_tree_writable_best_effort(file.parent().unwrap());
+        let parent = file.parent().unwrap();
+        #[cfg(unix)]
+        set_dir_mode(parent, 0o755).unwrap();
         let mut bytes = fs::read(file).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
+        fs::remove_file(file).unwrap();
         fs::write(file, &bytes).unwrap();
         set_file_readonly(file).unwrap();
+        #[cfg(unix)]
+        set_dir_mode(parent, 0o555).unwrap();
     }
 
     #[cfg(feature = "parse")]
@@ -8109,7 +8160,8 @@ mod tests {
         let entry = published_dir(&anchor, &lease);
         let manifest = entry.join("manifest.json");
         let good = fs::read(&manifest).unwrap();
-        make_tree_writable(&entry);
+        set_dir_mode(&entry, 0o755).unwrap();
+        set_file_writable(&manifest).unwrap();
         let head_of = |lane: &Path| {
             StackedStore::open(lane)
                 .expect("a lane does not read the cache manifest")
@@ -8657,8 +8709,12 @@ mod tests {
         let base_dir = lease.base_dir();
         let sqlite = base_dir.join("base.sqlite");
         let hold = base_dir.join("hold.sqlite");
+        // Replace base.sqlite with a copied file (different inode, same bytes)
+        // and reseal it read-only.
         fs::rename(&sqlite, &hold).unwrap();
-        fs::rename(&hold, &sqlite).unwrap();
+        fs::copy(&hold, &sqlite).unwrap();
+        set_file_readonly(&sqlite).unwrap();
+        let _ = fs::remove_file(&hold);
         match StackedStore::open(&lane) {
             Err(e) => {
                 let m = format!("{e:#}");

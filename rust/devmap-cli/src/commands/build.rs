@@ -1138,6 +1138,7 @@ fn run_build(
         over_limit: Some(discovery_inventory.over_limit),
         package_manifests: Some(package_manifests),
         verify_every_row: *verify_rows,
+        compact_sketch_16bit: false,
     };
     let head_sha =
         current_git_head(path).unwrap_or_else(|_| devmap_store::UNAVAILABLE_HEAD.to_string());

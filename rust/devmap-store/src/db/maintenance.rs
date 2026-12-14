@@ -207,9 +207,12 @@ impl Store {
         Ok(out)
     }
 
-    /// Fraction of the database that must be free before a full `VACUUM` earns
-    /// its exclusive lock and whole-file rewrite.
-    pub const VACUUM_FREELIST_RATIO: f64 = 0.05;
+    /// Fraction of the database that must be free before a reclaim runs.
+    pub const VACUUM_FREELIST_RATIO: f64 = 0.02;
+
+    /// Absolute free-byte floor above which a reclaim runs even if the ratio
+    /// is below [`Self::VACUUM_FREELIST_RATIO`].
+    pub const VACUUM_MIN_FREE_BYTES: i64 = 16 * 1024 * 1024;
 
     /// Whether the current page accounting justifies a `VACUUM`.
     ///
@@ -224,6 +227,19 @@ impl Store {
     /// effect it does not reliably produce.
     pub fn should_vacuum(freelist_count: i64, page_count: i64) -> bool {
         page_count > 0 && (freelist_count as f64 / page_count as f64) > Self::VACUUM_FREELIST_RATIO
+    }
+
+    /// Like [`Self::should_vacuum`], also triggering when free bytes reach
+    /// [`Self::VACUUM_MIN_FREE_BYTES`].
+    pub fn should_vacuum_with_page_size(
+        freelist_count: i64,
+        page_count: i64,
+        page_size: i64,
+    ) -> bool {
+        Self::should_vacuum(freelist_count, page_count)
+            || (page_count > 0
+                && page_size > 0
+                && freelist_count.saturating_mul(page_size) >= Self::VACUUM_MIN_FREE_BYTES)
     }
 
     /// Rewrite an existing store at [`Self::PAGE_SIZE`].
@@ -375,7 +391,8 @@ impl Store {
         let conn = lock_conn(&self.conn)?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-        if !Self::should_vacuum(freelist_count, page_count) {
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        if !Self::should_vacuum_with_page_size(freelist_count, page_count, page_size) {
             return Ok(VacuumOutcome {
                 freelist_before: freelist_count,
                 page_count_before: page_count,
@@ -947,7 +964,7 @@ impl Store {
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_clone_blocks WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
+        tx.prepare_cached("DELETE FROM payload_literals_norm WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
@@ -1126,10 +1143,6 @@ impl Store {
         // made SQLite plan every *read* as a MULTI-INDEX OR over 102,083 rowid
         // lookups and cost a cold `impact` 40 ms — see `VALIDITY_RANGE_TABLES`.
         let cutoff = gen_ids[keep_generations - 1];
-        tx.execute(
-            "DELETE FROM edge_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
-            params![cutoff],
-        )?;
         let ledger_rows_deleted = tx.execute(
             "DELETE FROM unresolved_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
@@ -1183,9 +1196,23 @@ impl Store {
             "DELETE FROM paths WHERE id NOT IN (SELECT file_id FROM file_payloads)
                 AND id NOT IN (SELECT file_id FROM file_rows)
                 AND id NOT IN (SELECT file_id FROM digest_rows)
-                AND id NOT IN (SELECT source_file_id FROM edge_rows)
-                AND id NOT IN (SELECT target_file_id FROM edge_rows)
                 AND id NOT IN (SELECT source_file_id FROM unresolved_rows)",
+            [],
+        )?;
+
+        tx.execute(
+            "DELETE FROM literal_symbols
+              WHERE symbol_id NOT IN (SELECT symbol_id FROM payload_literals_norm)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM clone_block_owners
+              WHERE owner_id NOT IN (SELECT owner_id FROM payload_clone_blocks)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM clone_block_kinds
+              WHERE kind_id NOT IN (SELECT kind_id FROM payload_clone_blocks)",
             [],
         )?;
 

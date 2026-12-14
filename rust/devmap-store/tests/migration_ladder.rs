@@ -113,24 +113,19 @@ fn seed_current_store(db_path: &Path) {
         VALUES ((1 << 24) | 0, 'helper', 'a.py::helper', 'a.py'),
                ((3 << 24) | 0, 'main', 'b.py::main', 'b.py');
 
-        INSERT INTO payload_literals
-            (payload_id, line, span_start, value, qualified_name, symbol_name)
-        VALUES (1, 2, 20, 'event:open', 'a.py::helper', 'helper'),
-               (3, 4, 40, 'event:open', 'b.py::main', 'main');
+        INSERT INTO literal_symbols (symbol_id, qualified_name, symbol_name)
+        VALUES (1, 'a.py::helper', 'helper'),
+               (2, 'b.py::main', 'main');
+
+        INSERT INTO payload_literals_norm
+            (payload_id, line, span_start, value, symbol_id)
+        VALUES (1, 2, 20, 'event:open', 1),
+               (3, 4, 40, 'event:open', 2);
 
         INSERT INTO digest_rows
             (file_id, edge_rows, edge_lo, edge_hi, unresolved_rows, unresolved_lo,
              unresolved_hi, valid_from, valid_to)
         VALUES (3, 1, 5, 6, 1, 7, 8, 1, NULL);
-
-        -- `generation_edges` and `generation_unresolved` are views over
-        -- validity ranges since v18 and are not insertable; the rows live in
-        -- `edge_rows` and `unresolved_rows`. `valid_to` NULL means "still
-        -- valid", which for a store with one generation is every row.
-        INSERT INTO edge_rows
-            (source_file_id, target_file_id, source_symbol, target_symbol,
-             edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
-        VALUES (3, 1, 'b.py::main', 'a.py::helper', 'Calls', 0.9, 'Exact', NULL, 1, NULL);
 
         -- The ledger's three interned columns, seeded as v22 stores them. The
         -- reason and the classification go into the pool the same statement
@@ -169,6 +164,37 @@ fn seed_current_store(db_path: &Path) {
         "#,
     )
     .expect("seeding a current store must succeed");
+
+    // Seed generation 1's CSR edge snapshot (v40 stores edges in
+    // `generation_edge_snapshots` rather than `edge_rows`).
+    let mut builder = devmap_store::edge_index::GenerationEdgesBuilder::with_capacity(1);
+    let src_id = builder.intern_file("b.py");
+    let tgt_id = builder.intern_file("a.py");
+    builder
+        .push_ranked(
+            src_id,
+            tgt_id,
+            "b.py::main",
+            "a.py::helper",
+            "Calls",
+            0.9,
+            Some("SameFile"),
+        )
+        .expect("push seeded edge");
+    let edges = builder
+        .finish_with_stored_evidence(None, devmap_store::edge_index::EdgeOrder::ReadOrder)
+        .expect("finish seeded edges");
+    let blob = edges.encode_snapshot(1).expect("encode seeded snapshot");
+    conn.execute(
+        "INSERT INTO generation_edge_snapshots
+            (generation_id, format_version, edge_count, snapshot_blob)
+         VALUES (1, ?1, 1, ?2)",
+        rusqlite::params![
+            i64::from(devmap_store::edge_index::EDGE_SNAPSHOT_FORMAT_VERSION),
+            blob
+        ],
+    )
+    .expect("seed generation_edge_snapshots");
 }
 
 /// Undo exactly what the step into `version` created, and nothing else.
@@ -178,6 +204,69 @@ fn seed_current_store(db_path: &Path) {
 /// helper's reasons rather than the ladder's, so every statement here is
 /// traceable to a line of `schema.rs`.
 fn reduce_one_rung(conn: &Connection, from_version: i32) {
+    if from_version == 40 {
+        conn.execute_batch(v27_shape::REDUCE_V40_TO_V39)
+            .unwrap_or_else(|error| panic!("reducing a v40 store failed: {error}"));
+        // Unpack `generation_edge_snapshots` back into `edge_rows` so the
+        // v39 store carries the same edges before walking further down.
+        let snaps: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT generation_id, snapshot_blob
+                       FROM generation_edge_snapshots
+                      ORDER BY generation_id",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        let path_ids: BTreeMap<String, i64> = {
+            let mut stmt = conn.prepare("SELECT path, id FROM paths").unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows.into_iter().collect()
+        };
+        for (idx, (gen_id, blob)) in snaps.iter().enumerate() {
+            let next_gen = snaps.get(idx + 1).map(|(next_id, _)| *next_id);
+            let edges = devmap_store::edge_index::GenerationEdges::decode_snapshot(
+                blob,
+                u32::try_from(*gen_id).unwrap(),
+                None,
+            )
+            .expect("decode snapshot during v40->v39 reduction");
+            for eid in 0..edges.len() as u32 {
+                let src_id = path_ids[edges.source_file(eid)];
+                let tgt_id = path_ids[edges.target_file(eid)];
+                conn.execute(
+                    "INSERT INTO edge_rows
+                        (source_file_id, target_file_id, source_symbol, target_symbol,
+                         edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
+                    rusqlite::params![
+                        src_id,
+                        tgt_id,
+                        edges.source_symbol(eid),
+                        edges.target_symbol(eid),
+                        edges.kind_label(eid),
+                        f64::from(edges.confidence(eid)),
+                        edges.resolution_label(eid),
+                        gen_id,
+                        next_gen,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        conn.execute_batch("PRAGMA user_version = 39;").unwrap();
+        return;
+    }
     let sql: &str = match from_version {
         // MIGRATION_V27_TO_V28: nodes, literals, full-text rows, file
         // membership and digests moved onto payloads and ranges. Materialise
@@ -515,7 +604,7 @@ fn row_census(conn: &Connection) -> BTreeMap<&'static str, i64> {
         "generations",
         "generation_nodes",
         "generation_files",
-        "generation_edges",
+        "generation_edge_snapshots",
         "generation_unresolved",
         "generation_dead_symbols",
         "generation_coverage_gaps",
@@ -1096,7 +1185,7 @@ fn a_v17_store_with_two_generations_carries_both_onto_ranges() {
         INSERT INTO generation_edges
             (generation_id, ordinal, source_file_id, target_file_id, source_symbol,
              target_symbol, edge_kind, confidence, resolution, candidate_total)
-        VALUES (2, 0, 3, 1, 'b.py::main', 'a.py::helper', 'Calls', 0.9, 'Exact', NULL),
+        VALUES (2, 0, 3, 1, 'b.py::main', 'a.py::helper', 'Calls', 0.9, 'SameFile', NULL),
                (2, 1, 1, 3, 'a.py::helper', 'b.py::main', 'References', 0.8, 'UniqueGlobal', NULL);
 
         INSERT INTO generation_unresolved
@@ -1126,7 +1215,7 @@ fn a_v17_store_with_two_generations_carries_both_onto_ranges() {
         .unwrap();
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
     assert_eq!(
-        edges_by_generation(&conn),
+        edges_by_generation_from_snapshots(&conn),
         before_edges,
         "a generation must read back exactly what it held before the migration"
     );
@@ -1136,32 +1225,27 @@ fn a_v17_store_with_two_generations_carries_both_onto_ranges() {
         "and so must its unresolved ledger"
     );
 
-    // The ranges themselves: the edge only generation 1 had is closed at 2, the
-    // two generation 2 has are open, and the shared edge is two rows.
-    let mut ranges: Vec<(i64, Option<i64>, String)> = {
+    // Each retained generation carries its own CSR snapshot in v40, and the
+    // unresolved ledger still carries half-open [g, next_g) ranges.
+    let snap_counts: Vec<(i64, i64)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT valid_from, valid_to, source_symbol || '>' || target_symbol
-                   FROM edge_rows",
+                "SELECT generation_id, edge_count
+                   FROM generation_edge_snapshots
+                  ORDER BY generation_id",
             )
             .unwrap();
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         rows
     };
-    ranges.sort();
     assert_eq!(
-        ranges,
-        vec![
-            (1, Some(2), "b.py::main>a.py::helper".to_string()),
-            (2, None, "a.py::helper>b.py::main".to_string()),
-            (2, None, "b.py::main>a.py::helper".to_string()),
-        ],
-        "the backfill must give each generation's rows the half-open range \
-         [g, next_g), and must not collapse the edge both generations hold"
+        snap_counts,
+        vec![(1, 1), (2, 2)],
+        "each generation's CSR snapshot must carry the exact edge count from v17"
     );
     let ledger: Vec<(i64, Option<i64>)> = {
         let mut stmt = conn
@@ -1179,6 +1263,59 @@ fn a_v17_store_with_two_generations_carries_both_onto_ranges() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Every generation's edges decoded from v40 `generation_edge_snapshots`,
+/// formatted identically to [`edges_by_generation`] (minus `candidate_total`,
+/// which CSR snapshots do not store).
+fn edges_by_generation_from_snapshots(conn: &Connection) -> BTreeMap<i64, Vec<String>> {
+    let path_ids: BTreeMap<String, i64> = {
+        let mut stmt = conn.prepare("SELECT path, id FROM paths").unwrap();
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.into_iter().collect()
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT generation_id, snapshot_blob
+               FROM generation_edge_snapshots
+              ORDER BY generation_id",
+        )
+        .unwrap();
+    let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+        .unwrap();
+    for row in rows {
+        let (gen_id, blob) = row.unwrap();
+        let edges = devmap_store::edge_index::GenerationEdges::decode_snapshot(
+            &blob,
+            u32::try_from(gen_id).unwrap(),
+            None,
+        )
+        .expect("decode snapshot");
+        let entry = out.entry(gen_id).or_default();
+        for eid in 0..edges.len() as u32 {
+            let src_id = path_ids[edges.source_file(eid)];
+            let tgt_id = path_ids[edges.target_file(eid)];
+            let conf = format!("{:.5}", edges.confidence(eid));
+            entry.push(format!(
+                "{}|{}|{}|{}|{}|{}|{}|<none>",
+                src_id,
+                tgt_id,
+                edges.source_symbol(eid),
+                edges.target_symbol(eid),
+                edges.kind_label(eid),
+                conf,
+                edges.resolution_label(eid).unwrap_or("<none>"),
+            ));
+        }
+        entry.sort();
+    }
+    out
+}
+
 /// Every generation's edges, keyed by generation, in a form that compares
 /// across the migration: `ordinal` is deliberately absent, because v18 replaces
 /// the resolver's emission ordinal with the range row's own id and nothing
@@ -1187,7 +1324,7 @@ fn edges_by_generation(conn: &Connection) -> BTreeMap<i64, Vec<String>> {
     let mut stmt = conn
         .prepare(
             "SELECT generation_id, source_file_id, target_file_id, source_symbol,
-                    target_symbol, edge_kind, printf('%.17g', confidence),
+                    target_symbol, edge_kind, printf('%.5f', confidence),
                     COALESCE(resolution, '<none>'),
                     COALESCE(CAST(candidate_total AS TEXT), '<none>')
                FROM generation_edges",

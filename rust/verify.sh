@@ -291,17 +291,9 @@ step_worker_probe() {
 step_determinism() {
   cargo run --release -q -p devmap-cli -- --db "$TMP1/a.sqlite" build ./testdata >/dev/null
   cargo run --release -q -p devmap-cli -- --db "$TMP2/b.sqlite" build ./testdata >/dev/null
-  DIGEST_SQL="SELECT group_concat(record, char(10)) FROM (
-    SELECT source_path.path || '>' || target_path.path || ':' ||
-           edge.source_symbol || '>' || edge.target_symbol || ':' ||
-           edge.edge_kind || ':' || printf('%.17g', edge.confidence) AS record
-    FROM generation_edges AS edge
-    JOIN paths AS source_path ON source_path.id = edge.source_file_id
-    JOIN paths AS target_path ON target_path.id = edge.target_file_id
-    WHERE edge.generation_id = (SELECT max(id) FROM generations)
-    ORDER BY source_path.path, target_path.path, edge.source_symbol,
-             edge.target_symbol, edge.edge_kind, edge.confidence
-  )"
+  DIGEST_SQL="SELECT hex(snapshot_blob)
+    FROM generation_edge_snapshots
+    WHERE generation_id = (SELECT max(id) FROM generations)"
   D1=$(sqlite3 "$TMP1/a.sqlite" "$DIGEST_SQL" | shasum -a 256 | cut -d' ' -f1)
   D2=$(sqlite3 "$TMP2/b.sqlite" "$DIGEST_SQL" | shasum -a 256 | cut -d' ' -f1)
   [ "$D1" = "$D2" ] && echo "determinism OK ($D1)" || { echo "DETERMINISM FAILURE: $D1 != $D2"; exit 1; }

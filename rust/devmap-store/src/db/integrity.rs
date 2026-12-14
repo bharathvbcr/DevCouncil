@@ -49,24 +49,22 @@ impl Store {
         )
     }
 
-    /// The exact five FTS5 shadow tables backing `nodes_fts`.
+    /// The exact four FTS5 shadow tables backing contentless `nodes_fts` (v40).
     ///
     /// Shared by integrity probing and clean-clone repair so neither can drift
     /// or accidentally match the `nodes_fts_map` view/table.
-    pub(super) const FTS_SHADOW_TABLES: [&str; 5] = [
+    pub(super) const FTS_SHADOW_TABLES: [&str; 4] = [
         "nodes_fts_data",
         "nodes_fts_idx",
-        "nodes_fts_content",
         "nodes_fts_docsize",
         "nodes_fts_config",
     ];
 
-    /// The five FTS5 shadow tables backing `ask_fts` (schema v32), the BM25
-    /// seeding index. Checked and rebuilt alongside `nodes_fts` when present.
-    pub(super) const ASK_FTS_SHADOW_TABLES: [&str; 5] = [
+    /// The four FTS5 shadow tables backing contentless `ask_fts` (schema v40),
+    /// the BM25 seeding index. Checked and rebuilt alongside `nodes_fts` when present.
+    pub(super) const ASK_FTS_SHADOW_TABLES: [&str; 4] = [
         "ask_fts_data",
         "ask_fts_idx",
-        "ask_fts_content",
         "ask_fts_docsize",
         "ask_fts_config",
     ];

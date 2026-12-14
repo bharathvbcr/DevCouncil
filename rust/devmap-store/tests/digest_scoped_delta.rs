@@ -1414,6 +1414,7 @@ fn large_batch_chunked_in_and_majority_fallback_match_full_comparison() {
             GenerationWriteOpts {
                 affected_paths: vec!["f_0.py".into()],
                 verify_every_row: true,
+                compact_sketch_16bit: false,
                 ..Default::default()
             },
         )
@@ -1443,6 +1444,7 @@ fn large_batch_chunked_in_and_majority_fallback_match_full_comparison() {
             GenerationWriteOpts {
                 affected_paths: vec!["f_0.py".into()],
                 verify_every_row: true,
+                compact_sketch_16bit: false,
                 ..Default::default()
             },
         )

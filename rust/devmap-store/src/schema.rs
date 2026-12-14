@@ -348,7 +348,7 @@ pub const BUILD_HISTORY_RETENTION: usize = 500;
 /// tree reads a non-latest generation. The second is deliberate headroom for
 /// rename-alias chaining and for inspecting the previous build after a bad one,
 /// and matches the Python incumbent's `retain_generations = 2`.
-pub const GENERATION_RETENTION: usize = 2;
+pub const GENERATION_RETENTION: usize = 1;
 
 /// v7: record the absolute root a generation was built from.
 ///
@@ -1825,31 +1825,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_fts USING fts5(
 pub(crate) const UNCONVERTED_PAYLOAD_PREDICATE_SQL: &str =
     "typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL";
 
-/// Exact `WHERE` predicate shared by `idx_edge_rows_confidence_mismatch`,
-/// `Store::edge_confidence_mismatches`, and `Store::latest_edge_snapshot_uncached`
-/// so SQLite detects out-of-band `edge_rows` confidence/resolution mutations in O(1).
-pub(crate) const EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL: &str = "\
-valid_to IS NULL AND resolution IS NOT NULL \
-AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution \
-WHEN 'SameFile' THEN 1000 \
-WHEN 'SamePackage' THEN 1000 \
-WHEN 'ImportScoped' THEN 1000 \
-WHEN 'ReceiverType' THEN 1000 \
-WHEN 'LanguageServer' THEN 900 \
-WHEN 'UniqueGlobal' THEN 900 \
-WHEN 'AmbiguousGlobal' THEN 200 \
-WHEN 'LanguageServerDispatch' THEN 200 \
-WHEN 'Dispatch' THEN 400 \
-WHEN 'Unresolved' THEN 200 \
-WHEN 'Structural' THEN 1000 \
-ELSE -1 END";
-
-/// Exact `WHERE` predicate shared by `idx_edge_rows_missing_resolution` and
-/// `Store::latest_edge_snapshot_uncached` so out-of-band `resolution = NULL`
-/// edits are detected in O(1).
-pub(crate) const EDGE_MISSING_RESOLUTION_PREDICATE_SQL: &str =
-    "valid_to IS NULL AND resolution IS NULL";
-
 /// v33: persist precomputed `GenerationEdges` binary snapshots and per-generation
 /// status summary counters inside `devmap.sqlite` so cold CLI graph queries and
 /// `devmap status` avoid full `generation_edges` / `generation_nodes` / `file_payloads`
@@ -2089,7 +2064,136 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
     ON generation_package_deps(generation_id, target_package_id);
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 39;
+/// v40: compact store — normalize `payload_literals` into `payload_literals_norm`
+/// + `literal_symbols`, replace `edge_rows` + `generation_edges` with compact v2
+/// CSR blobs in `generation_edge_snapshots`, recreate `nodes_fts` and `ask_fts`
+/// as contentless FTS5 (`content='', contentless_delete=1, detail=full`),
+/// normalize `payload_clone_blocks` (`clone_block_owners`, `clone_block_kinds`),
+/// and add `store_metadata` for recording the zstd extraction dictionary ID.
+pub const MIGRATION_V39_TO_V40: &str = r#"
+CREATE TABLE IF NOT EXISTS store_metadata (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS literal_symbols (
+    symbol_id      INTEGER PRIMARY KEY,
+    qualified_name TEXT NOT NULL,
+    symbol_name    TEXT NOT NULL,
+    UNIQUE (qualified_name, symbol_name)
+);
+
+CREATE TABLE IF NOT EXISTS payload_literals_norm (
+    payload_id INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    line       INTEGER NOT NULL,
+    span_start INTEGER NOT NULL,
+    value      TEXT NOT NULL,
+    symbol_id  INTEGER NOT NULL REFERENCES literal_symbols(symbol_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_payload_literals_norm_value
+    ON payload_literals_norm(value);
+
+CREATE INDEX IF NOT EXISTS idx_payload_literals_norm_payload
+    ON payload_literals_norm(payload_id);
+
+INSERT OR IGNORE INTO literal_symbols (qualified_name, symbol_name)
+SELECT DISTINCT qualified_name, symbol_name FROM payload_literals;
+
+INSERT INTO payload_literals_norm (payload_id, line, span_start, value, symbol_id)
+SELECT l.payload_id, l.line, l.span_start, l.value, ls.symbol_id
+  FROM payload_literals l
+  JOIN literal_symbols ls
+    ON ls.qualified_name = l.qualified_name
+   AND ls.symbol_name = l.symbol_name;
+
+DROP VIEW IF EXISTS generation_literals;
+DROP TABLE IF EXISTS payload_literals;
+
+CREATE TABLE IF NOT EXISTS clone_block_owners (
+    owner_id             INTEGER PRIMARY KEY,
+    owner_name           TEXT NOT NULL,
+    owner_qualified_name TEXT NOT NULL,
+    UNIQUE (owner_name, owner_qualified_name)
+);
+
+CREATE TABLE IF NOT EXISTS clone_block_kinds (
+    kind_id    INTEGER PRIMARY KEY,
+    block_kind TEXT NOT NULL UNIQUE
+);
+
+INSERT OR IGNORE INTO clone_block_owners (owner_name, owner_qualified_name)
+SELECT DISTINCT owner_name, owner_qualified_name FROM payload_clone_blocks;
+
+INSERT OR IGNORE INTO clone_block_kinds (block_kind)
+SELECT DISTINCT block_kind FROM payload_clone_blocks;
+
+CREATE TABLE payload_clone_blocks_v40 (
+    payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file     INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_id        INTEGER NOT NULL REFERENCES clone_block_owners(owner_id),
+    kind_id         INTEGER NOT NULL REFERENCES clone_block_kinds(kind_id),
+    span_start      INTEGER NOT NULL,
+    span_end        INTEGER NOT NULL,
+    body_exact      INTEGER NOT NULL,
+    body_structural INTEGER NOT NULL,
+    body_nodes      INTEGER NOT NULL,
+    body_sketch     BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+
+INSERT INTO payload_clone_blocks_v40
+    (payload_id, ord_in_file, owner_id, kind_id, span_start, span_end,
+     body_exact, body_structural, body_nodes, body_sketch)
+SELECT b.payload_id, b.ord_in_file, o.owner_id, k.kind_id, b.span_start, b.span_end,
+       b.body_exact, b.body_structural, b.body_nodes, b.body_sketch
+  FROM payload_clone_blocks b
+  JOIN clone_block_owners o
+    ON o.owner_name = b.owner_name
+   AND o.owner_qualified_name = b.owner_qualified_name
+  JOIN clone_block_kinds k
+    ON k.block_kind = b.block_kind;
+
+DROP TABLE payload_clone_blocks;
+ALTER TABLE payload_clone_blocks_v40 RENAME TO payload_clone_blocks;
+
+DROP VIEW IF EXISTS generation_edges;
+DROP TABLE IF EXISTS edge_rows;
+
+DROP TABLE IF EXISTS nodes_fts;
+CREATE VIRTUAL TABLE nodes_fts USING fts5(
+    name,
+    qualified_name,
+    path,
+    tokenize='unicode61',
+    content='',
+    contentless_delete=1,
+    detail=full
+);
+
+DROP TABLE IF EXISTS ask_fts;
+CREATE VIRTUAL TABLE ask_fts USING fts5(
+    name,
+    qualified_name,
+    docstring,
+    tokenize='unicode61',
+    content='',
+    contentless_delete=1,
+    detail=full
+);
+"#;
+
+/// Indexes dropped when v40 removed `payload_literals` and `edge_rows`.
+pub const INDEXES_REMOVED_BY_V40: &[&str] = &[
+    "idx_payload_literals_value",
+    "idx_edge_rows_source",
+    "idx_edge_rows_target",
+    "idx_edge_rows_closed",
+    "idx_edge_rows_confidence_mismatch",
+    "idx_edge_rows_missing_resolution",
+];
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 40;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2121,7 +2225,7 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 39;
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 40;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2142,6 +2246,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (37, 30),
     (38, 30),
     (39, 30),
+    (40, 40),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2240,6 +2345,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V37_TO_V38,
     // v39 adds generation-scoped package boundary tables.
     MIGRATION_V38_TO_V39,
+    // v40 compacts the store (normalized literals & clone blocks, CSR-only edges,
+    // contentless FTS5, and extraction dictionary metadata).
+    MIGRATION_V39_TO_V40,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2332,9 +2440,9 @@ pub fn declared_index_statements() -> Vec<String> {
                 continue;
             };
             let statement = format!("CREATE {};", chunk[..end].trim());
-            if INDEXES_REMOVED_BY_V28
-                .iter()
-                .any(|removed| index_name_of(body) == *removed)
+            let idx_name = index_name_of(body);
+            if INDEXES_REMOVED_BY_V28.contains(&idx_name)
+                || INDEXES_REMOVED_BY_V40.contains(&idx_name)
             {
                 continue;
             }
@@ -2365,7 +2473,10 @@ pub fn declared_index_names() -> Vec<String> {
                 .chars()
                 .take_while(|c| !c.is_whitespace() && *c != '(' && *c != ';')
                 .collect();
-            if !name.is_empty() && !INDEXES_REMOVED_BY_V28.contains(&name.as_str()) {
+            if !name.is_empty()
+                && !INDEXES_REMOVED_BY_V28.contains(&name.as_str())
+                && !INDEXES_REMOVED_BY_V40.contains(&name.as_str())
+            {
                 names.push(name);
             }
         }

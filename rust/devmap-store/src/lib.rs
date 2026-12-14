@@ -11,7 +11,7 @@ pub mod index_state;
 // never touches them.
 #[cfg(feature = "parse")]
 pub mod extract_cache;
-pub(crate) mod payload_codec;
+pub mod payload_codec;
 #[cfg(feature = "parse")]
 pub mod reuse_cache;
 pub mod schema;

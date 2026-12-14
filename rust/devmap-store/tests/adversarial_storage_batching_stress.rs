@@ -454,6 +454,7 @@ fn test_unresolved_call_reconciliation_across_batches() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -628,6 +629,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -658,6 +660,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -687,6 +690,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -716,6 +720,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -746,6 +751,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -776,6 +782,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -811,6 +818,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -858,6 +866,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -906,6 +915,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -1020,6 +1030,7 @@ fn test_fts5_multifile_carry_forward_and_deletion() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -1123,6 +1134,7 @@ fn test_unresolved_statement_cache_churn_across_sizes() {
 
                         package_manifests: None,
                         verify_every_row: false,
+                compact_sketch_16bit: false,
                     },
                 )
                 .unwrap()
@@ -1208,6 +1220,7 @@ fn test_parse_failure_fallback_when_prev_history_missing() {
 
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -1355,6 +1368,7 @@ fn test_parse_failure_30_generation_fuzz_oracle() {
 
                     package_manifests: None,
                     verify_every_row: false,
+                compact_sketch_16bit: false,
                 },
             )
             .unwrap();

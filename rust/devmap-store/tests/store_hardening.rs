@@ -66,6 +66,7 @@ fn deletion_reconciliation_removes_live_nodes() {
                 over_limit: None,
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -1491,6 +1492,7 @@ fn body_signatures_survive_an_incremental_carry_forward() {
                 over_limit: None,
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
@@ -1718,6 +1720,7 @@ fn s2_build_history_counts_the_whole_generation_not_the_written_slice() {
                 over_limit: None,
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
             "warm-head",
         )
@@ -2047,6 +2050,7 @@ fn the_stored_parse_failure_rule_matches_the_canonical_classifier() {
                 over_limit: None,
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();

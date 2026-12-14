@@ -3,7 +3,7 @@ use super::{
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsPage,
     CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, IndexedFiles, KeywordNarrowing,
-    LiteralPage, PathRanks, SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile,
+    LiteralPage, SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile,
     StoredLiteral, StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL,
     FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
@@ -32,17 +32,18 @@ impl Store {
         };
         let read = || -> Result<Vec<(String, String, String)>> {
             let mut stmt = snapshot.prepare(&format!(
-                "SELECT name, qualified_name, path
+                "SELECT n.name, n.qualified_name, p.path
                      FROM nodes_fts
-                     WHERE {FTS_PAYLOAD_SQL} IN (
-                               SELECT r.payload_id
-                                 FROM generations g
-                                 JOIN file_rows r
-                                   ON g.id >= r.valid_from
-                                  AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                                WHERE g.id = ?1)
-                       AND nodes_fts MATCH ?2
-                     ORDER BY rowid
+                     CROSS JOIN payload_nodes n
+                       ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+                     JOIN file_rows r ON r.payload_id = n.payload_id
+                     JOIN generations g
+                       ON g.id = ?1
+                      AND g.id >= r.valid_from
+                      AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                     JOIN paths p ON p.id = r.file_id
+                     WHERE nodes_fts MATCH ?2
+                     ORDER BY nodes_fts.rowid
                      LIMIT ?3"
             ))?;
             let match_q = fts_match_query(query)?;
@@ -437,7 +438,7 @@ impl Store {
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
         let page_sql = format!(
-            "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+            "SELECT p.path, l.line, l.span_start, l.value, ls.qualified_name, ls.symbol_name
              FROM {LITERAL_SITES}
              JOIN paths p ON p.id = r.file_id
              WHERE {predicate}
@@ -1251,50 +1252,35 @@ impl Store {
             let mut seen = BTreeSet::new();
             names.iter().filter(|name| seen.insert(*name)).collect()
         };
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        let Some(index) = self.generation_edges()? else {
             return Ok(0);
         };
-        Self::count_callers_in(&snapshot, gen, &unique, exclude_file, min_confidence)
+        Ok(Self::count_callers_in_index(
+            &index,
+            &unique,
+            exclude_file,
+            min_confidence,
+        ))
     }
 
-    fn count_callers_in(
-        snapshot: &Connection,
-        gen: u32,
+    fn count_callers_in_index(
+        index: &GenerationEdges,
         unique: &[&String],
         exclude_file: &str,
         min_confidence: f32,
-    ) -> Result<usize> {
-        let mut total: usize = 0;
-        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT COUNT(*)
-                 FROM generation_edges e
-                 JOIN paths sp ON sp.id = e.source_file_id
-                 WHERE e.generation_id = ?1
-                   AND e.edge_kind = 'Calls'
-                   AND sp.path <> ?2
-                   AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)
-                   AND e.target_symbol IN ({placeholders})"
-            );
-            let mut stmt = snapshot.prepare(&sql)?;
-            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 3);
-            bound.push(&gen);
-            bound.push(&exclude_file);
-            bound.push(&min_confidence);
-            for name in chunk {
-                bound.push(*name);
+    ) -> usize {
+        let mut total = 0usize;
+        for name in unique {
+            for &eid in index.into_target_symbol(name) {
+                if index.kind(eid) == devmap_extract::model::EdgeKind::Calls
+                    && index.source_file(eid) != exclude_file
+                    && index.admits(eid, min_confidence)
+                {
+                    total += 1;
+                }
             }
-            // Chunks partition the *names*, and each edge names one target, so
-            // the per-chunk counts sum without double-counting — the same
-            // property that makes `callers_of`'s chunked concatenation exact.
-            let count: i64 = stmt.query_row(bound.as_slice(), |row| row.get(0))?;
-            total += usize::try_from(count).unwrap_or(0);
         }
-        Ok(total)
+        total
     }
 
     pub fn callers_of(
@@ -1303,78 +1289,42 @@ impl Store {
         exclude_file: &str,
         min_confidence: f32,
     ) -> Result<Vec<StoredEdge>> {
-        // Same guard as `latest_edges` and `latest_edges_for_file`: NaN cannot
-        // be compared, and binding it makes SQLite evaluate `>= NULL` as NULL
-        // so every row is rejected. The empty result that comes back is the
-        // sentence "nothing calls this", produced by a filter that never ran —
-        // and `dead_symbols.py` reads exactly that emptiness as proof a symbol
-        // is unused. See `checked_min_confidence`.
         let min_confidence = checked_min_confidence(min_confidence)?;
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        // `IN` already ignores duplicates, so deduplicating preserves the
-        // result exactly while making each edge belong to a single chunk.
         let unique: Vec<&String> = {
             let mut seen = BTreeSet::new();
             names.iter().filter(|name| seen.insert(*name)).collect()
         };
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        let Some(index) = self.generation_edges()? else {
             return Ok(Vec::new());
         };
-        Self::callers_in(&snapshot, gen, &unique, exclude_file, min_confidence)
+        Ok(Self::callers_in_index(
+            &index,
+            &unique,
+            exclude_file,
+            min_confidence,
+        ))
     }
 
-    fn callers_in(
-        snapshot: &Connection,
-        gen: u32,
+    fn callers_in_index(
+        index: &GenerationEdges,
         unique: &[&String],
         exclude_file: &str,
         min_confidence: f32,
-    ) -> Result<Vec<StoredEdge>> {
-        let mut out: Vec<StoredEdge> = Vec::new();
-        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                        e.edge_kind, e.confidence, e.resolution
-                 FROM generation_edges e
-                 JOIN paths sp ON sp.id = e.source_file_id
-                 JOIN paths tp ON tp.id = e.target_file_id
-                 WHERE e.generation_id = ?1
-                   AND e.edge_kind = 'Calls'
-                   AND sp.path <> ?2
-                   AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)
-                   AND e.target_symbol IN ({placeholders})"
-            );
-            let mut stmt = snapshot.prepare(&sql)?;
-            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 3);
-            bound.push(&gen);
-            bound.push(&exclude_file);
-            bound.push(&min_confidence);
-            for name in chunk {
-                bound.push(*name);
-            }
-            let rows = stmt.query_map(bound.as_slice(), |row| {
-                Ok(StoredEdge {
-                    source_file: row.get(0)?,
-                    target_file: row.get(1)?,
-                    source_symbol: row.get(2)?,
-                    target_symbol: row.get(3)?,
-                    edge_kind: row.get(4)?,
-                    confidence: row.get(5)?,
-                    resolution: row.get(6)?,
-                })
-            })?;
-            for row in rows {
-                out.push(row?);
+    ) -> Vec<StoredEdge> {
+        let mut out = Vec::new();
+        for name in unique {
+            for &eid in index.into_target_symbol(name) {
+                if index.kind(eid) == devmap_extract::model::EdgeKind::Calls
+                    && index.source_file(eid) != exclude_file
+                    && index.admits(eid, min_confidence)
+                {
+                    out.push(index.stored_edge(eid));
+                }
             }
         }
-        // The order the single-statement form got from SQL, restored in Rust so
-        // a chunked answer and an unchunked one are byte-identical.
         out.sort_by(|left, right| {
             right
                 .confidence
@@ -1383,7 +1333,7 @@ impl Store {
                 .then_with(|| left.source_file.cmp(&right.source_file))
                 .then_with(|| left.source_symbol.cmp(&right.source_symbol))
         });
-        Ok(out)
+        out
     }
 
     pub fn latest_edges_for_file(
@@ -1392,27 +1342,26 @@ impl Store {
         min_confidence: f32,
     ) -> Result<Vec<StoredEdge>> {
         let min_confidence = checked_min_confidence(min_confidence)?;
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        let Some(index) = self.generation_edges()? else {
             return Ok(Vec::new());
         };
-        Self::edges_for_file_in(&snapshot, gen, path, min_confidence, EdgeSide::Either)
+        Ok(Self::edges_for_file_in_index(
+            &index,
+            path,
+            min_confidence,
+            EdgeSide::Either,
+        ))
     }
 
     /// A file's own *dependencies*: the edges written in it (`source` is the
     /// file), plus a count of edges pointing at it from other files.
-    ///
-    /// Outbound only, because the question is "what does this depend on". The
-    /// either-endpoint read ([`Self::latest_edges_for_file`]), ordered by
-    /// confidence, put a file's callers first, so a budgeted page answered a
-    /// different question than the tool name asked. The inbound count is the
-    /// disclosure that those rows exist and were left out.
-    ///
-    /// Dependencies must not attach an old parse outcome to a newer edge set.
     pub fn file_edges(&self, path: &str, min_confidence: f32) -> Result<Option<FileEdges>> {
         let min_confidence = checked_min_confidence(min_confidence)?;
+        let Some((generation, index)) = self.generation_edges_with_id()? else {
+            return Ok(None);
+        };
         let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
         let Some(file) = Self::file_in(&snapshot, generation, path)? else {
@@ -1421,78 +1370,60 @@ impl Store {
         Ok(Some(FileEdges {
             generation,
             file,
-            edges: Self::edges_for_file_in(
-                &snapshot,
-                generation,
+            edges: Self::edges_for_file_in_index(
+                &index,
                 path,
                 min_confidence,
                 EdgeSide::Outbound,
-            )?,
-            inbound_edges: Self::inbound_edge_count_in(
-                &snapshot,
-                generation,
-                path,
-                min_confidence,
-            )?,
+            ),
+            inbound_edges: Self::inbound_edge_count_in_index(&index, path, min_confidence),
             analysis: Self::analysis_disclosure_in(&snapshot, generation)?,
         }))
     }
 
     /// Edges from other files into `path`, at or above `min_confidence`.
-    fn inbound_edge_count_in(
-        snapshot: &Connection,
-        gen: u32,
+    fn inbound_edge_count_in_index(
+        index: &GenerationEdges,
         path: &str,
         min_confidence: f32,
-    ) -> Result<usize> {
-        let count: i64 = snapshot.query_row(
-            "SELECT COUNT(*)
-             FROM generation_edges e
-             JOIN paths sp ON sp.id = e.source_file_id
-             JOIN paths tp ON tp.id = e.target_file_id
-             WHERE e.generation_id = ?1
-               AND tp.path = ?2 AND sp.path <> ?2
-               AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)",
-            params![gen, path, min_confidence],
-            |row| row.get(0),
-        )?;
-        Ok(usize::try_from(count).unwrap_or(0))
+    ) -> usize {
+        index
+            .into_target_file(path)
+            .iter()
+            .filter(|&&eid| index.source_file(eid) != path && index.admits(eid, min_confidence))
+            .count()
     }
 
-    fn edges_for_file_in(
-        snapshot: &Connection,
-        gen: u32,
+    fn edges_for_file_in_index(
+        index: &GenerationEdges,
         path: &str,
         min_confidence: f32,
         side: EdgeSide,
-    ) -> Result<Vec<StoredEdge>> {
-        let mut stmt = snapshot.prepare(
-            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                    e.edge_kind, e.confidence, e.resolution
-             FROM generation_edges e
-             JOIN paths sp ON sp.id = e.source_file_id
-             JOIN paths tp ON tp.id = e.target_file_id
-             WHERE e.generation_id = ?1
-               AND (sp.path = ?2 OR (?4 AND tp.path = ?2))
-               AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)
-             ORDER BY e.confidence DESC, sp.path, tp.path,
-                      e.source_symbol, e.target_symbol, e.edge_kind",
-        )?;
-        let rows = stmt.query_map(
-            params![gen, path, min_confidence, side == EdgeSide::Either],
-            |row| {
-                Ok(StoredEdge {
-                    source_file: row.get(0)?,
-                    target_file: row.get(1)?,
-                    source_symbol: row.get(2)?,
-                    target_symbol: row.get(3)?,
-                    edge_kind: row.get(4)?,
-                    confidence: row.get(5)?,
-                    resolution: row.get(6)?,
-                })
-            },
-        )?;
-        rows.collect()
+    ) -> Vec<StoredEdge> {
+        let mut out = Vec::new();
+        for &eid in index.from_source_file(path) {
+            if index.admits(eid, min_confidence) {
+                out.push(index.stored_edge(eid));
+            }
+        }
+        if side == EdgeSide::Either {
+            for &eid in index.into_target_file(path) {
+                if index.source_file(eid) != path && index.admits(eid, min_confidence) {
+                    out.push(index.stored_edge(eid));
+                }
+            }
+        }
+        out.sort_by(|left, right| {
+            right
+                .confidence
+                .total_cmp(&left.confidence)
+                .then_with(|| left.source_file.cmp(&right.source_file))
+                .then_with(|| left.target_file.cmp(&right.target_file))
+                .then_with(|| left.source_symbol.cmp(&right.source_symbol))
+                .then_with(|| left.target_symbol.cmp(&right.target_symbol))
+                .then_with(|| left.edge_kind.cmp(&right.edge_kind))
+        });
+        out
     }
 
     /// Every edge in the latest generation at or above `min_confidence`.
@@ -1563,72 +1494,22 @@ impl Store {
         if kinds.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let current = {
-            let conn = lock_conn(&self.conn)?;
-            Self::latest_generation_id_locked(&conn)?
-        };
-        let Some(current) = current else {
+        let Some(index) = self.generation_edges()? else {
             return Ok(Some(Vec::new()));
         };
-        if let Ok(cache) = self.edge_index.lock() {
-            if let Some((generation, index)) = cache.as_ref() {
-                if *generation == current {
-                    let mut out = Vec::new();
-                    for eid in 0..index.len() as u32 {
-                        if eid & 1023 == 0 && cancelled() {
-                            return Ok(None);
-                        }
-                        let kind = index.kind(eid);
-                        if kinds.contains(&kind) {
-                            out.push((
-                                index.source_symbol(eid).to_string(),
-                                index.target_symbol(eid).to_string(),
-                                kind,
-                            ));
-                        }
-                    }
-                    return Ok(Some(out));
-                }
-            }
-        }
-        let conn = lock_conn(&self.conn)?;
-        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
-            return Ok(Some(Vec::new()));
-        };
-        let placeholders = (0..kinds.len())
-            .map(|i| format!("?{}", i + 2))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT source_symbol, target_symbol, edge_kind
-             FROM generation_edges
-             WHERE generation_id = ?1 AND edge_kind IN ({placeholders})"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(kinds.len() + 1);
-        params_vec.push(rusqlite::types::Value::Integer(gen_id as i64));
-        for kind in kinds {
-            params_vec.push(rusqlite::types::Value::Text(format!("{kind:?}")));
-        }
-        let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
         let mut out = Vec::new();
-        let mut seen = 0usize;
-        while let Some(row) = rows.next()? {
-            seen += 1;
-            if seen & 255 == 0 && cancelled() {
+        for eid in 0..index.len() as u32 {
+            if eid & 1023 == 0 && cancelled() {
                 return Ok(None);
             }
-            let source: String = row.get(0)?;
-            let target: String = row.get(1)?;
-            let kind_str: String = row.get(2)?;
-            let kind = crate::edge_index::edge_kind_from_stored(&kind_str).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
-            out.push((source, target, kind));
+            let kind = index.kind(eid);
+            if kinds.contains(&kind) {
+                out.push((
+                    index.source_symbol(eid).to_string(),
+                    index.target_symbol(eid).to_string(),
+                    kind,
+                ));
+            }
         }
         Ok(Some(out))
     }
@@ -1692,23 +1573,6 @@ impl Store {
         if !Self::relation_is_table(&snapshot, "generation_edge_snapshots")? {
             return Ok(None);
         }
-        // O(1) guard against out-of-band SQL mutations to `edge_rows` (using
-        // empty partial indexes on healthy stores): if any live row has a
-        // confidence mismatch or missing resolution, fall back to the live SQL
-        // scan so callers see the mutated rows rather than the stale snapshot.
-        let live_edge_anomaly: bool = snapshot.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})
-                     OR EXISTS(SELECT 1 FROM edge_rows WHERE {})",
-                crate::schema::EDGE_MISSING_RESOLUTION_PREDICATE_SQL,
-                crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL,
-            ),
-            [],
-            |row| row.get::<_, i64>(0).map(|v| v != 0),
-        )?;
-        if live_edge_anomaly {
-            return Ok(None);
-        }
         let row: Option<(i64, i64, Vec<u8>)> = snapshot
             .query_row(
                 "SELECT format_version, edge_count, snapshot_blob
@@ -1721,7 +1585,8 @@ impl Store {
         let Some((format_version, stored_edge_count, blob)) = row else {
             return Ok(None);
         };
-        if format_version != i64::from(crate::edge_index::EDGE_SNAPSHOT_FORMAT_VERSION)
+        if (format_version != 1
+            && format_version != i64::from(crate::edge_index::EDGE_SNAPSHOT_FORMAT_VERSION))
             || stored_edge_count < 0
         {
             return Ok(None);
@@ -1913,73 +1778,17 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        let paths = PathRanks::read(&snapshot)?;
-        let edge_count: i64 = snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
-            params![gen],
-            |row| row.get(0),
-        )?;
-        // Ids are `u32`. A generation with more edges than that cannot be
-        // addressed, and answering over a silently truncated prefix would be a
-        // wrong answer rather than a bounded one.
-        if edge_count > u32::MAX as i64 {
-            return Err(refusal(format!(
-                "generation {gen} holds {edge_count} edges, more than the {} an \
-                 edge index can address; answering over a prefix of it would be \
-                 a wrong answer rather than a bounded one",
-                u32::MAX
-            )));
-        }
-        let mut builder = GenerationEdgesBuilder::with_capacity(edge_count.max(0) as usize);
-        // The `paths` table is read and ranked once — 1,602 rows — and every
-        // edge then names its two files by rank. Interning the path *text* per
-        // edge would hash 204,478 strings to learn 1,602 facts.
-        let file_ranks: Vec<u32> = (0..paths.len())
-            .map(|rank| builder.intern_file(paths.path_of(rank as u32)))
-            .collect();
-        let mut stmt = snapshot.prepare(
-            "SELECT e.source_file_id, e.target_file_id, e.source_symbol,
-                    e.target_symbol, e.edge_kind, e.confidence, e.resolution
-             FROM generation_edges e
-             WHERE e.generation_id = ?1",
-        )?;
-        let mut rows = stmt.query(params![gen])?;
-        while let Some(row) = rows.next()? {
-            // `rank_of` refuses an edge whose `paths` row is gone rather than
-            // dropping it, which is what the `INNER JOIN` this replaced did:
-            // an edge set with holes in it under a successful status, whose
-            // holes then propagate as positive claims.
-            let source_file = file_ranks[paths.rank_of(row.get(0)?)? as usize];
-            let target_file = file_ranks[paths.rank_of(row.get(1)?)? as usize];
-            builder
-                .push_ranked(
-                    source_file,
-                    target_file,
-                    row.get_ref(2)?.as_str()?,
-                    row.get_ref(3)?.as_str()?,
-                    row.get_ref(4)?.as_str()?,
-                    row.get(5)?,
-                    row.get_ref(6)?.as_str_or_null()?,
-                )
-                .map_err(|error| refusal(error.to_string()))?;
-        }
-        drop(rows);
-        drop(stmt);
-        // Read for `gen` specifically — the generation the rows came from,
-        // which may already be behind the store's latest.
+        // Schema v40 stores edges exclusively in `generation_edge_snapshots`.
+        // If no snapshot row exists (e.g. a synthetic empty generation), return
+        // an empty index carrying the generation's analysis disclosure.
         let analysis = Self::analysis_disclosure_in(&snapshot, gen)?;
-        let index = builder
-            .finish_with_stored_evidence(analysis, EdgeOrder::ReadOrder)
-            .map_err(|error| refusal(error.to_string()))?
+        let index = GenerationEdgesBuilder::with_capacity(0)
+            .finish(analysis, EdgeOrder::ReadOrder)
             .with_generation(gen);
         Ok(Some((gen, index)))
     }
 
     /// The callers of `names` and the unfiltered total, against one generation.
-    ///
-    /// `callers_of` and `count_callers_of` each open their own snapshot, so a
-    /// caller that needs both numbers to agree cannot get that by calling them
-    /// in sequence — which is what `preview` was doing. See [`CallersPage`].
     pub fn callers_page(
         &self,
         names: &[String],
@@ -1987,8 +1796,7 @@ impl Store {
         min_confidence: f32,
     ) -> Result<Option<CallersPage>> {
         let min_confidence = checked_min_confidence(min_confidence)?;
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+        let Some((generation, index)) = self.generation_edges_with_id()? else {
             return Ok(None);
         };
         if names.is_empty() {
@@ -2004,22 +1812,8 @@ impl Store {
         };
         Ok(Some(CallersPage {
             generation,
-            callers: Self::callers_in(
-                &snapshot,
-                generation,
-                &unique,
-                exclude_file,
-                min_confidence,
-            )?,
-            // The denominator is deliberately unfiltered: the difference from
-            // `callers` is precisely what the floor excluded.
-            total_unfiltered: Self::count_callers_in(
-                &snapshot,
-                generation,
-                &unique,
-                exclude_file,
-                0.0,
-            )?,
+            callers: Self::callers_in_index(&index, &unique, exclude_file, min_confidence),
+            total_unfiltered: Self::count_callers_in_index(&index, &unique, exclude_file, 0.0),
         }))
     }
 
@@ -2351,14 +2145,20 @@ impl Store {
     /// generation.
     pub fn file_has_local_importer(&self, path: &str, min_confidence: f32) -> Result<Option<bool>> {
         let min_confidence = checked_min_confidence(min_confidence)?;
-        let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+        let Some((gen, index)) = self.generation_edges_with_id()? else {
             return Ok(None);
         };
-        let Some(file) = Self::file_in(&snapshot, gen, path)? else {
+        let file = {
+            let conn = lock_conn(&self.conn)?;
+            let Some(snapshot) = Self::generation_snapshot(&conn, gen)? else {
+                return Ok(None);
+            };
+            Self::file_in(&snapshot, gen, path)?
+        };
+        let Some(file) = file else {
             return Ok(None);
         };
-        if Self::inbound_edge_count_in(&snapshot, gen, path, min_confidence)? > 0 {
+        if Self::inbound_edge_count_in_index(&index, path, min_confidence) > 0 {
             return Ok(Some(true));
         }
         if file.language == "go" {
@@ -2366,27 +2166,19 @@ impl Store {
                 Some((d, _)) => d,
                 None => "",
             };
-            // The resolver names the repository root's package `package:./<pkg>`
-            // (`parent_dir` of a root file is `.`), never `package:/<pkg>`.
             let prefix = if dir.is_empty() {
-                "package:./%".to_string()
+                "package:./".to_string()
             } else {
-                format!("package:{dir}/%")
+                format!("package:{dir}/")
             };
-            let pkg_count: i64 = snapshot.query_row(
-                "SELECT COUNT(*)
-                 FROM generation_edges e
-                 JOIN paths sp ON sp.id = e.source_file_id
-                 JOIN paths tp ON tp.id = e.target_file_id
-                 WHERE e.generation_id = ?1
-                   AND tp.path LIKE ?2
-                   AND sp.path <> ?3
-                   AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?4 * 1000) AS INTEGER)",
-                params![gen, prefix, path, min_confidence],
-                |row| row.get(0),
-            )?;
-            if pkg_count > 0 {
-                return Ok(Some(true));
+            for target_file in index.all_files() {
+                if target_file.starts_with(&prefix) {
+                    for &eid in index.into_target_file(target_file) {
+                        if index.source_file(eid) != path && index.admits(eid, min_confidence) {
+                            return Ok(Some(true));
+                        }
+                    }
+                }
             }
         }
         Ok(Some(false))
@@ -2523,13 +2315,15 @@ impl Store {
             return Ok(Vec::new());
         };
         let mut stmt = snapshot.prepare(
-            "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
+            "SELECT p.path, o.owner_name, o.owner_qualified_name, k.block_kind,
                     b.span_start, b.span_end, b.body_exact, b.body_structural,
                     b.body_nodes, b.body_sketch
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
              JOIN payload_clone_blocks b ON b.payload_id = r.payload_id
+             JOIN clone_block_owners o ON o.owner_id = b.owner_id
+             JOIN clone_block_kinds k ON k.kind_id = b.kind_id
              JOIN paths p ON p.id = r.file_id
              WHERE g.id = ?1
              ORDER BY r.row_id, b.ord_in_file",
@@ -3101,7 +2895,7 @@ impl Store {
                 let mut stmt = snapshot.prepare(&format!(
                     "SELECT n.name, n.qualified_name, n.kind, p.path,
                             n.span_start, n.span_end, n.is_exported, fp.content_hash,
-                            ask_fts.name, ask_fts.qualified_name, ask_fts.docstring
+                            bm25(ask_fts, ?3, ?4, ?5) AS rank
                        FROM ask_fts
                        CROSS JOIN file_rows r
                          ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
@@ -3125,22 +2919,36 @@ impl Store {
                 unique_probe_terms.sort_unstable();
                 unique_probe_terms.dedup();
 
-                let mut in_scope_rows: Vec<(StoredSymbol, String, String, String)> = Vec::new();
+                let mut in_scope_rows: Vec<(StoredSymbol, String, String, String, f32)> =
+                    Vec::new();
                 let mut total_matches: u32 = 0;
                 let mut total_tokens: u64 = 0;
 
-                let mut rows = stmt.query(params![generation, match_query])?;
+                let mut rows = stmt.query(params![
+                    generation,
+                    match_query,
+                    ASK_FTS_BM25_WEIGHT_NAME,
+                    ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME,
+                    ASK_FTS_BM25_WEIGHT_DOCSTRING,
+                ])?;
                 while let Some(row) = rows.next()? {
                     let path: String = row.get(3)?;
                     if !paths.contains(&path) {
                         continue;
                     }
                     let name: String = row.get(0)?;
+                    let qualified_name: String = row.get(1)?;
                     let (span_start, span_end) =
                         checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                    let name_tokens = crate::ask_fts::tokenize_for_fts(&name, None);
+                    let qualified_name_tokens =
+                        crate::ask_fts::tokenize_for_fts(&qualified_name, None);
+                    let docstring_tokens = String::new();
+                    let raw_bm25: f64 = row.get(8)?;
+                    let fts_score = positive_bm25_score(raw_bm25);
                     let symbol = StoredSymbol {
                         name,
-                        qualified_name: row.get(1)?,
+                        qualified_name,
                         kind: row.get(2)?,
                         path,
                         span_start,
@@ -3148,9 +2956,6 @@ impl Store {
                         is_exported: row.get::<_, i64>(6)? != 0,
                         content_hash: row.get::<_, i64>(7)? as u64,
                     };
-                    let name_tokens: String = row.get(8)?;
-                    let qualified_name_tokens: String = row.get(9)?;
-                    let docstring_tokens: String = row.get(10)?;
 
                     total_matches = total_matches.saturating_add(1);
                     let mut doc_term_set: std::collections::HashSet<&str> =
@@ -3179,6 +2984,7 @@ impl Store {
                             name_tokens,
                             qualified_name_tokens,
                             docstring_tokens,
+                            fts_score,
                         ));
                     }
                 }
@@ -3220,8 +3026,11 @@ impl Store {
                     .into_iter()
                     .enumerate()
                     .map(
-                        |(idx, (symbol, name_tokens, qualified_name_tokens, docstring_tokens))| {
-                            let score = bm25_score_columns(
+                        |(
+                            idx,
+                            (symbol, name_tokens, qualified_name_tokens, docstring_tokens, fts_score),
+                        )| {
+                            let col_score = bm25_score_columns(
                                 query_terms,
                                 &name_tokens,
                                 &qualified_name_tokens,
@@ -3230,6 +3039,7 @@ impl Store {
                                 avg_doc_len,
                                 &doc_freqs,
                             );
+                            let score = if col_score > 0.0 { col_score } else { fts_score };
                             (
                                 idx,
                                 AskFtsCandidate {
@@ -3274,12 +3084,12 @@ impl Store {
             }
 
             // Unscoped path: let SQLite FTS5 evaluate `bm25()` and return the
-            // top `limit` candidates directly.
+            // top `limit` candidates directly. Text comes from `payload_nodes`
+            // because `ask_fts` is contentless (`content=''`) in schema v40.
             let mut stmt = snapshot.prepare(&format!(
                 "SELECT n.name, n.qualified_name, n.kind, p.path,
                         n.span_start, n.span_end, n.is_exported, fp.content_hash,
-                        bm25(ask_fts, ?3, ?4, ?5) AS rank,
-                        ask_fts.name, ask_fts.qualified_name, ask_fts.docstring
+                        bm25(ask_fts, ?3, ?4, ?5) AS rank
                    FROM ask_fts
                    CROSS JOIN file_rows r
                      ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
@@ -3305,14 +3115,18 @@ impl Store {
                 ],
                 |row| {
                     let name: String = row.get(0)?;
+                    let qualified_name: String = row.get(1)?;
                     let path: String = row.get(3)?;
                     let (span_start, span_end) =
                         checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
                     let raw_bm25: f64 = row.get(8)?;
+                    let name_tokens = crate::ask_fts::tokenize_for_fts(&name, None);
+                    let qualified_name_tokens =
+                        crate::ask_fts::tokenize_for_fts(&qualified_name, None);
                     Ok(AskFtsCandidate {
                         symbol: StoredSymbol {
                             name,
-                            qualified_name: row.get(1)?,
+                            qualified_name,
                             kind: row.get(2)?,
                             path,
                             span_start,
@@ -3321,9 +3135,9 @@ impl Store {
                             content_hash: row.get::<_, i64>(7)? as u64,
                         },
                         score: positive_bm25_score(raw_bm25),
-                        name_tokens: row.get(9)?,
-                        qualified_name_tokens: row.get(10)?,
-                        docstring_tokens: row.get(11)?,
+                        name_tokens,
+                        qualified_name_tokens,
+                        docstring_tokens: String::new(),
                     })
                 },
             )?;
@@ -3972,13 +3786,21 @@ fn decode_sketch(
     blob: Option<Vec<u8>>,
 ) -> Option<[u32; devmap_extract::model::SHINGLE_SKETCH_LEN]> {
     let bytes = blob?;
-    let expected = devmap_extract::model::SHINGLE_SKETCH_LEN * 4;
-    if bytes.len() != expected {
-        return None;
+    let expected_32 = devmap_extract::model::SHINGLE_SKETCH_LEN * 4;
+    let expected_16 = devmap_extract::model::SHINGLE_SKETCH_LEN * 2;
+    if bytes.len() == expected_32 {
+        let mut out = [0u32; devmap_extract::model::SHINGLE_SKETCH_LEN];
+        for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *slot = u32::from_le_bytes(*chunk);
+        }
+        Some(out)
+    } else if bytes.len() == expected_16 {
+        let mut out = [0u32; devmap_extract::model::SHINGLE_SKETCH_LEN];
+        for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *slot = u32::from(u16::from_le_bytes(*chunk));
+        }
+        Some(out)
+    } else {
+        None
     }
-    let mut out = [0u32; devmap_extract::model::SHINGLE_SKETCH_LEN];
-    for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *slot = u32::from_le_bytes(*chunk);
-    }
-    Some(out)
 }

@@ -13,6 +13,120 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v40's compact store changes: normalized literals, normalized clone blocks,
+/// CSR-only edges (dropping `edge_rows` / `generation_edges`), contentless FTS5,
+/// and `store_metadata`. Restores the v39 schema shape (`edge_rows` is created
+/// empty here; `migration_ladder` unpacks `generation_edge_snapshots` into it).
+#[allow(dead_code)]
+pub const REDUCE_V40_TO_V39: &str = "
+DROP TABLE IF EXISTS store_metadata;
+CREATE TABLE payload_literals (
+    payload_id     INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    line           INTEGER NOT NULL,
+    span_start     INTEGER NOT NULL,
+    value          TEXT NOT NULL,
+    qualified_name TEXT,
+    symbol_name    TEXT,
+    PRIMARY KEY (payload_id, span_start, value)
+) WITHOUT ROWID;
+INSERT INTO payload_literals (payload_id, line, span_start, value, qualified_name, symbol_name)
+SELECT pl.payload_id, pl.line, pl.span_start, pl.value, ls.qualified_name, ls.symbol_name
+  FROM payload_literals_norm pl
+  LEFT JOIN literal_symbols ls ON ls.symbol_id = pl.symbol_id;
+CREATE INDEX idx_payload_literals_value ON payload_literals(value);
+CREATE VIEW generation_literals AS
+SELECT r.valid_from AS generation_id,
+       r.file_id    AS file_id,
+       l.line       AS line,
+       l.span_start AS span_start,
+       l.value      AS value,
+       l.qualified_name AS qualified_name,
+       l.symbol_name    AS symbol_name
+  FROM file_rows r
+  JOIN payload_literals l ON l.payload_id = r.payload_id
+ WHERE r.valid_to IS NULL;
+DROP TABLE payload_literals_norm;
+DROP TABLE literal_symbols;
+CREATE TABLE payload_clone_blocks_v39 (
+    payload_id           INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file          INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_name           TEXT NOT NULL,
+    owner_qualified_name TEXT NOT NULL,
+    block_kind           TEXT NOT NULL,
+    span_start           INTEGER NOT NULL,
+    span_end             INTEGER NOT NULL,
+    body_exact           INTEGER NOT NULL,
+    body_structural      INTEGER NOT NULL,
+    body_nodes           INTEGER NOT NULL,
+    body_sketch          BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+INSERT INTO payload_clone_blocks_v39 (
+    payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
+    span_start, span_end, body_exact, body_structural, body_nodes, body_sketch
+)
+SELECT pcb.payload_id, pcb.ord_in_file, o.owner_name, o.owner_qualified_name, k.block_kind,
+       pcb.span_start, pcb.span_end, pcb.body_exact, pcb.body_structural, pcb.body_nodes, pcb.body_sketch
+  FROM payload_clone_blocks pcb
+  JOIN clone_block_owners o ON o.owner_id = pcb.owner_id
+  JOIN clone_block_kinds k ON k.kind_id = pcb.kind_id;
+DROP TABLE payload_clone_blocks;
+ALTER TABLE payload_clone_blocks_v39 RENAME TO payload_clone_blocks;
+DROP TABLE clone_block_owners;
+DROP TABLE clone_block_kinds;
+CREATE TABLE edge_rows (
+    edge_id         INTEGER PRIMARY KEY,
+    source_file_id  INTEGER NOT NULL REFERENCES paths(id),
+    target_file_id  INTEGER NOT NULL REFERENCES paths(id),
+    source_symbol   TEXT NOT NULL,
+    target_symbol   TEXT NOT NULL,
+    edge_kind       TEXT NOT NULL,
+    confidence      REAL NOT NULL,
+    resolution      TEXT,
+    candidate_total INTEGER,
+    valid_from      INTEGER NOT NULL,
+    valid_to        INTEGER
+);
+CREATE INDEX idx_edge_rows_source ON edge_rows(source_file_id, valid_from);
+CREATE INDEX idx_edge_rows_target ON edge_rows(target_file_id, valid_from);
+CREATE INDEX idx_edge_rows_closed ON edge_rows(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX idx_edge_rows_confidence_mismatch ON edge_rows(valid_from)
+ WHERE resolution IS NOT NULL AND CAST(ROUND(confidence * 1000) AS INTEGER) < 0;
+CREATE INDEX idx_edge_rows_missing_resolution ON edge_rows(valid_from)
+ WHERE resolution IS NULL;
+CREATE VIEW generation_edges AS
+SELECT g.id              AS generation_id,
+       e.edge_id         AS ordinal,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       e.source_symbol   AS source_symbol,
+       e.target_symbol   AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total
+  FROM generations g
+  JOIN edge_rows e
+    ON e.valid_from <= g.id
+   AND (e.valid_to IS NULL OR g.id < e.valid_to);
+DROP TABLE IF EXISTS nodes_fts;
+CREATE VIRTUAL TABLE nodes_fts USING fts5(
+    name, qualified_name, path, tokenize='unicode61'
+);
+INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+SELECT (n.payload_id << 24) | n.ord_in_file, n.name, n.qualified_name, p.path
+  FROM payload_nodes n
+  JOIN file_payloads fp ON fp.payload_id = n.payload_id
+  JOIN paths p ON p.id = fp.file_id;
+DROP TABLE IF EXISTS ask_fts;
+CREATE VIRTUAL TABLE ask_fts USING fts5(
+    name,
+    qualified_name,
+    docstring,
+    tokenize='unicode61',
+    detail=column
+);";
+
 /// v39's three generation-scoped package boundary tables.
 #[allow(dead_code)]
 pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;

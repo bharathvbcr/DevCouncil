@@ -1100,6 +1100,35 @@ impl GenerationEdges {
         }
     }
 
+    /// Ids of the edges originating in `path`, ascending.
+    pub fn from_source_file(&self, path: &str) -> &[u32] {
+        match self
+            .text
+            .files
+            .binary_search_by(|f| f.as_ref().cmp(path))
+        {
+            Ok(rank) => self.by_source_file.run(rank as u32),
+            Err(_) => &self.empty,
+        }
+    }
+
+    /// Ids of the edges targeting `path`, ascending.
+    pub fn into_target_file(&self, path: &str) -> &[u32] {
+        match self
+            .text
+            .files
+            .binary_search_by(|f| f.as_ref().cmp(path))
+        {
+            Ok(rank) => self.by_target_file.run(rank as u32),
+            Err(_) => &self.empty,
+        }
+    }
+
+    /// All distinct file paths referenced by edges in this generation, sorted in byte order.
+    pub fn all_files(&self) -> &[Arc<str>] {
+        &self.text.files
+    }
+
     /// Number of distinct ranked symbols in this generation's edge index.
     pub fn symbol_count(&self) -> usize {
         self.text.symbols.len()
@@ -1215,7 +1244,14 @@ impl GraphIndex for DirectedEdges<'_> {
 }
 
 /// Binary format version for `generation_edge_snapshots.snapshot_blob`.
-pub const EDGE_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+///
+/// Format v2 (schema v40) replaces raw uncompressed u32 columns and redundant
+/// adjacency arrays with front-coded string tables, zigzag-delta per-symbol
+/// file ranks, and a delta-LEB128 varint CSR compressed with zstd level 3.
+pub const EDGE_SNAPSHOT_FORMAT_VERSION: u32 = 2;
+
+const EDGE_SNAPSHOT_FORMAT_V1: u32 = 1;
+const EDGE_SNAPSHOT_ZSTD_LEVEL: i32 = 3;
 
 const EDGE_SNAPSHOT_MAGIC: [u8; 4] = *b"DMES";
 
@@ -1224,33 +1260,55 @@ const EDGE_SNAPSHOT_MAGIC: [u8; 4] = *b"DMES";
 const MAX_EDGE_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 
 impl GenerationEdges {
-    /// Encode this precomputed edge index (deduplicated string tables, parallel
-    /// edge columns, and pre-sorted forward/reverse CSR adjacencies) into a
-    /// compact, checksummed zstd-compressed binary blob keyed to `generation_id`.
+    /// Encode this precomputed edge index into a compact v2 front-coded
+    /// delta-LEB128 varint CSR blob compressed with zstd-3 (with checksum),
+    /// keyed to `generation_id`.
     pub fn encode_snapshot(&self, generation_id: u32) -> Result<Vec<u8>, String> {
         let edge_count = u32::try_from(self.len())
             .map_err(|_| "edge count exceeds u32::MAX for snapshot encoding".to_string())?;
         let confidence_mismatches = u32::try_from(self.confidence_mismatches)
             .map_err(|_| "confidence mismatch count exceeds u32::MAX".to_string())?;
 
-        // Estimate uncompressed capacity to avoid repeated reallocations.
-        let est_strings: usize = self
+        let num_symbols = self.text.symbols.len();
+        let num_files = self.text.files.len();
+
+        // Precompute each symbol's primary file rank (first observed file rank
+        // when appearing as source or target). Almost every symbol belongs to a
+        // single file, so storing one file rank per symbol plus a tiny sparse
+        // exception list eliminates 2x per-edge file columns.
+        let mut symbol_file: Vec<u32> = vec![u32::MAX; num_symbols];
+        for id in 0..self.len() {
+            let s = self.source_symbol[id] as usize;
+            if symbol_file[s] == u32::MAX {
+                symbol_file[s] = self.source_file[id];
+            }
+            let t = self.target_symbol[id] as usize;
+            if symbol_file[t] == u32::MAX {
+                symbol_file[t] = self.target_file[id];
+            }
+        }
+        for f in &mut symbol_file {
+            if *f == u32::MAX {
+                *f = 0;
+            }
+        }
+
+        // Pre-parse resolution labels to check whether each edge's confidence
+        // matches its resolution's standard confidence (0 bytes on the wire for
+        // the common case).
+        let stored_kinds: Vec<StoredResolutionKind> = self
             .text
-            .symbols
+            .resolution_labels
             .iter()
-            .chain(&self.text.files)
-            .chain(&self.text.kind_labels)
-            .chain(&self.text.resolution_labels)
-            .map(|s| s.len() + 4)
-            .sum();
-        let est_columns = self.len().saturating_mul(7 * 4);
-        let est_adj = (self.by_source_symbol.offsets.len()
-            + self.by_target_symbol.offsets.len()
-            + self.by_source_file.offsets.len()
-            + self.by_target_file.offsets.len()
-            + self.len().saturating_mul(4))
-        .saturating_mul(4);
-        let mut raw = Vec::with_capacity(24 + est_strings + est_columns + est_adj);
+            .map(|label| {
+                resolution_kind_from_stored(label)
+                    .map_err(|err| format!("invalid resolution kind during snapshot encode: {err}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut raw = Vec::with_capacity(
+            32 + num_symbols * 16 + num_files * 16 + self.len().saturating_mul(4),
+        );
 
         raw.extend_from_slice(&EDGE_SNAPSHOT_MAGIC);
         raw.extend_from_slice(&EDGE_SNAPSHOT_FORMAT_VERSION.to_le_bytes());
@@ -1258,25 +1316,111 @@ impl GenerationEdges {
         raw.extend_from_slice(&edge_count.to_le_bytes());
         raw.extend_from_slice(&confidence_mismatches.to_le_bytes());
 
-        write_string_table(&mut raw, &self.text.symbols)?;
-        write_string_table(&mut raw, &self.text.files)?;
-        write_string_table(&mut raw, &self.text.kind_labels)?;
-        write_string_table(&mut raw, &self.text.resolution_labels)?;
+        write_front_coded_strings(&mut raw, &self.text.symbols)?;
+        write_front_coded_strings(&mut raw, &self.text.files)?;
+        write_front_coded_strings(&mut raw, &self.text.kind_labels)?;
+        write_front_coded_strings(&mut raw, &self.text.resolution_labels)?;
 
-        write_u32_slice(&mut raw, &self.source_symbol);
-        write_u32_slice(&mut raw, &self.target_symbol);
-        write_u32_slice(&mut raw, &self.source_file);
-        write_u32_slice(&mut raw, &self.target_file);
-        write_u32_slice(&mut raw, &self.kind);
-        write_u32_slice(&mut raw, &self.resolution);
-        for &val in &self.confidence {
-            raw.extend_from_slice(&val.to_le_bytes());
+        // Zigzag-delta LEB128 for symbol_file[0..num_symbols].
+        let mut prev_file: i64 = 0;
+        for &f in &symbol_file {
+            let cur = i64::from(f);
+            write_uleb128_u64(&mut raw, zigzag_encode(cur - prev_file));
+            prev_file = cur;
         }
 
-        write_adjacency(&mut raw, &self.by_source_symbol);
-        write_adjacency(&mut raw, &self.by_target_symbol);
-        write_adjacency(&mut raw, &self.by_source_file);
-        write_adjacency(&mut raw, &self.by_target_file);
+        // Delta-LEB128 varint CSR grouped by source_symbol.
+        let mut src_file_exceptions: Vec<(u32, u32)> = Vec::new();
+        let mut tgt_file_exceptions: Vec<(u32, u32)> = Vec::new();
+        let mut confidence_exceptions: Vec<(u32, f32)> = Vec::new();
+        let mut out_edges: Vec<u32> = Vec::new();
+        let mut csr_idx: u32 = 0;
+
+        for u in 0..num_symbols {
+            let run = self.by_source_symbol.run(u as u32);
+            write_uleb128_u32(&mut raw, run.len() as u32);
+            if run.is_empty() {
+                continue;
+            }
+            out_edges.clear();
+            out_edges.extend_from_slice(run);
+            out_edges.sort_unstable_by(|&a, &b| {
+                let a = a as usize;
+                let b = b as usize;
+                self.target_symbol[a]
+                    .cmp(&self.target_symbol[b])
+                    .then_with(|| self.kind[a].cmp(&self.kind[b]))
+                    .then_with(|| self.resolution[a].cmp(&self.resolution[b]))
+                    .then_with(|| self.source_file[a].cmp(&self.source_file[b]))
+                    .then_with(|| self.target_file[a].cmp(&self.target_file[b]))
+                    .then_with(|| self.confidence[a].to_bits().cmp(&self.confidence[b].to_bits()))
+            });
+
+            let u_file = symbol_file[u];
+            let mut prev_target: u32 = 0;
+            for &eid in &out_edges {
+                let id = eid as usize;
+                let tgt = self.target_symbol[id];
+                write_uleb128_u32(&mut raw, tgt - prev_target);
+                prev_target = tgt;
+
+                let k = self.kind[id];
+                let res_raw = self.resolution[id];
+                let res_code = if res_raw == NO_RESOLUTION {
+                    0u32
+                } else {
+                    res_raw + 1
+                };
+                if k < 15 && res_code < 15 {
+                    raw.push(((k as u8) << 4) | (res_code as u8));
+                } else {
+                    raw.push(0xFF);
+                    write_uleb128_u32(&mut raw, k);
+                    write_uleb128_u32(&mut raw, res_code);
+                }
+
+                if self.source_file[id] != u_file {
+                    src_file_exceptions.push((csr_idx, self.source_file[id]));
+                }
+                if self.target_file[id] != symbol_file[tgt as usize] {
+                    tgt_file_exceptions.push((csr_idx, self.target_file[id]));
+                }
+                let standard_conf = if res_raw != NO_RESOLUTION {
+                    Some(stored_kinds[res_raw as usize].confidence().persist_real() as f32)
+                } else {
+                    None
+                };
+                if standard_conf.map(f32::to_bits) != Some(self.confidence[id].to_bits()) {
+                    confidence_exceptions.push((csr_idx, self.confidence[id]));
+                }
+                csr_idx += 1;
+            }
+        }
+
+        // Write sparse exception lists with delta-coded edge indices.
+        write_uleb128_u32(&mut raw, src_file_exceptions.len() as u32);
+        let mut prev_idx = 0u32;
+        for (idx, file_rank) in src_file_exceptions {
+            write_uleb128_u32(&mut raw, idx - prev_idx);
+            write_uleb128_u32(&mut raw, file_rank);
+            prev_idx = idx;
+        }
+
+        write_uleb128_u32(&mut raw, tgt_file_exceptions.len() as u32);
+        prev_idx = 0;
+        for (idx, file_rank) in tgt_file_exceptions {
+            write_uleb128_u32(&mut raw, idx - prev_idx);
+            write_uleb128_u32(&mut raw, file_rank);
+            prev_idx = idx;
+        }
+
+        write_uleb128_u32(&mut raw, confidence_exceptions.len() as u32);
+        prev_idx = 0;
+        for (idx, conf) in confidence_exceptions {
+            write_uleb128_u32(&mut raw, idx - prev_idx);
+            raw.extend_from_slice(&conf.to_le_bytes());
+            prev_idx = idx;
+        }
 
         if raw.len() > MAX_EDGE_SNAPSHOT_BYTES {
             return Err(format!(
@@ -1285,7 +1429,7 @@ impl GenerationEdges {
             ));
         }
 
-        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::ZSTD_LEVEL)
+        let mut compressor = zstd::bulk::Compressor::new(EDGE_SNAPSHOT_ZSTD_LEVEL)
             .map_err(|err| format!("zstd compressor init failed: {err}"))?;
         compressor
             .include_checksum(true)
@@ -1296,11 +1440,8 @@ impl GenerationEdges {
     }
 
     /// Decode and strictly validate a binary snapshot blob produced by
-    /// [`Self::encode_snapshot`].
-    ///
-    /// Returns `Err` on any framing, checksum, version, generation ID, UTF-8,
-    /// rank-bounds, CSR-offset, or trailing-byte violation so the caller can
-    /// fall back safely to [`crate::Store`]'s SQLite scan.
+    /// [`Self::encode_snapshot`]. Supports both format v2 (delta-varint CSR)
+    /// and legacy format v1.
     pub fn decode_snapshot(
         compressed: &[u8],
         expected_generation: u32,
@@ -1334,11 +1475,6 @@ impl GenerationEdges {
             return Err("invalid edge snapshot magic".to_string());
         }
         let format_version = cur.read_u32()?;
-        if format_version != EDGE_SNAPSHOT_FORMAT_VERSION {
-            return Err(format!(
-                "unsupported edge snapshot format version {format_version}"
-            ));
-        }
         let generation_id = cur.read_u32()?;
         if generation_id != expected_generation {
             return Err(format!(
@@ -1348,10 +1484,297 @@ impl GenerationEdges {
         let edge_count = cur.read_u32()? as usize;
         let stored_mismatches = cur.read_u32()? as usize;
 
-        let symbols = read_string_table(&mut cur)?;
-        let files = read_string_table(&mut cur)?;
-        let kind_labels = read_string_table(&mut cur)?;
-        let resolution_labels = read_string_table(&mut cur)?;
+        if format_version == EDGE_SNAPSHOT_FORMAT_V1 {
+            return Self::decode_snapshot_v1(
+                &mut cur,
+                generation_id,
+                edge_count,
+                stored_mismatches,
+                analysis,
+            );
+        }
+        if format_version != EDGE_SNAPSHOT_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported edge snapshot format version {format_version}"
+            ));
+        }
+
+        let symbols = read_front_coded_strings(&mut cur)?;
+        let files = read_front_coded_strings(&mut cur)?;
+        let kind_labels = read_front_coded_strings(&mut cur)?;
+        let resolution_labels = read_front_coded_strings(&mut cur)?;
+
+        let mut kind_values = Vec::with_capacity(kind_labels.len());
+        for label in &kind_labels {
+            kind_values.push(
+                edge_kind_from_stored(label)
+                    .map_err(|err| format!("invalid edge kind in snapshot: {err}"))?,
+            );
+        }
+        let mut stored_kinds = Vec::with_capacity(resolution_labels.len());
+        for label in &resolution_labels {
+            stored_kinds.push(
+                resolution_kind_from_stored(label)
+                    .map_err(|err| format!("invalid resolution kind in snapshot: {err}"))?,
+            );
+        }
+        let standard_confidences: Vec<f32> = stored_kinds
+            .iter()
+            .map(|k| k.confidence().persist_real() as f32)
+            .collect();
+
+        let sym_len = symbols.len() as u32;
+        let file_len = files.len() as u32;
+        let kind_len = kind_labels.len() as u32;
+        let res_len = resolution_labels.len() as u32;
+
+        // Decode zigzag-delta symbol_file table.
+        let mut symbol_file = Vec::with_capacity(symbols.len());
+        let mut prev_file: i64 = 0;
+        for i in 0..symbols.len() {
+            let delta = zigzag_decode(cur.read_uleb128_u64()?);
+            let cur_file = prev_file
+                .checked_add(delta)
+                .ok_or_else(|| format!("symbol_file overflow at symbol {i}"))?;
+            let f = u32::try_from(cur_file)
+                .map_err(|_| format!("symbol_file negative/overflow at symbol {i}"))?;
+            if file_len > 0 && f >= file_len {
+                return Err(format!("symbol_file[{i}] rank {f} out of bounds"));
+            }
+            symbol_file.push(f);
+            prev_file = cur_file;
+        }
+
+        let mut source_symbol = Vec::with_capacity(edge_count);
+        let mut target_symbol = Vec::with_capacity(edge_count);
+        let mut source_file = Vec::with_capacity(edge_count);
+        let mut target_file = Vec::with_capacity(edge_count);
+        let mut kind = Vec::with_capacity(edge_count);
+        let mut resolution = Vec::with_capacity(edge_count);
+        let mut confidence = Vec::with_capacity(edge_count);
+
+        for u in 0..symbols.len() {
+            let deg = cur.read_uleb128_u32()? as usize;
+            if source_symbol.len().saturating_add(deg) > edge_count {
+                return Err("CSR edge count exceeds header edge_count".to_string());
+            }
+            let u_u32 = u as u32;
+            let u_file = symbol_file[u];
+            let mut prev_target: u32 = 0;
+            for _ in 0..deg {
+                let delta = cur.read_uleb128_u32()?;
+                let tgt = prev_target
+                    .checked_add(delta)
+                    .ok_or_else(|| "CSR target_symbol delta overflow".to_string())?;
+                if tgt >= sym_len {
+                    return Err(format!("edge target symbol rank {tgt} out of bounds"));
+                }
+                prev_target = tgt;
+
+                let packed = cur.read_bytes(1)?[0];
+                let (k, res_code) = if packed == 0xFF {
+                    (cur.read_uleb128_u32()?, cur.read_uleb128_u32()?)
+                } else {
+                    ((packed >> 4) as u32, (packed & 0x0F) as u32)
+                };
+                if k >= kind_len {
+                    return Err(format!("edge kind rank {k} out of bounds"));
+                }
+                let (res_rank, default_conf) = if res_code == 0 {
+                    (NO_RESOLUTION, 0.0f32)
+                } else {
+                    let r = res_code - 1;
+                    if r >= res_len {
+                        return Err(format!("edge resolution rank {r} out of bounds"));
+                    }
+                    (r, standard_confidences[r as usize])
+                };
+
+                source_symbol.push(u_u32);
+                target_symbol.push(tgt);
+                source_file.push(u_file);
+                target_file.push(symbol_file[tgt as usize]);
+                kind.push(k);
+                resolution.push(res_rank);
+                confidence.push(default_conf);
+            }
+        }
+
+        if source_symbol.len() != edge_count {
+            return Err(format!(
+                "CSR decoded {} edges, expected {edge_count}",
+                source_symbol.len()
+            ));
+        }
+
+        // Apply sparse source_file exceptions.
+        let src_exc_count = cur.read_uleb128_u32()? as usize;
+        let mut prev_idx: u32 = 0;
+        for _ in 0..src_exc_count {
+            let idx = prev_idx
+                .checked_add(cur.read_uleb128_u32()?)
+                .ok_or_else(|| "source_file exception index overflow".to_string())?;
+            let f = cur.read_uleb128_u32()?;
+            if (idx as usize) >= edge_count || f >= file_len {
+                return Err("source_file exception out of bounds".to_string());
+            }
+            source_file[idx as usize] = f;
+            prev_idx = idx;
+        }
+
+        // Apply sparse target_file exceptions.
+        let tgt_exc_count = cur.read_uleb128_u32()? as usize;
+        prev_idx = 0;
+        for _ in 0..tgt_exc_count {
+            let idx = prev_idx
+                .checked_add(cur.read_uleb128_u32()?)
+                .ok_or_else(|| "target_file exception index overflow".to_string())?;
+            let f = cur.read_uleb128_u32()?;
+            if (idx as usize) >= edge_count || f >= file_len {
+                return Err("target_file exception out of bounds".to_string());
+            }
+            target_file[idx as usize] = f;
+            prev_idx = idx;
+        }
+
+        // Apply sparse confidence exceptions.
+        let conf_exc_count = cur.read_uleb128_u32()? as usize;
+        prev_idx = 0;
+        for _ in 0..conf_exc_count {
+            let idx = prev_idx
+                .checked_add(cur.read_uleb128_u32()?)
+                .ok_or_else(|| "confidence exception index overflow".to_string())?;
+            let b = cur.read_bytes(4)?;
+            let c = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if (idx as usize) >= edge_count || !c.is_finite() {
+                return Err("confidence exception out of bounds or non-finite".to_string());
+            }
+            confidence[idx as usize] = c;
+            prev_idx = idx;
+        }
+
+        if cur.remaining() != 0 {
+            return Err(format!(
+                "edge snapshot has {} trailing unread bytes",
+                cur.remaining()
+            ));
+        }
+
+        // Restore canonical EdgeOrder::ReadOrder so edge IDs and adjacency slices
+        // are bit-for-bit identical to the SQL read order.
+        if edge_count > 1 {
+            let mut keys: Vec<EdgeSortKey> = (0..edge_count)
+                .map(|row| EdgeSortKey {
+                    confidence: f64::from(confidence[row]),
+                    source_file: source_file[row],
+                    target_file: target_file[row],
+                    source_symbol: source_symbol[row],
+                    target_symbol: target_symbol[row],
+                    kind: kind[row],
+                    resolution: match resolution[row] {
+                        NO_RESOLUTION => NO_RESOLUTION_ORDER,
+                        rank => rank + 1,
+                    },
+                    row: row as u32,
+                })
+                .collect();
+            keys.sort_unstable_by(edge_read_order);
+            let permutation: Vec<u32> = keys.iter().map(|key| key.row).collect();
+            permute(&mut source_symbol, &permutation);
+            permute(&mut target_symbol, &permutation);
+            permute(&mut source_file, &permutation);
+            permute(&mut target_file, &permutation);
+            permute(&mut kind, &permutation);
+            permute(&mut resolution, &permutation);
+            let reordered_conf: Vec<f32> = permutation
+                .iter()
+                .map(|row| confidence[*row as usize])
+                .collect();
+            confidence = reordered_conf;
+        }
+
+        let mut resolutions = Vec::with_capacity(edge_count);
+        let mut computed_mismatches = 0usize;
+        for id in 0..edge_count {
+            let label = resolution[id];
+            let res = if label != NO_RESOLUTION {
+                let kind_val = stored_kinds[label as usize];
+                if confidence_millis(confidence[id]) != kind_val.confidence().to_millis() {
+                    computed_mismatches += 1;
+                }
+                EdgeResolution {
+                    kind: kind_val,
+                    source: ResolutionSource::Stored,
+                }
+            } else {
+                EdgeResolution {
+                    kind: if source_file[id] == target_file[id] {
+                        StoredResolutionKind::SameFile
+                    } else {
+                        StoredResolutionKind::UniqueGlobal
+                    },
+                    source: ResolutionSource::Reconstructed,
+                }
+            };
+            resolutions.push(res);
+        }
+        if computed_mismatches != stored_mismatches {
+            return Err(format!(
+                "edge snapshot confidence_mismatches header ({stored_mismatches}) disagrees with edges ({computed_mismatches})"
+            ));
+        }
+
+        let symbol_ranks = symbols.len();
+        let file_ranks = files.len();
+        let by_source_symbol = Adjacency::build(&source_symbol, symbol_ranks);
+        let by_target_symbol = Adjacency::build(&target_symbol, symbol_ranks);
+        let by_source_file = Adjacency::build(&source_file, file_ranks);
+        let by_target_file = Adjacency::build(&target_file, file_ranks);
+
+        let mut symbol_rank = HashMap::with_capacity(symbols.len());
+        for (rank, name) in symbols.iter().enumerate() {
+            symbol_rank.insert(Arc::clone(name), rank as u32);
+        }
+
+        Ok(GenerationEdges {
+            text: EdgeText {
+                symbols,
+                symbol_rank,
+                files,
+                kind_labels,
+                kind_values,
+                resolution_labels,
+            },
+            source_symbol,
+            target_symbol,
+            source_file,
+            target_file,
+            kind,
+            resolution,
+            confidence,
+            resolutions,
+            confidence_mismatches: computed_mismatches,
+            analysis,
+            generation: Some(generation_id),
+            by_source_symbol,
+            by_target_symbol,
+            by_source_file,
+            by_target_file,
+            empty: Vec::new(),
+        })
+    }
+
+    fn decode_snapshot_v1(
+        cur: &mut SnapshotCursor<'_>,
+        generation_id: u32,
+        edge_count: usize,
+        stored_mismatches: usize,
+        analysis: Option<AnalysisDisclosure>,
+    ) -> Result<Self, String> {
+        let symbols = read_string_table(cur)?;
+        let files = read_string_table(cur)?;
+        let kind_labels = read_string_table(cur)?;
+        let resolution_labels = read_string_table(cur)?;
 
         let mut kind_values = Vec::with_capacity(kind_labels.len());
         for label in &kind_labels {
@@ -1399,10 +1822,10 @@ impl GenerationEdges {
             }
         }
 
-        let by_source_symbol = read_adjacency(&mut cur, symbols.len(), edge_count)?;
-        let by_target_symbol = read_adjacency(&mut cur, symbols.len(), edge_count)?;
-        let by_source_file = read_adjacency(&mut cur, files.len(), edge_count)?;
-        let by_target_file = read_adjacency(&mut cur, files.len(), edge_count)?;
+        let by_source_symbol = read_adjacency(cur, symbols.len(), edge_count)?;
+        let by_target_symbol = read_adjacency(cur, symbols.len(), edge_count)?;
+        let by_source_file = read_adjacency(cur, files.len(), edge_count)?;
+        let by_target_file = read_adjacency(cur, files.len(), edge_count)?;
 
         if cur.remaining() != 0 {
             return Err(format!(
@@ -1476,34 +1899,95 @@ impl GenerationEdges {
     }
 }
 
-fn write_string_table(out: &mut Vec<u8>, strings: &[Arc<str>]) -> Result<(), String> {
+#[inline]
+fn write_uleb128_u32(out: &mut Vec<u8>, mut val: u32) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+#[inline]
+fn write_uleb128_u64(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+#[inline]
+fn zigzag_encode(val: i64) -> u64 {
+    ((val << 1) ^ (val >> 63)) as u64
+}
+
+#[inline]
+fn zigzag_decode(val: u64) -> i64 {
+    ((val >> 1) as i64) ^ (-((val & 1) as i64))
+}
+
+fn write_front_coded_strings(out: &mut Vec<u8>, strings: &[Arc<str>]) -> Result<(), String> {
     let count = u32::try_from(strings.len())
         .map_err(|_| "string table length exceeds u32::MAX".to_string())?;
-    let total_bytes: usize = strings.iter().map(|s| s.len()).sum();
-    let total_bytes_u32 = u32::try_from(total_bytes)
-        .map_err(|_| "string table byte size exceeds u32::MAX".to_string())?;
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&total_bytes_u32.to_le_bytes());
+    write_uleb128_u32(out, count);
+    let mut prev: &[u8] = &[];
     for s in strings {
-        let len =
-            u32::try_from(s.len()).map_err(|_| "string length exceeds u32::MAX".to_string())?;
-        out.extend_from_slice(&len.to_le_bytes());
-    }
-    for s in strings {
-        out.extend_from_slice(s.as_bytes());
+        let cur = s.as_bytes();
+        let max_prefix = prev.len().min(cur.len());
+        let mut shared = 0usize;
+        while shared < max_prefix && prev[shared] == cur[shared] {
+            shared += 1;
+        }
+        let suffix = &cur[shared..];
+        write_uleb128_u32(
+            out,
+            u32::try_from(shared).map_err(|_| "prefix length exceeds u32::MAX".to_string())?,
+        );
+        write_uleb128_u32(
+            out,
+            u32::try_from(suffix.len())
+                .map_err(|_| "suffix length exceeds u32::MAX".to_string())?,
+        );
+        out.extend_from_slice(suffix);
+        prev = cur;
     }
     Ok(())
 }
 
-fn write_u32_slice(out: &mut Vec<u8>, slice: &[u32]) {
-    for &v in slice {
-        out.extend_from_slice(&v.to_le_bytes());
+fn read_front_coded_strings(cur: &mut SnapshotCursor<'_>) -> Result<Vec<Arc<str>>, String> {
+    let count = cur.read_uleb128_u32()? as usize;
+    let mut out = Vec::with_capacity(count);
+    let mut buf: Vec<u8> = Vec::new();
+    for i in 0..count {
+        let shared = cur.read_uleb128_u32()? as usize;
+        let suffix_len = cur.read_uleb128_u32()? as usize;
+        if shared > buf.len() {
+            return Err(format!(
+                "front-coded string {i} shared prefix {shared} exceeds previous length {}",
+                buf.len()
+            ));
+        }
+        buf.truncate(shared);
+        let suffix = cur.read_bytes(suffix_len)?;
+        buf.extend_from_slice(suffix);
+        let text = std::str::from_utf8(&buf)
+            .map_err(|err| format!("front-coded string {i} is not valid UTF-8: {err}"))?;
+        out.push(Arc::from(text));
     }
-}
-
-fn write_adjacency(out: &mut Vec<u8>, adj: &Adjacency) {
-    write_u32_slice(out, &adj.offsets);
-    write_u32_slice(out, &adj.ids);
+    Ok(out)
 }
 
 struct SnapshotCursor<'a> {
@@ -1536,6 +2020,38 @@ impl<'a> SnapshotCursor<'a> {
     fn read_u32(&mut self) -> Result<u32, String> {
         let bytes = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn read_uleb128_u32(&mut self) -> Result<u32, String> {
+        let mut result: u32 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let byte = self.read_bytes(1)?[0];
+            if shift >= 32 || (shift == 28 && (byte & 0xF0) != 0) {
+                return Err("u32 varint overflow in edge snapshot".to_string());
+            }
+            result |= u32::from(byte & 0x7F) << shift;
+            if (byte & 0x80) == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
+    }
+
+    fn read_uleb128_u64(&mut self) -> Result<u64, String> {
+        let mut result: u64 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let byte = self.read_bytes(1)?[0];
+            if shift >= 64 || (shift == 63 && (byte & 0xFE) != 0) {
+                return Err("u64 varint overflow in edge snapshot".to_string());
+            }
+            result |= u64::from(byte & 0x7F) << shift;
+            if (byte & 0x80) == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
     }
 
     fn read_u32_vec(&mut self, count: usize) -> Result<Vec<u32>, String> {

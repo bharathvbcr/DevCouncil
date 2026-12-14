@@ -846,6 +846,7 @@ fn a_v16_store_migrates_to_the_payload_split_and_keeps_its_rows() {
             .unwrap();
         }
         // Put the flat v27 tables back, then collapse to the pre-split shape.
+        conn.execute_batch(v27_shape::REDUCE_V40_TO_V39).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();
@@ -898,7 +899,7 @@ fn a_v16_store_migrates_to_the_payload_split_and_keeps_its_rows() {
             let frame: Vec<u8> = row.get(1)?;
             Ok((
                 row.get(0)?,
-                String::from_utf8(zstd::bulk::decompress(&frame, 1 << 20).unwrap()).unwrap(),
+                devmap_store::payload_codec::inflate_json_frame(&frame, "extraction_json").unwrap(),
             ))
         })
         .unwrap()

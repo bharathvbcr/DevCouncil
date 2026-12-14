@@ -2,7 +2,7 @@ use super::Store;
 #[cfg(feature = "parse")]
 use super::{
     bucket_identities, charge, claim_matching_candidate, decode_stored_outcome, edge_tuple,
-    lock_conn, payload_digest, refusal, stored_is_parse_failure, validate_head_sha, EdgeTuple,
+    lock_conn, payload_digest, refusal, stored_is_parse_failure, validate_head_sha,
     GenerationWriteOpts, RowSetDigest, StoredPayload, UnresolvedTuple, WriteBreakdown,
 };
 #[cfg(feature = "parse")]
@@ -62,9 +62,9 @@ const ASK_FTS_50_SQL: &str = concat!(
 );
 
 #[cfg(feature = "parse")]
-const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
-    (payload_id, line, span_start, value, qualified_name, symbol_name)
- VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+const LITERAL_INSERT_SQL: &str = "INSERT INTO payload_literals_norm
+    (payload_id, line, span_start, value, symbol_id)
+ VALUES (?1, ?2, ?3, ?4, ?5)";
 
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
@@ -590,15 +590,8 @@ impl Store {
         // payload is the only place a literal lives, so there is no per-
         // generation copy to reach separately.
         let mut withhold = tx.prepare(
-            "INSERT OR IGNORE INTO payload_literals
-                (payload_id, line, span_start, value, qualified_name, symbol_name)
-             SELECT payload_id, line, span_start, ?2, qualified_name, symbol_name
-               FROM payload_literals
-              WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
-                AND value <> ?2",
-        )?;
-        let mut drop_values = tx.prepare(
-            "DELETE FROM payload_literals
+            "UPDATE payload_literals_norm
+                SET value = ?2
               WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
                 AND value <> ?2",
         )?;
@@ -610,7 +603,6 @@ impl Store {
         )?;
         for (id, path) in secret_ids {
             withhold.execute(params![id, WITHHELD_LITERAL_VALUE])?;
-            drop_values.execute(params![id, WITHHELD_LITERAL_VALUE])?;
             let rows = payloads
                 .query_map(params![id], |row| {
                     let payload_id: i64 = row.get(0)?;
@@ -658,11 +650,83 @@ impl Store {
     /// disagrees rewrites the rows from the extraction in hand, which equals
     /// the one the payload was made from.
     #[cfg(feature = "parse")]
+    fn intern_literal_symbol(
+        tx: &Connection,
+        cache: &mut std::collections::HashMap<(String, String), i64>,
+        qualified_name: &str,
+        symbol_name: &str,
+    ) -> Result<i64> {
+        if let Some(&id) = cache.get(&(qualified_name.to_string(), symbol_name.to_string())) {
+            return Ok(id);
+        }
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO literal_symbols (qualified_name, symbol_name) VALUES (?1, ?2)",
+        )?
+        .execute(params![qualified_name, symbol_name])?;
+        let id: i64 = tx
+            .prepare_cached(
+                "SELECT symbol_id FROM literal_symbols
+                  WHERE qualified_name = ?1 AND symbol_name = ?2",
+            )?
+            .query_row(params![qualified_name, symbol_name], |row| row.get(0))?;
+        cache.insert((qualified_name.to_string(), symbol_name.to_string()), id);
+        Ok(id)
+    }
+
+    #[cfg(feature = "parse")]
+    fn intern_clone_block_owner(
+        tx: &Connection,
+        cache: &mut std::collections::HashMap<(String, String), i64>,
+        owner_name: &str,
+        owner_qualified_name: &str,
+    ) -> Result<i64> {
+        let key = (owner_name.to_string(), owner_qualified_name.to_string());
+        if let Some(&id) = cache.get(&key) {
+            return Ok(id);
+        }
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO clone_block_owners (owner_name, owner_qualified_name)
+             VALUES (?1, ?2)",
+        )?
+        .execute(params![owner_name, owner_qualified_name])?;
+        let id: i64 = tx
+            .prepare_cached(
+                "SELECT owner_id FROM clone_block_owners
+                  WHERE owner_name = ?1 AND owner_qualified_name = ?2",
+            )?
+            .query_row(params![owner_name, owner_qualified_name], |row| row.get(0))?;
+        cache.insert(key, id);
+        Ok(id)
+    }
+
+    #[cfg(feature = "parse")]
+    fn intern_clone_block_kind(
+        tx: &Connection,
+        cache: &mut std::collections::HashMap<String, i64>,
+        block_kind: &str,
+    ) -> Result<i64> {
+        if let Some(&id) = cache.get(block_kind) {
+            return Ok(id);
+        }
+        tx.prepare_cached("INSERT OR IGNORE INTO clone_block_kinds (block_kind) VALUES (?1)")?
+            .execute(params![block_kind])?;
+        let id: i64 = tx
+            .prepare_cached("SELECT kind_id FROM clone_block_kinds WHERE block_kind = ?1")?
+            .query_row(params![block_kind], |row| row.get(0))?;
+        cache.insert(block_kind.to_string(), id);
+        Ok(id)
+    }
+
+    #[cfg(feature = "parse")]
     fn write_payload_rows(
         tx: &Connection,
         payload_id: i64,
         state: PayloadState,
         extraction: &Extraction,
+        compact_sketch_16bit: bool,
+        literal_symbol_cache: &mut std::collections::HashMap<(String, String), i64>,
+        clone_owner_cache: &mut std::collections::HashMap<(String, String), i64>,
+        clone_kind_cache: &mut std::collections::HashMap<String, i64>,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         if state == PayloadState::Reused {
@@ -686,11 +750,19 @@ impl Store {
         let encode_sketch =
             |sketch: Option<[u32; devmap_extract::model::SHINGLE_SKETCH_LEN]>| -> Option<Vec<u8>> {
                 sketch.map(|vals| {
-                    let mut buf = Vec::with_capacity(vals.len() * 4);
-                    for v in vals {
-                        buf.extend_from_slice(&v.to_le_bytes());
+                    if compact_sketch_16bit {
+                        let mut buf = Vec::with_capacity(vals.len() * 2);
+                        for v in vals {
+                            buf.extend_from_slice(&(v as u16).to_le_bytes());
+                        }
+                        buf
+                    } else {
+                        let mut buf = Vec::with_capacity(vals.len() * 4);
+                        for v in vals {
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
+                        buf
                     }
-                    buf
                 })
             };
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
@@ -787,20 +859,27 @@ impl Store {
         }
         if !extraction.clone_blocks.is_empty() {
             let _charge = charge(&mut spent.nodes);
-            let mut block_stmt = tx.prepare_cached(
-                "INSERT INTO payload_clone_blocks
-                    (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
-                     span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
             for (ord_in_file, block) in extraction.clone_blocks.iter().enumerate() {
+                let owner_id = Self::intern_clone_block_owner(
+                    tx,
+                    clone_owner_cache,
+                    &block.owner_name,
+                    &block.owner_qualified_name,
+                )?;
+                let kind_id =
+                    Self::intern_clone_block_kind(tx, clone_kind_cache, &block.block_kind)?;
                 let sketch_blob = encode_sketch(block.sketch);
-                block_stmt.execute(params![
+                tx.prepare_cached(
+                    "INSERT INTO payload_clone_blocks
+                        (payload_id, ord_in_file, owner_id, kind_id,
+                         span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )?
+                .execute(params![
                     payload_id,
                     ord_in_file as i64,
-                    block.owner_name,
-                    block.owner_qualified_name,
-                    block.block_kind,
+                    owner_id,
+                    kind_id,
                     i64::try_from(block.span.start_byte).map_err(|error| {
                         rusqlite::Error::ToSqlConversionFailure(Box::new(error))
                     })?,
@@ -815,17 +894,31 @@ impl Store {
             }
         }
         let _charge = charge(&mut spent.literals);
+        let mut seen_literals: std::collections::HashSet<(usize, &str, &str)> =
+            std::collections::HashSet::with_capacity(extraction.literals.len());
         for lit in &extraction.literals {
             if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
                 continue;
             }
+            if !seen_literals.insert((
+                lit.start_byte,
+                lit.value.as_str(),
+                lit.enclosing_qualified_name.as_str(),
+            )) {
+                continue;
+            }
+            let symbol_id = Self::intern_literal_symbol(
+                tx,
+                literal_symbol_cache,
+                &lit.enclosing_qualified_name,
+                &lit.enclosing_name,
+            )?;
             tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
                 payload_id,
                 i64::from(lit.line),
                 i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
                 lit.value,
-                lit.enclosing_qualified_name,
-                lit.enclosing_name,
+                symbol_id,
             ])?;
         }
         for (ord_in_file, route) in extraction.routes.iter().enumerate() {
@@ -1424,13 +1517,16 @@ impl Store {
                     });
                     if inserting_literals {
                         let literals_table_empty: bool = tx.query_row(
-                            "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
+                            "SELECT NOT EXISTS(SELECT 1 FROM payload_literals_norm)",
                             [],
                             |row| row.get(0),
                         )?;
                         if literals_table_empty {
                             tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
-                            tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
+                            tx.execute_batch(
+                                "DROP INDEX IF EXISTS idx_payload_literals_norm_value;
+                                 DROP INDEX IF EXISTS idx_payload_literals_norm_payload;",
+                            )?;
                             true
                         } else {
                             false
@@ -1439,6 +1535,15 @@ impl Store {
                         false
                     }
                 };
+                let compact_sketch_16bit = opts.compact_sketch_16bit
+                    || std::env::var_os("DEVMAP_COMPACT_SKETCH_16BIT")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let mut literal_symbol_cache: std::collections::HashMap<(String, String), i64> =
+                    std::collections::HashMap::new();
+                let mut clone_owner_cache: std::collections::HashMap<(String, String), i64> =
+                    std::collections::HashMap::new();
+                let mut clone_kind_cache: std::collections::HashMap<String, i64> =
+                    std::collections::HashMap::new();
                 let loop_result = (|| -> Result<()> {
                     for (index, extraction) in fresh.iter().copied().enumerate() {
                         // The documents of the next extraction in order. See
@@ -1492,6 +1597,10 @@ impl Store {
                             payload_id,
                             payload_state,
                             extraction,
+                            compact_sketch_16bit,
+                            &mut literal_symbol_cache,
+                            &mut clone_owner_cache,
+                            &mut clone_kind_cache,
                             &mut spent,
                         )?;
                         // This file's membership as a delta: nothing when its open
@@ -1528,8 +1637,10 @@ impl Store {
                         .map(|stmt| stmt.discard());
                     if loop_result.is_ok() {
                         tx.execute_batch(
-                            "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                                ON payload_literals (value)",
+                            "CREATE INDEX IF NOT EXISTS idx_payload_literals_norm_value
+                                ON payload_literals_norm(value);
+                             CREATE INDEX IF NOT EXISTS idx_payload_literals_norm_payload
+                                ON payload_literals_norm(payload_id);",
                         )?;
                     }
                 }
@@ -1767,235 +1878,9 @@ impl Store {
         // nothing outside a test does that: the only `UPDATE` either ranged
         // table takes in this crate sets `valid_to`, twice, in this function.
         // A row's content is written by its `INSERT` and never again.
-        let mut edge_global_count_matches = false;
-        let mut live_edge_rows: std::collections::HashMap<u32, u64> =
-            std::collections::HashMap::new();
-        if scope_by_digest {
-            let expected_live_edges: u64 = stored_edge_digests
-                .values()
-                .map(|digest| digest.rows)
-                .fold(0u64, u64::saturating_add);
-            // Compute live edge count via covering indexes (`idx_edge_rows_source`
-            // and `idx_edge_rows_closed`) to avoid a full table scan of `edge_rows`.
-            let total_edges: i64 =
-                tx.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
-            let closed_edges: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )?;
-            let actual_live_edges = total_edges.saturating_sub(closed_edges).max(0) as u64;
-            if actual_live_edges == expected_live_edges {
-                edge_global_count_matches = true;
-            } else {
-                live_edge_rows = fresh_edge_digests
-                    .keys()
-                    .map(|file_id| (*file_id, 0))
-                    .collect();
-                let mut stmt =
-                    tx.prepare("SELECT source_file_id FROM edge_rows WHERE valid_to IS NULL")?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    // A file this build resolved nothing for is not a candidate to
-                    // skip, so its live rows need no count — the scan below
-                    // compares and closes them either way.
-                    if let Some(count) = live_edge_rows.get_mut(&row.get::<_, u32>(0)?) {
-                        *count += 1;
-                    }
-                }
-            }
-        }
-        // A file is unchanged only when a digest was *found* and matched. The
-        // three ways there can be no entry — a v18 store that migrated with an
-        // empty table, a file this generation resolved for the first time, a
-        // file whose rows the previous build wrote under `verify_every_row` —
-        // all land on "compare it", which is v18's behaviour exactly. Absence
-        // is never equality.
-        let unchanged_edge_files: std::collections::HashSet<u32> = if scope_by_digest {
-            fresh_edge_digests
-                .iter()
-                .filter(|(file_id, fresh)| {
-                    stored_edge_digests.get(file_id) == Some(*fresh)
-                        && (edge_global_count_matches
-                            || live_edge_rows.get(file_id) == Some(&fresh.rows))
-                })
-                .map(|(file_id, _)| *file_id)
-                .collect()
-        } else {
-            std::collections::HashSet::new()
-        };
-
-        // A *multiset*, not a set. 475 edge tuples of this repository occur more
-        // than once in one generation (1,111 rows); collapsing them would drop
-        // rows the analysis counted and make the equality below refuse the
-        // build. The multiset is `matched` — one bit per resolved edge — rather
-        // than a count per distinct tuple, so two identical edges are two
-        // entries that are consumed one at a time.
-        //
-        // One closure, named and handed to both the bucketing and the search,
-        // rather than the same body written out twice. `bucket_identities`'
-        // doc says why the two must agree about what an identity *is*; since
-        // v19 they must also agree about which indexes are offered at all, and
-        // a second copy of the `unchanged_edge_files` test is exactly the drift
-        // that doc describes — a structure built under one rule and searched
-        // under another, whose symptom is not a crash but a build that keeps
-        // rows it should have closed.
-        let edge_identity = |index: usize| -> Option<EdgeTuple<'_>> {
-            let (src_f_id, tgt_f_id) = edge_ids[index]?;
-            // Not a candidate for anything: this file's live rows are not read
-            // back, so nothing can claim them, and its fresh rows are already
-            // stored, so nothing may insert them.
-            if unchanged_edge_files.contains(&src_f_id) {
-                return None;
-            }
-            Some(edge_tuple(
-                &resolution.edges[index],
-                &kind_labels,
-                src_f_id,
-                tgt_f_id,
-            ))
-        };
-        let (edge_buckets, edge_chain) = bucket_identities(resolution.edges.len(), edge_identity);
-        // Pre-claimed rather than left false: an unchanged file's rows are
-        // already valid, so the insert loop below must not write them again,
-        // and it skips exactly what is marked here.
-        let mut edge_matched: Vec<bool> = (0..resolution.edges.len())
-            .map(|index| {
-                edge_ids[index]
-                    .is_some_and(|(src_f_id, _)| unchanged_edge_files.contains(&src_f_id))
-            })
-            .collect();
-
-        // The rows already valid, streamed rather than materialised: the probe
-        // key is built per row and dropped, so the peak is this map plus the
-        // ids that need closing, not a second copy of the generation.
-        let mut close_edges: Vec<i64> = Vec::new();
-        {
-            let mut process_edge_row = |row: &rusqlite::Row<'_>| -> Result<()> {
-                let source_file_id: u32 = row.get(1)?;
-                if unchanged_edge_files.contains(&source_file_id) {
-                    return Ok(());
-                }
-                let edge_id: i64 = row.get(0)?;
-                let live = EdgeTuple {
-                    source_file_id,
-                    target_file_id: row.get(2)?,
-                    source_symbol: std::borrow::Cow::Owned(row.get(3)?),
-                    target_symbol: std::borrow::Cow::Owned(row.get(4)?),
-                    edge_kind: std::borrow::Cow::Owned(row.get(5)?),
-                    confidence: row.get::<_, f64>(6)?.to_bits(),
-                    // The stored label verbatim, never round-tripped through
-                    // `ResolutionKind`: a spelling this binary does not know
-                    // would come back `None` from the enum and then compare
-                    // equal to a row that genuinely has no resolution, which is
-                    // a carried-forward row the reader would label
-                    // `Reconstructed` while the writer thought it matched.
-                    resolution: row
-                        .get::<_, Option<String>>(7)?
-                        .map(std::borrow::Cow::Owned),
-                    candidate_total: row.get(8)?,
-                };
-                let still_valid = claim_matching_candidate(
-                    &edge_buckets,
-                    &edge_chain,
-                    &mut edge_matched,
-                    &live,
-                    edge_identity,
-                );
-                if !still_valid {
-                    close_edges.push(edge_id);
-                }
-                Ok(())
-            };
-            if scope_by_digest && edge_global_count_matches {
-                let (changed_live_files, total_stored_live_files) =
-                    select_changed_live_files(&stored_edge_digests, &unchanged_edge_files);
-                if changed_live_files.is_empty() {
-                    // Every previously-live edge file is unchanged.
-                } else if should_use_full_scan(changed_live_files.len(), total_stored_live_files) {
-                    let mut stmt = tx.prepare(
-                        "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                target_symbol, edge_kind, confidence, resolution, candidate_total
-                         FROM edge_rows WHERE valid_to IS NULL",
-                    )?;
-                    let mut rows = stmt.query([])?;
-                    while let Some(row) = rows.next()? {
-                        process_edge_row(row)?;
-                    }
-                } else {
-                    for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
-                        let sql = format!(
-                            "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                    target_symbol, edge_kind, confidence, resolution, candidate_total
-                             FROM edge_rows
-                             WHERE source_file_id IN ({}) AND valid_to IS NULL",
-                            placeholders(chunk.len()),
-                        );
-                        let mut stmt = tx.prepare(&sql)?;
-                        let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
-                        while let Some(row) = rows.next()? {
-                            process_edge_row(row)?;
-                        }
-                    }
-                }
-            } else {
-                let mut stmt = tx.prepare(
-                    "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                            target_symbol, edge_kind, confidence, resolution, candidate_total
-                     FROM edge_rows WHERE valid_to IS NULL",
-                )?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    process_edge_row(row)?;
-                }
-            }
-        }
-        {
-            let mut close = tx.prepare_cached(
-                "UPDATE edge_rows SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
-            )?;
-            for edge_id in &close_edges {
-                close.execute(params![edge_id, gen_id])?;
-            }
-            // `prepare_cached` so this 10-parameter INSERT is compiled once per
-            // transaction rather than once per edge. It is the writer's
-            // highest-frequency statement on a cold build — one execution per
-            // resolved edge, 102,083 of them here — and on an incremental build
-            // it now runs for the delta alone.
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
-                                        target_symbol, edge_kind, confidence, resolution,
-                                        candidate_total, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
-            )?;
-            // In emission order, and only the copies the live set did not
-            // already supply: a tuple wanted three times and valid twice is
-            // inserted once, at the position of its first occurrence.
-            for (index, edge) in resolution.edges.iter().enumerate() {
-                let Some((src_f_id, tgt_f_id)) = edge_ids[index] else {
-                    continue;
-                };
-                if edge_matched[index] {
-                    continue;
-                }
-                let tuple = edge_tuple(edge, &kind_labels, src_f_id, tgt_f_id);
-                insert.execute(params![
-                    tuple.source_file_id,
-                    tuple.target_file_id,
-                    tuple.source_symbol.as_ref(),
-                    tuple.target_symbol.as_ref(),
-                    tuple.edge_kind.as_ref(),
-                    f64::from_bits(tuple.confidence),
-                    tuple.resolution.as_deref(),
-                    tuple.candidate_total,
-                    gen_id,
-                ])?;
-            }
-        }
-        // One span from the kind labels to the last insert: the identity index,
-        // the scan of live rows, the closes and the inserts are the edge delta,
-        // and charging them separately would invite a reader to fix the cheapest
-        // of four passes that only exist together.
+        // v40: edges are stored exclusively as a compact zstd-3 delta-varint CSR
+        // blob in `generation_edge_snapshots` (written atomically below in this
+        // transaction), eliminating `edge_rows` and its B-tree diff/insert cost.
         drop(edge_charge);
 
         // The analysis must have been computed over the edge set being stored.
@@ -2990,11 +2875,7 @@ impl Store {
             params![gen_id],
             |row| row.get(0),
         )?;
-        let edges: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
-            params![gen_id],
-            |row| row.get(0),
-        )?;
+        let edges = i64::from(edge_ord);
         let files: i64 = tx.query_row(
             "SELECT COUNT(*) FROM generation_files WHERE generation_id = ?1",
             params![gen_id],
@@ -3182,6 +3063,7 @@ impl Store {
         // transaction so cold CLI reads decode one blob/row without scanning
         // `generation_edges` or `generation_nodes`.
         {
+            let _edge_snap_charge = charge(&mut spent.edges);
             let mut snapshot_builder =
                 crate::edge_index::GenerationEdgesBuilder::with_capacity(edge_ord as usize);
             for (index, edge) in resolution.edges.iter().enumerate() {
