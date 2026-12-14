@@ -267,3 +267,156 @@ fn history_deltas_and_since_diff_track_introduced_subsystem_cycle_and_code_graph
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn arch_check_granularity_default_layer_checks_and_build_history_parity() {
+    let root = temp_root("granularity-layers");
+    let db = root.join("index.sqlite");
+
+    // Create a Rust crate with an intra-crate submodule cycle (`src/a.rs` <-> `src/db/b.rs`)
+    // and a layer-inverting call from `rust/app-store` (data) to `rust/app-api` (api).
+    fs::create_dir_all(root.join("rust/app-store/src/db")).unwrap();
+    fs::create_dir_all(root.join("rust/app-api/src")).unwrap();
+
+    fs::write(
+        root.join("rust/Cargo.toml"),
+        "[workspace]\nmembers = [\"app-store\", \"app-api\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("rust/app-store/Cargo.toml"),
+        "[package]\nname = \"app-store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("rust/app-api/Cargo.toml"),
+        "[package]\nname = \"app-api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("rust/app-api/src/handler.rs"),
+        "pub fn handle_req() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("rust/app-store/src/a.rs"),
+        "use crate::db::b::query_db;\n\npub fn run_store() -> i32 {\n    query_db()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("rust/app-store/src/db/b.rs"),
+        "use crate::a::run_store;\nuse app_api::handler::handle_req;\n\npub fn query_db() -> i32 {\n    run_store() + handle_req()\n}\n",
+    )
+    .unwrap();
+
+    build(&root, &db);
+
+    // 1. Default `package` mode: 0 intra-crate cycles, non-strict exits 0 even with violation.
+    let pkg_out = run_devmap(&root, &db, &["--json", "arch-check"]);
+    assert!(
+        pkg_out.status.success(),
+        "non-strict arch-check must exit 0: stderr={}",
+        String::from_utf8_lossy(&pkg_out.stderr)
+    );
+    let pkg_report: Value = serde_json::from_slice(&pkg_out.stdout).unwrap();
+    assert_eq!(pkg_report["granularity"], "package");
+    assert_eq!(pkg_report["subsystem_cycles_total"], 0);
+
+    // 2. `devmap build` (`devmap history`) records identical counts as default `arch-check`.
+    let hist_out = run_devmap(&root, &db, &["--json", "history"]);
+    assert!(hist_out.status.success());
+    let hist: Value = serde_json::from_slice(&hist_out.stdout).unwrap();
+    let latest = &hist["history"][0];
+    assert_eq!(
+        latest["subsystem_cycles"],
+        pkg_report["subsystem_cycles_total"]
+    );
+    assert_eq!(
+        latest["boundary_violations"],
+        pkg_report["boundary_violations_total"]
+    );
+
+    // 3. `--granularity directory` reproduces the intra-crate Rust submodule cycle.
+    let dir_out = run_devmap(
+        &root,
+        &db,
+        &["--json", "arch-check", "--granularity", "directory"],
+    );
+    assert!(dir_out.status.success());
+    let dir_report: Value = serde_json::from_slice(&dir_out.stdout).unwrap();
+    assert_eq!(dir_report["granularity"], "directory");
+    assert_eq!(dir_report["subsystem_cycles_total"], 1);
+
+    // 4. `--granularity layer` groups by inferred architectural layer.
+    let layer_out = run_devmap(
+        &root,
+        &db,
+        &["--json", "arch-check", "--granularity", "layer"],
+    );
+    assert!(layer_out.status.success());
+    let layer_report: Value = serde_json::from_slice(&layer_out.stdout).unwrap();
+    assert_eq!(layer_report["granularity"], "layer");
+    assert_eq!(layer_report["subsystem_cycles_total"], 0);
+
+    // 5. Add a Python data -> api inversion to guarantee a resolved cross-layer edge,
+    //    verify default_layer_direction fires, then verify `default_layer_checks = false` disables it.
+    fs::create_dir_all(root.join("pkg/api")).unwrap();
+    fs::create_dir_all(root.join("pkg/store")).unwrap();
+    fs::write(
+        root.join("pkg/api/routes.py"),
+        "def endpoint():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/store/db.py"),
+        "from pkg.api.routes import endpoint\n\ndef fetch():\n    return endpoint()\n",
+    )
+    .unwrap();
+    build(&root, &db);
+
+    let inv_out = run_devmap(&root, &db, &["--json", "arch-check"]);
+    assert!(inv_out.status.success());
+    let inv_report: Value = serde_json::from_slice(&inv_out.stdout).unwrap();
+    assert_eq!(inv_report["passed"], Value::Bool(false));
+    assert!(
+        inv_report["boundary_violations_total"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected default layer-direction violation: {inv_report}"
+    );
+    assert_eq!(
+        inv_report["boundary_violations"][0]["action"],
+        "default_layer_direction"
+    );
+
+    // Text output explicitly reports passed/failed and granularity.
+    let text_out = run_devmap(&root, &db, &["arch-check"]);
+    assert!(text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        text.contains("granularity=package") && text.contains("failed"),
+        "expected explicit granularity and failed status in text output: {text}"
+    );
+
+    // Disabling default_layer_checks via .devcouncil/boundaries.toml clears the violation.
+    fs::create_dir_all(root.join(".devcouncil")).unwrap();
+    fs::write(
+        root.join(".devcouncil/boundaries.toml"),
+        "[defaults]\ndefault_layer_checks = false\n",
+    )
+    .unwrap();
+    let disabled_out = run_devmap(&root, &db, &["--json", "arch-check", "--strict"]);
+    assert!(
+        disabled_out.status.success(),
+        "strict arch-check should pass when default_layer_checks = false: stdout={} stderr={}",
+        String::from_utf8_lossy(&disabled_out.stdout),
+        String::from_utf8_lossy(&disabled_out.stderr)
+    );
+    let disabled_report: Value = serde_json::from_slice(&disabled_out.stdout).unwrap();
+    assert_eq!(disabled_report["passed"], Value::Bool(true));
+    assert_eq!(disabled_report["boundary_violations_total"], 0);
+
+    let _ = fs::remove_dir_all(&root);
+}

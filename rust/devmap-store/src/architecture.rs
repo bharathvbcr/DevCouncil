@@ -6,7 +6,6 @@
 //! without reading `generations.analysis_json`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use devmap_analyze::model::AnalysisSummary;
 use devmap_extract::model::{Extraction, WiringKind};
@@ -108,135 +107,12 @@ pub fn subsystem_depth(subsystem_id: &str) -> u32 {
 /// Lower rank sits closer to external entry points (UI/CLI/API); higher rank
 /// sits closer to storage, infrastructure, or tests.
 pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i32) {
-    let lower_area = format!("/{}/", subsystem_id.replace('\\', "/").to_ascii_lowercase());
-    let has_seg = |needle: &str| lower_area.contains(needle);
-
-    if has_seg("/test/")
-        || has_seg("/tests/")
-        || has_seg("/__tests__/")
-        || has_seg("/spec/")
-        || has_seg("/specs/")
-        || has_seg("/testdata/")
-        || has_seg("/fixtures/")
-        || has_seg("/benchmarks/")
-        || (!file_paths.is_empty() && file_paths.iter().all(|p| is_test_path(p)))
-    {
-        return ("tests", 6);
-    }
-    if has_seg("/ui/")
-        || has_seg("/web/")
-        || has_seg("/frontend/")
-        || has_seg("/components/")
-        || has_seg("/pages/")
-        || has_seg("/views/")
-        || has_seg("/app/")
-    {
-        return ("ui", 0);
-    }
-    if has_seg("/cli/")
-        || has_seg("/cmd/")
-        || has_seg("/commands/")
-        || has_seg("/bin/")
-        || lower_area.contains("-cli/")
-    {
-        return ("cli", 1);
-    }
-    if has_seg("/api/")
-        || has_seg("/routes/")
-        || has_seg("/handlers/")
-        || has_seg("/controllers/")
-        || has_seg("/endpoints/")
-        || has_seg("/rpc/")
-        || has_seg("/http/")
-        || has_seg("/serve/")
-        || has_seg("/server/")
-        || lower_area.contains("-serve/")
-    {
-        return ("api", 2);
-    }
-    if has_seg("/service/")
-        || has_seg("/services/")
-        || has_seg("/query/")
-        || has_seg("/engine/")
-        || has_seg("/workflow/")
-        || has_seg("/workflows/")
-        || lower_area.contains("-query/")
-    {
-        return ("service", 3);
-    }
-    if has_seg("/store/")
-        || has_seg("/storage/")
-        || has_seg("/db/")
-        || has_seg("/database/")
-        || has_seg("/repo/")
-        || has_seg("/repositories/")
-        || has_seg("/models/")
-        || has_seg("/schema/")
-        || has_seg("/migrations/")
-        || lower_area.contains("-store/")
-    {
-        return ("data", 4);
-    }
-    if has_seg("/infra/")
-        || has_seg("/scripts/")
-        || has_seg("/tools/")
-        || has_seg("/config/")
-        || has_seg("/deploy/")
-        || has_seg("/ci/")
-        || has_seg("/docs/")
-        || has_seg("/vendor/")
-    {
-        return ("infra", 5);
-    }
-    if has_seg("/core/")
-        || has_seg("/domain/")
-        || has_seg("/lib/")
-        || has_seg("/src/")
-        || has_seg("/pkg/")
-        || has_seg("/internal/")
-        || has_seg("/extract/")
-        || has_seg("/resolve/")
-        || has_seg("/analyze/")
-        || lower_area.contains("-extract/")
-        || lower_area.contains("-resolve/")
-        || lower_area.contains("-analyze/")
-    {
-        return ("core", 3);
-    }
-    ("other", 7)
+    devmap_analyze::infer_layer(subsystem_id, file_paths)
 }
 
 /// Deterministic layer rank for a known layer name.
 pub fn layer_rank(layer_name: &str) -> i32 {
-    match layer_name {
-        "ui" => 0,
-        "cli" => 1,
-        "api" => 2,
-        "service" | "core" => 3,
-        "data" => 4,
-        "infra" => 5,
-        "tests" => 6,
-        _ => 7,
-    }
-}
-
-fn is_test_path(path: &str) -> bool {
-    let lower = path.replace('\\', "/").to_ascii_lowercase();
-    lower.contains("/test/")
-        || lower.contains("/tests/")
-        || lower.contains("__tests__")
-        || lower.ends_with("_test.rs")
-        || lower.ends_with("_test.go")
-        || lower.ends_with("_test.py")
-        || lower.ends_with(".test.ts")
-        || lower.ends_with(".test.tsx")
-        || lower.ends_with(".test.js")
-        || lower.ends_with(".spec.ts")
-        || lower.ends_with(".spec.js")
-        || Path::new(&lower)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with("test_"))
+    devmap_analyze::layer_rank(layer_name)
 }
 
 /// Whether wiring evidence marks this extraction as an entry point.
