@@ -20,12 +20,22 @@ type fallbackRule struct {
 var fallbackRules = []fallbackRule{
 	{
 		name:        "pem_private_key_block",
-		re:          regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+		re:          regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`),
+		replacement: "[REDACTED:private-key]",
+	},
+	{
+		name:        "pem_private_key_partial_block",
+		re:          regexp.MustCompile(`(?is)-----BEGIN(?:…|\.\.\.) \(\d+ chars\).*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`),
 		replacement: "[REDACTED:private-key]",
 	},
 	{
 		name:        "pem_private_key_header",
-		re:          regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`),
+		re:          regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`),
+		replacement: "[REDACTED:private-key]",
+	},
+	{
+		name:        "pem_private_key_footer",
+		re:          regexp.MustCompile(`(?i)-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`),
 		replacement: "[REDACTED:private-key]",
 	},
 	{
