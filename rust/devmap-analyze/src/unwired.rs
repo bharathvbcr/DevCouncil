@@ -102,7 +102,7 @@ impl UnwiredScan {
 ///   arriving as the form `pkg/mod` for `pkg/mod.py`;
 /// * the package directory, for `importlib.import_module("pkg")` reaching
 ///   `pkg/__init__.py`.
-fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
+pub fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
     if forms.contains(path) {
         return true;
     }

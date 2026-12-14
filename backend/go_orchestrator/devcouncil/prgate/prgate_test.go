@@ -477,3 +477,61 @@ func TestRenderScrubbedCatchesPlantedTokensAndFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateBudgetedPartialScanExitCodes(t *testing.T) {
+	// 1. Blocking secret found inside priority budget + DegradedDiffTooLarge + partial blast -> ExitFail (1).
+	workflowPath := ".github/workflows/ci.yml"
+	ln := 3
+	rngWithSecret := cleanRange()
+	rngWithSecret.Status = "blocked"
+	rngWithSecret.Passed = false
+	rngWithSecret.ChangedFiles = []string{".github/workflows/ci.yml", "fixtures/huge.json"}
+	rngWithSecret.UnscannedPaths = []string{"fixtures/huge.json", ".env.production"}
+	rngWithSecret.BlockingGapCount = 1
+	rngWithSecret.Degraded = []verify.RangeDegraded{
+		{Code: verify.DegradedDiffTooLarge, Detail: "unscanned_paths=2"},
+	}
+	rngWithSecret.Gaps = []verify.Gap{{
+		ID: "GAP-SEC-1", Severity: "critical", GapType: "security_risk",
+		Description: "secret", Evidence: []string{"SECRET=[REDACTED]"},
+		RecommendedFix: "rotate", Blocking: true, File: &workflowPath, Line: &ln,
+	}}
+	partialBlast := cleanBlast()
+	partialBlast.Complete = false
+	partialBlast.ChangedFiles = []devmap.BlastChangedFile{{Path: ".github/workflows/ci.yml", Status: "modified"}}
+	partialBlast.Unavailable = []devmap.BlastUnavailable{{Kind: "partial_coverage"}}
+
+	repFail := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rngWithSecret, Blast: partialBlast,
+	})
+	if repFail.Outcome != OutcomeFailure || repFail.ExitCode != ExitFail || repFail.StatusState != "failure" {
+		t.Fatalf("partial scan with blocking finding: outcome=%q exit=%d state=%q err=%q",
+			repFail.Outcome, repFail.ExitCode, repFail.StatusState, repFail.ErrorCode)
+	}
+	if len(repFail.Findings) != 1 || repFail.Findings[0].Path != workflowPath {
+		t.Fatalf("expected blocking finding on %s, got %+v", workflowPath, repFail.Findings)
+	}
+	// Secret path spelling in UnscannedPaths must be redacted.
+	if len(repFail.UnscannedPaths) != 2 || repFail.UnscannedPaths[0] != "fixtures/huge.json" || repFail.UnscannedPaths[1] != "secret_path" {
+		t.Fatalf("UnscannedPaths = %v, want [fixtures/huge.json secret_path]", repFail.UnscannedPaths)
+	}
+
+	// 2. Zero blocking findings in partial scan -> ExitError (2) because DegradedDiffTooLarge is present.
+	rngCleanPartial := cleanRange()
+	rngCleanPartial.Status = "degraded"
+	rngCleanPartial.Passed = false
+	rngCleanPartial.ChangedFiles = []string{".github/workflows/ci.yml", "fixtures/huge.json"}
+	rngCleanPartial.UnscannedPaths = []string{"fixtures/huge.json"}
+	rngCleanPartial.Degraded = []verify.RangeDegraded{
+		{Code: verify.DegradedDiffTooLarge, Detail: "unscanned_paths=1"},
+	}
+	repErr := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rngCleanPartial, Blast: partialBlast,
+	})
+	if repErr.Outcome != OutcomeError || repErr.ExitCode != ExitError || repErr.StatusState != "error" {
+		t.Fatalf("partial scan with zero findings: outcome=%q exit=%d state=%q",
+			repErr.Outcome, repErr.ExitCode, repErr.StatusState)
+	}
+}

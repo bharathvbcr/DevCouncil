@@ -142,3 +142,85 @@ fn doctor_without_a_store_reports_the_edges_check_as_unknown_and_creates_nothing
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn doctor_accepts_valid_stacked_worktree_without_missing_store_warning() {
+    let base = fixture("stacked");
+    let main_repo = base.join("main");
+    let lane = base.join("lane");
+    std::fs::create_dir_all(&main_repo).unwrap();
+    std::fs::write(main_repo.join("lib.py"), "def helper():\n    return 42\n").unwrap();
+
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&main_repo, &["init", "-q"]);
+    git(&main_repo, &["config", "user.email", "test@example.com"]);
+    git(&main_repo, &["config", "user.name", "Test"]);
+    git(&main_repo, &["add", "."]);
+    git(&main_repo, &["commit", "-q", "-m", "init"]);
+
+    let build = Command::new(devmap())
+        .args(["build", "."])
+        .current_dir(&main_repo)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane-branch",
+            lane.to_str().unwrap(),
+        ],
+    );
+
+    let seed = Command::new(devmap())
+        .args(["seed", "--stacked", "--from", main_repo.to_str().unwrap()])
+        .current_dir(&lane)
+        .output()
+        .unwrap();
+    assert!(
+        seed.status.success(),
+        "seed --stacked failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+
+    assert!(
+        !devmap_extract::paths::store_path(&lane).exists(),
+        "stacked lane should not have a full devmap.sqlite"
+    );
+    assert!(
+        devmap_extract::paths::stack_lease_path(&lane).is_file(),
+        "stacked lane must have stack_lease.json"
+    );
+
+    let payload = json(&lane, &["--json", "doctor"]);
+    assert_eq!(
+        payload["edge_confidence_mismatches"], 0,
+        "valid stacked worktree should measure 0 edge mismatches from base snapshot: {payload}"
+    );
+    assert!(
+        payload["edge_confidence_warning"].is_null(),
+        "valid stacked worktree must not emit a missing-store warning: {payload}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
