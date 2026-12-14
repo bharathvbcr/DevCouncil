@@ -361,7 +361,12 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 		"--graph-output", filepath.Join(artifactDir, "code_graph.json")))
 
 	// 8-10. Status, paths, doctor
-	check("status_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "status"))
+	statusDoc := devmapStdout(t, bin, home, nil, "--root", root, "--json", "status")
+	check("status_result", statusDoc)
+	assertStatusKeyContract(t, "indexed status", statusDoc)
+	unindexedRoot := t.TempDir()
+	unindexedStatus := devmapStdout(t, bin, home, nil, "--root", unindexedRoot, "--json", "status")
+	assertStatusKeyContract(t, "unindexed status", unindexedStatus)
 	check("paths_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "paths"))
 	check("doctor_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "doctor"))
 
@@ -381,14 +386,18 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	// 20-27. Extended queries: blast, suspects, skeleton, literals, doc-drift, routes, api-impact, cypher, preview
 	check("blast_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "blast", "--since", "HEAD~1"))
 	check("suspects_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "suspects", "--since", "HEAD~1", "Alpha"))
-	check("skeleton_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "skeleton", "pkga/a.go"))
+	skeletonDoc := devmapStdout(t, bin, home, nil, "--root", root, "--json", "skeleton", "pkga/a.go")
+	check("skeleton_result", skeletonDoc)
+	assertItemsCarryFilePath(t, "skeleton_result.items", skeletonDoc["items"], "pkga/a.go")
 	check("literals_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "literals", "--", "zero"))
 	check("doc_drift_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "doc-drift"))
 	check("routes_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "routes"))
 	check("api_impact_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "api-impact", "/api/users"))
 	check("cypher_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "cypher", "MATCH (a)-[r:calls]->(b) RETURN a, b LIMIT 5"))
 	previewCandidate := []byte("package pkga\n\nfunc Alpha() int { return 42 }\n")
-	check("preview_result", devmapStdout(t, bin, home, previewCandidate, "--root", root, "--json", "preview", "--file", "pkga/a.go", "--content", "-"))
+	previewDoc := devmapStdout(t, bin, home, previewCandidate, "--root", root, "--json", "preview", "--file", "pkga/a.go", "--content", "-")
+	check("preview_result", previewDoc)
+	assertItemsCarryFilePath(t, "preview_result.symbols", previewDoc["symbols"], "pkga/a.go")
 	check("access_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "access", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
 	check("writers_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "writers", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
 
@@ -407,6 +416,60 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	for name := range contract {
 		if !replayed[name] {
 			t.Errorf("protocols/devmap/stdio.v1.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
+		}
+	}
+}
+
+func assertStatusKeyContract(t *testing.T, label string, doc map[string]any) {
+	t.Helper()
+	toStrings := func(field string) []string {
+		raw, ok := doc[field].([]any)
+		if !ok || len(raw) == 0 {
+			t.Fatalf("%s missing non-empty %s array: %v", label, field, doc[field])
+		}
+		out := make([]string, 0, len(raw))
+		for _, v := range raw {
+			s, ok := v.(string)
+			if !ok || s == "" {
+				t.Fatalf("%s has non-string or empty entry in %s: %v", label, field, raw)
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+	contains := func(list []string, want string) bool {
+		for _, item := range list {
+			if item == want {
+				return true
+			}
+		}
+		return false
+	}
+	contentKeys := toStrings("content_bearing_keys")
+	if !contains(contentKeys, "was") {
+		t.Errorf("%s content_bearing_keys %v missing \"was\"", label, contentKeys)
+	}
+	pathKeys := toStrings("path_keys")
+	for _, want := range []string{"file_path", "path", "source_file", "file"} {
+		if !contains(pathKeys, want) {
+			t.Errorf("%s path_keys %v missing %q", label, pathKeys, want)
+		}
+	}
+}
+
+func assertItemsCarryFilePath(t *testing.T, label string, raw any, wantPath string) {
+	t.Helper()
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		t.Fatalf("%s must be a non-empty array, got %T (%v)", label, raw, raw)
+	}
+	for i, elem := range items {
+		m, ok := elem.(map[string]any)
+		if !ok {
+			t.Fatalf("%s[%d] is not an object: %T", label, i, elem)
+		}
+		if got, _ := m["file_path"].(string); got != wantPath {
+			t.Errorf("%s[%d].file_path = %q, want %q", label, i, got, wantPath)
 		}
 	}
 }

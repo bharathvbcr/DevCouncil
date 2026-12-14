@@ -83,6 +83,8 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         }) => return None,
         Commands::Suspects(_) => ("Suspects", "Asking what could have caused this"),
         Commands::Blast(_) => ("Blast radius", "Following what this change reaches"),
+        Commands::DiffCheck(_) => ("Diff check", "Checking commit range for breaking changes"),
+        Commands::SlicePr(_) => ("PR slice", "Packing budgeted review context"),
         Commands::Search(_) => ("Search", "Looking for the right thread"),
         Commands::Literals(_) => ("Literals", "Finding where a string is written"),
         Commands::DocDrift(_) => ("Doc drift", "Checking the docs against the code"),
@@ -101,6 +103,13 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Cache(_) => ("Cache", "Syncing store cache"),
         Commands::Savings(_) => ("Savings", "Counting the shortcuts"),
         Commands::Clones(_) => ("Similar code", "Finding familiar shapes"),
+        Commands::Architecture(_) => ("Architecture", "Mapping layers and subsystems"),
+        Commands::Bloat(_) => (
+            "Bloat diagnostics",
+            "Measuring oversized symbols and god files",
+        ),
+        Commands::Intel(_) => ("Graph intelligence", "Ranking hubs, cycles, and hotspots"),
+        Commands::Diagnostics(_) => ("Structural diagnostics", "Checking structural health"),
         Commands::Manifest(_) => ("Manifest", "Packing the essentials"),
         Commands::MapHtml(_) | Commands::Html(_) => {
             ("Map visualization", "Giving the graph a view")
@@ -120,8 +129,13 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Export(_) => ("Graph export", "Packing the graph"),
         Commands::Routes(_) => ("Routes", "Following the routes"),
         Commands::ShapeCheck(_) => ("Shape check", "Checking the fit"),
+        Commands::ArchCheck(_) => (
+            "Architecture check",
+            "Checking subsystem cycles and boundaries",
+        ),
         Commands::LeanTcb(_) => ("Lean TCB audit", "Auditing proof boundaries"),
         Commands::ApiImpact(_) => ("API impact", "Tracing the API ripples"),
+        Commands::BreakingCheck(_) => ("Breaking check", "Checking symbol and route contracts"),
         Commands::Claude(_) => ("Claude integration", "Checking the connections"),
         Commands::Skills(_) => ("Skills", "Packing your toolkit"),
         Commands::Agents(_) => ("Agents", "Installing host agents"),

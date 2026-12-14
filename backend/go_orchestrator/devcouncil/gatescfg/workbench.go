@@ -1,13 +1,17 @@
 package gatescfg
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // WorkbenchDBKey is the config key naming the database the host reads its tasks
@@ -46,7 +50,7 @@ func DefaultWorkbenchDB(root string) string {
 func ResolveWorkbenchDB(root string) (WorkbenchDB, error) {
 	configPath := filepath.Join(root, ".devcouncil", "config.yaml")
 	out := WorkbenchDB{Path: DefaultWorkbenchDB(root), Origin: OriginDefault, ConfigPath: configPath}
-	f, err := os.Open(configPath)
+	f, err := flags.OpenRegular(configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return out, checkRepoLocal(root, out.Path)
@@ -132,36 +136,121 @@ func ResolveWorkbenchDB(root string) (WorkbenchDB, error) {
 // `<root>/.devcouncil/`, resolved through symlinks so a link cannot lead out.
 func checkRepoLocal(root, path string) error {
 	dir := filepath.Join(root, ".devcouncil")
-	realDir, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// Nothing to resolve yet; the lexical check is all there is.
-			return lexicallyInside(dir, path)
-		}
-		return err
-	}
+	path = filepath.Clean(path)
 	if err := lexicallyInside(dir, path); err != nil {
 		return err
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	dirInfo, err := os.Lstat(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
+			// Nothing to resolve yet; the lexical check is all there is.
 			return nil
 		}
+		return err
+	}
+	if safefile.IsReparsePoint(dirInfo) {
+		return fmt.Errorf("%q is a symlink; the store must be inside a real %s directory", dir, dir)
+	}
+	if !dirInfo.IsDir() {
+		return fmt.Errorf("%q is not a directory", dir)
+	}
+	realDir, err := safefile.ResolvePath(dir)
+	if err != nil {
+		return err
+	}
+	parent, err := resolveExistingParent(dir, filepath.Dir(path))
+	if err != nil {
 		return err
 	}
 	if err := lexicallyInside(realDir, filepath.Join(parent, filepath.Base(path))); err != nil {
 		return fmt.Errorf("%q resolves outside %s through a symlink", path, dir)
 	}
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%q is a symlink; the store must be a regular file inside %s", path, dir)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
-		if info.IsDir() {
-			return fmt.Errorf("%q is a directory, not a database file", path)
-		}
+		return nil
+	}
+	if safefile.IsReparsePoint(info) {
+		return fmt.Errorf("%q is a symlink; the store must be a regular file inside %s", path, dir)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%q is a directory, not a database file", path)
 	}
 	return nil
+}
+
+func isMissingPathErr(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+func resolveExistingParent(dir, parentDir string) (string, error) {
+	cur := parentDir
+	rest := ""
+	for steps := 0; steps < 256; steps++ {
+		fi, lerr := os.Lstat(cur)
+		if lerr == nil {
+			if safefile.IsReparsePoint(fi) {
+				return "", fmt.Errorf("%q resolves through a symlink at %q", parentDir, cur)
+			}
+			if !fi.IsDir() {
+				return "", fmt.Errorf("%q has non-directory ancestor %q", parentDir, cur)
+			}
+			if err := checkNoSymlinkAncestors(dir, cur); err != nil {
+				return "", err
+			}
+			resolved, err := safefile.ResolvePath(cur)
+			if err != nil {
+				return "", err
+			}
+			if rest == "" {
+				return resolved, nil
+			}
+			return filepath.Join(resolved, rest), nil
+		}
+		if !isMissingPathErr(lerr) {
+			return "", lerr
+		}
+		if cur == dir {
+			return "", lerr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", lerr
+		}
+		if rest == "" {
+			rest = filepath.Base(cur)
+		} else {
+			rest = filepath.Join(filepath.Base(cur), rest)
+		}
+		cur = parent
+	}
+	return "", fmt.Errorf("path depth limit exceeded while resolving %q", parentDir)
+}
+
+func checkNoSymlinkAncestors(dir, cur string) error {
+	for steps := 0; steps < 256; steps++ {
+		if cur == dir {
+			return nil
+		}
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if safefile.IsReparsePoint(fi) {
+			return fmt.Errorf("%q is a symlink; the store must not traverse symlinks inside %s", cur, dir)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("%q is not a directory", cur)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return fmt.Errorf("%q is not inside %s", cur, dir)
+		}
+		cur = parent
+	}
+	return fmt.Errorf("path depth limit exceeded while checking ancestors of %q", cur)
 }
 
 func lexicallyInside(dir, path string) error {
