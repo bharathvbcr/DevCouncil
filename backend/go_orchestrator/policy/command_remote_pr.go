@@ -125,6 +125,15 @@ func inspectGhArgs(args []shellWord) (RemotePrMutation, bool) {
 	if idx >= len(args) {
 		return RemotePrMutation{}, false
 	}
+	if !literalShellWord(args[idx]) {
+		// Which gh command runs is not in the line (`gh $(echo pr) merge`,
+		// `gh ${c:-api} …`), so it may merge, close or reopen a pull request.
+		return RemotePrMutation{
+			Action:     "api_mutation",
+			Reason:     "The gh subcommand `" + args[idx].text + "` is computed by the shell, so it may merge, close or reopen a pull request; it requires a valid, single-use signed approval ticket. Spell the subcommand out.",
+			unresolved: "computed subcommand " + args[idx].text,
+		}, true
+	}
 	sub := strings.ToLower(args[idx].text)
 	rest := args[idx+1:]
 	switch sub {

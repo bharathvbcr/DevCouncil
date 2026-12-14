@@ -520,6 +520,10 @@ func splitCommandSegments(text string, mode segmentMode) []string {
 }
 
 func hostReviewWrite(args []shellWord) string {
+	args, reason := withoutHostProgressOption(args)
+	if reason != "" {
+		return reason
+	}
 	if len(args) == 0 {
 		return ""
 	}
@@ -541,6 +545,40 @@ func hostReviewWrite(args []shellWord) string {
 		"acceptance criterion is discharged by; it is run by the harness that ran the reviewers, or by " +
 		"a person, never by the agent whose work was reviewed — an agent that could record its own " +
 		"review could discharge the criterion by asserting it. Finish the change and ask for the review."
+}
+
+// withoutHostProgressOption drops the host's --progress option and its value
+// from the words before the subcommand. The host removes it before it
+// dispatches (presentationArgs in cmd/devcouncil), so
+// `devcouncil --progress never review record` runs `review record`. A value
+// the shell word-splits may itself carry the subcommand, so it is refused.
+// After the subcommand the words are left as they are, so hostReviewWrite
+// keeps refusing a `review` action it cannot read (`review --progress …`).
+func withoutHostProgressOption(args []shellWord) ([]shellWord, string) {
+	computed := func(w shellWord) string {
+		return "the host option `--progress` takes the value `" + w.text + "`, which the shell expands and may " +
+			"split into the subcommand — possibly `devcouncil review record`, which only the harness may run — " +
+			"so which host command runs cannot be read from the line. Spell the value out."
+	}
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		switch {
+		case w.text == "--progress":
+			if i+1 < len(args) {
+				if args[i+1].bareExpands {
+					return nil, computed(args[i+1])
+				}
+				i++
+			}
+		case strings.HasPrefix(w.text, "--progress="):
+			if w.bareExpands {
+				return nil, computed(w)
+			}
+		default:
+			return args[i:], ""
+		}
+	}
+	return nil, ""
 }
 
 func storeReviewWrite(args []shellWord) string {

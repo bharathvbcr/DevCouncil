@@ -973,10 +973,12 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 		add(dq)
 	}
 	// The line is also read without its redirections, as sh and as bash
-	// split it (redirectionReadings). A redirection may stand between `git`
-	// and its subcommand and is not a word git is handed: `git 2>&1 push`.
-	// Only the line as written is dequoted; a quoted `'>'` is a literal
-	// argument, not an operator to remove.
+	// split it, and with its substitutions cut out (redirectionReadings). A
+	// redirection may stand between `git` and its subcommand, and a
+	// substitution may be the value of a global option, and neither is a word
+	// git is handed: `git 2>&1 push`, `git -c x=$(echo y) push`. Only the line
+	// as written is dequoted; a quoted `'>'` is a literal argument, not an
+	// operator to remove.
 	for _, v := range redirectionReadings(normalized)[1:] {
 		add(v)
 	}
@@ -1101,6 +1103,13 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 	// push without an explicit human grant.
 	if remotePushRe.MatchString(lowered) && !everyGitPushIsDryRun(lowered) {
 		return deny(RuleCommandRemotePush, "Remote git pushes require explicit authorization.", lowered, taskID), true
+	}
+	// A git subcommand the shell computes (`git $(echo push)`, `git ${x:-push}`)
+	// is not in the line, so it may be a push: it needs the same grant.
+	if computedGitSubcommand(lowered) {
+		return deny(RuleCommandRemotePush,
+			"The git subcommand is computed by the shell, so the gate cannot tell it is not a push; "+
+				"remote git pushes require explicit authorization. Spell the subcommand out.", lowered, taskID), true
 	}
 	if protectedBranchPushRe.MatchString(lowered) {
 		return warn(RuleCommandProtectedPush,

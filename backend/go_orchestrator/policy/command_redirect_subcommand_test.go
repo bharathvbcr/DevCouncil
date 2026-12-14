@@ -131,8 +131,8 @@ func TestHarnessOnlyIsReadPastRedirections(t *testing.T) {
 }
 
 // Spellings another rung already refused at aa892335f (a here-string, a -C
-// directory change, a redirection after `pr` or `review`, ANSI-C quoting, a
-// computed gh subcommand). Pinned so they stay refused.
+// directory change, a redirection after `pr` or `review`, ANSI-C quoting).
+// Pinned so they stay refused.
 func TestRedirectedSubcommandsAlreadyRefusedStayRefused(t *testing.T) {
 	gate, task := redirectSubcommandGate()
 	for _, cmd := range []string{
@@ -143,7 +143,6 @@ func TestRedirectedSubcommandsAlreadyRefusedStayRefused(t *testing.T) {
 		"gh pr 2>&1 merge 5",
 		"gh pr >/dev/null merge 5",
 		"gh <<<x pr merge 5",
-		"gh ${c:-pr} merge 5",
 		"devcouncil review 2>&1 record x",
 		"devcouncil review >/dev/null record x",
 		"devcouncil <<<x review record x",
@@ -152,6 +151,51 @@ func TestRedirectedSubcommandsAlreadyRefusedStayRefused(t *testing.T) {
 	} {
 		if d := gate.EvaluateCommand(cmd, task); !d.Blocked() {
 			t.Errorf("%q must stay denied, got %s (%s)", cmd, d.Action, d.Rule)
+		}
+	}
+}
+
+// A subcommand word the shell computes is not in the line, so the gate
+// cannot tell it is not the guarded action: git's is read as a push, gh's as
+// a pull-request mutation. A computed option value before the subcommand
+// (`-c x=$(echo y)`, `-R $(echo o/r)`) does not hide it, and the host's
+// --progress option before its subcommand is stepped over as the host does.
+// Every row was allowed at aa892335f except where marked.
+func TestComputedSubcommandIsReadAsTheGuardedAction(t *testing.T) {
+	gate, task := redirectSubcommandGate()
+	for _, tc := range []struct {
+		cmd  string
+		rule RuleID
+	}{
+		// Reported (P2).
+		{"git ${x:-push} origin feat", RuleCommandRemotePush},
+		{"git $(echo push) origin feat", RuleCommandRemotePush},
+		{"git `echo push` origin feat", RuleCommandRemotePush},
+		{"git p$(echo)ush origin feat", RuleCommandRemotePush},
+		// Further spellings.
+		{"git $x origin feat", RuleCommandRemotePush},
+		{`git "$x" origin feat`, RuleCommandRemotePush},
+		{"git pu{sh,} origin feat", RuleCommandRemotePush},
+		{"git pus[h] origin feat", RuleCommandRemotePush},
+		{"git -c a=b $(echo push) origin feat", RuleCommandRemotePush},
+		{"git --no-pager `echo push` origin feat", RuleCommandRemotePush},
+		{"git 2>&1 $(echo push) origin feat", RuleCommandRemotePush},
+		{">/dev/null git $(echo push) origin feat", RuleCommandRemotePush},
+		{"git -c x=$(echo y) push origin feat", RuleCommandRemotePush},
+		{"gh $(echo pr) merge 5", RuleCommandRemotePrMutation},
+		{"gh `echo pr` merge 5", RuleCommandRemotePrMutation},
+		{"gh p$(echo)r merge 5", RuleCommandRemotePrMutation},
+		{"gh -R $(echo o/r) pr merge 5", RuleCommandRemotePrMutation},
+		{"gh --repo $(echo o/r) pr merge 5", RuleCommandRemotePrMutation},
+		// Refused at aa892335f as an unverifiable operand.
+		{"gh ${c:-pr} merge 5", RuleCommandRemotePrMutation},
+		{"devcouncil --progress never review record x", RuleCommandHarnessOnly},
+		{"devcouncil --progress=never review record x", RuleCommandHarnessOnly},
+		{"devcouncil --progress $p review record x", RuleCommandHarnessOnly},
+	} {
+		d := gate.EvaluateCommand(tc.cmd, task)
+		if !d.Blocked() || d.Rule != tc.rule {
+			t.Errorf("%q must be denied under %s, got %s (%s)", tc.cmd, tc.rule, d.Action, d.Rule)
 		}
 	}
 }

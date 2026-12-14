@@ -280,9 +280,11 @@ func skipHeredocBodies(runes []rune, i int, delimiters []heredocDelimiter) int {
 }
 
 // redirectionReadings returns the readings of one command line that the
-// rules finding a command by its position read: the line as written and the
-// line with its redirections removed as sh and as bash read it. Duplicates
-// are dropped.
+// rules finding a command by its position read: the line as written, the
+// line with its redirections removed as sh and as bash read it, and each of
+// those with its substitutions cut to `$_` (withoutSubstitutions), so the
+// words inside `-R $(echo o/r)` are not read as the subcommand after it.
+// Duplicates are dropped.
 func redirectionReadings(text string) []string {
 	readings := []string{text}
 	add := func(v string) {
@@ -295,7 +297,64 @@ func redirectionReadings(text string) []string {
 	}
 	add(withoutRedirections(text, false))
 	add(withoutRedirections(text, true))
+	for _, r := range append([]string(nil), readings...) {
+		if cut, ok := withoutSubstitutions(r); ok {
+			add(cut)
+		}
+	}
 	return readings
+}
+
+// computedGitSubcommand reports whether a git invocation in command position
+// has a subcommand word the shell computes: the first word after `git` and
+// its global options is not literal (literalShellWord) — `git ${x:-push}`,
+// `git $(echo push)`, “git `echo push` “, `git p$(echo)ush`. Which git
+// command runs is not in the line, so it may be a push. Redirections between
+// the words are stepped over.
+func computedGitSubcommand(text string) bool {
+	for _, segments := range [][]string{commandSegments(text), bashCommandSegments(text)} {
+		for _, segment := range segments {
+			words := shellWords(segment)
+			at := peelCommand(words).at
+			if at < 0 || !isGitWord(strings.TrimLeft(words[at].text, "({")) {
+				continue
+			}
+			if sub, ok := subcommandAfterGitOptions(words, at+1); ok && !literalShellWord(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// subcommandAfterGitOptions returns the first word from words[i] on that is
+// neither a git global option (with its value) nor a redirection (with its
+// target).
+func subcommandAfterGitOptions(words []shellWord, i int) (shellWord, bool) {
+	for i < len(words) {
+		w := words[i]
+		if !w.quotedHead {
+			if targetNext, isRedirect := redirectionPrefix(w.text); isRedirect {
+				i++
+				if targetNext {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(w.text, "&>") {
+				i++
+				if w.text == "&>" || w.text == "&>>" {
+					i++
+				}
+				continue
+			}
+		}
+		if w.text == "--" || w.text == "-" || !strings.HasPrefix(w.text, "-") {
+			return w, true
+		}
+		_, _, _, i = stepGitGlobalOption(words, i)
+	}
+	return shellWord{}, false
 }
 
 // commandSegmentReadings returns the commands of a line for the rules that
