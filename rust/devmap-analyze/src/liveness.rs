@@ -2215,7 +2215,7 @@ fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
             | UnresolvedClass::UnresolvedMember
             | UnresolvedClass::Unresolved
             | UnresolvedClass::LocalBinding
-    ) && match &row.resolution {
+    ) && match row.resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             reason != "implicit receiver method is overridden by an indexed subtype"
                 && !(row.class == UnresolvedClass::LocalBinding
@@ -2680,6 +2680,12 @@ pub fn extraction_gaps(extractions: &[Extraction]) -> Vec<ExtractionGapEntry> {
             )
         } else if let ParseOutcome::Fallback { reason } = &ext.parse_outcome {
             (ExtractionGap::PatternRecovered, reason.clone())
+        } else if ext.is_declarationless_format() {
+            // Prose or data: a file with no declarations to find. It reports
+            // `Skipped` so the extraction cache admits it, but it is not a file
+            // whose declarations nobody looked for, and listing it would mark
+            // every repository's README as lost coverage.
+            continue;
         } else if let ParseOutcome::Skipped { reason } = &ext.parse_outcome {
             // Before the arm existed this file matched nothing here and fell to
             // the `else { continue }` below — indistinguishable from a `.md`,
@@ -3240,7 +3246,7 @@ fn ambiguous_ledger_rows(
         if row.kind != UnresolvedKind::Call {
             return None;
         }
-        match &row.resolution {
+        match row.resolution.as_ref() {
             Resolution::AmbiguousGlobal { candidates, .. }
             | Resolution::CappedGlobal { candidates, .. } => Some((row, &candidates[..])),
             _ => None,
@@ -3297,7 +3303,7 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
         if u.kind != UnresolvedKind::Call {
             continue;
         }
-        if let Resolution::Unresolved { ref reason } = u.resolution {
+        if let Resolution::Unresolved { ref reason } = *u.resolution {
             if reason == "implicit receiver method is overridden by an indexed subtype" {
                 if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
                     if let Some((type_name, _)) = short_caller.rsplit_once('.') {
@@ -4263,6 +4269,7 @@ mod tests {
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         }
     }
 
@@ -4579,7 +4586,7 @@ mod tests {
             source_symbol: "g.py::caller".to_string(),
             callee_name: "helper".to_string(),
             kind: UnresolvedKind::Call,
-            resolution,
+            resolution: std::sync::Arc::new(resolution),
             class: devmap_resolve::model::UnresolvedClass::Unresolved,
             receiver: None,
             site: None,
