@@ -7182,7 +7182,8 @@ mod cache_open_stat_and_poison_tests {
             kinds: vec![],
         }));
         assert!(!super::is_heavy_command(&IpcCommand::Status {
-            summary: false
+            summary: false,
+            no_freshness_walk: false
         }));
 
         let rt = super::heavy_blocking_runtime().expect("heavy blocking runtime");
@@ -7475,7 +7476,10 @@ mod cache_open_stat_and_poison_tests {
             &store,
             IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: false },
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &crate::protocol::UnappliedEdits::default(),
@@ -7495,7 +7499,10 @@ mod cache_open_stat_and_poison_tests {
             &store,
             IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: true },
+                command: IpcCommand::Status {
+                    summary: true,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &crate::protocol::UnappliedEdits::default(),
@@ -7918,7 +7925,10 @@ mod cache_open_stat_and_poison_tests {
             &store,
             crate::protocol::IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: crate::protocol::IpcCommand::Status { summary: false },
+                command: crate::protocol::IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &crate::protocol::UnappliedEdits::default(),
