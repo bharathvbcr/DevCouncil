@@ -790,6 +790,13 @@ fn report_is_zero_query(report: &Value) -> bool {
     if unreadable > 0 {
         return false;
     }
+    let unattributed = report
+        .get("unattributed_query_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if unattributed > 0 {
+        return false;
+    }
     if let Some(session_queries) = report.get("session_query_count").and_then(Value::as_u64) {
         return session_queries == 0;
     }
@@ -1393,6 +1400,66 @@ mod tests {
         let warning = zero_query_sessions_warning(&db).expect("expected telemetry warning");
         assert!(warning.contains("1 of the 2"), "{warning}");
         assert!(warning.contains("zero DevMap queries"), "{warning}");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn report_is_zero_query_treats_unattributed_queries_as_activity() {
+        let db = scratch_db("doctor-telemetry-unattributed");
+        let dir = session_log::sessions_dir(&db);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Unattributed queries (e.g. Cursor, Codex, or CLI-first without CLAUDE_CODE_SESSION_ID)
+        // count as session activity even when session_query_count is 0.
+        let unattributed_report = json!({
+            "query_count": 2,
+            "session_query_count": 0,
+            "unattributed_query_count": 2,
+            "session_queried_before_rotation": false,
+            "unreadable_lines": 0
+        });
+        assert!(!report_is_zero_query(&unattributed_report));
+        fs::write(
+            dir.join("session-unattributed.json"),
+            unattributed_report.to_string(),
+        )
+        .unwrap();
+        assert!(zero_query_sessions_warning(&db).is_none());
+
+        // A session with 0 attributed and 0 unattributed queries is still a zero-query session,
+        // even when another attributed session logged queries in the same window.
+        let zero_with_explicit_unattributed = json!({
+            "query_count": 3,
+            "session_query_count": 0,
+            "unattributed_query_count": 0,
+            "session_queried_before_rotation": false,
+            "unreadable_lines": 0
+        });
+        assert!(report_is_zero_query(&zero_with_explicit_unattributed));
+
+        // Older reports omitting unattributed_query_count default to 0 and still trigger.
+        let zero_without_unattributed_field = json!({
+            "query_count": 3,
+            "session_query_count": 0,
+            "session_queried_before_rotation": false,
+            "unreadable_lines": 0
+        });
+        assert!(report_is_zero_query(&zero_without_unattributed_field));
+
+        fs::write(
+            dir.join("session-zero-explicit.json"),
+            zero_with_explicit_unattributed.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("session-zero-legacy.json"),
+            zero_without_unattributed_field.to_string(),
+        )
+        .unwrap();
+        let warning = zero_query_sessions_warning(&db).expect("expected telemetry warning");
+        assert!(warning.contains("2 of the 3"), "{warning}");
+        assert!(warning.contains("zero DevMap queries"), "{warning}");
+
         let _ = fs::remove_dir_all(db.parent().unwrap());
     }
 }
