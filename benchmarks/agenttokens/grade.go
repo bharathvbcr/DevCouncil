@@ -20,8 +20,9 @@ type Task struct {
 	// and kept outside the agent's tree until grading.
 	HiddenTests []string `json:"hidden_tests,omitempty"`
 	// TestCmd runs in TestDir (repo-relative) and must exit 0 for a pass.
-	TestCmd []string `json:"test_cmd,omitempty"`
-	TestDir string   `json:"test_dir,omitempty"`
+	TestCmd []string          `json:"test_cmd,omitempty"`
+	TestDir string            `json:"test_dir,omitempty"`
+	TestEnv map[string]string `json:"test_env,omitempty"`
 	// Siblings are checked out beside the task's repository, as "Repo" (its
 	// pinned commit) or "Repo@commit" (the commit the task's repository pins
 	// that dependency to), where its replace directives and go.work resolve.

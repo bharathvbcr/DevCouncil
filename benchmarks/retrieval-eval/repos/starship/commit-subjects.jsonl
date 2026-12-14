@@ -1,0 +1,41 @@
+{"id":"c0001","query":"add setting for `unstaged` and `all` modes (#7019)","relevant":["src/configs/git_metrics.rs","src/modules/git_metrics.rs"],"source":"commit:9e5337aee072"}
+{"id":"c0002","query":"improve rust version detection (#7769)","relevant":["src/context/mod.rs","src/modules/rust.rs","src/modules/utils/directory_nix.rs"],"source":"commit:cd5e59797665"}
+{"id":"c0003","query":"apply before_repo_root_style without repo_root_style (#7928)","relevant":["src/modules/directory.rs"],"source":"commit:7a6426ea6a09"}
+{"id":"c0004","query":"preserve queued entries when directory scans time out (#7925)","relevant":["src/context/mod.rs"],"source":"commit:eb6aed46bd96"}
+{"id":"c0005","query":"Capture full Java version (#7686)","relevant":["src/modules/java.rs","src/utils/mod.rs"],"source":"commit:950b14dbe409"}
+{"id":"c0006","query":"trim experiment suffix from Go version (#7842)","relevant":["src/modules/golang.rs"],"source":"commit:a1c7d9743b29"}
+{"id":"c0007","query":"display module when a credential server is in use (#7874)","relevant":["src/modules/aws.rs"],"source":"commit:7dccf39932da"}
+{"id":"c0008","query":"show module when detect_env_vars matches alongside a scan config (#7844)","relevant":["src/modules/kubernetes.rs"],"source":"commit:18f5c6a34501"}
+{"id":"c0009","query":"show the version when php is a batch file shim (#7858)","relevant":["src/modules/php.rs","src/utils/mod.rs"],"source":"commit:279008f5eb23"}
+{"id":"c0010","query":"detect a project by its .mvn directory again (#7859)","relevant":["src/configs/maven.rs","src/modules/maven.rs"],"source":"commit:b21ea00de160"}
+{"id":"c0011","query":"add `paused_symbol` for paused charging state (#7852)","relevant":["src/configs/battery.rs","src/modules/battery.rs"],"source":"commit:122e31e3cfe1"}
+{"id":"c0012","query":"return None on unborn HEAD when repo has no commits (#7807)","relevant":["src/modules/git_commit.rs"],"source":"commit:a94a596c905f"}
+{"id":"c0013","query":"Support bookmark names JJ surrounds with `\"` on printing (#7824)","relevant":["src/context/jj_repo.rs","src/modules/jj_bookmark.rs"],"source":"commit:be4597d0bfac"}
+{"id":"c0014","query":"accept negative status code arguments (#7823)","relevant":["src/context/mod.rs"],"source":"commit:c7d513ce6ae6"}
+{"id":"c0015","query":"count file changes across the whole repository (#7780)","relevant":["src/context/jj_repo.rs"],"source":"commit:2d8741e48302"}
+{"id":"c0016","query":"prefer swift-frontend for version detection (#7775)","relevant":["src/modules/swift.rs","src/utils/mod.rs"],"source":"commit:bbde871aff4b"}
+{"id":"c0017","query":"detect OpenTofu's `.tofu` files (#7783)","relevant":["src/configs/terraform.rs","src/modules/terraform.rs"],"source":"commit:d77931d6e531"}
+{"id":"c0018","query":"fix humanize_int rounding across unit boundaries (#7770)","relevant":["src/utils/mod.rs"],"source":"commit:084cdf2b9366"}
+{"id":"c0019","query":"read the per-backend stack selection (#7724)","relevant":["src/modules/pulumi.rs"],"source":"commit:69c1a5714abe"}
+{"id":"c0020","query":"detect zig package version from build.zig.zon (#7753)","relevant":["src/modules/package.rs"],"source":"commit:0584026a5898"}
+{"id":"c0021","query":"Better bookmark discovery and improving JJ output parsing (#7761)","relevant":["src/context/jj_repo.rs","src/modules/jj_bookmark.rs","src/modules/jj_status.rs"],"source":"commit:013bef47ef3b"}
+{"id":"c0022","query":"Add Jujutsu support to the `vcs` module (#7612)","relevant":["src/configs/vcs.rs","src/context/jj_repo.rs","src/modules/vcs.rs"],"source":"commit:131bf9552d7e"}
+{"id":"c0023","query":"render symlinks pointing into a repo subdirectory (#7715)","relevant":["src/modules/directory.rs"],"source":"commit:2bc6acf64085"}
+{"id":"c0024","query":"use detect_folders for folder detection (#7757)","relevant":["src/modules/nim.rs"],"source":"commit:ba04cfb6a425"}
+{"id":"c0025","query":"check SSH_CLIENT and SSH_TTY in addition to SSH_CONNECTION (#7611)","relevant":["src/context/mod.rs","src/modules/hostname.rs","src/modules/username.rs"],"source":"commit:d1f5271d619b"}
+{"id":"c0026","query":"add `ignore_remotes` option (#7671)","relevant":["src/configs/git_branch.rs","src/modules/git_branch.rs"],"source":"commit:0f9da35ea379"}
+{"id":"c0027","query":"resolve clouds.yaml from context current directory (#7655)","relevant":["src/modules/openstack.rs"],"source":"commit:6d883464cd06"}
+{"id":"c0028","query":"Avoid creating system error logs on every unsuccessful invocation (#7530)","relevant":["src/configs/sudo.rs","src/modules/sudo.rs"],"source":"commit:564a471b5af6"}
+{"id":"c0029","query":"support build.gradle.kts in gradle version detection (#7627)","relevant":["src/modules/package.rs"],"source":"commit:04614837ddab"}
+{"id":"c0030","query":"handle null context_window fields at session start (#7533)","relevant":["src/utils/statusline.rs"],"source":"commit:0185e48579a6"}
+{"id":"c0031","query":"improve timezone handling by switching to jiff (#7222)","relevant":["src/configs/time.rs","src/modules/aws.rs","src/modules/time.rs"],"source":"commit:3dd8c1414476"}
+{"id":"c0032","query":"expose PIXI_PROJECT_NAME as format placeholder (#7346)","relevant":["src/modules/pixi.rs"],"source":"commit:cfd5e7619ebf"}
+{"id":"c0033","query":"show git am progress (#7500)","relevant":["src/modules/git_state.rs"],"source":"commit:26ce2ccf4c85"}
+{"id":"c0034","query":"avoid deno project files (#7478)","relevant":["src/configs/nodejs.rs"],"source":"commit:96c1f90eeb9a"}
+{"id":"c0035","query":"Add level variable to show nix shell depth (#7394)","relevant":["src/modules/nix_shell.rs"],"source":"commit:b85b7b9c5285"}
+{"id":"c0036","query":"avoid detecting user .mvn config as project (#7426)","relevant":["src/configs/maven.rs","src/modules/maven.rs"],"source":"commit:d455255e7bc5"}
+{"id":"c0037","query":"honor CLOUDSDK_COMPUTE_REGION env variable (#7451)","relevant":["src/modules/gcloud.rs"],"source":"commit:d0e246802c85"}
+{"id":"c0038","query":"improve bare repository detection (#7421)","relevant":["src/modules/git_branch.rs","src/modules/git_metrics.rs","src/modules/git_status.rs"],"source":"commit:27079d7669b3"}
+{"id":"c0039","query":"align `python_binary` schema with argument support (#7415)","relevant":["src/config.rs"],"source":"commit:3ec9b5c54caa"}
+{"id":"c0040","query":"accept null loadedRC state (#7317)","relevant":["src/modules/direnv.rs"],"source":"commit:56b8901f6fea"}
+{"id":"c0041","query":"avoid false-positive MERGING state (#7329)","relevant":["src/modules/hg_state.rs"],"source":"commit:7a274752d080"}

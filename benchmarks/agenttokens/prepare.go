@@ -12,8 +12,30 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 )
+
+// copyTree duplicates src to dst using APFS copy-on-write clones on macOS and
+// archive copies on Linux.
+func copyTree(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" {
+		return run("", nil, "cp", "-cR", src, dst)
+	}
+	return run("", nil, "cp", "-a", src, dst)
+}
+
+// removeTree deletes a directory tree, falling back to rm -rf if os.RemoveAll
+// hits transient ENOTEMPTY on container filesystems.
+func removeTree(p string) error {
+	if err := os.RemoveAll(p); err != nil {
+		return run("", nil, "rm", "-rf", p)
+	}
+	return nil
+}
 
 // agentFiles are removed from every tree in both arms: instruction files and
 // any DevCouncil, DevMap or host-integration state the repositories carry.
@@ -171,8 +193,8 @@ func (c *config) prepareOne(t Task, arm string) error {
 	if err := os.MkdirAll(filepath.Dir(snap), 0o755); err != nil {
 		return err
 	}
-	// cp -c makes APFS clones: sealing and restoring are near-free.
-	if err := run("", nil, "cp", "-cR", root, snap); err != nil {
+	// APFS clones on macOS, archive copy on Linux.
+	if err := copyTree(root, snap); err != nil {
 		return err
 	}
 	return os.WriteFile(snap+".stamp", []byte(c.stamp(t, arm)), 0o644)
@@ -192,7 +214,11 @@ const stampVersion = "prepare-v3 siblings+files+work-root+cgo0"
 // named the first binary while PATH and the pin check used the second.
 func (c *config) stamp(t Task, arm string) string {
 	b, _ := json.Marshal(t)
-	h := sha256.Sum256(append(append(append(b, arm...), stampVersion...), c.shaFor(arm)...))
+	payload := append(append(append(b, arm...), stampVersion...), c.shaFor(arm)...)
+	if retrievalArm(arm) && c.dcgrepSHA != "" {
+		payload = append(payload, c.dcgrepSHA...)
+	}
+	h := sha256.Sum256(payload)
 	return hex.EncodeToString(h[:])
 }
 
@@ -301,6 +327,17 @@ func (c *config) installDevCouncil(t Task, arm, repo, home, tmp string) error {
 		_ = os.WriteFile(filepath.Join(rec, fmt.Sprintf("%d-%s.out", i, name)), out, 0o644)
 		if err != nil {
 			return fmt.Errorf("%s %v: %w\n%s", filepath.Base(s.bin), s.args, err, tail(string(out), 1500))
+		}
+	}
+	if retrievalArm(arm) && c.dcgrepBin != "" {
+		req, _ := json.Marshal(map[string]string{"root": repo})
+		cmd := exec.Command(c.dcgrepBin, "index")
+		cmd.Dir, cmd.Env = repo, env
+		cmd.Stdin = bytes.NewReader(req)
+		out, err := cmd.CombinedOutput()
+		_ = os.WriteFile(filepath.Join(rec, fmt.Sprintf("%d-dcgrep-index.out", len(steps))), out, 0o644)
+		if err != nil {
+			return fmt.Errorf("dcgrep index: %w\n%s", err, tail(string(out), 1500))
 		}
 	}
 	return nil
@@ -415,8 +452,9 @@ type searchItem struct {
 }
 
 var (
-	hunkCtx = regexp.MustCompile(`^@@[^@]*@@\s*(?:.*?\bfunc\s+(?:\([^)]*\)\s*)?|.*?\bfunction\s+|.*?\bfn\s+|.*?\b)([A-Za-z_][A-Za-z0-9_]*)\s*[(<]`)
-	declRe  = regexp.MustCompile(`^\+\s*(?:func\s+(?:\([^)]*\)\s*)?|(?:export\s+)?(?:async\s+)?function\s+|(?:pub(?:\([a-z]+\))?\s+)?fn\s+)([A-Za-z_][A-Za-z0-9_]*)`)
+	hunkCtx       = regexp.MustCompile(`^@@[^@]*@@\s*(?:.*?\bfunc\s+(?:\([^)]*\)\s*)?|.*?\bfunction\s+|.*?\bfn\s+|.*?\bdef\s+|.*?\b)([A-Za-z_][A-Za-z0-9_]*)\s*[(<]`)
+	hunkCtxAssign = regexp.MustCompile(`^@@[^@]*@@\s*.*?\b(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=`)
+	declRe        = regexp.MustCompile(`^\+\s*(?:func\s+(?:\([^)]*\)\s*)?|(?:export\s+)?(?:async\s+)?function\s+|(?:export\s+)?(?:const|let)\s+|(?:pub(?:\([a-z]+\))?\s+)?fn\s+|(?:async\s+)?def\s+)([A-Za-z_][A-Za-z0-9_]*)`)
 )
 
 // diffIdentifiers returns the names the diff declares on added lines and the
@@ -435,7 +473,12 @@ func diffIdentifiers(diff []byte) (decls, ctx []string) {
 		if isTestPath(file) {
 			continue
 		}
-		if m := hunkCtx.FindStringSubmatch(l); m != nil && !seenC[m[1]] {
+		if m := hunkCtxAssign.FindStringSubmatch(l); m != nil {
+			if !seenC[m[1]] {
+				seenC[m[1]] = true
+				ctx = append(ctx, m[1])
+			}
+		} else if m := hunkCtx.FindStringSubmatch(l); m != nil && !seenC[m[1]] {
 			seenC[m[1]] = true
 			ctx = append(ctx, m[1])
 		}
@@ -477,7 +520,15 @@ func distinctiveLines(diff []byte) (added, removed []string) {
 }
 
 func isTestPath(p string) bool {
-	return strings.Contains(p, "_test.go") || strings.Contains(p, ".test.ts") || strings.Contains(p, "/__tests__/") || strings.Contains(p, "/tests/")
+	base := filepath.Base(p)
+	return strings.Contains(p, "_test.go") ||
+		strings.Contains(p, ".test.ts") ||
+		strings.Contains(p, ".spec.ts") ||
+		strings.Contains(p, "/__tests__/") ||
+		strings.Contains(p, "/tests/") ||
+		strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py") ||
+		strings.HasSuffix(base, "_test.py") ||
+		strings.HasSuffix(base, "_test.rs")
 }
 
 // saveHidden copies the task's hidden tests out of the pinned commit into a
