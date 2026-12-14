@@ -41,6 +41,12 @@ var HardSafetyGapTypes = map[string]struct{}{
 	// acceptance criteria must never be demoted under warn/advisory gate modes.
 	"protected_architecture_boundary_violation": {},
 	"architecture_boundary_unproven":            {},
+	// Invalid gate, verification-environment, or verification-policy config
+	// must never be demoted under advisory/warn modes: a broken config fails
+	// closed.
+	"gate_config_invalid":         {},
+	"verify_env_config_invalid":   {},
+	"verification_config_invalid": {},
 }
 
 // IsHardSafetyGap reports whether a gap type is in the hard-safety set.

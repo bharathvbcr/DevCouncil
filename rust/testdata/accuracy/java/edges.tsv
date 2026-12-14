@@ -1,0 +1,9 @@
+# Normalized expected edges for Java accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+java.J01	J01	src/com/fx/service/AppService.java::AppService.loadItem	src/com/fx/util/MathUtil.java::MathUtil.add	edge	must		cross-file static method call
+java.J02	J02	src/com/fx/service/AppService.java::AppService.loadItem	src/com/fx/store/DataStore.java::DataStore.fetch	edge	must		field-typed receiver method call
+java.J02.other	J02	src/com/fx/service/AppService.java::AppService.loadItem	src/com/fx/other/OtherStore.java::OtherStore.fetch	forbid_any_tier	must		must not bind to namesake OtherStore.fetch
+java.J03	J03	src/com/fx/store/DataStore.java::DataStore.fetch	src/com/fx/store/DataStore.java::DataStore.normalize	edge	must		same-class private method call
+java.J04	J04	src/com/fx/service/AppService.java::AppService.main	src/com/fx/service/AppService.java::AppService.loadItem	edge	must		local-typed receiver method call
+java.J05	J05	src/com/fx/service/AppService.java	src/com/fx/store/DataStore.java	import	must		explicit class import
+java.J06	J06	src/com/fx/service/AppService.java	src/com/fx/util/MathUtil.java	import	must		explicit class import

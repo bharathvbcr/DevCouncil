@@ -21,6 +21,9 @@ func TestHardSafety(t *testing.T) {
 		"llm_review_unproven",
 		"protected_architecture_boundary_violation",
 		"architecture_boundary_unproven",
+		"gate_config_invalid",
+		"verify_env_config_invalid",
+		"verification_config_invalid",
 	} {
 		if !gating.IsHardSafetyGap(kind) {
 			t.Fatalf("%s is not hard-safety", kind)

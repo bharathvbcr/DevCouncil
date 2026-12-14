@@ -186,6 +186,109 @@ func resolvedPath(p string) string {
 	}
 }
 
+// gitFixtureRepo creates a scratch git repository with two commits so git-based
+// commands (`blast --since HEAD~1`, `suspects --since HEAD~1`) and stacked
+// worktrees (`seed --sync-delta`) can be replayed in isolation.
+func gitFixtureRepo(t *testing.T) string {
+	t.Helper()
+	root := fixtureRepo(t)
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Contract Test",
+			"GIT_AUTHOR_EMAIL=contract@example.com",
+			"GIT_COMMITTER_NAME=Contract Test",
+			"GIT_COMMITTER_EMAIL=contract@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+		}
+	}
+	runGit(root, "init")
+	runGit(root, "add", ".")
+	runGit(root, "commit", "-m", "initial")
+
+	// Second commit modifies pkga/a.go and adds a test file so blast/suspects/affected see history.
+	if err := os.WriteFile(filepath.Join(root, "pkga", "a.go"), []byte("package pkga\n\n"+
+		"func Alpha() int { return Helper() + 1 }\n"+
+		"func Helper() int { return 1 }\n"+
+		"func NeverCalled() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pkga", "a_test.go"), []byte("package pkga\n\n"+
+		"import \"testing\"\n\n"+
+		"func TestAlpha(t *testing.T) {\n\tif Alpha() == 0 {\n\t\tt.Fatal(\"zero\")\n\t}\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(root, "add", ".")
+	runGit(root, "commit", "-m", "update Alpha and add test")
+	return root
+}
+
+// makeWritableTree restores user write permissions under dir before TempDir
+// cleanup; `devmap seed --stacked` creates read-only base snapshots under
+// `.git/devmap/bases`.
+func makeWritableTree(dir string) {
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		} else {
+			_ = os.Chmod(path, 0o600)
+		}
+		return nil
+	})
+}
+
+// TestStdioContractConformsDetectsDrift verifies that removing or retyping a
+// required field or including an absent field is caught by conforms().
+func TestStdioContractConformsDetectsDrift(t *testing.T) {
+	want := contractDoc{
+		Required: map[string]string{"generation_id": "number", "unchanged": "boolean"},
+		Nested:   map[string]map[string]string{"discovery_refusals": {"total": "number"}},
+		Absent:   []string{"check_ok"},
+	}
+	good := map[string]any{
+		"generation_id":      float64(1),
+		"unchanged":          true,
+		"discovery_refusals": map[string]any{"total": float64(0)},
+	}
+	if problems := conforms(good, want); len(problems) != 0 {
+		t.Fatalf("expected valid doc to conform, got %v", problems)
+	}
+
+	missing := map[string]any{
+		"unchanged":          true,
+		"discovery_refusals": map[string]any{"total": float64(0)},
+	}
+	if problems := conforms(missing, want); len(problems) == 0 {
+		t.Fatal("expected missing required field to fail conforms")
+	}
+
+	retyped := map[string]any{
+		"generation_id":      "1",
+		"unchanged":          true,
+		"discovery_refusals": map[string]any{"total": float64(0)},
+	}
+	if problems := conforms(retyped, want); len(problems) == 0 {
+		t.Fatal("expected retyped required field to fail conforms")
+	}
+
+	forbidden := map[string]any{
+		"generation_id":      float64(1),
+		"unchanged":          true,
+		"discovery_refusals": map[string]any{"total": float64(0)},
+		"check_ok":           false,
+	}
+	if problems := conforms(forbidden, want); len(problems) == 0 {
+		t.Fatal("expected forbidden absent field to fail conforms")
+	}
+}
+
 // TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v1.json against
 // the real binary: every document the contract names is produced by a real
 // command and checked against it, and the error envelope is shown to be
@@ -194,21 +297,45 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	bin := devmapBinary(t)
 	contract := loadContract(t)
 	home := t.TempDir()
-	root := fixtureRepo(t)
+	root := gitFixtureRepo(t)
+	t.Cleanup(func() { makeWritableTree(root) })
+
 	servers := []byte(`{"servers":[{"name":"contract-probe","command":"` +
 		testsupport.AbsoluteFixturePath("/opt/probe/bin/probe") + `","args":["mcp"]}]}`)
 
+	replayed := map[string]bool{}
 	check := func(name string, doc map[string]any) {
 		t.Helper()
 		want, ok := contract[name]
 		if !ok {
 			t.Fatalf("the contract has no %q document", name)
 		}
+		replayed[name] = true
 		if problems := conforms(doc, want); len(problems) > 0 {
 			t.Errorf("%s departs from protocols/devmap/stdio.v1.json: %v\n%v", name, problems, doc)
 		}
 	}
 
+	// 1. Build (changed path -> build_result, unchanged path -> build_unchanged_result, build --manifest -> build_manifest_result)
+	check("build_result", devmapStdout(t, bin, home, nil, "--json", "build", root))
+	check("build_unchanged_result", devmapStdout(t, bin, home, nil, "--json", "build", root))
+	check("build_manifest_result", devmapStdout(t, bin, home, nil, "--json", "build", "--manifest", root))
+
+	// 2. Stacked worktree seed --sync-delta (must run while donor root has a clean git tree)
+	wtDir := filepath.Join(t.TempDir(), "wt")
+	t.Cleanup(func() { makeWritableTree(wtDir) })
+	wtCmd := exec.Command("git", "worktree", "add", "-b", "contract-wt", wtDir)
+	wtCmd.Dir = root
+	if out, err := wtCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add failed: %v\n%s", err, out)
+	}
+	seedOut := devmapStdout(t, bin, home, nil, "--root", wtDir, "--json", "seed", "--stacked", "--from", root)
+	if errMsg, hasErr := seedOut["error"]; hasErr {
+		t.Fatalf("seed --stacked --from failed: %v", errMsg)
+	}
+	check("seed_sync_delta_result", devmapStdout(t, bin, home, nil, "--root", wtDir, "--json", "seed", "--sync-delta"))
+
+	// 3-4. Host integration (integrate + integrate --remove)
 	check("integrate_report", devmapStdout(t, bin, home, servers,
 		"--json", "integrate", "claude", "--project-root", root, "--servers-stdin", "--check"))
 	applied := devmapStdout(t, bin, home, servers,
@@ -217,9 +344,53 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	check("remove_report", devmapStdout(t, bin, home, servers,
 		"--json", "integrate", "claude", "--project-root", root, "--servers-stdin",
 		"--remove", "--check", "--only-path", filepath.Join(root, ".mcp.json")))
-	check("build_result", devmapStdout(t, bin, home, nil, "--json", "build", filepath.Join(root)))
 
-	// A refusal writes the envelope, and the envelope is not a report.
+	// 5-6. Skills & agents installation
+	skillsDoc := []byte(`{"skills":[{"name":"contract-skill","content":"# Contract Skill\n"}]}`)
+	check("skills_report", devmapStdout(t, bin, home, skillsDoc,
+		"--json", "skills", "install", "--project-root", root, "--library-stdin", "--check"))
+	agentsDoc := []byte(`{"agents":[{"name":"contract-agent","content":"---\nname: contract-agent\ndescription: Contract probe\n---\n# Agent\n"}],"rules":[]}`)
+	check("agents_report", devmapStdout(t, bin, home, agentsDoc,
+		"--json", "agents", "install", "--project-root", root, "--agents-stdin", "--check"))
+
+	// 7. Manifest
+	artifactDir := t.TempDir()
+	check("manifest_result", devmapStdout(t, bin, home, nil,
+		"--root", root, "--json", "manifest", root,
+		"--output", filepath.Join(artifactDir, "repo_map.json"),
+		"--graph-output", filepath.Join(artifactDir, "code_graph.json")))
+
+	// 8-10. Status, paths, doctor
+	check("status_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "status"))
+	check("paths_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "paths"))
+	check("doctor_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "doctor"))
+
+	// 11-14. Core graph queries: search, dead, deps, neighbors
+	check("search_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "search", "--", "Alpha"))
+	check("dead_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "dead"))
+	check("deps_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "deps", "--", "pkgb/b.go"))
+	check("neighbors_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "neighbors", "--", "Alpha"))
+
+	// 15-19. Advanced queries: explore, impact, trace, affected, ask --evidence
+	check("explore_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "explore", "--", "Alpha"))
+	check("impact_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "impact", "--", "Alpha"))
+	check("trace_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "trace", "--", "Beta", "Helper"))
+	check("affected_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "affected", "--", "Alpha"))
+	check("ask_evidence_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "ask", "--evidence", "--", "Alpha"))
+
+	// 20-27. Extended queries: blast, suspects, skeleton, literals, doc-drift, routes, api-impact, cypher, preview
+	check("blast_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "blast", "--since", "HEAD~1"))
+	check("suspects_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "suspects", "--since", "HEAD~1", "Alpha"))
+	check("skeleton_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "skeleton", "pkga/a.go"))
+	check("literals_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "literals", "--", "zero"))
+	check("doc_drift_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "doc-drift"))
+	check("routes_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "routes"))
+	check("api_impact_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "api-impact", "/api/users"))
+	check("cypher_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "cypher", "MATCH (a)-[r:calls]->(b) RETURN a, b LIMIT 5"))
+	previewCandidate := []byte("package pkga\n\nfunc Alpha() int { return 42 }\n")
+	check("preview_result", devmapStdout(t, bin, home, previewCandidate, "--root", root, "--json", "preview", "--file", "pkga/a.go", "--content", "-"))
+
+	// Error envelope: a refusal writes the envelope, and the envelope is not a report.
 	jsonc := filepath.Join(home, ".cursor", "mcp.json")
 	if err := os.MkdirAll(filepath.Dir(jsonc), 0o755); err != nil {
 		t.Fatal(err)
@@ -229,4 +400,11 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	}
 	refusal := devmapStdout(t, bin, home, nil, "--json", "integrate", "cursor", "--project-root", root, "--check")
 	check("error_envelope", refusal)
+
+	// Guard against unexercised contract documents.
+	for name := range contract {
+		if !replayed[name] {
+			t.Errorf("protocols/devmap/stdio.v1.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
+		}
+	}
 }
