@@ -97,7 +97,7 @@ pub(crate) const MAGIC: [u8; 8] = *b"DCLEX\0\0\x01";
 /// tree it had read. They are in this file, under its integrity stamp, rather
 /// than in the slot's pointer, so the claim cannot be replaced independently of
 /// the postings it describes.
-pub(crate) const SCHEMA: u32 = 4;
+pub const SCHEMA: u32 = 4;
 
 /// Postings kept in one index.
 ///
