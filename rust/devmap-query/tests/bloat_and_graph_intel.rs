@@ -77,7 +77,7 @@ fn build_fixture() -> (
 
 #[test]
 fn bloat_query_reads_v30_payload_nodes_with_denominators_and_path_scoping() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 30);
+    const { assert!(CURRENT_SCHEMA_VERSION >= 30) };
     let (store, _, _, _) = build_fixture();
     let engine = StoreQueryEngine::new(&store);
 

@@ -212,9 +212,9 @@ fn local_bindings_are_not_excluded_from_the_net_denominator() {
         source_symbol: "lib.py::f".to_string(),
         callee_name: "callback".to_string(),
         kind: UnresolvedKind::Call,
-        resolution: Resolution::Unresolved {
+        resolution: std::sync::Arc::new(Resolution::Unresolved {
             reason: "fixture".to_string(),
-        },
+        }),
         class: UnresolvedClass::LocalBinding,
         receiver: None,
         site: None,

@@ -6,20 +6,56 @@ use devmap_store::Store;
 use crate::agents;
 use crate::cli::Cli;
 use crate::installation::{
-    binaries_skew_warning, build_identity_json, duplicate_mcp_registration_warning,
-    host_command_defect_warning, inventory_devmap_binaries, mcp_registration_inventory,
-    missing_binary_warning, plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning,
-    profile_hooks_warning, stale_server_warning, stray_state_warning,
+    binaries_skew_warning, build_identity_json, codex_trust_warning,
+    duplicate_registration_message, host_command_defect_warning, host_mcp_binary_inventory,
+    inventory_devmap_binaries, mcp_registration_inventory, missing_binary_warning,
+    plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning, profile_hooks_warning,
+    stale_server_warning, stray_state_warning, user_home_dir,
 };
 use crate::output::emit_json;
 
-pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
+#[derive(clap::Args, Debug, Default)]
+pub(crate) struct Args {
+    /// Exit with status 1 if any warning field in the doctor report is non-null.
+    #[arg(long)]
+    pub fail_on_warnings: bool,
+}
+
+pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     // Never creates a store. The probe is what a host runs *before* it
     // trusts this binary against a tree it may not own; creating one
     // here would turn "is this binary usable?" into a write.
-    let payload = doctor_report(&cli.db(), &cli.root_hint())?;
+    let payload = doctor_report(
+        &cli.db(),
+        &cli.root_hint(),
+        cli.freshness_walk_disabled(),
+        cli.cli_freshness_walk_budget(),
+    )?;
     emit_json(cli, &payload)?;
+    if args.fail_on_warnings && has_active_warnings(&payload) {
+        crate::filelog::finish(1);
+        std::process::exit(1);
+    }
     Ok(())
+}
+
+/// Whether the doctor report carries any non-null `*_warning` field (or a
+/// non-null nested `git.warning`). Housekeeping notes such as
+/// `plugin_cleanup_note` are excluded.
+fn has_active_warnings(report: &serde_json::Value) -> bool {
+    let Some(fields) = report.as_object() else {
+        return false;
+    };
+    if fields
+        .iter()
+        .any(|(key, value)| key.ends_with("_warning") && !value.is_null())
+    {
+        return true;
+    }
+    fields
+        .get("git")
+        .and_then(|git| git.get("warning"))
+        .is_some_and(|value| !value.is_null())
 }
 
 /// The structured answer `devmap doctor` emits.
@@ -33,20 +69,32 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
 fn doctor_report(
     db: &std::path::Path,
     root: &std::path::Path,
+    freshness_walk_disabled: bool,
+    freshness_walk_budget: std::time::Duration,
 ) -> anyhow::Result<serde_json::Value> {
     let schema_version = Store::stored_schema_version(db)?;
+    let abs_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     let state_dir = devmap_extract::paths::state_dir(root);
     // Read-only: this handler already refuses to create a store, on the
     // grounds that a usability probe must not write into a tree it may not
     // own. Leaving a memo behind would be the same write by another name.
     let mut digests = crate::digest_cache::BinaryDigests::open_read_only(Some(&state_dir));
-    let binaries = inventory_devmap_binaries(&mut digests)?;
+    let binaries = inventory_devmap_binaries(&abs_root, &mut digests)?;
     let skew = binaries_skew_warning(&binaries);
-    let mismatches = doctor_edge_confidence_mismatches(db, schema_version);
+    let mcp_registrations = mcp_registration_inventory(&abs_root);
+    let duplicate_mcp = duplicate_registration_message(&mcp_registrations);
+    let store_probe = probe_doctor_store(db, schema_version);
+    let mismatches = doctor_edge_confidence_mismatches(db, &store_probe);
+    let (search_index_damaged, search_index_warning) = doctor_search_index_health(&store_probe);
+    let (missing_indexes, store_index_warning) = doctor_store_index_health(&store_probe);
     let mut report = serde_json::json!({
         // `null` when nothing was measured; the warning then says why.
         "edge_confidence_mismatches": mismatches.as_ref().ok(),
         "edge_confidence_warning": edge_confidence_warning(&mismatches),
+        "missing_indexes": missing_indexes,
+        "store_index_warning": store_index_warning,
+        "search_index_damaged": search_index_damaged,
+        "search_index_warning": search_index_warning,
         "schema_version": schema_version,
         "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
         "code_graph_schema_version": CODE_GRAPH_SCHEMA_VERSION,
@@ -57,55 +105,168 @@ fn doctor_report(
         "binaries": binaries,
         "binary_skew_warning": skew,
         "missing_binary_warning": missing_binary_warning(&binaries),
-        "host_command_defect_warning": host_command_defect_warning(
-            &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
-        ),
-        "duplicate_mcp_registration_warning": duplicate_mcp_registration_warning(),
+        "host_command_defect_warning": host_command_defect_warning(&abs_root),
+        "duplicate_mcp_registration_warning": duplicate_mcp,
+        "duplicate_skills_warning": duplicate_skills_warning(&abs_root),
         "stray_state_warning": stray_state_warning(),
         "skills_receipt_warning": skills_receipt_warning(root),
         "plugin_warning": plugin_warning(),
+        "codex_trust_warning": codex_trust_warning(),
         "plugin_cleanup_note": plugin_cleanup_note(),
-        "profile_hooks_warning": profile_hooks_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
-        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())),
+        "profile_hooks_warning": profile_hooks_warning(&abs_root),
+        "post_tool_use_matcher_warning": post_tool_use_matcher_warning(&abs_root),
         "stale_server_warning": stale_server_warning(root),
         "hooks_marker_dir_warning": crate::hook::marker_dir_refusal(
             &crate::hook::canonicalize_existing(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
-        "mcp_registrations": mcp_registration_inventory(),
+        "session_telemetry_warning": crate::session::zero_query_sessions_warning(db),
+        "mcp_registrations": mcp_registrations,
+        "host_mcp_binaries": host_mcp_binary_inventory(&abs_root),
         "git": git_report(root),
+        "freshness": doctor_freshness_report(
+            db,
+            root,
+            freshness_walk_disabled,
+            freshness_walk_budget,
+        ),
     });
     extend_agent_tools(&mut report, root);
     Ok(report)
 }
 
-/// Whether the skill files `devmap skills install` wrote under `root` still
-/// match the five skills this binary embeds (`skills install --check`, read
-/// only). `None` when the repository has no `.devcouncil-skills.json` receipt,
-/// since nothing was installed to disagree; only layouts whose directory exists
-/// are compared, so a repository that installed one host's layout is not told
-/// the others are missing. A check that could not run is a warning, never
-/// silence: the receipt is per-workspace state and is not version-controlled.
+/// Whether every skill file recorded in `.devcouncil-skills.json` under `root`
+/// still matches its recorded SHA-256 digest and (for recorded DevMap skills)
+/// the skill bodies this binary embeds. `None` when the repository has no
+/// `.devcouncil-skills.json` receipt, since nothing was installed to disagree.
+/// A check that could not run is a warning, never silence: the receipt is
+/// per-workspace state and is not version-controlled.
 fn skills_receipt_warning(root: &Path) -> Option<String> {
-    if !root.join(".devcouncil-skills.json").is_file() {
-        return None;
+    match root.join(crate::skills::RECEIPT_REL).symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        _ => {}
     }
-    let destinations: Vec<&str> = crate::skills::DEFAULT_DESTINATIONS
-        .iter()
-        .copied()
-        .filter(|dest| root.join(dest).is_dir())
-        .collect();
-    match crate::skills::install_devmap_skills(root, &destinations, false, true) {
+    match crate::skills::verify_receipt(root) {
         Ok(report) if report.check_ok => None,
-        Ok(report) => Some(format!(
-            "{} installed skill file(s) are missing or differ from the skills this devmap \
-             embeds; run `devmap skills install` to refresh them",
-            report.differing.len()
-        )),
+        Ok(report) => {
+            let devmap_count = report.devmap_differing.len();
+            let other_count = report.other_differing.len();
+            let total = devmap_count + other_count;
+            let plugin_enabled = claude_plugin_provides_skills();
+            match (devmap_count > 0, other_count > 0) {
+                (true, false) => {
+                    let remedy = devmap_skills_remedy(&report.devmap_differing, plugin_enabled);
+                    Some(format!(
+                        "{devmap_count} installed DevMap skill file(s) are missing or differ from \
+                         the receipt or embedded skills; {remedy}"
+                    ))
+                }
+                (false, true) => Some(format!(
+                    "{other_count} installed DevCouncil skill file(s) are missing or differ from \
+                     the skills receipt; run `devcouncil skills scaffold` to refresh them"
+                )),
+                (true, true) => {
+                    let remedy = devmap_skills_remedy(&report.devmap_differing, plugin_enabled);
+                    Some(format!(
+                        "{total} installed skill file(s) ({devmap_count} DevMap, {other_count} \
+                         DevCouncil) are missing or differ from the skills receipt; {remedy}, and \
+                         run `devcouncil skills scaffold` to refresh DevCouncil skills"
+                    ))
+                }
+                (false, false) => None,
+            }
+        }
         Err(error) => Some(format!(
             "the skills receipt could not be checked against the installed skills: {error}"
         )),
     }
+}
+
+fn claude_plugin_provides_skills() -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    let install = crate::claude::claude_plugin_install(&home);
+    crate::integrate::claude_plugin_skills(&install).is_some()
+}
+
+fn receipt_skill_destination(relative: &str) -> Option<&str> {
+    let prefix = relative.strip_suffix("/SKILL.md")?;
+    let (dest, _) = prefix.rsplit_once('/')?;
+    (!dest.is_empty()).then_some(dest)
+}
+
+fn devmap_skills_remedy(devmap_differing: &[String], claude_plugin_enabled: bool) -> String {
+    let mut destinations = std::collections::BTreeSet::new();
+    for rel in devmap_differing {
+        if let Some(dest) = receipt_skill_destination(rel) {
+            destinations.insert(dest);
+        }
+    }
+    if claude_plugin_enabled {
+        let non_claude: Vec<&str> = destinations
+            .into_iter()
+            .filter(|dest| *dest != ".claude/skills")
+            .collect();
+        if non_claude.is_empty() {
+            "run `devmap integrate` (the enabled Claude plugin already ships DevMap skills; pass \
+             explicit non-Claude `--destination` flags to refresh other hosts)"
+                .to_string()
+        } else {
+            let flags = non_claude
+                .iter()
+                .map(|dest| format!("--destination {dest}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "run `devmap integrate` or `devmap skills install {flags}` to refresh non-Claude \
+                 skills without duplicating the enabled Claude plugin"
+            )
+        }
+    } else if !destinations.is_empty()
+        && destinations
+            .iter()
+            .any(|dest| !crate::skills::DEFAULT_DESTINATIONS.contains(dest))
+    {
+        let flags = destinations
+            .iter()
+            .map(|dest| format!("--destination {dest}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("run `devmap skills install {flags}` to refresh them")
+    } else {
+        "run `devmap skills install` to refresh them".to_string()
+    }
+}
+
+/// Read-only check for `.claude/skills/<name>/SKILL.md` copies that duplicate
+/// an enabled DevMap Claude plugin.
+fn duplicate_skills_warning(root: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let install = crate::claude::claude_plugin_install(&home);
+    let plugin_skills = crate::integrate::claude_plugin_skills(&install)?;
+    let duplicates: Vec<String> = crate::claude::PLUGIN_SKILLS
+        .iter()
+        .map(|(name, _)| {
+            root.join(".claude")
+                .join("skills")
+                .join(name)
+                .join("SKILL.md")
+        })
+        .filter(|path| path.symlink_metadata().is_ok())
+        .map(|path| path.display().to_string())
+        .collect();
+    if duplicates.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} project skill file(s) in .claude/skills/ duplicate the enabled Dev Map Claude \
+         plugin's skills at {}: {}; run `devmap integrate claude --retire-duplicates` (or \
+         `devcouncil integrate claude --apply --retire-duplicates`) to retire unmodified copies",
+        duplicates.len(),
+        plugin_skills.display(),
+        duplicates.join(", ")
+    ))
 }
 
 /// The git the kernels would run against `root`: where it was found, its
@@ -163,7 +324,7 @@ fn git_report(root: &Path) -> serde_json::Value {
 /// definitions a session rooted at `root` loads whose tool grant leaves DevMap
 /// out, so subagents of that type cannot call `devmap_*`. See [`agents`].
 pub(crate) fn extend_agent_tools(value: &mut serde_json::Value, root: &Path) {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = user_home_dir();
     // A relative root is invocation-relative; the warning names files by
     // absolute path so it points at them wherever it is read.
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
@@ -182,34 +343,160 @@ pub(crate) fn extend_agent_tools(value: &mut serde_json::Value, root: &Path) {
     }
 }
 
+/// Result of probing an existing store read-only for `devmap doctor`: the
+/// edges, index-integrity and full-text checks all run on this single open.
+enum DoctorStoreProbe {
+    /// No store exists at the path.
+    Missing,
+    /// Store exists at a different schema version; doctor never migrates.
+    WrongSchema(i32),
+    /// Store opened read-only (tolerating full-text index damage) without
+    /// creating `-wal` or `-shm` sidecars on a checkpointed store.
+    Opened(Box<Store>),
+    /// Store exists at the current schema version but could not be opened.
+    /// When the open was refused because declared indexes are missing, they
+    /// are named so the report can say which.
+    Unreadable {
+        reason: String,
+        missing_indexes: Option<Vec<String>>,
+        store_index_warning: Option<String>,
+    },
+}
+
+/// Only when the stored schema is the one this binary speaks — `Store::open`
+/// migrates, and a probe must not rewrite a store it was only asked to judge.
+fn probe_doctor_store(db: &std::path::Path, schema_version: Option<i32>) -> DoctorStoreProbe {
+    match schema_version {
+        None => DoctorStoreProbe::Missing,
+        Some(version) if version != devmap_store::CURRENT_SCHEMA_VERSION => {
+            DoctorStoreProbe::WrongSchema(version)
+        }
+        Some(_) => match Store::open_read_only_probe(
+            db,
+            devmap_store::ReaderMemory::CURRENT.tolerating_full_text_damage(),
+        ) {
+            Ok(store) => DoctorStoreProbe::Opened(Box::new(store)),
+            Err(error) => {
+                let missing = Store::missing_declared_indexes(&error).map(<[String]>::to_vec);
+                let store_index_warning = missing.as_ref().map(|_| error.to_string());
+                DoctorStoreProbe::Unreadable {
+                    reason: format!("store unreadable: {error}"),
+                    missing_indexes: missing,
+                    store_index_warning,
+                }
+            }
+        },
+    }
+}
+
+/// Declared indexes missing from the store: `(missing_indexes,
+/// store_index_warning)`. `None` when nothing was checked (no store, a schema
+/// this binary does not read, or an open that failed for another reason).
+fn doctor_store_index_health(probe: &DoctorStoreProbe) -> (Option<Vec<String>>, Option<String>) {
+    match probe {
+        DoctorStoreProbe::Missing | DoctorStoreProbe::WrongSchema(_) => (None, None),
+        DoctorStoreProbe::Opened(_) => (Some(Vec::new()), None),
+        DoctorStoreProbe::Unreadable {
+            missing_indexes,
+            store_index_warning,
+            ..
+        } => (missing_indexes.clone(), store_index_warning.clone()),
+    }
+}
+
 /// The edges check `doctor` lost when the Go `dcmap doctor` was retired:
 /// stored edges whose confidence contradicts their recorded resolution kind.
 ///
-/// Read through the same SQL owner `status` uses, on a read-only connection,
-/// and only when the stored schema is the one this binary speaks — `Store::open`
-/// migrates, and a probe must not rewrite a store it was only asked to judge.
-/// `Err` carries why nothing was measured — no store, a schema this binary does
-/// not read, no generation, or a read that failed — so the report can say so
-/// instead of failing the whole diagnosis over one check.
+/// Read through the same SQL owner `status` uses, on a read-only connection
+/// that tolerates full-text index damage so `nodes_fts_config` corruption does
+/// not mask edge confidence health, and only when the stored schema is the one
+/// this binary speaks — `Store::open` migrates, and a probe must not rewrite a
+/// store it was only asked to judge. A stacked worktree with no store of its
+/// own is judged through its lease's base snapshot. `Err` carries why edge
+/// confidence was not measured — no store, a schema this binary does not read,
+/// no generation, or a read that failed — so the report can say so instead of
+/// failing the whole diagnosis over one check.
 fn doctor_edge_confidence_mismatches(
     db: &std::path::Path,
-    schema_version: Option<i32>,
+    probe: &DoctorStoreProbe,
 ) -> Result<usize, String> {
-    match schema_version {
-        None => return Err("no devmap store at this path".to_string()),
-        Some(version) if version != devmap_store::CURRENT_SCHEMA_VERSION => {
-            return Err(format!(
-                "store schema is {version}, this binary reads {}",
-                devmap_store::CURRENT_SCHEMA_VERSION
-            ))
+    match probe {
+        DoctorStoreProbe::Missing => {
+            let lease_path = db.parent().map(|dir| dir.join("stack_lease.json"));
+            match lease_path {
+                Some(path) if path.is_file() => {
+                    let lease =
+                        devmap_query::stacked::StackLease::read_from(&path).map_err(|error| {
+                            format!("stacked worktree lease is corrupt or unreadable: {error}")
+                        })?;
+                    let base_sqlite = lease.base_sqlite_path();
+                    if !base_sqlite.is_file() {
+                        return Err(format!(
+                            "stacked worktree lease points to missing base snapshot {}",
+                            base_sqlite.display()
+                        ));
+                    }
+                    let base_schema = Store::stored_schema_version(&base_sqlite)
+                        .map_err(|error| format!("stacked base store unreadable: {error}"))?;
+                    match probe_doctor_store(&base_sqlite, base_schema) {
+                        DoctorStoreProbe::Missing => {
+                            Err("no devmap store at this path".to_string())
+                        }
+                        base_probe => probe_edge_confidence_mismatches(&base_probe),
+                    }
+                }
+                _ => Err("no devmap store at this path".to_string()),
+            }
         }
-        Some(_) => {}
+        other => probe_edge_confidence_mismatches(other),
     }
-    let store = Store::open_read_only(db).map_err(|error| format!("store unreadable: {error}"))?;
-    store
-        .edge_confidence_mismatches()
-        .map_err(|error| format!("edge read failed: {error}"))?
-        .ok_or_else(|| "the store holds no generation".to_string())
+}
+
+/// Edge-confidence mismatches read from an already-probed store.
+fn probe_edge_confidence_mismatches(probe: &DoctorStoreProbe) -> Result<usize, String> {
+    match probe {
+        DoctorStoreProbe::Missing => Err("no devmap store at this path".to_string()),
+        DoctorStoreProbe::WrongSchema(version) => Err(format!(
+            "store schema is {version}, this binary reads {}",
+            devmap_store::CURRENT_SCHEMA_VERSION
+        )),
+        DoctorStoreProbe::Unreadable { reason, .. } => Err(reason.clone()),
+        DoctorStoreProbe::Opened(store) => store
+            .edge_confidence_mismatches()
+            .map_err(|error| format!("edge read failed: {error}"))?
+            .ok_or_else(|| "the store holds no generation".to_string()),
+    }
+}
+
+/// Search index (`nodes_fts`) health reported by `devmap doctor`.
+///
+/// Returns `(search_index_damaged, search_index_warning)`:
+/// - Missing or wrong-schema store: `(None, None)` — nothing was checked.
+/// - Unreadable current-schema store: `(None, Some(reason))`.
+/// - Opened store: runs deep FTS5 integrity verification (and honors any
+///   damage already detected at open such as `nodes_fts_config` corruption).
+fn doctor_search_index_health(probe: &DoctorStoreProbe) -> (Option<bool>, Option<String>) {
+    match probe {
+        DoctorStoreProbe::Missing | DoctorStoreProbe::WrongSchema(_) => (None, None),
+        DoctorStoreProbe::Unreadable { reason, .. } => (None, Some(reason.clone())),
+        DoctorStoreProbe::Opened(store) => {
+            if let Some(damage) = store.full_text_damage() {
+                return (Some(true), Some(damage.to_string()));
+            }
+            match store.search_index_damage() {
+                Ok(Some(reason)) => (Some(true), Some(reason)),
+                Ok(None) => (Some(false), None),
+                Err(error) if Store::sqlite_error_is_corrupt(&error) => (
+                    Some(true),
+                    Some(format!("full-text index check failed: {error}")),
+                ),
+                Err(error) => (
+                    None,
+                    Some(format!("full-text index check could not run: {error}")),
+                ),
+            }
+        }
+    }
 }
 
 /// Zero is the only passing reading. A count above zero is a store whose
@@ -223,5 +510,264 @@ fn edge_confidence_warning(mismatches: &Result<usize, String>) -> Option<String>
              resolution kind; rebuild with `devmap build --full`"
         )),
         Err(reason) => Some(format!("edge confidence is unknown, not passed: {reason}")),
+    }
+}
+
+/// Read-only freshness diagnostics for `devmap doctor`:
+/// - whether `repo_map.json` stamps match the live tree (`persist_cache = false`),
+/// - whether `cache/content_hashes.json` is present on disk, and
+/// - stacked-lane `source_freshness` status when the worktree uses a lease.
+fn doctor_freshness_report(
+    db: &Path,
+    root: &Path,
+    freshness_walk_disabled: bool,
+    freshness_walk_budget: std::time::Duration,
+) -> serde_json::Value {
+    let cache_path = devmap_extract::paths::content_cache_path(root);
+    let content_cache = serde_json::json!({
+        "path": cache_path.display().to_string(),
+        "present": cache_path.is_file(),
+    });
+    let repo_map = doctor_repo_map_freshness(root);
+    let stacked_lane =
+        doctor_stacked_lane_freshness(db, root, freshness_walk_disabled, freshness_walk_budget);
+
+    serde_json::json!({
+        "repo_map": repo_map,
+        "content_cache": content_cache,
+        "stacked_lane": stacked_lane,
+    })
+}
+
+fn doctor_repo_map_freshness(root: &Path) -> serde_json::Value {
+    use devmap_query::freshness::{self, InventoryLimits, InventorySource};
+
+    let map_path = devmap_extract::paths::repo_map_path(root);
+    if !map_path.is_file() {
+        return serde_json::json!({
+            "path": map_path.display().to_string(),
+            "present": false,
+            "stamp_match": null,
+            "stale": null,
+            "reason": "repo_map.json not found",
+            "stored": null,
+            "actual": null,
+        });
+    }
+
+    let parsed: serde_json::Value = match std::fs::read_to_string(&map_path)
+        .map_err(|err| err.to_string())
+        .and_then(|text| serde_json::from_str(&text).map_err(|err| err.to_string()))
+    {
+        Ok(value) => value,
+        Err(err) => {
+            return serde_json::json!({
+                "path": map_path.display().to_string(),
+                "present": true,
+                "stamp_match": null,
+                "stale": null,
+                "reason": format!("repo_map.json unreadable: {err}"),
+                "stored": null,
+                "actual": null,
+            });
+        }
+    };
+
+    let stamp_str = |key: &str| {
+        parsed
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let stored_head = stamp_str("generated_head");
+    let stored_indexed_hash = stamp_str("indexed_hash");
+    let stored_content_fingerprint = stamp_str("content_fingerprint");
+    let stored = serde_json::json!({
+        "generated_head": stored_head,
+        "indexed_hash": stored_indexed_hash,
+        "content_fingerprint": stored_content_fingerprint,
+    });
+
+    if stored_head.is_none()
+        && stored_indexed_hash.is_none()
+        && stored_content_fingerprint.is_none()
+    {
+        return serde_json::json!({
+            "path": map_path.display().to_string(),
+            "present": true,
+            "stamp_match": null,
+            "stale": null,
+            "reason": "repo_map.json carries no freshness stamps",
+            "stored": stored,
+            "actual": null,
+        });
+    }
+
+    let listing = freshness::inventory(root, InventoryLimits::default());
+    match &listing.source {
+        InventorySource::Unavailable(reason) => serde_json::json!({
+            "path": map_path.display().to_string(),
+            "present": true,
+            "stamp_match": false,
+            "stale": true,
+            "reason": format!("git file inventory unavailable: {reason}"),
+            "stored": stored,
+            "actual": null,
+        }),
+        InventorySource::Git => {
+            let actual_head = Some(freshness::git_head(root)).filter(|head| !head.is_empty());
+            let actual_indexed_hash = Some(freshness::files_fingerprint(&listing.files));
+            if let Some(total) = listing.capped_from {
+                return serde_json::json!({
+                    "path": map_path.display().to_string(),
+                    "present": true,
+                    "stamp_match": false,
+                    "stale": true,
+                    "reason": format!(
+                        "inventory capped at {} of {total} files; a partial fingerprint is never fresh",
+                        listing.files.len()
+                    ),
+                    "stored": stored,
+                    "actual": {
+                        "generated_head": actual_head,
+                        "indexed_hash": actual_indexed_hash,
+                        "content_fingerprint": null,
+                    },
+                });
+            }
+
+            let mut mismatched = Vec::new();
+            if let Some(expected) = stored_head.as_deref() {
+                if actual_head.as_deref() != Some(expected) {
+                    mismatched.push("head");
+                }
+            }
+            if let Some(expected) = stored_indexed_hash.as_deref() {
+                if actual_indexed_hash.as_deref() != Some(expected) {
+                    mismatched.push("inventory");
+                }
+            }
+            let actual_content_fingerprint =
+                if mismatched.is_empty() && stored_content_fingerprint.is_some() {
+                    // Strictly read-only: never write cache/content_hashes.json.
+                    Some(freshness::content_fingerprint(root, &listing.files, false))
+                } else {
+                    None
+                };
+            if let (Some(expected), Some(actual)) = (
+                stored_content_fingerprint.as_deref(),
+                actual_content_fingerprint.as_deref(),
+            ) {
+                if expected != actual {
+                    mismatched.push("content");
+                }
+            }
+
+            let stamp_match = mismatched.is_empty();
+            let reason = if stamp_match {
+                None
+            } else {
+                Some(format!(
+                    "{} changed since repo_map.json was written",
+                    mismatched.join(", ")
+                ))
+            };
+            serde_json::json!({
+                "path": map_path.display().to_string(),
+                "present": true,
+                "stamp_match": stamp_match,
+                "stale": !stamp_match,
+                "reason": reason,
+                "stored": stored,
+                "actual": {
+                    "generated_head": actual_head,
+                    "indexed_hash": actual_indexed_hash,
+                    "content_fingerprint": actual_content_fingerprint,
+                },
+            })
+        }
+    }
+}
+
+fn doctor_stacked_lane_freshness(
+    db: &Path,
+    root: &Path,
+    freshness_walk_disabled: bool,
+    freshness_walk_budget: std::time::Duration,
+) -> serde_json::Value {
+    if db.is_file() {
+        return serde_json::json!({
+            "leased": false,
+            "has_delta_changes": false,
+            "source_freshness": null,
+            "error": null,
+        });
+    }
+    match devmap_query::StackedStore::open_if_leased(root) {
+        Ok(Some(stacked)) => {
+            if !freshness_walk_disabled {
+                stacked
+                    .base_store()
+                    .enable_lazy_source_verification_with_budget(freshness_walk_budget);
+            }
+            let has_delta_changes = stacked.has_delta_changes();
+            let source_freshness = if has_delta_changes {
+                stacked.delta_source_freshness()
+            } else {
+                devmap_query::SourceFreshness::from_store(
+                    stacked.base_store().query_source_freshness(),
+                )
+            };
+            serde_json::json!({
+                "leased": true,
+                "has_delta_changes": has_delta_changes,
+                "source_freshness": source_freshness,
+                "error": null,
+            })
+        }
+        Ok(None) => serde_json::json!({
+            "leased": false,
+            "has_delta_changes": false,
+            "source_freshness": null,
+            "error": null,
+        }),
+        Err(err) => serde_json::json!({
+            "leased": false,
+            "has_delta_changes": false,
+            "source_freshness": null,
+            "error": err.to_string(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_active_warnings_detects_any_warning_and_ignores_cleanup_notes() {
+        let clean = serde_json::json!({
+            "edge_confidence_warning": null,
+            "plugin_warning": null,
+            "codex_trust_warning": null,
+            "plugin_cleanup_note": "leftover cache version 0.0.1; safe to delete",
+            "git": { "warning": null, "error": null },
+        });
+        assert!(!has_active_warnings(&clean));
+
+        let with_codex = serde_json::json!({
+            "edge_confidence_warning": null,
+            "plugin_warning": null,
+            "codex_trust_warning": "Codex hooks.trust names missing /tmp/hooks.json: stale trust record",
+            "git": { "warning": null, "error": null },
+        });
+        assert!(has_active_warnings(&with_codex));
+
+        let with_git_warning = serde_json::json!({
+            "edge_confidence_warning": null,
+            "git": { "warning": "git too old", "error": null },
+        });
+        assert!(has_active_warnings(&with_git_warning));
     }
 }
