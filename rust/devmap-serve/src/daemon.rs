@@ -2679,6 +2679,9 @@ impl Daemon {
                     });
                     match joined {
                         Ok(Ok(Some(outcome))) => {
+                            for warning in guide_attention_warnings(&outcome.guides) {
+                                warn!("{warning}");
+                            }
                             if !outcome.artifacts_unchanged {
                                 tracing::debug!(
                                     "post-drain artifact refresh wrote generation #{} ({})",
@@ -3693,11 +3696,50 @@ fn refused_name_delta(
     Ok(delta)
 }
 
+/// One warning per guide the background refresh left alone because a person
+/// has to act (unreadable, refused, or a malformed block). The refresh itself
+/// succeeds without it, so without this line the guide goes stale silently.
+fn guide_attention_warnings(guides: &[devmap_query::guides::GuideOutcome]) -> Vec<String> {
+    guides
+        .iter()
+        .filter(|guide| guide.needs_attention())
+        .map(|guide| {
+            format!(
+                "post-drain artifact refresh left guide {} unchanged ({}): {}",
+                guide.path.display(),
+                guide.disposition.as_str(),
+                guide.disposition.reason().unwrap_or("no reason given")
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
     include!("../../testsupport/restriction.rs");
     use super::*;
+
+    #[test]
+    fn a_refused_guide_in_a_background_refresh_is_warned_about() {
+        use devmap_query::guides::{GuideDisposition, GuideOutcome};
+        let guides = vec![
+            GuideOutcome {
+                path: std::path::PathBuf::from("/repo/AGENTS.md"),
+                disposition: GuideDisposition::Refused("not valid UTF-8".to_string()),
+                block: false,
+            },
+            GuideOutcome {
+                path: std::path::PathBuf::from("/repo/CLAUDE.md"),
+                disposition: GuideDisposition::Updated,
+                block: false,
+            },
+        ];
+        let warnings = guide_attention_warnings(&guides);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("/repo/AGENTS.md"), "{warnings:?}");
+        assert!(warnings[0].contains("not valid UTF-8"), "{warnings:?}");
+    }
     // The fixtures below build their own corpora, so the plain two-argument
     // form is the correct one for them: no discovery step ran over what they
     // assembled. The drain itself must never use it.
