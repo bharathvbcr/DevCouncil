@@ -496,6 +496,9 @@ func toWireMessages(msg llm.Message, name string) ([]wireMessage, error) {
 	for _, block := range msg.Content {
 		switch b := block.(type) {
 		case llm.TextBlock:
+			if msg.Role == llm.RoleUser && text.Len() > 0 && b.Text != "" {
+				text.WriteString("\n\n")
+			}
 			text.WriteString(b.Text)
 		case llm.ReasoningBlock:
 			// Reasoning is not replayable on this wire (see each provider's

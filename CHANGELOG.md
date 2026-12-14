@@ -24,6 +24,15 @@ under **Unreleased** in the same commit as the code.
 ### Fixed
 
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.
+- Empty reasoning-only turns now recover cleanly across all `agent.Loop` callers
+  and providers: `closeOrBounce` adds a bounded single empty-answer fallback
+  with `EmptyBouncePrompt` when `FinalEmpty` is set and no `TurnStopping`
+  listener injected a prompt (coordinating with `sensor.check` via shared
+  `EmptyBouncePrompt` and `emptyBounced` without overlapping `isNullResponse`
+  or double-bouncing), `llm.PrepareHistoryFor` records `MergedAdjacentUser`
+  metadata on emptied `llm.Drop` records when coalescing adjacent user messages
+  (tracked in `session.RecordProvenanceDrops`), and `llm/openaicompat` separates
+  merged `RoleUser` `TextBlock` items cleanly.
 - Workspace mutations now clear repeat counts for other tool calls in the same turn (`manvi/agent`), eliminating false repeat refusals, `StallCost` penalties, and unnecessary reasoning effort escalations during multi-step edit-test and edit-batch-read cycles while preserving the mutating call's own repeat count so consecutive identical mutations still hit `RepeatLimit`.
 - Context compaction and overflow recovery (`manvi/agent`, `manvi/session`): added Tier 2 protected-tail relaxation (compacting older tail results and re-compacting wide/medium results down to `compactFloorTight` before touching the newest tool result), Tier 3 durable exchange eviction via a new `session.HistoryEvicted` event replayed deterministically by `session.Log.DeriveMessages` without splitting tool call/result pairs, bounded per-step HTTP 400 context-length recovery (at most 2 retries with calibrator tightening) in `Loop.Run`, and `out.ContextOverflowed` propagation in `Loop.endedByError`.
 - The TUI no longer passes the raw `llm.local.max_output_tokens` flag (default `16384`) as a fixed turn bound for local providers, which caused `Capability.Validate` to reject every turn against local servers whose discovered context window was below `32768`. `tuiMaxTokens` now keys off the attached provider name and returns `0` for `"local"` (matching `manvi run`), delegating output capping and clamping to `local.Adapter` while keeping `8192` for hosted providers.
