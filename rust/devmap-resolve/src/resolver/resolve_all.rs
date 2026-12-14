@@ -1835,6 +1835,23 @@ impl Resolver {
                         }
                     }
 
+                    // 2c''-smartptr. C++ stdlib smart-pointer factories
+                    // (`std::make_unique<Service>(...)`, `std::make_shared<Service>(...)`):
+                    // emit a constructor `Calls -> Service` edge when the explicit
+                    // template type argument resolves unambiguously to an in-repo
+                    // nominal type and no in-repo function of that name bound.
+                    if family == LangFamily::CStyle
+                        && cpp_using::is_cpp_extraction(ext)
+                        && resolution
+                            .as_deref()
+                            .is_none_or(|r| matches!(r, Resolution::Unresolved { .. }))
+                    {
+                        if let Some(found) = self.resolve_cpp_stdlib_smart_ptr_ctor(ext, call) {
+                            resolution = Some(Arc::new(found));
+                            cpp_class = None;
+                        }
+                    }
+
                     // 2c'''. C# `using static` / `using Alias = ...` / `using Ns;` /
                     // enclosing-namespace lookup (`csharp_using.rs`, strictly
                     // `LangFamily::CSharp`). Bare calls run after `SameFile` +

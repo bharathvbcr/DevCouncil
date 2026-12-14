@@ -1071,7 +1071,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
 /// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
 /// wiring annotations. (Its branch stamped 119; the merge takes 123.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "123";
+///
+/// v124 adds optional C++ template metadata (`cpp_template_fn_facts`,
+/// `cpp_call_type_args`) for propagating call-site template type arguments into
+/// factory resolution, and emits `ReferenceKind::Constructor` and `ExtractedCall`
+/// for C++ `compound_literal_expression` (`Service{1}`) and stack direct/brace
+/// initializers (`Service s(1)`, `Service s{1}`). A v123 row carries empty C++
+/// template facts and no RAII/brace constructor edges. (Its branch stamped
+/// 119; the merge takes 124.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "124";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

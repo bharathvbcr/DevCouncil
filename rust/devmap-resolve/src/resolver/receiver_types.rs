@@ -489,16 +489,28 @@ impl Resolver {
             // the factory's declaration says what it returns.
             if let Some(from_factory) = binding.initializer.as_deref().and_then(|shape| {
                 let family = self.family_of_file(file)?;
-                let cta = (family == LangFamily::Kotlin)
-                    .then(|| {
-                        let bscope = binding.scope.as_deref().or(scope)?;
-                        self.kotlin_binding_type_args.get(&(
-                            file.to_string(),
-                            bscope.to_string(),
-                            binding.name.clone(),
-                        ))
-                    })
-                    .flatten();
+                let cta = match family {
+                    LangFamily::Kotlin => binding
+                        .scope
+                        .as_deref()
+                        .or(scope)
+                        .and_then(|bscope| {
+                            self.kotlin_binding_type_args.get(&(
+                                file.to_string(),
+                                bscope.to_string(),
+                                binding.name.clone(),
+                            ))
+                        })
+                        .map(value_types::CallTypeArgs::Kotlin),
+                    LangFamily::CStyle => {
+                        let bscope = binding.scope.as_deref().or(scope).unwrap_or(file);
+                        self.cpp_binding_type_args
+                            .get(&(file.to_string(), bscope.to_string(), binding.name.clone()))
+                            .and_then(Option::as_ref)
+                            .map(value_types::CallTypeArgs::Cpp)
+                    }
+                    _ => None,
+                };
                 self.factory_return_type_with_args(
                     family,
                     file,
@@ -2016,7 +2028,8 @@ impl Resolver {
                     field.to_string(),
                 ))
             })
-            .flatten();
+            .flatten()
+            .map(value_types::CallTypeArgs::Kotlin);
         self.factory_return_type_with_args(family, file, owner_scope.as_deref(), shape, cta)
     }
 

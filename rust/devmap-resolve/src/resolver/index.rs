@@ -93,6 +93,8 @@ impl Resolver {
         self.swift_type_aliases.clear();
         self.kotlin_fn_facts.clear();
         self.kotlin_binding_type_args.clear();
+        self.cpp_template_fn_facts.clear();
+        self.cpp_binding_type_args.clear();
         self.swift_unassigned_type_mentions.clear();
         self.swift_type_header_mentions.clear();
         self.jvm_package_symbols.clear();
@@ -588,6 +590,10 @@ impl Resolver {
             }
             for fact in &ext.kotlin_fn_facts {
                 self.kotlin_fn_facts
+                    .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+            }
+            for fact in &ext.cpp_template_fn_facts {
+                self.cpp_template_fn_facts
                     .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
             }
             if family == LangFamily::Swift {
@@ -1985,6 +1991,31 @@ impl Resolver {
                             self.kotlin_binding_type_args
                                 .entry((ext.file_path.clone(), scope.to_string(), receiver.clone()))
                                 .or_insert_with(|| cta.clone());
+                        }
+                    }
+                }
+                if family == LangFamily::CStyle && reference.kind == ReferenceKind::Call {
+                    let scope = reference
+                        .enclosing_symbol
+                        .as_deref()
+                        .unwrap_or(ext.file_path.as_str());
+                    if let Some(cta) = ext.cpp_call_type_args.iter().find(|cta| {
+                        cta.start_byte == reference.span.start_byte
+                            || ext.calls.iter().any(|call| {
+                                call.span.start_byte == cta.start_byte
+                                    && call.span.start_byte <= reference.span.start_byte
+                                    && reference.span.end_byte <= call.span.end_byte
+                            })
+                    }) {
+                        let key = (ext.file_path.clone(), scope.to_string(), receiver.clone());
+                        match self.cpp_binding_type_args.get(&key) {
+                            None => {
+                                self.cpp_binding_type_args.insert(key, Some(cta.clone()));
+                            }
+                            Some(Some(existing)) if existing.type_args != cta.type_args => {
+                                self.cpp_binding_type_args.insert(key, None);
+                            }
+                            Some(_) => {}
                         }
                     }
                 }
