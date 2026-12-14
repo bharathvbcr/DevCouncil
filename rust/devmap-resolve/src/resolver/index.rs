@@ -1200,6 +1200,8 @@ impl Resolver {
                             self.swift_file_declaring(&imp.module_specifier, name)
                         } else {
                             self.resolve_import_path(&ext.file_path, &ext.language, &spec)
+                                .filter(ResolvedImportTarget::is_exact)
+                                .map(ResolvedImportTarget::into_path)
                                 .or_else(|| {
                                     self.resolve_via_search_dirs(ext, imp.span.start_byte, &spec)
                                 })
@@ -1322,6 +1324,7 @@ impl Resolver {
                                     let dotted =
                                         Self::python_submodule_spec(&imp.module_specifier, name);
                                     self.resolve_import_path(&ext.file_path, &ext.language, &dotted)
+                                        .map(ResolvedImportTarget::into_path)
                                         .or_else(|| {
                                             self.resolve_via_search_dirs(
                                                 ext,
@@ -1345,6 +1348,7 @@ impl Resolver {
                                         &ext.language,
                                         &format!("{}::{}", imp.module_specifier, name),
                                     )
+                                    .map(ResolvedImportTarget::into_path)
                                     .filter(|file| {
                                         file.ends_with(&format!("/{name}.rs"))
                                             || file.ends_with(&format!("/{name}/mod.rs"))
@@ -1385,8 +1389,8 @@ impl Resolver {
                     if alias == Some("_") {
                         continue;
                     }
-                    let targets = self.resolve_import_targets_or_search_dirs(ext, imp);
-                    let Some(target_f) = targets.first().cloned() else {
+                    let all_targets = self.resolve_import_targets_or_search_dirs(ext, imp);
+                    if all_targets.is_empty() {
                         // A whole-module import that named no indexed file:
                         // `import "strings"`, `import react from "react"`. The
                         // local name is the package handle, so a later
@@ -1418,6 +1422,20 @@ impl Resolver {
                             }
                         }
                         unresolved_import(local, &imp.module_specifier);
+                        continue;
+                    }
+                    // Basename-fallback targets (C-family headers and Erlang
+                    // includes matched only by unique filename) emit an Imports
+                    // edge at UniqueGlobal (HIGH), but must not populate
+                    // deterministic `file_bindings` or `cstyle_included_files`
+                    // where downstream call resolution would elevate them to
+                    // Confidence::DETERMINISTIC.
+                    let targets: Vec<String> = all_targets
+                        .into_iter()
+                        .filter(ResolvedImportTarget::is_exact)
+                        .map(ResolvedImportTarget::into_path)
+                        .collect();
+                    let Some(target_f) = targets.first().cloned() else {
                         continue;
                     };
                     // `from m import *`, marked by the alias `*` as a Go
@@ -1617,7 +1635,7 @@ impl Resolver {
                         if alias.is_none() && root != local {
                             let package = self
                                 .resolve_import_path(&ext.file_path, &ext.language, root)
-                                .map(|file| (file, root.to_string()));
+                                .map(|target| (target.into_path(), root.to_string()));
                             note_scoped(scope, root, package);
                         } else {
                             note_scoped(scope, &local, Some(binding.clone()));
@@ -2593,7 +2611,9 @@ impl Resolver {
                     .filter(|local| !local.is_empty())
                     .unwrap_or(name);
                 let spec = Self::import_spec_for_name(&imp.module_specifier, name);
-                let Some(target) = self.resolve_import_path(&ext.file_path, &ext.language, &spec)
+                let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &spec)
+                    .map(ResolvedImportTarget::into_path)
                 else {
                     continue;
                 };
@@ -2709,8 +2729,9 @@ impl Resolver {
                 let Some(imported) = imported.filter(|name| name != "*") else {
                     continue;
                 };
-                if let Some(target) =
-                    self.resolve_import_path(&ext.file_path, &ext.language, &imp.module_specifier)
+                if let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &imp.module_specifier)
+                    .map(ResolvedImportTarget::into_path)
                 {
                     hops.entry(format!("{}::{}", ext.file_path, export.exported_name))
                         .or_insert((target, imported));
@@ -3021,11 +3042,10 @@ impl Resolver {
                 {
                     continue;
                 }
-                if let Some(target) = self.resolve_import_path(
-                    &ext.file_path,
-                    &ext.language,
-                    &import.module_specifier,
-                ) {
+                if let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &import.module_specifier)
+                    .map(ResolvedImportTarget::into_path)
+                {
                     if target != ext.file_path {
                         globs.entry(ext.file_path.clone()).or_default().push(target);
                     }
@@ -3057,11 +3077,10 @@ impl Resolver {
                 {
                     continue;
                 }
-                let Some(target) = self.resolve_import_path(
-                    &ext.file_path,
-                    &ext.language,
-                    &import.module_specifier,
-                ) else {
+                let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &import.module_specifier)
+                    .map(ResolvedImportTarget::into_path)
+                else {
                     continue;
                 };
                 if target == ext.file_path {
@@ -3398,8 +3417,9 @@ impl Resolver {
                 {
                     continue;
                 }
-                let Some(target) =
-                    self.resolve_import_path(&ext.file_path, &ext.language, &imp.module_specifier)
+                let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &imp.module_specifier)
+                    .map(ResolvedImportTarget::into_path)
                 else {
                     continue;
                 };
@@ -3553,8 +3573,9 @@ impl Resolver {
                 let Some(specifier) = export.module_specifier.as_deref() else {
                     continue;
                 };
-                if let Some(target) =
-                    self.resolve_import_path(&ext.file_path, &ext.language, specifier)
+                if let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, specifier)
+                    .map(ResolvedImportTarget::into_path)
                 {
                     globs.entry(ext.file_path.clone()).or_default().push(target);
                 }
@@ -3590,8 +3611,9 @@ impl Resolver {
                 if export.exported_name.is_empty() {
                     continue;
                 }
-                let Some(target) =
-                    self.resolve_import_path(&ext.file_path, &ext.language, specifier)
+                let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, specifier)
+                    .map(ResolvedImportTarget::into_path)
                 else {
                     // The specifier named no indexed file. Recorded nowhere:
                     // this is the same index gap `UnresolvedKind::Import`
