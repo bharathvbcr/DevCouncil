@@ -659,13 +659,20 @@ fn integrate_into(
                     &path,
                     plugin_mcp,
                     "user-scope",
-                    None,
-                    false,
+                    Some(&root),
+                    retire_duplicates,
                     dry_run || check,
                 )?,
                 None => merge_global_mcp(&path, executable, dry_run || check)?,
             };
             report.global_mcp.push(outcome);
+            if host == Host::Claude && plugin_registration.is_none() {
+                if let Some(local_outcome) =
+                    clean_claude_local_mcp(&path, &root, executable, dry_run || check)?
+                {
+                    report.global_mcp.push(local_outcome);
+                }
+            }
         }
     }
 
@@ -1671,6 +1678,7 @@ pub fn remove_registered_in_scope(
     // `(path, format, container, is_user_doc)`
     let mut documents: Vec<(PathBuf, DocFormat, Option<&'static str>, bool)> = Vec::new();
     let mut opencode_plugin: Option<String> = None;
+    let mut canonical_root: Option<PathBuf> = None;
     if scope != IntegrateScope::User {
         let root = root
             .ok_or_else(|| anyhow!("project root is required for --scope {}", scope.as_str()))?
@@ -1689,6 +1697,7 @@ pub fn remove_registered_in_scope(
         for site in project_mcp_sites(host, &root) {
             documents.push((site.path, DocFormat::Json, Some("mcpServers"), false));
         }
+        canonical_root = Some(root);
     }
     if scope != IntegrateScope::Project {
         let home = dirs_home()?;
@@ -1728,8 +1737,15 @@ pub fn remove_registered_in_scope(
         } else {
             None
         };
+        let project_key = if host == Host::Claude && is_user_doc {
+            canonical_root.as_deref().and_then(Path::to_str)
+        } else {
+            None
+        };
         let (updated, removed, note) = match format {
-            DocFormat::Json => cut_json_servers(&path, &text, container, names, plugin_ref)?,
+            DocFormat::Json => {
+                cut_json_servers(&path, &text, container, names, plugin_ref, project_key)?
+            }
             DocFormat::Toml => cut_toml_servers(
                 &path,
                 &text,
@@ -1769,15 +1785,18 @@ pub fn remove_registered_in_scope(
 
 type Cut = (Option<String>, Vec<String>, Option<String>);
 
-/// `text` with `names` removed from a JSON document's server map. The document
-/// is re-serialised (as every JSON merge here is), so it is the keys and values
-/// that are preserved, not the whitespace.
+/// `text` with `names` removed from a JSON document's server map. When
+/// `project_key` is `Some`, also removes an owned `devmap` entry from
+/// `projects.<project_key>.mcpServers` (Claude Code's local scope in
+/// `~/.claude.json`). The document is re-serialised (as every JSON merge here
+/// is), so it is the keys and values that are preserved, not the whitespace.
 fn cut_json_servers(
     path: &Path,
     text: &str,
     container: Option<&str>,
     names: &[String],
     opencode_plugin: Option<&str>,
+    project_key: Option<&str>,
 ) -> anyhow::Result<Cut> {
     if text.trim().is_empty() {
         return Ok((None, Vec::new(), None));
@@ -1789,7 +1808,7 @@ fn cut_json_servers(
         )
     })?;
     let mut removed = Vec::new();
-    let mut note = None;
+    let mut notes: Vec<String> = Vec::new();
     let servers = match container {
         None => document.as_object_mut(),
         Some(key) => document.get_mut(key).and_then(Value::as_object_mut),
@@ -1799,7 +1818,7 @@ fn cut_json_servers(
             match servers.get(name) {
                 None => {}
                 Some(entry) if name == MCP_SERVER_NAME && !is_owned_devmap_entry(entry) => {
-                    note = Some(format!(
+                    notes.push(format!(
                         "{}: a `devmap` entry this installer did not write was left in place",
                         path.display()
                     ));
@@ -1807,6 +1826,36 @@ fn cut_json_servers(
                 Some(_) => {
                     servers.remove(name);
                     removed.push(name.clone());
+                }
+            }
+        }
+    }
+    if let Some(key) = project_key {
+        if names.iter().any(|name| name == MCP_SERVER_NAME) {
+            if let Some(projects) = document.get_mut("projects").and_then(Value::as_object_mut) {
+                if let Some(matched_key) = find_claude_project_key(projects, Path::new(key)) {
+                    if let Some(project_servers) = projects
+                        .get_mut(&matched_key)
+                        .and_then(|project| project.get_mut("mcpServers"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        match project_servers.get(MCP_SERVER_NAME) {
+                            None => {}
+                            Some(entry) if !is_owned_devmap_entry(entry) => {
+                                notes.push(format!(
+                                    "{} [project: {matched_key}]: a `devmap` entry this installer \
+                                     did not write was left in place",
+                                    path.display()
+                                ));
+                            }
+                            Some(_) => {
+                                project_servers.remove(MCP_SERVER_NAME);
+                                if !removed.iter().any(|name| name == MCP_SERVER_NAME) {
+                                    removed.push(MCP_SERVER_NAME.to_string());
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1835,6 +1884,7 @@ fn cut_json_servers(
             _ => {}
         }
     }
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
     if removed.is_empty() && !plugin_removed {
         return Ok((None, removed, note));
     }
@@ -2707,6 +2757,97 @@ fn dirs_home() -> anyhow::Result<PathBuf> {
         .ok_or_else(|| anyhow!("HOME is unset; cannot register global MCP"))
 }
 
+fn find_claude_project_key(
+    projects: &serde_json::Map<String, Value>,
+    root: &Path,
+) -> Option<String> {
+    if let Some(raw) = root.to_str() {
+        if projects.contains_key(raw) {
+            return Some(raw.to_string());
+        }
+    }
+    if let Ok(canon) = root.canonicalize() {
+        if let Some(canon_str) = canon.to_str() {
+            if projects.contains_key(canon_str) {
+                return Some(canon_str.to_string());
+            }
+        }
+        for key in projects.keys() {
+            if Path::new(key).canonicalize().ok().as_deref() == Some(canon.as_path()) {
+                return Some(key.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Update an owned Claude Code local-scope `projects.<root>.mcpServers.devmap`
+/// entry in `~/.claude.json` to `devmap mcp` (no `--db`, absolute executable),
+/// leaving foreign entries and other projects untouched.
+pub fn clean_claude_local_mcp(
+    path: &Path,
+    root: &Path,
+    executable: &Path,
+    read_only: bool,
+) -> anyhow::Result<Option<McpMergeOutcome>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut document = read_json_object(path)?;
+    let Some(projects) = document.get_mut("projects").and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
+    let Some(project_key) = find_claude_project_key(projects, root) else {
+        return Ok(None);
+    };
+    let Some(servers) = projects
+        .get_mut(&project_key)
+        .and_then(|project| project.get_mut("mcpServers"))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(None);
+    };
+    let Some(existing) = servers.get(MCP_SERVER_NAME) else {
+        return Ok(None);
+    };
+    let entry = claude::mcp_entry(executable, None, None)?;
+    if existing == &entry {
+        return Ok(None);
+    }
+    if !is_owned_devmap_entry(existing) {
+        return Ok(Some(McpMergeOutcome {
+            path: path.to_path_buf(),
+            changed: false,
+            removed_stale_db: false,
+            needs_attention: false,
+            note: format!(
+                "{} [project: {project_key}]: devmap entry present but not owned by this \
+                 installer; left unchanged",
+                path.display()
+            ),
+        }));
+    }
+    let removed_stale_db = entry_has_db_arg(existing);
+    if !read_only {
+        servers.insert(MCP_SERVER_NAME.to_string(), entry);
+        write_json_pretty(path, &document)?;
+    }
+    Ok(Some(McpMergeOutcome {
+        path: path.to_path_buf(),
+        changed: true,
+        removed_stale_db,
+        needs_attention: false,
+        note: if removed_stale_db {
+            format!(
+                "updated local-scope devmap mcp for project {project_key} without --db (replaced \
+                 stale --db entry)"
+            )
+        } else {
+            format!("updated local-scope devmap mcp for project {project_key} without --db")
+        },
+    }))
+}
+
 /// Merge `devmap mcp` (no `--db`) into a global host config without clobbering
 /// unrelated servers.
 pub fn merge_global_mcp(
@@ -2837,7 +2978,7 @@ pub fn retire_beside_plugin(
     retire_duplicates: bool,
     read_only: bool,
 ) -> anyhow::Result<McpMergeOutcome> {
-    if self_root.is_some() {
+    if scope != "user-scope" && self_root.is_some() {
         preflight_repo_write(path)?;
     }
     let outcome = |changed: bool, needs_attention: bool, note: String| McpMergeOutcome {
@@ -2862,58 +3003,129 @@ pub fn retire_beside_plugin(
         return Ok(skipped());
     }
     let mut document = read_json_object(path)?;
-    let Some(existing) = document
-        .get("mcpServers")
-        .and_then(|servers| servers.get(MCP_SERVER_NAME))
-    else {
-        return Ok(skipped());
-    };
-    if !is_owned_devmap_entry(existing) {
-        return Ok(outcome(
-            false,
-            true,
-            format!(
-                "{}: devmap entry present but not owned by this installer; left unchanged, though \
-                 the enabled Dev Map plugin also registers devmap at {plugin}; remove one",
-                path.display()
-            ),
-        ));
+
+    enum RetireAction {
+        Remove,
+        Attention(String),
     }
-    if entry_is_pinned(existing) {
-        let is_self_pin = entry_is_self_root_pin(existing, self_root);
-        if !(retire_duplicates && is_self_pin) {
-            let remediation = if is_self_pin {
-                "run `devmap integrate claude --retire-duplicates` (or `devcouncil integrate \
-                 claude --apply --retire-duplicates`) to retire it"
-            } else {
-                "remove one by hand (custom --db or foreign --root pins are not auto-retired by \
-                 `devmap integrate claude --retire-duplicates`)"
-            };
-            return Ok(outcome(
-                false,
-                true,
-                format!(
-                    "{}: pinned (--root/--db) devmap entry left unchanged, but Claude Code can \
-                     load it as a second server beside the enabled Dev Map plugin's at {plugin}; \
-                     {remediation}",
-                    path.display()
-                ),
+    let inspect_entry = |existing: &Value, location: &str| -> RetireAction {
+        if !is_owned_devmap_entry(existing) {
+            return RetireAction::Attention(format!(
+                "{location}: devmap entry present but not owned by this installer; left unchanged, \
+                 though the enabled Dev Map plugin also registers devmap at {plugin}; remove one"
             ));
         }
+        if entry_is_pinned(existing) {
+            let is_self_pin = entry_is_self_root_pin(existing, self_root);
+            if !(retire_duplicates && is_self_pin) {
+                let remediation = if is_self_pin {
+                    "run `devmap integrate claude --retire-duplicates` (or `devcouncil integrate \
+                     claude --apply --retire-duplicates`) to retire it"
+                } else {
+                    "remove one by hand (custom --db or foreign --root pins are not auto-retired \
+                     by `devmap integrate claude --retire-duplicates`)"
+                };
+                return RetireAction::Attention(format!(
+                    "{location}: pinned (--root/--db) devmap entry left unchanged, but Claude Code \
+                     can load it as a second server beside the enabled Dev Map plugin's at \
+                     {plugin}; {remediation}"
+                ));
+            }
+        }
+        RetireAction::Remove
+    };
+
+    let top_action = document
+        .get("mcpServers")
+        .and_then(|servers| servers.get(MCP_SERVER_NAME))
+        .map(|existing| inspect_entry(existing, &path.display().to_string()));
+
+    let local_project_key = if scope == "user-scope" {
+        self_root.and_then(|root| {
+            document
+                .get("projects")
+                .and_then(Value::as_object)
+                .and_then(|projects| find_claude_project_key(projects, root))
+        })
+    } else {
+        None
+    };
+    let local_action = local_project_key.as_deref().and_then(|project_key| {
+        document
+            .get("projects")
+            .and_then(|projects| projects.get(project_key))
+            .and_then(|project| project.get("mcpServers"))
+            .and_then(|servers| servers.get(MCP_SERVER_NAME))
+            .map(|existing| {
+                inspect_entry(
+                    existing,
+                    &format!("{} [project: {project_key}]", path.display()),
+                )
+            })
+    });
+
+    if top_action.is_none() && local_action.is_none() {
+        return Ok(skipped());
     }
-    if !read_only {
-        mcp_servers_mut(&mut document)?.remove(MCP_SERVER_NAME);
+
+    let mut removed_scopes: Vec<String> = Vec::new();
+    let mut attention_notes: Vec<String> = Vec::new();
+
+    if let Some(action) = top_action {
+        match action {
+            RetireAction::Remove => {
+                if !read_only {
+                    mcp_servers_mut(&mut document)?.remove(MCP_SERVER_NAME);
+                }
+                removed_scopes.push(scope.to_string());
+            }
+            RetireAction::Attention(note) => attention_notes.push(note),
+        }
+    }
+    if let (Some(project_key), Some(action)) = (local_project_key.as_deref(), local_action) {
+        match action {
+            RetireAction::Remove => {
+                if !read_only {
+                    if let Some(servers) = document
+                        .get_mut("projects")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|projects| projects.get_mut(project_key))
+                        .and_then(|project| project.get_mut("mcpServers"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        servers.remove(MCP_SERVER_NAME);
+                    }
+                }
+                removed_scopes.push(format!("local-scope ({project_key})"));
+            }
+            RetireAction::Attention(note) => attention_notes.push(note),
+        }
+    }
+
+    let changed = !removed_scopes.is_empty();
+    let needs_attention = !attention_notes.is_empty();
+    if changed && !read_only {
         write_json_pretty(path, &document)?;
     }
-    Ok(outcome(
-        true,
-        false,
-        format!(
-            "{} the {scope} devmap entry: the enabled Dev Map plugin registers devmap at \
-             {plugin}, and Claude Code would load both",
-            if read_only { "would remove" } else { "removed" }
+
+    let note = match (changed, needs_attention) {
+        (true, false) => format!(
+            "{} the {} devmap entry: the enabled Dev Map plugin registers devmap at {plugin}, and \
+             Claude Code would load both",
+            if read_only { "would remove" } else { "removed" },
+            removed_scopes.join(" and ")
         ),
-    ))
+        (false, true) => attention_notes.join("; "),
+        (true, true) => format!(
+            "{} the {} devmap entry beside the enabled Dev Map plugin at {plugin}; {}",
+            if read_only { "would remove" } else { "removed" },
+            removed_scopes.join(" and "),
+            attention_notes.join("; ")
+        ),
+        (false, false) => unreachable!("checked above that at least one entry existed"),
+    };
+
+    Ok(outcome(changed, needs_attention, note))
 }
 
 /// Rewrite a per-project owned `devmap` entry to `devmap --root <abs> mcp`.
@@ -5860,5 +6072,334 @@ command = \"/opt/theirs\"\n";
         assert!(clean.is_empty(), "expected clean check, got {clean:?}");
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn clean_claude_local_mcp_updates_owned_and_preserves_foreign_and_other_projects() {
+        let base = scratch("claude-local-clean");
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        let claude_json = base.join(".claude.json");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        let repo_a_key = repo_a.display().to_string();
+        let repo_b_key = repo_b.display().to_string();
+
+        // Stale --db entry in repo-a, plus unrelated server and another project.
+        fs::write(
+            &claude_json,
+            serde_json::to_string_pretty(&json!({
+                "projects": {
+                    repo_a_key.clone(): {
+                        "mcpServers": {
+                            "devmap": {
+                                "command": "/missing/old/devmap",
+                                "args": ["--db", "/old/devmap.sqlite", "mcp"]
+                            },
+                            "other": { "command": "/usr/bin/other", "args": [] }
+                        }
+                    },
+                    repo_b_key.clone(): {
+                        "mcpServers": {
+                            "devmap": {
+                                "command": "/other/devmap",
+                                "args": ["--db", "/other/devmap.sqlite", "mcp"]
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap()
+                + "\n",
+        )
+        .unwrap();
+
+        // read_only (--dry-run / --check) reports change without writing.
+        let dry = clean_claude_local_mcp(&claude_json, &repo_a, &exe, true)
+            .unwrap()
+            .expect("expected outcome for stale local-scope entry");
+        assert!(dry.changed);
+        assert!(dry.removed_stale_db);
+        assert!(!dry.needs_attention);
+        assert_eq!(
+            read(&claude_json)["projects"][&repo_a_key]["mcpServers"]["devmap"]["command"],
+            json!("/missing/old/devmap")
+        );
+
+        // Apply updates only repo-a's devmap entry.
+        let applied = clean_claude_local_mcp(&claude_json, &repo_a, &exe, false)
+            .unwrap()
+            .expect("expected applied outcome");
+        assert!(applied.changed);
+        assert!(applied.removed_stale_db);
+        let doc = read(&claude_json);
+        let expected = claude::mcp_entry(&exe, None, None).unwrap();
+        assert_eq!(
+            doc["projects"][&repo_a_key]["mcpServers"]["devmap"],
+            expected
+        );
+        assert!(doc["projects"][&repo_a_key]["mcpServers"]
+            .get("other")
+            .is_some());
+        assert_eq!(
+            doc["projects"][&repo_b_key]["mcpServers"]["devmap"]["command"],
+            json!("/other/devmap"),
+            "other project must remain untouched"
+        );
+
+        // Already current returns None.
+        assert!(clean_claude_local_mcp(&claude_json, &repo_a, &exe, false)
+            .unwrap()
+            .is_none());
+
+        // Foreign entry is left untouched with a clear note.
+        fs::write(
+            &claude_json,
+            serde_json::to_string_pretty(&json!({
+                "projects": {
+                    repo_a_key.clone(): {
+                        "mcpServers": {
+                            "devmap": {
+                                "command": "/custom/wrapper",
+                                "args": ["serve"]
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap()
+                + "\n",
+        )
+        .unwrap();
+        let foreign = clean_claude_local_mcp(&claude_json, &repo_a, &exe, false)
+            .unwrap()
+            .expect("expected foreign note");
+        assert!(!foreign.changed);
+        assert!(foreign.note.contains("not owned"));
+        assert_eq!(
+            read(&claude_json)["projects"][&repo_a_key]["mcpServers"]["devmap"]["command"],
+            json!("/custom/wrapper")
+        );
+
+        // Non-strict JSON is refused.
+        fs::write(&claude_json, "{ /* comment */ }\n").unwrap();
+        assert!(clean_claude_local_mcp(&claude_json, &repo_a, &exe, false).is_err());
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn retire_beside_plugin_handles_claude_local_scope() {
+        let base = scratch("claude-local-retire");
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        let claude_json = base.join(".claude.json");
+        let plugin_mcp = base.join("plugin/.mcp.json");
+        let repo_a_key = repo_a.display().to_string();
+        let repo_b_key = repo_b.display().to_string();
+
+        // Self-root-pinned local-scope entry: needs_attention without --retire-duplicates,
+        // retired with --retire-duplicates (honoring read_only).
+        fs::write(
+            &claude_json,
+            serde_json::to_string_pretty(&json!({
+                "projects": {
+                    repo_a_key.clone(): {
+                        "mcpServers": {
+                            "devmap": {
+                                "command": "/opt/bin/devmap",
+                                "args": ["--root", repo_a_key.clone(), "mcp"]
+                            },
+                            "other": { "command": "/usr/bin/other", "args": [] }
+                        }
+                    },
+                    repo_b_key.clone(): {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/bin/devmap", "args": ["mcp"] }
+                        }
+                    }
+                }
+            }))
+            .unwrap()
+                + "\n",
+        )
+        .unwrap();
+
+        let flagged = retire_beside_plugin(
+            &claude_json,
+            &plugin_mcp,
+            "user-scope",
+            Some(&repo_a),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!flagged.changed);
+        assert!(flagged.needs_attention);
+        assert!(flagged.note.contains("--retire-duplicates"));
+        assert!(read(&claude_json)["projects"][&repo_a_key]["mcpServers"]
+            .get("devmap")
+            .is_some());
+
+        let dry = retire_beside_plugin(
+            &claude_json,
+            &plugin_mcp,
+            "user-scope",
+            Some(&repo_a),
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(dry.changed);
+        assert!(!dry.needs_attention);
+        assert!(
+            read(&claude_json)["projects"][&repo_a_key]["mcpServers"]
+                .get("devmap")
+                .is_some(),
+            "read_only must not modify file"
+        );
+
+        let retired = retire_beside_plugin(
+            &claude_json,
+            &plugin_mcp,
+            "user-scope",
+            Some(&repo_a),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(retired.changed);
+        assert!(!retired.needs_attention);
+        let after = read(&claude_json);
+        assert!(after["projects"][&repo_a_key]["mcpServers"]
+            .get("devmap")
+            .is_none());
+        assert!(after["projects"][&repo_a_key]["mcpServers"]
+            .get("other")
+            .is_some());
+        assert!(
+            after["projects"][&repo_b_key]["mcpServers"]
+                .get("devmap")
+                .is_some(),
+            "other project must remain untouched"
+        );
+
+        // Custom --db pin and foreign entry stay untouched with needs_attention: true
+        // even when retire_duplicates is true.
+        for bad_entry in [
+            json!({ "command": "/opt/bin/devmap", "args": ["--db", "/custom/db.sqlite", "mcp"] }),
+            json!({ "command": "/custom/wrapper", "args": ["serve"] }),
+        ] {
+            fs::write(
+                &claude_json,
+                serde_json::to_string_pretty(&json!({
+                    "projects": {
+                        repo_a_key.clone(): {
+                            "mcpServers": { "devmap": bad_entry }
+                        }
+                    }
+                }))
+                .unwrap()
+                    + "\n",
+            )
+            .unwrap();
+            let outcome = retire_beside_plugin(
+                &claude_json,
+                &plugin_mcp,
+                "user-scope",
+                Some(&repo_a),
+                true,
+                false,
+            )
+            .unwrap();
+            assert!(!outcome.changed);
+            assert!(outcome.needs_attention);
+            assert!(read(&claude_json)["projects"][&repo_a_key]["mcpServers"]
+                .get("devmap")
+                .is_some());
+        }
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn cut_json_servers_removes_owned_claude_local_scope_only() {
+        let path = PathBuf::from("/tmp/fake-home/.claude.json");
+        let text = serde_json::to_string_pretty(&json!({
+            "projects": {
+                "/work/repo-a": {
+                    "mcpServers": {
+                        "devmap": { "command": "/opt/bin/devmap", "args": ["mcp"] },
+                        "other": { "command": "/usr/bin/other", "args": [] }
+                    }
+                },
+                "/work/repo-b": {
+                    "mcpServers": {
+                        "devmap": { "command": "/opt/bin/devmap", "args": ["mcp"] }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let (updated, removed, note) = cut_json_servers(
+            &path,
+            &text,
+            Some("mcpServers"),
+            &[MCP_SERVER_NAME.to_string()],
+            None,
+            Some("/work/repo-a"),
+        )
+        .unwrap();
+        assert_eq!(removed, vec!["devmap".to_string()]);
+        assert!(note.is_none());
+        let doc: Value = serde_json::from_str(&updated.expect("expected updated JSON")).unwrap();
+        assert!(doc["projects"]["/work/repo-a"]["mcpServers"]
+            .get("devmap")
+            .is_none());
+        assert!(doc["projects"]["/work/repo-a"]["mcpServers"]
+            .get("other")
+            .is_some());
+        assert!(doc["projects"]["/work/repo-b"]["mcpServers"]
+            .get("devmap")
+            .is_some());
+
+        // Foreign local-scope devmap entry is left untouched with a note.
+        let foreign_text = serde_json::to_string_pretty(&json!({
+            "projects": {
+                "/work/repo-a": {
+                    "mcpServers": {
+                        "devmap": { "command": "/custom/devmap", "args": ["serve"] }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let (updated, removed, note) = cut_json_servers(
+            &path,
+            &foreign_text,
+            Some("mcpServers"),
+            &[MCP_SERVER_NAME.to_string()],
+            None,
+            Some("/work/repo-a"),
+        )
+        .unwrap();
+        assert!(updated.is_none());
+        assert!(removed.is_empty());
+        assert!(note.unwrap().contains("left in place"));
+
+        // Non-strict JSON is refused.
+        assert!(cut_json_servers(
+            &path,
+            "{ // comment\n}",
+            Some("mcpServers"),
+            &[MCP_SERVER_NAME.to_string()],
+            None,
+            Some("/work/repo-a"),
+        )
+        .is_err());
     }
 }
