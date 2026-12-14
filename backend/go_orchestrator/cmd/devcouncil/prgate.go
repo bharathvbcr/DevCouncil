@@ -49,6 +49,7 @@ func runPRGate(args []string) int {
                      [--annotations] [--build-index=true|false]
                      [--access-provenance=true|false]
                      [--strict-unattributed] [--full-suite-verified SHA]
+                     [--check-collisions=true|false]
                      [--coverage PATH] [--timeout 5m]
   devcouncil pr-gate action [flags]
   devcouncil pr-gate resolve-pr [flags]
@@ -80,6 +81,7 @@ Exit codes:
 		accessProvenance      bool
 		strictUnattributed    bool
 		fullSuiteVerifiedFlag string
+		checkCollisions       bool
 		coveragePath          string
 		timeout               time.Duration
 	)
@@ -99,6 +101,7 @@ Exit codes:
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
 	fs.BoolVar(&accessProvenance, "access-provenance", true, "run advisory DevMap access-provenance adapter for blast seeds")
 	fs.BoolVar(&strictUnattributed, "strict-unattributed", false, "promote outside_every_symbol blast notices to degraded checks")
+	fs.BoolVar(&checkCollisions, "check-collisions", true, "check current PR devmap blast Seeds against refs/notes/waylode-claims on active remote branches")
 	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
@@ -197,6 +200,7 @@ Exit codes:
 		AccessProvenance:     accessProvenance,
 		StrictUnattributed:   strictUnattributed,
 		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
+		CheckCollisions:      checkCollisions,
 	})
 	return exitCode
 }

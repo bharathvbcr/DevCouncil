@@ -45,6 +45,10 @@ type prGateEvalOptions struct {
 
 	StrictUnattributed   bool
 	FullSuiteVerifiedSHA string
+
+	// CheckCollisions compares blast seeds against branch symbol claims in
+	// refs/notes/waylode-claims on local remote-tracking heads.
+	CheckCollisions bool
 }
 
 func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.Report, int) {
@@ -236,6 +240,12 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		}
 	}
 
+	var collisions *prgate.CollisionCheckResult
+	if opts.CheckCollisions {
+		res := prgate.CheckRemoteClaimCollisions(ctx, git, blast, headSHA, opts.BaseSHA)
+		collisions = &res
+	}
+
 	repoMap, _ := repomap.LoadForRoot(opts.Root)
 
 	rep := prgate.Evaluate(prgate.EvalInput{
@@ -261,6 +271,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		AccessProvenance:     accessSummary,
 		StrictUnattributed:   opts.StrictUnattributed,
 		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
+		Collisions:           collisions,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
@@ -541,6 +552,8 @@ func runPRGateAction(args []string) int {
 		// Same default as `pr-gate --access-provenance`: the advisory
 		// adapter never changes the exit code.
 		AccessProvenance: true,
+		// Same default as `pr-gate --check-collisions`.
+		CheckCollisions: true,
 	})
 
 	outcome := rep.Outcome
