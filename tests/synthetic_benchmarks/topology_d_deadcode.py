@@ -114,7 +114,7 @@ class TopologyDDeadcode:
 
         # Pattern 3: 10 unreferenced structs + 10 unreferenced methods on liveInternalHolder
         for i in range(10):
-            dead_lines.append(f"type deadStruct{i} struct {{ v int }}")
+            dead_lines.append(f"type deadStruct{i} struct{{}}")
         for i in range(10):
             dead_lines.append(
                 f"func (h *liveInternalHolder) deadMethod{i}() int {{ return h.val + {i} }}"
