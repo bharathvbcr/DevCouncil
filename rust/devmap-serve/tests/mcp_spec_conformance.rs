@@ -777,15 +777,17 @@ async fn the_route_views_and_cypher_answer_over_mcp() {
     );
 }
 
-/// A store whose analysis is the given one, over a corpus holding a private
-/// pair that call only each other — a component nothing outside reaches, which
-/// a one-hop inbound join cannot see because each member has an inbound edge.
+/// A store whose analysis is the given one, over a corpus holding a pair that
+/// call only each other — a component nothing outside reaches, which a one-hop
+/// inbound join cannot see because each member has an inbound edge. The names
+/// carry no `_` prefix: since #300 the shared liveness guards skip
+/// `_`-prefixed symbols, so a `_ping`/`_pong` pair is never a candidate.
 fn dead_cluster_corpus(shape: impl FnOnce(&mut devmap_analyze::AnalysisSummary)) -> Arc<StoreSlot> {
     let files = [
         ("core.py", "def helper(rows):\n    return sum(rows)\n"),
         (
             "orphans.py",
-            "def _ping(n):\n    return _pong(n - 1)\n\n\ndef _pong(n):\n    return _ping(n - 1)\n",
+            "def ping(n):\n    return pong(n - 1)\n\n\ndef pong(n):\n    return ping(n - 1)\n",
         ),
     ];
     let extractions: Vec<_> = files
@@ -835,8 +837,8 @@ async fn the_dead_tool_carries_and_declares_dead_clusters() {
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        members.iter().any(|m| m.ends_with("_ping"))
-            && members.iter().any(|m| m.ends_with("_pong")),
+        members.iter().any(|m| m.ends_with("::ping"))
+            && members.iter().any(|m| m.ends_with("::pong")),
         "the mutually-recursive pair is one dead cluster: {structured}"
     );
     assert!(

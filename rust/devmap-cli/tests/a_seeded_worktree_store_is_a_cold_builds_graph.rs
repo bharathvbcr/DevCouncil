@@ -1272,8 +1272,24 @@ fn dead_names(dead: &Value) -> Vec<String> {
 #[test]
 fn dead_over_a_lane_never_silently_omits_what_the_delta_made_dead() {
     let fx = Fixture::new();
+    let main = fx.main();
+    // `gamma` runs as b.py's entry, so alpha's only caller is live in the
+    // base. Under iterative dead peeling (#300) an uncalled `gamma` would make
+    // alpha dead before the delta touched anything, and case (a) would prove
+    // nothing about the delta.
+    fs::write(
+        main.join("src/b.py"),
+        "from a import alpha\n\n\ndef gamma():\n    return alpha()\n\n\nif __name__ == \"__main__\":\n    gamma()\n",
+    )
+    .unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-qm", "entry"]);
+    git(
+        &main,
+        &["worktree", "add", "-q", "--detach", "../lane_entry"],
+    );
     fx.build_main();
-    let lane = fx.at("lane");
+    let lane = fx.at("lane_entry");
 
     let base_dead = json_of(&fx.devmap(&fx.main(), &["--json", "dead"]));
     assert!(
@@ -1404,10 +1420,11 @@ fn every_rerouted_cli_command_names_the_edits_a_lane_answer_does_not_cover() {
     );
 }
 
-/// `dead` over a lane lists the base's abandoned cycles from the base's own
-/// scan. A delta that deletes the cycle's file makes that list false, and the
-/// delta cannot be re-scanned here, so the scan is dropped and the answer says
-/// so, naming the delta.
+/// `dead` over a lane must not list a base cycle whose file the delta deleted.
+/// Since #298 a dirty lane recomputes the component scan over the merged
+/// graph (base plus delta) instead of dropping it, so the answer carries a
+/// recomputed cluster list without the deleted cycle, and no
+/// `dead_clusters_incomplete` notice, because nothing was dropped.
 #[test]
 fn dead_over_a_lane_does_not_list_a_cycle_the_delta_deleted() {
     let fx = Fixture::new();
@@ -1440,10 +1457,13 @@ fn dead_over_a_lane_does_not_list_a_cycle_the_delta_deleted() {
         "the deleted cycle is still listed: {dead}"
     );
     assert!(
-        dead["dead_clusters_incomplete"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("delta") && reason.contains("src/cyc.py")),
-        "the answer must say the cluster scan was dropped, naming the delta: {dead}"
+        dead["dead_clusters"].is_array(),
+        "the component scan is recomputed over the merged graph, not dropped: {dead}"
+    );
+    assert!(
+        dead.get("dead_clusters_incomplete")
+            .is_none_or(Value::is_null),
+        "a recomputed scan is complete, so it carries no dropped-scan notice: {dead}"
     );
 }
 
