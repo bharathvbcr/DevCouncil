@@ -29,8 +29,8 @@ struct ExtractionV30Reader {
 }
 
 #[test]
-fn extraction_schema_version_stays_at_109() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "109");
+fn extraction_schema_version_stays_unchanged() {
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "118");
 }
 
 #[test]
