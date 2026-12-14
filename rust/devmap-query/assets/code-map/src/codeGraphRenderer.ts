@@ -78,6 +78,146 @@ export interface CodeGraphGlobeFrame {
 export const GLOBE_LABEL_MIN_DEPTH = 0.3;
 const GLOBE_BACK_ALPHA = 0.18;
 
+/** Uniform spatial hash grid cell size in CSS pixels for label collision checks. */
+export const LABEL_GRID_CELL_PX = 64;
+/** Default visual clutter cap on radial callout halo labels per focused node. */
+export const DEFAULT_HALO_MAX_LABELS = 36;
+const LABEL_HEIGHT_PX = 18;
+const LABEL_GAP_PX = 5;
+const LABEL_PAD_PX = 2;
+const HALO_RING_SLOTS = 72;
+const HALO_VIEWPORT_MARGIN_PX = 4;
+const HALO_LEADER_ALPHA = 0.55;
+
+export interface ScreenLabelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PlacedLabel {
+  id: string;
+  text: string;
+  short: string;
+  box: ScreenLabelRect;
+  priority: boolean;
+  callout: boolean;
+  /** Node screen coordinates and radius, set for callout labels needing leader lines. */
+  nodeX?: number;
+  nodeY?: number;
+  nodeR?: number;
+}
+
+/**
+ * 64 px uniform spatial hash grid in screen-pixel space.
+ * Packs signed cell coordinates into a single integer key to avoid per-lookup
+ * string allocations during dense-neighborhood placement.
+ */
+export class SpatialLabelGrid {
+  private readonly cellSize: number;
+  private readonly cells = new Map<number, ScreenLabelRect[]>();
+  count = 0;
+
+  constructor(cellSize = LABEL_GRID_CELL_PX) {
+    this.cellSize = cellSize;
+  }
+
+  private key(col: number, row: number): number {
+    return ((col + 0x8000) & 0xffff) | (((row + 0x8000) & 0xffff) << 16);
+  }
+
+  overlaps(box: ScreenLabelRect, pad = LABEL_PAD_PX): boolean {
+    return this.overlapsRect(box.x, box.y, box.w, box.h, pad);
+  }
+
+  overlapsRect(x: number, y: number, w: number, h: number, pad = LABEL_PAD_PX): boolean {
+    const inv = 1 / this.cellSize;
+    const minC = Math.floor((x - pad) * inv);
+    const maxC = Math.floor((x + w + pad) * inv);
+    const minR = Math.floor((y - pad) * inv);
+    const maxR = Math.floor((y + h + pad) * inv);
+    for (let r = minR; r <= maxR; r++) {
+      for (let c = minC; c <= maxC; c++) {
+        const bucket = this.cells.get(this.key(c, r));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const b = bucket[i];
+          if (
+            x < b.x + b.w + pad &&
+            x + w + pad > b.x &&
+            y < b.y + b.h + pad &&
+            y + h + pad > b.y
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  insert(box: ScreenLabelRect): void {
+    const inv = 1 / this.cellSize;
+    const minC = Math.floor(box.x * inv);
+    const maxC = Math.floor((box.x + box.w) * inv);
+    const minR = Math.floor(box.y * inv);
+    const maxR = Math.floor((box.y + box.h) * inv);
+    for (let r = minR; r <= maxR; r++) {
+      for (let c = minC; c <= maxC; c++) {
+        const k = this.key(c, r);
+        let bucket = this.cells.get(k);
+        if (!bucket) {
+          bucket = [];
+          this.cells.set(k, bucket);
+        }
+        bucket.push(box);
+      }
+    }
+    this.count++;
+  }
+}
+
+function measureLabelText(text: string): { short: string; w: number; h: number } {
+  const short = text.length > 32 ? text.slice(0, 29) + "…" : text;
+  return { short, w: short.length * 6.7 + 10, h: LABEL_HEIGHT_PX };
+}
+
+function clampToViewport(box: ScreenLabelRect, widthCss: number, heightCss: number, margin = 0): ScreenLabelRect {
+  const maxX = Math.max(margin, widthCss - margin - box.w);
+  const maxY = Math.max(margin, heightCss - margin - box.h);
+  return {
+    x: Math.max(margin, Math.min(maxX, box.x)),
+    y: Math.max(margin, Math.min(maxY, box.y)),
+    w: box.w,
+    h: box.h,
+  };
+}
+
+/** 8 radial local slots (S, N, E, W, SE, SW, NE, NW) in screen-pixel space. */
+function localRadialSlots(sx: number, sy: number, sr: number, w: number, h: number): ScreenLabelRect[] {
+  const offset = sr + LABEL_GAP_PX;
+  const diag = offset * Math.SQRT1_2;
+  return [
+    { x: sx - w / 2, y: sy + offset, w, h }, // S
+    { x: sx - w / 2, y: sy - offset - h, w, h }, // N
+    { x: sx + offset, y: sy - h / 2, w, h }, // E
+    { x: sx - offset - w, y: sy - h / 2, w, h }, // W
+    { x: sx + diag, y: sy + diag, w, h }, // SE
+    { x: sx - diag - w, y: sy + diag, w, h }, // SW
+    { x: sx + diag, y: sy - diag - h, w, h }, // NE
+    { x: sx - diag - w, y: sy - diag - h, w, h }, // NW
+  ];
+}
+
+const HALO_COS = new Float64Array(HALO_RING_SLOTS);
+const HALO_SIN = new Float64Array(HALO_RING_SLOTS);
+for (let k = 0; k < HALO_RING_SLOTS; k++) {
+  const angle = -Math.PI + (k / HALO_RING_SLOTS) * Math.PI * 2;
+  HALO_COS[k] = Math.cos(angle);
+  HALO_SIN[k] = Math.sin(angle);
+}
+
 export interface CodeGraphPaintRequest {
   model: CodeGraphModel;
   widthCss: number;
@@ -102,6 +242,8 @@ export interface CodeGraphPaintRequest {
   colorFor?: LanguageColorFor;
   /** Globe mode: positions come from the projection and pan/scale are ignored. */
   globe?: CodeGraphGlobeFrame | null;
+  /** Optional cap on radial callout halo labels for a focused node (default 36). */
+  maxHaloLabels?: number;
 }
 
 /** On-screen radius of a node: depth shrinks it toward the limb. */
@@ -149,6 +291,257 @@ export function getCodeGraphColor(node: GraphVizNode, light = false, colorFor: L
   return colorFor(nodeLanguageKey(node), light ? "light" : "dark");
 }
 
+export interface LeaderLineSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface LabelPlacementResult {
+  localLabels: PlacedLabel[];
+  calloutLabels: PlacedLabel[];
+  leaderLines: LeaderLineSegment[];
+}
+
+/**
+ * Pure two-phase labeler (Phase 1: 8-slot local radial placement; Phase 2:
+ * radial callout halo with leader lines) backed by a 64 px screen-space
+ * SpatialLabelGrid. Used by `paintCodeGraph` and directly benchmarkable.
+ */
+export function placeCodeGraphLabels(
+  req: CodeGraphPaintRequest,
+  grid: SpatialLabelGrid,
+  selectedIdx: number,
+  hoveredIdx: number,
+  neighbors: ReadonlySet<string>,
+  focus: string | null,
+): LabelPlacementResult {
+  const { model, widthCss, heightCss } = req;
+  const globe = req.globe ?? null;
+  const proj = globe?.projection ?? null;
+  const panX = globe ? 0 : req.panX;
+  const panY = globe ? 0 : req.panY;
+  const scale = globe ? 1 : req.scale;
+  const nx = (i: number) => (proj ? proj[i].x : model.nodes[i].x);
+  const ny = (i: number) => (proj ? proj[i].y : model.nodes[i].y);
+  const nr = (i: number) => (proj ? globeRadius(model.nodes[i], proj[i]) : model.nodes[i].radius);
+  const emphasized = (node: LaidOutNode) =>
+    req.traceIds
+      ? req.traceIds.has(node.id)
+      : focus
+        ? neighbors.has(node.id)
+        : (!req.activeCommunity || nodeCommunity(node) === req.activeCommunity) &&
+          (!req.matchingIds || req.matchingIds.has(node.id));
+
+  const localLabels: PlacedLabel[] = [];
+  const calloutLabels: PlacedLabel[] = [];
+  const leaderLines: LeaderLineSegment[] = [];
+  if (req.showLabels === false) return { localLabels, calloutLabels, leaderLines };
+
+  interface LabelCandidate {
+    node: LaidOutNode;
+    sx: number;
+    sy: number;
+    sr: number;
+    short: string;
+    w: number;
+    h: number;
+  }
+
+  const candidates: Array<{ node: LaidOutNode; sx: number; sy: number; sr: number }> = [];
+  for (let i = 0; i < model.nodes.length; i++) {
+    if (i === selectedIdx || i === hoveredIdx) continue;
+    const n = model.nodes[i];
+    if (req.visibleIds && !req.visibleIds.has(n.id)) continue;
+    if (proj && proj[i].depth <= GLOBE_LABEL_MIN_DEPTH) continue;
+    const sx = nx(i) * scale + panX;
+    const sy = ny(i) * scale + panY;
+    if (
+      sx >= 0 &&
+      sx <= widthCss &&
+      sy >= 0 &&
+      sy <= heightCss &&
+      emphasized(n) &&
+      (Boolean(focus) || model.nodes.length <= 40 || scale >= 1.8 || n.radius >= 6)
+    ) {
+      candidates.push({ node: n, sx, sy, sr: nr(i) * scale });
+    }
+  }
+  candidates.sort(
+    (a, b) =>
+      b.node.radius - a.node.radius ||
+      (a.node.id < b.node.id ? -1 : a.node.id > b.node.id ? 1 : 0),
+  );
+  const limit = focus ? candidates.length : Math.min(candidates.length, 80);
+  const overflow: LabelCandidate[] = [];
+  const allowHalo = selectedIdx >= 0;
+
+  for (let i = 0; i < limit; i++) {
+    const c = candidates[i];
+    const text = c.node.label || c.node.name || c.node.id;
+    const { short, w, h } = measureLabelText(text);
+    const offset = c.sr + LABEL_GAP_PX;
+    const diag = offset * Math.SQRT1_2;
+    let placedBox: ScreenLabelRect | null = null;
+    for (let s = 0; s < 8; s++) {
+      let bx: number;
+      let by: number;
+      if (s === 0) { bx = c.sx - w / 2; by = c.sy + offset; } // S
+      else if (s === 1) { bx = c.sx - w / 2; by = c.sy - offset - h; } // N
+      else if (s === 2) { bx = c.sx + offset; by = c.sy - h / 2; } // E
+      else if (s === 3) { bx = c.sx - offset - w; by = c.sy - h / 2; } // W
+      else if (s === 4) { bx = c.sx + diag; by = c.sy + diag; } // SE
+      else if (s === 5) { bx = c.sx - diag - w; by = c.sy + diag; } // SW
+      else if (s === 6) { bx = c.sx + diag; by = c.sy - diag - h; } // NE
+      else { bx = c.sx - diag - w; by = c.sy - diag - h; } // NW
+      if (
+        bx >= 0 &&
+        by >= 0 &&
+        bx + w <= widthCss &&
+        by + h <= heightCss &&
+        !grid.overlapsRect(bx, by, w, h)
+      ) {
+        placedBox = { x: bx, y: by, w, h };
+        break;
+      }
+    }
+    if (placedBox) {
+      grid.insert(placedBox);
+      localLabels.push({ id: c.node.id, text, short, box: placedBox, priority: false, callout: false });
+    } else if (allowHalo) {
+      overflow.push({ node: c.node, sx: c.sx, sy: c.sy, sr: c.sr, short, w, h });
+    }
+  }
+
+  // Phase 2: radial callout halo with thin muted leader lines for overflow
+  // 1-hop neighbors when a node is focused and on-screen.
+  const haloCap = Math.max(0, Math.floor(req.maxHaloLabels ?? DEFAULT_HALO_MAX_LABELS));
+  if (allowHalo && overflow.length > 0 && haloCap > 0) {
+    const fx = nx(selectedIdx) * scale + panX;
+    const fy = ny(selectedIdx) * scale + panY;
+    const focusSr = nr(selectedIdx) * scale;
+
+    const poolSize = Math.min(overflow.length, Math.max(haloCap, haloCap * 2));
+    const pool: Array<LabelCandidate & { angle: number; dist: number }> = [];
+    const dists: number[] = [];
+    let totalW = 0;
+    for (let i = 0; i < poolSize; i++) {
+      const item = overflow[i];
+      const angle = Math.atan2(item.sy - fy, item.sx - fx);
+      const dist = Math.hypot(item.sx - fx, item.sy - fy);
+      pool.push({ ...item, angle, dist });
+      dists.push(dist);
+      totalW += item.w;
+    }
+    dists.sort((a, b) => a - b);
+    const clusterDist = dists[Math.floor((dists.length - 1) * 0.65)] ?? 0;
+    pool.sort((a, b) => a.angle - b.angle);
+
+    const minR = Math.max(76, focusSr + 50);
+    const maxR1 = Math.max(minR, Math.min(widthCss, heightCss) * 0.30);
+    const r1 = Math.max(minR, Math.min(clusterDist + 38, maxR1));
+    const avgW = pool.length > 0 ? totalW / pool.length : 88;
+    const ringStep = Math.max(68, Math.min(120, avgW * 0.85));
+    const maxR2 = Math.max(r1, Math.max(widthCss, heightCss) * 0.45);
+    const r2 = Math.min(r1 + ringStep, maxR2);
+    const rings = r2 > r1 + 24 ? [r1, r2] : [r1];
+
+    const maxXBound = widthCss - HALO_VIEWPORT_MARGIN_PX;
+    const maxYBound = heightCss - HALO_VIEWPORT_MARGIN_PX;
+    const tryRing = (
+      item: LabelCandidate,
+      r: number,
+      preferredSlot: number,
+      minStep: number,
+      maxStep: number,
+    ): ScreenLabelRect | null => {
+      const w = item.w;
+      const h = item.h;
+      for (let step = minStep; step <= maxStep; step++) {
+        const dirs = step === 0 ? 1 : 2;
+        for (let d = 0; d < dirs; d++) {
+          const offset = d === 0 ? step : -step;
+          const slotIdx = ((preferredSlot + offset) % HALO_RING_SLOTS + HALO_RING_SLOTS) % HALO_RING_SLOTS;
+          const cosA = HALO_COS[slotIdx];
+          const sinA = HALO_SIN[slotIdx];
+          const ax = fx + cosA * r;
+          const ay = fy + sinA * r;
+          let bx: number;
+          let by: number;
+          if (cosA > 0.25) {
+            bx = ax;
+            by = ay - h / 2;
+          } else if (cosA < -0.25) {
+            bx = ax - w;
+            by = ay - h / 2;
+          } else {
+            bx = ax - w / 2;
+            by = sinA < 0 ? ay - h : ay;
+          }
+          if (
+            bx >= HALO_VIEWPORT_MARGIN_PX &&
+            by >= HALO_VIEWPORT_MARGIN_PX &&
+            bx + w <= maxXBound &&
+            by + h <= maxYBound &&
+            !grid.overlapsRect(bx, by, w, h)
+          ) {
+            return { x: bx, y: by, w, h };
+          }
+        }
+      }
+      return null;
+    };
+
+    const tightSteps = 12;
+    const halfRing = Math.floor(HALO_RING_SLOTS / 2);
+    for (let i = 0; i < pool.length && calloutLabels.length < haloCap; i++) {
+      const item = pool[i];
+      const preferredSlot =
+        ((Math.round(((item.angle + Math.PI) / (2 * Math.PI)) * HALO_RING_SLOTS) % HALO_RING_SLOTS) +
+          HALO_RING_SLOTS) %
+        HALO_RING_SLOTS;
+      let placedBox: ScreenLabelRect | null = null;
+      for (let ri = 0; ri < rings.length && !placedBox; ri++) {
+        placedBox = tryRing(item, rings[ri], preferredSlot, 0, tightSteps);
+      }
+      for (let ri = 0; ri < rings.length && !placedBox; ri++) {
+        placedBox = tryRing(item, rings[ri], preferredSlot, tightSteps + 1, halfRing);
+      }
+      if (placedBox) {
+        grid.insert(placedBox);
+        const text = item.node.label || item.node.name || item.node.id;
+        calloutLabels.push({
+          id: item.node.id,
+          text,
+          short: item.short,
+          box: placedBox,
+          priority: false,
+          callout: true,
+          nodeX: item.sx,
+          nodeY: item.sy,
+          nodeR: item.sr,
+        });
+        const ex = Math.max(placedBox.x, Math.min(item.sx, placedBox.x + placedBox.w));
+        const ey = Math.max(placedBox.y, Math.min(item.sy, placedBox.y + placedBox.h));
+        const dx = ex - item.sx;
+        const dy = ey - item.sy;
+        const dist = Math.hypot(dx, dy);
+        if (dist > item.sr + 1.5) {
+          leaderLines.push({
+            x1: item.sx + (dx / dist) * (item.sr + 1.5),
+            y1: item.sy + (dy / dist) * (item.sr + 1.5),
+            x2: ex,
+            y2: ey,
+          });
+        }
+      }
+    }
+  }
+
+  return { localLabels, calloutLabels, leaderLines };
+}
+
 export function paintCodeGraph(
   ctx: CanvasRenderingContext2D,
   req: CodeGraphPaintRequest,
@@ -186,21 +579,84 @@ export function paintCodeGraph(
   const emphasized = (node: LaidOutNode) => req.traceIds ? req.traceIds.has(node.id) : focus ? neighbors.has(node.id) :
     (!req.activeCommunity || nodeCommunity(node) === req.activeCommunity) &&
     (!req.matchingIds || req.matchingIds.has(node.id));
-  const occupied: Array<{ x: number; y: number; w: number; h: number }> = [];
-  const label = (text: string, x: number, y: number, priority = false) => {
-    const short = text.length > 32 ? text.slice(0, 29) + "…" : text;
-    const w = short.length * 6.7 / scale + 10 / scale, h = 18 / scale;
-    const box = { x: x - w / 2, y, w, h };
-    if (!priority && occupied.some(b => box.x < b.x + b.w && box.x + w > b.x && y < b.y + b.h && y + h > b.y)) return;
-    occupied.push(box);
+  const grid = new SpatialLabelGrid(LABEL_GRID_CELL_PX);
+  const drawScreenLabel = (short: string, box: ScreenLabelRect, priority = false) => {
+    const cx = (box.x - panX) / scale;
+    const cy = (box.y - panY) / scale;
+    const cw = box.w / scale;
+    const ch = box.h / scale;
     ctx.fillStyle = theme.background || theme.plate;
-    ctx.fillRect(box.x, y, w, h);
+    ctx.fillRect(cx, cy, cw, ch);
     ctx.fillStyle = theme.label;
     ctx.font = `${priority ? "600 " : ""}${11 / scale}px ui-monospace, monospace`;
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    ctx.fillText(short, x, y + 3 / scale);
+    ctx.fillText(short, cx + cw / 2, cy + 3 / scale);
   };
+  const placeCaption = (text: string, x: number, y: number): boolean => {
+    const { short, w, h } = measureLabelText(text);
+    const sx = x * scale + panX;
+    const sy = y * scale + panY;
+    const box: ScreenLabelRect = { x: sx - w / 2, y: sy, w, h };
+    if (grid.overlaps(box)) return false;
+    grid.insert(box);
+    drawScreenLabel(short, box, false);
+    return true;
+  };
+
+  // Pre-reserve priority labels (selectedId, hoveredId) in the spatial grid so
+  // community captions never collide with them and they always render on top.
+  let selectedIdx = -1;
+  let hoveredIdx = -1;
+  if (req.selectedId || req.hoveredId) {
+    for (let i = 0; i < model.nodes.length; i++) {
+      const id = model.nodes[i].id;
+      if (id === req.selectedId) selectedIdx = i;
+      if (id === req.hoveredId) hoveredIdx = i;
+      if ((selectedIdx >= 0 || !req.selectedId) && (hoveredIdx >= 0 || !req.hoveredId)) break;
+    }
+  }
+  const isLabelableIndex = (i: number): boolean => {
+    if (i < 0) return false;
+    const n = model.nodes[i];
+    if (req.visibleIds && !req.visibleIds.has(n.id)) return false;
+    if (proj && proj[i].depth <= GLOBE_LABEL_MIN_DEPTH) return false;
+    const sx = nx(i) * scale + panX;
+    const sy = ny(i) * scale + panY;
+    return sx >= 0 && sx <= widthCss && sy >= 0 && sy <= heightCss;
+  };
+  if (!isLabelableIndex(selectedIdx)) selectedIdx = -1;
+  if (!isLabelableIndex(hoveredIdx)) hoveredIdx = -1;
+
+  const priorityLabels: PlacedLabel[] = [];
+  const reservePriority = (idx: number) => {
+    const node = model.nodes[idx];
+    const text = node.label || node.name || node.id;
+    const { short, w, h } = measureLabelText(text);
+    const sx = nx(idx) * scale + panX;
+    const sy = ny(idx) * scale + panY;
+    const sr = nr(idx) * scale;
+    const slots = localRadialSlots(sx, sy, sr, w, h);
+    let chosen: ScreenLabelRect | null = null;
+    for (let s = 0; s < slots.length; s++) {
+      const candidate = clampToViewport(slots[s], widthCss, heightCss, 0);
+      if (!grid.overlaps(candidate)) {
+        chosen = candidate;
+        break;
+      }
+    }
+    if (!chosen) {
+      // Fallback: nudge vertically away from any existing priority box.
+      const base = clampToViewport(slots[0], widthCss, heightCss, 0);
+      const above = clampToViewport({ x: base.x, y: base.y - h - LABEL_PAD_PX - 2, w, h }, widthCss, heightCss, 0);
+      const below = clampToViewport({ x: base.x, y: base.y + h + LABEL_PAD_PX + 2, w, h }, widthCss, heightCss, 0);
+      chosen = !grid.overlaps(above) ? above : !grid.overlaps(below) ? below : base;
+    }
+    grid.insert(chosen);
+    priorityLabels.push({ id: node.id, text, short, box: chosen, priority: true, callout: false });
+  };
+  if (selectedIdx >= 0) reservePriority(selectedIdx);
+  if (hoveredIdx >= 0 && hoveredIdx !== selectedIdx) reservePriority(hoveredIdx);
 
   const visibleCommunities = new Map<string, number>();
   if (req.visibleIds) for (const node of model.nodes) {
@@ -210,6 +666,7 @@ export function paintCodeGraph(
     }
   }
 
+  let flatCaptions = 0;
   if (globe) {
     // The limb: a faint outline so the sphere reads as a sphere.
     ctx.globalAlpha = 0.35;
@@ -240,7 +697,9 @@ export function paintCodeGraph(
       ctx.lineWidth = 1 / scale;
       ctx.stroke();
       ctx.globalAlpha = 1;
-      if (radius * scale > 28 && occupied.length < 40 && y - radius >= top && y - radius <= bottom) label(`${group.label} · ${visibleCount}`, x, y - radius - 26 / scale);
+      if (radius * scale > 28 && flatCaptions < 40 && y - radius >= top && y - radius <= bottom) {
+        if (placeCaption(`${group.label} · ${visibleCount}`, x, y - radius - 26 / scale)) flatCaptions++;
+      }
     }
   }
   ctx.globalAlpha = 1;
@@ -341,31 +800,40 @@ export function paintCodeGraph(
       const cap = caps.get(group.name);
       if (!cap || cap.front === 0 || cap.front * 2 < cap.n) continue;
       if (req.activeCommunity && req.activeCommunity !== group.name) continue;
-      label(`${group.label} · ${cap.n}`, cap.x / cap.front, cap.y / cap.front - 9);
+      placeCaption(`${group.label} · ${cap.n}`, cap.x / cap.front, cap.y / cap.front - 9);
     }
   }
 
-  // Selected/hovered labels survive density suppression; ordinary labels are
-  // collision-checked and bounded so zooming into a large repo stays readable.
-  // Back-face and limb-hugging nodes are never labelled.
-  const candidates: LaidOutNode[] = [];
-  const index = new Map<string, number>();
-  for (let i = 0; i < model.nodes.length; i++) {
-    const n = model.nodes[i];
-    if (req.visibleIds && !req.visibleIds.has(n.id)) continue;
-    if (proj && proj[i].depth <= GLOBE_LABEL_MIN_DEPTH) continue;
-    const x = nx(i) * scale + panX, y = ny(i) * scale + panY;
-    if (x >= 0 && x <= widthCss && y >= 0 && y <= heightCss &&
-      (n.id === focus || n.id === req.hoveredId ||
-      (req.showLabels !== false && emphasized(n) && (Boolean(focus) || model.nodes.length <= 40 || scale >= 1.8 || n.radius >= 6)))) {
-      candidates.push(n);
-      index.set(n.id, i);
-    }
+  // Phase 1: draw priority labels (selectedId, hoveredId) then delegate local
+  // 8-slot placement and Phase 2 radial callout halo to placeCodeGraphLabels.
+  for (let i = 0; i < priorityLabels.length; i++) {
+    const p = priorityLabels[i];
+    drawScreenLabel(p.short, p.box, true);
   }
-  candidates.sort((a, b) => Number(b.id === focus) - Number(a.id === focus) || b.radius - a.radius);
-  for (const node of candidates.slice(0, 80)) {
-    const i = index.get(node.id) ?? 0;
-    label(node.label || node.name || node.id, nx(i), ny(i) + nr(i) + 5 / scale, node.id === focus || node.id === req.selectedId);
+
+  const placed = placeCodeGraphLabels(req, grid, selectedIdx, hoveredIdx, neighbors, focus);
+  for (let i = 0; i < placed.localLabels.length; i++) {
+    const lbl = placed.localLabels[i];
+    drawScreenLabel(lbl.short, lbl.box, false);
+  }
+  if (placed.leaderLines.length > 0) {
+    // Draw thin muted leader lines underneath callout label plates.
+    ctx.save();
+    ctx.globalAlpha = HALO_LEADER_ALPHA;
+    ctx.strokeStyle = theme.linkMuted;
+    ctx.lineWidth = 0.9 / scale;
+    ctx.beginPath();
+    for (let i = 0; i < placed.leaderLines.length; i++) {
+      const seg = placed.leaderLines[i];
+      ctx.moveTo((seg.x1 - panX) / scale, (seg.y1 - panY) / scale);
+      ctx.lineTo((seg.x2 - panX) / scale, (seg.y2 - panY) / scale);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (let i = 0; i < placed.calloutLabels.length; i++) {
+    const lbl = placed.calloutLabels[i];
+    drawScreenLabel(lbl.short, lbl.box, false);
   }
   ctx.restore();
 }
