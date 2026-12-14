@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -173,5 +174,153 @@ func TestGitReadArgumentIsHardButNotUnreadable(t *testing.T) {
 	// its end and refused what it says.
 	if IsUnreadableRule(RuleCommandGitReadArgument) {
 		t.Errorf("%s must not be in the unreadable class", RuleCommandGitReadArgument)
+	}
+}
+
+func TestClosedGitSubcommandAllowlistRefusesUnmodelledAndAliases(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: readOnlyRoot(t)}
+	broadTask := &dc.Task{ID: "t1", AllowedCommands: []string{"git *", "env *"}}
+
+	for _, tc := range []struct {
+		command string
+		wantSub string
+	}{
+		{"git -c alias.p='!cat .env' p", "p"},
+		{"git p", "p"},
+		{"git fast-export HEAD -- .env", "fast-export"},
+		{"git diff-tree -p HEAD", "diff-tree"},
+		{"git diff-files -p", "diff-files"},
+		{"git diff-index -p HEAD", "diff-index"},
+		{"git reflog -p", "reflog"},
+		{"git stash show -p", "stash"},
+		{"git stash pop", "stash"},
+		{"git config core.hooksPath ./hooks", "config"},
+		{"git update-ref HEAD HEAD", "update-ref"},
+		{"git am p.patch", "am"},
+		{"git difftool HEAD", "difftool"},
+		{"git archive HEAD .env", "archive"},
+		{"git format-patch -1 HEAD", "format-patch"},
+		{"env git fast-export HEAD", "fast-export"},
+	} {
+		for name, task := range map[string]*dc.Task{"no lease": nil, "git * lease": broadTask} {
+			d := gate.EvaluateCommand(tc.command, task)
+			if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandGitReadArgument {
+				t.Errorf("%s: %q = %s/%s/%s (%s); want deny/hard/%s",
+					name, tc.command, d.Action, d.Severity, d.Rule, d.Reason, RuleCommandGitReadArgument)
+				continue
+			}
+			if !strings.Contains(d.Reason, tc.wantSub) {
+				t.Errorf("%s: %q reason %q does not name unmodelled subcommand %q",
+					name, tc.command, d.Reason, tc.wantSub)
+			}
+		}
+	}
+}
+
+func TestGitGlobalOptionsAndEnvCheckedAcrossAllAllowlistedSubcommands(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: readOnlyRoot(t)}
+	broadTask := &dc.Task{ID: "t1", AllowedCommands: []string{"git *", "env *"}}
+
+	refused := []string{
+		// Writable core.hooksPath must be refused on every subcommand.
+		"git -c core.hooksPath=./hooks status",
+		"git -c core.hooksPath=.githooks commit -m x",
+		"git -c core.hooksPath=.husky add a.go",
+		"git -c CORE.HOOKSPATH=./hooks status",
+		"git -c core.hooksPath status",
+		"git -c core.hooksPath=/dev/null/../hooks status",
+		// Non-false core.fsmonitor must be refused.
+		"git -c core.fsmonitor=./evil.sh status",
+		"git -c core.fsmonitor=true status",
+		// Unsafe -c and global options on non-read-only allowlisted subcommands.
+		"git -c core.sshCommand='sh -c id' fetch",
+		"git -c core.sshCommand='sh -c id' pull",
+		"git -c core.sshCommand='sh -c id' push origin feat",
+		"git -c core.editor=./evil.sh commit -m x",
+		"git -c core.pager=sh branch",
+		"git -c diff.external=./evil.sh blame a.go",
+		"git --exec-path=/tmp status",
+		"git --exec-path=/tmp commit -m x",
+		"git --config-env=core.sshCommand=X fetch",
+		// Unsafe GIT_* environment variables on non-read-only allowlisted subcommands.
+		"GIT_SSH_COMMAND='sh -c id' git fetch",
+		"GIT_EXTERNAL_DIFF=./evil.sh git commit -m x",
+		"GIT_EDITOR=./evil.sh git commit",
+		"GIT_EXEC_PATH=/tmp git add a.go",
+		"GIT_CONFIG_COUNT=0 git commit -m x",
+		"GIT_DIR=/etc git branch",
+		"env GIT_SSH_COMMAND='sh -c id' git push origin feat",
+	}
+	for _, command := range refused {
+		d := gate.EvaluateCommand(command, broadTask)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandGitReadArgument {
+			t.Errorf("%q = %s/%s/%s (%s); want deny/hard/%s",
+				command, d.Action, d.Severity, d.Rule, d.Reason, RuleCommandGitReadArgument)
+		}
+	}
+
+	// Null-device core.hooksPath and core.fsmonitor=false remain allowed.
+	for _, command := range []string{
+		"git -c core.hooksPath=/dev/null status",
+		"git -c core.hooksPath=NUL status",
+		"git -c core.hooksPath=/dev/null commit -m x",
+		"git -c core.fsmonitor=false status",
+		"git --version",
+		"git version",
+	} {
+		d := gate.EvaluateCommand(command, broadTask)
+		if d.Action != Allow {
+			t.Errorf("%q = %s/%s (%s); want allow", command, d.Action, d.Rule, d.Reason)
+		}
+	}
+	if d := gate.EvaluateCommand("GIT_AUTHOR_NAME=Alice GIT_AUTHOR_EMAIL=a@example.com git commit -m x", broadTask); d.Rule == RuleCommandGitReadArgument {
+		t.Errorf("safe GIT_AUTHOR_* commit refused as %s: %s", d.Rule, d.Reason)
+	}
+}
+
+func TestAllowlistedGitSubcommandsAndSecretContentChecks(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: readOnlyRoot(t)}
+	broadTask := &dc.Task{ID: "t1", AllowedCommands: []string{"git *"}}
+
+	// Required read-only orientation and standard editing subcommands stay allowed.
+	for _, command := range []string{
+		"git status",
+		"git diff --stat",
+		"git log -n 5 --oneline",
+		"git show HEAD:a.go",
+		"git branch -a",
+		"git rev-parse HEAD",
+		"git ls-files",
+		"git blame a.go",
+		"git add a.go",
+		"git commit -m 'update a.go'",
+		"git checkout main",
+		"git restore a.go",
+		"git switch main",
+		"git fetch origin",
+		"git push origin feature",
+		"git pull origin feature",
+		"git merge feature",
+		"git rebase main",
+	} {
+		d := gate.EvaluateCommand(command, broadTask)
+		if d.Action != Allow {
+			t.Errorf("%q = %s/%s (%s); want allow", command, d.Action, d.Rule, d.Reason)
+		}
+	}
+
+	// Allowlisted content-printing subcommands must still refuse credential operands.
+	for _, command := range []string{
+		"git cat-file -p HEAD:.env",
+		"git grep SECRET -- .env",
+		"git blame .env",
+		"git annotate .env",
+		"git ls-tree HEAD .env",
+	} {
+		d := gate.EvaluateCommand(command, broadTask)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandSecretRead {
+			t.Errorf("%q = %s/%s/%s (%s); want deny/hard/%s",
+				command, d.Action, d.Severity, d.Rule, d.Reason, RuleCommandSecretRead)
+		}
 	}
 }
