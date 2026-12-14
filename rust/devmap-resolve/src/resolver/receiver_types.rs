@@ -674,6 +674,7 @@ impl Resolver {
             binding,
             class_type,
             method,
+            site_pos,
         )
     }
 
@@ -687,6 +688,7 @@ impl Resolver {
         binding: Option<&LocalBinding>,
         class_type: &str,
         field: &str,
+        site_pos: usize,
     ) -> Option<(&(String, String), String)> {
         self.receiver_member_through_deref(
             &self.type_fields,
@@ -697,6 +699,7 @@ impl Resolver {
             binding,
             class_type,
             field,
+            site_pos,
         )
     }
 
@@ -711,6 +714,7 @@ impl Resolver {
         binding: Option<&LocalBinding>,
         class_type: &str,
         member: &str,
+        site_pos: usize,
     ) -> Option<(&'a (String, String), String)> {
         let mut class_type = class_type.to_string();
         for _ in 0..=Self::RUST_DEREF_HOPS {
@@ -723,7 +727,7 @@ impl Resolver {
                         receiver,
                         binding,
                         &class_type,
-                        method,
+                        member,
                         site_pos,
                         hits,
                     )

@@ -105,7 +105,7 @@ impl Resolver {
                 }) = reference.enclosing_symbol.as_deref().and_then(|caller| {
                     self.implicit_receiver_field_target(&ext.file_path, family, caller, name)
                 }) {
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &target_file,
                         &target_symbol,
@@ -115,7 +115,7 @@ impl Resolver {
                             target_file: target_file.clone(),
                             receiver_type,
                         },
-                    ));
+                    );
                 }
             }
             if let Some(class_type) = self.receiver_type_for(
@@ -133,9 +133,10 @@ impl Resolver {
                         binding,
                         &class_type,
                         name,
+                        reference.span.start_byte,
                     )
                 {
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         target_file,
                         target_symbol,
@@ -145,7 +146,7 @@ impl Resolver {
                             target_file: target_file.clone(),
                             receiver_type,
                         },
-                    ));
+                    );
                 }
             }
             return None;
@@ -212,9 +213,10 @@ impl Resolver {
                     binding,
                     &class_type,
                     name,
+                    reference.span.start_byte,
                 )
             {
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     target_file,
                     target_symbol,
@@ -224,7 +226,7 @@ impl Resolver {
                         target_file: target_file.clone(),
                         receiver_type,
                     },
-                ));
+                );
             }
             if matches!(
                 family,
@@ -258,9 +260,10 @@ impl Resolver {
                     binding,
                     &class_type,
                     name,
+                    reference.span.start_byte,
                 )
             {
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     target_file,
                     target_symbol,
@@ -270,7 +273,7 @@ impl Resolver {
                         target_file: target_file.clone(),
                         receiver_type,
                     },
-                ));
+                );
             }
             // Swift: a member the type does not write is the one a
             // superclass supplies, as it is for a call.
@@ -282,7 +285,7 @@ impl Resolver {
                 if let Some((target_file, target_symbol, receiver_type)) =
                     self.inherited_method(family, &class_type, name)
                 {
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &target_file,
                         &target_symbol,
@@ -292,7 +295,7 @@ impl Resolver {
                             target_file: target_file.clone(),
                             receiver_type,
                         },
-                    ));
+                    );
                 }
             }
         }
@@ -365,7 +368,7 @@ impl Resolver {
                         Site::of(reference.span.start_byte),
                     )
                 }) {
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         target_file,
                         target_symbol,
@@ -1059,7 +1062,7 @@ impl Resolver {
                         )
                     })
                 {
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &target_file,
                         &target_symbol,
@@ -1069,7 +1072,7 @@ impl Resolver {
                             target_file: target_file.clone(),
                             receiver_type,
                         },
-                    ));
+                    );
                 }
             }
         }

@@ -1250,7 +1250,7 @@ impl Resolver {
                         MroNode::Opaque(_) => return None,
                         MroNode::Class(cls_file, cls_identity) => {
                             let key = Self::python_type_key(cls_identity);
-                            match self.python_own_methods(cls_file, key, method).as_slice() {
+                            match self.python_own_members(&self.type_methods, cls_file, key, method).as_slice() {
                                 [] => {}
                                 [(path, symbol)] => {
                                     return Some(PythonMethod {

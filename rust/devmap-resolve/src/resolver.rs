@@ -209,7 +209,7 @@ impl<'a> UsePosition<'a> {
 }
 
 /// Member index keyed by `(LangFamily, type_name, member_name)` -> `(file, qualified_name)`.
-pub(super) type TypeMemberIndex = BTreeMap<(LangFamily, String, String), Vec<(String, String)>>;
+type TypeMemberIndex = TrackedMap<(LangFamily, String, String), Vec<(String, String)>>;
 
 /// Whether a file's stylesheet applies to the whole document.
 ///
@@ -541,8 +541,8 @@ pub struct Resolver {
     /// Keys claimed by more than one type, in either map. Never resolved:
     /// abstaining is correct, answering with the winner of a race is not.
     poisoned_receiver_keys: TrackedSet<String>,
-    type_methods: TrackedMap<(LangFamily, String, String), Vec<(String, String)>>,
-    type_fields: TrackedMap<(LangFamily, String, String), Vec<(String, String)>>,
+    type_methods: TypeMemberIndex,
+    type_fields: TypeMemberIndex,
     /// `(family, type name)` -> the type names it declares as supertypes.
     ///
     /// X42. Built from the `Heritage` / `HeritageInterface` references the
