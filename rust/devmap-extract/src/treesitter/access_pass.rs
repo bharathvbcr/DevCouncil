@@ -269,8 +269,9 @@ impl<'a> AccessPass<'a> {
 
     /// Collect module/package-level bindings from top-level declarations.
     fn collect_module_bindings(&mut self, root: Node) {
+        let mut cursor = root.walk();
         let mut worklist = Vec::new();
-        push_children_reversed(root, &mut worklist);
+        push_children_reversed(root, &mut cursor, &mut worklist);
         while let Some(node) = worklist.pop() {
             if self.check_deadline() {
                 return;
@@ -291,7 +292,7 @@ impl<'a> AccessPass<'a> {
                         }
                     }
                     "expression_statement" => {
-                        push_children_reversed(node, &mut worklist);
+                        push_children_reversed(node, &mut cursor, &mut worklist);
                     }
                     "assignment" | "augmented_assignment" => {
                         if let Some(left) = node.child_by_field_name("left") {
@@ -326,13 +327,13 @@ impl<'a> AccessPass<'a> {
                     }
                     "if_statement" | "try_statement" | "with_statement" | "block"
                     | "else_clause" | "elif_clause" | "except_clause" | "finally_clause" => {
-                        push_children_reversed(node, &mut worklist);
+                        push_children_reversed(node, &mut cursor, &mut worklist);
                     }
                     _ => {}
                 },
                 "go" => match node.kind() {
                     "var_declaration" | "const_declaration" => {
-                        push_children_reversed(node, &mut worklist);
+                        push_children_reversed(node, &mut cursor, &mut worklist);
                     }
                     "var_spec" | "const_spec" => {
                         let mut cursor = node.walk();
@@ -355,7 +356,7 @@ impl<'a> AccessPass<'a> {
                 },
                 "typescript" | "tsx" => match node.kind() {
                     "export_statement" | "lexical_declaration" | "variable_declaration" => {
-                        push_children_reversed(node, &mut worklist);
+                        push_children_reversed(node, &mut cursor, &mut worklist);
                     }
                     "variable_declarator" => {
                         if let Some(name_node) = node.child_by_field_name("name") {
@@ -394,6 +395,7 @@ impl<'a> AccessPass<'a> {
     }
 
     fn collect_pattern_idents(&self, root: Node, out: &mut HashSet<String>) {
+        let mut cursor = root.walk();
         let mut stack = vec![root];
         let mut steps = 0usize;
         while let Some(node) = stack.pop() {
@@ -455,7 +457,7 @@ impl<'a> AccessPass<'a> {
                     // Member/subscript targets do not bind a bare local name.
                 }
                 _ => {
-                    push_named_children(node, &mut stack);
+                    push_named_children(node, &mut cursor, &mut stack);
                 }
             }
         }
@@ -465,8 +467,9 @@ impl<'a> AccessPass<'a> {
     /// into nested callables.
     fn build_scope_frame(&mut self, callable: Node) -> ScopeFrame {
         let mut frame = ScopeFrame::default();
+        let mut cursor = callable.walk();
         let mut worklist = Vec::new();
-        push_children_reversed(callable, &mut worklist);
+        push_children_reversed(callable, &mut cursor, &mut worklist);
 
         while let Some(node) = worklist.pop() {
             if self.check_deadline() {
@@ -627,7 +630,7 @@ impl<'a> AccessPass<'a> {
                 _ => {}
             }
 
-            push_children_reversed(node, &mut worklist);
+            push_children_reversed(node, &mut cursor, &mut worklist);
         }
 
         // Single-parameter arrow function `x => ...` has `parameter` field directly.

@@ -72,6 +72,7 @@ pub fn extract_lua_call(
         caller_symbol,
         callee_name,
         receiver_expr,
+        receiver_chain: None,
         span: node_span(node),
     });
 }
@@ -172,7 +173,7 @@ mod tests {
         while let Some(node) = worklist.pop() {
             extract_lua_call(node, source, path, &mut calls, &mut references);
             for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
+                if let Some(child) = node.child(index as u32) {
                     worklist.push(child);
                 }
             }
@@ -208,7 +209,7 @@ mod tests {
                 break;
             }
             for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
+                if let Some(child) = node.child(index as u32) {
                     worklist.push(child);
                 }
             }
