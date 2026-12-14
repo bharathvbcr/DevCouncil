@@ -249,3 +249,100 @@ func TestRefreshDiscoveryIsStrictlyScopedToRecordedAssets(t *testing.T) {
 		t.Fatalf("expected claude plugin refresh call, got %v", r.calls)
 	}
 }
+
+func TestResolveRefreshHostBinPrecedenceAndIdentity(t *testing.T) {
+	prefix := t.TempDir()
+	bindir := filepath.Join(prefix, "bin")
+	if err := os.MkdirAll(bindir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pathHost := filepath.Join(t.TempDir(), hostBinaryName())
+	pathLookup := func(name string) (string, error) {
+		if name == hostBinaryName() {
+			return pathHost, nil
+		}
+		return "", os.ErrNotExist
+	}
+	dcinstallExe := func() (string, error) {
+		return filepath.Join(t.TempDir(), "dcinstall"), nil
+	}
+
+	// 1. Missing prefix host -> falls back to PATH host binary.
+	if got := resolveRefreshHostBin(bindir, pathLookup, dcinstallExe); got != pathHost {
+		t.Fatalf("resolveRefreshHostBin (PATH fallback) = %q, want %q", got, pathHost)
+	}
+
+	// 2. Missing prefix and PATH -> rejects dcinstall and arbitrary binaries,
+	// accepts devcouncil/devc/dev (case-insensitive, with or without .exe).
+	for _, tc := range []struct {
+		exe  string
+		want bool
+	}{
+		{"/tmp/devcouncil-bootstrap/dcinstall", false},
+		{"/tmp/devcouncil-bootstrap/dcinstall.exe", false},
+		{`C:\Users\me\AppData\Local\Temp\devcouncil-bootstrap\DCINSTALL.EXE`, false},
+		{"/tmp/components.test", false},
+		{"/usr/local/bin/devcouncil", true},
+		{"/usr/local/bin/devc", true},
+		{"/usr/local/bin/dev", true},
+		{"/usr/local/bin/DevCouncil.EXE", true},
+	} {
+		got := resolveRefreshHostBin(bindir, noPath, func() (string, error) { return tc.exe, nil })
+		if tc.want && got == "" {
+			t.Errorf("resolveRefreshHostBin(exe=%q) = empty, want accepted", tc.exe)
+		}
+		if !tc.want && got != "" {
+			t.Errorf("resolveRefreshHostBin(exe=%q) = %q, want empty", tc.exe, got)
+		}
+	}
+
+	// 3. Present prefix host wins over PATH and os.Executable().
+	prefixHost := filepath.Join(bindir, hostBinaryName())
+	if err := os.WriteFile(prefixHost, []byte("host"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveRefreshHostBin(bindir, pathLookup, dcinstallExe); got != prefixHost {
+		t.Fatalf("resolveRefreshHostBin (prefix wins) = %q, want %q", got, prefixHost)
+	}
+}
+
+func TestRefreshSkipsHostIntegrateWhenHostBinaryMissing(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".devcouncil-integrate-claude.json"),
+		[]byte(`{"schema":1,"host":"claude"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prefix := t.TempDir()
+	bindir := filepath.Join(prefix, "bin")
+	if err := os.MkdirAll(bindir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bindir, rustBinaryName("devmap")), []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	report := refreshInstalledAssets(prefix, Options{
+		Runner:      &fakeRunner{},
+		LookPath:    noPath,
+		RefreshRoot: root,
+		RefreshHome: t.TempDir(),
+	})
+	if len(report.Errors) != 0 {
+		t.Fatalf("unexpected refresh errors: %v", report.Errors)
+	}
+	if len(report.Refreshed) != 0 {
+		t.Fatalf("unexpected refreshed assets: %v", report.Refreshed)
+	}
+	const wantNote = "skipped integrate:claude refresh (devcouncil host binary not found)"
+	found := false
+	for _, n := range report.Notes {
+		if n == wantNote {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("report.Notes = %v, want %q", report.Notes, wantNote)
+	}
+}

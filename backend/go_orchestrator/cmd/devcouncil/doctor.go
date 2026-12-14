@@ -253,6 +253,9 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 		HostCommandDefectWarning        *string `json:"host_command_defect_warning"`
 		DuplicateMCPRegistrationWarning *string `json:"duplicate_mcp_registration_warning"`
 		DuplicateSkillsWarning          *string `json:"duplicate_skills_warning"`
+		HostMCPBinaries                 *struct {
+			Devcouncil []hostInventoryEntry `json:"devcouncil"`
+		} `json:"host_mcp_binaries"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
 		return nil, nil, fmt.Errorf("devmap doctor returned invalid JSON: %w", err)
@@ -281,6 +284,23 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 	if payload.DuplicateSkillsWarning != nil && *payload.DuplicateSkillsWarning != "" {
 		cfg.DuplicateSkillsWarning = *payload.DuplicateSkillsWarning
 		warnings = append(warnings, "duplicate skills: "+cfg.DuplicateSkillsWarning)
+	}
+	if payload.HostMCPBinaries != nil {
+		for _, entry := range payload.HostMCPBinaries.Devcouncil {
+			if entry.Exists == nil || *entry.Exists {
+				continue
+			}
+			p := strings.TrimSpace(entry.Path)
+			if p == "" {
+				continue
+			}
+			src := strings.TrimSpace(entry.Source)
+			if src != "" {
+				warnings = append(warnings, fmt.Sprintf("missing devcouncil binary: %s (%s); run `devcouncil integrate <host> --apply`", p, src))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("missing devcouncil binary: %s; run `devcouncil integrate <host> --apply`", p))
+			}
+		}
 	}
 	return cfg, warnings, nil
 }
