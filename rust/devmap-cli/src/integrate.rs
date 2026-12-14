@@ -2702,9 +2702,9 @@ fn is_our_plugin_ref(entry: &str, ours: &str) -> bool {
 }
 
 fn dirs_home() -> anyhow::Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("HOME is unset; cannot register global MCP"))
+    crate::installation::user_home_dir().ok_or_else(|| {
+        anyhow!("HOME and USERPROFILE are unset; cannot resolve user home directory")
+    })
 }
 
 /// Merge `devmap mcp` (no `--db`) into a global host config without clobbering
@@ -5860,5 +5860,36 @@ command = \"/opt/theirs\"\n";
         assert!(clean.is_empty(), "expected clean check, got {clean:?}");
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn dirs_home_falls_back_to_userprofile_when_home_unset_or_empty() {
+        use std::ffi::OsStr;
+
+        let expected = PathBuf::from("/tmp/devmap-userprofile-home");
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, Some(expected.as_os_str()));
+            assert_eq!(dirs_home().unwrap(), expected);
+        }
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(
+                Some(OsStr::new("")),
+                Some(expected.as_os_str()),
+            );
+            assert_eq!(dirs_home().unwrap(), expected);
+        }
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, None);
+            let err = dirs_home().unwrap_err().to_string();
+            assert!(
+                err.contains("HOME") && err.contains("USERPROFILE"),
+                "expected error mentioning HOME and USERPROFILE, got: {err}"
+            );
+        }
+        {
+            let _guard =
+                crate::installation::HomeEnvGuard::set(Some(OsStr::new("")), Some(OsStr::new("")));
+            assert!(dirs_home().is_err());
+        }
     }
 }

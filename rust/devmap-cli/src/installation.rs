@@ -97,6 +97,53 @@ fn resolve_home_from_vars(
         .map(PathBuf::from)
 }
 
+#[cfg(test)]
+pub(crate) struct HomeEnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_home: Option<std::ffi::OsString>,
+    prev_userprofile: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl HomeEnvGuard {
+    pub(crate) fn set(
+        home: Option<&std::ffi::OsStr>,
+        userprofile: Option<&std::ffi::OsStr>,
+    ) -> Self {
+        static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("HOME");
+        let prev_userprofile = std::env::var_os("USERPROFILE");
+        match home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match userprofile {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        Self {
+            _lock: lock,
+            prev_home,
+            prev_userprofile,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HomeEnvGuard {
+    fn drop(&mut self) {
+        match &self.prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match &self.prev_userprofile {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+    }
+}
+
 /// Candidate executable filenames for `name` inside a `PATH` directory.
 /// On Windows, check `<name>.exe` first (unless `name` already ends with
 /// `.exe`), then `<name>`.

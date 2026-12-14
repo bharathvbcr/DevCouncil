@@ -1550,26 +1550,32 @@ pub(crate) fn judge_command_word(
 }
 
 /// Why the leading executable word of a hook command string is not acceptable,
-/// judged with `$HOME` from the environment and no repository. `None` when it is.
+/// judged with the user home directory from the environment and no repository.
+/// `None` when it is.
 pub(crate) fn command_word_defect(command: &str) -> Option<String> {
     let word = command_executable_word(command);
     if word.is_empty() {
         return None;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::installation::user_home_dir();
     match judge_command_word(word, home.as_deref(), None) {
         Ok(verdict) => verdict.defect().map(str::to_string),
         Err(error) => Some(format!("could not be judged: {error}")),
     }
 }
 
-/// The repository the working directory is in: its git worktree top, unless
-/// that is `$HOME` itself (a home directory is not the repository a hook
-/// command could be planted in). `None` outside any repository.
-pub fn cwd_repository() -> anyhow::Result<Option<PathBuf>> {
-    let cwd = std::env::current_dir()?.canonicalize()?;
-    let home = std::env::var_os("HOME").and_then(|home| PathBuf::from(home).canonicalize().ok());
+fn repository_for_dir(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let cwd = dir.canonicalize()?;
+    let home = crate::installation::user_home_dir().and_then(|home| home.canonicalize().ok());
     Ok(devmap_extract::git_worktree_root(&cwd).filter(|top| Some(top) != home.as_ref()))
+}
+
+/// The repository the working directory is in: its git worktree top, unless
+/// that is the user home directory itself (a home directory is not the
+/// repository a hook command could be planted in). `None` outside any
+/// repository.
+pub fn cwd_repository() -> anyhow::Result<Option<PathBuf>> {
+    repository_for_dir(&std::env::current_dir()?)
 }
 
 /// Subcommands this binary's parser actually registers.
@@ -4405,5 +4411,46 @@ mod tests {
         assert!(command_word_defect("'$CLAUDE_PROJECT_DIR'/devmap hook x").is_some());
         assert!(command_word_defect(&format!("'{usr_bin}' hook x")).is_none());
         assert!(command_word_defect("devmap hook x").is_some());
+    }
+
+    #[test]
+    fn home_guards_fall_back_to_userprofile_when_home_unset_or_empty() {
+        use std::ffi::OsStr;
+
+        let fake_home =
+            std::env::temp_dir().join(format!("devmap-claude-userprofile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_home);
+        std::fs::create_dir_all(fake_home.join(".git")).unwrap();
+
+        // 1. HOME unset, USERPROFILE set.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, Some(fake_home.as_os_str()));
+            assert_eq!(command_word_defect("~/.local/bin/devmap hook x"), None);
+            assert_eq!(command_word_defect("$HOME/.local/bin/devmap hook x"), None);
+            assert_eq!(repository_for_dir(&fake_home).unwrap(), None);
+        }
+
+        // 2. HOME empty, USERPROFILE set.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(
+                Some(OsStr::new("")),
+                Some(fake_home.as_os_str()),
+            );
+            assert_eq!(command_word_defect("~/.local/bin/devmap hook x"), None);
+            assert_eq!(command_word_defect("$HOME/.local/bin/devmap hook x"), None);
+            assert_eq!(repository_for_dir(&fake_home).unwrap(), None);
+        }
+
+        // 3. Both HOME and USERPROFILE unset -> degrades safely without panicking.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, None);
+            assert!(command_word_defect("~/.local/bin/devmap hook x").is_some());
+            assert_eq!(
+                repository_for_dir(&fake_home).unwrap(),
+                Some(fake_home.canonicalize().unwrap())
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&fake_home);
     }
 }

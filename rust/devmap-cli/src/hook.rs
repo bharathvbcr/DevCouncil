@@ -1017,10 +1017,8 @@ thread_local! {
 fn is_unsafe_root(root: &Path) -> bool {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut banned = vec![PathBuf::from("/"), std::env::temp_dir()];
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            banned.push(PathBuf::from(home));
-        }
+    if let Some(home) = crate::installation::user_home_dir() {
+        banned.push(home);
     }
     #[cfg(test)]
     TEST_EXTRA_UNSAFE_ROOT.with(|cell| {
@@ -3781,8 +3779,8 @@ fn collect_containment_boundaries(
     }
 
     // 2. Enclosing parent repository check (nested worktree check / C2f one level up - AC 2).
-    // Walk ancestors above canonical_root, stopping before HOME, `/`, or temp dir.
-    let home = std::env::var_os("HOME").and_then(|h| canonicalize_existing(Path::new(&h)).ok());
+    // Walk ancestors above canonical_root, stopping before HOME/USERPROFILE, `/`, or temp dir.
+    let home = crate::installation::user_home_dir().and_then(|h| canonicalize_existing(&h).ok());
     for ancestor in canonical_root.ancestors().skip(1) {
         if Some(ancestor) == home.as_deref() || is_unsafe_root(ancestor) {
             break;
@@ -11291,6 +11289,55 @@ mod tests {
         let payload = json!({"cwd": home});
         let roots = select_roots(&payload, None).unwrap().roots;
         assert!(roots.is_empty(), "{roots:?}");
+    }
+
+    #[test]
+    fn home_guards_fall_back_to_userprofile_when_home_unset_or_empty() {
+        use std::ffi::OsStr;
+
+        let base =
+            std::env::temp_dir().join(format!("devmap-hook-userprofile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let child_repo = fake_home.join("work").join("child");
+        // Place a .devcouncil marker at fake_home to verify the ancestor walk stops at USERPROFILE.
+        std::fs::create_dir_all(fake_home.join(".devcouncil")).unwrap();
+        std::fs::create_dir_all(child_repo.join(".git")).unwrap();
+
+        let canon_home = canonicalize_existing(&fake_home).unwrap();
+
+        // 1. HOME unset, USERPROFILE set.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, Some(fake_home.as_os_str()));
+            assert!(is_unsafe_root(&fake_home));
+            let boundaries = collect_containment_boundaries(&child_repo, None, "test").unwrap();
+            assert!(
+                !boundaries.iter().any(|b| b.root == canon_home),
+                "ancestor walk should stop at USERPROFILE; got {boundaries:?}"
+            );
+        }
+
+        // 2. HOME empty, USERPROFILE set.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(
+                Some(OsStr::new("")),
+                Some(fake_home.as_os_str()),
+            );
+            assert!(is_unsafe_root(&fake_home));
+            let boundaries = collect_containment_boundaries(&child_repo, None, "test").unwrap();
+            assert!(
+                !boundaries.iter().any(|b| b.root == canon_home),
+                "ancestor walk should stop at USERPROFILE when HOME is empty; got {boundaries:?}"
+            );
+        }
+
+        // 3. Both HOME and USERPROFILE unset -> degrades safely without panicking.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, None);
+            assert!(!is_unsafe_root(&fake_home));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

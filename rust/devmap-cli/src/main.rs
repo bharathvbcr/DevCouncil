@@ -174,10 +174,8 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 fn is_unsafe_index_root(root: &Path) -> bool {
     let root = canonical_or_self(root);
     let mut banned = vec![PathBuf::from("/"), std::env::temp_dir()];
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            banned.push(PathBuf::from(home));
-        }
+    if let Some(home) = crate::installation::user_home_dir() {
+        banned.push(home);
     }
     for extra in ["/tmp", "/private/tmp", "/var/tmp"] {
         banned.push(PathBuf::from(extra));
@@ -572,5 +570,38 @@ mod tests {
             &cmd,
             &vec_args(&["--db=--json", "search"])
         ));
+    }
+
+    #[test]
+    fn is_unsafe_index_root_falls_back_to_userprofile_when_home_unset_or_empty() {
+        use std::ffi::OsStr;
+
+        let fake_home =
+            std::env::temp_dir().join(format!("devmap-main-userprofile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_home);
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        // 1. HOME unset, USERPROFILE set.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, Some(fake_home.as_os_str()));
+            assert!(is_unsafe_index_root(&fake_home));
+        }
+
+        // 2. HOME empty, USERPROFILE set.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(
+                Some(OsStr::new("")),
+                Some(fake_home.as_os_str()),
+            );
+            assert!(is_unsafe_index_root(&fake_home));
+        }
+
+        // 3. Both HOME and USERPROFILE unset -> degrades safely without panicking.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, None);
+            assert!(!is_unsafe_index_root(&fake_home));
+        }
+
+        let _ = std::fs::remove_dir_all(&fake_home);
     }
 }

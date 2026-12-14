@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use devmap_query::CODE_GRAPH_SCHEMA_VERSION;
 use devmap_store::Store;
@@ -183,7 +183,7 @@ fn skills_receipt_warning(root: &Path) -> Option<String> {
 }
 
 fn claude_plugin_provides_skills() -> bool {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(home) = user_home_dir() else {
         return false;
     };
     let install = crate::claude::claude_plugin_install(&home);
@@ -242,7 +242,7 @@ fn devmap_skills_remedy(devmap_differing: &[String], claude_plugin_enabled: bool
 /// Read-only check for `.claude/skills/<name>/SKILL.md` copies that duplicate
 /// an enabled DevMap Claude plugin.
 fn duplicate_skills_warning(root: &Path) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let install = crate::claude::claude_plugin_install(&home);
     let plugin_skills = crate::integrate::claude_plugin_skills(&install)?;
     let duplicates: Vec<String> = crate::claude::PLUGIN_SKILLS
@@ -769,5 +769,104 @@ mod tests {
             "git": { "warning": "git too old", "error": null },
         });
         assert!(has_active_warnings(&with_git_warning));
+    }
+
+    #[test]
+    fn claude_skill_checks_fall_back_to_userprofile_when_home_unset_or_empty() {
+        use std::ffi::OsStr;
+
+        let base =
+            std::env::temp_dir().join(format!("devmap-doctor-userprofile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let repo_root = base.join("repo");
+
+        // Build an enabled DevMap Claude plugin with all PLUGIN_SKILLS under fake_home/.claude.
+        let claude_dir = fake_home.join(".claude");
+        let plugins_dir = claude_dir.join("plugins");
+        let install_dir = plugins_dir
+            .join("cache")
+            .join(crate::claude::MARKETPLACE_NAME)
+            .join(crate::claude::PLUGIN_NAME)
+            .join("1.0.0");
+        for (name, _) in crate::claude::PLUGIN_SKILLS {
+            let skill_dir = install_dir.join("skills").join(name);
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(skill_dir.join("SKILL.md"), "# skill\n").unwrap();
+        }
+        let plugin_key = format!(
+            "{}@{}",
+            crate::claude::PLUGIN_NAME,
+            crate::claude::MARKETPLACE_NAME
+        );
+        std::fs::write(
+            plugins_dir.join("installed_plugins.json"),
+            serde_json::json!({
+                "plugins": {
+                    &plugin_key: [{ "installPath": install_dir.to_string_lossy() }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            serde_json::json!({
+                "enabledPlugins": {
+                    &plugin_key: true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Plant a duplicate project skill in repo_root/.claude/skills/.
+        let dup_skill_dir = repo_root
+            .join(".claude")
+            .join("skills")
+            .join(crate::claude::PLUGIN_SKILLS[0].0);
+        std::fs::create_dir_all(&dup_skill_dir).unwrap();
+        std::fs::write(dup_skill_dir.join("SKILL.md"), "# duplicate\n").unwrap();
+
+        // Ensure CLAUDE_CONFIG_DIR does not override home-based resolution.
+        let prev_claude_cfg = std::env::var_os("CLAUDE_CONFIG_DIR");
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+
+        // 1. HOME unset, USERPROFILE set.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, Some(fake_home.as_os_str()));
+            assert!(claude_plugin_provides_skills());
+            let warning = duplicate_skills_warning(&repo_root);
+            assert!(
+                warning.is_some(),
+                "expected duplicate_skills_warning with USERPROFILE set and HOME unset"
+            );
+        }
+
+        // 2. HOME empty, USERPROFILE set.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(
+                Some(OsStr::new("")),
+                Some(fake_home.as_os_str()),
+            );
+            assert!(claude_plugin_provides_skills());
+            let warning = duplicate_skills_warning(&repo_root);
+            assert!(
+                warning.is_some(),
+                "expected duplicate_skills_warning with USERPROFILE set and HOME empty"
+            );
+        }
+
+        // 3. Both HOME and USERPROFILE unset -> degrades safely without panicking.
+        {
+            let _guard = crate::installation::HomeEnvGuard::set(None, None);
+            assert!(!claude_plugin_provides_skills());
+            assert!(duplicate_skills_warning(&repo_root).is_none());
+        }
+
+        if let Some(v) = prev_claude_cfg {
+            std::env::set_var("CLAUDE_CONFIG_DIR", v);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
