@@ -827,37 +827,38 @@ fn analyze_file_with_parser(
     Ok(())
 }
 
-/// Why the route pass's inputs may not be the post-image at `head_sha`, or
-/// `None` when they are. Routes and handlers come from the indexed graph and
-/// sources are read from the checkout, so both must be `head_sha`: the index
-/// built at it, the checkout at it, and no indexed file changed in the
-/// checkout since.
-fn route_inputs_unbound_reason(
-    store: &Store,
-    root: &Path,
-    indexed_head: Option<&str>,
-    head_sha: &str,
-) -> Result<Option<String>> {
-    if indexed_head != Some(head_sha) {
-        return Ok(Some(format!(
-            "the index was built at {}, not at {head_sha}; route declarations and handlers \
-             come from the index",
-            indexed_head.unwrap_or("an unknown commit")
-        )));
+/// Why the route pass's graph input may not be the post-image at `head_sha`,
+/// or `None` when it is. Routes and handlers come from the indexed graph, so
+/// the index must have been built at `head_sha`.
+fn route_index_unbound_reason(indexed_head: Option<&str>, head_sha: &str) -> Option<String> {
+    if indexed_head == Some(head_sha) {
+        return None;
     }
+    Some(format!(
+        "the index was built at {}, not at {head_sha}; route declarations and handlers \
+         come from the index",
+        indexed_head.unwrap_or("an unknown commit")
+    ))
+}
+
+/// Why the route sources read from the checkout may not be the post-image at
+/// `head_sha`, or `None` when they are: the checkout must be at `head_sha` and
+/// none of `route_paths` (the declaration, handler and consumer files the pass
+/// reads) may have changed in it since.
+fn route_checkout_unbound_reason(
+    root: &Path,
+    head_sha: &str,
+    route_paths: &BTreeSet<&str>,
+) -> Option<String> {
     let checkout_head = match git_rev_parse(root, "HEAD") {
         Ok(sha) => sha,
-        Err(err) => {
-            return Ok(Some(format!(
-                "could not resolve the checkout's HEAD: {err}"
-            )))
-        }
+        Err(err) => return Some(format!("could not resolve the checkout's HEAD: {err}")),
     };
     if checkout_head != head_sha {
-        return Ok(Some(format!(
+        return Some(format!(
             "the checkout is at {checkout_head}, not at {head_sha}; route sources are read \
              from the checkout"
-        )));
+        ));
     }
     let out = match run_git(
         root,
@@ -866,15 +867,15 @@ fn route_inputs_unbound_reason(
     ) {
         Ok(out) if out.status.success() && !out.stdout_truncated => out,
         Ok(out) => {
-            return Ok(Some(format!(
+            return Some(format!(
                 "could not list uncommitted changes in the checkout: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            )))
+            ))
         }
         Err(err) => {
-            return Ok(Some(format!(
+            return Some(format!(
                 "could not list uncommitted changes in the checkout: {err}"
-            )))
+            ))
         }
     };
     let mut tokens = out.stdout.split(|&b| b == 0).filter(|tok| !tok.is_empty());
@@ -892,15 +893,15 @@ fn route_inputs_unbound_reason(
             None
         };
         for candidate in std::iter::once(path).chain(source) {
-            if store.latest_extraction_for_path(&candidate)?.is_some() {
-                return Ok(Some(format!(
-                    "indexed file `{candidate}` has uncommitted changes in the checkout; route \
+            if route_paths.contains(candidate.as_str()) {
+                return Some(format!(
+                    "route file `{candidate}` has uncommitted changes in the checkout; route \
                      sources are read from the checkout, not from {head_sha}"
-                )));
+                ));
             }
         }
     }
-    Ok(None)
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -914,7 +915,8 @@ fn run_route_shape_checks(
     findings: &mut Vec<DiffCheckFinding>,
     degraded: &mut Vec<DiffCheckDegraded>,
 ) -> Result<()> {
-    if let Some(reason) = route_inputs_unbound_reason(store, root, indexed_head, head_sha)? {
+    let index_unbound = route_index_unbound_reason(indexed_head, head_sha);
+    if let Some(reason) = index_unbound.clone() {
         degraded.push(DiffCheckDegraded {
             code: "route_inputs_unbound".to_string(),
             path: None,
@@ -989,6 +991,23 @@ fn run_route_shape_checks(
             files.push(p.to_string());
         }
         route_files.insert(route_id.to_string(), files);
+    }
+
+    // The checkout is read only for the routes in the graph, so only their
+    // files can make it disagree with `head_sha`.
+    if index_unbound.is_none() {
+        let route_paths: BTreeSet<&str> = route_files
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        if let Some(reason) = route_checkout_unbound_reason(root, head_sha, &route_paths) {
+            degraded.push(DiffCheckDegraded {
+                code: "route_inputs_unbound".to_string(),
+                path: None,
+                reason,
+            });
+        }
     }
 
     for mismatch in checked["mismatches"].as_array().into_iter().flatten() {
@@ -1365,6 +1384,34 @@ mod tests {
                 .any(|d| d.code == "route_inputs_unbound" && d.reason.contains("web/app.ts")),
             "degraded: {:?}",
             dirty.degraded
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// The checkout is read only for the routes already in the graph. In a
+    /// repository with no routes, an uncommitted edit to an indexed file
+    /// cannot change the route pass, so it must not degrade the report.
+    #[test]
+    fn a_dirty_checkout_without_routes_keeps_the_report_complete() {
+        let (repo, _) = init_repo();
+        let lib_base = "def keep(a):\n    return a + 1\n";
+        let base_sha = write_and_commit(&repo, &[("lib.py", lib_base)], "base");
+        let lib_head = "def keep(a):\n    return a + 2\n";
+        let head_sha = write_and_commit(&repo, &[("lib.py", lib_head)], "head");
+        let store = build_store(&repo, &[("lib.py", lib_head)], &head_sha);
+
+        fs::write(repo.join("lib.py"), "def keep(a):\n    return a + 3\n").unwrap();
+        let report =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        assert!(report.complete, "degraded: {:?}", report.degraded);
+        assert!(
+            !report
+                .degraded
+                .iter()
+                .any(|d| d.code == "route_inputs_unbound"),
+            "degraded: {:?}",
+            report.degraded
         );
 
         let _ = fs::remove_dir_all(&repo);
