@@ -934,13 +934,15 @@ fn run_route_shape_checks(
     findings: &mut Vec<DiffCheckFinding>,
     degraded: &mut Vec<DiffCheckDegraded>,
 ) -> Result<()> {
-    let index_unbound = route_index_unbound_reason(indexed_head, head_sha);
-    if let Some(reason) = index_unbound.clone() {
+    // Unbound inputs describe some other revision, so a mismatch read from
+    // them is not a finding of this range: record why and emit nothing.
+    if let Some(reason) = route_index_unbound_reason(indexed_head, head_sha) {
         degraded.push(DiffCheckDegraded {
             code: "route_inputs_unbound".to_string(),
             path: None,
             reason,
         });
+        return Ok(());
     }
     let graph = match graph_core_for_store_cancellable(store, &options.cancel) {
         Ok(graph) => graph,
@@ -1013,26 +1015,25 @@ fn run_route_shape_checks(
     }
 
     // The checkout is read only for the routes in the graph, so only their
-    // files can make it disagree with `head_sha`.
-    if index_unbound.is_none() {
-        let route_paths: BTreeSet<&str> =
-            route_files.values().flatten().map(String::as_str).collect();
-        let graph_paths: BTreeSet<&str> = graph["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|node| node["path"].as_str())
-            .filter(|path| !path.is_empty())
-            .collect();
-        if let Some(reason) =
-            route_checkout_unbound_reason(root, head_sha, &route_paths, &graph_paths, &mapped)
-        {
-            degraded.push(DiffCheckDegraded {
-                code: "route_inputs_unbound".to_string(),
-                path: None,
-                reason,
-            });
-        }
+    // files can make it disagree with `head_sha`. Unbound, the mismatches
+    // below are not the head's, so none is emitted.
+    let route_paths: BTreeSet<&str> = route_files.values().flatten().map(String::as_str).collect();
+    let graph_paths: BTreeSet<&str> = graph["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| node["path"].as_str())
+        .filter(|path| !path.is_empty())
+        .collect();
+    if let Some(reason) =
+        route_checkout_unbound_reason(root, head_sha, &route_paths, &graph_paths, &mapped)
+    {
+        degraded.push(DiffCheckDegraded {
+            code: "route_inputs_unbound".to_string(),
+            path: None,
+            reason,
+        });
+        return Ok(());
     }
 
     for mismatch in checked["mismatches"].as_array().into_iter().flatten() {
@@ -1410,6 +1411,89 @@ mod tests {
             "degraded: {:?}",
             dirty.degraded
         );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// Unbound route inputs describe something other than `head_sha`, so a
+    /// mismatch read from them is not a finding of the range: the pass keeps
+    /// the `route_inputs_unbound` diagnostic and emits no route findings.
+    #[test]
+    fn unbound_route_inputs_emit_no_route_findings() {
+        let (repo, _) = init_repo();
+        let base_sha = write_and_commit(
+            &repo,
+            &[
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            "base",
+        );
+        let server = route_server("meShort");
+        let head_sha = write_and_commit(&repo, &[("server.ts", &server)], "add route");
+        let assert_unbound_without_findings = |report: &DiffCheckReport| {
+            assert!(!report.complete, "report: {report:?}");
+            assert!(
+                report
+                    .degraded
+                    .iter()
+                    .any(|d| d.code == "route_inputs_unbound"),
+                "degraded: {:?}",
+                report.degraded
+            );
+            assert!(
+                api_shape_findings(report).is_empty(),
+                "unbound route inputs must not produce findings: {:?}",
+                report.findings
+            );
+        };
+
+        // The index was not built at the head: its routes and handlers are
+        // not the head's, so a mismatch over them is not evidence.
+        let store = build_store(
+            &repo,
+            &[
+                ("server.ts", &server),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            &base_sha,
+        );
+        let options = DiffCheckOptions {
+            head: Some(head_sha.clone()),
+            ..DiffCheckOptions::default()
+        };
+        let stale = diff_check_store(&store, &repo, &base_sha, &options).unwrap();
+        assert_unbound_without_findings(&stale);
+        drop(store);
+
+        // The index is at a head whose client reads only `name`, but an
+        // uncommitted edit in the checkout reads the missing `nickname`.
+        let client_head =
+            "const res = await fetch('/api/me');\nconst data = await res.json();\nshow(data.name);\n";
+        let head_sha = write_and_commit(&repo, &[("web/app.ts", client_head)], "read name");
+        let store = build_store(
+            &repo,
+            &[
+                ("server.ts", &server),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", client_head),
+            ],
+            &head_sha,
+        );
+        let clean =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        assert!(clean.complete, "degraded: {:?}", clean.degraded);
+        assert!(
+            api_shape_findings(&clean).is_empty(),
+            "{:?}",
+            clean.findings
+        );
+
+        fs::write(repo.join("web/app.ts"), ROUTE_CLIENT).unwrap();
+        let dirty =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        assert_unbound_without_findings(&dirty);
 
         let _ = fs::remove_dir_all(&repo);
     }
