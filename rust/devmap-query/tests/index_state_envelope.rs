@@ -29,7 +29,7 @@ fn unbuilt_store_short_circuits_all_readiness_gated_queries() {
 
     // 1. dependencies_at_rung (file path target)
     let deps = engine
-        .dependencies_at_rung(req("src/nonexistent.rs", 1_000), None)
+        .dependencies_at_rung(req("src/nonexistent.rs", 1_000), None, None)
         .unwrap();
     assert_eq!(deps.index_state, IndexState::Unbuilt);
     assert_eq!(
@@ -45,7 +45,7 @@ fn unbuilt_store_short_circuits_all_readiness_gated_queries() {
 
     // 2. dependencies_at_rung (symbol target — routes through symbol_dependencies)
     let sym = engine
-        .dependencies_at_rung(req("missing_symbol", 1_000), None)
+        .dependencies_at_rung(req("missing_symbol", 1_000), None, None)
         .unwrap();
     assert_eq!(sym.index_state, IndexState::Unbuilt);
     assert_eq!(
@@ -94,7 +94,7 @@ fn ready_response_omits_recovery_action_from_json() {
 
     let engine = StoreQueryEngine::new(&store);
     let deps = engine
-        .dependencies_at_rung(req("src/lib.rs", 4_000), None)
+        .dependencies_at_rung(req("src/lib.rs", 4_000), None, None)
         .unwrap();
     assert_eq!(deps.index_state, IndexState::Ready);
     assert!(deps.recovery_action.is_none());
