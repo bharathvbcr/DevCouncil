@@ -22,7 +22,7 @@ import (
 var toolNames = []string{
 	"git", "rg", "go", "gofmt", "node", "npm", "npx", "bun", "bunx",
 	"cargo", "rustc", "rustup", "rustfmt", "cargo-clippy", "clippy-driver",
-	"python3", "jq", "make", "fd", "gopls",
+	"python3", "python", "pytest", "jq", "make", "fd", "gopls",
 }
 
 var systemPath = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"}

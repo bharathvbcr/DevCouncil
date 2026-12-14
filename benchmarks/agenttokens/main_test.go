@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"math"
 	"os"
@@ -391,5 +392,124 @@ func TestRegradeAnswersAppliesTheCurrentKeyToRecordedAnswers(t *testing.T) {
 	}
 	if rows[1].Grade.Pass {
 		t.Fatalf("an invalid row keeps its grade: %+v", rows[1].Grade)
+	}
+}
+
+func TestGradeCallersEnforcesMinPrecisionOnAmbiguousKeys(t *testing.T) {
+	k := &CallersKey{
+		MinRecall:    0.85,
+		MinPrecision: 0.85,
+		Key: []Caller{
+			{Name: "heading", Path: "src/Renderer.ts"},
+			{Name: "paragraph", Path: "src/Renderer.ts"},
+		},
+	}
+	// Full recall, but 1 false positive (precision 2/3 = 0.67 < 0.85) must fail.
+	noisy := "CALLER heading src/Renderer.ts\nCALLER paragraph src/Renderer.ts\nCALLER parseInlineMarkdown src/marked.ts\n"
+	g := GradeCallers(noisy, k)
+	if g.Pass {
+		t.Fatalf("expected precision gate failure, got %+v", g)
+	}
+	if math.Abs(g.Recall-1.0) > 1e-9 || math.Abs(g.Precision-2.0/3.0) > 1e-9 {
+		t.Fatalf("unexpected recall/precision: %+v", g)
+	}
+	if !strings.Contains(g.Detail, "precision 2/3") {
+		t.Fatalf("detail missing precision summary: %s", g.Detail)
+	}
+
+	// Clean answer passes both recall and precision.
+	clean := "CALLER heading src/Renderer.ts\nCALLER paragraph src/Renderer.ts\n"
+	if g := GradeCallers(clean, k); !g.Pass || g.Precision != 1.0 || g.Recall != 1.0 {
+		t.Fatalf("expected clean pass, got %+v", g)
+	}
+}
+
+func TestDiffIdentifiersAndIsTestPathSupportRustAndPython(t *testing.T) {
+	diff := "+++ b/src/click/core.py\n@@ -10,3 +10,5 @@ def make_parser(self, ctx):\n+    async def check_clash(name):\n+++ b/src/eval.rs\n@@ -20,2 +20,4 @@ pub(crate) fn matches_req(req: &VersionReq) {\n+pub(crate) async fn check_empty(s: &str) -> bool {\n+++ b/tests/test_options.py\n@@ -1 +1 @@ def test_old():\n+def test_new():\n"
+	decls, ctx := diffIdentifiers([]byte(diff))
+	if strings.Join(decls, ",") != "check_clash,check_empty" {
+		t.Fatalf("decls = %v, want [check_clash check_empty]", decls)
+	}
+	if strings.Join(ctx, ",") != "make_parser,matches_req" {
+		t.Fatalf("ctx = %v, want [make_parser matches_req]", ctx)
+	}
+	for _, p := range []string{"tests/test_options.py", "src/foo_test.py", "tests/test_version.rs", "src/foo_test.rs", "src/a.spec.ts"} {
+		if !isTestPath(p) {
+			t.Errorf("isTestPath(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"src/click/core.py", "src/eval.rs", "src/Parser.ts"} {
+		if isTestPath(p) {
+			t.Errorf("isTestPath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestCheckPinsClonesFromRepoURLsWhenLocalAbsent(t *testing.T) {
+	tmp := t.TempDir()
+	remote := filepath.Join(tmp, "remote.git")
+	if err := run("", nil, "git", "init", "-q", "-b", "main", remote); err != nil {
+		t.Fatalf("git init: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(remote, "a.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(remote, nil, "git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "add", "a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(remote, nil, "git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := output(remote, nil, "git", "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &config{
+		bench:    filepath.Join(tmp, "bench"),
+		devtools: filepath.Join(tmp, "empty-devtools"),
+	}
+	if err := c.checkPins(map[string]string{"demo": sha}, map[string]string{"demo": remote}); err != nil {
+		t.Fatalf("checkPins from repo_urls failed: %v", err)
+	}
+	got, err := output(c.pristine("demo"), nil, "git", "rev-parse", "HEAD")
+	if err != nil || got != sha {
+		t.Fatalf("pristine HEAD = %q (%v), want %q", got, err, sha)
+	}
+}
+
+func TestThirdPartySubsetManifestIsValidAndCoversFourLanguages(t *testing.T) {
+	b, err := os.ReadFile("tasks-thirdparty-subset.json")
+	if err != nil {
+		t.Fatalf("read tasks-thirdparty-subset.json: %v", err)
+	}
+	var doc struct {
+		Pins     map[string]string `json:"pins"`
+		RepoURLs map[string]string `json:"repo_urls"`
+		Tasks    []Task            `json:"tasks"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	for _, repo := range []string{"cobra", "marked", "semver", "click"} {
+		if len(doc.Pins[repo]) != 40 {
+			t.Errorf("repo %s pin %q is not a 40-char immutable SHA", repo, doc.Pins[repo])
+		}
+		if !strings.HasPrefix(doc.RepoURLs[repo], "https://github.com/") {
+			t.Errorf("repo %s url %q must be a public GitHub URL", repo, doc.RepoURLs[repo])
+		}
+	}
+	if len(doc.Tasks) < 7 {
+		t.Fatalf("expected at least 7 staged tasks, got %d", len(doc.Tasks))
+	}
+	for _, task := range doc.Tasks {
+		if doc.Pins[task.Repo] == "" {
+			t.Errorf("task %s references unpinned repo %s", task.ID, task.Repo)
+		}
+		if task.Kind == "nav" && (task.Callers == nil || len(task.Callers.Key) == 0 || task.Callers.MinPrecision <= 0) {
+			t.Errorf("nav task %s must have non-empty callers key and MinPrecision > 0", task.ID)
+		}
+		if task.Kind == "edit" && (len(task.FixCommit) != 40 || len(task.TestCmd) == 0 || len(task.HiddenTests) == 0) {
+			t.Errorf("edit task %s must have 40-char fix_commit, hidden_tests, and test_cmd", task.ID)
+		}
 	}
 }
