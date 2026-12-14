@@ -612,6 +612,7 @@ fn a_pure_rename_seeds_indexed_symbols_and_marks_report_incomplete() {
             ranges: Vec::new(),
         }],
         capped: false,
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     let seed_names: Vec<&str> = report
@@ -655,6 +656,7 @@ fn a_pure_rename_of_an_unindexed_file_records_file_renamed_and_is_incomplete() {
             ranges: Vec::new(),
         }],
         capped: false,
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     assert!(report.seeds.is_empty());
@@ -701,6 +703,7 @@ fn a_deleted_file_seeds_indexed_symbols_with_deletion_only() {
             ranges: Vec::new(),
         }],
         capped: false,
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     assert_eq!(report.seeds.len(), 1, "{report:#?}");
