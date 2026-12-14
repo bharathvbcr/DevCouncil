@@ -1333,6 +1333,7 @@ impl Resolver {
         self.scoped_receiver_types.write_fingerprints(&mut out);
         self.poisoned_receiver_keys.write_fingerprints(&mut out);
         self.type_methods.write_fingerprints(&mut out);
+        self.type_fields.write_fingerprints(&mut out);
         self.supertypes.write_fingerprints(&mut out);
         self.python_bases.write_fingerprints(&mut out);
         self.python_import_binds.write_fingerprints(&mut out);
@@ -1400,6 +1401,7 @@ impl Resolver {
         self.field_initializers.write_fingerprints(&mut out);
         self.gradle_module_dirs.write_debug_fingerprint(&mut out);
         self.composer_manifests.write_debug_fingerprint(&mut out);
+        self.contracts.write_debug_fingerprint(&mut out);
         self.swift_module_files.write_fingerprints(&mut out);
         self.swift_module_symbols.write_fingerprints(&mut out);
         self.scope_locals.write_fingerprints(&mut out);
