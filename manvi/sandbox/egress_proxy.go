@@ -89,6 +89,12 @@ const (
 	// had the chance to read the proxy's last response; see lingerClose.
 	proxyLingerTimeout  = time.Second
 	proxyLingerMaxBytes = 256 * 1024
+
+	// An Accept that fails while the proxy is still open is retried after a
+	// pause that starts here, doubles, and stops growing at the cap, as
+	// net/http.Server.Serve does; see acceptLoop.
+	acceptRetryMin = 5 * time.Millisecond
+	acceptRetryMax = time.Second
 )
 
 var (
@@ -561,19 +567,56 @@ func (p *EgressProxy) trackConn(c net.Conn) bool {
 	return true
 }
 
+// isClosing reports whether Close (or the context's end) has begun shutting
+// the proxy down.
+func (p *EgressProxy) isClosing() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *EgressProxy) untrackConn(c net.Conn) {
 	p.mu.Lock()
 	delete(p.conns, c)
 	p.mu.Unlock()
 }
 
+// acceptLoop serves one listener until the proxy closes.
+//
+// Only a closed listener or a closing proxy ends it. Any other Accept error —
+// EMFILE or ENFILE when descriptors run out, ECONNABORTED, ENOBUFS — says
+// nothing about the listener, and returning on it would leave the proxy
+// unable to accept for the rest of the session even after the descriptors
+// were released. So the loop pauses, starting at acceptRetryMin and doubling
+// to acceptRetryMax, and tries again; a successful Accept resets the pause.
+// The pause ends early when the proxy closes, so Close is not held up by it.
 func (p *EgressProxy) acceptLoop(ln net.Listener) {
 	defer p.wg.Done()
+	var retry time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) || p.isClosing() {
+				return
+			}
+			if retry == 0 {
+				retry = acceptRetryMin
+			} else {
+				retry = min(2*retry, acceptRetryMax)
+			}
+			pause := time.NewTimer(retry)
+			select {
+			case <-p.done:
+				pause.Stop()
+				return
+			case <-pause.C:
+			}
+			continue
 		}
+		retry = 0
 		select {
 		case p.sem <- struct{}{}:
 		default:

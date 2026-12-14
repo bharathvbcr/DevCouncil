@@ -35,6 +35,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
@@ -190,7 +191,10 @@ type Result struct {
 	// CancelledBeforeRun reports that the registry refused the call because
 	// its context was already cancelled at admission, execution or dispatch,
 	// so the tool's handler was never invoked. Only the registry sets it, and
-	// only on its own "tool cancelled before ..." refusals. A container that
+	// only on its own "tool cancelled before ..." refusals, and Run clears it
+	// when the handler was invoked at any point during that Run: a listener
+	// that dispatches more than once (a retry) can end on a cancel refusal
+	// after an earlier attempt already ran the handler. A container that
 	// counts the calls whose handlers ran (the agent loop's batch) reads it
 	// instead of matching the refusal text.
 	CancelledBeforeRun bool
@@ -1665,8 +1669,12 @@ func (r *Registry) execute(ctx context.Context, call Call, override Handler) (re
 		}
 	}()
 	ran := false
+	// invoked is whether the handler itself was reached, by any Dispatch of
+	// this call. Atomic because a wrapping listener may dispatch from a
+	// goroutine of its own.
+	var invoked atomic.Bool
 	dispatchFn := func(ctx context.Context, call Call) Result {
-		return r.dispatch(ctx, call, override)
+		return r.dispatch(ctx, call, override, &invoked)
 	}
 	exec, err := bus.Waterfall(r.bus, Execute{
 		Ctx:      ctx,
@@ -1683,6 +1691,11 @@ func (r *Registry) execute(ctx context.Context, call Call, override Handler) (re
 	// twice.
 	if !ran {
 		exec.Result = dispatchFn(ctx, call)
+	}
+	// A cancel refusal from a later Dispatch does not undo an earlier one
+	// that reached the handler: the call ran, whatever this result says.
+	if invoked.Load() {
+		exec.Result.CancelledBeforeRun = false
 	}
 	return exec.Result, nil, nil
 }
@@ -1717,7 +1730,8 @@ func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
 	return validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
 }
 
-func (r *Registry) dispatch(ctx context.Context, call Call, override Handler) Result {
+// dispatch runs the handler for call and sets invoked just before it does.
+func (r *Registry) dispatch(ctx context.Context, call Call, override Handler, invoked *atomic.Bool) Result {
 	if err := ctx.Err(); err != nil {
 		return cancelledBeforeRun("dispatch", err)
 	}
@@ -1756,6 +1770,7 @@ func (r *Registry) dispatch(ctx context.Context, call Call, override Handler) Re
 	if fn == nil {
 		return Errorf("tool %q has no handler", call.Name)
 	}
+	invoked.Store(true)
 	return fn(withDispatcher(ctx, r), call)
 }
 

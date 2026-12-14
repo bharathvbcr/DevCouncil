@@ -137,6 +137,16 @@ type Client struct {
 	initFlight *initFlight
 	closed     atomic.Bool
 	doneCh     chan struct{}
+	// handshakeDead is set when the handshake ends fatally, before any waiter is
+	// released. The flight closes the client right after releasing them (Close
+	// waits on the child, so it cannot come first), and a waiter could ask Alive
+	// in between and be handed this session again. Alive, send and Notify treat
+	// it as closed; Close itself still runs, once, from whoever gets there first.
+	handshakeDead atomic.Bool
+	// beforeHandshakeClose, when set (by tests only, before the handshake
+	// starts), runs after a fatal handshake has released its waiters and before
+	// the client is closed, so the window between the two can be held open.
+	beforeHandshakeClose func()
 	// streamEnded is set by the read loop as soon as stdout ends, before it
 	// releases the calls still waiting. doneCh closes only after that release,
 	// so a caller released by it could ask Alive in between and be handed this
@@ -588,7 +598,7 @@ func truncateTo(s string, n int) string {
 // Manager uses this to replace a crashed or retired server instead of handing
 // out a corpse to every later call.
 func (c *Client) Alive() bool {
-	if c.closed.Load() || c.streamEnded.Load() {
+	if c.closed.Load() || c.handshakeDead.Load() || c.streamEnded.Load() {
 		return false
 	}
 	select {
@@ -1089,7 +1099,7 @@ func (c *Client) withInitCeiling(ctx context.Context) (context.Context, context.
 // life is not tied to any one caller's context. ctx only bounds the post-failure
 // wait for the server's explanation; it does not outlive the write.
 func (c *Client) send(ctx context.Context, method string, params any) (int64, chan *Response, error) {
-	if c.closed.Load() {
+	if c.closed.Load() || c.handshakeDead.Load() {
 		return 0, nil, c.closedReason()
 	}
 	if !c.Alive() {
@@ -1186,7 +1196,7 @@ func (c *Client) replyResult(method string, resp *Response, ok bool, result any)
 //
 // Spec: modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation
 func (c *Client) cancelRequest(id int64, method string, cause error) {
-	if method == "initialize" || c.closed.Load() {
+	if method == "initialize" || c.closed.Load() || c.handshakeDead.Load() {
 		return
 	}
 	params := map[string]any{"requestId": id}
@@ -1293,7 +1303,7 @@ func (c *Client) closedReason() error {
 
 // Notify sends a one-way notification without waiting for a response.
 func (c *Client) Notify(method string, params any) error {
-	if c.closed.Load() {
+	if c.closed.Load() || c.handshakeDead.Load() {
 		return c.closedReason()
 	}
 	if !c.Alive() {
@@ -1415,6 +1425,11 @@ func (c *Client) runInitialize(ctx context.Context, f *initFlight) {
 	res, err := c.handshake(ctx, f)
 	var end *handshakeEnded
 	fatal := errors.As(err, &end)
+	if fatal {
+		// Dead before anyone can learn the handshake failed, whether from
+		// f.done or from initFatal: see handshakeDead.
+		c.handshakeDead.Store(true)
+	}
 
 	c.initMu.Lock()
 	switch {
@@ -1429,8 +1444,13 @@ func (c *Client) runInitialize(ctx context.Context, f *initFlight) {
 	f.res, f.err = res, err
 	close(f.done)
 
-	// After the waiters are released: Close waits on the child process.
+	// After the waiters are released: Close waits on the child process. Alive
+	// is already false (handshakeDead), so nobody released here is handed the
+	// client in the meantime.
 	if fatal {
+		if c.beforeHandshakeClose != nil {
+			c.beforeHandshakeClose()
+		}
 		_ = c.Close()
 	}
 }
