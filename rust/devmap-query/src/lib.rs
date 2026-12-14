@@ -161,9 +161,10 @@ pub use access::{
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
 pub use devmap_resolve::model::AccessMode;
 pub use overlay::{
-    compare_dirty_bitmaps_with_csr, parse_old_side_ranges, resolve_hunk_touched_symbols,
-    CsrDigestLookup, OldLineRange, OldSideHunk, OverlayEdge, RoaringBitmap,
-    SemanticConflictsReport, SemanticSymbolLink, SemanticSymbolRef, WorktreeOverlay,
+    compare_dirty_bitmaps_with_csr, compare_dirty_bitmaps_with_csr_and_deltas,
+    parse_old_side_ranges, resolve_hunk_touched_symbols, ConflictDeltaCallEdge, CsrDigestLookup,
+    OldLineRange, OldSideHunk, OverlayEdge, RoaringBitmap, SemanticConflictsReport,
+    SemanticSymbolLink, SemanticSymbolRef, TargetConflictDelta, WorktreeOverlay,
     DEFAULT_SEMANTIC_CONFLICTS_LIMIT, MAX_SEMANTIC_CONFLICTS_LIMIT,
 };
 pub use params::{

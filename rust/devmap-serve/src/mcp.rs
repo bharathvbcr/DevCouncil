@@ -2514,7 +2514,7 @@ as a change that affects nothing.",
             }),
         ),
         "semantic_conflicts" => (
-            "Compare two git branches/revisions or worktree directory paths for semantic conflicts against the shared base CSR graph. Intersects `--unified=0` diff hunks with innermost indexed symbol spans (falling back to file-wide marking only for deleted files or hunks outside indexed symbol spans) and checks direct symbol overlaps plus 1-hop caller/callee adjacency. Returns symbol-level diagnostics (`direct_symbols` and `caller_callee_links`) aligned with GitPulse's semantic radar, or a degraded report with `csr_graph_available: false` when the CSR sidecar is absent.",
+            "Compare two git branches/revisions or worktree directory paths for semantic conflicts against the shared base CSR graph. Computes each target's explicit merge-base with `base_ref`, intersects `--unified=0` diff hunks with innermost indexed symbol spans, parses added and modified files on-demand into delta symbols and call edges, and checks direct overlaps (including path-level add/add collisions) plus 1-hop caller/callee adjacency. Returns `status` (`clean`, `conflicts`, or `degraded`), `verified`, `merge_base_a`/`merge_base_b`, and `has_conflicts` (`null` when degraded so callers never mistake an unverified run for a clean check).",
             json!({
                 "type": "object",
                 "properties": {
@@ -3319,10 +3319,15 @@ Candidate list to verify, not a delete list.",
                 "target_a": {"type": "string"},
                 "target_b": {"type": "string"},
                 "base_head_sha": {"type": ["string", "null"]},
+                "merge_base_a": {"type": ["string", "null"]},
+                "merge_base_b": {"type": ["string", "null"]},
+                "status": {"type": "string", "enum": ["clean", "conflicts", "degraded"]},
+                "verified": {"type": "boolean"},
                 "csr_graph_available": {"type": "boolean"},
                 "csr_generation": {"type": ["integer", "null"]},
                 "degraded_reason": {"type": ["string", "null"]},
-                "has_conflicts": {"type": "boolean"},
+                "diagnostic_note": {"type": ["string", "null"]},
+                "has_conflicts": {"type": ["boolean", "null"]},
                 "relation": {"type": ["string", "null"]},
                 "direct_dirty_node_overlap": {"type": "integer"},
                 "caller_callee_linked_nodes": {"type": "integer"},
@@ -3332,8 +3337,8 @@ Candidate list to verify, not a delete list.",
                 "truncated": {"type": "boolean"}
             },
             "required": [
-                "target_a", "target_b", "csr_graph_available", "has_conflicts",
-                "direct_dirty_node_overlap", "caller_callee_linked_nodes",
+                "target_a", "target_b", "status", "verified", "csr_graph_available",
+                "has_conflicts", "direct_dirty_node_overlap", "caller_callee_linked_nodes",
                 "direct_symbols", "caller_callee_links", "diagnostics_truncated", "truncated"
             ],
             "additionalProperties": true

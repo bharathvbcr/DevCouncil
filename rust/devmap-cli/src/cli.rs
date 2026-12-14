@@ -213,6 +213,7 @@ impl Cli {
             Commands::Affected(_) => "affected-tests",
             Commands::Ask(_) => "ask",
             Commands::Skeleton(_) => "skeleton",
+            Commands::SemanticConflicts(_) => "semantic-conflicts",
             _ => "devmap",
         }
     }
@@ -838,6 +839,10 @@ pub(crate) enum Commands {
     #[command(name = "breaking-check")]
     BreakingCheck(commands::breaking_check::Args),
 
+    /// Compare two git branches/revisions or worktrees for semantic conflicts.
+    #[command(name = "semantic-conflicts")]
+    SemanticConflicts(commands::semantic_conflicts::Args),
+
     /// Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes.
     #[command(name = "lean-tcb")]
     LeanTcb(commands::lean_tcb::Args),
@@ -1318,6 +1323,23 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::SemanticConflicts(commands::semantic_conflicts::Args {
+            target_a,
+            target_b,
+            limit,
+            ..
+        }) => {
+            if target_a.trim().is_empty() || target_b.trim().is_empty() {
+                return Err("semantic-conflicts requires non-empty target_a and target_b".to_string());
+            }
+            if *limit == 0 || *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
+                return Err(format!(
+                    "--limit must be between 1 and {}, got {limit}",
+                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1383,6 +1405,7 @@ impl Commands {
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
+            Commands::SemanticConflicts(_) => "semantic_conflicts",
             _ => return None,
         })
     }
@@ -1521,6 +1544,11 @@ mod tests {
             ),
             (&["devmap", "access", "foo"], "access", "devmap_access"),
             (&["devmap", "writers", "foo"], "writers", "devmap_writers"),
+            (
+                &["devmap", "semantic-conflicts", "branch-a", "branch-b"],
+                "semantic_conflicts",
+                "devmap_semantic_conflicts",
+            ),
         ];
 
         for (argv, expected_tag, expected_tool) in query_invocations {

@@ -239,7 +239,7 @@
     {
       "name": "devmap_semantic_conflicts",
       "ipc_cmd": "semantic_conflicts",
-      "cli": "devmap mcp --tools all",
+      "cli": "devmap semantic-conflicts",
       "profiles": ["all"],
       "key_params": ["target_a", "target_b", "base_ref", "limit"]
     }

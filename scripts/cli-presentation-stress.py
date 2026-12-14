@@ -243,6 +243,7 @@ def main():
             ["ask", "where is needle defined"], ["skeleton", "example.py"],
             ["ask-evidence", "where is needle defined"],
             ["suspects", "needle", "--since", "HEAD"], ["blast", "--since", "HEAD"],
+            ["semantic-conflicts", "HEAD", "HEAD"],
             ["literals", "needle"], ["doc-drift"], ["arch-check"], ["version"], ["logs"],
             # Offline forms only: `cache push`/`pull` need a relay and a token.
             ["cache", "status"],
