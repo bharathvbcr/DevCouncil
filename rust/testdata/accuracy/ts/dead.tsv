@@ -74,4 +74,5 @@ exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderA	probe class nothing
 exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderA.go	probe method nothing calls
 exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderB	probe class nothing references
 exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderB.go	probe method nothing calls
-exported_unreferenced	apps/web/src/v/fieldleak.ts::FlOther.run	only caller is the dead probe FlHolderB.go
+live	apps/web/src/v/fieldleak.ts::FlOther.run	called by FlHolderB.go via constructor this.x = new FlOther()
+exported_unreferenced	apps/web/src/legacy/jsservice.js::runJsPipeline	JS fixture entry point nothing references

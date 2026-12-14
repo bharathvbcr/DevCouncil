@@ -1,6 +1,6 @@
 {
   "contract": "devmap-stdio/v1",
-  "about": "What `devmap --json` writes on stdout for the commands DevCouncil's Go host (backend/go_orchestrator/dc/devmap) drives. Each entry names the fields a consumer may rely on and their JSON types; a producer may add fields, never remove or retype these. A command that fails without producing a report writes the `error_envelope` instead, which has no `check_ok`: a consumer tells the two apart by that field and must never decode an envelope as a report. Replayed against the live binary by TestTheLiveStdioContractReplay (dc/devmap/stdio_contract_test.go), which CI runs with devmap built from this tree. Stdout carries the data; stderr is prose and is not part of the contract.",
+  "about": "What `devmap --json` writes on stdout for the 27 invoked subcommands and modes across DevCouncil, Manvi, and GitPulse. Each entry names the fields a consumer may rely on and their JSON types; a producer may add fields, never remove or retype these. A command that fails without producing a report writes the `error_envelope` instead, which has no `check_ok`: a consumer tells the two apart by that field and must never decode an envelope as a report. Replayed against the live binary by TestTheLiveStdioContractReplay (dc/devmap/stdio_contract_test.go), which CI runs with devmap built from this tree. Stdout carries the data; stderr is prose and is not part of the contract.",
   "documents": {
     "integrate_report": {
       "command": "devmap --json integrate HOST --project-root ROOT [--check|--dry-run] [--servers-stdin]",
@@ -13,15 +13,195 @@
       "required": {"host": "string", "removed": "array", "notes": "array", "dry_run": "boolean", "check": "boolean", "check_ok": "boolean"},
       "exit": "0 unless a document is refused; under --check non-zero while a server is still registered"
     },
+    "skills_report": {
+      "command": "devmap --json skills install --project-root ROOT --library-stdin [--destination DIR...] [--check|--dry-run]",
+      "stdin": "{\"skills\":[{\"name\",\"content\"}]}",
+      "required": {"written": "array", "differing": "array", "receipt": "string", "dry_run": "boolean", "check": "boolean", "check_ok": "boolean"},
+      "exit": "0 when applied or current; non-zero under --check when check_ok is false, the report still printed first"
+    },
+    "agents_report": {
+      "command": "devmap --json agents install --project-root ROOT --agents-stdin [--check|--dry-run]",
+      "stdin": "{\"agents\":[{\"name\",\"content\"}],\"rules\":[{\"name\",\"content\"}]}",
+      "required": {"written": "array", "differing": "array", "managed": "array", "receipt": "string", "dry_run": "boolean", "check": "boolean", "check_ok": "boolean"},
+      "exit": "0 when applied or current; non-zero under --check when check_ok is false, the report still printed first"
+    },
     "build_result": {
       "command": "devmap --json build .",
       "required": {"generation_id": "number", "files_indexed": "number", "symbols": "number", "edges": "number", "discovery_refused_files": "number", "discovery_refusals": "object", "over_limit_files": "array"},
-      "nested": {"discovery_refusals": {"total": "number", "shown": "number", "items": "array"}}
+      "nested": {"discovery_refusals": {"total": "number", "shown": "number", "items": "array"}},
+      "exit": "0 on completed build; non-zero with error_envelope on failure"
+    },
+    "build_unchanged_result": {
+      "command": "devmap --json build . (when no source files changed since the last generation)",
+      "required": {"unchanged": "boolean", "files": "number", "generation": "number", "discovery_refused_files": "number", "discovery_refusals": "object", "over_limit_files": "array", "resolution_budget": "array", "timings": "object"},
+      "nested": {"discovery_refusals": {"total": "number", "shown": "number", "items": "array"}},
+      "exit": "0 when unchanged"
+    },
+    "build_manifest_result": {
+      "command": "devmap --json build --manifest .",
+      "required": {"discovery_refused_files": "number", "discovery_refusals": "object", "over_limit_files": "array", "manifest": "object"},
+      "nested": {
+        "discovery_refusals": {"total": "number", "shown": "number", "items": "array"},
+        "manifest": {"generation_id": "number", "output": "string", "graph_output": "string"}
+      },
+      "exit": "0 when build and manifest generation succeed"
+    },
+    "manifest_result": {
+      "command": "devmap --json manifest . --output MAP --graph-output GRAPH",
+      "required": {"generation_id": "number", "output": "string", "graph_output": "string", "artifacts_unchanged": "boolean", "guides": "array"},
+      "exit": "0 when artifacts are written or verified current"
+    },
+    "status_result": {
+      "command": "devmap --root ROOT --json status",
+      "required": {"host_contract_version": "number", "schema_version": "number", "expected_schema_version": "number", "schema_relation": "string", "reader_ready": "boolean", "query_ready": "boolean", "generation_id": "number", "node_count": "number", "edge_count": "number", "is_fresh": "boolean", "rebuild_required": "boolean"},
+      "exit": "0 on status report"
+    },
+    "paths_result": {
+      "command": "devmap --root ROOT --json paths",
+      "required": {"root": "string", "state_dir": "string", "db_path": "string", "repo_map": "string", "code_graph": "string", "workspace": "string", "version": "string", "store_exists": "boolean", "state_dir_exists": "boolean"},
+      "exit": "0 on path resolution"
+    },
+    "doctor_result": {
+      "command": "devmap --root ROOT --json doctor",
+      "required": {"version": "string", "schema_version": "number", "expected_schema_version": "number", "code_graph_schema_version": "number", "store_path": "string", "linked_grammar_count": "number", "binaries": "array", "git": "object", "mcp_registrations": "object"},
+      "exit": "0 on diagnostic report"
+    },
+    "seed_sync_delta_result": {
+      "command": "devmap --root WORKTREE --json seed --sync-delta",
+      "required": {"synced_files": "number", "deleted_files": "number", "cleaned_files": "number"},
+      "exit": "0 when stacked delta synced; non-zero with error_envelope when no stack lease exists"
+    },
+    "search_result": {
+      "command": "devmap --root ROOT --json search [--budget N] -- QUERY",
+      "required": {"items": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "resolution": "string", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on query result"
+    },
+    "dead_result": {
+      "command": "devmap --root ROOT --json dead [--budget N]",
+      "required": {"items": "array", "dead_clusters": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "resolution": "string", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on query result"
+    },
+    "deps_result": {
+      "command": "devmap --root ROOT --json deps [--budget N] -- TARGET",
+      "required": {"items": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "resolution": "string", "rungs": "object", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on query result"
+    },
+    "neighbors_result": {
+      "command": "devmap --root ROOT --json neighbors [--budget N] [--depth D] -- TARGET...",
+      "required": {"neighbors": "array", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on query result"
+    },
+    "explore_result": {
+      "command": "devmap --root ROOT --json explore [--budget N] [--depth D] [--min-confidence F] -- QUERY",
+      "required": {"definitions": "object", "blast_radius": "object", "repository": "object"},
+      "nested": {
+        "definitions": {"items": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number"},
+        "blast_radius": {"layers": "object"},
+        "repository": {"root": "string", "store": "string"}
+      },
+      "exit": "0 on query result"
+    },
+    "impact_result": {
+      "command": "devmap --root ROOT --json impact [--budget N] [--depth D] [--min-rung RUNG] -- TARGET",
+      "required": {"items": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "resolution": "string", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on query result"
+    },
+    "trace_result": {
+      "command": "devmap --root ROOT --json trace [--budget N] [--depth D] [--min-rung RUNG] -- FROM TO",
+      "required": {"items": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "resolution": "string", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on query result"
+    },
+    "affected_result": {
+      "command": "devmap --root ROOT --json affected [--budget N] [--depth D] [--min-confidence F] -- TARGET...",
+      "required": {"targets": "array", "tests": "object", "blast_radius": "object", "repository": "object"},
+      "nested": {
+        "tests": {"items": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number"},
+        "blast_radius": {"layers": "object"},
+        "repository": {"root": "string", "store": "string"}
+      },
+      "exit": "0 on query result"
+    },
+    "ask_evidence_result": {
+      "command": "devmap --root ROOT --json ask --evidence [--budget N] [--min-confidence F] -- QUESTION",
+      "required": {"files": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "resolution": "string", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on query result"
+    },
+    "blast_result": {
+      "command": "devmap --root ROOT --json blast (--since REV | --at REV) [--depth D]",
+      "required": {"change": "string", "complete": "boolean", "changed_files": "array", "seeds": "array", "impacted": "array", "tests": "array", "unattributed": "array", "unavailable": "array", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on blast report"
+    },
+    "suspects_result": {
+      "command": "devmap --root ROOT --json suspects --since REV [--depth D] SYMPTOM",
+      "required": {"symptom": "string", "suspects": "array", "unavailable": "array", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on suspects report"
+    },
+    "skeleton_result": {
+      "command": "devmap --root ROOT --json skeleton [--budget N] FILE",
+      "required": {"file": "string", "presence": "string", "items": "array", "shown": "number", "total": "number", "truncated": "boolean", "resolution": "string", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on skeleton report"
+    },
+    "literals_result": {
+      "command": "devmap --root ROOT --json literals [--exact] [--budget N] -- QUERY",
+      "required": {"query": "string", "exact": "boolean", "items": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on literals report"
+    },
+    "doc_drift_result": {
+      "command": "devmap --root ROOT --json doc-drift [--budget N] [PATH...]",
+      "required": {"available": "boolean", "docs_scanned": "number", "docs_total": "number", "references": "number", "findings": "array", "checked": "object", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on doc-drift report"
+    },
+    "routes_result": {
+      "command": "devmap --root ROOT --json routes [--filter PATTERN]",
+      "required": {"count": "number", "routes": "array", "capabilities": "object", "scan": "object", "repository": "object"},
+      "nested": {
+        "scan": {"complete": "boolean", "cancelled": "boolean", "files_attempted": "number", "files_read": "number"},
+        "repository": {"root": "string", "store": "string"}
+      },
+      "exit": "0 on routes report"
+    },
+    "api_impact_result": {
+      "command": "devmap --root ROOT --json api-impact ROUTE",
+      "required": {"route": "string", "found": "boolean", "risk": "string", "consumers": "array", "shape_mismatches": "array", "scan": "object", "repository": "object"},
+      "nested": {
+        "scan": {"complete": "boolean", "cancelled": "boolean"},
+        "repository": {"root": "string", "store": "string"}
+      },
+      "exit": "0 on api-impact report"
+    },
+    "cypher_result": {
+      "command": "devmap --root ROOT --json cypher [--limit N] QUERY",
+      "required": {"ok": "boolean", "rows": "array", "relationships": "array", "shown": "number", "total": "number", "truncated": "boolean", "limit_applied": "number", "limit_capped": "boolean", "limit_requested": "number", "repository": "object"},
+      "nested": {"repository": {"root": "string", "store": "string"}},
+      "exit": "0 on supported query"
+    },
+    "preview_result": {
+      "command": "devmap --root ROOT --json preview --file FILE --content - [--budget N] [--min-confidence F]",
+      "stdin": "candidate file UTF-8 source text when --content -",
+      "required": {"file_path": "string", "file_is_indexed": "boolean", "parse_status": "string", "delta_available": "boolean", "compared_against": "string", "ambiguous_callers": "number", "bodies_not_compared": "number", "symbols": "array", "broken_callers": "object", "repository": "object"},
+      "nested": {
+        "broken_callers": {"items": "array", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "tokens_used": "number"},
+        "repository": {"root": "string", "store": "string"}
+      },
+      "exit": "0 on preview report"
     },
     "error_envelope": {
       "command": "any devmap --json command that fails before producing a report",
       "required": {"error": "string"},
-      "absent": ["check_ok"]
+      "absent": ["check_ok"],
+      "exit": "non-zero"
     }
   }
 }

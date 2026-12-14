@@ -59,6 +59,8 @@ mod budget_pathological_through_retry;
 #[cfg(feature = "parse")]
 mod budget_retry;
 #[cfg(feature = "parse")]
+mod buildfiles_extraction;
+#[cfg(feature = "parse")]
 mod c_family;
 mod cache_tag_security;
 #[cfg(feature = "parse")]
@@ -147,6 +149,8 @@ mod one_ignore_owner;
 mod parse_repair_regressions;
 mod path_policy_and_excludes;
 #[cfg(feature = "parse")]
+mod php_namespace_extract;
+#[cfg(feature = "parse")]
 mod powershell_stays_pattern_recovered;
 #[cfg(feature = "parse")]
 mod python_attack3_fixes;
@@ -166,6 +170,8 @@ mod reliability_source_reads;
 mod retry_phase_deadline_is_a_hard_bound;
 #[cfg(feature = "parse")]
 mod rust_method_impls;
+#[cfg(feature = "parse")]
+mod rust_path_qualifiers;
 #[cfg(feature = "parse")]
 mod rust_prelude_facts;
 #[cfg(feature = "parse")]
