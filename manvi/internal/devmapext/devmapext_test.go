@@ -396,7 +396,12 @@ func TestSupportsSubcommandProbeCacheReuseAndInvalidation(t *testing.T) {
 		if _, err := Run(context.Background(), c, Query{Kind: QueryWriters, Query: "pkg/a.go::Counter"}); err != nil {
 			t.Fatalf("Run(writers) failed: %v", err)
 		}
-		raw, err := os.ReadFile(helpCount)
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatalf("open temp root: %v", err)
+		}
+		defer func() { _ = root.Close() }()
+		raw, err := root.ReadFile("help-count")
 		if err != nil {
 			t.Fatalf("read help-count: %v", err)
 		}
@@ -520,7 +525,12 @@ func TestRunFiltersUnadvertisedFlagsAndRetriesClapMismatch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run(writers) failed: %v", err)
 		}
-		raw, err := os.ReadFile(argsLog)
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatalf("open temp root: %v", err)
+		}
+		defer func() { _ = root.Close() }()
+		raw, err := root.ReadFile("args.log")
 		if err != nil {
 			t.Fatalf("read args log: %v", err)
 		}
@@ -568,7 +578,12 @@ func TestRunFiltersUnadvertisedFlagsAndRetriesClapMismatch(t *testing.T) {
 		if string(res.Data) != `{"items":[],"total":0}` {
 			t.Fatalf("unexpected payload: %s", res.Data)
 		}
-		raw, err := os.ReadFile(attemptsLog)
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatalf("open temp root: %v", err)
+		}
+		defer func() { _ = root.Close() }()
+		raw, err := root.ReadFile("attempts.log")
 		if err != nil {
 			t.Fatalf("read attempts log: %v", err)
 		}
