@@ -12,6 +12,7 @@ pub(crate) struct Args {
     /// Explicitly upgrade the store schema after coordinating all readers and writers.
     #[arg(long, conflicts_with_all = ["fts", "pending", "page_size"])]
     pub(crate) schema: bool,
+    /// Rebuild the FTS5 full-text search index.
     #[arg(long)]
     pub(crate) fts: bool,
     /// Drop pending-queue rows that no drain can ever process: quarantined
@@ -68,7 +69,22 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let store = if fts_only_current_schema {
         // Keep `devmap.sqlite` strictly read-only when repairing only the FTS
         // sidecar on a current-schema store so `devmap.sqlite` is never touched.
-        Store::open_read_only(&db)?
+        // Fall back to a writable open tolerating full-text damage only if the
+        // primary DB's in-store `ask_fts` index itself is damaged.
+        match Store::open_read_only(&db) {
+            Ok(store) => store,
+            Err(_) => Store::open_tolerating_full_text_damage(&db).with_context(|| {
+                "FTS repair could not open the store. If this says the database disk image is \
+                 malformed, canonical tables outside the full-text index are damaged: move or \
+                 delete the store and run `devmap build` to rebuild it from source"
+            })?,
+        }
+    } else if *fts {
+        Store::open_tolerating_full_text_damage(&db).with_context(|| {
+            "FTS repair could not open the store. If this says the database disk image is \
+             malformed, canonical tables outside the full-text index are damaged: move or \
+             delete the store and run `devmap build` to rebuild it from source"
+        })?
     } else {
         Store::open(&db)?
     };

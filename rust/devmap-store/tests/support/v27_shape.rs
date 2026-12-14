@@ -13,10 +13,10 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v31 moved `nodes_fts` out of `devmap.sqlite` into `devmap.fts.sqlite`.
-/// Reducing v31 back to v30 recreates `nodes_fts` inside `devmap.sqlite` and
-/// repopulates it from `payload_nodes` so older migration rungs see the v30 shape.
-pub const REDUCE_V31_TO_V30: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+/// v40 moved `nodes_fts` out of `devmap.sqlite` into `devmap.fts.sqlite`.
+/// Reducing v40 back to v39 recreates `nodes_fts` inside `devmap.sqlite` and
+/// repopulates it from `payload_nodes` so older migration rungs see the v39 shape.
+pub const REDUCE_V40_TO_V39: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
          name, qualified_name, path, tokenize='unicode61'
      );
      INSERT INTO nodes_fts (rowid, name, qualified_name, path)
@@ -24,6 +24,28 @@ pub const REDUCE_V31_TO_V30: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_ft
        FROM payload_nodes n
        JOIN file_payloads fp ON fp.payload_id = n.payload_id
        JOIN paths p ON p.id = fp.file_id;";
+
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
+
+/// v34's `payload_routes` table.
+#[allow(dead_code)]
+pub const REDUCE_V34_TO_V33: &str = "DROP TABLE IF EXISTS payload_routes;";
+
+/// v33's two generation-keyed precomputed tables and partial indexes.
+#[allow(dead_code)]
+pub const REDUCE_V33_TO_V32: &str = "DROP INDEX IF EXISTS idx_file_payloads_unconverted;
+     DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
+     DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
+     DROP TABLE IF EXISTS generation_edge_snapshots;
+     DROP TABLE IF EXISTS generation_status_summary;";
+
+/// v32's `ask_fts` virtual table.
+#[allow(dead_code)]
+pub const REDUCE_V32_TO_V31: &str = "DROP TABLE IF EXISTS ask_fts;";
 
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";

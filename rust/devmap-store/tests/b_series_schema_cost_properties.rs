@@ -40,15 +40,28 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 }
 
 /// Tables `Store::prune_generations_except_latest` deletes from by
-/// `generation_id`, in the order it deletes them. Since v28 these are the two
-/// relations that are still per-generation; nodes, literals, full-text rows,
-/// membership and digests are keyed by payload or by range.
-const PRUNED_PER_GENERATION: [&str; 2] = ["generation_coverage_gaps", "generation_dead_symbols"];
+/// `generation_id`, in the order it deletes them. Since v28 the coverage gaps
+/// and dead symbols are the relations that are still per-generation; nodes,
+/// literals, full-text rows, membership and digests are keyed by payload or by
+/// range. v33 added two more, each keyed by `generation_id` as its primary key:
+/// the persisted edge snapshot and the status summary. v36 (#295) added the four
+/// normalized architecture tables, each with `generation_id` leading its
+/// primary key.
+const PRUNED_PER_GENERATION: [&str; 8] = [
+    "generation_coverage_gaps",
+    "generation_dead_symbols",
+    "generation_edge_snapshots",
+    "generation_status_summary",
+    "generation_layers",
+    "generation_subsystems",
+    "generation_file_subsystems",
+    "generation_subsystem_edges",
+];
 
-/// What a generation *reads*, through the compatibility views and the two
+/// What a generation *reads*, through the compatibility views and the
 /// per-generation tables: the rows a prune must leave whole for a retained
 /// generation and take from a pruned one.
-const READ_BY_GENERATION: [&str; 7] = [
+const READ_BY_GENERATION: [&str; 9] = [
     "nodes_fts_map",
     "generation_nodes",
     "generation_file_rows",
@@ -56,6 +69,8 @@ const READ_BY_GENERATION: [&str; 7] = [
     "generation_file_digests",
     "generation_dead_symbols",
     "generation_literals",
+    "generation_edge_snapshots",
+    "generation_status_summary",
 ];
 
 /// The statements that retire one payload with the rows derived from it, each of
@@ -229,6 +244,10 @@ fn b6_prune_removes_exactly_the_generations_outside_the_window() {
             assert!(
                 counts[1] > 0 && counts[0] > 0,
                 "fixture precondition: generation {generation} has nodes and FTS members, got {counts:?}"
+            );
+            assert!(
+                counts[7] == 1 && counts[8] == 1,
+                "fixture precondition: generation {generation} has one edge snapshot and one status summary, got {counts:?}"
             );
         }
         let oldest_kept = generations[removed];

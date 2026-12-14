@@ -684,8 +684,24 @@ impl Store {
             return Ok(None);
         }
 
-        // First verify the sidecar exists, is readable, has valid metadata
-        // matching `(store_epoch, latest_gen)`, and passes SQLite `quick_check`.
+        // Probe one symbol of the generation from `payload_nodes` in the primary
+        // store first: if the primary store itself is corrupt, refuse immediately
+        // instead of attributing the fault solely to the FTS sidecar.
+        let probe: Option<String> = snapshot
+            .query_row(
+                "SELECT n.name
+                   FROM generations g
+                   JOIN file_rows r
+                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE g.id = ?1
+                  ORDER BY n.payload_id, n.ord_in_file LIMIT 1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        // Check sidecar B-tree integrity before querying FTS5 virtual tables.
         let quick_check = self.with_fts_read(snapshot, |fts_conn, label| {
             let mut stmt = fts_conn.prepare("PRAGMA quick_check")?;
             let results: Vec<String> = stmt
@@ -712,20 +728,6 @@ impl Store {
         // Probe one symbol of the generation through MATCH to catch FTS5
         // internal segment/structure corruption (which passes B-tree quick_check
         // because the corrupted blob is stored inside a valid B-tree cell).
-        let probe: Option<String> = snapshot
-            .query_row(
-                "SELECT n.name
-                   FROM generations g
-                   JOIN file_rows r
-                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                   JOIN payload_nodes n ON n.payload_id = r.payload_id
-                  WHERE g.id = ?1
-                  ORDER BY n.payload_id, n.ord_in_file LIMIT 1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?;
-
         let gen_payloads: HashMap<i64, usize> = {
             let mut stmt = snapshot.prepare_cached(
                 "SELECT r.payload_id, COUNT(*)

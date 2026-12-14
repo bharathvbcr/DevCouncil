@@ -1,103 +1,313 @@
+//go:build unix
+
 package main
 
 import (
-	"context"
+	"bytes"
+	json "encoding/json/v2"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
+	"time"
 )
 
-func buildTestDevmapBinary(t *testing.T) string {
+func writeExecutableScript(t *testing.T, dir, name, body string) string {
 	t.Helper()
-	return testsupport.Devmap(t)
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
-func seedDevmapRepo(t *testing.T, devmapBin string) (root, dbPath, ftsPath string) {
+func captureStdout(t *testing.T, fn func() int) (int, string) {
 	t.Helper()
-	root = t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "lib.rs"), []byte("pub fn alpha_symbol() -> i32 { 42 }\n"), 0o644); err != nil {
-		t.Fatalf("write lib.rs: %v", err)
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-	cmd := exec.Command(devmapBin, "--root", root, "build", ".")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("devmap build failed: %v\n%s", err, out)
-	}
-	dbPath = filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite")
-	ftsPath = filepath.Join(root, ".devmap", "codeintel", "devmap.fts.sqlite")
-	if _, err := os.Stat(dbPath); err != nil {
-		t.Fatalf("expected devmap.sqlite at %s: %v", dbPath, err)
-	}
-	if _, err := os.Stat(ftsPath); err != nil {
-		t.Fatalf("expected devmap.fts.sqlite at %s: %v", ftsPath, err)
-	}
-	return root, dbPath, ftsPath
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		done <- buf.String()
+	}()
+	code := fn()
+	_ = w.Close()
+	os.Stdout = orig
+	out := <-done
+	_ = r.Close()
+	return code, out
 }
 
-func TestInspectDevmapStore_HealthyAndDamagedSidecarReadOnly(t *testing.T) {
-	devmapBin := buildTestDevmapBinary(t)
-	t.Setenv("DEVMAP_BIN", devmapBin)
+func TestDoctorSurfacesHostConfigWarningsInJSONAndText(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	argsFile := filepath.Join(binDir, "seen-args.txt")
 
-	// 1. Healthy store + sidecar -> zero problems.
-	root, dbPath, ftsPath := seedDevmapRepo(t, devmapBin)
-	report := doctorReport{OK: true, Root: root}
-	inspectDevmapStore(context.Background(), root, &report)
-	if !report.OK || len(report.Problems) != 0 || report.SearchIndexDamaged {
-		t.Fatalf("expected healthy devmap store, got ok=%v damaged=%v problems=%v",
-			report.OK, report.SearchIndexDamaged, report.Problems)
+	fakeDevmap := writeExecutableScript(t, binDir, "devmap", `#!/bin/sh
+printf '%s\n' "$@" > "`+argsFile+`"
+cat <<'EOF'
+{
+  "missing_binary_warning": "host MCP config names a devmap path that is not a file: /missing/devmap",
+  "binary_skew_warning": "multiple devmap binaries on PATH/host configs",
+  "host_command_defect_warning": "warp-mcp.json: \"./devmap\" is relative",
+  "duplicate_mcp_registration_warning": "warp loads duplicate devmap"
+}
+EOF
+`)
+	t.Setenv("DEVMAP_BIN", fakeDevmap)
+
+	// JSON output
+	_, jsonOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--project-root", root, "--json"})
+	})
+
+	var rep doctorReport
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("doctor --json output is not valid JSON (%v):\n%s", err, jsonOut)
+	}
+	if rep.HostConfig == nil {
+		t.Fatalf("expected host_config in JSON output:\n%s", jsonOut)
+	}
+	if !strings.Contains(rep.HostConfig.MissingBinaryWarning, "/missing/devmap") {
+		t.Errorf("missing_binary_warning = %q", rep.HostConfig.MissingBinaryWarning)
+	}
+	if !strings.Contains(rep.HostConfig.BinarySkewWarning, "multiple devmap binaries") {
+		t.Errorf("binary_skew_warning = %q", rep.HostConfig.BinarySkewWarning)
+	}
+	if !strings.Contains(rep.HostConfig.HostCommandDefectWarning, "warp-mcp.json") {
+		t.Errorf("host_command_defect_warning = %q", rep.HostConfig.HostCommandDefectWarning)
+	}
+	if !strings.Contains(rep.HostConfig.DuplicateMCPRegistrationWarning, "warp loads duplicate") {
+		t.Errorf("duplicate_mcp_registration_warning = %q", rep.HostConfig.DuplicateMCPRegistrationWarning)
+	}
+	if len(rep.HostWarnings) != 4 {
+		t.Errorf("len(host_warnings) = %d, want 4: %v", len(rep.HostWarnings), rep.HostWarnings)
 	}
 
-	// 2. Corrupt devmap.fts.sqlite -> SearchIndexDamaged=true, Problem names repair --fts, OK=false, devmap.sqlite untouched.
-	dbBefore, err := os.ReadFile(dbPath)
+	// Verify devmap was invoked with `--root <root> doctor --json`.
+	seenBytes, err := os.ReadFile(argsFile)
 	if err != nil {
-		t.Fatalf("read devmap.sqlite before: %v", err)
+		t.Fatalf("read seen args: %v", err)
 	}
-	if err := os.WriteFile(ftsPath, []byte("not-a-valid-sqlite-database"), 0o644); err != nil {
-		t.Fatalf("corrupt fts sidecar: %v", err)
-	}
-	corruptReport := doctorReport{OK: true, Root: root}
-	inspectDevmapStore(context.Background(), root, &corruptReport)
-	if corruptReport.OK || !corruptReport.SearchIndexDamaged || len(corruptReport.Problems) == 0 {
-		t.Fatalf("expected corrupt FTS sidecar to fail doctor, got ok=%v damaged=%v problems=%v",
-			corruptReport.OK, corruptReport.SearchIndexDamaged, corruptReport.Problems)
-	}
-	joined := strings.Join(corruptReport.Problems, "\n")
-	if !strings.Contains(joined, "devmap repair --fts") {
-		t.Fatalf("expected problem to name `devmap repair --fts`, got: %s", joined)
-	}
-	dbAfter, err := os.ReadFile(dbPath)
-	if err != nil {
-		t.Fatalf("read devmap.sqlite after: %v", err)
-	}
-	if string(dbBefore) != string(dbAfter) {
-		t.Fatalf("devcouncil doctor modified devmap.sqlite")
+	wantArgs := strings.Join([]string{"--root", root, "doctor", "--json"}, "\n") + "\n"
+	if string(seenBytes) != wantArgs {
+		t.Errorf("devmap args =\n%s\nwant:\n%s", string(seenBytes), wantArgs)
 	}
 
-	// 3. Missing devmap.fts.sqlite -> reported as damaged, AND doctor must NOT recreate it.
-	if err := os.Remove(ftsPath); err != nil {
-		t.Fatalf("remove fts sidecar: %v", err)
+	// Text output
+	_, textOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--project-root", root})
+	})
+	for _, want := range []string{
+		"host warning: missing binary:",
+		"host warning: binary skew:",
+		"host warning: host command defect:",
+		"host warning: duplicate MCP registration:",
+	} {
+		if !strings.Contains(textOut, want) {
+			t.Errorf("text output missing %q:\n%s", want, textOut)
+		}
 	}
-	missingReport := doctorReport{OK: true, Root: root}
-	inspectDevmapStore(context.Background(), root, &missingReport)
-	if missingReport.OK || !missingReport.SearchIndexDamaged || len(missingReport.Problems) == 0 {
-		t.Fatalf("expected missing FTS sidecar to fail doctor, got ok=%v damaged=%v problems=%v",
-			missingReport.OK, missingReport.SearchIndexDamaged, missingReport.Problems)
-	}
-	if _, err := os.Stat(ftsPath); !os.IsNotExist(err) {
-		t.Fatalf("devcouncil doctor must stay strictly read-only and never recreate %s", ftsPath)
+}
+
+func TestDoctorReportsMissingDevmapAsClearProblem(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DEVMAP_BIN", filepath.Join(t.TempDir(), "no-such-devmap"))
+
+	code, jsonOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--project-root", root, "--json"})
+	})
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
 	}
 
-	// 4. Repo with no devmap store -> no problem, no files created.
-	emptyRoot := t.TempDir()
-	emptyReport := doctorReport{OK: true, Root: emptyRoot}
-	inspectDevmapStore(context.Background(), emptyRoot, &emptyReport)
-	if !emptyReport.OK || len(emptyReport.Problems) != 0 {
-		t.Fatalf("expected no problems for repo without devmap store, got %+v", emptyReport)
+	var rep doctorReport
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("invalid JSON (%v):\n%s", err, jsonOut)
 	}
-	if _, err := os.Stat(filepath.Join(emptyRoot, ".devmap")); !os.IsNotExist(err) {
-		t.Fatalf("devcouncil doctor must not create .devmap in unindexed repo")
+	if rep.OK {
+		t.Fatalf("expected ok=false when devmap is missing: %+v", rep)
+	}
+	var found bool
+	for _, p := range rep.Problems {
+		if strings.Contains(p, "host config:") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("expected clear host config problem in problems, got: %v", rep.Problems)
+	}
+}
+
+func TestInspectHostConfigBoundsSlowDevmapWithTimeout(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	slowDevmap := writeExecutableScript(t, binDir, "devmap", "#!/bin/sh\nexec /bin/sleep 10\n")
+	t.Setenv("DEVMAP_BIN", slowDevmap)
+
+	start := time.Now()
+	_, _, err := inspectHostConfig(t.Context(), root, 250*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error from slow devmap")
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("error = %q, want mention of timed out", err.Error())
+	}
+	if elapsed > 4*time.Second {
+		t.Errorf("inspectHostConfig took %s; timeout did not bound subprocess", elapsed)
+	}
+}
+
+func TestInspectHostConfigRejectsNullJSON(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	nullDevmap := writeExecutableScript(t, binDir, "devmap", "#!/bin/sh\nprintf 'null\\n'\n")
+	t.Setenv("DEVMAP_BIN", nullDevmap)
+
+	_, _, err := inspectHostConfig(t.Context(), root, 5*time.Second)
+	if err == nil {
+		t.Fatal("expected error when devmap doctor prints JSON null")
+	}
+	if !strings.Contains(err.Error(), "expected object, got null") {
+		t.Errorf("error = %q, want mention of expected object, got null", err.Error())
+	}
+}
+
+func TestInspectHostConfigRejectsOversizedStdout(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	// Emit > 1 MiB of spaces followed by "{}" so the cap triggers cleanly.
+	loudDevmap := writeExecutableScript(t, binDir, "devmap", "#!/bin/sh\nhead -c 1100000 /dev/zero | tr '\\0' ' '\nprintf '{}'\n")
+	t.Setenv("DEVMAP_BIN", loudDevmap)
+
+	_, _, err := inspectHostConfig(t.Context(), root, 5*time.Second)
+	if err == nil {
+		t.Fatal("expected error when devmap doctor exceeds stdout cap")
+	}
+	if !strings.Contains(err.Error(), "exceeded") {
+		t.Errorf("error = %q, want mention of exceeded", err.Error())
+	}
+}
+
+func TestDoctorSanitizesTerminalControlsInTextOutput(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	escDevmap := writeExecutableScript(t, binDir, "devmap", `#!/bin/sh
+cat <<'EOF'
+{
+  "missing_binary_warning": "bad path: \u001b[31mSPOOF\u001b[0m\nspoofed-line"
+}
+EOF
+`)
+	t.Setenv("DEVMAP_BIN", escDevmap)
+
+	_, textOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--project-root", root})
+	})
+	if strings.Contains(textOut, "\x1b") {
+		t.Errorf("text output contains raw ESC control byte:\n%q", textOut)
+	}
+	if !strings.Contains(textOut, `\x1b[31mSPOOF\x1b[0m spoofed-line`) {
+		t.Errorf("text output did not sanitize control characters as expected:\n%q", textOut)
+	}
+}
+
+func writeFakeDevmapDoctor(t *testing.T, dir, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, "fake-devmap")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatalf("write fake devmap: %v", err)
+	}
+	return path
+}
+
+func TestInspectDevmapStoreSkipsWhenAbsent(t *testing.T) {
+	root := t.TempDir()
+	var report doctorReport
+	inspectDevmapStore(t.Context(), root, &report)
+	if report.DevmapDB != "" {
+		t.Fatalf("expected empty DevmapDB when store is absent, got %q", report.DevmapDB)
+	}
+	if len(report.Problems) != 0 {
+		t.Fatalf("expected no problems when devmap store is absent, got %v", report.Problems)
+	}
+	dbPath := filepath.Join(root, ".devcouncil", "codeintel", "devmap.sqlite")
+	if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+		t.Fatalf("doctor must not create devmap.sqlite, stat err = %v", err)
+	}
+}
+
+func TestInspectDevmapStoreReportsHealthyStore(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	dbPath := filepath.Join(root, ".devcouncil", "codeintel", "devmap.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(dbPath, []byte("placeholder"), 0o644); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+	fakeBin := writeFakeDevmapDoctor(t, binDir, `echo '{"search_index_damaged":false,"search_index_warning":null}'`)
+	t.Setenv("DEVMAP_BIN", fakeBin)
+
+	var report doctorReport
+	inspectDevmapStore(t.Context(), root, &report)
+	if report.DevmapDB != dbPath {
+		t.Fatalf("DevmapDB = %q, want %q", report.DevmapDB, dbPath)
+	}
+	if report.DevmapSearchIndexDamaged {
+		t.Fatalf("expected DevmapSearchIndexDamaged=false")
+	}
+	if len(report.Problems) != 0 {
+		t.Fatalf("expected no problems for healthy devmap store, got %v", report.Problems)
+	}
+}
+
+func TestDoctorReportsCorruptDevmapFtsAndExitsOne(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	dbPath := filepath.Join(root, ".devcouncil", "codeintel", "devmap.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(dbPath, []byte("corrupt-fts"), 0o644); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+	fakeBin := writeFakeDevmapDoctor(
+		t,
+		binDir,
+		`echo '{"search_index_damaged":true,"search_index_warning":"the full-text index (nodes_fts) could not be read; rebuild the full-text index with devmap repair --fts"}'`,
+	)
+	t.Setenv("DEVMAP_BIN", fakeBin)
+
+	report := inspectStore(root, false)
+	if report.OK {
+		t.Fatalf("expected report.OK=false on corrupt devmap FTS5 index")
+	}
+	if !report.DevmapSearchIndexDamaged {
+		t.Fatalf("expected DevmapSearchIndexDamaged=true")
+	}
+	found := false
+	for _, p := range report.Problems {
+		if strings.Contains(p, "devmap search index") && strings.Contains(p, "devmap repair --fts") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected FTS5 corruption problem in Problems, got %v", report.Problems)
+	}
+
+	code := runDoctor([]string{"--json", "--project-root", root})
+	if code != 1 {
+		t.Fatalf("runDoctor exit code = %d, want 1", code)
 	}
 }

@@ -1186,14 +1186,26 @@ fn stacked_cli_read_commands_merge_delta_without_writing_a_single_byte_and_refus
     json_of(&fx.devmap(&lane, &["--json", "deps", "--", "src/a.py"]));
 
     let after = state_snapshot(&state);
+    // Query telemetry (`sessions/live.jsonl`, `sessions/queried/`,
+    // `sessions/unattributed.last`) is recorded beside a stacked lane's
+    // `stack_lease.json` on purpose, as it is beside any store (PR #157). It
+    // is the one write a read verb makes; the store, the delta and the lease
+    // stay byte-for-byte unchanged.
+    let telemetry = Path::new("sessions");
     let changed: Vec<&PathBuf> = before
         .keys()
         .chain(after.keys())
+        .filter(|path| !path.starts_with(telemetry))
         .filter(|path| before.get(*path) != after.get(*path))
         .collect();
     assert!(
         changed.is_empty(),
         "CLI read commands changed a byte or an mtime under the lane's state dir: {changed:?}"
+    );
+    assert!(
+        after.contains_key(&telemetry.join("live.jsonl")),
+        "the stacked lane's reads must be on the session record: {:?}",
+        after.keys().collect::<Vec<_>>()
     );
     assert!(!state.join("delta.sqlite-wal").exists());
     assert!(!state.join("delta.sqlite-shm").exists());
@@ -1227,7 +1239,7 @@ fn a_lane_refuses_the_commands_that_read_the_whole_store_instead_of_answering_fr
     assert!(seed_out.status.success(), "{}", stderr(&seed_out));
 
     for args in [
-        &["--json", "routes"][..],
+        &["--json", "export"][..],
         &["--json", "history"][..],
         &["--json", "snapshots"][..],
     ] {
@@ -1261,8 +1273,24 @@ fn dead_names(dead: &Value) -> Vec<String> {
 #[test]
 fn dead_over_a_lane_never_silently_omits_what_the_delta_made_dead() {
     let fx = Fixture::new();
+    let main = fx.main();
+    // `gamma` runs as b.py's entry, so alpha's only caller is live in the
+    // base. Under iterative dead peeling (#300) an uncalled `gamma` would make
+    // alpha dead before the delta touched anything, and case (a) would prove
+    // nothing about the delta.
+    fs::write(
+        main.join("src/b.py"),
+        "from a import alpha\n\n\ndef gamma():\n    return alpha()\n\n\nif __name__ == \"__main__\":\n    gamma()\n",
+    )
+    .unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-qm", "entry"]);
+    git(
+        &main,
+        &["worktree", "add", "-q", "--detach", "../lane_entry"],
+    );
     fx.build_main();
-    let lane = fx.at("lane");
+    let lane = fx.at("lane_entry");
 
     let base_dead = json_of(&fx.devmap(&fx.main(), &["--json", "dead"]));
     assert!(
@@ -1393,10 +1421,11 @@ fn every_rerouted_cli_command_names_the_edits_a_lane_answer_does_not_cover() {
     );
 }
 
-/// `dead` over a lane lists the base's abandoned cycles from the base's own
-/// scan. A delta that deletes the cycle's file makes that list false, and the
-/// delta cannot be re-scanned here, so the scan is dropped and the answer says
-/// so, naming the delta.
+/// `dead` over a lane must not list a base cycle whose file the delta deleted.
+/// Since #298 a dirty lane recomputes the component scan over the merged
+/// graph (base plus delta) instead of dropping it, so the answer carries a
+/// recomputed cluster list without the deleted cycle, and no
+/// `dead_clusters_incomplete` notice, because nothing was dropped.
 #[test]
 fn dead_over_a_lane_does_not_list_a_cycle_the_delta_deleted() {
     let fx = Fixture::new();
@@ -1429,10 +1458,13 @@ fn dead_over_a_lane_does_not_list_a_cycle_the_delta_deleted() {
         "the deleted cycle is still listed: {dead}"
     );
     assert!(
-        dead["dead_clusters_incomplete"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("delta") && reason.contains("src/cyc.py")),
-        "the answer must say the cluster scan was dropped, naming the delta: {dead}"
+        dead["dead_clusters"].is_array(),
+        "the component scan is recomputed over the merged graph, not dropped: {dead}"
+    );
+    assert!(
+        dead.get("dead_clusters_incomplete")
+            .is_none_or(Value::is_null),
+        "a recomputed scan is complete, so it carries no dropped-scan notice: {dead}"
     );
 }
 
@@ -1990,13 +2022,15 @@ fn build_text(fx: &Fixture, root: &Path) -> String {
     text_of(&out)
 }
 
-/// Edits only `b.py`, whose definitions nothing mentions, so the affected
-/// closure of one edit is that one file. Each revision adds another definition.
+/// Edits only the body of `gamma` in `b.py`, leaving all non-body declarations
+/// and imports unchanged so the affected closure is that one file and the
+/// seeded reuse cache applies.
 fn edit_b(root: &Path, rev: u32) {
-    let b = root.join("src/b.py");
-    let mut text = fs::read_to_string(&b).unwrap();
-    text.push_str(&format!("\n\ndef epsilon_{rev}():\n    return {rev}\n"));
-    fs::write(b, text).unwrap();
+    fs::write(
+        root.join("src/b.py"),
+        format!("from a import alpha\n\n\ndef gamma():\n    return alpha() + {rev}\n"),
+    )
+    .unwrap();
 }
 
 /// The seeded lane and a cold lane carry the same edits (`revs` of `b.py`);
@@ -2069,19 +2103,35 @@ fn a_matching_devmap_seed_copies_a_binding_that_is_still_valid() {
     assert_lane_equals_cold(&fx, &lane, &[1, 2]);
 }
 
-/// A drain after seeding is still refused: the copied binding names the donor's
-/// generation, the drain commits a newer one.
+/// A drain after seeding does not leave the copied binding in charge: the
+/// copied binding names the donor's generation, the drain commits a newer one
+/// and, since the daemon shares the reuse cache (PR #124), rebinds the cache to
+/// the generation it committed. The next edit then reuses what the drain
+/// resolved, and the graph is still a cold build's: `c.py`, unchanged since
+/// the seed, binds the `late` the drain added.
 #[test]
 fn a_drain_after_seeding_unbinds_the_copied_cache() {
+    const USER: &str = "from a import late\n\n\ndef user():\n    return late()\n";
     let fx = Fixture::new();
     add_fillers(&fx);
     let lane = fx.at("lane");
     for root in [fx.main(), lane.clone()] {
-        fs::write(root.join("src/c.py"), "def user():\n    return late()\n").unwrap();
+        fs::write(root.join("src/c.py"), USER).unwrap();
     }
     fx.build_main();
     let out = fx.devmap(&lane, &["--json", "seed"]);
     assert!(out.status.success(), "{}", stderr(&out));
+    let binding = devmap_extract::paths::state_dir(&lane)
+        .join(devmap_resolve::resolver::resolution_reuse_dir_name())
+        .join("generation.json");
+    let bound_generation = |what: &str| -> u64 {
+        let text = fs::read_to_string(&binding)
+            .unwrap_or_else(|error| panic!("{what}: {}: {error}", binding.display()));
+        serde_json::from_str::<Value>(&text).unwrap()["generation_id"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{what}: the binding names no generation: {text}"))
+    };
+    let copied = bound_generation("the seed copies the donor's binding");
 
     let a = lane.join("src/a.py");
     let mut text = fs::read_to_string(&a).unwrap();
@@ -2094,18 +2144,206 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     let daemon = devmap_serve::Daemon::new(lane_store, lane.clone());
     assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
     drop(daemon);
+    let drained: i64 = scalar(&lane, "SELECT MAX(id) FROM generations");
+    let rebound = bound_generation("the drain rebinds the shared cache");
+    assert_ne!(
+        rebound, copied,
+        "the copied binding still names the donor's generation after a drain"
+    );
+    assert_eq!(
+        Some(rebound),
+        u64::try_from(drained).ok(),
+        "the drain binds the cache to the generation it committed"
+    );
 
     edit_b(&lane, 1);
     let next = build_text(&fx, &lane);
     assert!(
-        next.contains("Resolved 23 of 23 files"),
-        "a cache bound to a pre-drain generation resolves every file; output was:\n{next}"
+        next.contains("Resolved 1 of 23 files"),
+        "the edit after a drain reuses the cache the drain bound; output was:\n{next}"
+    );
+    let user_binds_late: i64 = scalar(
+        &lane,
+        "SELECT COUNT(*) FROM edge_rows
+          WHERE valid_to IS NULL
+            AND source_symbol LIKE 'src/c.py%'
+            AND target_symbol LIKE '%::late'",
+    );
+    assert!(
+        user_binds_late > 0,
+        "the unchanged c.py binds the definition the drain added; output was:\n{next}"
     );
     let cold = fx.at("cold");
-    fs::write(cold.join("src/c.py"), "def user():\n    return late()\n").unwrap();
+    fs::write(cold.join("src/c.py"), USER).unwrap();
     fs::write(cold.join("src/a.py"), fs::read_to_string(&a).unwrap()).unwrap();
     edit_b(&cold, 1);
     let out = fx.devmap(&cold, &["build", "--manifest"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(graph(&lane), graph(&cold));
+}
+
+#[test]
+fn stacked_lane_supports_blast_suspects_routes_api_impact_and_shape_check() {
+    let fx = Fixture::new();
+    // Seed a base route and a client consumer on main before building.
+    fs::write(
+        fx.main().join("api.py"),
+        "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/items')\ndef list_items():\n    return {'id': 1}\n",
+    )
+    .unwrap();
+    fs::write(
+        fx.main().join("client.ts"),
+        "export async function load() {\n  const res = await fetch('/items');\n  const data = await res.json();\n  return data.id;\n}\n",
+    )
+    .unwrap();
+    git(&fx.main(), &["add", "api.py", "client.ts"]);
+    git(&fx.main(), &["commit", "-qm", "add base route"]);
+    let base_head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(fx.main())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    fx.build_main();
+    let lane = fx.at("lane");
+    git(&lane, &["merge", "--ff-only", &base_head]);
+    let seed_out = fx.devmap(&lane, &["--json", "seed", "--stacked"]);
+    assert!(seed_out.status.success(), "{}", stderr(&seed_out));
+
+    // Add a new route, a consumer, and a commit on the stacked branch.
+    fs::write(
+        lane.join("delta_api.py"),
+        "from flask import Flask\napp = Flask(__name__)\n\n@app.post('/orders')\ndef create_order():\n    return {'order_id': 1}\n",
+    )
+    .unwrap();
+    fs::write(
+        lane.join("delta_client.ts"),
+        "export async function submit() {\n  const res = await fetch('/orders', { method: 'POST' });\n  const body = await res.json();\n  return body.order_id;\n}\n",
+    )
+    .unwrap();
+    fs::write(lane.join("src/a.py"), "def leaf():\n    return 42\n").unwrap();
+    git(&lane, &["add", "."]);
+    git(&lane, &["commit", "-qm", "stacked branch commit"]);
+    let lane_head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&lane)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let sync_out = fx.devmap(&lane, &["--json", "seed", "--sync-delta"]);
+    assert!(sync_out.status.success(), "{}", stderr(&sync_out));
+
+    // 1. `devmap blast --since <base_head> --json` succeeds and attributes the stacked commit.
+    let blast_out = fx.devmap(&lane, &["--json", "blast", "--since", &base_head]);
+    assert!(blast_out.status.success(), "{}", stderr(&blast_out));
+    let blast_json: Value = serde_json::from_slice(&blast_out.stdout).unwrap();
+    assert!(
+        blast_json["seeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["qualified_name"] == "src/a.py::leaf"),
+        "blast should attribute stacked branch commit to src/a.py::leaf: {blast_json}"
+    );
+    assert!(
+        blast_json.get("source_freshness").is_some(),
+        "stacked blast JSON must carry source_freshness: {blast_json}"
+    );
+
+    // 2. `devmap suspects` succeeds and blames the stacked branch commit.
+    let suspects_out = fx.devmap(
+        &lane,
+        &["--json", "suspects", "leaf", "--since", &base_head],
+    );
+    assert!(suspects_out.status.success(), "{}", stderr(&suspects_out));
+    let suspects_json: Value = serde_json::from_slice(&suspects_out.stdout).unwrap();
+    assert!(
+        suspects_json["suspects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["commit"] == lane_head),
+        "suspects should blame stacked branch commit {lane_head}: {suspects_json}"
+    );
+
+    // 3. `devmap routes` includes the newly added stacked route.
+    let routes_out = fx.devmap(&lane, &["--json", "routes"]);
+    assert!(routes_out.status.success(), "{}", stderr(&routes_out));
+    let routes_json: Value = serde_json::from_slice(&routes_out.stdout).unwrap();
+    assert!(
+        routes_json["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"] == "/orders"),
+        "routes should include /orders from stacked delta: {routes_json}"
+    );
+
+    // 4. `devmap api-impact` finds the stacked route and its worktree consumer.
+    let impact_out = fx.devmap(&lane, &["--json", "api-impact", "/orders"]);
+    assert!(impact_out.status.success(), "{}", stderr(&impact_out));
+    let impact_json: Value = serde_json::from_slice(&impact_out.stdout).unwrap();
+    assert_eq!(impact_json["found"], Value::Bool(true), "{impact_json}");
+    assert_eq!(
+        impact_json["consumers"].as_array().map(Vec::len),
+        Some(1),
+        "{impact_json}"
+    );
+
+    // 5. `devmap shape-check` succeeds on the stacked lane.
+    let shape_out = fx.devmap(&lane, &["--json", "shape-check"]);
+    assert!(shape_out.status.success(), "{}", stderr(&shape_out));
+    let shape_json: Value = serde_json::from_slice(&shape_out.stdout).unwrap();
+    assert!(
+        shape_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["route"] == "/orders"),
+        "shape-check should include /orders from stacked delta: {shape_json}"
+    );
+
+    // Unsynced edit must emit `walk_incomplete` in JSON and `warning:` in text mode.
+    fs::write(
+        lane.join("unsynced_extra.py"),
+        "def pending():\n    return 1\n",
+    )
+    .unwrap();
+    let unsynced_json_out = fx.devmap(&lane, &["--json", "routes"]);
+    assert!(
+        unsynced_json_out.status.success(),
+        "{}",
+        stderr(&unsynced_json_out)
+    );
+    let unsynced_json: Value = serde_json::from_slice(&unsynced_json_out.stdout).unwrap();
+    assert!(
+        unsynced_json["walk_incomplete"]
+            .as_str()
+            .is_some_and(|w| w.contains("unsynced_extra.py")),
+        "unsynced edit must emit walk_incomplete in JSON: {unsynced_json}"
+    );
+
+    let unsynced_text_out = fx.devmap(&lane, &["routes"]);
+    assert!(
+        unsynced_text_out.status.success(),
+        "{}",
+        stderr(&unsynced_text_out)
+    );
+    let unsynced_text = String::from_utf8_lossy(&unsynced_text_out.stdout);
+    assert!(
+        unsynced_text.contains("warning:") && unsynced_text.contains("unsynced_extra.py"),
+        "unsynced edit must emit warning banner in text mode: {unsynced_text}"
+    );
 }
