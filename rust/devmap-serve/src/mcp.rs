@@ -3548,7 +3548,8 @@ pub fn mcp_contract_json() -> Value {
                 "budget_refused",
                 "edge_resolution_source",
                 "edge_confidence_mismatches",
-                "resolution_rate"
+                "resolution_rate",
+                "artifacts"
             ],
             "properties": {
                 "generation_id": {"type": ["integer", "null"]},
@@ -3578,7 +3579,8 @@ pub fn mcp_contract_json() -> Value {
                 "budget_refused": {"type": ["object", "null"]},
                 "edge_resolution_source": {"type": ["string", "null"]},
                 "edge_confidence_mismatches": {"type": ["integer", "null"]},
-                "resolution_rate": {"type": ["object", "null"]}
+                "resolution_rate": {"type": ["object", "null"]},
+                "artifacts": {"type": "object"}
             }
         }
     })
@@ -7826,7 +7828,7 @@ mod cache_open_stat_and_poison_tests {
             live_keys, contract_keys,
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
-        assert_eq!(contract_keys.len(), 28);
+        assert_eq!(contract_keys.len(), 29);
     }
 
     #[tokio::test]

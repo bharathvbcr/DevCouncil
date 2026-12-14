@@ -9,6 +9,9 @@
           "null"
         ]
       },
+      "artifacts": {
+        "type": "object"
+      },
       "budget_refused": {
         "type": [
           "object",
@@ -155,7 +158,8 @@
       "budget_refused",
       "edge_resolution_source",
       "edge_confidence_mismatches",
-      "resolution_rate"
+      "resolution_rate",
+      "artifacts"
     ],
     "type": "object"
   },
@@ -1726,6 +1730,80 @@
         "type": "object"
       },
       "name": "devmap_semantic_conflicts"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cross_repo_only": {
+            "default": false,
+            "description": "When true, only return clone groups with members in two or more distinct repositories.",
+            "type": "boolean"
+          },
+          "kind": {
+            "description": "Filter by clone kind (`exact` or `structural`). Omit for both.",
+            "enum": [
+              "exact",
+              "structural"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Clone groups to return; `total` still counts all matching groups.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_nodes": {
+            "default": 0,
+            "description": "Minimum AST node count for reported clone groups.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_clones"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 100,
+            "description": "Exported symbols to return across `unused_exports` and `active_exports`; `total` still counts all examined exports.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source_repo": {
+            "description": "Optional registered repository to restrict candidate exported symbols to; every declared repository is still scanned as a consumer.",
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_dead"
     }
   ]
 }
