@@ -55,6 +55,7 @@ func makeFakeDevmapForPRGate(t *testing.T, baseSHA, headSHA string) string {
 	binDir := t.TempDir()
 	bin := filepath.Join(binDir, "devmap")
 	blastJSON := `{"change":"` + baseSHA + `..` + headSHA + `","complete":true,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[{"distance":1,"path":"app_test.go"}],"unattributed":[],"unavailable":[]}`
+	diagnosticsJSON := `{"schema_version":1,"generation_id":1,"resolution":"Exact","dead":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Exact","dead_clusters":[]},"unwired":{"paths":[],"total":0},"clones":{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Exact"},"signed_symbols":0,"unsigned_symbols":0},"graph_intel":{"god_nodes":[],"god_nodes_total":0,"god_nodes_truncated":false,"circular_imports":[],"circular_imports_total":0,"circular_imports_truncated":false,"hotspots":[],"hotspots_total":0,"hotspots_truncated":false,"hotspots_computed":true,"hotspots_churn_truncated":false}}`
 	script := `#!/bin/sh
 if [ "$1" = "--json" ]; then
   shift
@@ -74,6 +75,10 @@ case "$1" in
     ;;
   blast)
     printf '%s\n' '` + blastJSON + `'
+    exit 0
+    ;;
+  diagnostics)
+    printf '%s\n' '` + diagnosticsJSON + `'
     exit 0
     ;;
   *)
