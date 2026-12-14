@@ -363,3 +363,28 @@ fn a_lane_base_opened_for_the_server_uses_the_servers_smaller_cache() {
     );
     remove(&lane.root);
 }
+
+/// An unpinned server started in a subdirectory of a stacked worktree resolves
+/// the worktree's lane, and attributes the call to that worktree too, so the
+/// call reads the lane's delta and not the base alone.
+#[tokio::test]
+async fn a_subdirectory_cwd_in_a_stacked_worktree_answers_from_the_lane() {
+    let lane = lane("subdir-cwd");
+    let subdir = lane.worktree.join("src");
+    std::fs::create_dir_all(&subdir).unwrap();
+    let slot = Arc::new(StoreSlot::resolving(None, subdir, None));
+
+    let response = call(&slot, "devmap_search", json!({"query": "delta_caller"})).await;
+    assert_eq!(response["result"]["isError"], json!(false), "{response}");
+    let structured = &response["result"]["structuredContent"];
+    assert_eq!(
+        structured["repository"]["root"].as_str().map(PathBuf::from),
+        Some(lane.worktree.canonicalize().unwrap()),
+        "the call is attributed to the worktree: {structured}"
+    );
+    assert!(
+        response.to_string().contains("delta_caller"),
+        "the lane-only symbol is found: {response}"
+    );
+    remove(&lane.root);
+}

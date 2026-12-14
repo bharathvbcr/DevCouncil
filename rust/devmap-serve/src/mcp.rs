@@ -510,10 +510,15 @@ with an absolute repository path."
                 mcp_roots,
                 ..
             } => {
+                // Normalized the way discovery normalizes them: a subdirectory
+                // of a worktree (or a stacked lane) is attributed to the
+                // worktree root whose store it resolved, not to the store's
+                // inferred owner.
                 if let Some(root) = explicit_root {
-                    if root_matches_store(root) {
+                    let root = crate::root_resolve::resolve_worktree_root_for_store(root);
+                    if root_matches_store(&root) {
                         return RepositoryRef {
-                            root: root.clone(),
+                            root,
                             store,
                             resolved_from: "root",
                         };
@@ -529,9 +534,10 @@ with an absolute repository path."
                         };
                     }
                 }
-                if root_matches_store(client_cwd) {
+                let cwd = crate::root_resolve::resolve_worktree_root_for_store(client_cwd);
+                if root_matches_store(&cwd) {
                     return RepositoryRef {
-                        root: canonicalize_path(client_cwd),
+                        root: cwd,
                         store,
                         resolved_from: "cwd",
                     };
