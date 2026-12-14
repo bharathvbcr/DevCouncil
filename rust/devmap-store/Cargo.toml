@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 rayon.workspace = true
+sha2.workspace = true
 libc.workspace = true
 # Stored extraction documents (schema 29). Pinned exactly, and to a release at
 # least two weeks old when it was chosen: 0.14.3 (published 2026-10-16, chosen
@@ -214,7 +215,23 @@ required-features = ["parse"]
 name = "c_header_reparse_and_statics_roundtrip"
 required-features = ["parse"]
 
-# v31 normalized ledger, reason templates, live-source index, and count guard tests.
+# v40 normalized ledger, reason templates, live-source index, and count guard tests.
 [[test]]
 name = "v31_normalized_ledger"
+required-features = ["parse"]
+
+[[test]]
+name = "v31_ask_fts"
+required-features = ["parse"]
+
+# v33: persisted GenerationEdges binary snapshot, status summary row, O(1) partial-index
+# guards, and single-pass analysis_json status parsing.
+[[test]]
+name = "v31_edge_snapshot_and_status_summary"
+required-features = ["parse"]
+
+# Package manifest (schema v39) round-trip and pruning tests build generations from
+# extracted source and write them with `save_generation_with_opts`.
+[[test]]
+name = "package_manifests_roundtrip"
 required-features = ["parse"]

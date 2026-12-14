@@ -49,6 +49,26 @@ const FTS_50_SQL: &str = concat!(
     "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)"
 );
 
+#[cfg(feature = "parse")]
+const ASK_FTS_50_SQL: &str = concat!(
+    "INSERT INTO ask_fts (rowid, name, qualified_name, docstring) VALUES ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), ",
+    "(?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)"
+);
+
+#[cfg(feature = "parse")]
+const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
+    (payload_id, line, span_start, value, qualified_name, symbol_name)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
 /// threads it started.
@@ -649,24 +669,46 @@ impl Store {
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         if state == PayloadState::Reused {
-            let stored: i64 = tx
+            let stored_nodes: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
-            if usize::try_from(stored).ok() == Some(extraction.symbols.len()) {
+            let stored_routes: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
+                .query_row(params![payload_id], |row| row.get(0))?;
+            let stored_blocks: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1")?
+                .query_row(params![payload_id], |row| row.get(0))?;
+            if usize::try_from(stored_nodes).ok() == Some(extraction.symbols.len())
+                && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
+                && usize::try_from(stored_blocks).ok() == Some(extraction.clone_blocks.len())
+            {
                 return Ok(());
             }
             Self::delete_payload_rows(tx, payload_id)?;
         }
+        let encode_sketch =
+            |sketch: Option<[u32; devmap_extract::model::SHINGLE_SKETCH_LEN]>| -> Option<Vec<u8>> {
+                sketch.map(|vals| {
+                    let mut buf = Vec::with_capacity(vals.len() * 4);
+                    for v in vals {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    buf
+                })
+            };
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
+            Vec::with_capacity(FTS_CHUNK_SIZE);
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
             {
                 let _charge = charge(&mut spent.nodes);
+                let sketch_blob = encode_sketch(sym.body_signature.and_then(|s| s.sketch));
                 tx.prepare_cached(
                     "INSERT INTO payload_nodes
                         (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                         span_end, is_exported, body_exact, body_structural, body_nodes)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                         span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?
                 .execute(params![
                     payload_id,
@@ -687,9 +729,23 @@ impl Store {
                     sym.body_signature.map(|s| s.exact as i64),
                     sym.body_signature.map(|s| s.structural as i64),
                     sym.body_signature.map(|s| i64::from(s.nodes)),
+                    sketch_blob,
                 ])?;
             }
             fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
+            let ask_name = crate::ask_fts::tokenize_for_fts(&sym.name, None);
+            let ask_qname = crate::ask_fts::tokenize_for_fts(&sym.qualified_name, None);
+            let ask_doc = sym
+                .docstring
+                .as_deref()
+                .map(|doc| {
+                    crate::ask_fts::tokenize_for_fts(
+                        doc,
+                        Some(crate::ask_fts::MAX_ASK_FTS_DOCSTRING_TOKENS),
+                    )
+                })
+                .unwrap_or_default();
+            ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
             if fts_chunk.len() == FTS_CHUNK_SIZE {
                 let _charge = charge(&mut spent.fts);
                 let mut params_vec: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
@@ -702,6 +758,17 @@ impl Store {
                 tx.prepare_cached(FTS_50_SQL)?
                     .execute(params_from_iter(params_vec.iter()))?;
                 fts_chunk.clear();
+
+                let mut ask_params: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
+                for item in &ask_fts_chunk {
+                    ask_params.push(&item.0);
+                    ask_params.push(&item.1);
+                    ask_params.push(&item.2);
+                    ask_params.push(&item.3);
+                }
+                tx.prepare_cached(ASK_FTS_50_SQL)?
+                    .execute(params_from_iter(ask_params.iter()))?;
+                ask_fts_chunk.clear();
             }
         }
         if !fts_chunk.is_empty() {
@@ -713,24 +780,80 @@ impl Store {
             for (rowid, name, qname) in fts_chunk.drain(..) {
                 single_stmt.execute(params![rowid, name, qname, extraction.file_path])?;
             }
+            let mut single_ask_stmt = tx.prepare_cached(
+                "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (rowid, name, qname, doc) in ask_fts_chunk.drain(..) {
+                single_ask_stmt.execute(params![rowid, name, qname, doc])?;
+            }
+        }
+        if !extraction.clone_blocks.is_empty() {
+            let _charge = charge(&mut spent.nodes);
+            let mut block_stmt = tx.prepare_cached(
+                "INSERT INTO payload_clone_blocks
+                    (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
+                     span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for (ord_in_file, block) in extraction.clone_blocks.iter().enumerate() {
+                let sketch_blob = encode_sketch(block.sketch);
+                block_stmt.execute(params![
+                    payload_id,
+                    ord_in_file as i64,
+                    block.owner_name,
+                    block.owner_qualified_name,
+                    block.block_kind,
+                    i64::try_from(block.span.start_byte).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    i64::try_from(block.span.end_byte).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    block.exact as i64,
+                    block.structural as i64,
+                    i64::from(block.nodes),
+                    sketch_blob,
+                ])?;
+            }
         }
         let _charge = charge(&mut spent.literals);
         for lit in &extraction.literals {
             if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
                 continue;
             }
-            tx.prepare_cached(
-                "INSERT OR IGNORE INTO payload_literals
-                    (payload_id, line, span_start, value, qualified_name, symbol_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?
-            .execute(params![
+            tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
                 payload_id,
                 i64::from(lit.line),
                 i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
                 lit.value,
                 lit.enclosing_qualified_name,
                 lit.enclosing_name,
+            ])?;
+        }
+        for (ord_in_file, route) in extraction.routes.iter().enumerate() {
+            let node_id = route.node_id(&extraction.file_path);
+            let middleware_json = super::serialize_route_middleware(route.middleware.as_deref())?;
+            tx.prepare_cached(
+                "INSERT INTO payload_routes
+                    (payload_id, ord_in_file, node_id, path_pattern, http_method,
+                     framework, span_start, span_end, middleware_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?
+            .execute(params![
+                payload_id,
+                ord_in_file as i64,
+                node_id,
+                route.path_pattern,
+                route.http_method,
+                route.framework,
+                i64::try_from(route.span.start_byte).map_err(|error| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                })?,
+                i64::try_from(route.span.end_byte).map_err(|error| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                })?,
+                middleware_json,
             ])?;
         }
         Ok(())
@@ -1282,86 +1405,138 @@ impl Store {
                 })
             };
             let inserted = (|| -> Result<()> {
-                for (index, extraction) in fresh.iter().copied().enumerate() {
-                    // The documents of the next extraction in order. See
-                    // `save_generation_tuned` for why the thread waiting here
-                    // runs nothing but its own inserts.
-                    let documents = {
-                        let _charge = charge(&mut spent.serialize);
-                        feed.take(index)?
-                    };
-                    // SQLite has no unsigned integer type. Preserve all 64 bits
-                    // using the same two's-complement representation as the
-                    // extraction cache.
-                    let content_hash = extraction.content_hash as i64;
-                    let PayloadJson {
-                        parse_outcome: parse_json,
-                        engine: engine_json,
-                        extraction: extraction_frame,
-                        extraction_json_bytes: _,
-                        entry_wiring,
-                        digest,
-                    } = documents?;
-                    let file_id =
-                        Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
-                    // The identity this payload was produced with, so a stored
-                    // row is usable as a cache fallback without discarding the
-                    // staleness guarantee the cache key exists to enforce (SC8).
-                    // Since v17 it is also the payload's own key.
-                    let identity = devmap_extract::cache::CacheKey::for_extraction(extraction);
-                    let (payload_id, payload_state) = {
-                        let _charge = charge(&mut spent.payloads);
-                        Self::ensure_payload_id(
+                // On a cold write into an empty `payload_literals` table, drop
+                // `idx_payload_literals_value` before the bulk insert loop and
+                // rebuild it once afterwards so SQLite sorts the index entries
+                // in one pass instead of doing random B-tree inserts per row.
+                //
+                // Only when the table is empty and `fresh` actually has at
+                // least one insertable literal: incremental writes must keep
+                // the index live to avoid rebuilding retained rows, and
+                // zero-literal writes leave the schema-created index untouched.
+                // Discard any cached `LITERAL_INSERT_SQL` statement before the
+                // drop and again before the rebuild so rusqlite never reuses a
+                // statement planned against the wrong index state.
+                let rebuild_literals_index = {
+                    let _charge = charge(&mut spent.literals);
+                    let inserting_literals = fresh.iter().any(|extraction| {
+                        extraction
+                            .literals
+                            .iter()
+                            .any(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0))
+                    });
+                    if inserting_literals {
+                        let literals_table_empty: bool = tx.query_row(
+                            "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        if literals_table_empty {
+                            tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
+                            tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                let loop_result = (|| -> Result<()> {
+                    for (index, extraction) in fresh.iter().copied().enumerate() {
+                        // The documents of the next extraction in order. See
+                        // `save_generation_tuned` for why the thread waiting here
+                        // runs nothing but its own inserts.
+                        let documents = {
+                            let _charge = charge(&mut spent.serialize);
+                            feed.take(index)?
+                        };
+                        // SQLite has no unsigned integer type. Preserve all 64 bits
+                        // using the same two's-complement representation as the
+                        // extraction cache.
+                        let content_hash = extraction.content_hash as i64;
+                        let PayloadJson {
+                            parse_outcome: parse_json,
+                            engine: engine_json,
+                            extraction: extraction_frame,
+                            extraction_json_bytes: _,
+                            entry_wiring,
+                            digest,
+                        } = documents?;
+                        let file_id =
+                            Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
+                        // The identity this payload was produced with, so a stored
+                        // row is usable as a cache fallback without discarding the
+                        // staleness guarantee the cache key exists to enforce (SC8).
+                        // Since v17 it is also the payload's own key.
+                        let identity = devmap_extract::cache::CacheKey::for_extraction(extraction);
+                        let (payload_id, payload_state) = {
+                            let _charge = charge(&mut spent.payloads);
+                            Self::ensure_payload_id(
+                                &tx,
+                                StoredPayload {
+                                    file_id,
+                                    content_hash,
+                                    language: &extraction.language,
+                                    grammar_version: &identity.grammar_version,
+                                    analyzer_version: &identity.analyzer_version,
+                                    parse_outcome_json: &parse_json,
+                                    engine_json: &engine_json,
+                                    extraction_frame: &extraction_frame,
+                                    entry_wiring_json: &entry_wiring,
+                                    payload_digest: &digest,
+                                },
+                            )?
+                        };
+                        // The rows derived from the payload are the payload's, and
+                        // are written when it is.
+                        Self::write_payload_rows(
                             &tx,
-                            StoredPayload {
-                                file_id,
-                                content_hash,
-                                language: &extraction.language,
-                                grammar_version: &identity.grammar_version,
-                                analyzer_version: &identity.analyzer_version,
-                                parse_outcome_json: &parse_json,
-                                engine_json: &engine_json,
-                                extraction_frame: &extraction_frame,
-                                entry_wiring_json: &entry_wiring,
-                                payload_digest: &digest,
-                            },
-                        )?
-                    };
-                    // The rows derived from the payload are the payload's, and
-                    // are written when it is.
-                    Self::write_payload_rows(
-                        &tx,
-                        payload_id,
-                        payload_state,
-                        extraction,
-                        &mut spent,
-                    )?;
-                    // This file's membership as a delta: nothing when its open
-                    // row already names this payload, otherwise that row is
-                    // closed at this generation and the new payload's opened.
-                    {
-                        let _charge = charge(&mut spent.file_rows);
-                        member_files.insert(file_id);
-                        match open_rows.get(&file_id) {
-                            Some((_, open_payload)) if *open_payload == payload_id => {}
-                            existing => {
-                                if let Some((row_id, _)) = existing {
+                            payload_id,
+                            payload_state,
+                            extraction,
+                            &mut spent,
+                        )?;
+                        // This file's membership as a delta: nothing when its open
+                        // row already names this payload, otherwise that row is
+                        // closed at this generation and the new payload's opened.
+                        {
+                            let _charge = charge(&mut spent.file_rows);
+                            member_files.insert(file_id);
+                            match open_rows.get(&file_id) {
+                                Some((_, open_payload)) if *open_payload == payload_id => {}
+                                existing => {
+                                    if let Some((row_id, _)) = existing {
+                                        tx.prepare_cached(
+                                            "UPDATE file_rows SET valid_to = ?2
+                                              WHERE row_id = ?1 AND valid_to IS NULL",
+                                        )?
+                                        .execute(params![row_id, gen_id])?;
+                                    }
                                     tx.prepare_cached(
-                                        "UPDATE file_rows SET valid_to = ?2
-                                          WHERE row_id = ?1 AND valid_to IS NULL",
+                                        "INSERT INTO file_rows (file_id, payload_id, valid_from)
+                                         VALUES (?1, ?2, ?3)",
                                     )?
-                                    .execute(params![row_id, gen_id])?;
+                                    .execute(params![file_id, payload_id, gen_id])?;
                                 }
-                                tx.prepare_cached(
-                                    "INSERT INTO file_rows (file_id, payload_id, valid_from)
-                                     VALUES (?1, ?2, ?3)",
-                                )?
-                                .execute(params![file_id, payload_id, gen_id])?;
                             }
                         }
                     }
+                    Ok(())
+                })();
+                if rebuild_literals_index {
+                    let _charge = charge(&mut spent.literals);
+                    let _ = tx
+                        .prepare_cached(LITERAL_INSERT_SQL)
+                        .map(|stmt| stmt.discard());
+                    if loop_result.is_ok() {
+                        tx.execute_batch(
+                            "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
+                                ON payload_literals (value)",
+                        )?;
+                    }
                 }
-                Ok(())
+                loop_result
             })();
             // However the inserts ended: nothing more is handed out, the job
             // channel is closed so the threads stop, and every one of them is
@@ -1611,7 +1786,10 @@ impl Store {
         // back to the full per-file live count and full live-row scan.
         let mut used_global_edge_guard = false;
         let unchanged_edge_files: std::collections::HashSet<u32> = if scope_by_digest {
-            let expected_live_edge_rows: u64 = stored_edge_digests.values().map(|d| d.rows).sum();
+            let expected_live_edge_rows: u64 = stored_edge_digests
+                .values()
+                .map(|d| d.rows)
+                .fold(0u64, u64::saturating_add);
             let actual_live_edge_rows: i64 = tx.query_row(
                 "SELECT (SELECT COUNT(*) FROM edge_rows) - \
                         (SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL)",
@@ -1666,25 +1844,17 @@ impl Store {
         // that doc describes — a structure built under one rule and searched
         // under another, whose symptom is not a crash but a build that keeps
         // rows it should have closed.
-        let changed_edge_files: Vec<u32> = if used_global_edge_guard {
-            let mut changed: Vec<u32> = fresh_edge_digests
-                .keys()
-                .copied()
-                .filter(|file_id| !unchanged_edge_files.contains(file_id))
-                .collect();
-            for (file_id, stored) in &stored_edge_digests {
-                if stored.rows > 0 && !fresh_edge_digests.contains_key(file_id) {
-                    changed.push(*file_id);
-                }
-            }
-            changed.sort_unstable();
-            changed.dedup();
-            changed
+        let has_fresh_changed_edges = fresh_edge_digests
+            .keys()
+            .any(|file_id| !unchanged_edge_files.contains(file_id));
+        let (changed_live_edge_files, total_stored_live_edge_files) = if used_global_edge_guard {
+            select_changed_live_files(&stored_edge_digests, &unchanged_edge_files)
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
 
-        if !used_global_edge_guard || !changed_edge_files.is_empty() {
+        if !used_global_edge_guard || has_fresh_changed_edges || !changed_live_edge_files.is_empty()
+        {
             let edge_identity = |index: usize| -> Option<EdgeTuple<'_>> {
                 let (src_f_id, tgt_f_id) = edge_ids[index]?;
                 // Not a candidate for anything: this file's live rows are not read
@@ -1748,15 +1918,35 @@ impl Store {
                     Ok(())
                 };
                 if used_global_edge_guard {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                target_symbol, edge_kind, confidence, resolution, candidate_total
-                         FROM edge_rows WHERE source_file_id = ?1 AND valid_to IS NULL",
-                    )?;
-                    for file_id in changed_edge_files {
-                        let mut rows = stmt.query(params![file_id])?;
+                    if changed_live_edge_files.is_empty() {
+                        // Every previously-live edge file is unchanged.
+                    } else if should_use_full_scan(
+                        changed_live_edge_files.len(),
+                        total_stored_live_edge_files,
+                    ) {
+                        let mut stmt = tx.prepare(
+                            "SELECT edge_id, source_file_id, target_file_id, source_symbol,
+                                    target_symbol, edge_kind, confidence, resolution, candidate_total
+                             FROM edge_rows WHERE valid_to IS NULL",
+                        )?;
+                        let mut rows = stmt.query([])?;
                         while let Some(row) = rows.next()? {
                             process_edge_row(row)?;
+                        }
+                    } else {
+                        for chunk in changed_live_edge_files.chunks(SCOPED_IN_CHUNK_SIZE) {
+                            let sql = format!(
+                                "SELECT edge_id, source_file_id, target_file_id, source_symbol,
+                                        target_symbol, edge_kind, confidence, resolution, candidate_total
+                                 FROM edge_rows
+                                 WHERE source_file_id IN ({}) AND valid_to IS NULL",
+                                placeholders(chunk.len()),
+                            );
+                            let mut stmt = tx.prepare(&sql)?;
+                            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                            while let Some(row) = rows.next()? {
+                                process_edge_row(row)?;
+                            }
                         }
                     }
                 } else {
@@ -2084,6 +2274,93 @@ impl Store {
         }
         drop(dead_charge);
 
+        // v36: normalized architectural layers, subsystems, file membership,
+        // and cross-subsystem edges so live queries never read `analysis_json`.
+        {
+            let arch = crate::architecture::derive_generation_architecture(
+                gen_id,
+                extractions,
+                resolution,
+                analysis,
+            );
+            let mut insert_layer = tx.prepare(
+                "INSERT INTO generation_layers
+                 (generation_id, layer_name, rank, subsystem_count, file_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for layer in &arch.layers {
+                insert_layer.execute(params![
+                    gen_id,
+                    layer.layer_name,
+                    layer.rank,
+                    layer.subsystem_count,
+                    layer.file_count,
+                ])?;
+            }
+            let mut insert_subsystem = tx.prepare(
+                "INSERT INTO generation_subsystems
+                 (generation_id, subsystem_id, name, layer_name, parent_id, depth,
+                  summary, cohesion_score, file_count, symbol_count, entry_points_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for sub in &arch.subsystems {
+                let entry_points_json = serde_json::to_string(&sub.entry_points).map_err(|e| {
+                    refusal(format!(
+                        "subsystem entry_points serialization failed for {}: {e}",
+                        sub.subsystem_id
+                    ))
+                })?;
+                insert_subsystem.execute(params![
+                    gen_id,
+                    sub.subsystem_id,
+                    sub.name,
+                    sub.layer_name,
+                    sub.parent_id,
+                    sub.depth,
+                    sub.summary,
+                    f64::from(sub.cohesion_score),
+                    sub.file_count,
+                    sub.symbol_count,
+                    entry_points_json,
+                ])?;
+            }
+            let mut insert_file_sub = tx.prepare(
+                "INSERT OR REPLACE INTO generation_file_subsystems
+                 (generation_id, file_id, subsystem_id, layer_name, is_entry_point)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for file in &arch.files {
+                let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &file.file_path)?;
+                insert_file_sub.execute(params![
+                    gen_id,
+                    file_id,
+                    file.subsystem_id,
+                    file.layer_name,
+                    file.is_entry_point as i32,
+                ])?;
+            }
+            let mut insert_sub_edge = tx.prepare(
+                "INSERT INTO generation_subsystem_edges
+                 (generation_id, source_subsystem, target_subsystem, edge_count, sample_edges_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for edge in &arch.edges {
+                let sample_edges_json = serde_json::to_string(&edge.sample_edges).map_err(|e| {
+                    refusal(format!(
+                        "subsystem sample_edges serialization failed for {}->{}: {e}",
+                        edge.source_subsystem, edge.target_subsystem
+                    ))
+                })?;
+                insert_sub_edge.execute(params![
+                    gen_id,
+                    edge.source_subsystem,
+                    edge.target_subsystem,
+                    edge.edge_count,
+                    sample_edges_json,
+                ])?;
+            }
+        }
+
         // D17: the unresolved-call ledger. Written inside the same transaction
         // as everything else, so a generation can never be observable while
         // claiming a completeness it did not record.
@@ -2136,8 +2413,10 @@ impl Store {
             }
             let mut used_global_unresolved_guard = false;
             let unchanged_unresolved_files: std::collections::HashSet<u32> = if scope_by_digest {
-                let expected_live_unresolved_rows: u64 =
-                    stored_unresolved_digests.values().map(|d| d.rows).sum();
+                let expected_live_unresolved_rows: u64 = stored_unresolved_digests
+                    .values()
+                    .map(|d| d.rows)
+                    .fold(0u64, u64::saturating_add);
                 let actual_live_unresolved_rows: i64 = tx.query_row(
                     "SELECT (SELECT COUNT(*) FROM unresolved_rows) - \
                             (SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL)",
@@ -2407,29 +2686,37 @@ impl Store {
                     }
                     Ok(())
                 };
-
                 if used_global_unresolved_guard {
-                    let mut changed_unresolved_files: Vec<u32> = fresh_unresolved_digests
-                        .keys()
-                        .copied()
-                        .filter(|file_id| !unchanged_unresolved_files.contains(file_id))
-                        .collect();
-                    for (file_id, stored) in &stored_unresolved_digests {
-                        if stored.rows > 0 && !fresh_unresolved_digests.contains_key(file_id) {
-                            changed_unresolved_files.push(*file_id);
-                        }
-                    }
-                    changed_unresolved_files.sort_unstable();
-                    changed_unresolved_files.dedup();
-                    if !changed_unresolved_files.is_empty() {
-                        let mut stmt = tx.prepare_cached(
+                    let (changed_live_files, total_stored_live_files) = select_changed_live_files(
+                        &stored_unresolved_digests,
+                        &unchanged_unresolved_files,
+                    );
+                    if changed_live_files.is_empty() {
+                        // Every previously-live unresolved file is unchanged.
+                    } else if should_use_full_scan(
+                        changed_live_files.len(),
+                        total_stored_live_files,
+                    ) {
+                        let mut stmt = tx.prepare(
                             "SELECT unresolved_id, source_file_id, source_symbol_id, callee_name,
                                     reason_id, classification_id, receiver
-                               FROM unresolved_rows
-                              WHERE source_file_id = ?1 AND valid_to IS NULL",
+                             FROM unresolved_rows WHERE valid_to IS NULL",
                         )?;
-                        for file_id in changed_unresolved_files {
-                            let mut rows = stmt.query(params![file_id])?;
+                        let mut rows = stmt.query([])?;
+                        while let Some(row) = rows.next()? {
+                            process_unresolved_row(row)?;
+                        }
+                    } else {
+                        for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
+                            let sql = format!(
+                                "SELECT unresolved_id, source_file_id, source_symbol_id, callee_name,
+                                        reason_id, classification_id, receiver
+                                 FROM unresolved_rows
+                                 WHERE source_file_id IN ({}) AND valid_to IS NULL",
+                                placeholders(chunk.len()),
+                            );
+                            let mut stmt = tx.prepare(&sql)?;
+                            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
                             while let Some(row) = rows.next()? {
                                 process_unresolved_row(row)?;
                             }
@@ -2476,7 +2763,8 @@ impl Store {
                     tx.prepare_cached(UNRESOLVED_INSERT_SQL)?.discard();
                     tx.execute_batch(
                         "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
-                         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;",
+                         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;
+                         DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol_id;",
                     )?;
                 }
                 write_unresolved_rows(
@@ -2492,7 +2780,7 @@ impl Store {
                 )?;
                 if rebuild_indexes {
                     tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
-                    tx.execute_batch(crate::schema::UNRESOLVED_LIVE_SOURCE_INDEX_V31)?;
+                    tx.execute_batch(crate::schema::UNRESOLVED_V40_INDEXES)?;
                 }
                 Ok(())
             };
@@ -2744,12 +3032,30 @@ impl Store {
             .build_started
             .map(|started| i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
 
+        let boundary_cfg = opts
+            .repo_root
+            .as_deref()
+            .map(|root| std::path::Path::new(root).join(".devcouncil/boundaries.toml"))
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| devmap_analyze::BoundaryConfig::from_toml(&text).ok());
+        let arch_min_conf = boundary_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.defaults.min_confidence)
+            .unwrap_or(devmap_analyze::DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
+        let arch_summary = devmap_analyze::analyze_architecture(
+            &resolution.edges,
+            boundary_cfg.as_ref(),
+            arch_min_conf,
+            usize::MAX,
+        );
+
         tx.execute(
             "INSERT OR REPLACE INTO build_history
              (generation_id, built_at, head_sha, files, symbols, edges,
               dead_confident, dead_ambiguous, parse_failed, languages_covered,
-              build_ms, db_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+              build_ms, db_bytes,
+              subsystem_cycles, boundary_violations, cross_subsystem_edges)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 gen_id,
                 now,
@@ -2763,6 +3069,9 @@ impl Store {
                 languages_covered,
                 build_ms,
                 page_count.saturating_mul(page_size),
+                arch_summary.subsystem_cycles_total as i64,
+                arch_summary.boundary_violations_total as i64,
+                arch_summary.cross_subsystem_edges_total as i64,
             ],
         )?;
         // Retention is by row count, not by surviving generation: history must
@@ -2774,13 +3083,167 @@ impl Store {
         )?;
         drop(history_charge);
 
+        // Persist the precomputed GenerationEdges binary snapshot and
+        // per-generation status summary atomically inside the commit
+        // transaction so cold CLI reads decode one blob/row without scanning
+        // `generation_edges` or `generation_nodes`.
+        {
+            let mut snapshot_builder =
+                crate::edge_index::GenerationEdgesBuilder::with_capacity(edge_ord as usize);
+            for (index, edge) in resolution.edges.iter().enumerate() {
+                if edge_ids[index].is_none() {
+                    continue;
+                }
+                let sf = snapshot_builder.intern_file(&edge.source_file);
+                let tf = snapshot_builder.intern_file(&edge.target_file);
+                let kind_label = kind_labels[&edge.edge_kind].as_str();
+                let res_label = edge
+                    .resolution
+                    .as_deref()
+                    .map(crate::edge_index::resolution_kind_label);
+                snapshot_builder
+                    .push_ranked(
+                        sf,
+                        tf,
+                        &edge.source_symbol,
+                        &edge.target_symbol,
+                        kind_label,
+                        edge.confidence.persist_real(),
+                        res_label,
+                    )
+                    .map_err(|err| refusal(err.to_string()))?;
+            }
+            let edge_index = snapshot_builder
+                .finish_with_stored_evidence(None, crate::edge_index::EdgeOrder::ReadOrder)
+                .map_err(|err| refusal(err.to_string()))?
+                .with_generation(gen_id);
+            let snapshot_blob = edge_index.encode_snapshot(gen_id).map_err(refusal)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO generation_edge_snapshots
+                 (generation_id, format_version, edge_count, snapshot_blob)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    gen_id,
+                    i64::from(crate::edge_index::EDGE_SNAPSHOT_FORMAT_VERSION),
+                    i64::try_from(edge_index.len()).unwrap_or(i64::MAX),
+                    snapshot_blob,
+                ],
+            )?;
+            let unconverted_payloads: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM file_payloads
+                  WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO generation_status_summary
+                 (generation_id, node_count, edge_count, edge_confidence_mismatches, payload_encoding_clean)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    gen_id,
+                    symbols,
+                    edges,
+                    i64::try_from(edge_index.confidence_mismatches()).unwrap_or(i64::MAX),
+                    i64::from(unconverted_payloads == 0),
+                ],
+            )?;
+        }
+
+        if let Some(manifests) = opts.package_manifests.as_ref() {
+            let mut insert_pkg = tx.prepare(
+                "INSERT INTO generation_packages
+                 (generation_id, package_id, name, ecosystem, root_dir, manifest_path, is_root)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut insert_member = tx.prepare(
+                "INSERT INTO generation_package_members
+                 (generation_id, package_id, member_prefix)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            let mut insert_dep = tx.prepare(
+                "INSERT INTO generation_package_deps
+                 (generation_id, package_id, target_name, target_package_id, dep_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for pkg in &manifests.packages {
+                insert_pkg.execute(params![
+                    gen_id,
+                    pkg.package_id,
+                    pkg.name,
+                    pkg.ecosystem,
+                    pkg.root_dir,
+                    pkg.manifest_path,
+                    i32::from(pkg.is_root),
+                ])?;
+                for prefix in &pkg.member_prefixes {
+                    insert_member.execute(params![gen_id, pkg.package_id, prefix])?;
+                }
+                for dep in &pkg.dependencies {
+                    insert_dep.execute(params![
+                        gen_id,
+                        pkg.package_id,
+                        dep.target_name,
+                        dep.target_package_id,
+                        dep.kind,
+                    ])?;
+                }
+            }
+        }
+
         {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
         }
+        if let Ok(mut cache) = self.docstrings_cache.lock() {
+            *cache = None;
+        }
         spent.attribute_residual(write_started.elapsed().as_secs_f64());
         Ok((gen_id, spent))
     }
+}
+
+#[cfg(feature = "parse")]
+const SCOPED_IN_CHUNK_SIZE: usize = 500;
+
+#[cfg(feature = "parse")]
+const SCOPED_FULL_SCAN_MIN_CHANGED: usize = 50;
+
+#[cfg(feature = "parse")]
+fn placeholders(count: usize) -> String {
+    debug_assert!(count > 0);
+    let mut sql = String::with_capacity(count * 2 - 1);
+    for idx in 0..count {
+        if idx > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+    sql
+}
+
+#[cfg(feature = "parse")]
+fn select_changed_live_files(
+    stored_digests: &std::collections::HashMap<u32, RowSetDigest>,
+    unchanged_files: &std::collections::HashSet<u32>,
+) -> (Vec<u32>, usize) {
+    let mut changed = Vec::new();
+    let mut total_live = 0usize;
+    for (&file_id, digest) in stored_digests {
+        if digest.rows == 0 {
+            continue;
+        }
+        total_live += 1;
+        if !unchanged_files.contains(&file_id) {
+            changed.push(file_id);
+        }
+    }
+    changed.sort_unstable();
+    (changed, total_live)
+}
+
+#[cfg(feature = "parse")]
+fn should_use_full_scan(changed_len: usize, total_stored_live_files: usize) -> bool {
+    changed_len > SCOPED_FULL_SCAN_MIN_CHANGED && changed_len * 2 > total_stored_live_files
 }
 
 #[cfg(feature = "parse")]
@@ -2801,6 +3264,9 @@ fn unresolved_tuple_at<'a>(
 ) -> UnresolvedTuple<'a> {
     let index = active_indices[pos];
     let unresolved = &resolution.unresolved[index];
+    debug_assert_ne!(active_symbol_ids[pos], i64::MIN);
+    debug_assert_ne!(active_reason_ids[pos], i64::MIN);
+    debug_assert_ne!(active_class_ids[pos], i64::MIN);
     UnresolvedTuple {
         source_file_id: source_ids[index],
         source_symbol_id: active_symbol_ids[pos],

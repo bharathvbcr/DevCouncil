@@ -212,13 +212,13 @@ fn a_kotlin_method_is_not_a_bare_callee_outside_every_type() {
 #[test]
 fn an_unambiguous_bare_name_with_no_other_evidence_still_binds() {
     let result = resolve(&[
-        ("a.py", "def only_one():\n    return 1\n"),
-        ("b.py", "def run():\n    return only_one()\n"),
+        ("a.js", "function only_one() { return 1; }\n"),
+        ("b.js", "function run() { return only_one(); }\n"),
     ]);
     let edge = result
         .edges
         .iter()
-        .find(|edge| edge.edge_kind == EdgeKind::Calls && edge.source_symbol == "b.py::run")
+        .find(|edge| edge.edge_kind == EdgeKind::Calls && edge.source_symbol == "b.js::run")
         .expect("the unique bare name binds");
     assert!(matches!(
         edge.resolution.as_deref(),
@@ -309,15 +309,15 @@ fn a_deep_inheritance_chain_to_external_supertype_blocks_unique_global() {
 fn languages_without_implicit_this_are_unaffected_by_external_supertype() {
     let result = resolve(&[
         (
-            "app.py",
-            "class MyHandler(ExternalBase):\n    def run(self):\n        return unique_helper()\n",
+            "app.js",
+            "class MyHandler extends ExternalBase {\n    run() { return unique_helper(); }\n}\n",
         ),
-        ("lib.py", "def unique_helper():\n    return 42\n"),
+        ("lib.js", "function unique_helper() { return 42; }\n"),
     ]);
     let callers = call_edges_to(&result, "::unique_helper");
     assert_eq!(
         callers,
-        ["app.py::MyHandler.run"],
-        "Python bare calls are not implicit this and must bind via UniqueGlobal"
+        ["app.js::MyHandler.run"],
+        "JS classic script bare calls are not implicit this and bind via UniqueGlobal"
     );
 }

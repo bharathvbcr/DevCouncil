@@ -49,9 +49,9 @@ fn fresh_store_stamps_v31_and_uses_scoped_diff_indexes() {
     let user_version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_version, 31);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 31);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 31);
+    assert_eq!(user_version, 40);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 40);
 
     let min_reader: i32 = conn
         .query_row(
@@ -60,7 +60,7 @@ fn fresh_store_stamps_v31_and_uses_scoped_diff_indexes() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(min_reader, 31);
+    assert_eq!(min_reader, 40);
 
     let explain = |sql: &str| -> Vec<String> {
         conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -125,11 +125,11 @@ fn reason_templates_compact_unresolved_texts_while_preserving_exact_rendered_rea
                 source_symbol: format!("{file}::caller"),
                 callee_name: callee.clone(),
                 kind: UnresolvedKind::Call,
-                resolution: Resolution::Unresolved {
+                resolution: std::sync::Arc::new(Resolution::Unresolved {
                     reason: format!(
                         "no resolution ladder rung matched \"{callee}\" in {file} family Python"
                     ),
-                },
+                }),
                 class: UnresolvedClass::Unresolved,
                 receiver: None,
                 site: None,
@@ -142,9 +142,9 @@ fn reason_templates_compact_unresolved_texts_while_preserving_exact_rendered_rea
         source_symbol: "src/a.py::caller".into(),
         callee_name: "edge_callee".into(),
         kind: UnresolvedKind::Call,
-        resolution: Resolution::Unresolved {
+        resolution: std::sync::Arc::new(Resolution::Unresolved {
             reason: "custom fallback with \"quotes\" and \\ backslash".into(),
-        },
+        }),
         class: UnresolvedClass::Unresolved,
         receiver: None,
         site: None,
@@ -223,8 +223,8 @@ fn reason_templates_compact_unresolved_texts_while_preserving_exact_rendered_rea
 }
 
 #[test]
-fn v30_to_v31_migration_preserves_every_rendered_reason_including_legacy_fallbacks() {
-    let dir = tmp_dir("v30-migration");
+fn v39_to_v40_migration_preserves_every_rendered_reason_including_legacy_fallbacks() {
+    let dir = tmp_dir("v39-migration");
     let db = dir.join("devmap.sqlite");
     {
         let store = Store::open(&db).unwrap();
@@ -238,11 +238,11 @@ fn v30_to_v31_migration_preserves_every_rendered_reason_including_legacy_fallbac
                 source_symbol: "pkg/one.py::alpha".into(),
                 callee_name: "ghost_a".into(),
                 kind: UnresolvedKind::Call,
-                resolution: Resolution::Unresolved {
+                resolution: std::sync::Arc::new(Resolution::Unresolved {
                     reason:
                         "no resolution ladder rung matched \"ghost_a\" in pkg/one.py family Python"
                             .into(),
-                },
+                }),
                 class: UnresolvedClass::Unresolved,
                 receiver: None,
                 site: None,
@@ -252,11 +252,11 @@ fn v30_to_v31_migration_preserves_every_rendered_reason_including_legacy_fallbac
                 source_symbol: "pkg/two.py::beta".into(),
                 callee_name: "ghost_b".into(),
                 kind: UnresolvedKind::Call,
-                resolution: Resolution::Unresolved {
+                resolution: std::sync::Arc::new(Resolution::Unresolved {
                     reason:
                         "no resolution ladder rung matched \"ghost_b\" in pkg/two.py family Python"
                             .into(),
-                },
+                }),
                 class: UnresolvedClass::Unresolved,
                 receiver: Some("self".into()),
                 site: None,
@@ -266,9 +266,9 @@ fn v30_to_v31_migration_preserves_every_rendered_reason_including_legacy_fallbac
                 source_symbol: "pkg/two.py::beta".into(),
                 callee_name: "legacy_call".into(),
                 kind: UnresolvedKind::Call,
-                resolution: Resolution::Unresolved {
+                resolution: std::sync::Arc::new(Resolution::Unresolved {
                     reason: "custom legacy diagnostic without file or callee".into(),
-                },
+                }),
                 class: UnresolvedClass::External {
                     module: "ext".into(),
                 },
@@ -316,14 +316,14 @@ fn v30_to_v31_migration_preserves_every_rendered_reason_including_legacy_fallbac
         let conn = Connection::open(&db).unwrap();
         let rows = read_view(&conn);
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
-        conn.execute_batch("PRAGMA user_version = 30;").unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V40_TO_V39).unwrap();
+        conn.execute_batch("PRAGMA user_version = 39;").unwrap();
         rows
     };
     assert_eq!(before.len(), 3);
 
-    // Reopen triggers v30 -> v31 migration.
-    let store = Store::open(&db).expect("v30 store must migrate cleanly to v31");
+    // Reopen triggers v39 -> v40 migration.
+    let store = Store::open(&db).expect("v39 store must migrate cleanly to v40");
     let conn = Connection::open(&db).unwrap();
     let after = read_view(&conn);
     assert_eq!(after, before);
@@ -456,9 +456,9 @@ fn pruning_retires_unreferenced_symbols_and_preserves_referenced_ones() {
                 source_symbol: sym.into(),
                 callee_name: callee.into(),
                 kind: UnresolvedKind::Call,
-                resolution: Resolution::Unresolved {
+                resolution: std::sync::Arc::new(Resolution::Unresolved {
                     reason: format!("no definition found for '{callee}' in 'mod.py'"),
-                },
+                }),
                 class: UnresolvedClass::Unresolved,
                 receiver: None,
                 site: None,

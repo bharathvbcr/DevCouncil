@@ -45,6 +45,8 @@ mod a_walk_names_only_the_gaps_it_touches;
 #[cfg(feature = "parse")]
 mod a_wrapped_callback_is_a_function;
 #[cfg(feature = "parse")]
+mod access_hydration;
+#[cfg(feature = "parse")]
 mod affected_counts_inline_tests;
 #[cfg(feature = "parse")]
 mod ambiguous_impact_seeds;
@@ -63,6 +65,8 @@ mod ask_scope;
 mod attack2_exit_close;
 #[cfg(feature = "parse")]
 mod attack3_verdict_pin;
+#[cfg(feature = "parse")]
+mod bloat_and_graph_intel;
 mod common;
 #[cfg(feature = "parse")]
 mod coupling_spans_inheritance;
@@ -76,6 +80,8 @@ mod dependencies_are_outbound;
 mod dependencies_attack;
 #[cfg(feature = "parse")]
 mod dependencies_close_attack;
+#[cfg(feature = "parse")]
+mod direct_store_queries_match_legacy;
 mod documentation_visibility;
 #[cfg(feature = "parse")]
 mod dynamic_references_clear_unwired;
@@ -101,15 +107,21 @@ mod impact_names_its_unresolved_callers;
 #[cfg(feature = "parse")]
 mod incomplete_answers_say_so;
 #[cfg(feature = "parse")]
+mod index_state_envelope;
+#[cfg(feature = "parse")]
 mod literal_sites;
 #[cfg(feature = "parse")]
 mod manifest_truncation_counts;
+#[cfg(feature = "parse")]
+mod miss_prose_and_recovery_hints;
 #[cfg(feature = "parse")]
 mod name_query_filters;
 #[cfg(feature = "parse")]
 mod neighbors_adversarial;
 #[cfg(feature = "parse")]
 mod neighbors_composition;
+#[cfg(feature = "parse")]
+mod package_anchored_subsystems;
 #[cfg(feature = "parse")]
 mod paired_reads_are_one_generation;
 #[cfg(feature = "parse")]
@@ -122,6 +134,8 @@ mod preview_unreadable_file;
 mod qualified_symbol_queries;
 #[cfg(feature = "parse")]
 mod query_cancellation;
+#[cfg(feature = "parse")]
+mod recovery_hints;
 #[cfg(feature = "parse")]
 mod refusal_cost_probe;
 #[cfg(feature = "parse")]
@@ -162,6 +176,8 @@ mod stateful_stacked_store;
 mod stored_edge_resolution_is_read_not_guessed;
 #[cfg(feature = "parse")]
 mod stored_edges_keep_the_confidence_their_evidence_earned;
+#[cfg(feature = "parse")]
+mod subsystem_boundary_surfaces;
 mod subsystem_handoff_paths_are_computed;
 #[cfg(feature = "parse")]
 mod subsystem_neighbours_are_computed;
@@ -178,6 +194,8 @@ mod unwired_is_not_import_blind;
 #[cfg(feature = "parse")]
 mod unwired_never_names_a_non_code_file;
 mod viz_projection;
+#[cfg(feature = "parse")]
+mod workspace_index_cache;
 mod workspace_registry_concurrency;
 #[cfg(feature = "parse")]
 mod workspace_search_totals;

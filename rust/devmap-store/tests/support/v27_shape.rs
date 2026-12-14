@@ -13,16 +13,17 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v31's normalized `symbols` table, `source_symbol_id`, reason templates, and
-/// `idx_unresolved_rows_live_source`. Materializes `source_symbol` and expanded
-/// reason strings back into the v30 shape and drops `symbols` and the partial
-/// source-file index.
-pub const REDUCE_V31_TO_V30: &str = "INSERT OR IGNORE INTO unresolved_texts (text)
+/// v40's normalized `symbols` table, `source_symbol_id`, reason templates, and
+/// `idx_unresolved_rows_source_symbol_id`. Materializes `source_symbol` and
+/// expanded reason strings back into the v39 shape, drops `symbols`, and
+/// restores v39's `idx_unresolved_rows_live_source` and
+/// `idx_unresolved_rows_source_symbol` indexes.
+pub const REDUCE_V40_TO_V39: &str = "INSERT OR IGNORE INTO unresolved_texts (text)
      SELECT DISTINCT replace(replace(r.text, '{{file}}', p.path), '{{callee}}', u.callee_name)
        FROM unresolved_rows u
        JOIN paths p            ON p.id = u.source_file_id
        JOIN unresolved_texts r ON r.id = u.reason_id;
-     CREATE TABLE unresolved_rows_v30 (
+     CREATE TABLE unresolved_rows_v39 (
          unresolved_id     INTEGER PRIMARY KEY,
          source_file_id    INTEGER NOT NULL REFERENCES paths(id),
          source_symbol     TEXT NOT NULL,
@@ -34,7 +35,7 @@ pub const REDUCE_V31_TO_V30: &str = "INSERT OR IGNORE INTO unresolved_texts (tex
          valid_to          INTEGER,
          CHECK (valid_to IS NULL OR valid_to > valid_from)
      );
-     INSERT INTO unresolved_rows_v30
+     INSERT INTO unresolved_rows_v39
          (unresolved_id, source_file_id, source_symbol, callee_name,
           reason_id, classification_id, receiver, valid_from, valid_to)
      SELECT u.unresolved_id,
@@ -54,7 +55,7 @@ pub const REDUCE_V31_TO_V30: &str = "INSERT OR IGNORE INTO unresolved_texts (tex
      DROP VIEW IF EXISTS generation_unresolved;
      DROP TABLE unresolved_rows;
      DROP TABLE symbols;
-     ALTER TABLE unresolved_rows_v30 RENAME TO unresolved_rows;
+     ALTER TABLE unresolved_rows_v39 RENAME TO unresolved_rows;
      DELETE FROM unresolved_texts
       WHERE id NOT IN (SELECT reason_id FROM unresolved_rows)
         AND id NOT IN (SELECT classification_id FROM unresolved_rows);
@@ -62,6 +63,10 @@ pub const REDUCE_V31_TO_V30: &str = "INSERT OR IGNORE INTO unresolved_texts (tex
          ON unresolved_rows(valid_to) WHERE valid_to IS NOT NULL;
      CREATE INDEX idx_unresolved_rows_callee
          ON unresolved_rows(callee_name);
+     CREATE INDEX idx_unresolved_rows_live_source
+         ON unresolved_rows(source_file_id);
+     CREATE INDEX idx_unresolved_rows_source_symbol
+         ON unresolved_rows(source_symbol) WHERE valid_to IS NULL;
      CREATE VIEW generation_unresolved AS
      SELECT g.id             AS generation_id,
             u.unresolved_id  AS ordinal,
@@ -78,6 +83,28 @@ pub const REDUCE_V31_TO_V30: &str = "INSERT OR IGNORE INTO unresolved_texts (tex
        JOIN generations g
          ON g.id >= u.valid_from
         AND (u.valid_to IS NULL OR g.id < u.valid_to);";
+
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
+
+/// v34's `payload_routes` table.
+#[allow(dead_code)]
+pub const REDUCE_V34_TO_V33: &str = "DROP TABLE IF EXISTS payload_routes;";
+
+/// v33's two generation-keyed precomputed tables and partial indexes.
+#[allow(dead_code)]
+pub const REDUCE_V33_TO_V32: &str = "DROP INDEX IF EXISTS idx_file_payloads_unconverted;
+     DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
+     DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
+     DROP TABLE IF EXISTS generation_edge_snapshots;
+     DROP TABLE IF EXISTS generation_status_summary;";
+
+/// v32's `ask_fts` virtual table.
+#[allow(dead_code)]
+pub const REDUCE_V32_TO_V31: &str = "DROP TABLE IF EXISTS ask_fts;";
 
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";

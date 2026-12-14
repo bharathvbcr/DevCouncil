@@ -84,9 +84,9 @@ fn row(n: usize) -> UnresolvedReference {
         source_symbol: format!("hub.py::sym_{n}"),
         callee_name: format!("callee_{n}"),
         kind: UnresolvedKind::Call,
-        resolution: Resolution::Unresolved {
+        resolution: std::sync::Arc::new(Resolution::Unresolved {
             reason: format!("reason_{n}"),
-        },
+        }),
         class: UnresolvedClass::Unresolved,
         receiver: if n.is_multiple_of(3) {
             None
@@ -242,9 +242,9 @@ fn interning_preserves_every_reason_byte_and_never_merges_two_rows() {
             source_symbol: format!("hub.py::sym_{n}"),
             callee_name: format!("callee_{n}"),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: reason.clone(),
-            },
+            }),
             class: UnresolvedClass::Unresolved,
             receiver: None,
             site: None,
@@ -255,13 +255,13 @@ fn interning_preserves_every_reason_byte_and_never_merges_two_rows() {
         source_symbol: "hub.py::ambiguous".into(),
         callee_name: "ambiguous_callee".into(),
         kind: UnresolvedKind::Call,
-        resolution: Resolution::AmbiguousGlobal {
+        resolution: std::sync::Arc::new(Resolution::AmbiguousGlobal {
             candidates: std::sync::Arc::<[(String, String)]>::from(vec![(
                 "a.py".to_string(),
                 "f".to_string(),
             )]),
             family: devmap_resolve::model::LangFamily::Python,
-        },
+        }),
         class: UnresolvedClass::Unresolved,
         receiver: Some("recv\0nul".to_string()),
         site: None,
@@ -430,8 +430,9 @@ fn the_ledger_carries_only_the_indexes_its_readers_use() {
             "idx_unresolved_rows_callee".to_string(),
             "idx_unresolved_rows_closed".to_string(),
             "idx_unresolved_rows_live_source".to_string(),
+            "idx_unresolved_rows_source_symbol_id".to_string(),
         ],
-        "the ledger should carry exactly impact's callee index, the prune's partial index, and the writer's live source-file index"
+        "the ledger should carry exactly impact's callee index, the prune's partial index, the incremental live-source index, and the partial source_symbol_id index"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -585,9 +586,9 @@ fn a_write_survives_rows_far_wider_than_a_row_is_expected_to_be() {
     // Spread across the sweep rather than clustered, so a writer that handles
     // a wide row only at the start or only at the end is still caught.
     for at in [0usize, 127, 128, 199] {
-        unresolved[at].resolution = Resolution::Unresolved {
-            reason: format!("{huge}{at}"),
-        };
+        unresolved[at].resolution = std::sync::Arc::new(Resolution::Unresolved {
+            reason: format!("{huge}){at}"),
+        });
     }
     let db = write_ledger(&dir, unresolved.clone());
     let stored = stored_rows(&db);
@@ -745,9 +746,9 @@ fn every_unresolved_class_keeps_its_own_label() {
             source_symbol: format!("hub.py::sym_{n}"),
             callee_name: format!("callee_{n}"),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: format!("reason_{n}"),
-            },
+            }),
             class: class.clone(),
             receiver: None,
             site: None,
@@ -835,9 +836,9 @@ fn every_row_keeps_its_own_source_file() {
             source_symbol: format!("{file}::sym_{n}"),
             callee_name: format!("callee_{n}"),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: format!("reason_{n}"),
-            },
+            }),
             class: UnresolvedClass::Unresolved,
             receiver: None,
             site: None,
@@ -910,8 +911,9 @@ fn expect_ledger_indexes(db: &Path) {
             "idx_unresolved_rows_callee".to_string(),
             "idx_unresolved_rows_closed".to_string(),
             "idx_unresolved_rows_live_source".to_string(),
+            "idx_unresolved_rows_source_symbol_id".to_string(),
         ],
-        "the finished store must still carry impact's callee index, the prune's partial index, and the live source-file index"
+        "the finished store must still carry impact's callee index, the prune's partial index, the incremental live-source index, and the partial source_symbol_id index"
     );
 }
 
@@ -961,9 +963,9 @@ fn a_cold_ledger_keeps_every_site_impact_names() {
             source_symbol: format!("{odd_path}::sym_{n}"),
             callee_name: (*name).to_string(),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: format!("reason_{n}"),
-            },
+            }),
             class: UnresolvedClass::Unresolved,
             receiver: if n == 4 {
                 Some("recv \"quoted\"".to_string())
@@ -978,9 +980,9 @@ fn a_cold_ledger_keeps_every_site_impact_names() {
         source_symbol: format!("{odd_path}::sym_long"),
         callee_name: long.clone(),
         kind: UnresolvedKind::Call,
-        resolution: Resolution::Unresolved {
+        resolution: std::sync::Arc::new(Resolution::Unresolved {
             reason: "reason_long".to_string(),
-        },
+        }),
         class: UnresolvedClass::Unresolved,
         receiver: None,
         site: None,
@@ -990,9 +992,9 @@ fn a_cold_ledger_keeps_every_site_impact_names() {
         source_symbol: format!("{odd_path}::sym_nul"),
         callee_name: nul_name.to_string(),
         kind: UnresolvedKind::Call,
-        resolution: Resolution::Unresolved {
+        resolution: std::sync::Arc::new(Resolution::Unresolved {
             reason: "reason_nul".to_string(),
-        },
+        }),
         class: UnresolvedClass::Unresolved,
         receiver: None,
         site: None,
