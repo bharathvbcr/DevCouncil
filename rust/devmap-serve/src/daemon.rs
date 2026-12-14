@@ -1805,7 +1805,7 @@ impl Daemon {
         // `CACHEDIR.TAG` is charged as a refusal of its directory, as discovery
         // charges it, so it costs the inventory a row and not the drain.
         let manifests = collect_project_manifests(&self.root)?;
-        let package_manifests =
+        let raw_package_manifests =
             devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
         // A moved HEAD used to force a full re-extraction because carry-forward
         // would mix two checkouts. That is required when the tree actually
@@ -1892,6 +1892,10 @@ impl Daemon {
                         let hashes = self.store.latest_file_hashes()?;
                         let stored = self.store.latest_discovery_inventory()?;
                         let excluded = devmap_store::excluded_by_policy_inventory(&scanned.report);
+                        let scanned_package_manifests =
+                            raw_package_manifests.clone().retain_indexed_packages(
+                                scanned.sources.iter().map(|(path, _)| path.as_str()),
+                            );
                         if scanned.matches_file_hashes(&hashes)
                             && devmap_store::DiscoveryInventory::of(&scanned.report, &manifests)
                                 == stored
@@ -1899,7 +1903,7 @@ impl Daemon {
                             && self.store.latest_policy_rule_set()?.as_deref()
                                 == Some(policy_rule_set.as_str())
                             && self.store.latest_package_manifests()?.fingerprint
-                                == package_manifests.fingerprint
+                                == scanned_package_manifests.fingerprint
                         {
                             self.store.restamp_latest_head(&head.sha)?;
                             self.store.clear_claimed_pending_paths(&succeeded)?;
@@ -1951,6 +1955,8 @@ impl Daemon {
                     Some(excluded),
                 )
             };
+        let package_manifests = raw_package_manifests
+            .retain_indexed_packages(extractions.iter().map(|ext| ext.file_path.as_str()));
         // Prefer the CLI's identical-tree restamp before resolve/analyze: a
         // batch whose bytes still match the latest generation (touch,
         // rewrite-same-content, empty HEAD move already handled above) must not

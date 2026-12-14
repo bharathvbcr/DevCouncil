@@ -538,7 +538,8 @@ fn run_build(
     let manifests = progress.timed("discovering project manifests", || {
         collect_project_manifests(path)
     })?;
-    let package_manifests = devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
+    let package_manifests = devmap_extract::PackageManifestSet::from_project_manifests(&manifests)
+        .retain_indexed_packages(scanned.sources.iter().map(|(path, _)| path.as_str()));
     let manifest_refused: Vec<&(String, devmap_extract::model::DiscoverySkipReason)> = manifests
         .refusals
         .iter()

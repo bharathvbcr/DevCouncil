@@ -1137,7 +1137,13 @@ impl Store {
                     "project manifests could not be compared to the indexed generation: {error}"
                 ))
             })?;
-        Ok(crate::DiscoveryInventory::of(&scanned.report, &manifests) == stored)
+        if crate::DiscoveryInventory::of(&scanned.report, &manifests) != stored {
+            return Ok(false);
+        }
+        let current_packages =
+            devmap_extract::PackageManifestSet::from_project_manifests(&manifests)
+                .retain_indexed_packages(scanned.hashes.iter().map(|(path, _)| path.as_str()));
+        Ok(self.latest_package_manifests()?.fingerprint == current_packages.fingerprint)
     }
 
     /// Whether the latest generation's stored edges may be trusted as they are:
@@ -2668,6 +2674,19 @@ generation {latest}; run `devmap status` to re-verify",
                         .map(str::to_string)
                         .collect(),
                 }),
+            ));
+        }
+        let current_packages =
+            devmap_extract::PackageManifestSet::from_project_manifests(&manifests)
+                .retain_indexed_packages(scanned.hashes.iter().map(|(path, _)| path.as_str()));
+        if self.latest_package_manifests()?.fingerprint != current_packages.fingerprint {
+            return Ok((
+                Some(false),
+                Some(
+                    "project package manifests differ from the indexed generation; rebuild required"
+                        .to_string(),
+                ),
+                None,
             ));
         }
         // HEAD is provenance: an identical tree remains current after an empty

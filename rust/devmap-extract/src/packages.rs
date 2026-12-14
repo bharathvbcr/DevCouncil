@@ -547,6 +547,138 @@ impl PackageManifestSet {
         dependents.sort_by(|a, b| a.package_id.cmp(&b.package_id));
         dependents
     }
+
+    /// Validate package membership against the generation's indexed source file
+    /// paths, pruning non-root leaf packages that govern zero indexed files.
+    ///
+    /// Preserves:
+    /// - root manifests (`is_root == true`), including virtual workspace roots;
+    /// - non-root packages whose `member_prefixes` or `root_dir` match at least
+    ///   one indexed source file; and
+    /// - non-root workspace/umbrella parents whose `member_prefixes` or
+    ///   `root_dir` enclose at least one retained non-root member package.
+    ///
+    /// Internal dependency links (`target_package_id`) pointing to pruned
+    /// packages are cleared to `None`, and [`Self::fingerprint`] is recomputed
+    /// over the resulting canonical package set.
+    pub fn retain_indexed_packages<I, S>(self, indexed_files: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut indexed: Vec<String> = indexed_files
+            .into_iter()
+            .map(|path| normalize_dir(path.as_ref()))
+            .filter(|path| !path.is_empty() && is_code_source_file(path))
+            .collect();
+        indexed.sort();
+        indexed.dedup();
+
+        let mut keep = vec![false; self.packages.len()];
+        for (idx, pkg) in self.packages.iter().enumerate() {
+            if pkg.is_root || package_has_indexed_file(pkg, &indexed) {
+                keep[idx] = true;
+            }
+        }
+
+        // Preserve non-root umbrella/workspace parents that enclose any
+        // retained non-root member package (even if the member's indexed files
+        // live outside its own `root_dir`, e.g. via custom `lib_path`).
+        let kept_non_root_dirs: Vec<&str> = self
+            .packages
+            .iter()
+            .enumerate()
+            .filter(|(idx, pkg)| keep[*idx] && !pkg.is_root && !pkg.root_dir.is_empty())
+            .map(|(_, pkg)| pkg.root_dir.as_str())
+            .collect();
+        for (idx, pkg) in self.packages.iter().enumerate() {
+            if keep[idx] {
+                continue;
+            }
+            let encloses_valid_member = kept_non_root_dirs
+                .iter()
+                .any(|member_dir| package_encloses_path(pkg, member_dir));
+            if encloses_valid_member {
+                keep[idx] = true;
+            }
+        }
+
+        let kept_ids: BTreeSet<String> = self
+            .packages
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| keep[*idx])
+            .map(|(_, pkg)| pkg.package_id.clone())
+            .collect();
+
+        let mut retained: Vec<PackageBoundary> = self
+            .packages
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| keep[*idx])
+            .map(|(_, mut pkg)| {
+                for dep in &mut pkg.dependencies {
+                    if let Some(target_id) = dep.target_package_id.as_deref() {
+                        if !kept_ids.contains(target_id) {
+                            dep.target_package_id = None;
+                        }
+                    }
+                }
+                pkg
+            })
+            .collect();
+        retained.shrink_to_fit();
+        Self::from_packages(retained)
+    }
+}
+
+fn is_code_source_file(path: &str) -> bool {
+    let lang = crate::languages::detect_language(std::path::Path::new(path));
+    !matches!(
+        lang,
+        "markdown" | "json" | "yaml" | "makefile" | "toml" | "config" | "generic"
+    )
+}
+
+fn package_has_indexed_file(pkg: &PackageBoundary, sorted_indexed: &[String]) -> bool {
+    let manifest_path = normalize_dir(&pkg.manifest_path);
+    pkg.member_prefixes
+        .iter()
+        .any(|prefix| has_indexed_match(sorted_indexed, prefix, &manifest_path))
+        || (!pkg.root_dir.is_empty()
+            && has_indexed_match(sorted_indexed, &pkg.root_dir, &manifest_path))
+}
+
+fn package_encloses_path(pkg: &PackageBoundary, target_path: &str) -> bool {
+    pkg.member_prefixes
+        .iter()
+        .any(|prefix| path_matches_prefix(target_path, prefix))
+        || (!pkg.root_dir.is_empty() && path_matches_prefix(target_path, &pkg.root_dir))
+}
+
+fn has_indexed_match(sorted_indexed: &[String], prefix: &str, excluded_manifest: &str) -> bool {
+    if prefix.is_empty() || sorted_indexed.is_empty() {
+        return false;
+    }
+    if prefix != excluded_manifest
+        && sorted_indexed
+            .binary_search_by(|path| path.as_str().cmp(prefix))
+            .is_ok()
+    {
+        return true;
+    }
+    let slash_prefix = format!("{prefix}/");
+    let mut idx = sorted_indexed.partition_point(|path| path.as_str() < slash_prefix.as_str());
+    while let Some(path) = sorted_indexed.get(idx) {
+        if !path.starts_with(&slash_prefix) {
+            break;
+        }
+        if path != excluded_manifest {
+            return true;
+        }
+        idx += 1;
+    }
+    false
 }
 
 fn ecosystem_priority(ecosystem: &str) -> u8 {
@@ -802,6 +934,170 @@ mod tests {
             set.owner_of("rust/app/src/main.rs")
                 .map(|p| p.root_dir.as_str()),
             Some("rust/app")
+        );
+    }
+
+    #[test]
+    fn retain_indexed_packages_prunes_orphan_leaf_and_clears_dangling_deps() {
+        let manifests = ProjectManifests {
+            rust_crates: vec![
+                RustCrateManifest {
+                    dir: "crates/app".to_string(),
+                    names: vec!["app".to_string()],
+                    dependencies: vec![
+                        RustDependency {
+                            name: "core".to_string(),
+                            package: None,
+                            unresolved_inherited: false,
+                            path: Some(RustDependencyPath {
+                                base: "crates/app".to_string(),
+                                path: "../core".to_string(),
+                                inherited: false,
+                            }),
+                        },
+                        RustDependency {
+                            name: "orphan".to_string(),
+                            package: None,
+                            unresolved_inherited: false,
+                            path: Some(RustDependencyPath {
+                                base: "crates/app".to_string(),
+                                path: "../orphan".to_string(),
+                                inherited: false,
+                            }),
+                        },
+                    ],
+                    ..RustCrateManifest::default()
+                },
+                RustCrateManifest {
+                    dir: "crates/core".to_string(),
+                    names: vec!["core".to_string()],
+                    ..RustCrateManifest::default()
+                },
+                RustCrateManifest {
+                    dir: "crates/orphan".to_string(),
+                    names: vec!["orphan".to_string()],
+                    ..RustCrateManifest::default()
+                },
+            ],
+            go_modules: vec![GoModule {
+                prefix: "example.com/empty".to_string(),
+                dir: "services/empty".to_string(),
+                replaces: vec![],
+            }],
+            ..ProjectManifests::default()
+        };
+
+        let unfiltered = PackageManifestSet::from_project_manifests(&manifests);
+        assert_eq!(unfiltered.packages.len(), 4);
+
+        let pruned = unfiltered
+            .clone()
+            .retain_indexed_packages(["crates/app/src/main.rs", "crates/core/src/lib.rs"]);
+        assert_ne!(
+            pruned.fingerprint, unfiltered.fingerprint,
+            "fingerprint must be recomputed after pruning"
+        );
+        assert_eq!(pruned.packages.len(), 2);
+        assert!(pruned.package_by_id("rust:crates/app").is_some());
+        assert!(pruned.package_by_id("rust:crates/core").is_some());
+        assert!(pruned.package_by_id("rust:crates/orphan").is_none());
+        assert!(pruned.package_by_id("go:services/empty").is_none());
+
+        let app = pruned.package_by_id("rust:crates/app").unwrap();
+        let core_dep = app
+            .dependencies
+            .iter()
+            .find(|d| d.target_name == "core")
+            .unwrap();
+        assert_eq!(
+            core_dep.target_package_id.as_deref(),
+            Some("rust:crates/core")
+        );
+        let orphan_dep = app
+            .dependencies
+            .iter()
+            .find(|d| d.target_name == "orphan")
+            .unwrap();
+        assert_eq!(
+            orphan_dep.target_package_id, None,
+            "dangling internal dependency link to pruned package must be cleared"
+        );
+        assert!(pruned.dependents_of("rust:crates/orphan").is_empty());
+        assert_eq!(pruned.dependents_of("rust:crates/core").len(), 1);
+    }
+
+    #[test]
+    fn retain_indexed_packages_preserves_virtual_workspace_roots_and_umbrella_parents() {
+        let set = PackageManifestSet::from_packages(vec![
+            PackageBoundary {
+                package_id: "rust:.".to_string(),
+                name: "virtual-workspace".to_string(),
+                ecosystem: "rust".to_string(),
+                root_dir: String::new(),
+                manifest_path: "Cargo.toml".to_string(),
+                is_root: true,
+                member_prefixes: vec![],
+                dependencies: vec![],
+            },
+            PackageBoundary {
+                package_id: "rust:crates/member".to_string(),
+                name: "member".to_string(),
+                ecosystem: "rust".to_string(),
+                root_dir: "crates/member".to_string(),
+                manifest_path: "crates/member/Cargo.toml".to_string(),
+                is_root: false,
+                member_prefixes: vec!["crates/member".to_string()],
+                dependencies: vec![],
+            },
+            PackageBoundary {
+                package_id: "ts_workspace:web".to_string(),
+                name: "web-umbrella".to_string(),
+                ecosystem: "ts_workspace".to_string(),
+                root_dir: "web".to_string(),
+                manifest_path: "web/package.json".to_string(),
+                is_root: false,
+                member_prefixes: vec!["web".to_string()],
+                dependencies: vec![],
+            },
+            PackageBoundary {
+                package_id: "ts_workspace:web/packages/ui".to_string(),
+                name: "@web/ui".to_string(),
+                ecosystem: "ts_workspace".to_string(),
+                root_dir: "web/packages/ui".to_string(),
+                manifest_path: "web/packages/ui/package.json".to_string(),
+                is_root: false,
+                member_prefixes: vec!["web/packages/ui".to_string()],
+                dependencies: vec![],
+            },
+            PackageBoundary {
+                package_id: "ts_workspace:archived".to_string(),
+                name: "archived-umbrella".to_string(),
+                ecosystem: "ts_workspace".to_string(),
+                root_dir: "archived".to_string(),
+                manifest_path: "archived/package.json".to_string(),
+                is_root: false,
+                member_prefixes: vec!["archived".to_string()],
+                dependencies: vec![],
+            },
+        ]);
+
+        let retained =
+            set.retain_indexed_packages(["crates/member/src/lib.rs", "web/packages/ui/index.ts"]);
+        assert!(
+            retained.package_by_id("rust:.").is_some(),
+            "virtual workspace root (is_root == true) must be preserved"
+        );
+        assert!(retained.package_by_id("rust:crates/member").is_some());
+        assert!(
+            retained.package_by_id("ts_workspace:web").is_some(),
+            "umbrella workspace parent with valid member must be preserved"
+        );
+        assert!(retained
+            .package_by_id("ts_workspace:web/packages/ui")
+            .is_some());
+        assert!(
+            retained.package_by_id("ts_workspace:archived").is_none(),
+            "non-root workspace with zero indexed files and zero valid members must be pruned"
         );
     }
 }

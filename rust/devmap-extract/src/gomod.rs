@@ -1061,50 +1061,17 @@ fn collect_project_manifests_with(
     root: &Path,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<ProjectManifests> {
-    let walk_root = root.to_path_buf();
-    let marker_errors = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
-        String,
-        String,
-    >::new()));
-    let marker_error_writer = std::sync::Arc::clone(&marker_errors);
-    // The same rule sources as discovery, from the same owner: a manifest the
-    // cold walk skips must not be read by this one, or a `.ignore`d `go.mod`
-    // would map modules for sources the graph never holds.
-    let walker = crate::walk_builder_with_filter(root, None, move |entry| {
-        if entry.path() == walk_root || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            return true;
-        }
-        match crate::is_cache_directory(entry.path()) {
-            Ok(tagged) => !tagged,
-            Err(error) => {
-                // Let the walk report a directory it cannot open through
-                // the below-root refusal path below. Discovery already
-                // accounts for that hole.
-                if fs::read_dir(entry.path()).is_err() {
-                    return true;
-                }
-                // An unreadable marker inside a readable directory is the
-                // directory refused, as discovery refuses it — not the
-                // whole pass failed. Failing it here failed every daemon
-                // drain of the tree, while `devmap build`'s discovery had
-                // already recorded the same directory and carried on.
-                // Worded as discovery words it, so the two passes' rows
-                // for one directory are one row.
-                if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-                    crate::recover_lock(&marker_error_writer).insert(
-                        relative.to_string_lossy().replace('\\', "/"),
-                        format!("CACHEDIR.TAG could not be examined: {error}"),
-                    );
-                }
-                false
-            }
-        }
-    })
+    // The same rule sources and directory filter as source discovery: a
+    // manifest under a `.ignore`d, policy-excluded (`testdata`, default/env
+    // prefixes), or cache-tagged directory must not be read by this pass.
+    let policy = std::sync::Arc::new(crate::PathPolicy::for_root(root));
+    let (walk_builder, walk_record) =
+        crate::walk_builder_with_policy_and_cache_filter(root, policy, true);
     // In parallel: this walk is on the warm build path now, where it was
     // a third of a no-change build single-threaded. Nothing below depends
     // on visit order — every collection is sorted, or is a set, before it
     // leaves this function.
-    .build_parallel();
+    let walker = walk_builder.build_parallel();
     let found = std::sync::Mutex::new(Found::default());
     walker.run(|| {
         Box::new(|result| {
@@ -1170,7 +1137,7 @@ fn collect_project_manifests_with(
         return Err(error.into());
     }
     refusals.extend(
-        std::mem::take(&mut *crate::recover_lock(&marker_errors))
+        std::mem::take(&mut *crate::recover_lock(&walk_record.unreadable_markers))
             .into_iter()
             .map(|(path, reason)| (path, DiscoverySkipReason::Unreadable { reason })),
     );
@@ -2024,5 +1991,138 @@ mod parse_guard_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_walker_prunes_policy_excluded_dirs_for_both_sources_and_manifests() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-shared-walker-parity-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        // Active crate.
+        fs::create_dir_all(root.join("crates/app/src")).unwrap();
+        fs::write(
+            root.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/app/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        // Excluded `testdata/` fixtures with Rust, Swift, and Gradle manifests.
+        fs::create_dir_all(root.join("rust/testdata/accuracy/rust_pkg/src")).unwrap();
+        fs::write(
+            root.join("rust/testdata/accuracy/rust_pkg/Cargo.toml"),
+            "[package]\nname = \"fixture_rust\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rust/testdata/accuracy/rust_pkg/src/lib.rs"),
+            "pub fn fixture() {}\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("rust/testdata/accuracy/swift_pkg/Sources/Core")).unwrap();
+        fs::write(
+            root.join("rust/testdata/accuracy/swift_pkg/Package.swift"),
+            "let package = Package(name: \"Fix\", targets: [.target(name: \"Core\")])\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rust/testdata/accuracy/swift_pkg/Sources/Core/Core.swift"),
+            "public struct Core {}\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("rust/testdata/accuracy/gradle_pkg/app")).unwrap();
+        fs::write(
+            root.join("rust/testdata/accuracy/gradle_pkg/settings.gradle"),
+            "include ':app'\n",
+        )
+        .unwrap();
+
+        // Cache-tagged directory.
+        fs::create_dir_all(root.join("cached/src")).unwrap();
+        fs::write(
+            root.join("cached/CACHEDIR.TAG"),
+            crate::CACHEDIR_TAG_SIGNATURE,
+        )
+        .unwrap();
+        fs::write(
+            root.join("cached/Cargo.toml"),
+            "[package]\nname = \"cached_pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("cached/src/lib.rs"), "pub fn cached() {}\n").unwrap();
+
+        let scanned = crate::scan_tree(&root).unwrap();
+        let manifests = collect_project_manifests(&root).unwrap();
+
+        assert_eq!(
+            scanned
+                .sources
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>(),
+            vec!["crates/app/Cargo.toml", "crates/app/src/lib.rs"]
+        );
+        assert_eq!(
+            manifests
+                .rust_crates
+                .iter()
+                .map(|c| c.dir.as_str())
+                .collect::<Vec<_>>(),
+            vec!["crates/app"]
+        );
+        assert!(
+            manifests.swift_targets.is_empty(),
+            "excluded testdata Swift targets must not be collected: {:?}",
+            manifests.swift_targets
+        );
+        assert!(
+            manifests.gradle_modules.is_empty(),
+            "excluded testdata Gradle modules must not be collected: {:?}",
+            manifests.gradle_modules
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fixture_rooted_walk_never_prunes_walk_root_named_testdata() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-fixture-root-testdata-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let fixture_root = base.join("testdata/accuracy/sample");
+        fs::create_dir_all(fixture_root.join("src")).unwrap();
+        fs::write(
+            fixture_root.join("Cargo.toml"),
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(fixture_root.join("src/lib.rs"), "pub fn sample() {}\n").unwrap();
+
+        let scanned = crate::scan_tree(&fixture_root).unwrap();
+        let manifests = collect_project_manifests(&fixture_root).unwrap();
+
+        assert_eq!(
+            scanned
+                .sources
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Cargo.toml", "src/lib.rs"]
+        );
+        assert_eq!(
+            manifests.rust_crates.len(),
+            1,
+            "walk_root itself must never be pruned when rooted inside testdata"
+        );
+        assert_eq!(manifests.rust_crates[0].names, vec!["sample"]);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

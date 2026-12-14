@@ -606,6 +606,94 @@ where
     builder
 }
 
+/// Directory-pruning outcomes recorded by
+/// [`walk_builder_with_policy_and_cache_filter`].
+pub(crate) struct PolicyWalkRecord {
+    pub pruned: std::sync::Arc<std::sync::Mutex<BTreeMap<String, DiscoverySkipReason>>>,
+    pub unreadable_markers: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+}
+
+/// Build an [`ignore::WalkBuilder`] rooted at `root` that composes
+/// [`walk_builder_with_filter`] (`.git` pointer exclude rules),
+/// [`PathPolicy::evaluate_dir`], and [`is_cache_directory`] (`CACHEDIR.TAG`
+/// pruning).
+///
+/// Both source discovery ([`walk_candidates`]) and manifest discovery
+/// (`collect_project_manifests_with`) delegate directory pruning here so
+/// policy and cache exclusions cannot drift between the two walks.
+///
+/// Never prunes `root` itself: pointing DevMap at an excluded or tagged
+/// directory (such as fixture-rooted accuracy tests) is an explicit request.
+///
+/// When `defer_unreadable_dirs` is `true` (used by manifest collection), an
+/// [`is_cache_directory`] error on a directory that `fs::read_dir` itself
+/// cannot open returns `true` so the walker steps over it without
+/// double-recording a refusal already disclosed by source discovery.
+pub(crate) fn walk_builder_with_policy_and_cache_filter(
+    root: &Path,
+    policy: std::sync::Arc<PathPolicy>,
+    defer_unreadable_dirs: bool,
+) -> (ignore::WalkBuilder, PolicyWalkRecord) {
+    let pruned: std::sync::Arc<std::sync::Mutex<BTreeMap<String, DiscoverySkipReason>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let unreadable_markers: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let walk_root = root.to_path_buf();
+    let pruned_writer = std::sync::Arc::clone(&pruned);
+    let unreadable_writer = std::sync::Arc::clone(&unreadable_markers);
+    let builder = walk_builder_with_filter(root, None, move |entry| {
+        if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            return true;
+        }
+        // Never prune the root the caller asked for: pointing devmap at a
+        // tagged or excluded directory is a request, not an accident.
+        if entry.path() == walk_root {
+            return true;
+        }
+        if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+            if let Some(rel_str) = relative.to_str() {
+                if let Ok(rel_key) = repo_relative_key(rel_str) {
+                    if let Some(reason) = policy.evaluate_dir(&rel_key) {
+                        recover_lock(&pruned_writer).insert(rel_key, reason);
+                        return false;
+                    }
+                }
+            }
+        }
+        match is_cache_directory(entry.path()) {
+            Ok(false) => true,
+            Ok(true) => {
+                if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+                    recover_lock(&pruned_writer).insert(
+                        relative.to_string_lossy().replace('\\', "/"),
+                        DiscoverySkipReason::NonSource,
+                    );
+                }
+                false
+            }
+            Err(error) => {
+                if defer_unreadable_dirs && fs::read_dir(entry.path()).is_err() {
+                    return true;
+                }
+                if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+                    recover_lock(&unreadable_writer).insert(
+                        relative.to_string_lossy().replace('\\', "/"),
+                        format!("CACHEDIR.TAG could not be examined: {error}"),
+                    );
+                }
+                false
+            }
+        }
+    });
+    (
+        builder,
+        PolicyWalkRecord {
+            pruned,
+            unreadable_markers,
+        },
+    )
+}
+
 /// Which rule files the walk reads: the one statement [`walk_builder`] builds
 /// from and [`is_gitignored`] evaluates against.
 struct WalkRules {
@@ -2857,54 +2945,9 @@ fn walk_candidates(
     // `Fn + Send + Sync + 'static`, and this is the honest way to get an answer
     // back out of it.
     let policy = std::sync::Arc::new(PathPolicy::for_root(root));
-    let policy_filter = std::sync::Arc::clone(&policy);
-    let pruned: std::sync::Arc<std::sync::Mutex<BTreeMap<String, DiscoverySkipReason>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-    let unreadable = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-    let unreadable_writer = std::sync::Arc::clone(&unreadable);
-    let walk_root = root.to_path_buf();
-    let pruned_writer = std::sync::Arc::clone(&pruned);
-    let walker = walk_builder_with_filter(root, None, move |entry| {
-        if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            return true;
-        }
-        // Never prune the root the caller asked for: pointing devmap at a
-        // tagged directory is a request, not an accident.
-        if entry.path() == walk_root {
-            return true;
-        }
-        if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-            if let Some(rel_str) = relative.to_str() {
-                if let Ok(rel_key) = repo_relative_key(rel_str) {
-                    if let Some(reason) = policy_filter.evaluate_dir(&rel_key) {
-                        recover_lock(&pruned_writer).insert(rel_key, reason);
-                        return false;
-                    }
-                }
-            }
-        }
-        match is_cache_directory(entry.path()) {
-            Ok(false) => return true,
-            Ok(true) => {}
-            Err(error) => {
-                if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-                    recover_lock(&unreadable_writer).insert(
-                        relative.to_string_lossy().replace('\\', "/"),
-                        error.to_string(),
-                    );
-                }
-                return false;
-            }
-        }
-        if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-            recover_lock(&pruned_writer).insert(
-                relative.to_string_lossy().replace('\\', "/"),
-                DiscoverySkipReason::NonSource,
-            );
-        }
-        false
-    })
-    .build();
+    let (walk_builder, walk_record) =
+        walk_builder_with_policy_and_cache_filter(root, std::sync::Arc::clone(&policy), false);
+    let walker = walk_builder.build();
 
     for result in walker {
         if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -3069,17 +3112,17 @@ fn walk_candidates(
     // the ordinary case, like a README beside the code, not a gap in coverage.
     // Recording it at all is what keeps the report honest about the subtree it
     // did not walk.
-    for (directory, reason) in recover_lock(&pruned).iter() {
+    for (directory, reason) in recover_lock(&walk_record.pruned).iter() {
         report
             .skipped_paths
             .push((directory.clone(), reason.clone()));
     }
 
-    for (directory, reason) in recover_lock(&unreadable).iter() {
+    for (directory, reason) in recover_lock(&walk_record.unreadable_markers).iter() {
         report.skipped_paths.push((
             directory.clone(),
             DiscoverySkipReason::Unreadable {
-                reason: format!("CACHEDIR.TAG could not be examined: {reason}"),
+                reason: reason.clone(),
             },
         ));
     }
