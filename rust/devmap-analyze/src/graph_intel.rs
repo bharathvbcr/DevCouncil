@@ -23,6 +23,10 @@
 //! `hotspots` from a repository with no history is never the same answer as an
 //! empty one from a repository whose files nothing has touched.
 
+use crate::arch::{
+    analyze_architecture, is_excluded_cycle_path, SubsystemCycle, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
+    SUBSYSTEM_CYCLE_CAP,
+};
 use crate::bloat::SymbolSizeRecord;
 use crate::dead_clusters::strongly_connected_components;
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,6 +156,8 @@ pub struct GraphIntel {
     pub god_nodes_total: usize,
     pub circular_imports: Vec<ImportCycle>,
     pub circular_imports_total: usize,
+    pub subsystem_cycles: Vec<SubsystemCycle>,
+    pub subsystem_cycles_total: usize,
     pub hotspots: Vec<Hotspot>,
     /// Scored candidates before the cap.
     pub hotspots_total: usize,
@@ -171,6 +177,10 @@ impl GraphIntel {
 
     pub fn circular_imports_truncated(&self) -> bool {
         self.circular_imports_total > self.circular_imports.len()
+    }
+
+    pub fn subsystem_cycles_truncated(&self) -> bool {
+        self.subsystem_cycles_total > self.subsystem_cycles.len()
     }
 
     pub fn hotspots_truncated(&self) -> bool {
@@ -219,29 +229,11 @@ fn name_of(node_id: &str) -> &str {
     }
 }
 
-/// Package barrel / module-root files across Python, Rust, and JS/TS.
-///
-/// `__init__.py`, `mod.rs`, and JS/TS `index.*` files re-export their siblings
-/// and are imported by them, so nearly every package forms a cycle through one
-/// — true, and not actionable.
+/// Module barrel roots (`__init__.py`, `lib.rs`, `mod.rs`, `index.ts`).
+/// Re-exported here for unit tests; delegates to [`crate::arch::is_module_barrel`].
+#[cfg(test)]
 fn is_package_init(path: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    matches!(
-        normalized.rsplit('/').next(),
-        Some(
-            "__init__.py"
-                | "mod.rs"
-                | "index.js"
-                | "index.jsx"
-                | "index.mjs"
-                | "index.cjs"
-                | "index.ts"
-                | "index.tsx"
-                | "index.mts"
-                | "index.cts"
-                | "index.d.ts"
-        )
-    )
+    crate::arch::is_module_barrel(path)
 }
 
 /// Rank the graph's hubs, find its import cycles, and score its hotspots.
@@ -288,6 +280,7 @@ pub fn graph_intel_with_options(
     GraphIntel::default()
         .with_god_nodes(edges, symbol_sizes, caps.god_nodes)
         .with_import_cycles(edges, caps.circular_imports)
+        .with_subsystem_cycles(edges)
         .with_hotspots(edges, churn, known_files, symbol_sizes, caps.hotspots)
 }
 
@@ -398,7 +391,12 @@ impl GraphIntel {
                 continue;
             }
             let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
-            if source == target || is_package_init(source) || is_package_init(target) {
+            if source == target
+                || is_excluded_cycle_path(source)
+                || is_excluded_cycle_path(target)
+                || devmap_extract::languages::is_test_path(source)
+                || devmap_extract::languages::is_test_path(target)
+            {
                 continue;
             }
             let source_index = match index_of.get(source) {
@@ -457,6 +455,21 @@ impl GraphIntel {
         self
     }
 
+    /// Detect strongly connected components at the subsystem level across
+    /// high-confidence production `Imports`, `Calls`, `Implements`, and
+    /// `Extends` edges.
+    fn with_subsystem_cycles(mut self, edges: &[ResolvedEdge]) -> Self {
+        let analysis = analyze_architecture(
+            edges,
+            None,
+            DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
+            SUBSYSTEM_CYCLE_CAP,
+        );
+        self.subsystem_cycles = analysis.subsystem_cycles;
+        self.subsystem_cycles_total = analysis.subsystem_cycles_total;
+        self
+    }
+
     /// Churn × coupling (× file size context): how often a file changes,
     /// weighted by how much of the repository imports or calls into it and by
     /// its cumulative body size when available.
@@ -489,7 +502,10 @@ impl GraphIntel {
                 continue;
             }
             let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
-            if source == target {
+            if source == target
+                || devmap_extract::languages::is_test_path(source)
+                || devmap_extract::languages::is_test_path(target)
+            {
                 continue;
             }
             coupling_pairs.insert((source, target));
@@ -522,8 +538,12 @@ impl GraphIntel {
             // Only files this generation indexed. Churn names every path git
             // touched, including ones deleted since and ones no extractor can
             // read; a hotspot the rest of the artifact has never heard of is
-            // not actionable.
-            .filter(|(path, _)| known_files.contains(path.as_str()))
+            // not actionable. Test files are excluded for the same reason as
+            // `with_god_nodes`: refactor risk is a production metric.
+            .filter(|(path, _)| {
+                known_files.contains(path.as_str())
+                    && !devmap_extract::languages::is_test_path(path)
+            })
             .map(|(path, commits)| {
                 let inbound = fan_in.get(path.as_str()).copied().unwrap_or(0);
                 let inbound_calls = call_fan_in.get(path.as_str()).copied().unwrap_or(0);
@@ -620,6 +640,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -735,6 +756,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -749,6 +771,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -770,6 +793,7 @@ mod tests {
                 resolution: None,
                 details: None,
                 evidence: None,
+                access_mode: None,
             },
             // Distinct second caller
             call_edge("app/b.py::other", "core/hub.py::hub", 0.8),
@@ -837,6 +861,27 @@ mod tests {
     }
 
     #[test]
+    fn import_cycles_exclude_canonical_and_plural_test_files() {
+        let edges = vec![
+            // Production cycle: must be reported.
+            import_edge("src/a.rs", "src/b.rs"),
+            import_edge("src/b.rs", "src/a.rs"),
+            // Test directory cycle: must be excluded.
+            import_edge("rust/devmap-cli/tests/a.rs", "rust/devmap-cli/tests/b.rs"),
+            import_edge("rust/devmap-cli/tests/b.rs", "rust/devmap-cli/tests/a.rs"),
+            // Plural *_tests.* cycle with production file: must be excluded.
+            import_edge("src/core.rs", "src/core_tests.rs"),
+            import_edge("src/core_tests.rs", "src/core.rs"),
+        ];
+        let intel = graph_intel(&edges, &churn_of(&[]), &BTreeSet::new());
+        assert_eq!(intel.circular_imports_total, 1);
+        assert_eq!(
+            intel.circular_imports[0].nodes,
+            vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
+        );
+    }
+
+    #[test]
     fn hotspots_enforce_metric_floor_and_incorporate_call_fan_in_and_file_size() {
         let churn = churn_of(&[("src/big.rs", 4), ("src/small.rs", 4)]);
         let known: BTreeSet<&str> = ["src/big.rs", "src/small.rs"].into_iter().collect();
@@ -882,5 +927,56 @@ mod tests {
         assert_eq!(intel.hotspots[1].fan_in, 0);
         assert_eq!(intel.hotspots[1].call_fan_in, 0);
         assert!(intel.hotspots[0].score > intel.hotspots[1].score);
+    }
+
+    #[test]
+    fn hotspots_exclude_test_files_and_test_importers() {
+        let churn = churn_of(&[
+            ("rust/devmap-cli/tests/it.rs", 100),
+            ("src/core_tests.rs", 80),
+            ("src/widget.tests.ts", 70),
+            ("src/widget-tests.js", 60),
+            ("src/core.rs", 5),
+        ]);
+        let known: BTreeSet<&str> = churn.commits_by_path.keys().map(String::as_str).collect();
+        let edges = vec![
+            import_edge("src/app.rs", "src/core.rs"),
+            // Test importers must not inflate production fan-in.
+            import_edge("rust/devmap-cli/tests/it.rs", "src/core.rs"),
+            import_edge("src/core_tests.rs", "src/core.rs"),
+        ];
+        let intel = graph_intel(&edges, &churn, &known);
+        assert_eq!(intel.hotspots_total, 1);
+        assert_eq!(intel.hotspots.len(), 1);
+        assert_eq!(intel.hotspots[0].path, "src/core.rs");
+        assert_eq!(intel.hotspots[0].fan_in, 1);
+    }
+
+    #[test]
+    fn import_cycles_exclude_test_paths_and_module_barrels() {
+        let edges = vec![
+            // Noise: test file cycle
+            import_edge("tests/a_test.rs", "src/a.rs"),
+            import_edge("src/a.rs", "tests/a_test.rs"),
+            // Noise: Rust lib.rs / mod.rs barrel cycle
+            import_edge("rust/foo/src/lib.rs", "rust/foo/src/bar.rs"),
+            import_edge("rust/foo/src/bar.rs", "rust/foo/src/lib.rs"),
+            import_edge("rust/foo/src/sub/mod.rs", "rust/foo/src/sub/item.rs"),
+            import_edge("rust/foo/src/sub/item.rs", "rust/foo/src/sub/mod.rs"),
+            // Noise: TypeScript index.ts barrel cycle
+            import_edge("web/src/index.ts", "web/src/app.ts"),
+            import_edge("web/src/app.ts", "web/src/index.ts"),
+            // Real cycle between production files
+            import_edge("pkg/a/one.py", "pkg/b/two.py"),
+            import_edge("pkg/b/two.py", "pkg/a/one.py"),
+        ];
+        let intel = graph_intel(&edges, &FileChurn::default(), &BTreeSet::new());
+        assert_eq!(intel.circular_imports_total, 1);
+        assert_eq!(
+            intel.circular_imports[0].nodes,
+            vec!["pkg/a/one.py", "pkg/b/two.py"]
+        );
+        assert_eq!(intel.subsystem_cycles_total, 1);
+        assert_eq!(intel.subsystem_cycles[0].subsystems, vec!["pkg/a", "pkg/b"]);
     }
 }

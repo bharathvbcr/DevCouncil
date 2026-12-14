@@ -82,6 +82,10 @@ pub(super) fn unparsed_extraction(
         php_uses: Vec::new(),
         php_namespace_scopes: Vec::new(),
         clone_blocks: Vec::new(),
+        process_invocations: Vec::new(),
+        go_binary_hints: Vec::new(),
+        embedded_assets: Vec::new(),
+        http_client_calls: Vec::new(),
     }
 }
 
@@ -306,6 +310,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
                 enclosing_symbol: call.caller_symbol,
                 assigned_to: None,
                 receiver_expr: call.receiver_expr,
+                access_mode: None,
             }));
             references
         },
@@ -354,6 +359,10 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         php_uses: Vec::new(),
         php_namespace_scopes: Vec::new(),
         clone_blocks: Vec::new(),
+        process_invocations: Vec::new(),
+        go_binary_hints: Vec::new(),
+        embedded_assets: Vec::new(),
+        http_client_calls: Vec::new(),
     }
 }
 

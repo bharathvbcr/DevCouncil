@@ -59,7 +59,7 @@ fn store_ans(fx: &Fx, q: &str, budget: u32) -> Result<Response<ResolvedEdge>, St
 
 fn store_rung(fx: &Fx, q: &str, rung: Rung) -> Response<ResolvedEdge> {
     StoreQueryEngine::new(&fx.store)
-        .dependencies_at_rung(req(q, 100_000), Some(rung))
+        .dependencies_at_rung(req(q, 100_000), Some(rung), None)
         .unwrap()
 }
 
