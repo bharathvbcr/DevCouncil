@@ -1552,10 +1552,10 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_workspace_search", "workspace_search"),
     ("devmap_workspace_links", "workspace_links"),
     ("devmap_federate_impact", "federate_impact"),
-    ("devmap_architecture", "architecture"),
-    ("devmap_semantic_conflicts", "semantic_conflicts"),
     ("devmap_workspace_clones", "workspace_clones"),
     ("devmap_workspace_dead", "workspace_dead"),
+    ("devmap_architecture", "architecture"),
+    ("devmap_semantic_conflicts", "semantic_conflicts"),
 ];
 
 /// The declared tool names, in published order.
