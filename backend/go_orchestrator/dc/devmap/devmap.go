@@ -51,6 +51,9 @@ type Client struct {
 	Timeout time.Duration
 	// Budget caps how much a query may return, in the binary's own units.
 	Budget int
+	// Env, when non-nil, overrides the environment passed to devmap subprocesses
+	// so callers running against untrusted checkouts can enforce an allowlist.
+	Env []string
 	// maxOutput and maxStderr bound what one invocation may hand back, in
 	// bytes. They are fields rather than the constants they replaced so a test
 	// can drive the bound without generating megabytes to reach it; nothing
@@ -258,6 +261,9 @@ func (c *Client) runProbe(ctx context.Context) error {
 	out := &stopAtCap{proc.CappedBuffer{Limit: maxProbeOutput}}
 	cmd := exec.CommandContext(probeCtx, c.Binary, "--json", "manifest", "--help")
 	proc.ConfigureGroup(cmd)
+	if c.Env != nil {
+		cmd.Env = append([]string(nil), c.Env...)
+	}
 	cmd.Stdout = out
 	cmd.Stderr = out
 	cmd.WaitDelay = time.Second
@@ -1494,6 +1500,9 @@ func (c *Client) invokeIn(ctx context.Context, dir string, timeout time.Duration
 	// See proc.ConfigureGroup: the deadline must reach the whole group.
 	proc.ConfigureGroup(cmd)
 	cmd.Dir = dir
+	if c.Env != nil {
+		cmd.Env = append([]string(nil), c.Env...)
+	}
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

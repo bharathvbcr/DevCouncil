@@ -523,6 +523,7 @@ fn kernel_capabilities() -> serde_json::Value {
             // runs `ask --evidence`: a host checks this before asking.
             "ask_evidence": accepts("ask", "evidence"),
             "diagnostics": has_command("diagnostics"),
+            "slice_pr": has_command("slice-pr"),
             "html": has_command("html"),
             "seed": has_command("seed"),
             "manifest_graph_output": accepts("manifest", "graph-output"),
@@ -888,6 +889,7 @@ mod tests {
             "affected",
             "ask_evidence",
             "diagnostics",
+            "slice_pr",
         ] {
             assert_eq!(
                 caps[kind],
