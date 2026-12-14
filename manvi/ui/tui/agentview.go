@@ -947,6 +947,13 @@ func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th
 		}
 		text += " — resize taller to review, or press esc to deny "
 	}
+	// The strict banner has no row of its own at this height, and the strip
+	// can sit where the status strip would be. Ported from PR #389's fallback
+	// strip: the one statement that changes what an approval means is not
+	// dropped because the terminal is short.
+	if strict, why := v.Status.StrictSummary(); !strict {
+		text += "· " + g.Warn + " not a strict run: " + why + " "
+	}
 	render.Styled(text, st).Truncate(r.W).Draw(b, r.X, r.Y)
 }
 
