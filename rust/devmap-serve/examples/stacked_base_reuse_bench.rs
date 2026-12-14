@@ -21,7 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use devmap_serve::mcp::{handle_line, StoreSlot};
 use devmap_serve::repo_scope::{
-    open_lane_for_call, open_lane_for_call_with_base, open_mcp_store, MCP_READER_MEMORY,
+    evict_lane_for_call, open_lane_for_call, open_lane_for_call_with_base, open_mcp_store,
+    MCP_READER_MEMORY,
 };
 use serde_json::json;
 
@@ -247,6 +248,7 @@ fn run_impact_arm(
 
     for _ in 0..calls {
         let t0 = Instant::now();
+        evict_lane_for_call(worktree);
         let stacked = match cached_base {
             Some(base) => open_lane_for_call_with_base(worktree, Some(Arc::clone(base)))
                 .unwrap()
@@ -296,6 +298,7 @@ fn run_trace_arm(
 
     for _ in 0..calls {
         let t0 = Instant::now();
+        evict_lane_for_call(worktree);
         let stacked = match cached_base {
             Some(base) => open_lane_for_call_with_base(worktree, Some(Arc::clone(base)))
                 .unwrap()

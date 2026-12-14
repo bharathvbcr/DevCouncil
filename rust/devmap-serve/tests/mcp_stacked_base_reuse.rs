@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use devmap_serve::mcp::{handle_line, StoreSlot};
-use devmap_serve::repo_scope::{open_lane_for_call_with_base, MCP_READER_MEMORY};
+use devmap_serve::repo_scope::{
+    evict_lane_for_call, open_lane_for_call_with_base, MCP_READER_MEMORY, POOLED_READER_MEMORY,
+};
 use serde_json::{json, Value};
 
 fn scratch(name: &str) -> PathBuf {
@@ -165,8 +167,8 @@ async fn repeated_stacked_mcp_calls_reuse_store_lru_base_and_warm_edge_index() {
     );
     assert_eq!(
         cached_base.memory_settings().unwrap(),
-        MCP_READER_MEMORY,
-        "cached base carries MCP_READER_MEMORY"
+        POOLED_READER_MEMORY,
+        "cached base carries POOLED_READER_MEMORY"
     );
 
     // 1. Real MCP impact call on the clean stacked worktree must populate the
@@ -250,6 +252,7 @@ async fn repeated_stacked_mcp_calls_reuse_store_lru_base_and_warm_edge_index() {
     );
 
     // 4. Fallback with an unrelated Store still opens fresh and applies MCP_READER_MEMORY.
+    evict_lane_for_call(&lane.worktree);
     let unrelated = Arc::new(devmap_store::Store::open_in_memory().unwrap());
     let fallback = open_lane_for_call_with_base(&lane.worktree, Some(Arc::clone(&unrelated)))
         .unwrap()
