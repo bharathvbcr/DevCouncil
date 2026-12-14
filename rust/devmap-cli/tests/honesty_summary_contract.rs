@@ -57,7 +57,9 @@ fn search_semantic_and_ask_render_honesty_and_retain_walk_incomplete() {
     )
     .unwrap();
     // Unlinked grammar produces a real parse failure referencing `target_fn`.
-    std::fs::write(root.join("extra.ps1"), "target_fn()\n").unwrap();
+    // (`.vb`, not `.ps1`: #192 linked `tree-sitter-powershell`, so a `.ps1`
+    // now parses `Clean`.)
+    std::fs::write(root.join("extra.vb"), "target_fn()\n").unwrap();
 
     let db = root.join("index.sqlite");
     let (_, stderr, ok) = run(
@@ -203,7 +205,8 @@ fn depth_stop_alone_is_note_but_depth_plus_coverage_warning_stays_warning() {
         "def leaf():\n    return 1\n\ndef mid():\n    return leaf()\n\ndef top():\n    return mid()\n",
     )
     .unwrap();
-    std::fs::write(mixed.join("unparsed.ps1"), "leaf()\n").unwrap();
+    // Grammarless, so a real parse failure (`.ps1` parses since #192).
+    std::fs::write(mixed.join("unparsed.vb"), "leaf()\n").unwrap();
     let mixed_db = mixed.join("index.sqlite");
     let (_, stderr, ok) = run(
         &mixed,

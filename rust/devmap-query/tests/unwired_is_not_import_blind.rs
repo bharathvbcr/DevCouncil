@@ -272,16 +272,17 @@ fn a_mixed_corpus_gates_per_file_not_per_corpus() {
 #[test]
 fn the_two_exclusion_reasons_are_counted_apart() {
     let mut extractions = sql_project();
-    // `.ps1` reaches the regex fallback: a real coverage loss, not a language
-    // blind spot.
-    extractions.push(extract_file("build.ps1", "function Render {\n  Help\n}\n"));
+    // `.vb` reaches the regex fallback: a real coverage loss, not a language
+    // blind spot. (This was a `.ps1` until #192 linked `tree-sitter-powershell`;
+    // PowerShell now parses `Clean`, so it is no coverage loss at all.)
+    extractions.push(extract_file("build.vb", "Class Render\nEnd Class\n"));
 
     let graph = graph(&extractions);
     let meta = &graph["meta"]["devmap_rust"];
     assert_eq!(
         meta["unwired_excluded_coverage_loss"].as_u64().unwrap(),
         1,
-        "the PowerShell file is a coverage loss"
+        "the pattern-recovered VB file is a coverage loss"
     );
     assert!(
         meta["unwired_excluded_import_blind"].as_u64().unwrap() >= 1,

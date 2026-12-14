@@ -45,6 +45,46 @@ fn run_json(root: &Path, args: &[&str]) -> serde_json::Value {
         .unwrap_or_else(|error| panic!("devmap {args:?} stdout is not JSON ({error}): {stdout}"))
 }
 
+/// Index `rel` (a real CFML component) with the CLI, then write one more
+/// generation in which the same unchanged file declares `name`. See the
+/// comment at the call site for why the declaration has to be added.
+fn write_call_blind_declaration(root: &Path, rel: &str, name: &str) {
+    use devmap_extract::model::SymbolKind;
+    let source = "<cfcomponent>\n</cfcomponent>\n";
+    std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+    std::fs::write(root.join(rel), source).unwrap();
+    let _ = run_json(root, &["--json", "build", "."]);
+
+    let mut ext = devmap_extract::extract_file(rel, source);
+    assert_eq!(ext.language, "cfml", "fixture assumption: {rel} is CFML");
+    assert!(
+        ext.is_call_blind(),
+        "fixture assumption: a grammar read {rel} and CFML has no call extractor: {:?} {:?}",
+        ext.parse_outcome,
+        ext.engine
+    );
+    let mut symbol = ext
+        .symbols
+        .iter()
+        .find(|symbol| symbol.kind == SymbolKind::File)
+        .expect("fixture assumption: the File node is emitted")
+        .clone();
+    symbol.name = name.to_string();
+    symbol.qualified_name = format!("{rel}::{name}");
+    symbol.kind = SymbolKind::Function;
+    ext.symbols.push(symbol);
+
+    let extractions = vec![ext];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = devmap_store::Store::open(devmap_extract::paths::store_path(root)).unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+}
+
 fn write_partial_parse_repo(root: &Path) {
     std::fs::create_dir_all(root.join("contexts")).unwrap();
     std::fs::write(
@@ -202,15 +242,21 @@ fn explore_emits_definition_caller_callee_and_unavailable_warnings() {
         "callees warning must not suggest --depth: {callee_warn}"
     );
 
-    // 3. Call-blind file (Terraform): callers/callees are Unavailable and must
-    // print an unavailable label instead of `0 of 0`.
+    // 3. Call-blind file: callers/callees are Unavailable and must print an
+    // unavailable label instead of `0 of 0`.
+    //
+    // This was a Terraform resource until #192 gave HCL a call extractor, after
+    // which `main.tf` is no longer call-blind and its empty caller list is a
+    // real measurement. CFML is the one linked call-blind grammar left and it
+    // declares nothing, so no file the CLI can index yields a call-blind
+    // declaration. The fixture is therefore the real CLI build of a real CFML
+    // file, followed by one generation written through the store with a
+    // declaration added to that same, unchanged file — the move
+    // `devmap-analyze`'s `call_blind_file` and devmap-query's
+    // `a_call_blind_target_is_unavailable_not_empty` make for the same reason.
+    // What is under test is the CLI's rendering of the store's answer.
     let blind = scratch("explore-blind");
-    std::fs::write(
-        blind.join("main.tf"),
-        "resource \"aws_s3_bucket\" \"data_bucket\" {\n  bucket = \"example\"\n}\n",
-    )
-    .unwrap();
-    let _ = run_json(&blind, &["--json", "build", "."]);
+    write_call_blind_declaration(&blind, "views/Bucket.cfc", "data_bucket");
 
     let blind_json = run_json(&blind, &["--json", "explore", "data_bucket"]);
     assert!(
