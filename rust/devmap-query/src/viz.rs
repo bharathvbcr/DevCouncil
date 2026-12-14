@@ -405,9 +405,46 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
 
     let unresolved = collect_unresolved_handoffs(graph, &all_candidates, &nodes);
 
-    let (god_nodes, circular_imports, hotspots, intel_meta) = intel_panels(graph);
+    let god_nodes = graph
+        .pointer("/meta/god_nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let circular_imports = graph
+        .pointer("/meta/circular_imports")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let hotspots = graph
+        .pointer("/meta/hotspots")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
 
-    let mut payload = json!({
+    let provenance_val = |key: &str| -> Option<&Value> {
+        graph.get("meta").and_then(|meta| {
+            meta.get("devmap_rust")
+                .and_then(|dr| dr.get(key))
+                .or_else(|| meta.get(key))
+        })
+    };
+    let provenance_bool = |key: &str| -> bool {
+        provenance_val(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let provenance_usize = |key: &str, default: usize| -> usize {
+        provenance_val(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(default)
+    };
+    let hotspots_unavailable_reason = provenance_val("hotspots_unavailable_reason")
+        .and_then(Value::as_str)
+        .map(Value::from)
+        .unwrap_or(Value::Null);
+
+    json!({
         "level": if options.symbols { "symbol" } else { "file" },
         "nodes": nodes,
         "links": links,
@@ -434,11 +471,23 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
                 "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
                 "max_links": MAX_LINKS,
             },
+            "god_nodes_computed": provenance_bool("god_nodes_computed"),
+            "god_nodes_shown": provenance_usize("god_nodes_shown", god_nodes.len()),
+            "god_nodes_total": provenance_usize("god_nodes_total", god_nodes.len()),
+            "god_nodes_truncated": provenance_bool("god_nodes_truncated"),
+            "circular_imports_computed": provenance_bool("circular_imports_computed"),
+            "circular_imports_shown": provenance_usize("circular_imports_shown", circular_imports.len()),
+            "circular_imports_total": provenance_usize("circular_imports_total", circular_imports.len()),
+            "circular_imports_truncated": provenance_bool("circular_imports_truncated"),
+            "hotspots_computed": provenance_bool("hotspots_computed"),
+            "hotspots_unavailable_reason": hotspots_unavailable_reason,
+            "hotspots_shown": provenance_usize("hotspots_shown", hotspots.len()),
+            "hotspots_total": provenance_usize("hotspots_total", hotspots.len()),
+            "hotspots_truncated": provenance_bool("hotspots_truncated"),
+            "hotspots_churn_truncated": provenance_bool("hotspots_churn_truncated"),
         },
         "generation_id": graph.pointer("/meta/generation_id").cloned().unwrap_or(Value::Null),
-    });
-    merge_intel_meta(&mut payload, intel_meta);
-    payload
+    })
 }
 
 fn collect_unresolved_handoffs(
@@ -595,131 +644,6 @@ pub fn render_html_from_payload(mut payload: Value, options: &VizOptions) -> Str
     crate::page::render_shell(&format!("{} — code graph", options.title), None, &payload)
 }
 
-/// The graph-intel panels (`god_nodes`, `circular_imports`, `hotspots`) and
-/// their provenance, read from a code-graph value's `meta` the way
-/// `code_graph::build_code_graph_value` writes them. Shared by the legacy
-/// (`build_payload`) and store-direct (`build_payload_from_store`) paths so the
-/// two payloads stay identical.
-fn intel_panels(
-    graph: &Value,
-) -> (
-    Vec<Value>,
-    Vec<Value>,
-    Vec<Value>,
-    serde_json::Map<String, Value>,
-) {
-    let god_nodes = graph
-        .pointer("/meta/god_nodes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let circular_imports = graph
-        .pointer("/meta/circular_imports")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let hotspots = graph
-        .pointer("/meta/hotspots")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let provenance_val = |key: &str| -> Option<&Value> {
-        graph.get("meta").and_then(|meta| {
-            meta.get("devmap_rust")
-                .and_then(|dr| dr.get(key))
-                .or_else(|| meta.get(key))
-        })
-    };
-    let provenance_bool = |key: &str| -> bool {
-        provenance_val(key)
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    };
-    let provenance_usize = |key: &str, default: usize| -> usize {
-        provenance_val(key)
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(default)
-    };
-    let hotspots_unavailable_reason = provenance_val("hotspots_unavailable_reason")
-        .and_then(Value::as_str)
-        .map(Value::from)
-        .unwrap_or(Value::Null);
-
-    let mut meta = serde_json::Map::new();
-    for (key, value) in [
-        (
-            "god_nodes_computed",
-            json!(provenance_bool("god_nodes_computed")),
-        ),
-        (
-            "god_nodes_shown",
-            json!(provenance_usize("god_nodes_shown", god_nodes.len())),
-        ),
-        (
-            "god_nodes_total",
-            json!(provenance_usize("god_nodes_total", god_nodes.len())),
-        ),
-        (
-            "god_nodes_truncated",
-            json!(provenance_bool("god_nodes_truncated")),
-        ),
-        (
-            "circular_imports_computed",
-            json!(provenance_bool("circular_imports_computed")),
-        ),
-        (
-            "circular_imports_shown",
-            json!(provenance_usize(
-                "circular_imports_shown",
-                circular_imports.len()
-            )),
-        ),
-        (
-            "circular_imports_total",
-            json!(provenance_usize(
-                "circular_imports_total",
-                circular_imports.len()
-            )),
-        ),
-        (
-            "circular_imports_truncated",
-            json!(provenance_bool("circular_imports_truncated")),
-        ),
-        (
-            "hotspots_computed",
-            json!(provenance_bool("hotspots_computed")),
-        ),
-        ("hotspots_unavailable_reason", hotspots_unavailable_reason),
-        (
-            "hotspots_shown",
-            json!(provenance_usize("hotspots_shown", hotspots.len())),
-        ),
-        (
-            "hotspots_total",
-            json!(provenance_usize("hotspots_total", hotspots.len())),
-        ),
-        (
-            "hotspots_truncated",
-            json!(provenance_bool("hotspots_truncated")),
-        ),
-        (
-            "hotspots_churn_truncated",
-            json!(provenance_bool("hotspots_churn_truncated")),
-        ),
-    ] {
-        meta.insert(key.to_string(), value);
-    }
-    (god_nodes, circular_imports, hotspots, meta)
-}
-
-fn merge_intel_meta(payload: &mut Value, intel_meta: serde_json::Map<String, Value>) {
-    if let Some(meta) = payload.get_mut("meta").and_then(Value::as_object_mut) {
-        meta.extend(intel_meta);
-    }
-}
-
 /// Build the visualization payload directly from indexed SQLite tables and
 /// `Store::generation_edges`, ranking and capping nodes to `options.max_nodes`
 /// before constructing JSON objects — without calling `build_code_graph_value`.
@@ -734,7 +658,11 @@ pub fn build_payload_from_store(
         .latest_analysis()?
         .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
     let edge_index = store.generation_edges()?;
-    let flags = crate::code_graph::compute_store_file_flags(store, edge_index.as_deref())?;
+    let flags = crate::code_graph::compute_store_file_flags(
+        store,
+        edge_index.as_deref(),
+        analysis.unwired.as_ref(),
+    )?;
     let repo_root = store.latest_repo_root()?;
 
     let mut dead_rows: Vec<&_> = analysis
@@ -1115,62 +1043,32 @@ pub fn build_payload_from_store(
 
     let unresolved = crate::map_preview::summarize_unresolved_handoffs(Vec::new());
 
-    // The same intel the legacy path reads from the code graph's `meta`,
-    // computed from the store the way `build_code_graph_value` computes it.
-    let intel_graph = {
-        let known: Vec<(String, String)> = store
-            .latest_scope_inputs()?
-            .map(|(_, _, files)| files)
-            .unwrap_or_default();
-        let known_files: std::collections::BTreeSet<&str> =
-            known.iter().map(|(path, _)| path.as_str()).collect();
-        let mut intel_edges = Vec::new();
-        if let Some(edge_index) = &edge_index {
-            for eid in 0..edge_index.len() as u32 {
-                intel_edges.push(crate::engine::resolved_edge_from_stored(
-                    edge_index.stored_edge(eid),
-                )?);
-            }
-        }
-        let (symbol_sizes, _) = store.latest_symbol_sizes()?;
-        let churn = match repo_root.as_deref() {
-            Some(root) => crate::inventory::churn(std::path::Path::new(root)),
-            None => devmap_analyze::FileChurn::unavailable(
-                "no repository root was recorded for this generation, so no history \
-                 was read",
-            ),
-        };
-        let intel = devmap_analyze::graph_intel_with_sizes(
-            &intel_edges,
-            &churn,
-            &known_files,
-            &symbol_sizes,
-        );
-        json!({"meta": {
-            "god_nodes": intel.god_nodes,
-            "circular_imports": intel.circular_imports,
-            "hotspots": intel.hotspots,
-            "devmap_rust": {
-                "god_nodes_computed": true,
-                "god_nodes_shown": intel.god_nodes.len(),
-                "god_nodes_total": intel.god_nodes_total,
-                "god_nodes_truncated": intel.god_nodes_truncated(),
-                "circular_imports_computed": true,
-                "circular_imports_shown": intel.circular_imports.len(),
-                "circular_imports_total": intel.circular_imports_total,
-                "circular_imports_truncated": intel.circular_imports_truncated(),
-                "hotspots_computed": intel.hotspots_computed,
-                "hotspots_unavailable_reason": intel.hotspots_unavailable_reason,
-                "hotspots_shown": intel.hotspots.len(),
-                "hotspots_total": intel.hotspots_total,
-                "hotspots_truncated": intel.hotspots_truncated(),
-                "hotspots_churn_truncated": intel.hotspots_churn_truncated,
-            },
-        }})
-    };
-    let (god_nodes, circular_imports, hotspots, intel_meta) = intel_panels(&intel_graph);
+    // The intel panels `code_graph.json` would carry for this generation, from
+    // the same owner and inputs (every stored edge, the indexed files, the
+    // persisted symbol sizes), so the Intel tab of a store-direct view is not
+    // empty where the artifact's is not.
+    let intel_edges = store
+        .latest_edges(0.0)?
+        .into_iter()
+        .map(crate::resolved_edge_from_stored)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let indexed_files = store
+        .latest_scope_inputs()?
+        .map(|(_, _, files)| files)
+        .unwrap_or_default();
+    let known_files: BTreeSet<&str> = indexed_files
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let (symbol_sizes, _) = store.latest_symbol_sizes()?;
+    let intel = crate::code_graph::artifact_graph_intel(
+        &intel_edges,
+        repo_root.as_deref(),
+        &known_files,
+        &symbol_sizes,
+    );
 
-    let mut payload = json!({
+    Ok(json!({
         "level": if options.symbols { "symbol" } else { "file" },
         "nodes": nodes,
         "links": links,
@@ -1186,19 +1084,33 @@ pub fn build_payload_from_store(
         "unresolved_handoffs": unresolved.listed,
         "unresolved_handoffs_total": unresolved.total,
         "unresolved_handoffs_by_subsystem": unresolved.by_subsystem,
-        "meta": {"projection": {
-            "scope": if options.symbols { "symbol relationships" } else { "cross-file dependencies" },
-            "invalid_nodes": invalid_nodes, "invalid_edges": invalid_edges,
-            "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
-            "max_links": MAX_LINKS,
-        }},
-        "god_nodes": god_nodes,
-        "circular_imports": circular_imports,
-        "hotspots": hotspots,
+        "god_nodes": intel.god_nodes,
+        "circular_imports": intel.circular_imports,
+        "hotspots": intel.hotspots,
+        "meta": {
+            "projection": {
+                "scope": if options.symbols { "symbol relationships" } else { "cross-file dependencies" },
+                "invalid_nodes": invalid_nodes, "invalid_edges": invalid_edges,
+                "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
+                "max_links": MAX_LINKS,
+            },
+            "god_nodes_computed": true,
+            "god_nodes_shown": intel.god_nodes.len(),
+            "god_nodes_total": intel.god_nodes_total,
+            "god_nodes_truncated": intel.god_nodes_truncated(),
+            "circular_imports_computed": true,
+            "circular_imports_shown": intel.circular_imports.len(),
+            "circular_imports_total": intel.circular_imports_total,
+            "circular_imports_truncated": intel.circular_imports_truncated(),
+            "hotspots_computed": intel.hotspots_computed,
+            "hotspots_unavailable_reason": intel.hotspots_unavailable_reason,
+            "hotspots_shown": intel.hotspots.len(),
+            "hotspots_total": intel.hotspots_total,
+            "hotspots_truncated": intel.hotspots_truncated(),
+            "hotspots_churn_truncated": intel.hotspots_churn_truncated,
+        },
         "generation_id": Value::Null,
-    });
-    merge_intel_meta(&mut payload, intel_meta);
-    Ok(payload)
+    }))
 }
 
 /// Build the payload and render the self-contained HTML view directly from the

@@ -295,7 +295,7 @@ GIT	make build	allow
 GIT	cargo test	allow
 GIT	go test ./...	allow
 GIT	git commit -m 'x'	allow
-GIT	git commit --no-verify -m 'x'	allow
+GIT	git commit --no-verify -m 'x'	deny
 GIT	git commit --no-gpg-sign -m 'x'	deny
 GIT	git reset --hard main	deny
 GIT	git reset --hard origin/main	deny

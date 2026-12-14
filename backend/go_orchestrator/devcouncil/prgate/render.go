@@ -196,6 +196,9 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "- **Error code:** `%s`\n", safeWord(r.ErrorCode))
 	}
 	fmt.Fprintf(&b, "- **Coverage:** %s\n", safeCoverageLabel(r.Coverage))
+	fmt.Fprintf(&b, "- **Blast complete:** %s\n", safeBlastCompleteLabel(r.Blast))
+	fmt.Fprintf(&b, "- **Blast policy:** `%s`\n", safeBlastTierLabel(r))
+	fmt.Fprintf(&b, "- **Full-suite fallback:** %s\n", safeFullSuiteFallbackLabel(r))
 	if len(r.GatesRun) > 0 {
 		safeGates := make([]string, 0, len(r.GatesRun))
 		for _, g := range r.GatesRun {
@@ -222,7 +225,12 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "| Touched symbols (DevMap seeds) | %d |\n", r.Blast.SeedsCount)
 		fmt.Fprintf(&b, "| Impacted symbols (DevMap) | %d |\n", r.Blast.ImpactedCount)
 	}
-
+	if r.Breaking != nil && r.Breaking.Available {
+		fmt.Fprintf(&b, "| Breaking-change blocks | %d |\n", r.Summary.BreakingBlocking)
+		fmt.Fprintf(&b, "| Un-updated broken callers | %d |\n", r.Summary.BreakingBrokenCallers)
+		fmt.Fprintf(&b, "| Callers updated in diff | %d |\n", r.Summary.BreakingUpdatedCallers)
+		fmt.Fprintf(&b, "| API route contract mismatches | %d |\n", r.Summary.BreakingRouteMismatches)
+	}
 	if r.Summary.MutatingSeeds > 0 {
 		fmt.Fprintf(&b, "| Mutating seeds (advisory) | %d |\n", r.Summary.MutatingSeeds)
 	}
@@ -671,13 +679,45 @@ func safeCoverageLabel(c CoverageSummary) string {
 }
 
 func safeBlastCompleteLabel(b BlastQualification) string {
-	if !b.Available {
+	if !b.Available || b.Error {
 		return "unavailable"
 	}
 	if b.Complete {
 		return "yes"
 	}
 	return "no"
+}
+
+func safeBlastTierLabel(r Report) string {
+	tier := r.BlastCompletenessTier
+	if tier == "" {
+		tier = r.Blast.CompletenessTier
+	}
+	if tier == "" {
+		return BlastCompletenessTierDefault
+	}
+	return safeWord(tier)
+}
+
+func safeFullSuiteFallbackLabel(r Report) string {
+	state := r.FullSuiteFallback
+	if state == "" {
+		state = r.Blast.FullSuiteFallback
+	}
+	switch state {
+	case FullSuiteFallbackApplied:
+		if r.Blast.FallbackResolved > 0 {
+			return fmt.Sprintf("applied (%d gap(s) resolved)", r.Blast.FallbackResolved)
+		}
+		return "applied"
+	case FullSuiteFallbackVerified:
+		return "verified"
+	default:
+		if r.FullSuiteVerified || r.Blast.FullSuiteVerified {
+			return "verified"
+		}
+		return "not supplied"
+	}
 }
 
 func shortSHA(sha string) string {
@@ -812,7 +852,8 @@ type sarifRegion struct {
 }
 
 // RenderSARIF renders a deterministic SARIF 2.1.0 document containing findings,
-// degraded checks, and notices using ONLY fixed per-gate messages and URI-encoded relative paths.
+// degraded checks, and note-level notices using ONLY fixed per-gate messages and
+// URI-encoded relative paths.
 func RenderSARIF(r Report) ([]byte, error) {
 	rulesMap := map[string]sarifRule{}
 	results := make([]sarifResult, 0, len(r.Findings)+len(r.Degraded)+len(r.Notices))

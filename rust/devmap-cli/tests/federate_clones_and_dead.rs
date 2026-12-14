@@ -149,42 +149,52 @@ func ComputeDiscount(items []int, floor int) int {
         "expected cross-repo clone group: {clones}"
     );
 
+    // Ported from #367's `--repo` / `symbols` shape to #368's report, which
+    // the merge kept: `--source-repo`, `active_exports` / `unused_exports`.
     let dead = devmap_json(&[
         "federate",
         "dead",
         "--workspace",
         &ws,
-        "--repo",
+        "--source-repo",
         "billing-lib",
     ]);
     assert_eq!(dead["repos_queried"], serde_json::json!(2), "{dead}");
-    let symbols = dead["symbols"].as_array().unwrap();
-    let used = symbols
-        .iter()
-        .find(|s| {
-            s["symbol_name"]
-                .as_str()
-                .is_some_and(|n| n.contains("CalculateInvoiceTotal"))
-        })
-        .unwrap_or_else(|| panic!("CalculateInvoiceTotal missing: {dead}"));
+    let named = |list: &str, name: &str| -> serde_json::Value {
+        dead[list]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list} missing: {dead}"))
+            .iter()
+            .find(|s| s["symbol_name"].as_str().is_some_and(|n| n.contains(name)))
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} missing from {list}: {dead}"))
+    };
+    let used = named("active_exports", "CalculateInvoiceTotal");
+    assert_eq!(used["status"], serde_json::json!("used_direct"), "{used}");
+    assert_eq!(used["confirmed_dead"], serde_json::json!(false), "{used}");
+    let consumers = used["consumers"].as_array().cloned().unwrap_or_default();
+    assert_eq!(consumers.len(), 1, "{used}");
     assert_eq!(
-        used["direct_consumer_count"],
-        serde_json::json!(1),
+        consumers[0]["repo"],
+        serde_json::json!("checkout-svc"),
         "{used}"
     );
-    assert_eq!(used["status"], serde_json::json!("consumed"), "{used}");
-
-    let unused = symbols
-        .iter()
-        .find(|s| {
-            s["symbol_name"]
-                .as_str()
-                .is_some_and(|n| n.contains("OrphanedExport"))
-        })
-        .unwrap_or_else(|| panic!("OrphanedExport missing: {dead}"));
     assert_eq!(
-        unused["direct_consumer_count"],
-        serde_json::json!(0),
+        consumers[0]["kind"],
+        serde_json::json!("direct_import"),
+        "{used}"
+    );
+
+    let unused = named("unused_exports", "OrphanedExport");
+    assert!(
+        unused["consumers"]
+            .as_array()
+            .is_none_or(|consumers| consumers.is_empty()),
+        "{unused}"
+    );
+    assert_ne!(
+        unused["status"],
+        serde_json::json!("used_direct"),
         "{unused}"
     );
 

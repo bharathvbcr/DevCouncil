@@ -73,28 +73,14 @@ case "$1" in
     exit 0
     ;;
   status)
-    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
-    exit 0
-    ;;
-  diff-check)
-    since="${2#--since=}"; h=$(git rev-parse HEAD)
-    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
+    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"reader_ready":true,"query_ready":true}'
     exit 0
     ;;
   blast)
     printf '%s\n' '` + blastJSON + `'
     exit 0
     ;;
-  preview)
-    cat >/dev/null
-    echo '{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
-    exit 0
-    ;;
-  shape-check)
-    echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
-    exit 0
-    ;;
-  *)
+` + prGateFakeDevmapAnalysisCases(baseSHA, headSHA) + prGateFakeDevmapRangeCases(baseSHA, headSHA) + `  *)
     echo "unexpected devmap args: $*" >&2
     exit 1
     ;;
@@ -104,6 +90,42 @@ esac
 		t.Fatal(err)
 	}
 	return bin
+}
+
+// prGateFakeDevmapRangeCases returns the shell case arms a fake devmap needs
+// for the two range stages pr-gate requires of a real devmap: diff-check
+// (PR #277: an unavailable answer is an error outcome that outranks every
+// finding) and diagnostics (PR #305: an unavailable answer is a degraded
+// item). Both answers are complete and clean, so a fake that includes them
+// leaves the outcome to the stage the test is about. The diff-check answer
+// echoes the --since revision it was asked for and the checked-out head, so it
+// also fits incremental runs whose diff base is the last reviewed commit
+// rather than baseSHA.
+func prGateFakeDevmapRangeCases(baseSHA, headSHA string) string {
+	diffCheckJSON := `{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"cancelled":false,"files_total":1,"files_checked":1,"files_skipped_non_source":0,"findings":[],"degraded":[]}`
+	diagnosticsJSON := `{"schema_version":1,"generation_id":1,"resolution":"Resolved","dead":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved","dead_clusters":[]},"unwired":{"paths":[],"total":0},"clones":{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved"},"signed_symbols":0,"unsigned_symbols":0},"graph_intel":{"god_nodes":[],"god_nodes_total":0,"god_nodes_truncated":false,"circular_imports":[],"circular_imports_total":0,"circular_imports_truncated":false,"hotspots":[],"hotspots_total":0,"hotspots_truncated":false,"hotspots_computed":true,"hotspots_churn_truncated":false}}`
+	return "  diff-check)\n    since=\"${2#--since=}\"; [ -n \"$since\" ] || since=" + baseSHA + "\n    h=$(git rev-parse HEAD 2>/dev/null) || h=" + headSHA + "\n    printf '" + diffCheckJSON + "\\n' \"$since\" \"$h\" \"$since\" \"$h\"\n    exit 0\n    ;;\n" +
+		"  diagnostics)\n    printf '%s\\n' '" + diagnosticsJSON + "'\n    exit 0\n    ;;\n"
+}
+
+// prGateFakeDevmapBreakingCase returns a clean breaking-check (PR #275) arm.
+func prGateFakeDevmapBreakingCase(baseSHA, headSHA string) string {
+	breakingJSON := `{"schema":"dc.breaking_check/v1","base_sha":"` + baseSHA + `","head_sha":"` + headSHA + `","generation_id":1,"verdict":"pass","blocking_count":0,"advisory_count":0,"broken_callers_count":0,"transitive_broken_callers_count":0,"updated_callers_count":0,"route_mismatches_count":0,"api_impact_high_risk_count":0,"findings":[],"files":[],"route_contracts":[],"degraded":[],"cache_stats":{"range_cache_hit":false,"file_cache_hits":0,"file_cache_misses":2,"files_evaluated":1,"files_skipped_unchanged":0,"extractor_mode":"treesitter"}}`
+	return "  breaking-check)\n    printf '%s\\n' '" + breakingJSON + "'\n    exit 0\n    ;;\n"
+}
+
+// prGateFakeDevmapAnalysisCases returns clean answers for the per-change
+// analysis stages pr-gate runs after blast: breaking-check (PR #275),
+// preview and shape-check (PR #278). Each records a degraded item when it
+// cannot run, so a fake that leaves them out can never reach a pass. Tests
+// that exercise one of these stages write their own arm instead; sh takes the
+// first matching arm, so this helper is not combined with such an arm.
+func prGateFakeDevmapAnalysisCases(baseSHA, headSHA string) string {
+	previewJSON := `{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}`
+	shapeCheckJSON := `{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}`
+	return prGateFakeDevmapBreakingCase(baseSHA, headSHA) +
+		"  preview)\n    cat >/dev/null\n    printf '%s\\n' '" + previewJSON + "'\n    exit 0\n    ;;\n" +
+		"  shape-check)\n    printf '%s\\n' '" + shapeCheckJSON + "'\n    exit 0\n    ;;\n"
 }
 
 func makeFakeDCVerifyForPRGate(t *testing.T, jsonReply string) string {
@@ -426,13 +448,8 @@ case "$1" in
   manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
   build) echo '{"nodes":1,"edges":0}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":1,"edge_count":0,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
-  diff-check)
-    since="${2#--since=}"; h=$(git rev-parse HEAD)
-    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
-    exit 0
-    ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
-  *) exit 1 ;;
+` + prGateFakeDevmapRangeCases(base, head) + `  *) exit 1 ;;
 esac
 `
 	if err := os.WriteFile(devmapBin, []byte(dmScript), 0o755); err != nil {
@@ -558,13 +575,8 @@ case "$1" in
   manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
   build) echo '{"nodes":1,"edges":0}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":1,"edge_count":0,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
-  diff-check)
-    since="${2#--since=}"; h=$(git rev-parse HEAD)
-    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
-    exit 0
-    ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
-  *) exit 1 ;;
+` + prGateFakeDevmapRangeCases(base, head) + `  *) exit 1 ;;
 esac
 `
 	if err := os.WriteFile(devmapBin, []byte(dmScript), 0o755); err != nil {
@@ -935,29 +947,10 @@ case "$1" in
   manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
   build) echo '{"nodes":2,"edges":1}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
-  diff-check)
-    since="${2#--since=}"; h=$(git rev-parse HEAD)
-    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
-    exit 0
-    ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
-  access)
+` + prGateFakeDevmapAnalysisCases(base, head) + prGateFakeDevmapRangeCases(base, head) + `  access)
     if [ "$2" = "--help" ]; then echo "Usage: devmap access <SYMBOL>"; exit 0; fi
     printf '{"symbol":"app.go::Run","writes":[{"file_path":"app.go","line":3}],"reads":[],"truncated":false,"unrecorded_sites":2}\n'
-    exit 0
-    ;;
-  # Precondition, not a behaviour change: pr-gate runs the #278 per-file
-  # preview and API shape-check pass alongside the #277 diff-check, and a real
-  # devmap answers both. These arms are identical to the clean ones in
-  # makeFakeDevmapForPRGate (no breaking symbol, no route mismatch), so this
-  # test still exercises only what it was written for.
-  preview)
-    cat >/dev/null
-    echo '{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
-    exit 0
-    ;;
-  shape-check)
-    echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
     exit 0
     ;;
   *) echo "unexpected devmap args: $*" >&2; exit 1 ;;
@@ -1036,30 +1029,11 @@ case "$1" in
     echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
     exit 0
     ;;
-  diff-check)
-    since="${2#--since=}"; h=$(git rev-parse HEAD)
-    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
-    exit 0
-    ;;
   blast)
     printf '%s\n' '` + incompleteBlastJSON + `'
     exit 0
     ;;
-  # Precondition, not a behaviour change: pr-gate runs the #278 per-file
-  # preview and API shape-check pass alongside the #277 diff-check, and a real
-  # devmap answers both. These arms are identical to the clean ones in
-  # makeFakeDevmapForPRGate (no breaking symbol, no route mismatch), so this
-  # test still exercises only what it was written for.
-  preview)
-    cat >/dev/null
-    echo '{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
-    exit 0
-    ;;
-  shape-check)
-    echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
-    exit 0
-    ;;
-  *)
+` + prGateFakeDevmapAnalysisCases(base, head) + prGateFakeDevmapRangeCases(base, head) + `  *)
     echo "unexpected devmap args: $*" >&2
     exit 1
     ;;
@@ -1603,22 +1577,11 @@ case "$1" in
     echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
     exit 0
     ;;
-  diff-check)
-    # Precondition, not a behaviour change: pr-gate runs the #277 range
-    # diff-check on every change, and a real devmap answers it. Without this
-    # arm the fake exits 1, the gate records diff_check_unavailable, and that
-    # error outranks every blocking finding. This arm is identical to the
-    # clean one in makeFakeDevmapForPRGate (complete, no findings), so the
-    # preview and shape-check bodies below remain the only source of breaks.
-    since="${2#--since=}"; h=$(git rev-parse HEAD)
-    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
-    exit 0
-    ;;
   blast)
     printf '%s\n' '` + blastJSON + `'
     exit 0
     ;;
-  preview)
+` + prGateFakeDevmapRangeCases(baseSHA, headSHA) + `  preview)
     ` + previewBody + `
     ;;
   shape-check)
@@ -1906,13 +1869,6 @@ case "$1" in
     echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
     exit 0
     ;;
-  diff-check)
-    # pr-gate runs the #277 range diff-check on every change; a fake without
-    # this arm makes every run fail closed with diff_check_unavailable.
-    since="${2#--since=}"; h=$(git rev-parse HEAD)
-    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
-    exit 0
-    ;;
   blast)
     printf '%s\n' '` + blastJSON + `'
     exit 0
@@ -1926,7 +1882,7 @@ case "$1" in
     echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
     exit 0
     ;;
-  *)
+` + prGateFakeDevmapBreakingCase(baseSHA, headSHA) + prGateFakeDevmapRangeCases(baseSHA, headSHA) + `  *)
     echo "unexpected devmap args: $*" >&2
     exit 1
     ;;
@@ -2068,5 +2024,165 @@ func TestPRGateE2EIncrementalRangeDiffAndFallback(t *testing.T) {
 	restoreOutBad()
 	if codeBad != prgate.ExitUsage {
 		t.Fatalf("invalid --last-reviewed-sha exit=%d want %d", codeBad, prgate.ExitUsage)
+	}
+}
+
+func TestPRGateE2ETieredBlastPolicyAndFallbackFlags(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\n// doc update\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	makeBlastDevmap := func(blastJSON string) string {
+		t.Helper()
+		binDir := t.TempDir()
+		bin := filepath.Join(binDir, "devmap")
+		script := `#!/bin/sh
+if [ "$1" = "--json" ]; then shift; fi
+case "$1" in
+  manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
+  build) echo '{"nodes":2,"edges":1}'; exit 0 ;;
+  status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
+  blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
+` + prGateFakeDevmapAnalysisCases(base, head) + prGateFakeDevmapRangeCases(base, head) + `  *) exit 1 ;;
+esac
+`
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return bin
+	}
+
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+
+	// 1. impact_incomplete without --full-suite-verified -> exit 2.
+	truncBlast := `{"change":"` + base + `..` + head + `","complete":false,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[{"kind":"impact_incomplete","depth":3,"reached":250}]}`
+	truncDevmap := makeBlastDevmap(truncBlast)
+
+	stdout1, restoreOut1 := swapStdout(t)
+	_, restoreErr1 := swapStderr(t)
+	code1 := dispatch([]string{
+		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--devmap", truncDevmap, "--dcverify", dcverifyBin, "--format", "json",
+	})
+	restoreErr1()
+	restoreOut1()
+	if code1 != prgate.ExitError {
+		t.Fatalf("impact_incomplete without fallback exit=%d want 2\nstdout=%s", code1, stdout1.String())
+	}
+
+	// 2. impact_incomplete with --full-suite-verified <head> -> exit 0, audited fallback.
+	stdout2, restoreOut2 := swapStdout(t)
+	_, restoreErr2 := swapStderr(t)
+	code2 := dispatch([]string{
+		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--devmap", truncDevmap, "--dcverify", dcverifyBin,
+		"--full-suite-verified", head, "--format", "json",
+	})
+	restoreErr2()
+	restoreOut2()
+	if code2 != prgate.ExitPass {
+		t.Fatalf("impact_incomplete with fallback exit=%d want 0\nstdout=%s", code2, stdout2.String())
+	}
+	var rep2 prgate.Report
+	if err := json.Unmarshal(stdout2.Bytes(), &rep2); err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Outcome != prgate.OutcomeSuccess || !rep2.FullSuiteVerified || rep2.FullSuiteFallback != prgate.FullSuiteFallbackApplied {
+		t.Fatalf("fallback report = %+v", rep2)
+	}
+
+	// 3. --full-suite-verified with wrong SHA -> exit 2 (full_suite_head_mismatch).
+	wrongSHA := strings.Repeat("a", 40)
+	stdout3, restoreOut3 := swapStdout(t)
+	_, restoreErr3 := swapStderr(t)
+	code3 := dispatch([]string{
+		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--devmap", truncDevmap, "--dcverify", dcverifyBin,
+		"--full-suite-verified", wrongSHA, "--format", "json",
+	})
+	restoreErr3()
+	restoreOut3()
+	if code3 != prgate.ExitError {
+		t.Fatalf("mismatched --full-suite-verified exit=%d want 2\nstdout=%s", code3, stdout3.String())
+	}
+
+	// 4. Malformed --full-suite-verified -> exit 64 (usage).
+	_, restoreErr4 := swapStderr(t)
+	code4 := dispatch([]string{
+		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--full-suite-verified", "not-a-sha",
+	})
+	restoreErr4()
+	if code4 != prgate.ExitUsage {
+		t.Fatalf("malformed --full-suite-verified exit=%d want 64", code4)
+	}
+
+	// 5. outside_every_symbol fails closed by default (exit 2, #334), passes
+	// under the trusted --allow-incomplete-blast waiver (exit 0), and fails
+	// closed with --strict-unattributed even under that waiver (exit 2).
+	// Main's #335 made the default an advisory notice that passes; the merge
+	// keeps #334's stricter default (see prgate.QualifyBlastWithMapOptions).
+	outsideBlast := `{"change":"` + base + `..` + head + `","complete":false,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[],"impacted":[],"tests":[],"unattributed":[{"path":"app.go","reason":{"kind":"outside_every_symbol"}}],"unavailable":[{"kind":"change_unattributed"}]}`
+	outsideDevmap := makeBlastDevmap(outsideBlast)
+
+	stdout5, restoreOut5 := swapStdout(t)
+	_, restoreErr5 := swapStderr(t)
+	code5 := dispatch([]string{
+		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--devmap", outsideDevmap, "--dcverify", dcverifyBin, "--format", "json",
+	})
+	restoreErr5()
+	restoreOut5()
+	if code5 != prgate.ExitError {
+		t.Fatalf("outside_every_symbol default exit=%d want 2\nstdout=%s", code5, stdout5.String())
+	}
+
+	stdout5w, restoreOut5w := swapStdout(t)
+	_, restoreErr5w := swapStderr(t)
+	code5w := dispatch([]string{
+		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--devmap", outsideDevmap, "--dcverify", dcverifyBin,
+		"--allow-incomplete-blast", "--format", "json",
+	})
+	restoreErr5w()
+	restoreOut5w()
+	if code5w != prgate.ExitPass {
+		t.Fatalf("outside_every_symbol --allow-incomplete-blast exit=%d want 0\nstdout=%s", code5w, stdout5w.String())
+	}
+
+	stdout6, restoreOut6 := swapStdout(t)
+	_, restoreErr6 := swapStderr(t)
+	code6 := dispatch([]string{
+		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--devmap", outsideDevmap, "--dcverify", dcverifyBin,
+		"--strict-unattributed", "--format", "json",
+	})
+	restoreErr6()
+	restoreOut6()
+	if code6 != prgate.ExitError {
+		t.Fatalf("outside_every_symbol --strict-unattributed exit=%d want 2\nstdout=%s", code6, stdout6.String())
+	}
+
+	stdout7, restoreOut7 := swapStdout(t)
+	_, restoreErr7 := swapStderr(t)
+	code7 := dispatch([]string{
+		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--devmap", outsideDevmap, "--dcverify", dcverifyBin,
+		"--strict-unattributed", "--allow-incomplete-blast", "--format", "json",
+	})
+	restoreErr7()
+	restoreOut7()
+	if code7 != prgate.ExitError {
+		t.Fatalf("outside_every_symbol --strict-unattributed --allow-incomplete-blast exit=%d want 2\nstdout=%s", code7, stdout7.String())
 	}
 }

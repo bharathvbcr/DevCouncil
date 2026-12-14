@@ -20,6 +20,9 @@ impl Budget {
     /// `affected` returns one row per test file plus its blast radius; the rows
     /// are small, so the single-answer default is the right size.
     pub const AFFECTED: u32 = 2000;
+    /// `diagnostics` combines dead symbols, dead clusters, unwired candidates,
+    /// clones, and graph intelligence in one diff-scoped envelope.
+    pub const DIAGNOSTICS: u32 = 4000;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +379,12 @@ pub struct Response<T> {
     /// queries. Absent when not applicable so existing consumers are unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryHint>,
+    /// Pre-filter symbol access-mode counts (`read`, `write`, `read_write`,
+    /// `unrecorded`) and truncation indicator. Present when an `access_modes`
+    /// filter was applied; omitted when `None` so existing callers receive
+    /// byte-compatible responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_accounting: Option<crate::access::AccessAccounting>,
 }
 
 impl<T> Response<T> {
@@ -592,6 +601,7 @@ pub enum PreviewChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewSymbol {
+    #[serde(default)]
     pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
@@ -725,6 +735,66 @@ pub struct GraphIntelReport {
     pub hotspots_computed: bool,
     pub hotspots_unavailable_reason: String,
     pub hotspots_churn_truncated: bool,
+}
+
+/// Version of the unified `devmap diagnostics` JSON envelope.
+pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
+
+/// Unwired-file candidates with exclusion and completeness metadata.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnwiredReport {
+    pub paths: Vec<String>,
+    /// Total unwired candidates in the generation before any path scope filter.
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_coverage_loss: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_import_blind: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_not_code: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_exempt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Graph intelligence (`god_nodes`, `hotspots`, `circular_imports`) inside
+/// [`DiagnosticsReport`], with explicit truncation and availability flags.
+/// Distinct from [`GraphIntelReport`], the budgeted `devmap intel` answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnosticsGraphIntel {
+    pub god_nodes: Vec<devmap_analyze::GodNode>,
+    pub god_nodes_total: usize,
+    pub god_nodes_truncated: bool,
+    pub circular_imports: Vec<devmap_analyze::ImportCycle>,
+    pub circular_imports_total: usize,
+    pub circular_imports_truncated: bool,
+    pub hotspots: Vec<devmap_analyze::Hotspot>,
+    pub hotspots_total: usize,
+    pub hotspots_truncated: bool,
+    pub hotspots_computed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Unified, diff-scoped structural diagnostics envelope over a single index
+/// generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+    pub source_freshness: SourceFreshness,
+    pub resolution: ResolutionAvailability,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped_paths: Vec<String>,
+    pub dead: Response<devmap_analyze::DeadSymbolReport>,
+    pub unwired: UnwiredReport,
+    pub clones: CloneReport,
+    pub graph_intel: DiagnosticsGraphIntel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1015,6 +1085,8 @@ pub struct Manifest {
 pub struct SubsystemEntry {
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
     pub entry_points: Vec<String>,
 }
 
@@ -1109,6 +1181,7 @@ pub enum SkeletonPresence {
 /// One definition as a signature and a span — never the body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkeletonSymbol {
+    #[serde(default)]
     pub file_path: String,
     pub qualified_name: String,
     pub kind: String,

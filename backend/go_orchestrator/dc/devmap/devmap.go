@@ -51,6 +51,9 @@ type Client struct {
 	Timeout time.Duration
 	// Budget caps how much a query may return, in the binary's own units.
 	Budget int
+	// Env, when non-nil, overrides the environment passed to devmap subprocesses
+	// so callers running against untrusted checkouts can enforce an allowlist.
+	Env []string
 	// maxOutput and maxStderr bound what one invocation may hand back, in
 	// bytes. They are fields rather than the constants they replaced so a test
 	// can drive the bound without generating megabytes to reach it; nothing
@@ -258,6 +261,9 @@ func (c *Client) runProbe(ctx context.Context) error {
 	out := &stopAtCap{proc.CappedBuffer{Limit: maxProbeOutput}}
 	cmd := exec.CommandContext(probeCtx, c.Binary, "--json", "manifest", "--help")
 	proc.ConfigureGroup(cmd)
+	if c.Env != nil {
+		cmd.Env = append([]string(nil), c.Env...)
+	}
 	cmd.Stdout = out
 	cmd.Stderr = out
 	cmd.WaitDelay = time.Second
@@ -339,9 +345,9 @@ type Status struct {
 	SchemaRelation        string         `json:"schema_relation"`
 	ReaderReady           bool           `json:"reader_ready"`
 	QueryReady            bool           `json:"query_ready"`
-	CoverageGaps          map[string]any `json:"coverage_gaps,omitempty"`
 	ContentBearingKeys    []string       `json:"content_bearing_keys,omitempty"`
 	PathKeys              []string       `json:"path_keys,omitempty"`
+	CoverageGaps          map[string]any `json:"coverage_gaps,omitempty"`
 }
 
 // Symbol is one search hit.
@@ -353,6 +359,14 @@ type Symbol struct {
 	Name       string  `json:"symbol_name"`
 }
 
+// DeadEvidence records unbound call sites naming an unconfirmed dead symbol.
+type DeadEvidence struct {
+	Sites     int     `json:"sites"`
+	FirstPath *string `json:"first_path,omitempty"`
+	FirstLine *int    `json:"first_line,omitempty"`
+	FirstByte *int    `json:"first_byte,omitempty"`
+}
+
 // DeadSymbol is one dead-code candidate.
 //
 // Confidence and ExemptionReason are carried rather than collapsed into a
@@ -360,15 +374,16 @@ type Symbol struct {
 // or reflection looks callerless to any static analyser, and a tool that
 // reports "dead" without the reason invites a deletion that breaks the build.
 type DeadSymbol struct {
-	FilePath        string  `json:"file_path"`
-	Name            string  `json:"symbol_name"`
-	Confidence      float64 `json:"confidence"`
-	IsExempt        bool    `json:"is_exempt"`
-	ExemptionReason *string `json:"exemption_reason"`
+	FilePath        string        `json:"file_path"`
+	Name            string        `json:"symbol_name"`
+	Confidence      float64       `json:"confidence"`
+	IsExempt        bool          `json:"is_exempt"`
+	ExemptionReason *string       `json:"exemption_reason"`
+	Evidence        *DeadEvidence `json:"evidence,omitempty"`
 }
 
 // DeadCluster is a strongly-connected component of symbols reachable from
-// nothing outside the cluster, matching rust/devmap-analyze/src/dead_clusters.rs.
+// nothing outside the component.
 type DeadCluster struct {
 	ClusterID  uint32   `json:"cluster_id"`
 	Members    []string `json:"members"`
@@ -377,8 +392,7 @@ type DeadCluster struct {
 	Reason     string   `json:"reason"`
 }
 
-// ExcludedLanguage is one language's share of ExcludedPopulation, matching
-// rust/devmap-analyze/src/model.rs.
+// ExcludedLanguage summarizes uncalled symbols spared for one language.
 type ExcludedLanguage struct {
 	Language    string            `json:"language"`
 	NotExamined uint64            `json:"not_examined"`
@@ -386,8 +400,8 @@ type ExcludedLanguage struct {
 	ByReason    map[string]uint64 `json:"by_reason"`
 }
 
-// ExcludedPopulation counts uncalled symbols spared from dead-code findings,
-// matching rust/devmap-analyze/src/model.rs.
+// ExcludedPopulation summarizes the uncalled symbols spared by visibility or a
+// recorded exemption reason across the generation.
 type ExcludedPopulation struct {
 	NotExamined uint64             `json:"not_examined"`
 	Exempt      uint64             `json:"exempt"`
@@ -1008,6 +1022,124 @@ func (c *Client) Dead(ctx context.Context) (DeadResult, error) {
 	return res, nil
 }
 
+// DiagnosticsOptions configures a diff-scoped `devmap diagnostics` query.
+type DiagnosticsOptions struct {
+	Paths   []string
+	Budget  int
+	NoChurn bool
+}
+
+// DiagnosticsDead is the dead-code section of the unified Diagnostics envelope.
+type DiagnosticsDead struct {
+	Items                  []DeadSymbol        `json:"items"`
+	Shown                  int                 `json:"shown"`
+	Hidden                 int                 `json:"hidden"`
+	Total                  int                 `json:"total"`
+	Truncated              bool                `json:"truncated"`
+	TokensUsed             int                 `json:"tokens_used"`
+	Resolution             json.RawMessage     `json:"resolution"`
+	WalkIncomplete         string              `json:"walk_incomplete,omitempty"`
+	Note                   string              `json:"note,omitempty"`
+	DeadClusters           []DeadCluster       `json:"dead_clusters"`
+	DeadClustersTruncated  int                 `json:"dead_clusters_truncated,omitempty"`
+	DeadClustersIncomplete string              `json:"dead_clusters_incomplete,omitempty"`
+	Excluded               *ExcludedPopulation `json:"excluded,omitempty"`
+}
+
+// DiagnosticsUnwired is the unwired-file section of the unified Diagnostics envelope.
+type DiagnosticsUnwired struct {
+	Paths                []string `json:"paths"`
+	Total                int      `json:"total"`
+	ExcludedCoverageLoss int      `json:"excluded_coverage_loss,omitempty"`
+	ExcludedImportBlind  int      `json:"excluded_import_blind,omitempty"`
+	ExcludedNotCode      int      `json:"excluded_not_code,omitempty"`
+	ExcludedExempt       int      `json:"excluded_exempt,omitempty"`
+	IncompleteReason     string   `json:"incomplete_reason,omitempty"`
+}
+
+// CloneMember and CloneGroup are declared in structural.go and shared with
+// the multi-query Clones adapter.
+
+// DiagnosticsCloneGroups is the budgeted Response<CloneGroup> inside DiagnosticsClones.
+type DiagnosticsCloneGroups struct {
+	Items          []CloneGroup    `json:"items"`
+	Shown          int             `json:"shown"`
+	Hidden         int             `json:"hidden"`
+	Total          int             `json:"total"`
+	Truncated      bool            `json:"truncated"`
+	TokensUsed     int             `json:"tokens_used"`
+	Resolution     json.RawMessage `json:"resolution"`
+	WalkIncomplete string          `json:"walk_incomplete,omitempty"`
+}
+
+// DiagnosticsClones is the duplicate-code section of the unified Diagnostics envelope.
+type DiagnosticsClones struct {
+	Groups          DiagnosticsCloneGroups `json:"groups"`
+	SignedSymbols   int                    `json:"signed_symbols"`
+	UnsignedSymbols int                    `json:"unsigned_symbols"`
+}
+
+// GodNode, ImportCycle and Hotspot are declared in structural.go and shared
+// with the manifest graph_intel adapter.
+
+// DiagnosticsGraphIntel is the graph_intel section of the unified Diagnostics envelope.
+type DiagnosticsGraphIntel struct {
+	GodNodes                  []GodNode     `json:"god_nodes"`
+	GodNodesTotal             int           `json:"god_nodes_total"`
+	GodNodesTruncated         bool          `json:"god_nodes_truncated"`
+	CircularImports           []ImportCycle `json:"circular_imports"`
+	CircularImportsTotal      int           `json:"circular_imports_total"`
+	CircularImportsTruncated  bool          `json:"circular_imports_truncated"`
+	Hotspots                  []Hotspot     `json:"hotspots"`
+	HotspotsTotal             int           `json:"hotspots_total"`
+	HotspotsTruncated         bool          `json:"hotspots_truncated"`
+	HotspotsComputed          bool          `json:"hotspots_computed"`
+	HotspotsUnavailableReason string        `json:"hotspots_unavailable_reason,omitempty"`
+	HotspotsChurnTruncated    bool          `json:"hotspots_churn_truncated"`
+	IncompleteReason          string        `json:"incomplete_reason,omitempty"`
+}
+
+// Diagnostics is the unified, versioned JSON envelope returned by `devmap diagnostics`.
+type Diagnostics struct {
+	SchemaVersion int                   `json:"schema_version"`
+	GenerationID  *int                  `json:"generation_id,omitempty"`
+	Resolution    json.RawMessage       `json:"resolution"`
+	ScopedPaths   []string              `json:"scoped_paths,omitempty"`
+	Dead          DiagnosticsDead       `json:"dead"`
+	Unwired       DiagnosticsUnwired    `json:"unwired"`
+	Clones        DiagnosticsClones     `json:"clones"`
+	GraphIntel    DiagnosticsGraphIntel `json:"graph_intel"`
+}
+
+// Diagnostics fetches one unified, diff-scoped structural diagnostics snapshot
+// over a single index generation via `devmap diagnostics --json`.
+func (c *Client) Diagnostics(ctx context.Context, opts DiagnosticsOptions) (*Diagnostics, error) {
+	budget := opts.Budget
+	if budget <= 0 {
+		budget = c.Budget
+	}
+	if budget <= 0 {
+		budget = 4000
+	}
+	args := []string{"diagnostics", "--budget", strconv.Itoa(budget)}
+	for _, p := range opts.Paths {
+		if strings.TrimSpace(p) != "" {
+			args = append(args, "--path", p)
+		}
+	}
+	if opts.NoChurn {
+		args = append(args, "--no-churn")
+	}
+	var diag Diagnostics
+	if _, err := c.decode(ctx, &diag, c.Timeout, args...); err != nil {
+		return nil, err
+	}
+	if diag.SchemaVersion != 1 {
+		return nil, fmt.Errorf("devmap diagnostics returned unsupported schema_version %d (expected 1)", diag.SchemaVersion)
+	}
+	return &diag, nil
+}
+
 // Deps returns the outbound edges of a file — what it depends on — or of a
 // symbol, when file names one (`name`, `Type.method`, `file::symbol`).
 //
@@ -1368,6 +1500,9 @@ func (c *Client) invokeIn(ctx context.Context, dir string, timeout time.Duration
 	// See proc.ConfigureGroup: the deadline must reach the whole group.
 	proc.ConfigureGroup(cmd)
 	cmd.Dir = dir
+	if c.Env != nil {
+		cmd.Env = append([]string(nil), c.Env...)
+	}
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

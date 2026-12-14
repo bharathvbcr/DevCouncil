@@ -43,13 +43,8 @@ fn question(command: &IpcCommand) -> Option<WorkspaceQuestion> {
             cross_repo_only: *cross_repo_only,
             limit: *limit,
         }),
-        IpcCommand::WorkspaceDead {
-            repo,
-            unconsumed_only,
-            limit,
-        } => Some(WorkspaceQuestion::Dead {
-            repo: repo.clone(),
-            unconsumed_only: *unconsumed_only,
+        IpcCommand::WorkspaceDead { source_repo, limit } => Some(WorkspaceQuestion::Dead {
+            source_repo: source_repo.clone(),
             limit: *limit,
         }),
         _ => None,

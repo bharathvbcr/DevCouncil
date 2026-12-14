@@ -351,6 +351,7 @@ pub(super) enum TableId {
     PhpFqnFunctions = 142,
     PhpTypeMembers = 143,
     TypeFields = 144,
+    Contracts = 145,
 }
 
 #[inline]

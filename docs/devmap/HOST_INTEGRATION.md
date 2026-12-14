@@ -230,7 +230,7 @@ list is `devmap_query::model::CONTENT_BEARING_KEYS`:
 | `signature` | `skeleton` items | Declaration text. |
 | `value` | `literals` sites | The constant as the file writes it. |
 | `receiver` | `impact` `unresolved_namesakes.sites` | The expression an unresolved call was made on, as the file writes it (at most 64 characters, one line). |
-| `was` | `preview` symbols | The on-disk declaration text prior to the candidate edit. |
+| `was` | `preview` symbols | The on-disk declaration text the candidate edit is diffed against (caller-supplied `now` is not on-disk content). |
 
 Receiver text is published only under `receiver`. No prose field (`walk_incomplete`,
 `coverage_gap`, `note`, `notes`) embeds it: the unresolved-call samples there name
@@ -254,7 +254,8 @@ text is added to the list in the same change; the contract test
 `rust/devmap-cli/tests/content_bearing_keys_are_published.rs` walks real
 `explore`, `impact`, `trace`, `affected`, `ask --evidence`, `search`,
 `skeleton`, `literals` and `preview` output and fails when file text shows up
-under any other key or without a local path key on the same object.
+under any other key, without an attributable file path, or without a local
+path key on the same object.
 
 A file under a secret path is located but not read out. The content key stays
 and its value is empty, and a sibling `"withheld": "secret_path"` says that

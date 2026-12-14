@@ -1236,9 +1236,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected the reused-payload route count to search payload_routes by payload_id, got: {reused_routes_plan}"
     );
 
-    // The store is stamped at the current schema with the current reader
-    // floor. (This pinned 33/30 while the ladder had moved on to 34; v35
-    // raised the floor to 35 when it replaced the literal value index.)
+    // Confirm a v31+ store maintains the v30 reader compatibility floor.
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
@@ -1249,7 +1247,12 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
             |row| row.get(0),
         )
         .unwrap();
+    // v35 (#275, breaking-check cache), v36 (#295, normalized architecture
+    // tables), v37 (#307, sub-function clone blocks), v38 (#373, build_history
+    // structural columns) and v39 (#353, package manifest tables) each raised
+    // the store schema; the reader floor stays at v30.
     assert_eq!(version, devmap_store::CURRENT_SCHEMA_VERSION);
+    assert_eq!(floor, 30);
     assert_eq!(floor, devmap_store::MIN_READER_SCHEMA_VERSION);
 
     let _ = fs::remove_dir_all(&dir);

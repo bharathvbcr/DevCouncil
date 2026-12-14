@@ -28,13 +28,13 @@ struct ExtractionV30Reader {
     references: Vec<ExtractedReferenceV30Reader>,
 }
 
-/// `access_mode` is payload-only: it added no extraction schema bump. The
-/// PR pinned the version it was written against (109); the branch has since
-/// moved to 120 through other payload changes (v110-v120 in cache.rs), so the
-/// pin tracks the current number like the other extraction-version pins.
+/// `access_mode` is an optional, skip-if-none field, so adding it moved no
+/// extraction schema number; the pin tracks the number the other extractor
+/// changes in this tree set (v121 #332, v122 #355, v123 #370, v124 #299
+/// `module_docstring`).
 #[test]
-fn extraction_schema_version_is_not_bumped_by_access_mode() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "123");
+fn extraction_schema_version_is_not_moved_by_access_mode() {
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "124");
 }
 
 #[test]

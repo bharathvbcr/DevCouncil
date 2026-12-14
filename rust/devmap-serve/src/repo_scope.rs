@@ -2432,11 +2432,11 @@ mod tests {
         let err = super::store_for_repo_path(&unindexed_sub.to_string_lossy())
             .expect_err("unindexed worktree must be rejected");
         assert_eq!(err.index_state, devmap_store::IndexState::MissingStore);
+        assert!(err.message.contains("no readable DevMap store"), "{err}");
         assert!(
             err.message
                 .contains(&unindexed.canonicalize().unwrap().display().to_string()),
-            "{}",
-            err.message
+            "{err}"
         );
 
         // Nested inner repo with no store inside outer repo that has a store:
@@ -2452,11 +2452,14 @@ mod tests {
             devmap_store::IndexState::MissingStore
         );
         assert!(
+            nested_err.message.contains("no readable DevMap store"),
+            "{nested_err}"
+        );
+        assert!(
             nested_err
                 .message
                 .contains(&inner.canonicalize().unwrap().display().to_string()),
-            "{}",
-            nested_err.message
+            "{nested_err}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

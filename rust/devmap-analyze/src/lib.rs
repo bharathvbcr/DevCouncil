@@ -1,3 +1,4 @@
+pub mod arch;
 pub mod architecture;
 pub mod bloat;
 pub mod clones;
@@ -22,10 +23,23 @@ pub mod unwired;
 
 pub use scoping::*;
 
+pub use arch::{
+    analyze_architecture, diff_architecture, infer_subsystem, is_architectural_edge_kind,
+    is_excluded_cycle_path, is_module_barrel, normalize_go_package_target, ArchAnalysis, ArchDiff,
+    BoundaryConfig, BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle,
+    SubsystemDef, SubsystemEdge, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP,
+    SUBSYSTEM_CYCLE_EDGE_CAP,
+};
+// PR #299's layering summary (`architecture`) and main's subsystem cycle and
+// boundary analysis (`arch`, PR #373) both named their entry point
+// `analyze_architecture`. The crate-root name stays with main's; #299's is
+// re-exported as `analyze_architecture_summary` (and remains reachable as
+// `architecture::analyze_architecture`).
 pub use architecture::{
-    analyze_architecture, classify_file_role, condense_and_layer, ranked_communities,
-    select_community_representative, select_subsystem_communities, ArchitectureSummary,
-    CommunitySelection, LayerTier, SubsystemArchitecture, KEY_EXPORTS_CAP, SUBSYSTEM_AREA_CAP,
+    analyze_architecture as analyze_architecture_summary, classify_file_role, condense_and_layer,
+    ranked_communities, select_community_representative, select_subsystem_communities,
+    ArchitectureSummary, CommunitySelection, LayerTier, SubsystemArchitecture, KEY_EXPORTS_CAP,
+    SUBSYSTEM_AREA_CAP,
 };
 pub use bloat::{
     analyze_bloat, symbol_sizes_from_extractions, BloatSummary, BloatThresholds, GodFile,
@@ -34,11 +48,13 @@ pub use bloat::{
     DEFAULT_MIN_SYMBOL_BYTES,
 };
 pub use clones::{
-    candidates_from_extractions, clone_coverage, clone_signatures_under, group_clones,
-    group_clones_with_threshold, path_is_under, sketch_similarity, CloneCandidate, CloneCoverage,
-    CloneGroup, CloneKind, CloneMember, CloneSummary, DEFAULT_NEAR_SIMILARITY, MIN_NEAR_SIMILARITY,
+    block_candidates_from_extractions, candidates_from_extractions, clone_coverage,
+    clone_signatures_under, group_clones, group_clones_with_options, group_clones_with_threshold,
+    path_is_under, sketch_jaccard, sketch_similarity, CloneCandidate, CloneCoverage,
+    CloneGranularity, CloneGroup, CloneGroupOptions, CloneKind, CloneMember, CloneSummary,
+    DEFAULT_NEAR_MIN_SIMILARITY, DEFAULT_NEAR_SIMILARITY, MIN_NEAR_SIMILARITY,
 };
-pub use clustering::{detect_communities, CommunityDetection};
+pub use clustering::{detect_communities, detect_communities_with_packages, CommunityDetection};
 pub use dead_clusters::{
     dead_clusters, DeadClusterReport, DeadClusterScan, DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE,
     DEAD_CLUSTER_MEMBER_CAP, DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
@@ -57,7 +73,8 @@ pub use liveness::{
     EXPORTED_UNREFERENCED, EXTERNAL_SUPERTYPE, FILE_EXEMPT_REASON, GO_BUILD_VARIANT_REASON,
     GO_STD_INTERFACE_REASON, GO_TYPE_MENTION_REASON, GO_VALUE_MENTION_REASON,
     HIGHEST_DEGRADED_CONFIDENCE, NAMESPACE_READ_UNEXTRACTED, OBJECT_LITERAL_MEMBER,
-    UNPROVEN_TIER_CONFIDENCE, UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
+    ONLY_DEAD_CALLERS_REASON, TRANSITIVE_DEAD_CONFIDENCE, UNPROVEN_TIER_CONFIDENCE,
+    UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
 };
 pub use model::*;
 pub use pdg::*;
@@ -90,11 +107,23 @@ pub fn analyze_with_discovery(
     resolution: &ResolutionResult,
     discovery: DiscoveryCoverage,
 ) -> AnalysisSummary {
+    analyze_with_packages(extractions, resolution, discovery, None)
+}
+
+/// Analyse a corpus with discovery coverage and optional normalized package
+/// boundaries so community detection anchors primary subsystems to declared
+/// packages rather than leaf directories.
+pub fn analyze_with_packages(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    discovery: DiscoveryCoverage,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> AnalysisSummary {
     let discovery_refused_files = discovery.refused_files();
     let over_limit_files = discovery.over_limit_files();
     let liveness = analyze_liveness_with_coverage(extractions, resolution, discovery);
     let dead_symbols = liveness.reports;
-    let detection = detect_communities(extractions, resolution);
+    let detection = detect_communities_with_packages(extractions, resolution, packages);
     let clone_coverage = clone_coverage(extractions);
     let budget_reason = resolution_budget_reason(resolution);
     let corpus_wide = detection.degraded.is_some() || budget_reason.is_some();
@@ -180,11 +209,12 @@ pub fn analyze_with_discovery(
         // cluster in a five-percent-blind corpus is no longer priced the same
         // as a two-symbol cluster in a corpus that is one file short.
         dead_clusters: {
-            let mut scan = crate::dead_clusters::dead_clusters_with(
+            let mut scan = crate::dead_clusters::dead_clusters_with_peeled(
                 extractions,
                 resolution,
                 &liveness.exempt_names,
                 &liveness.unresolved_names,
+                &liveness.peeled_dead_names,
             );
             let degraded = !liveness.coverage.is_complete();
             for cluster in &mut scan.clusters {

@@ -33,17 +33,18 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         depth,
         format,
     } = args;
-    let opened = open_for_read(cli)?;
-    let (graph, root) = match &opened {
+    let read_store = open_for_read(cli)?;
+    let (root, graph) = match &read_store {
         ReadStore::Plain(store) => {
             let root = std::path::absolute(cli.root_hint())
                 .unwrap_or_else(|_| cli.root_hint().to_path_buf());
-            (dc_regress_store::StoreGraph::new(store, &root)?, root)
+            let graph = dc_regress_store::StoreGraph::new(store, &root)?;
+            (root, graph)
         }
         ReadStore::Stacked(stacked) => {
+            let root = stacked.worktree_root().to_path_buf();
             let graph = dc_regress_store::StoreGraph::from_stacked(stacked)?;
-            let root = graph.indexed_repo().to_path_buf();
-            (graph, root)
+            (root, graph)
         }
     };
     // Pinned to the indexed head for the same reason `suspects` is:
@@ -77,14 +78,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         (None, None) => unreachable!("blast requires --since or --at"),
     };
     if cli.json {
-        opened.emit_answer(cli, serde_json::to_value(&report)?)?;
+        read_store.emit_answer(cli, serde_json::to_value(&report)?)?;
+    } else if *format == BlastFormat::Markdown {
+        emit_blast_markdown(&report);
+        read_store.warn_incomplete()?;
     } else {
-        if *format == BlastFormat::Markdown {
-            emit_blast_markdown(&report);
-        } else {
-            emit_blast(&report);
-        }
-        opened.warn_incomplete()?;
+        emit_blast(&report);
+        read_store.warn_incomplete()?;
     }
     Ok(())
 }

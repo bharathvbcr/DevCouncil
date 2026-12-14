@@ -1531,22 +1531,11 @@ pub fn tool_for_command(tag: &str) -> Option<&'static str> {
 
 /// The `devmap` CLI command corresponding to a declared MCP tool name.
 ///
-/// Built from [`TOOLS`] so every tool in the full surface has a CLI fallback
-/// name without maintaining a second list that can drift.
+/// Read from the shared tool manifest (`protocols/devmap/tools.v1.json`), the
+/// one owner of each tool's CLI fallback; a test holds the manifest and
+/// [`TOOLS`] to the same list, so every declared tool has an entry.
 fn cli_command_for_tool(name: &str) -> Option<String> {
-    let (_, tag) = TOOLS.iter().find(|(tool_name, _)| *tool_name == name)?;
-    let command = match *tag {
-        "ask_evidence" => "devmap ask --evidence".to_string(),
-        "doc_drift" => "devmap doc-drift".to_string(),
-        "api_impact" => "devmap api-impact".to_string(),
-        "workspace_search" => "devmap workspace search".to_string(),
-        "workspace_links" => "devmap workspace links".to_string(),
-        "federate_impact" => "devmap federate impact".to_string(),
-        "workspace_clones" => "devmap federate clones".to_string(),
-        "workspace_dead" => "devmap federate dead".to_string(),
-        other => format!("devmap {other}"),
-    };
-    Some(command)
+    manifest_tool(name).map(|entry| entry.cli.clone())
 }
 
 /// The declared tool surface, as `(mcp tool name, ipc cmd tag)`.
@@ -1570,10 +1559,12 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_clones", "clones"),
     ("devmap_bloat", "bloat"),
     ("devmap_intel", "intel"),
+    ("devmap_diagnostics", "diagnostics"),
     ("devmap_preview", "preview"),
     ("devmap_explore", "explore"),
     ("devmap_literals", "literals"),
     ("devmap_doc_drift", "doc_drift"),
+    ("devmap_arch_check", "arch_check"),
     ("devmap_affected_tests", "affected"),
     ("devmap_suspects", "suspects"),
     ("devmap_blast", "blast"),
@@ -1583,6 +1574,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_workspace_search", "workspace_search"),
     ("devmap_workspace_links", "workspace_links"),
     ("devmap_federate_impact", "federate_impact"),
+    ("devmap_architecture", "architecture"),
     ("devmap_semantic_conflicts", "semantic_conflicts"),
     ("devmap_workspace_clones", "workspace_clones"),
     ("devmap_workspace_dead", "workspace_dead"),
@@ -1611,9 +1603,11 @@ pub const TOOL_NAMES: &[&str] = &{
 /// Claude Code 2.1.332 (benchmarks/agenttokens, PREREG.md "MCP and skills
 /// trim"): the 21 tools of that build cost 339 prompt tokens more than these
 /// 7, in every session, whether or not a tool was called. The three
-/// workspace tools have joined the full set since. Standalone
-/// `devmap mcp` serves [`ToolSet::Core`] by default; pass `--tools all` or set
-/// `DEVMAP_MCP_TOOLS=all` for [`ToolSet::All`].
+/// workspace tools have joined the full set since. The Dev Map plugin and
+/// standalone `devmap mcp` serve [`ToolSet::Core`] by default; pass
+/// `--tools all` or set `DEVMAP_MCP_TOOLS=all` for [`ToolSet::All`]. A
+/// [`StoreSlot`] built in code still serves [`ToolSet::All`] unless told
+/// otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolSet {
     /// Every tool in [`TOOL_NAMES`].
@@ -1625,8 +1619,8 @@ pub enum ToolSet {
 }
 
 /// The tools [`ToolSet::Core`] serves. Every one is in [`TOOL_NAMES`]; a test
-/// holds that. Bounded to 9 tools (navigation, status, and structural
-/// diagnostics) to respect the per-session prompt token budget.
+/// holds that. Bounded to 11 tools (navigation, status, architecture, and
+/// structural diagnostics) to respect the per-session prompt token budget.
 pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_status",
     "devmap_search",
@@ -1635,9 +1629,46 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_trace",
     "devmap_affected_tests",
+    "devmap_architecture",
+    "devmap_diagnostics",
     "devmap_dead_symbols",
     "devmap_clones",
 ];
+
+/// Shared DevMap tool catalog manifest (`protocols/devmap/tools.v1.json`).
+#[derive(Debug, serde::Deserialize)]
+struct ToolManifest {
+    #[allow(dead_code)]
+    schema_version: u32,
+    tools: Vec<ToolManifestEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ToolManifestEntry {
+    name: String,
+    #[allow(dead_code)]
+    ipc_cmd: String,
+    cli: String,
+    #[allow(dead_code)]
+    profiles: Vec<String>,
+    #[allow(dead_code)]
+    key_params: Vec<String>,
+}
+
+fn tool_manifest() -> &'static ToolManifest {
+    static MANIFEST: std::sync::OnceLock<ToolManifest> = std::sync::OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../protocols/devmap/tools.v1.json"))
+            .expect("protocols/devmap/tools.v1.json must be valid JSON")
+    })
+}
+
+fn manifest_tool(name: &str) -> Option<&'static ToolManifestEntry> {
+    tool_manifest()
+        .tools
+        .iter()
+        .find(|entry| entry.name == name)
+}
 
 impl ToolSet {
     /// Whether this set lists and answers `name`.
@@ -1747,6 +1778,31 @@ fn rung_prop() -> Value {
     fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary \
     the resolver states. The answer's `rungs` histogram counts the population before the cut, so \
     `filtered_out` says how much this narrowed it. Any other name is refused, never ignored."
+    })
+}
+
+/// The `access_modes` property: filter edges by symbol access mode.
+///
+/// Read from [`devmap_query::AccessMode::ALL`] rather than restated so the
+/// schema enum and `parse_access_modes` never drift. No `default`: absent means
+/// unfiltered and omits `access_accounting` for byte-compatible responses.
+fn access_modes_prop() -> Value {
+    let names: Vec<&str> = devmap_query::AccessMode::ALL
+        .iter()
+        .map(|mode| mode.label())
+        .collect();
+    json!({
+        "type": "array",
+        "items": {
+            "type": "string",
+            "enum": names
+        },
+        "minItems": 1,
+        "maxItems": devmap_query::AccessMode::ALL.len(),
+        "description": "Filter edges to matching symbol access modes (`read`, `write`, \
+    `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches \
+    `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from \
+    `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage)."
     })
 }
 
@@ -1874,6 +1930,9 @@ fn describe(cmd: &str) -> (&'static str, Value) {
     describe_with_scope(cmd, true)
 }
 
+/// [`describe`], with `repo_path` required only when `require_repo_path`:
+/// an unpinned server serves many repositories and must be told which one,
+/// while a server pinned with `--db`/`--root` already knows.
 fn describe_with_scope(cmd: &str, require_repo_path: bool) -> (&'static str, Value) {
     let (description, schema) = match cmd {
         "status" => (
@@ -1922,13 +1981,13 @@ scope echoes the filters that were applied, and total counts only matches that p
             }),
         ),
         "ask" => (
-            "Compact ranked symbol list without source over the call graph. Seeds with TF-IDF \
-over symbol names plus docstrings when present, then re-ranks with personalized PageRank over \
-stored call edges. Prefer `devmap_ask_evidence` by default for plain-language behaviour questions \
-when you want verbatim source and related tests; use `devmap_ask` only for a compact symbol list \
-without source, and use `devmap_search` (optionally with `semantic`) for a known symbol name. \
-A query that shares no terms with any name or docstring returns nothing — not the whole corpus at \
-zero. Pass `paths` / `languages` to answer from one subtree or language only. Default \
+            "Plain-language find over the call graph returning ranked symbol pointers without \
+source bodies. Seeds with TF-IDF over symbol names plus docstrings when present, then re-ranks \
+with personalized PageRank over stored call edges. Use `devmap_ask` when you only want lightweight \
+ranked locations; use `devmap_ask_evidence` instead when you want verbatim source excerpts and \
+related tests packed in one call, and `devmap_search` (optionally with `semantic`) for a known \
+name. A query that shares no terms with any name or docstring returns nothing — not the whole \
+corpus at zero. Pass `paths` / `languages` to answer from one subtree or language only. Default \
 `min_confidence` is the deterministic rung; lower it to include weaker edges. When every edge \
 among the seeds sits below the floor, the answer is empty with a line that says the matches were \
 withheld for confidence rather than absent.",
@@ -1952,21 +2011,22 @@ withheld for confidence rather than absent.",
             }),
         ),
         "ask_evidence" => (
-            "Default tool for plain-language behaviour questions in unfamiliar code: returns \
-ranked hits with verbatim source and `related_tests` so the first reads are already done. Use \
-`devmap_ask` only when you want a compact symbol list without source, and use `devmap_search` for \
-a known symbol name. Three quarters of `budget` go to the hits, in `devmap_ask`'s order; a hit \
-whose lines an earlier hit already prints costs only its lead, so the pack holds every hit \
-`devmap_ask` would at that budget and sometimes more. A quarter goes to `related_tests`: test \
-files that reach the implementation hits over inbound call edges (depth 3), nearest first. The \
-hits are grouped into `files` in rank order. Each unit has a `role`: `test` when its file is a \
-test path or a test runner invokes it (`#[test]`, pytest `test_*`, JUnit `@Test`), else \
-`implementation`; a file is `test` when its path is or all its units are. Each file lists its \
-`units` in line order: the hit with its verbatim source, `qualified_name`, `calls` / `called_by` \
-naming other hits joined by admitted call edges at the same `min_confidence`, and `contained_in` \
-when its lines are already shown by an enclosing hit. Pass `path`/`paths` or `language`/`languages` to rank \
-within one subtree or language; `related_tests` is then restricted to it too, and \
-`scope.related_tests_outside_scope` counts what that left out.",
+            "Plain-language behaviour query packed with verbatim source excerpts and related \
+tests, so the first reads are already done. Prefer `devmap_ask_evidence` over `devmap_ask` when \
+exploring unfamiliar behaviour and you want code + tests in one round trip; use `devmap_ask` when \
+you only need lightweight ranked symbol pointers without source bodies, and `devmap_search` for a \
+known name. Three quarters of `budget` go to the hits, in `devmap_ask`'s order; a hit whose lines \
+an earlier hit already prints costs only its lead, so the pack holds every hit `devmap_ask` would \
+at that budget and sometimes more. A quarter goes to `related_tests`: test files that reach the \
+implementation hits over inbound call edges (depth 3), nearest first. The hits are grouped into \
+`files` in rank order. Each unit has a `role`: `test` when its file is a test path or a test \
+runner invokes it (`#[test]`, pytest `test_*`, JUnit `@Test`), else `implementation`; a file is \
+`test` when its path is or all its units are. Each file lists its `units` in line order: the hit \
+with its verbatim source, `qualified_name`, `calls` / `called_by` naming other hits joined by \
+admitted call edges at the same `min_confidence`, and `contained_in` when its lines are already \
+shown by an enclosing hit. Pass `path`/`paths` or `language`/`languages` to rank within one subtree or language; \
+`related_tests` is then restricted to it too, and `scope.related_tests_outside_scope` counts what \
+that left out.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1987,10 +2047,11 @@ within one subtree or language; `related_tests` is then restricted to it too, an
             }),
         ),
         "deps" => (
-            "What the target depends on — its outbound edges for single-endpoint outbound \
-queries from a file path or symbol name. Use `devmap_trace` to find call paths between `from` \
-and `to`, or `devmap_neighbors` for batch callers and callees of up to 16 targets. An empty list \
-is complete: read `note` for the inbound edges it left out.",
+            "Direct outbound edges (imports, calls, references) from one file path or symbol \
+name. Use `devmap_dependencies` for immediate outbound dependencies; use `devmap_trace` instead \
+for multi-hop forward call paths or paths between two symbols (`from` -> `to`), and \
+`devmap_neighbors` for both callers and callees across multiple targets. An empty list is \
+complete: read `note` for the inbound edges it left out.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1998,23 +2059,24 @@ is complete: read `note` for the inbound edges it left out.",
                         "description": "File path, symbol name, or `file::symbol` to disambiguate a common name."},
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop()
                 },
                 "required": ["target"],
                 "additionalProperties": false
             }),
         ),
         "impact" => (
-            "Blast radius: reverse callers reaching one symbol or file, walked in reverse to a \
-depth cap. Use `devmap_impact` for reverse callers of one symbol before deleting or changing it; \
-use `devmap_explore` for a symbol name with source and full neighborhood, `devmap_neighbors` for \
-batch callers and callees of up to 16 targets, or `devmap_blast` for git diffs or file-line \
-ranges. `items` mixes every hop; pass layers=true to get `blast_radius` banded by distance, where \
-depth 1 is the direct callers. `unresolved_namesakes` lists call sites that name the target but \
-were not bound to it (untyped receiver, module loaded by file path) — candidates to verify, not \
-callers. A result carrying walk_incomplete is a partial blast radius, not a complete one. \
-`layers` and `min_rung` are refused together: the distance bands are walked without a rung floor, \
-so honouring both would return two halves that describe different graphs.",
+            "Reverse inbound blast radius for one known symbol or file, walked to a depth cap. \
+Use before deleting or changing a known symbol. Use `devmap_blast` instead for a git diff \
+(`since`) or file line range (`at`), `devmap_neighbors` for batch callers+callees across up to 16 \
+targets, and `devmap_explore` when searching by name and you also want source definitions and \
+callees. `items` mixes every hop; pass layers=true to get `blast_radius` banded by distance, \
+where depth 1 is the direct callers. `unresolved_namesakes` lists call sites that name the target \
+but were not bound to it (untyped receiver, module loaded by file path) — candidates to verify, \
+not callers. A result carrying walk_incomplete is a partial blast radius, not a complete one. \
+`layers` is refused together with `min_rung` or `access_modes`: the distance bands are walked \
+without those filters, so honouring both would return two halves that describe different graphs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2024,6 +2086,7 @@ so honouring both would return two halves that describe different graphs.",
                     "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
                     "min_confidence": confidence_prop(),
                     "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop(),
                     "layers": {"type": "boolean", "default": false,
                         "description": "Also band the reached symbols by hop distance \
             (`blast_radius.layers`). The budget is split between the bands and the edge list."}
@@ -2033,16 +2096,17 @@ so honouring both would return two halves that describe different graphs.",
             }),
         ),
         "trace" => (
-            "Call paths between `from` and `to`. Pass both `from` and `to` to find paths \
-connecting two symbols or files; for single-endpoint outbound queries from one symbol or file, \
-use `devmap_dependencies` instead.",
+            "Multi-hop forward call paths from a symbol, or connecting call paths between two \
+symbols when `to` is supplied. Use `devmap_dependencies` instead for direct outbound edges \
+(including imports and references) of a file or symbol, and `devmap_impact` for reverse (inbound) \
+callers.",
             json!({
                 "type": "object",
                 "properties": {
                     "from": {"type": "string", "maxLength": 4096,
                         "description": "Origin symbol, file path, or `file::symbol` to disambiguate a common name."},
                     "to": {"type": "string", "maxLength": 4096,
-                        "description": "Destination symbol, file path, or `file::symbol`; supply both `from` and `to` for call paths between them (use `devmap_dependencies` for single-endpoint outbound queries)."},
+                        "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two."},
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
                     "min_confidence": confidence_prop(),
@@ -2053,12 +2117,11 @@ use `devmap_dependencies` instead.",
             }),
         ),
         "neighbors" => (
-            "Batch callers and callees for up to 16 targets in one exchange. Use \
-`devmap_neighbors` for batch callers and callees of up to 16 targets (preferring it over \
-separate `devmap_dependencies` + `devmap_impact` calls, since it is one round trip and detects \
-when the index moved underneath the answer); use `devmap_explore` for a symbol name with source \
-and neighborhood, `devmap_impact` for reverse callers of one symbol, or `devmap_blast` for git \
-diffs or file-line ranges.",
+            "Batch callers and callees for up to 16 known symbols or files in one exchange. \
+Prefer this over separate `devmap_dependencies` + `devmap_impact` calls: it is one round trip and \
+it detects when the index moved underneath the answer. Use `devmap_impact` instead for a layered \
+reverse blast radius of one target, `devmap_blast` for a git diff or line range, and \
+`devmap_explore` when searching by name and you also want source definitions.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2082,7 +2145,8 @@ diffs or file-line ranges.",
                     // field could not get the answer the schema described.
                     "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop()
                 },
                 "required": ["targets"],
                 "additionalProperties": false
@@ -2111,7 +2175,7 @@ measured, and `dead_clusters_incomplete` says why when the pass refused. \
 files wholly inside abandoned cycles (present alongside `dead_clusters`, absent when refused or \
 not measured). `unwired_candidates` lists production code files with no inbound production wiring, \
 with `unwired_excluded` reporting how many files each gate excluded and `unwired_incomplete` \
-explaining when the unwired scan is absent. Pass `path`, \
+explaining when the unwired scan is absent or dropped on a dirty stacked worktree. Pass `path`, \
 `language`, `kind` (or `paths`, `languages`, `kinds`) and `min_confidence` to filter results.",
             json!({
                 "type": "object",
@@ -2148,7 +2212,7 @@ and a path the index does not contain are different envelopes (`presence`: `inde
             }),
         ),
         "clones" => (
-            "Duplicate, structurally similar, and near-duplicate code groups.",
+            "Duplicate, structurally similar, and near-duplicate code groups across symbols and sub-function AST blocks.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2164,11 +2228,34 @@ with every member listed. Omit for the whole corpus. Refused, never answered emp
 whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
 under."},
                     "include_tests": {"type": "boolean", "default": false,
-                        "description": "Include symbols from test files (excluded by default via is_test_path)."},
+                        "description": "Include test files and test fixtures (excluded by default)."},
                     "cross_file_only": {"type": "boolean", "default": false,
-                        "description": "Restrict results to clone groups whose members span multiple files."},
+                        "description": "Return only clone groups whose members span at least two distinct files."},
+                    // The floor is `devmap_analyze::MIN_NEAR_SIMILARITY` (0.70): the query
+                    // engine refuses anything lower, so the schema must not advertise it.
                     "min_similarity": {"type": "number", "minimum": 0.7, "maximum": 1.0,
-                        "description": "Minimum MinHash Jaccard similarity for near-clone groups (default 0.75, minimum 0.70)."}
+                        "default": devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+                        "description": "Minimum AST shingle Jaccard similarity in [0.70, 1.0] for Type-3 `near` clone groups."},
+                    "granularity": {"type": "string", "enum": ["symbols", "blocks", "all"], "default": "symbols",
+                        "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`)."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "architecture" => (
+            "Architectural layers, subsystem boundaries, entry points, and cross-subsystem \
+dependency edges from normalized store tables (merged with live worktree delta overlays). \
+Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subsystem": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Restrict to one subsystem id or directory prefix (e.g. 'rust/devmap-store')."},
+                    "layer": {"type": "string", "minLength": 1, "maxLength": 128,
+                        "description": "Restrict to one architectural layer (e.g. 'ui', 'cli', 'api', 'service', 'core', 'data', 'infra', 'tests')."},
+                    "depth": {"type": "integer", "minimum": 0, "maximum": 64,
+                        "description": "Maximum directory hierarchy depth to include (0 = top-level areas)."},
+                    "budget": budget_prop(2000)
                 },
                 "additionalProperties": false
             }),
@@ -2203,6 +2290,28 @@ under."},
                 "additionalProperties": false
             }),
         ),
+        "diagnostics" => (
+            "Unified structural health facade: dead symbols (with dead clusters and exclusions), \
+filtered clones, or `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`, \
+and provenance flags). Select one check via `check`. Clone-only parameters (`kind`, `min_nodes`, \
+`path`) are accepted only when `check` is `clones` and rejected otherwise. Always pass `repo_path`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "check": {"type": "string", "enum": ["dead_symbols", "clones", "graph_health"],
+                        "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`."},
+                    "budget": budget_prop(2000),
+                    "kind": {"type": "string", "enum": ["exact", "structural"],
+                        "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`."},
+                    "min_nodes": {"type": "integer", "minimum": 1,
+                        "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`."},
+                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`."}
+                },
+                "required": ["check"],
+                "additionalProperties": false
+            }),
+        ),
         "preview" => (
             "Speculative edit preview: given replacement content for a file, report which \
 callers the edit would break before it is written. Reads the index and the supplied content; \
@@ -2231,15 +2340,16 @@ writes nothing.",
             }),
         ),
         "explore" => (
-            "Definitions matching a symbol name, each with its source, its callers, its callees \
-and a layered blast radius — the whole neighbourhood in one call. Use `devmap_explore` for a \
-symbol name with source and neighborhood; use `devmap_impact` for reverse callers of one symbol, \
-`devmap_neighbors` for batch callers and callees of up to 16 targets, or `devmap_blast` for git \
-diffs or file-line ranges. Pass path, language and kind (or paths, languages and kinds) to narrow \
-a common name. scope echoes the filters, and definitions.total counts only matches that pass them. \
-Name search does not find string literals; use devmap_literals for those. Prefer this over search \
-followed by dependencies and impact: it is one round trip, and the budget division across the \
-four parts is reported in `budget`.",
+            "Definitions matching a name, each with its source, its callers, its callees and a \
+layered blast radius — the whole neighbourhood in one call. Pass path, language and kind (or \
+paths, languages and kinds) to narrow a common name. scope echoes the filters, and \
+definitions.total counts only matches that pass them. Name search does not find string literals; \
+use devmap_literals for those. Prefer `devmap_explore` over `devmap_search` followed by \
+`devmap_dependencies` and `devmap_impact` when starting from a symbol name: it is one round trip, \
+and the budget division across the four parts is reported in `budget`. Use `devmap_impact` \
+instead for deeper inbound-only blast radius of a known target, `devmap_neighbors` for batch \
+callers+callees across multiple known targets without source, and `devmap_blast` for a git diff \
+or line range.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2320,17 +2430,16 @@ four parts is reported in `budget`.",
             }),
         ),
         "blast" => (
-            "What a change affects for git diffs (`since`) or file-line ranges (`at`): the \
-symbols, files, modules and test files downstream of the lines it touched. Use `devmap_blast` \
-for git diffs or file-line ranges; use `devmap_impact` for reverse callers of one symbol, \
-`devmap_neighbors` for batch callers and callees of up to 16 targets, or `devmap_explore` for a \
-symbol name with source and neighborhood. The mirror of `devmap_suspects` — this walks **inbound** \
-call edges, because a change breaks what calls it, never what it calls. The post-image is always \
-the revision the index was built at, since that is the only content the graph's byte offsets \
-describe. Changed lines that land in no symbol — imports, top-level constants, attributes, macro \
-invocations — are reported in `unattributed` and make `complete` false: a change to a module's \
-central constant must never read as a change that affects nothing. For an uncommitted buffer use \
-`devmap_preview` instead.",
+            "Diff or line-range blast radius: the symbols, files, modules and test files \
+downstream of a git diff (`since`) or explicit file location (`at`). The mirror of \
+`devmap_suspects` — this walks **inbound** call edges, because a change breaks what calls it, \
+never what it calls. Use `devmap_impact` instead for one known symbol or file, `devmap_neighbors` \
+for batch callers+callees, `devmap_explore` for name search + source + neighborhood, and \
+`devmap_preview` for an uncommitted buffer. The post-image is always the revision the index was \
+built at, since that is the only content the graph's byte offsets describe. Changed lines that \
+land in no symbol — imports, top-level constants, attributes, macro invocations — are reported in \
+`unattributed` and make `complete` false: a change to a module's central constant must never read \
+as a change that affects nothing.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2458,37 +2567,35 @@ central constant must never read as a change that affects nothing. For an uncomm
             }),
         ),
         "workspace_clones" => (
-            "Exact and structural code clones joined across every repository this repository's own workspace registry declares, using persisted 64-bit body hashes. Each group carries its `kind`, `signature`, `min_nodes`, `repos`, `cross_repo`, and `members` (each with `repo` and `repository.root`). Reports `signed_symbols` and `unsigned_symbols` coverage denominators across queried stores. Read `unavailable` and `walk_incomplete_reasons` before treating an empty `groups` list as clean.",
+            "Find exact and structural duplicate code across every healthy repository this repository's own workspace registry declares, joining persisted 64-bit hashes without re-parsing source files. Every member carries `repo` and `repository.root`. Filter by `kind` (`exact` or `structural`), `min_nodes`, or `cross_repo_only` (groups spanning 2+ repositories). Read `unavailable` and `walk_incomplete_reasons` before treating an empty `groups` list as clean; `signed_symbols` and `unsigned_symbols` give the denominator across queried stores.",
             json!({
                 "type": "object",
                 "properties": {
                     "kind": {"type": "string", "enum": ["exact", "structural"],
-                        "description": "Report only exact or structural clones. Omit for both."},
+                        "description": "Filter by clone kind (`exact` or `structural`). Omit for both."},
                     "min_nodes": {"type": "integer", "minimum": 0, "default": 0,
-                        "description": "Drop groups whose smallest body is under this many parse nodes."},
+                        "description": "Minimum AST node count for reported clone groups."},
                     "cross_repo_only": {"type": "boolean", "default": false,
-                        "description": "When true, return only clone groups spanning two or more repositories."},
+                        "description": "When true, only return clone groups with members in two or more distinct repositories."},
                     "limit": {"type": "integer", "minimum": 1,
                         "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
                         "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
-                        "description": "Clone groups to return; `total` still counts all of them."}
+                        "description": "Clone groups to return; `total` still counts all matching groups."}
                 },
                 "additionalProperties": false
             }),
         ),
         "workspace_dead" => (
-            "Direct cross-repository consumer annotations for exported symbols exempted from single-repo liveness (`EXPORTED_NOT_EXAMINED_REASON`), across every repository this repository's own workspace registry declares. Uses direct `ImportProviders` matching without transitive re-export traversal. Each symbol carries `direct_consumer_count`, `sample_consumers`, and `status` (`consumed`, `unverified_candidate`, or `no_workspace_consumers`). Zero-consumer symbols are labeled `unverified_candidate` rather than confirmed dead code whenever `skipped_reexports > 0` or any store is degraded or unexamined. Read `unavailable` and `walk_incomplete_reasons`.",
+            "Evaluate exported symbols that single-repo liveness exempted (`EXPORTED_NOT_EXAMINED_REASON`) across every repository this repository's own workspace registry declares, checking direct cross-repo imports and bounded transitive re-export chains. Separates `unused_exports` from `active_exports` (with consumer evidence). Never marks an exported symbol `confirmed_dead` when any repository is degraded, unexamined, or has unresolved dynamic imports or depth-capped/cyclic re-export chains — read `coverage_complete`, `unavailable`, and `walk_incomplete_reasons`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "repo": {"type": "string", "maxLength": 4096,
-                        "description": "Filter exported candidates to one declared repository. All repositories are still scanned for consumers."},
-                    "unconsumed_only": {"type": "boolean", "default": false,
-                        "description": "When true, return only exported symbols with zero direct cross-repo consumers."},
+                    "source_repo": {"type": "string", "maxLength": 4096,
+                        "description": "Optional registered repository to restrict candidate exported symbols to; every declared repository is still scanned as a consumer."},
                     "limit": {"type": "integer", "minimum": 1,
                         "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
                         "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
-                        "description": "Exported symbols to return; `total` still counts all of them."}
+                        "description": "Exported symbols to return across `unused_exports` and `active_exports`; `total` still counts all examined exports."}
                 },
                 "additionalProperties": false
             }),
@@ -2545,6 +2652,36 @@ exists and nothing was checked.",
                 "additionalProperties": false
             }),
         ),
+        "arch_check" => (
+            "Subsystem-level cycle detection, declarative layer boundary enforcement, and \
+generation-over-generation structural diffs. Groups production files into subsystems (automatically \
+from crates, Go packages, JS/TS packages, or parent directories, or from .devcouncil/boundaries.toml), \
+excludes test paths and module barrel roots (__init__.py, lib.rs, mod.rs, JS/TS index.*), resolves Go \
+package:* import targets, and checks high-confidence Imports, Calls, Implements, and Extends edges.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "config": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Optional path to a boundaries TOML config file (defaults to .devcouncil/boundaries.toml if present)."
+                    },
+                    "min_confidence": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "default": 0.9,
+                        "description": "Minimum edge confidence to include in subsystem cycle and boundary checks."
+                    },
+                    "since": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional baseline generation ID to diff against using edge_rows validity ranges."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
         other => unreachable!("command tag {other} has no schema"),
     };
     (description, with_repo_scope_args(schema, require_repo_path))
@@ -2569,12 +2706,20 @@ fn with_repo_scope_args(mut schema: Value, require_repo_path: bool) -> Value {
     if let Some(properties) = properties.as_object_mut() {
         properties.insert("repo_path".into(), repo_scope_arg_schema());
     }
-    if require_repo_path {
-        let required = object.entry("required").or_insert_with(|| json!([]));
-        if let Some(required) = required.as_array_mut() {
-            if !required.iter().any(|v| v.as_str() == Some("repo_path")) {
+    if !require_repo_path {
+        return schema;
+    }
+    match object.get_mut("required") {
+        Some(Value::Array(required)) => {
+            if !required
+                .iter()
+                .any(|entry| entry.as_str() == Some("repo_path"))
+            {
                 required.push(json!("repo_path"));
             }
+        }
+        _ => {
+            object.insert("required".into(), json!(["repo_path"]));
         }
     }
     schema
@@ -2639,6 +2784,9 @@ fn budgeted_envelope(items: &str) -> Value {
         "description": "Structured recovery command (`command`, `summary`) when \
     `index_state` is not `ready`; omitted on healthy `ready` answers."});
     schema["properties"]["recovery"] = recovery_schema();
+    schema["properties"]["access_accounting"] = json!({"type": ["object", "null"],
+        "description": "Present when `access_modes` was supplied: pre-filter counts for \
+    `read`, `write`, `read_write`, `unrecorded`, `filtered_out`, and `truncated`."});
     if let Some(required) = schema["required"].as_array_mut() {
         required.insert(0, json!("index_state"));
     }
@@ -2826,7 +2974,72 @@ Candidate list to verify, not a delete list.",
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
             "additionalProperties": true
         }),
-        "preview" => devmap_query::contract::preview_output_schema(false),
+        "architecture" => json!({
+            "type": "object",
+            "properties": {
+                "generation_id": {"type": "integer"},
+                "layers": {"type": "array",
+                    "description": "Architectural layers ordered by rank with subsystem and file counts."},
+                "subsystems": {"type": "array",
+                    "description": "Budgeted list of subsystems with layer, hierarchy depth, entry points, and edge counts."},
+                "edges": {"type": "array",
+                    "description": "Cross-subsystem dependency edges with edge counts and sample file handoffs."},
+                "shown": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "total_layers": {"type": "integer"},
+                "edges_shown": {"type": "integer"},
+                "edges_hidden": {"type": "integer"},
+                "edges_total": {"type": "integer"},
+                "edges_truncated": {"type": "boolean"},
+                "resolution": {"type": ["string", "object"]},
+                "source_freshness": {"type": "object"}
+            },
+            "required": ["layers", "subsystems", "edges", "shown", "hidden", "total", "truncated", "source_freshness"],
+            "additionalProperties": true
+        }),
+        "diagnostics" => json!({
+            "type": "object",
+            "properties": {
+                "check": {"type": "string",
+                    "description": "Which diagnostic check ran: `dead_symbols`, `clones`, or `graph_health`."},
+                "items": {"type": "array",
+                    "description": "Dead-symbol rows when `check` is `dead_symbols`."},
+                "dead_clusters": {"type": "array",
+                    "description": "Strongly connected dead clusters when `check` is `dead_symbols`."},
+                "dead_clusters_truncated": {"type": "integer"},
+                "dead_clusters_incomplete": {"type": "string"},
+                "excluded": {"type": "object"},
+                "groups": {"type": "object",
+                    "description": "Budgeted clone-group envelope when `check` is `clones`."},
+                "signed_symbols": {"type": "integer"},
+                "unsigned_symbols": {"type": "integer"},
+                "available": {"type": "boolean",
+                    "description": "Whether `code_graph.json` health panels were loaded when `check` is `graph_health`."},
+                "reason": {"type": ["string", "null"]},
+                "path": {"type": ["string", "null"]},
+                "god_nodes": {"type": "array"},
+                "god_nodes_computed": {"type": "boolean"},
+                "god_nodes_shown": {"type": "integer"},
+                "god_nodes_total": {"type": "integer"},
+                "god_nodes_truncated": {"type": "boolean"},
+                "circular_imports": {"type": "array"},
+                "circular_imports_computed": {"type": "boolean"},
+                "circular_imports_shown": {"type": "integer"},
+                "circular_imports_total": {"type": "integer"},
+                "circular_imports_truncated": {"type": "boolean"},
+                "hotspots": {"type": "array"},
+                "hotspots_computed": {"type": "boolean"},
+                "hotspots_unavailable_reason": {"type": "string"},
+                "hotspots_shown": {"type": "integer"},
+                "hotspots_total": {"type": "integer"},
+                "hotspots_truncated": {"type": "boolean"},
+                "hotspots_churn_truncated": {"type": "boolean"}
+            },
+            "required": ["check"],
+            "additionalProperties": true
+        }),
         "bloat" => json!({
             "type": "object",
             "properties": {
@@ -2875,6 +3088,7 @@ Candidate list to verify, not a delete list.",
             ],
             "additionalProperties": true
         }),
+        "preview" => devmap_query::contract::preview_output_schema(false),
         // Fields transcribed from `ExploreReport` in `devmap-query/src/model.rs`;
         // `required` names only what that struct always serializes.
         "explore" => json!({
@@ -3210,8 +3424,7 @@ Candidate list to verify, not a delete list.",
             "type": "object",
             "properties": {
                 "groups": {"type": "array",
-                    "description": "Clone groups, each with `kind`, `signature`, `min_nodes`, \
-        `repos`, `cross_repo`, and `members` (each with `repo` and `repository`)."},
+                    "description": "Clone groups, each with `kind`, `signature`, `min_nodes`, `repo_count`, `cross_repo`, and `members` carrying `repo` and `repository` (`name`, `root`)."},
                 "signed_symbols": {"type": "integer"},
                 "unsigned_symbols": {"type": "integer"},
                 "repos_queried": {"type": "integer"},
@@ -3231,21 +3444,23 @@ Candidate list to verify, not a delete list.",
                 "queued_ms": {"type": "integer"}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols", "shown", "total",
-                         "truncated", "walk_incomplete", "registry_root", "root_confinement",
-                         "unavailable", "complete"],
+                         "truncated", "walk_incomplete", "walk_incomplete_reasons",
+                         "registry_root", "root_confinement", "repos_total", "unavailable",
+                         "complete", "queued_ms"],
             "additionalProperties": true
         }),
         "workspace_dead" => json!({
             "type": "object",
             "properties": {
-                "symbols": {"type": "array",
-                    "description": "Exported symbols exempted by single-repo liveness, each with \
-        `repo`, `repository`, `file_path`, `symbol_name`, `status`, `direct_consumer_count`, \
-        and `sample_consumers`."},
-                "skipped_reexports": {"type": "integer"},
-                "total_exported_candidates": {"type": "integer"},
-                "consumed_count": {"type": "integer"},
-                "zero_consumer_count": {"type": "integer"},
+                "unused_exports": {"type": "array",
+                    "description": "Exported symbols with zero workspace consumers (`confirmed_dead` only when `coverage_complete` is true, else `unverified_unused`)."},
+                "active_exports": {"type": "array",
+                    "description": "Exported symbols consumed directly or through transitive re-exports, with `consumers` evidence."},
+                "examined_exports": {"type": "integer"},
+                "confirmed_dead_count": {"type": "integer"},
+                "unverified_unused_count": {"type": "integer"},
+                "active_count": {"type": "integer"},
+                "coverage_complete": {"type": "boolean"},
                 "repos_queried": {"type": "integer"},
                 "repos_degraded": {"type": "array"},
                 "walk_incomplete": {"type": "boolean"},
@@ -3262,10 +3477,11 @@ Candidate list to verify, not a delete list.",
                 "source_freshness": {"type": "object"},
                 "queued_ms": {"type": "integer"}
             },
-            "required": ["symbols", "skipped_reexports", "total_exported_candidates",
-                         "consumed_count", "zero_consumer_count", "shown", "total", "truncated",
-                         "walk_incomplete", "walk_incomplete_reasons", "registry_root",
-                         "root_confinement", "unavailable", "complete"],
+            "required": ["unused_exports", "active_exports", "examined_exports",
+                         "confirmed_dead_count", "unverified_unused_count", "active_count",
+                         "coverage_complete", "shown", "total", "truncated", "walk_incomplete",
+                         "walk_incomplete_reasons", "registry_root", "root_confinement",
+                         "repos_total", "unavailable", "complete", "queued_ms"],
             "additionalProperties": true
         }),
         "literals" => json!({
@@ -3331,6 +3547,37 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["available", "docs_scanned", "docs_total", "references", "checked",
                 "skipped", "findings", "shown", "hidden", "total", "truncated", "tokens_used"],
+            "additionalProperties": true
+        }),
+        "arch_check" => json!({
+            "type": "object",
+            "properties": {
+                "available": {"type": "boolean",
+                    "description": "False when no generation is persisted: nothing was checked."},
+                "generation_id": {"type": "integer"},
+                "min_confidence": {"type": "number"},
+                "config_path": {"type": "string"},
+                "subsystems_analyzed": {"type": "integer"},
+                "cross_subsystem_edges_total": {"type": "integer"},
+                "cross_subsystem_pairs": {"type": "integer"},
+                "subsystem_cycles": {"type": "array",
+                    "description": "Deterministic strongly connected components of two or more subsystems with offending cross-subsystem edges."},
+                "subsystem_cycles_total": {"type": "integer"},
+                "boundary_violations": {"type": "array",
+                    "description": "High-confidence cross-subsystem edges violating allow/deny rules in the boundary config."},
+                "boundary_violations_total": {"type": "integer"},
+                "max_cycles": {"type": "integer"},
+                "budget_exceeded": {"type": "boolean"},
+                "passed": {"type": "boolean"},
+                "diff": {"type": "object",
+                    "description": "Present when `since` was passed: new/resolved cycles, violations, and added/removed cross-subsystem edges."},
+                "note": {"type": "string"}
+            },
+            "required": ["available", "min_confidence", "subsystems_analyzed",
+                "cross_subsystem_edges_total", "cross_subsystem_pairs",
+                "subsystem_cycles", "subsystem_cycles_total",
+                "boundary_violations", "boundary_violations_total",
+                "budget_exceeded", "passed"],
             "additionalProperties": true
         }),
         other => unreachable!("command tag {other} has no output schema"),
@@ -3568,11 +3815,12 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // so the promise and the enforcement cannot disagree.
     let (_, schema) = describe(cmd);
     let known = schema_properties(name);
+    // `root` is kept as a silent runtime alias for legacy callers even though
+    // `with_repo_scope_args` omits it from published `inputSchema` for parity
+    // with `waylode-mcp` (`additionalProperties: false`).
     let mut unknown: Vec<&str> = object
         .keys()
         .map(String::as_str)
-        // Retain silent runtime acceptance of legacy `root` alias even though
-        // it is omitted from the published `inputSchema`.
         .filter(|key| *key != "root" && !known.iter().any(|known| known == key))
         .collect();
     if !unknown.is_empty() {
@@ -3621,12 +3869,11 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // indistinguishable from "these symbols have no callers or callees".
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         for (key, value) in object.iter() {
-            let rules = properties.get(key).or_else(|| {
+            let Some(rules) = properties.get(key).or_else(|| {
                 (key == "root")
                     .then(|| properties.get("repo_path"))
                     .flatten()
-            });
-            let Some(rules) = rules else {
+            }) else {
                 continue;
             };
             if let Err(reason) = check_constraints(key, value, rules) {
@@ -3961,49 +4208,48 @@ fn discover_result(tool_set: ToolSet) -> Value {
     })
 }
 
-/// Guidance handed to the model on connect. One builder, used by both eras.
+/// Guidance handed to the model on connect. One copy per [`ToolSet`], used by
+/// both eras (`initialize` and `server/discover`).
 ///
-/// Every session pays for this text whether or not it calls a tool, so `Core`
-/// stays compact (under 150 tokens) while giving agents a clear intent-to-tool
-/// routing guide, repository-scope rules, and direct-read fallback guidance.
-/// `All` appends grouped routing entries for the specialized tools.
+/// Kept compact (under 250 tokens for the full 24-tool set) because hosts
+/// inject `instructions` into every session prompt whether or not a tool is
+/// called.
+const INSTRUCTIONS_ALL: &str = "DevMap queries a local code index. Pass absolute repo_path on \
+every call and check repository.root (Cursor shares one process across tabs).\n\
+Tools:\n\
+- Navigation: devmap_search (name), devmap_literals (strings), devmap_skeleton (outline), \
+devmap_ask (behavior hits) vs devmap_ask_evidence (hits+source+tests), devmap_explore \
+(neighborhood), devmap_dependencies (outbound), devmap_trace (call paths), \
+devmap_architecture (layers, subsystems).\n\
+- Impact: devmap_impact (callers), devmap_neighbors (batch callers+callees), \
+devmap_affected_tests (tests), devmap_preview (unsaved edit).\n\
+- Diff/audit: devmap_blast (diff/line impact), devmap_suspects (regression commits), \
+devmap_dead_symbols, devmap_clones, devmap_diagnostics, devmap_bloat, devmap_intel, \
+devmap_semantic_conflicts (branch/worktree overlap), devmap_arch_check (subsystem cycles, \
+boundaries), devmap_doc_drift, devmap_cypher.\n\
+- Routes: devmap_routes, devmap_api_impact.\n\
+- Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact, \
+devmap_workspace_clones, devmap_workspace_dead.\n\
+Check truncated and walk_incomplete before reading empty results as absence; if empty or \
+missing, inspect devmap_status and fall back to reading source files directly.";
+
+/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`.
+const INSTRUCTIONS_CORE: &str = "DevMap answers code-structure questions from a local index. Pass \
+absolute repo_path on every call and verify repository.root (Cursor shares one process across \
+tabs).\n\
+Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
+(symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
+(tests), devmap_architecture (layers, subsystems), devmap_dead_symbols (unused code), \
+devmap_clones (duplicate bodies), devmap_diagnostics (dead code, clones, graph health).\n\
+Check truncated and walk_incomplete before treating empty results as absence; if answers are \
+empty or missing, inspect devmap_status and fall back to reading source files directly.";
+
 pub fn instructions_for(tool_set: ToolSet) -> &'static str {
     match tool_set {
-        ToolSet::Core => CORE_INSTRUCTIONS,
-        ToolSet::All => ALL_INSTRUCTIONS,
+        ToolSet::All => INSTRUCTIONS_ALL,
+        ToolSet::Core => INSTRUCTIONS_CORE,
     }
 }
-
-const CORE_INSTRUCTIONS: &str = "\
-DevMap answers code-structure questions from a local index. Pass absolute `repo_path` on every \
-devmap_* call and check `repository.root` (Cursor shares one process across tabs). Check \
-`truncated` and `walk_incomplete` before treating empty as absence; on empty results call \
-`devmap_status` and fall back to reading source files directly if the index lacks coverage.\n\
-Routing:\n\
-- Behavior question -> `devmap_ask_evidence`\n\
-- Symbol name -> `devmap_search` (find) or `devmap_explore` (source + neighborhood)\n\
-- Reverse callers / blast radius -> `devmap_impact`\n\
-- Call path from->to -> `devmap_trace`\n\
-- Tests for a change -> `devmap_affected_tests`\n\
-- Dead code / duplicates -> `devmap_dead_symbols`, `devmap_clones`\n\
-- Index health -> `devmap_status`";
-
-const ALL_INSTRUCTIONS: &str = "\
-DevMap answers code-structure questions from a local index. Pass absolute `repo_path` on every \
-devmap_* call and check `repository.root` (Cursor shares one process across tabs). Check \
-`truncated` and `walk_incomplete` before treating empty as absence; on empty results call \
-`devmap_status` and fall back to reading source files directly if the index lacks coverage.\n\
-Routing:\n\
-- Behavior question -> `devmap_ask_evidence` (default, with source/tests) or `devmap_ask` (compact symbol list, no source)\n\
-- Symbol name -> `devmap_search` (find) or `devmap_explore` (source + neighborhood)\n\
-- Reverse callers / blast radius -> `devmap_impact` (one symbol), `devmap_neighbors` (batch callers/callees <=16), or `devmap_blast` (git diff or file:line)\n\
-- Outbound callees / paths -> `devmap_dependencies` (single-endpoint outbound) or `devmap_trace` (paths from->to)\n\
-- Tests / edits / blame -> `devmap_affected_tests`, `devmap_preview` (uncommitted edit), `devmap_suspects` (blamed commits)\n\
-- File & hygiene -> `devmap_skeleton` (signatures), `devmap_literals` (strings), `devmap_dead_symbols`, `devmap_clones`, `devmap_doc_drift`, `devmap_bloat` (oversized symbols, god files), `devmap_intel` (god nodes, import cycles, hotspots)\n\
-- API & graph -> `devmap_routes`, `devmap_api_impact`, `devmap_cypher`\n\
-- Multi-repo workspace -> `devmap_workspace_search`, `devmap_workspace_links`, `devmap_federate_impact`, `devmap_workspace_clones`, `devmap_workspace_dead`\n\
-- Branch/worktree overlap -> `devmap_semantic_conflicts` (hunk-scoped conflicts between two branches or worktrees)\n\
-- Index health -> `devmap_status`";
 
 /// Run one JSON-RPC method against the store.
 ///
@@ -7608,7 +7854,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 20, "expected 20 non-core tools");
+        assert_eq!(non_core.len(), 21, "expected 21 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
@@ -7727,6 +7973,111 @@ mod cache_open_stat_and_poison_tests {
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
         assert_eq!(contract_keys.len(), 29);
+    }
+
+    #[tokio::test]
+    async fn devmap_architecture_is_core_tool_and_returns_budgeted_architecture() {
+        assert!(super::TOOLS
+            .iter()
+            .any(|(name, _)| *name == "devmap_architecture"));
+        assert!(super::CORE_TOOL_NAMES.contains(&"devmap_architecture"));
+
+        let root = std::env::temp_dir().join(format!(
+            "devmap-mcp-arch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("api")).unwrap();
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        std::fs::write(
+            root.join("store/db.ts"),
+            "export function fetchRow() { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("api/handler.ts"),
+            "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+        )
+        .unwrap();
+
+        let db = root.join(".devmap/codeintel/devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let extractions = vec![
+            devmap_extract::extract_file(
+                "store/db.ts",
+                "export function fetchRow() { return 1; }\n",
+            ),
+            devmap_extract::extract_file(
+                "api/handler.ts",
+                "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+            ),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = Store::open(&db).expect("create store");
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("save generation");
+        drop(store);
+
+        let slot = Arc::new(StoreSlot::new(&db));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_architecture",
+                "arguments": {
+                    "repo_path": root.to_string_lossy(),
+                    "budget": 2000
+                }
+            }
+        });
+        let reply = super::handle_line(&slot, &request.to_string())
+            .await
+            .expect("architecture reply");
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        let sc = &reply["result"]["structuredContent"];
+        assert!(sc["layers"].is_array(), "{sc}");
+        assert!(sc["subsystems"].is_array(), "{sc}");
+        assert_eq!(sc["edges"].as_array().map(|a| a.len()), Some(1), "{sc}");
+        assert_eq!(sc["total"], json!(2), "{sc}");
+        assert_eq!(sc["truncated"], json!(false), "{sc}");
+        assert!(sc["source_freshness"].is_object(), "{sc}");
+
+        // Verify layer filter works over MCP.
+        let filtered_req = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_architecture",
+                "arguments": {
+                    "repo_path": root.to_string_lossy(),
+                    "layer": "api",
+                    "depth": 0,
+                    "budget": 2000
+                }
+            }
+        });
+        let filtered_reply = super::handle_line(&slot, &filtered_req.to_string())
+            .await
+            .expect("filtered architecture reply");
+        assert_eq!(
+            filtered_reply["result"]["isError"],
+            json!(false),
+            "{filtered_reply}"
+        );
+        let fsc = &filtered_reply["result"]["structuredContent"];
+        assert_eq!(fsc["total"], json!(1), "{fsc}");
+        assert_eq!(fsc["subsystems"][0]["subsystem_id"], json!("api"), "{fsc}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -7935,6 +8286,158 @@ pub fn entry() -> i32 {
         assert!(
             wt_sc["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
             "expected caller/callee conflict for worktree pair: {wt_sc}"
+        );
+    }
+
+    #[test]
+    fn devmap_serve_catalog_and_schemas_match_shared_tool_manifest() {
+        let manifest = super::tool_manifest();
+        assert_eq!(manifest.schema_version, 1);
+
+        let manifest_pairs: Vec<(&str, &str)> = manifest
+            .tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.ipc_cmd.as_str()))
+            .collect();
+        assert_eq!(
+            super::TOOLS,
+            manifest_pairs.as_slice(),
+            "devmap-serve TOOLS must match protocols/devmap/tools.v1.json"
+        );
+
+        let manifest_core: Vec<&str> = manifest
+            .tools
+            .iter()
+            .filter(|t| t.profiles.iter().any(|p| p == "core"))
+            .map(|t| t.name.as_str())
+            .collect();
+        let mut expected_core = manifest_core.clone();
+        expected_core.sort_unstable();
+        let mut actual_core = super::CORE_TOOL_NAMES.to_vec();
+        actual_core.sort_unstable();
+        assert_eq!(
+            actual_core, expected_core,
+            "CORE_TOOL_NAMES must match the manifest core profile"
+        );
+        assert_eq!(
+            super::CORE_TOOL_NAMES.len(),
+            11,
+            "ToolSet::Core must stay at 11 tools"
+        );
+
+        let specs = super::tool_specs();
+        for entry in &manifest.tools {
+            assert!(
+                entry.profiles.iter().any(|p| p == "all"),
+                "every manifest tool must belong to the 'all' profile: {}",
+                entry.name
+            );
+            assert!(
+                !entry.cli.trim().is_empty(),
+                "manifest tool {} must declare a CLI fallback",
+                entry.name
+            );
+            let spec = specs
+                .iter()
+                .find(|s| s["name"] == entry.name)
+                .unwrap_or_else(|| panic!("missing tool_specs entry for {}", entry.name));
+            let props = spec["inputSchema"]["properties"]
+                .as_object()
+                .expect("inputSchema.properties must be an object");
+            for param in &entry.key_params {
+                assert!(
+                    props.contains_key(param),
+                    "tool {} inputSchema missing manifest key_param '{param}'",
+                    entry.name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn core_profile_returns_in_band_cli_fallback_for_manifest_tools_and_32602_for_unknown() {
+        let scratch_dir = scratch("core-manifest-fallback");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::Core));
+
+        // Known manifest tool outside core profile -> in-band isError: true with CLI fallback.
+        let unlisted_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "devmap_cypher", "arguments": {"query": "MATCH (n) RETURN n"}}
+        })
+        .to_string();
+        let reply = handle_line(&slot, &unlisted_frame)
+            .await
+            .expect("unlisted manifest tool reply");
+        assert!(
+            reply.get("error").is_none(),
+            "expected in-band error: {reply}"
+        );
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        assert!(
+            text.contains("devmap cypher"),
+            "fallback must include manifest CLI command: {text}"
+        );
+
+        // Truly unknown tool not in manifest -> JSON-RPC -32602.
+        let unknown_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "devmap_nonexistent", "arguments": {}}
+        })
+        .to_string();
+        let reply = handle_line(&slot, &unknown_frame)
+            .await
+            .expect("unknown tool reply");
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unknown tool"),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn mcp_schemas_expose_access_modes_and_validate_items() {
+        let tools = super::tool_specs();
+        for name in ["devmap_dependencies", "devmap_impact", "devmap_neighbors"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let prop = &tool["inputSchema"]["properties"]["access_modes"];
+            assert_eq!(prop["type"], "array", "{name} access_modes must be array");
+            assert_eq!(
+                prop["items"]["enum"],
+                json!(["read", "write", "read_write", "unrecorded"]),
+                "{name} access_modes enum mismatch"
+            );
+        }
+        let impact = tools.iter().find(|t| t["name"] == "devmap_impact").unwrap();
+        let desc = impact["description"].as_str().unwrap_or("");
+        assert!(
+            desc.contains("layers") && desc.contains("access_modes"),
+            "devmap_impact description must document layers + access_modes refusal: {desc}"
+        );
+        let neighbors = tools
+            .iter()
+            .find(|t| t["name"] == "devmap_neighbors")
+            .unwrap();
+        let budget_desc = neighbors["inputSchema"]["properties"]["budget"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            budget_desc.contains("per target") || budget_desc.contains("each target"),
+            "devmap_neighbors budget must document per-target per-direction spend: {budget_desc}"
         );
     }
 }

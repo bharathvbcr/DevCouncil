@@ -1,6 +1,5 @@
 //! The workspace answers behind `devmap_workspace_search`,
-//! `devmap_workspace_links`, `devmap_federate_impact`,
-//! `devmap_workspace_clones` and `devmap_workspace_dead`: one owner for the
+//! `devmap_workspace_links` and `devmap_federate_impact`: one owner for the
 //! envelope, the bound and the refusals, so every server that publishes the
 //! tools — `devmap mcp`, and Waylode's `waylode-mcp` over its vendored copy of
 //! this crate — answers them the same way.
@@ -59,8 +58,7 @@ pub enum WorkspaceQuestion {
     },
     /// `devmap_workspace_dead`.
     Dead {
-        repo: Option<String>,
-        unconsumed_only: bool,
+        source_repo: Option<String>,
         limit: u32,
     },
 }
@@ -157,11 +155,9 @@ pub fn answer_within(
             limit,
             &roots,
         )?,
-        WorkspaceQuestion::Dead {
-            repo,
-            unconsumed_only,
-            limit,
-        } => dead(&workspace, repo.as_deref(), unconsumed_only, limit, &roots)?,
+        WorkspaceQuestion::Dead { source_repo, limit } => {
+            dead(&workspace, source_repo.as_deref(), limit, &roots)?
+        }
     };
     let complete = unavailable.is_empty();
     body.insert("registry_root".into(), json!(owner.display().to_string()));
@@ -354,11 +350,10 @@ fn clones(
     roots: &BTreeMap<String, String>,
 ) -> anyhow::Result<Answer> {
     let parsed_kind = match kind {
+        Some(raw) => Some(parse_clone_kind(raw).ok_or_else(|| {
+            anyhow::anyhow!("unknown clone kind {raw:?}: expected `exact` or `structural`")
+        })?),
         None => None,
-        Some(raw) => match parse_clone_kind(raw) {
-            Some(k) => Some(k),
-            None => anyhow::bail!("clone kind must be 'exact' or 'structural', got '{raw}'"),
-        },
     };
     let report = federate_clones_in(
         workspace,
@@ -370,6 +365,7 @@ fn clones(
     let unavailable = report
         .repos_degraded
         .iter()
+        .filter(|row| report.repos_unexamined.contains(&row.repo))
         .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
         .collect();
     let mut body = object(serde_json::to_value(&report)?)?;
@@ -388,26 +384,28 @@ fn clones(
 
 fn dead(
     workspace: &OpenedWorkspace,
-    repo: Option<&str>,
-    unconsumed_only: bool,
+    source_repo: Option<&str>,
     limit: u32,
     roots: &BTreeMap<String, String>,
 ) -> anyhow::Result<Answer> {
-    let report = federate_dead_in(workspace, repo, unconsumed_only, limit as usize)?;
+    let report = federate_dead_in(workspace, source_repo, limit as usize)?;
     let unavailable = report
         .repos_degraded
         .iter()
+        .filter(|row| report.repos_unexamined.contains(&row.repo))
         .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
         .collect();
     let mut body = object(serde_json::to_value(&report)?)?;
-    if let Some(Value::Array(symbols)) = body.get_mut("symbols") {
-        for sym in symbols.iter_mut() {
-            let name = sym["repo"].as_str().unwrap_or_default().to_string();
-            sym["repository"] = repository(&name, roots);
-            if let Some(Value::Array(consumers)) = sym.get_mut("sample_consumers") {
-                for consumer in consumers.iter_mut() {
-                    let cname = consumer["repo"].as_str().unwrap_or_default().to_string();
-                    consumer["repository"] = repository(&cname, roots);
+    for key in ["unused_exports", "active_exports"] {
+        if let Some(Value::Array(items)) = body.get_mut(key) {
+            for item in items.iter_mut() {
+                let name = item["repo"].as_str().unwrap_or_default().to_string();
+                item["repository"] = repository(&name, roots);
+                if let Some(Value::Array(consumers)) = item.get_mut("consumers") {
+                    for consumer in consumers.iter_mut() {
+                        let cname = consumer["repo"].as_str().unwrap_or_default().to_string();
+                        consumer["repository"] = repository(&cname, roots);
+                    }
                 }
             }
         }

@@ -27,17 +27,18 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         since,
         depth,
     } = args;
-    let opened = open_for_read(cli)?;
-    let (graph, root) = match &opened {
+    let read_store = open_for_read(cli)?;
+    let (root, graph) = match &read_store {
         ReadStore::Plain(store) => {
             let root = std::path::absolute(cli.root_hint())
                 .unwrap_or_else(|_| cli.root_hint().to_path_buf());
-            (dc_regress_store::StoreGraph::new(store, &root)?, root)
+            let graph = dc_regress_store::StoreGraph::new(store, &root)?;
+            (root, graph)
         }
         ReadStore::Stacked(stacked) => {
+            let root = stacked.worktree_root().to_path_buf();
             let graph = dc_regress_store::StoreGraph::from_stacked(stacked)?;
-            let root = graph.indexed_repo().to_path_buf();
-            (graph, root)
+            (root, graph)
         }
     };
     // The analysis runs against the commit the index was built at, not
@@ -54,10 +55,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     })?;
     let report = dc_regress::suspects(&root, &graph, symptom, since, &until, *depth);
     if cli.json {
-        opened.emit_answer(cli, serde_json::to_value(&report)?)?;
+        read_store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         emit_suspects(&report);
-        opened.warn_incomplete()?;
+        read_store.warn_incomplete()?;
     }
     Ok(())
 }

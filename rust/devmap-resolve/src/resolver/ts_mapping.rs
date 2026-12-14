@@ -49,7 +49,7 @@ impl Resolver {
         let mut contracts = manifests.contracts.clone();
         contracts.sort();
         contracts.dedup();
-        self.contracts = contracts;
+        self.contracts.replace(contracts);
         let mut projects = manifests.ts_projects.clone();
         // Deepest first, whatever order arrived: the nearest config governs.
         projects.sort_by(|left, right| {

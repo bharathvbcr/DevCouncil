@@ -123,7 +123,9 @@ fn reduce_to_v28(db: &Path) {
         .unwrap();
     }
     conn.execute_batch(
-        "ALTER TABLE payload_nodes DROP COLUMN body_sketch;
+        "DROP TABLE IF EXISTS generation_package_deps;
+         DROP TABLE IF EXISTS generation_package_members;
+         DROP TABLE IF EXISTS generation_packages;
          DROP INDEX IF EXISTS idx_file_payloads_unconverted;
          DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
          DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;

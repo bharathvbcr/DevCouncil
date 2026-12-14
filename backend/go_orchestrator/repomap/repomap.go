@@ -654,6 +654,7 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 
 	// nodeArea covers every node, not only files, because edges join symbols.
 	nodeArea := make(map[string]string, len(g.Nodes))
+	nodeIsTest := make(map[string]bool, len(g.Nodes))
 	for _, n := range g.Nodes {
 		p := normalize(n.Path)
 		declaredGraphArea := normalize(n.Area)
@@ -666,6 +667,9 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 		}
 		nodeArea[n.ID] = area
 		if p != "" {
+			if isTestPath(p) {
+				nodeIsTest[n.ID] = true
+			}
 			// A file node is authoritative for its own path; a symbol node
 			// only fills a gap, so a file's area is never overwritten by a
 			// symbol that happens to sort later.
@@ -698,6 +702,9 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 
 	for _, e := range g.Edges {
 		if !couplingKinds[e.Kind] {
+			continue
+		}
+		if nodeIsTest[e.Source] || nodeIsTest[e.Target] {
 			continue
 		}
 		from, okFrom := nodeArea[e.Source]

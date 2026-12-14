@@ -50,16 +50,14 @@ const ALL_LANGS: [MicroLang; 4] = [
     MicroLang::Python,
 ];
 
-// The gap files. The `PSD1_*` file must extract as a parse failure and the
-// `PROTO_*` file must toggle between a `pattern_recovered` gap (a declaration
-// recovered by pattern) and a `parse_failed` one (nothing recoverable). They
-// used to be a real `.psd1` and `.proto`; #192 linked `tree-sitter-powershell`
-// and `tree-sitter-proto`, so both now parse `Clean` and carry no gap at all.
-// VB.NET is still grammarless and pattern-recovered (the pairing
-// `the_file_node_alone_is_never_reported_as_a_recovery` pins in devmap-extract),
-// so the fixtures keep their roles as `.vb` files.
+// The "psd1" and "proto" gap files are `.vb` now: #192 linked
+// tree-sitter-powershell and tree-sitter-proto, so a `.psd1` and a `.proto`
+// parse and are no longer coverage gaps. `.vb` is the grammarless fallback
+// extension #192 moved its own fixtures to: a body the line-pattern scanner
+// recovers nothing from is `parse_failed`, and one declaring a class is
+// `pattern_recovered` — the same two gap kinds the old fixtures produced.
 const PSD1_PATH: &str = "scripts/manifest.vb";
-const PSD1_BODY: &str = "' ModuleVersion = 1.0\n";
+const PSD1_BODY: &str = "' nothing but a comment\n";
 const PROTO_PATH: &str = "proto/service.vb";
 const PROTO_WITH_MSG: &str = "Class User\nEnd Class\n";
 const PROTO_EMPTY: &str = "' declarations moved elsewhere\n";

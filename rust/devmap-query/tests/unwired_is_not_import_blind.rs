@@ -46,12 +46,18 @@ use serde_json::Value;
 /// `import` extractor this repository now has produces none here. It is wired
 /// all the same, and the scan has to see that.
 fn java_project() -> Vec<Extraction> {
+    let mut main = extract_file(
+        "Main.java",
+        "package app;\n\npublic class Main {\n    public static void main(String[] args) {\n\
+         \x20       new Helper().run();\n    }\n}\n",
+    );
+    main.wiring.push(devmap_extract::model::WiringAnnotation {
+        kind: WiringKind::RuntimeEntryPoint,
+        target_symbol: "Main.java::Main.main".to_string(),
+        details: "Java main entry point".to_string(),
+    });
     vec![
-        extract_file(
-            "Main.java",
-            "package app;\n\npublic class Main {\n    public static void main(String[] args) {\n\
-             \x20       new Helper().run();\n    }\n}\n",
-        ),
+        main,
         extract_file(
             "Helper.java",
             "package app;\n\npublic class Helper {\n    public void run() {}\n}\n",
@@ -107,7 +113,10 @@ fn swift_project() -> Vec<Extraction> {
 /// A Python project of the same shape, as the control.
 fn python_project() -> Vec<Extraction> {
     vec![
-        extract_file("main.py", "from helper import run\n\n\nrun()\n"),
+        extract_file(
+            "main.py",
+            "from helper import run\n\n\nif __name__ == \"__main__\":\n    run()\n",
+        ),
         extract_file("helper.py", "def run():\n    return 1\n"),
         extract_file("orphan.py", "def nobody_imports_this():\n    return 1\n"),
     ]
@@ -272,17 +281,20 @@ fn a_mixed_corpus_gates_per_file_not_per_corpus() {
 #[test]
 fn the_two_exclusion_reasons_are_counted_apart() {
     let mut extractions = sql_project();
-    // `.vb` reaches the regex fallback: a real coverage loss, not a language
-    // blind spot. (This was a `.ps1` until #192 linked `tree-sitter-powershell`;
-    // PowerShell now parses `Clean`, so it is no coverage loss at all.)
-    extractions.push(extract_file("build.vb", "Class Render\nEnd Class\n"));
+    // `.vb` has no linked grammar and reaches the fallback: a real coverage
+    // loss, not a language blind spot. (`.ps1` parses with
+    // tree-sitter-powershell since #192.)
+    extractions.push(extract_file(
+        "build.vb",
+        "Function Render()\n  Help()\nEnd Function\n",
+    ));
 
     let graph = graph(&extractions);
     let meta = &graph["meta"]["devmap_rust"];
     assert_eq!(
         meta["unwired_excluded_coverage_loss"].as_u64().unwrap(),
         1,
-        "the pattern-recovered VB file is a coverage loss"
+        "the grammarless VB file is a coverage loss"
     );
     assert!(
         meta["unwired_excluded_import_blind"].as_u64().unwrap() >= 1,
@@ -426,8 +438,14 @@ fn a_swift_module_with_no_internal_edges_reports_both_files() {
 /// Java files do — no import of each other is written or needed.
 #[test]
 fn a_same_module_swift_file_is_wired_by_its_caller() {
+    let mut main = extract_file("Sources/App/main.swift", "func start() {\n    run()\n}\n");
+    main.wiring.push(devmap_extract::model::WiringAnnotation {
+        kind: WiringKind::ScriptEntry,
+        target_symbol: "Sources/App/main.swift".to_string(),
+        details: "entry".to_string(),
+    });
     let extractions = vec![
-        extract_file("Sources/App/main.swift", "func start() {\n    run()\n}\n"),
+        main,
         extract_file("Sources/App/Helper.swift", "func run() {}\n"),
     ];
     let graph = graph(&extractions);

@@ -522,6 +522,10 @@ fn kernel_capabilities() -> serde_json::Value {
             // Named for the host query kind (devmap.QueryAskEvidence), which
             // runs `ask --evidence`: a host checks this before asking.
             "ask_evidence": accepts("ask", "evidence"),
+            "diagnostics": has_command("diagnostics"),
+            "slice_pr": has_command("slice-pr"),
+            "access": has_command("access"),
+            "writers": has_command("writers"),
             "html": has_command("html"),
             "seed": has_command("seed"),
             "manifest_graph_output": accepts("manifest", "graph-output"),
@@ -871,7 +875,7 @@ fn run_auto_rebuild(cli: &Cli) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::kernel_capabilities;
+    use super::{host_contract_fields, kernel_capabilities};
 
     /// Every query kind a host asks through `devmap.Client.Advanced` has a
     /// capability of the same name, read from this binary's own parser. The
@@ -880,12 +884,54 @@ mod tests {
     #[test]
     fn every_host_query_kind_is_advertised() {
         let caps = kernel_capabilities();
-        for kind in ["explore", "impact", "trace", "affected", "ask_evidence"] {
+        for kind in [
+            "explore",
+            "impact",
+            "trace",
+            "affected",
+            "ask_evidence",
+            "diagnostics",
+            "slice_pr",
+            "access",
+            "writers",
+        ] {
             assert_eq!(
                 caps[kind],
                 serde_json::Value::Bool(true),
                 "{kind} is not advertised: {caps}"
             );
+        }
+    }
+
+    #[test]
+    fn host_contract_publishes_content_bearing_and_path_keys() {
+        for fields in [
+            host_contract_fields(None, None, false, false),
+            host_contract_fields(
+                Some(devmap_store::CURRENT_SCHEMA_VERSION),
+                Some(1),
+                false,
+                false,
+            ),
+        ] {
+            let content_keys = fields["content_bearing_keys"]
+                .as_array()
+                .expect("content_bearing_keys array");
+            let path_keys = fields["path_keys"].as_array().expect("path_keys array");
+            assert!(
+                !content_keys.is_empty(),
+                "content_bearing_keys must be non-empty"
+            );
+            assert!(
+                content_keys.iter().any(|v| v.as_str() == Some("was")),
+                "content_bearing_keys missing 'was': {content_keys:?}"
+            );
+            for expected in ["file_path", "path", "source_file", "file"] {
+                assert!(
+                    path_keys.iter().any(|v| v.as_str() == Some(expected)),
+                    "path_keys missing {expected:?}: {path_keys:?}"
+                );
+            }
         }
     }
 }

@@ -203,11 +203,17 @@ fn repo_map_code_graph_and_preview_agree_on_architecture_and_summaries() {
             .get(area)
             .unwrap_or_else(|| panic!("missing {area} in map_preview nodes"));
 
-        for field in ["layer", "topological_depth", "in_cycle", "role_file_counts"] {
+        for field in ["layer", "topological_depth", "in_cycle"] {
             assert_eq!(
                 rm_sub[field], cg_sub[field],
                 "repo_map vs code_graph mismatch on {area}.{field}"
             );
+        }
+        // repo_map's role buckets come from the manifest's multi-signal
+        // classifier (main's #296) and code_graph's from the devmap-analyze
+        // architecture pass (#299), so their role vocabularies differ; only
+        // the preview, built from repo_map, must agree with it on counts.
+        for field in ["layer", "topological_depth", "in_cycle", "role_file_counts"] {
             assert_eq!(
                 rm_sub[field], pv_sub[field],
                 "repo_map vs map_preview.subsystems mismatch on {area}.{field}"
@@ -235,8 +241,8 @@ fn repo_map_code_graph_and_preview_agree_on_architecture_and_summaries() {
         "expected Cargo.toml description in cli summary: {cli_summary}"
     );
     assert!(
-        cli_summary.contains("[entry]"),
-        "expected [entry] layer tag in cli summary: {cli_summary}"
+        cli_summary.starts_with("crates/app_cli/src: entry layer, "),
+        "expected the entry layer clause after the area prefix in cli summary: {cli_summary}"
     );
 
     // 2. Module docstring (markdown link stripped, first sentence only) surfaced for app_orch.
@@ -259,11 +265,11 @@ fn repo_map_code_graph_and_preview_agree_on_architecture_and_summaries() {
     let core = by_area["crates/app_core/src"];
     let core_summary = core["summary"].as_str().unwrap();
     assert!(
-        core_summary.starts_with("crates/app_core/src [foundation]: 3 files, rust"),
+        core_summary.starts_with("crates/app_core/src: foundation layer, 3 files, rust"),
         "undocumented subsystem must use grounded structural summary: {core_summary}"
     );
     assert!(
-        core_summary.contains("exports "),
+        core_summary.contains("exports: "),
         "expected key exports in core summary: {core_summary}"
     );
 }

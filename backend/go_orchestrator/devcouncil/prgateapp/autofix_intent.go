@@ -77,19 +77,15 @@ func BuildAutoFixIntent(
 	report *prgate.Report,
 	now time.Time,
 ) AutoFixIntent {
-	prNum := job.event.PullRequest.Number
-	if prNum == 0 {
-		prNum = job.event.Number
-	}
 	intent := AutoFixIntent{
 		Schema:            AutoFixIntentSchema,
 		Owner:             job.owner,
 		Repo:              job.repoName,
-		PullNumber:        prNum,
-		BaseSHA:           job.event.PullRequest.Base.SHA,
-		HeadSHA:           job.event.PullRequest.Head.SHA,
-		HeadRef:           strings.TrimSpace(job.event.PullRequest.Head.Ref),
-		IsCrossRepository: job.event.IsCrossRepository(),
+		PullNumber:        job.pullNumber,
+		BaseSHA:           job.baseSHA,
+		HeadSHA:           job.headSHA,
+		HeadRef:           job.headRef,
+		IsCrossRepository: job.crossRepository,
 		CheckRunName:      CheckRunName,
 		Conclusion:        checkReq.Conclusion,
 		GeneratedAt:       now.UTC().Format(time.RFC3339),

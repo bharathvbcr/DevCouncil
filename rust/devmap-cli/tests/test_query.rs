@@ -134,6 +134,7 @@ fn test_manifest_budget_resists_hostile_paths() {
             name: "hostile-community".to_string(),
             members: vec![long_path],
             cohesion_score: 1.0,
+            ..Default::default()
         }],
         status: AnalysisStatus::Ok,
         unresolved_calls: 0,
@@ -207,12 +208,14 @@ fn test_manifest_order_is_deterministic_for_tied_communities() {
                 name: "community-z".to_string(),
                 members: vec!["z.py".to_string()],
                 cohesion_score: 0.0,
+                ..Default::default()
             },
             CommunityReport {
                 community_id: 2,
                 name: "community-a".to_string(),
                 members: vec!["a.py".to_string()],
                 cohesion_score: 0.0,
+                ..Default::default()
             },
         ],
         status: AnalysisStatus::Ok,
@@ -275,6 +278,7 @@ fn test_g8_impact_depth_expands_the_full_inbound_chain() {
         resolution: None,
         details: None,
         evidence: None,
+        access_mode: None,
     };
     let resolution = ResolutionResult {
         edges: vec![edge("a", "b"), edge("b", "c")],
@@ -681,6 +685,7 @@ fn clone_filters_apply_before_the_token_budget() {
 
 #[test]
 fn clones_filters_exclude_tests_by_default_and_support_cross_file_and_near() {
+    use devmap_query::CloneQueryOptions;
     use devmap_store::Store;
 
     let prod_body = "\n    total = 0\n    count = 0\n    for row in rows:\n        if row.active and row.amount > 0:\n            total += row.amount * rate\n            count += 1\n        else:\n            total -= row.penalty\n    if count > limit:\n        total = total * 2\n    return total\n";
@@ -734,13 +739,10 @@ fn clones_filters_exclude_tests_by_default_and_support_cross_file_and_near() {
     let with_tests = engine
         .clones_with_options(
             4000,
-            Some(devmap_analyze::CloneKind::Exact),
-            0,
-            None,
-            devmap_query::CloneOptions {
+            &CloneQueryOptions {
+                kind: Some(devmap_analyze::CloneKind::Exact),
                 include_tests: true,
-                cross_file_only: false,
-                min_similarity: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -759,13 +761,9 @@ fn clones_filters_exclude_tests_by_default_and_support_cross_file_and_near() {
     let cross_only = engine
         .clones_with_options(
             4000,
-            None,
-            0,
-            None,
-            devmap_query::CloneOptions {
-                include_tests: false,
+            &CloneQueryOptions {
                 cross_file_only: true,
-                min_similarity: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -786,19 +784,236 @@ fn clones_filters_exclude_tests_by_default_and_support_cross_file_and_near() {
     // Thresholds below 0.70 are rejected as invalid parameters.
     let bad_sim = engine.clones_with_options(
         4000,
-        Some(devmap_analyze::CloneKind::Near),
-        0,
-        None,
-        devmap_query::CloneOptions {
-            include_tests: false,
-            cross_file_only: false,
-            min_similarity: Some(0.50),
+        &CloneQueryOptions {
+            kind: Some(devmap_analyze::CloneKind::Near),
+            min_similarity: 0.50,
+            ..Default::default()
         },
     );
     assert!(
         bad_sim.is_err(),
         "min_similarity below 0.70 must be rejected"
     );
+}
+
+#[test]
+fn clones_exclude_tests_by_default_and_support_cross_file_only() {
+    use devmap_query::CloneQueryOptions;
+    use devmap_store::Store;
+
+    let shared_fn = |name: &str| {
+        format!(
+            "def {name}(rows, rate):\n    total = 0\n    for row in rows:\n        if row.active:\n            total += row.amount * rate\n        elif row.pending:\n            total += row.amount\n        else:\n            total -= row.penalty\n    return total\n"
+        )
+    };
+    let same_file_src = "def local_one(items, factor):\n    acc = 1\n    for item in items:\n        if item.enabled:\n            acc *= item.weight + factor\n        else:\n            acc += item.offset\n    return acc\n\ndef local_two(items, factor):\n    acc = 1\n    for item in items:\n        if item.enabled:\n            acc *= item.weight + factor\n        else:\n            acc += item.offset\n    return acc\n";
+
+    let extractions = vec![
+        extract_file("src/billing.py", &shared_fn("compute_bill")),
+        extract_file("src/invoicing.py", &shared_fn("compute_invoice")),
+        extract_file("tests/test_billing.py", &shared_fn("helper_bill")),
+        extract_file("src/local.py", same_file_src),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+
+    // Default: include_tests = false, cross_file_only = false.
+    let default_out = engine
+        .clones_with_options(1_000_000, &CloneQueryOptions::default())
+        .unwrap();
+    let default_paths: Vec<&str> = default_out
+        .groups
+        .items
+        .iter()
+        .flat_map(|g| g.members.iter().map(|m| m.file_path.as_str()))
+        .collect();
+    assert!(
+        !default_paths.contains(&"tests/test_billing.py"),
+        "test file should be excluded by default: {default_paths:?}"
+    );
+    assert!(default_paths.contains(&"src/billing.py"));
+    assert!(default_paths.contains(&"src/invoicing.py"));
+    assert!(default_paths.contains(&"src/local.py"));
+
+    // include_tests = true brings in tests/test_billing.py.
+    let with_tests = engine
+        .clones_with_options(
+            1_000_000,
+            &CloneQueryOptions {
+                include_tests: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let with_test_paths: Vec<&str> = with_tests
+        .groups
+        .items
+        .iter()
+        .flat_map(|g| g.members.iter().map(|m| m.file_path.as_str()))
+        .collect();
+    assert!(
+        with_test_paths.contains(&"tests/test_billing.py"),
+        "include_tests = true must include test file: {with_test_paths:?}"
+    );
+
+    // cross_file_only = true drops the same-file local_one/local_two group.
+    let cross_only = engine
+        .clones_with_options(
+            1_000_000,
+            &CloneQueryOptions {
+                cross_file_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let cross_paths: Vec<&str> = cross_only
+        .groups
+        .items
+        .iter()
+        .flat_map(|g| g.members.iter().map(|m| m.file_path.as_str()))
+        .collect();
+    assert!(
+        !cross_paths.contains(&"src/local.py"),
+        "cross_file_only must exclude same-file clone groups: {cross_paths:?}"
+    );
+    assert!(cross_paths.contains(&"src/billing.py"));
+    assert!(cross_paths.contains(&"src/invoicing.py"));
+}
+
+#[test]
+fn clones_granularity_blocks_and_subsumption_round_trip_through_store() {
+    use devmap_analyze::CloneGranularity;
+    use devmap_query::CloneQueryOptions;
+    use devmap_store::Store;
+
+    let duplicated_loop = concat!(
+        "    for entry in records:\n",
+        "        if entry.active and entry.weight > 0:\n",
+        "            score += entry.value * entry.weight + entry.bonus\n",
+        "        elif entry.pending:\n",
+        "            score += entry.value - entry.discount\n",
+        "        else:\n",
+        "            score -= entry.penalty * 2\n",
+    );
+
+    let alpha = format!(
+        concat!(
+            "def pipeline_alpha(records, header, config):\n",
+            "    score = len(header) * 10\n",
+            "    if config.strict:\n",
+            "        for h in header:\n",
+            "            if h.startswith('X-'):\n",
+            "                score += len(h) * 3\n",
+            "            elif h.startswith('Y-'):\n",
+            "                score -= len(h)\n",
+            "    cache = {{}}\n",
+            "    for idx, name in enumerate(config.tags):\n",
+            "        cache[name] = idx * score + 7\n",
+            "{duplicated_loop}",
+            "    summary = {{'total': score, 'keys': len(cache)}}\n",
+            "    return summary['total'] + summary['keys']\n",
+        ),
+        duplicated_loop = duplicated_loop,
+    );
+    let beta = format!(
+        concat!(
+            "def pipeline_beta(records, footer, seed, mode):\n",
+            "    score = seed - len(footer)\n",
+            "    while score < 0 and mode > 0:\n",
+            "        score += mode * 5\n",
+            "        mode -= 1\n",
+            "    try:\n",
+            "        ratio = footer[0] / (seed + 1)\n",
+            "    except ZeroDivisionError:\n",
+            "        ratio = 0\n",
+            "    score += int(ratio * 100)\n",
+            "{duplicated_loop}",
+            "    output = [score, seed, mode]\n",
+            "    return sum(output) * 3\n",
+        ),
+        duplicated_loop = duplicated_loop,
+    );
+    let whole_a = format!(
+        "def identical_whole_a(records):\n    score = 0\n{duplicated_loop}    return score\n"
+    );
+    let whole_b = format!(
+        "def identical_whole_b(records):\n    score = 0\n{duplicated_loop}    return score\n"
+    );
+
+    let extractions = vec![
+        extract_file("src/alpha.py", &alpha),
+        extract_file("src/beta.py", &beta),
+        extract_file("src/whole_a.py", &whole_a),
+        extract_file("src/whole_b.py", &whole_b),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+
+    // Granularity = Blocks surfaces the duplicated loop across pipeline_alpha/pipeline_beta,
+    // while suppressing the inner loop of identical_whole_a/identical_whole_b.
+    let blocks = engine
+        .clones_with_options(
+            1_000_000,
+            &CloneQueryOptions {
+                granularity: CloneGranularity::Blocks,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        !blocks.groups.items.is_empty(),
+        "expected sub-function block clone group"
+    );
+    assert!(
+        blocks.groups.items.iter().all(|g| g.is_block),
+        "blocks granularity must only return block groups"
+    );
+    assert!(
+        blocks.groups.items.iter().any(|g| {
+            g.members.iter().any(|m| m.file_path == "src/alpha.py")
+                && g.members.iter().any(|m| m.file_path == "src/beta.py")
+        }),
+        "expected block clone between alpha.py and beta.py: {:?}",
+        blocks.groups.items
+    );
+    assert!(
+        !blocks.groups.items.iter().any(|g| {
+            g.members
+                .iter()
+                .all(|m| m.file_path == "src/whole_a.py" || m.file_path == "src/whole_b.py")
+        }),
+        "inner block group of whole-function duplicates must be subsumed: {:?}",
+        blocks.groups.items
+    );
+
+    // Granularity = All includes both the whole-function symbol group and the unsubsumed block group.
+    let all = engine
+        .clones_with_options(
+            1_000_000,
+            &CloneQueryOptions {
+                granularity: CloneGranularity::All,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(all.groups.items.iter().any(|g| !g.is_block));
+    assert!(all.groups.items.iter().any(|g| g.is_block));
 }
 
 /// A corpus figure that silently skips what it could not open understates the
@@ -836,6 +1051,7 @@ fn savings_counts_files_it_could_not_read_rather_than_calling_them_empty() {
                 repo_root: Some(dir.to_string_lossy().into_owned()),
                 discovery_refusals: None,
                 over_limit: None,
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -890,6 +1106,7 @@ fn savings_reports_the_query_side_without_assuming_a_saving() {
                 repo_root: Some(dir.to_string_lossy().into_owned()),
                 discovery_refusals: None,
                 over_limit: None,
+                package_manifests: None,
                 verify_every_row: false,
             },
         )

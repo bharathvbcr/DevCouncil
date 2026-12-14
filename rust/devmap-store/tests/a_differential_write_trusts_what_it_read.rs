@@ -69,17 +69,18 @@ fn pipeline(
     (extractions, resolution, analysis)
 }
 
-/// A language with no linked grammar and nothing to recover by pattern, so
-/// extraction reports `Failed` and the inventory records a `parse_failed` gap.
+/// A language with no linked grammar holding nothing the pattern scanner can
+/// recover, so extraction reports `Failed` and the inventory records a
+/// `parse_failed` gap.
 ///
 /// Broken *content* is not enough: tree-sitter recovers from a syntax error into
-/// `Partial`, which is not a gap at all. The gap has to come from the language,
-/// and `the_file_node_alone_is_never_reported_as_a_recovery` in
-/// `devmap-extract` already pins this exact pairing. (This used to be a `.psd1`;
-/// #192 linked `tree-sitter-powershell`, so PowerShell now parses `Clean` and
-/// the pinned pairing moved to a comment-only VB.NET file.)
-const UNREADABLE_PATH: &str = "scripts/empty.vb";
-const UNREADABLE: &str = "' comment only\n";
+/// `Partial`, which is not a gap at all. The gap has to come from the language.
+/// This was a PowerShell data file until #192 linked `tree-sitter-powershell`
+/// (and `tree-sitter-proto`), which made `.psd1` and `.proto` parse; `.vb` is
+/// the grammarless fallback extension #192 itself moved its fixtures to, and
+/// `coverage_gap_inventory.rs` pins the same `.vb` pairing.
+const UNREADABLE_PATH: &str = "scripts/manifest.vb";
+const UNREADABLE: &str = "' nothing but a comment\n";
 
 /// Every gap the latest generation records, as `(label, path)`.
 ///
@@ -307,8 +308,6 @@ fn a_coverage_gap_in_an_untouched_file_survives_a_partial_extraction_write() {
 /// (`pattern_recovered`), and the same path holding no declarations is a
 /// `parse_failed`. That is what makes the stale row visible -- a fresh gap of a
 /// different label cannot mask it, where a re-derived identical gap would.
-/// (This used to be `mod.proto`; #192 linked `tree-sitter-proto`, so a `.proto`
-/// now parses `Clean` and is no gap at all. VB.NET is still pattern-recovered.)
 #[test]
 fn a_gap_leaves_the_inventory_on_the_build_that_changed_the_file() {
     let dir = tmp_dir("gap-fixed");

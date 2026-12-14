@@ -23,12 +23,18 @@ import (
 const (
 	// DefaultGitHubAPIBase is the production GitHub REST API origin.
 	DefaultGitHubAPIBase = "https://api.github.com"
-	// CheckRunName is the GitHub Checks API check name posted by this App.
+	// CheckRunName is the GitHub Checks API check name posted by this App for PR Gate.
 	CheckRunName = "devcouncil/pr-gate"
+	// VerifyCheckRunName is the GitHub Checks API check name posted for Manvi verification.
+	VerifyCheckRunName = "devcouncil/verify"
+	// DedupCheckRunName is the GitHub Checks API check name posted for pre-CI PR dedup/collision checks.
+	DedupCheckRunName = "devcouncil/pr-dedup"
 	// MaxCheckRunAnnotations matches GitHub's per-request Checks API ceiling.
 	MaxCheckRunAnnotations = 50
 	// MaxCheckRunSummaryBytes stays safely below GitHub's 65,535-byte summary cap.
 	MaxCheckRunSummaryBytes = 60_000
+	// MaxGitHubListResponseBytes bounds REST list responses from GitHub.
+	MaxGitHubListResponseBytes = 4 << 20
 )
 
 // CheckRunAnnotation is one GitHub Checks API file annotation.
@@ -88,15 +94,38 @@ type PullRequestReviewResponse struct {
 	HTMLURL string `json:"html_url,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange, Checks API publishing,
-// inline pull request reviews, and separate short-lived write tokens for
-// opt-in verified auto-fix commits.
+// OpenPullRequest is the subset of GitHub's `GET /repos/{owner}/{repo}/pulls`
+// item needed for pre-CI sibling deduplication and collision checks.
+type OpenPullRequest struct {
+	Number int          `json:"number"`
+	Title  string       `json:"title,omitempty"`
+	State  string       `json:"state,omitempty"`
+	Draft  bool         `json:"draft,omitempty"`
+	Base   GitCommitRef `json:"base"`
+	Head   GitCommitRef `json:"head"`
+}
+
+// PullRequestFile is the subset of GitHub's `GET /repos/{owner}/{repo}/pulls/{pull_number}/files`
+// item needed to detect overlapping edited paths before fetching sibling commits.
+type PullRequestFile struct {
+	Filename string `json:"filename"`
+	Status   string `json:"status,omitempty"`
+}
+
+// GitHubClient abstracts GitHub App token exchange, Pull Requests read APIs,
+// Checks API publishing, inline pull request reviews (with their own
+// short-lived pull_requests:write token), and separate short-lived write
+// tokens for opt-in verified auto-fix commits, so unit tests can inject
+// a mock or `httptest` server.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateWriteInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
+	CreateReviewInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
 	CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error)
+	ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error)
+	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -187,11 +216,23 @@ func (c *HTTPGitHubClient) now() time.Time {
 }
 
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
-// installation access token (`contents: read`, `checks: write`, `pull_requests: write`).
+// installation access token (`contents: read`, `checks: write`,
+// `pull_requests: read`). pull_requests is read-only (#342 sibling PR dedup);
+// Stage 2 review comments use CreateReviewInstallationToken instead.
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
 	return c.createScopedInstallationToken(ctx, installationID, repoName, map[string]string{
 		"contents":      "read",
 		"checks":        "write",
+		"pull_requests": "read",
+	})
+}
+
+// CreateReviewInstallationToken exchanges an RS256 App JWT for a separate
+// short-lived repository-scoped installation token with only
+// `pull_requests: write`, minted solely to post Stage 2 COMMENT-only inline
+// review comments (#356). The main job token stays `pull_requests: read`.
+func (c *HTTPGitHubClient) CreateReviewInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	return c.createScopedInstallationToken(ctx, installationID, repoName, map[string]string{
 		"pull_requests": "write",
 	})
 }
@@ -362,4 +403,101 @@ func (c *HTTPGitHubClient) CreatePullRequestReview(ctx context.Context, token, o
 		return nil, fmt.Errorf("decode pull request review response: %w", err)
 	}
 	return &out, nil
+}
+
+// ListOpenPullRequests returns up to `limit` open pull requests for `owner/repo`
+// targeting `baseBranch` (if non-empty), ordered by most recently updated.
+func (c *HTTPGitHubClient) ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if limit <= 0 {
+		limit = MaxSiblingPRs
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	q := url.Values{}
+	q.Set("state", "open")
+	q.Set("sort", "updated")
+	q.Set("direction", "desc")
+	q.Set("per_page", fmt.Sprintf("%d", limit))
+	if base := normalizeBranchRef(baseBranch); base != "" {
+		q.Set("base", base)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?%s", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), q.Encode())
+	var out []OpenPullRequest
+	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
+		return nil, fmt.Errorf("list open pull requests: %w", err)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ListPullRequestFiles returns up to `limit` changed files for `pullNumber` in `owner/repo`.
+func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	if limit <= 0 {
+		limit = MaxPRFilesPerPR
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files?per_page=%d",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber, limit)
+	var out []PullRequestFile
+	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
+		return nil, fmt.Errorf("list pull request #%d files: %w", pullNumber, err)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (c *HTTPGitHubClient) doGetJSON(ctx context.Context, endpoint, token string, dst any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxGitHubListResponseBytes))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("github API failed (HTTP %d)", resp.StatusCode)
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("decode github API response: %w", err)
+	}
+	return nil
+}
+
+func normalizeBranchRef(ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	return strings.TrimPrefix(trimmed, "refs/heads/")
 }

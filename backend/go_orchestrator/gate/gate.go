@@ -394,7 +394,8 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		// command.not_allowed) is surfaced before the soft file refusal. If
 		// the command decision was allowed, granted, or demoted, return the
 		// soft target refusal so a command grant or demotion never clears a
-		// file-side refusal.
+		// file-side refusal. settleCmd matches the grant ledger against both
+		// the normalized clause and the raw command line.
 		settled := settleCmd(decision)
 		if settled.Blocked() {
 			return settled, nil
@@ -436,6 +437,30 @@ func (g *Gate) EvaluateMCP(req policy.MCPRequest, task *dc.Task) (policy.Decisio
 		Root:                  g.Root,
 	}.EvaluateMCP(req, task)
 
+	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
+}
+
+// EvaluateCapability runs the unified capability policy engine for structured
+// external capability operations (MCP tools, MCP resources, Open Plugins)
+// without shell command-chain parsing.
+//
+// It composes the same three seams as EvaluateWrite and EvaluateCommand:
+// policy ladder, grant ledger, and gate mode posture, recording every verdict
+// in the run report.
+func (g *Gate) EvaluateCapability(req policy.CapabilityRequest, task *dc.Task) (policy.Decision, error) {
+	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyCommandMode)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	hardRules, _, err := flags.EffectiveHardRules(g.Flags)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	decision := policy.CapabilityGate{
+		GlobalAllowedCapabilities: g.GlobalAllowedCommands,
+		HardRules:                 hardRules,
+		Matcher:                   g.Matcher,
+	}.EvaluateCapability(req, task)
 	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
 }
 
@@ -1039,7 +1064,10 @@ func grantPolicyFrom(reg *flags.Registry) (grants.Policy, error) {
 		return p, err
 	}
 	if allowCommands {
-		p.AgentGrantableExtra = map[policy.RuleID]bool{policy.RuleCommandNotAllowed: true}
+		p.AgentGrantableExtra = map[policy.RuleID]bool{
+			policy.RuleCommandNotAllowed:    true,
+			policy.RuleCapabilityNotAllowed: true,
+		}
 	}
 	return p, nil
 }

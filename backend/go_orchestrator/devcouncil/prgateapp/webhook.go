@@ -50,6 +50,23 @@ type PullRequestEvent struct {
 	Installation InstallationRef `json:"installation"`
 }
 
+// MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
+// consumed by the PR Gate GitHub App for GitHub Merge Queues.
+type MergeGroupEvent struct {
+	Action       string          `json:"action"`
+	MergeGroup   MergeGroupBody  `json:"merge_group"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// MergeGroupBody carries the synthetic merge-queue commit SHAs and base ref.
+type MergeGroupBody struct {
+	HeadSHA string `json:"head_sha"`
+	HeadRef string `json:"head_ref,omitempty"`
+	BaseSHA string `json:"base_sha"`
+	BaseRef string `json:"base_ref,omitempty"`
+}
+
 // PullRequestBody carries the PR base and head commits.
 type PullRequestBody struct {
 	Number int          `json:"number"`

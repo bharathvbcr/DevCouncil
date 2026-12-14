@@ -10,6 +10,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -331,6 +332,12 @@ type Input struct {
 	// StrengthDerived (failing closed into DegradedReasons on incomplete walks).
 	DevMapCone *DevMapConeEvidence
 
+	// DevMapDiagnostics carries a pre-fetched diagnostics envelope (or test
+	// fixture) evaluated by EvaluateStructuralDiagnostics.
+	DevMapDiagnostics *devmap.Diagnostics
+	// DevMapDiagnosticsErr records an error fetching DevMapDiagnostics so Run
+	// fails closed into DegradedReasons instead of treating absence as clean.
+	DevMapDiagnosticsErr error
 	// DevMap is an optional DevMap client used to run multi-query structural
 	// diagnostics (dead symbols, clusters, unwired files, clones, graph_intel)
 	// scoped to changed or planned files. Nil skips the structural pass.

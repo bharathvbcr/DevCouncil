@@ -104,17 +104,21 @@ async fn an_untracked_registry_answers_across_its_repositories_with_every_root_n
 
     let clones = call("devmap_workspace_clones", json!({"repo_path": app})).await;
     let clones = ok(&clones);
+    assert_eq!(clones["registry_root"], json!(app), "{clones}");
     assert_eq!(clones["complete"], json!(true), "{clones}");
-    assert_eq!(clones["repos_queried"], json!(2), "{clones}");
+    assert_eq!(clones["repos_total"], json!(2), "{clones}");
     assert!(clones["groups"].is_array(), "{clones}");
     assert!(clones["signed_symbols"].is_u64(), "{clones}");
+    assert!(clones["unsigned_symbols"].is_u64(), "{clones}");
 
     let dead = call("devmap_workspace_dead", json!({"repo_path": app})).await;
     let dead = ok(&dead);
+    assert_eq!(dead["registry_root"], json!(app), "{dead}");
     assert_eq!(dead["complete"], json!(true), "{dead}");
-    assert_eq!(dead["repos_queried"], json!(2), "{dead}");
-    assert!(dead["symbols"].is_array(), "{dead}");
-    assert!(dead["walk_incomplete_reasons"].is_array(), "{dead}");
+    assert_eq!(dead["repos_total"], json!(2), "{dead}");
+    assert!(dead["unused_exports"].is_array(), "{dead}");
+    assert!(dead["active_exports"].is_array(), "{dead}");
+    assert!(dead["coverage_complete"].is_boolean(), "{dead}");
 }
 
 #[tokio::test]
@@ -205,6 +209,14 @@ async fn no_argument_widens_what_a_workspace_call_reads() {
         (
             "devmap_federate_impact",
             json!({"symbol": "x", "workspace": "/elsewhere/workspace.json"}),
+        ),
+        (
+            "devmap_workspace_clones",
+            json!({"workspace": "/elsewhere/workspace.json"}),
+        ),
+        (
+            "devmap_workspace_dead",
+            json!({"allow_external_roots": true}),
         ),
     ] {
         let mut args = extra;

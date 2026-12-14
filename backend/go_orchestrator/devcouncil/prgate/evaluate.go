@@ -41,21 +41,27 @@ func FixedGapMessage(gapType string) string {
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
 	case "breaking_symbol_removed":
-		return "Removed symbol still has callers in the repository."
+		return "Removed symbol still has un-updated callers in the repository."
+	case "breaking_signature_change":
+		return "Changed symbol declaration has un-updated downstream callers."
+	case "breaking_transitive_caller":
+		return "Transitive downstream caller may be broken by declaration change."
+	case "breaking_route_mismatch":
+		return "API route response contract mismatch detected with downstream consumers."
 	case "breaking_signature_changed":
 		return "Changed symbol signature affects callers in the repository."
 	case "api_shape_mismatch":
 		return "API route handler response shape is missing fields read by consumers."
 	case "unwired_file":
-		return "Changed file has no production importers or wiring."
+		return "Changed or added file is not imported or wired into production code."
 	case "dead_symbol":
-		return "Unreferenced symbol detected in changed file."
+		return "Unreferenced symbol detected in changed files."
 	case "stranded_code":
-		return "Unreachable symbol cluster or stranded module detected in changed file."
+		return "Abandoned symbol cycle detected in changed files."
 	case "duplicate_code":
-		return "Duplicated symbol body detected in changed file."
+		return "Duplicated symbol body detected in changed files."
 	case "structural_bloat":
-		return "Structural complexity or import cycle detected in changed file."
+		return "Structural complexity, hotspot, or import cycle detected in changed files."
 	case "affected_test_failed":
 		return "Affected test failed in test attestation."
 	default:
@@ -79,8 +85,12 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
-	case verify.DegradedDevMapConeIncomplete:
-		return "DevMap symbol-cone traversal was incomplete; scope containment could not be verified."
+	case "store_schema_mismatch", "breaking_store_schema_mismatch":
+		return "DevMap store schema version does not match breaking-change engine; rebuild index."
+	case "breaking_check_unavailable":
+		return "Breaking-change check could not run completely."
+	case "git_rev_invalid", "git_diff_failed", "file_blob_unreadable", "caller_resolution_failed", "route_contract_check_failed":
+		return "Breaking-change check degraded on repository or graph read."
 	case "preview_unavailable":
 		return "DevMap preview check failed or timed out."
 	case "preview_parse_failed":
@@ -91,6 +101,22 @@ func FixedDegradedMessage(code string) string {
 		return "DevMap API shape-check failed or timed out."
 	case "shape_check_incomplete":
 		return "DevMap API shape-check scan did not complete."
+	case verify.DegradedDevMapConeIncomplete:
+		return "DevMap symbol-cone traversal was incomplete; scope containment could not be verified."
+	case verify.DegradedDiagnosticsUnavailable:
+		return "DevMap structural diagnostics could not run or were unavailable."
+	case verify.DegradedDiagnosticsDeadIncomplete:
+		return "DevMap dead-symbol analysis was incomplete."
+	case verify.DegradedDiagnosticsDeadClustersIncomplete:
+		return "DevMap abandoned-cycle analysis was incomplete."
+	case verify.DegradedDiagnosticsDeadTruncated:
+		return "DevMap dead-code results were truncated by a cap."
+	case verify.DegradedDiagnosticsUnwiredIncomplete:
+		return "DevMap unwired-file analysis was incomplete."
+	case verify.DegradedDiagnosticsClonesIncomplete:
+		return "DevMap duplicate-code analysis was incomplete or truncated."
+	case verify.DegradedDiagnosticsGraphIntelIncomplete:
+		return "DevMap graph intelligence analysis was incomplete or truncated."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -141,18 +167,36 @@ func Evaluate(in EvalInput) Report {
 		return errorReport(in, "checkout_head_mismatch", "devcouncil pr-gate: checked-out HEAD does not match PR head SHA")
 	}
 
+	if in.FullSuiteVerifiedSHA != "" {
+		if !gitrev.IsSHA40(in.FullSuiteVerifiedSHA) || !gitrev.IsSHA40(in.HeadSHA) || in.FullSuiteVerifiedSHA != in.HeadSHA {
+			return errorReport(in, "full_suite_head_mismatch", "devcouncil pr-gate: full-suite fallback SHA does not match PR head SHA")
+		}
+	}
+
 	blastQ := QualifyBlastWithMapOptions(in.Blast, in.BlastErr, in.HeadSHA, in.RepoMap, BlastOptions{
 		AllowIncompleteBlast: in.AllowIncompleteBlast,
 		Detail:               blastDetail,
+		StrictUnattributed:   in.StrictUnattributed,
+		FullSuiteVerifiedSHA: in.FullSuiteVerifiedSHA,
 	})
 
-	findings := make([]FindingItem, 0, len(in.Range.Gaps))
+	var structEval verify.StructuralEvalResult
+	hasStructuralDiagnostics := in.Diagnostics != nil || in.DiagnosticsErr != nil
+	if hasStructuralDiagnostics {
+		structEval = verify.EvaluateStructuralDiagnostics("", in.Diagnostics, in.DiagnosticsErr, in.Range.ChangedFiles, mode)
+	}
+
+	allGaps := make([]verify.Gap, 0, len(in.Range.Gaps)+len(structEval.Gaps))
+	allGaps = append(allGaps, in.Range.Gaps...)
+	allGaps = append(allGaps, structEval.Gaps...)
+
+	findings := make([]FindingItem, 0, len(allGaps))
 	stubAllowed := make([]StubAllowedItem, 0, in.Range.StubAllowedCount)
 	blockingCount := 0
 	advisoryCount := 0
 	hardSafetyCount := 0
 
-	for _, g := range in.Range.Gaps {
+	for _, g := range allGaps {
 		path := ""
 		if g.File != nil {
 			path = *g.File
@@ -238,6 +282,78 @@ func Evaluate(in EvalInput) Report {
 			Code:    d.Code,
 			Path:    redactSecretPath(d.Path),
 			Message: d.Message,
+		})
+	}
+
+	var breakingQ *BreakingQualification
+	if in.BreakingErr != nil {
+		breakingQ = &BreakingQualification{
+			Available: false,
+			Error:     true,
+			ErrorCode: "breaking_check_unavailable",
+		}
+		degraded = append(degraded, DegradedItem{
+			Code:    "breaking_check_unavailable",
+			Message: FixedDegradedMessage("breaking_check_unavailable"),
+		})
+	} else if in.Breaking != nil {
+		b := in.Breaking
+		breakingQ = &BreakingQualification{
+			Available:                    true,
+			Schema:                       b.Schema,
+			Verdict:                      b.Verdict,
+			BlockingCount:                b.BlockingCount,
+			AdvisoryCount:                b.AdvisoryCount,
+			BrokenCallersCount:           b.BrokenCallersCount,
+			TransitiveBrokenCallersCount: b.TransitiveBrokenCallersCount,
+			UpdatedCallersCount:          b.UpdatedCallersCount,
+			RouteMismatchesCount:         b.RouteMismatchesCount,
+			RangeCacheHit:                b.CacheStats.RangeCacheHit,
+			FileCacheHits:                b.CacheStats.FileCacheHits,
+			FileCacheMisses:              b.CacheStats.FileCacheMisses,
+		}
+		for _, bf := range b.Findings {
+			gapType := breakingFindingGapType(bf.Kind)
+			item := FindingItem{
+				ID:         bf.ID,
+				GapType:    gapType,
+				Severity:   bf.Severity,
+				Blocking:   bf.Blocking,
+				HardSafety: false,
+				Path:       redactSecretPath(bf.FilePath),
+				Line:       bf.Line,
+				Message:    FixedGapMessage(gapType),
+			}
+			findings = append(findings, item)
+			if bf.Blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
+		for _, bd := range b.Degraded {
+			code := safeWord(bd.Code)
+			if code == "unknown" {
+				code = "breaking_check_unavailable"
+			}
+			degraded = append(degraded, DegradedItem{
+				Code:    code,
+				Path:    redactSecretPath(bd.Path),
+				Message: FixedDegradedMessage(code),
+			})
+		}
+		if b.Verdict == "degraded" && len(b.Degraded) == 0 {
+			degraded = append(degraded, DegradedItem{
+				Code:    "breaking_check_unavailable",
+				Message: FixedDegradedMessage("breaking_check_unavailable"),
+			})
+		}
+	}
+	for _, d := range structEval.Degraded {
+		degraded = append(degraded, DegradedItem{
+			Code:    d.Code,
+			Path:    redactSecretPath(d.Path),
+			Message: FixedDegradedMessage(d.Code),
 		})
 	}
 
@@ -504,6 +620,9 @@ func Evaluate(in EvalInput) Report {
 	if in.ShapeCheck != nil || in.ShapeCheckErr != nil {
 		gatesRun = append(gatesRun, "devmap_shape_check")
 	}
+	if in.Diagnostics != nil {
+		gatesRun = append(gatesRun, "structural_diagnostics")
+	}
 	if gatesRun == nil {
 		gatesRun = []string{}
 	}
@@ -542,49 +661,57 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	rep := Report{
-		Schema:               SchemaVersion,
-		ShouldPost:           true,
-		StatusContext:        StatusContext,
-		Mode:                 mode,
-		AllowIncompleteBlast: in.AllowIncompleteBlast,
-		BaseSHA:              in.BaseSHA,
-		HeadSHA:              in.HeadSHA,
-		MergeBaseSHA:         in.MergeBaseSHA,
-		LastReviewedSHA:      in.LastReviewedSHA,
-		DiffBaseSHA:          in.DiffBaseSHA,
-		AnalysisMode:         in.AnalysisMode,
-		FallbackReason:       in.FallbackReason,
-		GatesRun:             gatesRun,
-		Coverage:             cov,
-		TestAttestation:      attSummary,
-		Blast:                blastQ,
-		GraphEnrichment:      in.Enrichment,
-		DiffCheck:            diffCheckQ,
-		Structural:           structuralSummary,
-		Findings:             findings,
-		StubAllowed:          stubAllowed,
-		Degraded:             degraded,
-		Notices:              notices,
-		SensitivePaths:       sensitive,
-		DependencyPaths:      deps,
-		UnscannedPaths:       unscanned,
+		Schema:                SchemaVersion,
+		ShouldPost:            true,
+		StatusContext:         StatusContext,
+		Mode:                  mode,
+		AllowIncompleteBlast:  in.AllowIncompleteBlast,
+		BaseSHA:               in.BaseSHA,
+		HeadSHA:               in.HeadSHA,
+		MergeBaseSHA:          in.MergeBaseSHA,
+		LastReviewedSHA:       in.LastReviewedSHA,
+		DiffBaseSHA:           in.DiffBaseSHA,
+		AnalysisMode:          in.AnalysisMode,
+		FallbackReason:        in.FallbackReason,
+		BlastCompletenessTier: blastQ.CompletenessTier,
+		FullSuiteVerified:     blastQ.FullSuiteVerified,
+		FullSuiteFallback:     blastQ.FullSuiteFallback,
+		GatesRun:              gatesRun,
+		Coverage:              cov,
+		TestAttestation:       attSummary,
+		Blast:                 blastQ,
+		GraphEnrichment:       in.Enrichment,
+		Breaking:              breakingQ,
+		DiffCheck:             diffCheckQ,
+		Structural:            structuralSummary,
+		Findings:              findings,
+		StubAllowed:           stubAllowed,
+		Degraded:              degraded,
+		Notices:               notices,
+		SensitivePaths:        sensitive,
+		DependencyPaths:       deps,
+		UnscannedPaths:        unscanned,
 		Summary: SummaryCounts{
-			ChangedFiles:         len(in.Range.ChangedFiles),
-			BlockingFindings:     blockingCount,
-			AdvisoryFindings:     advisoryCount,
-			HardSafety:           hardSafetyCount,
-			StubAllowed:          len(stubAllowed),
-			Degraded:             len(degraded),
-			Notices:              len(notices),
-			SensitivePaths:       len(sensitive),
-			DependencyPaths:      len(deps),
-			AffectedTests:        len(blastQ.allAffectedTests),
-			AffectedTestsCovered: attSummary.CoveredCount,
-			AffectedTestsMissing: attSummary.MissingCount,
-			AffectedTestsFailed:  attSummary.FailedCount,
-			MutatingSeeds:        mutatingSeeds,
-			ReadOnlySeeds:        readOnlySeeds,
-			UnrecordedSites:      unrecordedSites,
+			ChangedFiles:            len(in.Range.ChangedFiles),
+			BlockingFindings:        blockingCount,
+			AdvisoryFindings:        advisoryCount,
+			HardSafety:              hardSafetyCount,
+			StubAllowed:             len(stubAllowed),
+			Degraded:                len(degraded),
+			Notices:                 len(notices),
+			SensitivePaths:          len(sensitive),
+			DependencyPaths:         len(deps),
+			AffectedTests:           len(blastQ.allAffectedTests),
+			AffectedTestsCovered:    attSummary.CoveredCount,
+			AffectedTestsMissing:    attSummary.MissingCount,
+			AffectedTestsFailed:     attSummary.FailedCount,
+			BreakingBlocking:        breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.BlockingCount }),
+			BreakingBrokenCallers:   breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.BrokenCallersCount + b.TransitiveBrokenCallersCount }),
+			BreakingUpdatedCallers:  breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.UpdatedCallersCount }),
+			BreakingRouteMismatches: breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.RouteMismatchesCount }),
+			MutatingSeeds:           mutatingSeeds,
+			ReadOnlySeeds:           readOnlySeeds,
+			UnrecordedSites:         unrecordedSites,
 		},
 	}
 
@@ -650,12 +777,21 @@ func Evaluate(in EvalInput) Report {
 		rep.StatusState = "error"
 		rep.ErrorCode = "degraded"
 		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: degraded (%d incomplete check(s))", len(degraded)))
-	case blastQ.Available && !blastQ.Complete && !in.AllowIncompleteBlast:
+	case blastQ.Available && !blastQ.Complete && !in.AllowIncompleteBlast && blastQ.FullSuiteFallback != FullSuiteFallbackApplied:
+		// An incomplete blast passes only under the trusted
+		// --allow-incomplete-blast waiver or when the trusted full-suite
+		// fallback proof for HeadSHA resolved its completeness gaps.
 		rep.Outcome = OutcomeError
 		rep.ExitCode = ExitError
 		rep.StatusState = "error"
 		rep.ErrorCode = "blast_incomplete"
 		rep.StatusDescription = clampDescription("devcouncil pr-gate: blast analysis is incomplete")
+	case blastQ.Available && !blastQ.Complete && len(blastQ.Notices) == 0:
+		rep.Outcome = OutcomeError
+		rep.ExitCode = ExitError
+		rep.StatusState = "error"
+		rep.ErrorCode = BlastDegIncompleteUnexplained
+		rep.StatusDescription = clampDescription("devcouncil pr-gate: blast incomplete without explained cause")
 	case in.Range.Status != "verified" || !in.Range.Passed:
 		rep.Outcome = OutcomeError
 		rep.ExitCode = ExitError
@@ -678,9 +814,14 @@ func Evaluate(in EvalInput) Report {
 		rep.Outcome = OutcomeSuccess
 		rep.ExitCode = ExitPass
 		rep.StatusState = "success"
-		if in.AllowIncompleteBlast && blastQ.Available && !blastQ.Complete {
+		switch {
+		case blastQ.FullSuiteFallback == FullSuiteFallbackApplied:
+			rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed with full-suite fallback (%d file(s), %d notice(s))", rep.Summary.ChangedFiles, len(notices)))
+		case in.AllowIncompleteBlast && blastQ.Available && !blastQ.Complete:
 			rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed with incomplete blast waiver (%d file(s), %d advisory, %d notice(s))", rep.Summary.ChangedFiles, advisoryCount, len(notices)))
-		} else {
+		case len(notices) > 0:
+			rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed (%d file(s), %d advisory, %d allow-stub, %d notice(s))", rep.Summary.ChangedFiles, advisoryCount, len(stubAllowed), len(notices)))
+		default:
 			rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: passed (%d file(s), %d advisory, %d allow-stub)", rep.Summary.ChangedFiles, advisoryCount, len(stubAllowed)))
 		}
 	}
@@ -744,6 +885,28 @@ func evaluateTestAttestation(affectedTests []string, headSHA string, att *verify
 	summary.MissingCount = len(summary.MissingTests)
 	summary.CoveredCount = summary.PassedCount + summary.FailedCount
 	return summary
+}
+
+func breakingFindingGapType(kind string) string {
+	switch kind {
+	case "symbol_removed":
+		return "breaking_symbol_removed"
+	case "signature_changed", "declaration_changed":
+		return "breaking_signature_change"
+	case "transitive_caller_broken":
+		return "breaking_transitive_caller"
+	case "route_shape_mismatch", "route_high_risk_impact":
+		return "breaking_route_mismatch"
+	default:
+		return "breaking_signature_change"
+	}
+}
+
+func breakingCountField(b *BreakingQualification, fn func(*BreakingQualification) int) int {
+	if b == nil {
+		return 0
+	}
+	return fn(b)
 }
 
 func changedFilesConsistent(rangeChanged []string, blastChanged []devmap.BlastChangedFile, allowSubset bool) bool {

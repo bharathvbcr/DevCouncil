@@ -225,7 +225,8 @@ required-features = ["parse"]
 name = "v31_edge_snapshot_and_status_summary"
 required-features = ["parse"]
 
-# Builds its generations from extracted source (`extract_file`).
+# Package manifest (schema v39) round-trip and pruning tests build generations from
+# extracted source and write them with `save_generation_with_opts`.
 [[test]]
-name = "v35_literal_bucket_index"
+name = "package_manifests_roundtrip"
 required-features = ["parse"]

@@ -68,9 +68,10 @@ func cleanAttestation() *verify.TestAttestation {
 func TestQualifyBlastContractTable(t *testing.T) {
 	depth, reached := 3, 250
 
-	// 1. Default fail-closed contract: impact_incomplete, affected_tests_incomplete,
-	// outside_every_symbol, and no_post_image_lines are Degraded; only owners_unavailable
-	// stays in Notices.
+	// 1. Default fail-closed contract (tiered tier, no waiver, no full-suite
+	// proof): impact_incomplete, affected_tests_incomplete, outside_every_symbol,
+	// and no_post_image_lines are Degraded; only owners_unavailable stays in
+	// Notices.
 	b := cleanBlast()
 	b.Complete = false
 	b.Unavailable = []devmap.BlastUnavailable{
@@ -90,15 +91,18 @@ func TestQualifyBlastContractTable(t *testing.T) {
 	if q.Notices[0].Code != BlastNoticeOwnersUnavailable {
 		t.Fatalf("expected only owners_unavailable in notices, got %+v", q.Notices)
 	}
-	// NearestSymbol must never appear in degraded items or notices.
-	for _, d := range q.Degraded {
-		if strings.Contains(d.Message, "PRIVATE_CONST_SYMBOL") {
-			t.Fatalf("leaked NearestSymbol in degraded: %+v", d)
-		}
+	if q.CompletenessTier != BlastCompletenessTierDefault || q.FullSuiteVerified || q.FullSuiteFallback != FullSuiteFallbackNone {
+		t.Fatalf("tiered metadata: %+v", q)
 	}
+	// NearestSymbol must never appear in notices or degraded items.
 	for _, n := range q.Notices {
 		if strings.Contains(n.Message, "PRIVATE_CONST_SYMBOL") {
 			t.Fatalf("leaked NearestSymbol in notice: %+v", n)
+		}
+	}
+	for _, d := range q.Degraded {
+		if strings.Contains(d.Message, "PRIVATE_CONST_SYMBOL") {
+			t.Fatalf("leaked NearestSymbol in degraded: %+v", d)
 		}
 	}
 
@@ -127,13 +131,48 @@ func TestQualifyBlastContractTable(t *testing.T) {
 		t.Fatalf("waived blast with file_not_indexed: err=%t degraded=%+v notices=%+v", qRealDeg.Error, qRealDeg.Degraded, qRealDeg.Notices)
 	}
 
-	// 2. Degraded unattributed reasons: file_not_indexed, basis_mismatch, content_unavailable, beyond_end_of_file, unknown.
+	// 1d. Strict unattributed policy keeps outside_every_symbol Degraded even
+	// under AllowIncompleteBlast, while keeping owners_unavailable in Notices.
+	qStrict := QualifyBlastWithPolicy(b, nil, testHead, BlastPolicy{StrictUnattributed: true})
+	if qStrict.Error || len(qStrict.Degraded) != 4 || len(qStrict.Notices) != 1 {
+		t.Fatalf("strict unattributed blast: err=%t degraded=%+v notices=%+v", qStrict.Error, qStrict.Degraded, qStrict.Notices)
+	}
+	if qStrict.CompletenessTier != BlastCompletenessTierStrict {
+		t.Fatalf("strict tier = %q, want %q", qStrict.CompletenessTier, BlastCompletenessTierStrict)
+	}
+	qStrictWaived := QualifyBlastWithOptions(b, nil, testHead, BlastOptions{AllowIncompleteBlast: true, StrictUnattributed: true})
+	if qStrictWaived.Error || len(qStrictWaived.Degraded) != 1 || qStrictWaived.Degraded[0].Code != BlastDegOutsideEverySymbol || len(qStrictWaived.Notices) != 4 {
+		t.Fatalf("strict unattributed under waiver: err=%t degraded=%+v notices=%+v", qStrictWaived.Error, qStrictWaived.Degraded, qStrictWaived.Notices)
+	}
+
+	// 1e. Trusted full-suite fallback matching headSHA converts impact_incomplete,
+	// affected_tests_incomplete, and no_post_image_lines into audited Notices
+	// (FallbackResolved), and outside_every_symbol into a Notice.
+	qFallback := QualifyBlastWithPolicy(b, nil, testHead, BlastPolicy{FullSuiteVerifiedSHA: testHead})
+	if qFallback.Error || len(qFallback.Degraded) != 0 || len(qFallback.Notices) != 5 {
+		t.Fatalf("fallback blast: err=%t degraded=%+v notices=%+v", qFallback.Error, qFallback.Degraded, qFallback.Notices)
+	}
+	if !qFallback.FullSuiteVerified || qFallback.FullSuiteFallback != FullSuiteFallbackApplied || qFallback.FallbackResolved != 3 {
+		t.Fatalf("fallback metadata: %+v", qFallback)
+	}
+
+	// 1f. Unexplained Complete=false -> Degraded (never waived by full-suite fallback).
+	bUnexplained := cleanBlast()
+	bUnexplained.Complete = false
+	qUnexplained := QualifyBlastWithPolicy(bUnexplained, nil, testHead, BlastPolicy{FullSuiteVerifiedSHA: testHead})
+	if qUnexplained.Error || len(qUnexplained.Degraded) != 1 || qUnexplained.Degraded[0].Code != BlastDegIncompleteUnexplained {
+		t.Fatalf("unexplained incomplete blast: err=%t degraded=%+v", qUnexplained.Error, qUnexplained.Degraded)
+	}
+
+	// 2. Non-waivable degraded unattributed reasons: file_not_indexed, basis_mismatch,
+	// content_unavailable, beyond_end_of_file, unknown (even with full-suite fallback).
 	for _, reason := range []string{"file_not_indexed", "basis_mismatch", "content_unavailable", "beyond_end_of_file", "future_unknown_reason"} {
 		t.Run("unattributed_"+reason, func(t *testing.T) {
 			b := cleanBlast()
+			b.Complete = false
 			b.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
 			b.Unattributed = []devmap.BlastUnattributed{{Path: "pkg/x.go", Reason: reason}}
-			q := QualifyBlast(b, nil, testHead)
+			q := QualifyBlastWithPolicy(b, nil, testHead, BlastPolicy{FullSuiteVerifiedSHA: testHead})
 			if q.Error || len(q.Degraded) != 1 {
 				t.Fatalf("reason %s: err=%t degraded=%+v", reason, q.Error, q.Degraded)
 			}
@@ -338,15 +377,22 @@ func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 		})
 	}
 
-	// Incomplete blast with zero degraded items still fails closed unless AllowIncompleteBlast is true.
+	// Incomplete blast with no stated cause fails closed as the non-waivable
+	// degraded item blast_incomplete_unexplained (PR #335), with or without
+	// the AllowIncompleteBlast waiver.
 	bIncompleteNoItems := cleanBlast()
 	bIncompleteNoItems.Complete = false
-	repIncompleteNoItems := Evaluate(EvalInput{
-		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
-		Range: cleanRange(), Blast: bIncompleteNoItems,
-	})
-	if repIncompleteNoItems.Outcome != OutcomeError || repIncompleteNoItems.ExitCode != ExitError || repIncompleteNoItems.StatusState != "error" || repIncompleteNoItems.ErrorCode != "blast_incomplete" {
-		t.Fatalf("incomplete blast with zero degraded items yielded %+v", repIncompleteNoItems)
+	for _, waive := range []bool{false, true} {
+		repIncompleteNoItems := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: cleanRange(), Blast: bIncompleteNoItems, Attestation: cleanAttestation(), AllowIncompleteBlast: waive,
+		})
+		if repIncompleteNoItems.Outcome != OutcomeError || repIncompleteNoItems.ExitCode != ExitError || repIncompleteNoItems.StatusState != "error" || repIncompleteNoItems.ErrorCode != "degraded" {
+			t.Fatalf("incomplete blast with no stated cause (waive=%t) yielded %+v", waive, repIncompleteNoItems)
+		}
+		if len(repIncompleteNoItems.Degraded) != 1 || repIncompleteNoItems.Degraded[0].Code != BlastDegIncompleteUnexplained {
+			t.Fatalf("incomplete blast with no stated cause (waive=%t) degraded = %+v", waive, repIncompleteNoItems.Degraded)
+		}
 	}
 
 	// owners_unavailable alone with blast.Complete == true still passes (exit 0).
@@ -1309,5 +1355,260 @@ func TestBlastWithholdsSecretPathsAndCapsLargePayloads(t *testing.T) {
 	badRep := Evaluate(EvalInput{Mode: "enforce", BlastDetail: "invalid_tier", BaseSHA: testBase, HeadSHA: testHead})
 	if badRep.Outcome != OutcomeError || badRep.ExitCode != ExitError || badRep.ErrorCode != "invalid_blast_detail" {
 		t.Fatalf("invalid blast detail yielded %+v", badRep)
+	}
+}
+
+func TestEvaluateTieredBlastPolicyAndFallback(t *testing.T) {
+	depth, reached := 3, 500
+
+	// 1. Each hard blast completeness gap fails closed with OutcomeError (exit 2) without fallback proof.
+	hardCases := []struct {
+		name  string
+		setup func(*devmap.Blast)
+		code  string
+	}{
+		{
+			name: "impact_incomplete",
+			setup: func(b *devmap.Blast) {
+				b.Complete = false
+				b.Unavailable = []devmap.BlastUnavailable{{Kind: "impact_incomplete", Depth: &depth, Reached: &reached}}
+			},
+			code: BlastDegImpactIncomplete,
+		},
+		{
+			name: "affected_tests_incomplete",
+			setup: func(b *devmap.Blast) {
+				b.Complete = false
+				b.Unavailable = []devmap.BlastUnavailable{{Kind: "affected_tests_incomplete"}}
+			},
+			code: BlastDegTestsIncomplete,
+		},
+		{
+			name: "no_post_image_lines",
+			setup: func(b *devmap.Blast) {
+				b.Complete = false
+				b.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
+				b.Unattributed = []devmap.BlastUnattributed{{Path: "pkg/a.go", Reason: "no_post_image_lines"}}
+			},
+			code: BlastDegNoPostImageLines,
+		},
+	}
+
+	for _, tc := range hardCases {
+		t.Run("hard_gap_"+tc.name, func(t *testing.T) {
+			b := cleanBlast()
+			tc.setup(b)
+
+			// Without full-suite fallback -> OutcomeError, exit 2.
+			rep := Evaluate(EvalInput{
+				Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+				Range: cleanRange(), Blast: b,
+			})
+			if rep.Outcome != OutcomeError || rep.ExitCode != ExitError || rep.StatusState != "error" {
+				t.Fatalf("expected OutcomeError/exit 2, got %+v", rep)
+			}
+			if rep.Summary.Degraded != 1 || rep.Degraded[0].Code != tc.code {
+				t.Fatalf("expected degraded %s, got %+v", tc.code, rep.Degraded)
+			}
+			if !strings.Contains(rep.Degraded[0].Message, "full-suite verification is required") {
+				t.Fatalf("expected full-suite explanation in message, got %q", rep.Degraded[0].Message)
+			}
+
+			// With trusted full-suite fallback bound to HeadSHA -> OutcomeSuccess, exit 0, audited notice.
+			repFallback := Evaluate(EvalInput{
+				Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+				Range: cleanRange(), Blast: b, FullSuiteVerifiedSHA: testHead,
+				Attestation: cleanAttestation(),
+			})
+			if repFallback.Outcome != OutcomeSuccess || repFallback.ExitCode != ExitPass || repFallback.StatusState != "success" {
+				t.Fatalf("expected OutcomeSuccess/exit 0 with fallback, got %+v", repFallback)
+			}
+			if repFallback.BlastCompletenessTier != BlastCompletenessTierDefault || !repFallback.FullSuiteVerified || repFallback.FullSuiteFallback != FullSuiteFallbackApplied {
+				t.Fatalf("unexpected fallback audit metadata on Report: %+v", repFallback)
+			}
+			if repFallback.Blast.FallbackResolved != 1 || repFallback.Summary.Notices != 1 || repFallback.Summary.Degraded != 0 {
+				t.Fatalf("unexpected fallback counts: blast=%+v summary=%+v", repFallback.Blast, repFallback.Summary)
+			}
+			md := RenderMarkdown(repFallback)
+			for _, want := range []string{
+				"- **Blast complete:** no\n",
+				"- **Blast policy:** `tiered`\n",
+				"- **Full-suite fallback:** applied (1 gap(s) resolved)\n",
+				"| Notices | 1 |\n",
+			} {
+				if !strings.Contains(md, want) {
+					t.Errorf("Markdown missing %q:\n%s", want, md)
+				}
+			}
+		})
+	}
+
+	// 2. outside_every_symbol only is a fail-closed blast completeness gap by
+	// default (PR #334): OutcomeError (exit 2) without the trusted waiver.
+	bOutside := cleanBlast()
+	bOutside.Complete = false
+	bOutside.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
+	bOutside.Unattributed = []devmap.BlastUnattributed{{
+		Path: "pkg/a.go", Reason: "outside_every_symbol", NearestSymbol: "DO_NOT_LEAK_SYMBOL",
+	}}
+	repOutsideDefault := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bOutside, Attestation: cleanAttestation(),
+	})
+	if repOutsideDefault.Outcome != OutcomeError || repOutsideDefault.ExitCode != ExitError ||
+		repOutsideDefault.Summary.Degraded != 1 || repOutsideDefault.Degraded[0].Code != BlastDegOutsideEverySymbol {
+		t.Fatalf("outside_every_symbol default tier must fail closed: got %+v", repOutsideDefault)
+	}
+
+	// Under the trusted --allow-incomplete-blast waiver it passes (exit 0)
+	// with a visible Markdown notice row, workflow annotation, and SARIF note entry.
+	repOutside := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bOutside, Attestation: cleanAttestation(), AllowIncompleteBlast: true,
+	})
+	if repOutside.Outcome != OutcomeSuccess || repOutside.ExitCode != ExitPass || repOutside.StatusState != "success" {
+		t.Fatalf("outside_every_symbol waived: got %+v", repOutside)
+	}
+	if repOutside.Summary.Notices != 1 || repOutside.Summary.Degraded != 0 {
+		t.Fatalf("outside_every_symbol summary = %+v", repOutside.Summary)
+	}
+	mdOutside := RenderMarkdown(repOutside)
+	for _, want := range []string{
+		"- **Blast complete:** no\n",
+		"- **Blast policy:** `tiered`\n",
+		"- **Full-suite fallback:** not supplied\n",
+		"| Notices | 1 |\n",
+		"`blast_outside_every_symbol` (`pkg/a.go`)",
+	} {
+		if !strings.Contains(mdOutside, want) {
+			t.Errorf("outside_every_symbol Markdown missing %q:\n%s", want, mdOutside)
+		}
+	}
+	annsOutside := strings.Join(RenderAnnotations(repOutside), "\n")
+	if !strings.Contains(annsOutside, "::notice file=pkg/a.go,title=devcouncil/blast_outside_every_symbol::") {
+		t.Errorf("outside_every_symbol annotations missing notice:\n%s", annsOutside)
+	}
+	sarifOutsideBytes, err := RenderSARIF(repOutside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sarifDoc struct {
+		Runs []struct {
+			Results []struct {
+				RuleID    string `json:"ruleId"`
+				Level     string `json:"level"`
+				Locations []struct {
+					PhysicalLocation struct {
+						ArtifactLocation struct {
+							URI string `json:"uri"`
+						} `json:"artifactLocation"`
+					} `json:"physicalLocation"`
+				} `json:"locations"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(sarifOutsideBytes, &sarifDoc); err != nil {
+		t.Fatalf("unmarshal SARIF: %v", err)
+	}
+	// Two note-level results: the incomplete-blast waiver and the notice.
+	if len(sarifDoc.Runs) != 1 || len(sarifDoc.Runs[0].Results) != 2 {
+		t.Fatalf("expected 2 SARIF note results, got %s", sarifOutsideBytes)
+	}
+	res := sarifDoc.Runs[0].Results[0]
+	for _, r := range sarifDoc.Runs[0].Results {
+		if r.RuleID == "notice/blast_outside_every_symbol" {
+			res = r
+		}
+	}
+	if res.RuleID != "notice/blast_outside_every_symbol" || res.Level != "note" || len(res.Locations) != 1 || res.Locations[0].PhysicalLocation.ArtifactLocation.URI != "pkg/a.go" {
+		t.Fatalf("unexpected SARIF notice result: %+v", res)
+	}
+
+	// 3. --strict-unattributed promotes outside_every_symbol to Degraded -> OutcomeError, exit 2.
+	repStrict := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bOutside, StrictUnattributed: true,
+	})
+	if repStrict.Outcome != OutcomeError || repStrict.ExitCode != ExitError || repStrict.StatusState != "error" {
+		t.Fatalf("strict unattributed expected OutcomeError/exit 2, got %+v", repStrict)
+	}
+	if repStrict.BlastCompletenessTier != BlastCompletenessTierStrict || repStrict.Summary.Degraded != 1 || repStrict.Degraded[0].Code != BlastDegOutsideEverySymbol {
+		t.Fatalf("strict unattributed report = %+v", repStrict)
+	}
+
+	// 4. Full-suite fallback SHA mismatch fails closed with full_suite_head_mismatch (exit 2).
+	wrongSHA := strings.Repeat("a", 40)
+	repMismatch := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(), FullSuiteVerifiedSHA: wrongSHA,
+	})
+	if repMismatch.Outcome != OutcomeError || repMismatch.ExitCode != ExitError || repMismatch.ErrorCode != "full_suite_head_mismatch" {
+		t.Fatalf("mismatched full-suite SHA expected full_suite_head_mismatch, got %+v", repMismatch)
+	}
+
+	// 5. Full-suite fallback NEVER waives file_not_indexed, basis_mismatch, range degraded checks, or blocking findings.
+	for _, reason := range []string{"file_not_indexed", "basis_mismatch"} {
+		bNonWaivable := cleanBlast()
+		bNonWaivable.Complete = false
+		bNonWaivable.Unavailable = []devmap.BlastUnavailable{
+			{Kind: "impact_incomplete"},
+			{Kind: "change_unattributed"},
+		}
+		bNonWaivable.Unattributed = []devmap.BlastUnattributed{{Path: "pkg/a.go", Reason: reason}}
+		repNW := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+			Range: cleanRange(), Blast: bNonWaivable, FullSuiteVerifiedSHA: testHead,
+		})
+		if repNW.Outcome != OutcomeError || repNW.ExitCode != ExitError {
+			t.Fatalf("fallback must not waive %s: got %+v", reason, repNW)
+		}
+	}
+
+	rngDeg := cleanRange()
+	rngDeg.Status = "degraded"
+	rngDeg.Passed = false
+	rngDeg.Degraded = []verify.RangeDegraded{
+		{Code: verify.DegradedDiffTooLarge},
+		{Code: verify.DegradedSensitivePathChanged, Path: ".github/workflows/ci.yml"},
+	}
+	bTrunc := cleanBlast()
+	bTrunc.Complete = false
+	bTrunc.Unavailable = []devmap.BlastUnavailable{{Kind: "impact_incomplete"}}
+	repRangeDeg := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rngDeg, Blast: bTrunc, FullSuiteVerifiedSHA: testHead,
+	})
+	if repRangeDeg.Outcome != OutcomeError || repRangeDeg.ExitCode != ExitError || repRangeDeg.Summary.Degraded != 2 {
+		t.Fatalf("fallback must not waive range degraded checks: got %+v", repRangeDeg)
+	}
+
+	// Blocking verification findings must still return OutcomeFailure (exit 1) even with fallback proof.
+	f := "pkg/a.go"
+	ln := 4
+	rngBlock := cleanRange()
+	rngBlock.Status = "blocked"
+	rngBlock.Passed = false
+	rngBlock.BlockingGapCount = 1
+	rngBlock.Gaps = []verify.Gap{{
+		ID: "GAP-BLOCK", Severity: "critical", GapType: "security_risk",
+		Blocking: true, File: &f, Line: &ln,
+	}}
+	repBlock := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rngBlock, Blast: bTrunc, FullSuiteVerifiedSHA: testHead,
+	})
+	if repBlock.Outcome != OutcomeFailure || repBlock.ExitCode != ExitFail {
+		t.Fatalf("fallback must not waive blocking findings: got %+v", repBlock)
+	}
+
+	// 6. Unexplained blast.Complete == false fails closed with OutcomeError (exit 2) even with fallback proof.
+	bUnexplained := cleanBlast()
+	bUnexplained.Complete = false
+	repUnexplained := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: bUnexplained, FullSuiteVerifiedSHA: testHead,
+	})
+	if repUnexplained.Outcome != OutcomeError || repUnexplained.ExitCode != ExitError {
+		t.Fatalf("unexplained blast.Complete=false expected OutcomeError/exit 2, got %+v", repUnexplained)
 	}
 }

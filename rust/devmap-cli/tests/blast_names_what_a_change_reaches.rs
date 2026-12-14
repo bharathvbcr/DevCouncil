@@ -494,7 +494,7 @@ fn an_unreadable_change_is_not_rendered_as_a_change_that_touched_nothing() {
 }
 
 #[test]
-fn stacked_worktree_blast_suspects_and_route_commands_work() {
+fn stacked_worktree_blast_suspects_and_route_commands_answer_from_the_lane() {
     let (donor, base) = setup("stacked-cli", CHANGED);
     let lane = temp_root("stacked-cli-lane");
     let _ = std::fs::remove_dir_all(&lane);
@@ -566,18 +566,24 @@ fn stacked_worktree_blast_suspects_and_route_commands_work() {
         "unsynced stacked CLI blast text must print warning: {text}"
     );
 
-    // Route commands failed closed on stacked worktrees when #282 landed;
-    // #284 builds the lane's route view from the base merged with its delta,
-    // so the pin now is that each answers from the lane.
+    // Route commands answer from the stacked lane (base merged with the synced
+    // delta) rather than refusing: stacked graph_core construction exists, so
+    // a stacked worktree no longer needs its own standalone store for them.
     for cmd in [
-        vec!["routes"],
-        vec!["api-impact", "/api/items"],
-        vec!["shape-check"],
+        vec!["--json", "routes"],
+        vec!["--json", "api-impact", "/api/items"],
+        vec!["--json", "shape-check"],
     ] {
         let (ok, out, err) = devmap(&lane, &cmd);
         assert!(
             ok,
             "CLI `{cmd:?}` must answer on a stacked worktree; stdout={out} stderr={err}"
+        );
+        let answer: serde_json::Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("CLI `{cmd:?}` must emit JSON ({e}): {out}"));
+        assert!(
+            answer.is_object(),
+            "CLI `{cmd:?}` must answer with a JSON object: {answer:#}"
         );
     }
 }

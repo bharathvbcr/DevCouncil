@@ -131,12 +131,21 @@ func TestVerifyRunEmitsAllFiveStructuralGapsScopedToChangedFiles(t *testing.T) {
 		}
 		seenTypes[g.GapType] = true
 	}
+	// structural_bloat is advisory and routes to review: #305 set its category
+	// on purpose, beside the diagnostics envelope that keeps it non-blocking.
+	wantCategory := map[string]string{
+		"unwired_file":     "fix_code",
+		"dead_symbol":      "fix_code",
+		"stranded_code":    "fix_code",
+		"duplicate_code":   "fix_code",
+		"structural_bloat": "review",
+	}
 	for _, want := range []string{"unwired_file", "dead_symbol", "stranded_code", "duplicate_code", "structural_bloat"} {
 		if !seenTypes[want] {
 			t.Errorf("missing expected gap_type %q in %+v", want, seenTypes)
 		}
-		if cat := dc.CategoryForGapType(want); cat != "fix_code" {
-			t.Errorf("CategoryForGapType(%q) = %q, want fix_code", want, cat)
+		if cat := dc.CategoryForGapType(want); cat != wantCategory[want] {
+			t.Errorf("CategoryForGapType(%q) = %q, want %s", want, cat, wantCategory[want])
 		}
 	}
 

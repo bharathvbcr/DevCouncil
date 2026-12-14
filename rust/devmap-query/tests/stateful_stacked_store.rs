@@ -1971,6 +1971,55 @@ impl World {
                 ),
             ));
         }
+        // File-level liveness. Unreachable files come from the same component
+        // scan as the clusters, so they reach parity on a dirty lane too. The
+        // unwired scan is not recomputed over the merged graph: a clean lane
+        // must match the cold store, and a dirty lane must drop it and say why.
+        let sorted_files = |files: &Option<Vec<String>>| -> Option<BTreeSet<String>> {
+            files.as_ref().map(|f| f.iter().cloned().collect())
+        };
+        if sorted_files(&s_dead.unreachable_files) != sorted_files(&c_dead.unreachable_files) {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_unreachable_files_parity",
+                ACT_QUERY_PARITY,
+                format!(
+                    "unreachable_files mismatch (dirty={}):\nstacked={:?}\ncold={:?}",
+                    stacked.has_delta_changes(),
+                    s_dead.unreachable_files,
+                    c_dead.unreachable_files
+                ),
+            ));
+        }
+        if !stacked.has_delta_changes() {
+            if s_dead.unwired_incomplete.is_some()
+                || s_dead.unwired_candidates != c_dead.unwired_candidates
+            {
+                return StepOutcome::CheckFailed(CheckFailure::new(
+                    "dead_clean_unwired_parity",
+                    ACT_QUERY_PARITY,
+                    format!(
+                        "clean stacked unwired mismatch: incomplete={:?}\nstacked={:?}\ncold={:?}",
+                        s_dead.unwired_incomplete,
+                        s_dead.unwired_candidates,
+                        c_dead.unwired_candidates
+                    ),
+                ));
+            }
+        } else if s_dead.unwired_candidates.is_some()
+            || s_dead.unwired_excluded.is_some()
+            || s_dead.unwired_incomplete.is_none()
+        {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_dirty_unwired_not_dropped",
+                ACT_QUERY_PARITY,
+                format!(
+                    "dirty stacked dead_symbols must drop unwired_candidates/unwired_excluded and explain why: unwired={:?}, excluded={:?}, incomplete={:?}",
+                    s_dead.unwired_candidates.is_some(),
+                    s_dead.unwired_excluded.is_some(),
+                    s_dead.unwired_incomplete
+                ),
+            ));
+        }
 
         // File-level liveness (#303): unreachable files and the unwired scan
         // are recomputed over the merged graph like the dead list, so a lane

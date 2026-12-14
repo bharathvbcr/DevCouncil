@@ -485,6 +485,21 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "access_modes": {
+            "description": "Filter edges to matching symbol access modes (`read`, `write`, `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage).",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "read_write",
+                "unrecorded"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -532,6 +547,21 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "access_modes": {
+            "description": "Filter edges to matching symbol access modes (`read`, `write`, `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage).",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "read_write",
+                "unrecorded"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -633,7 +663,7 @@
             "type": "string"
           },
           "to": {
-            "description": "Destination symbol, file path, or `file::symbol`; supply both `from` and `to` for call paths between them (use `devmap_dependencies` for single-endpoint outbound queries).",
+            "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two.",
             "maxLength": 4096,
             "type": "string"
           }
@@ -650,6 +680,21 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "access_modes": {
+            "description": "Filter edges to matching symbol access modes (`read`, `write`, `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage).",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "read_write",
+                "unrecorded"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget **per target, per direction** — not for the answer as a whole. This tool walks callers and callees separately for each target, and spends this budget on each walk, so a call over the maximum 16 targets can return up to 32x the number given (32 x 2000 tokens at the default). Size it by what one target's callers are worth to you, then multiply by 2x the number of targets to predict the total. Every other tool here spends its budget once.",
@@ -854,12 +899,22 @@
           },
           "cross_file_only": {
             "default": false,
-            "description": "Restrict results to clone groups whose members span multiple files.",
+            "description": "Return only clone groups whose members span at least two distinct files.",
             "type": "boolean"
+          },
+          "granularity": {
+            "default": "symbols",
+            "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`).",
+            "enum": [
+              "symbols",
+              "blocks",
+              "all"
+            ],
+            "type": "string"
           },
           "include_tests": {
             "default": false,
-            "description": "Include symbols from test files (excluded by default via is_test_path).",
+            "description": "Include test files and test fixtures (excluded by default).",
             "type": "boolean"
           },
           "kind": {
@@ -877,7 +932,8 @@
             "type": "integer"
           },
           "min_similarity": {
-            "description": "Minimum MinHash Jaccard similarity for near-clone groups (default 0.75, minimum 0.70).",
+            "default": 0.800000011920929,
+            "description": "Minimum AST shingle Jaccard similarity in [0.70, 1.0] for Type-3 `near` clone groups.",
             "maximum": 1.0,
             "minimum": 0.7,
             "type": "number"
@@ -982,6 +1038,60 @@
         "type": "object"
       },
       "name": "devmap_intel"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "check": {
+            "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`.",
+            "enum": [
+              "dead_symbols",
+              "clones",
+              "graph_health"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`.",
+            "enum": [
+              "exact",
+              "structural"
+            ],
+            "type": "string"
+          },
+          "min_nodes": {
+            "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "check",
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_diagnostics"
     },
     {
       "inputSchema": {
@@ -1266,6 +1376,41 @@
         "type": "object"
       },
       "name": "devmap_doc_drift"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "config": {
+            "description": "Optional path to a boundaries TOML config file (defaults to .devcouncil/boundaries.toml if present).",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "min_confidence": {
+            "default": 0.9,
+            "description": "Minimum edge confidence to include in subsystem cycle and boundary checks.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "since": {
+            "description": "Optional baseline generation ID to diff against using edge_rows validity ranges.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_arch_check"
     },
     {
       "inputSchema": {
@@ -1583,6 +1728,49 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "depth": {
+            "description": "Maximum directory hierarchy depth to include (0 = top-level areas).",
+            "maximum": 64,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "description": "Restrict to one architectural layer (e.g. 'ui', 'cli', 'api', 'service', 'core', 'data', 'infra', 'tests').",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "subsystem": {
+            "description": "Restrict to one subsystem id or directory prefix (e.g. 'rust/devmap-store').",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_architecture"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
           "base_ref": {
             "description": "Optional base commit or ref to diff against (defaults to the indexed generation's HEAD SHA).",
             "maxLength": 4096,
@@ -1629,11 +1817,11 @@
         "properties": {
           "cross_repo_only": {
             "default": false,
-            "description": "When true, return only clone groups spanning two or more repositories.",
+            "description": "When true, only return clone groups with members in two or more distinct repositories.",
             "type": "boolean"
           },
           "kind": {
-            "description": "Report only exact or structural clones. Omit for both.",
+            "description": "Filter by clone kind (`exact` or `structural`). Omit for both.",
             "enum": [
               "exact",
               "structural"
@@ -1642,14 +1830,14 @@
           },
           "limit": {
             "default": 100,
-            "description": "Clone groups to return; `total` still counts all of them.",
+            "description": "Clone groups to return; `total` still counts all matching groups.",
             "maximum": 1000,
             "minimum": 1,
             "type": "integer"
           },
           "min_nodes": {
             "default": 0,
-            "description": "Drop groups whose smallest body is under this many parse nodes.",
+            "description": "Minimum AST node count for reported clone groups.",
             "minimum": 0,
             "type": "integer"
           },
@@ -1673,15 +1861,10 @@
         "properties": {
           "limit": {
             "default": 100,
-            "description": "Exported symbols to return; `total` still counts all of them.",
+            "description": "Exported symbols to return across `unused_exports` and `active_exports`; `total` still counts all examined exports.",
             "maximum": 1000,
             "minimum": 1,
             "type": "integer"
-          },
-          "repo": {
-            "description": "Filter exported candidates to one declared repository. All repositories are still scanned for consumers.",
-            "maxLength": 4096,
-            "type": "string"
           },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
@@ -1689,10 +1872,10 @@
             "minLength": 1,
             "type": "string"
           },
-          "unconsumed_only": {
-            "default": false,
-            "description": "When true, return only exported symbols with zero direct cross-repo consumers.",
-            "type": "boolean"
+          "source_repo": {
+            "description": "Optional registered repository to restrict candidate exported symbols to; every declared repository is still scanned as a consumer.",
+            "maxLength": 4096,
+            "type": "string"
           }
         },
         "required": [

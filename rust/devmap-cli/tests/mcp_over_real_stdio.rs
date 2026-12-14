@@ -420,14 +420,21 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
         .collect();
     core.sort();
     assert_eq!(listed, core, "the core server lists exactly the core tools");
-    assert_eq!(listed.len(), 9, "ToolSet::Core is bounded to 9 tools");
+    assert_eq!(listed.len(), 11, "ToolSet::Core is bounded to 11 tools");
+    for required in [
+        "devmap_architecture",
+        "devmap_diagnostics",
+        "devmap_dead_symbols",
+        "devmap_clones",
+    ] {
+        assert!(
+            listed.iter().any(|name| name == required),
+            "core server must list {required}: {listed:?}"
+        );
+    }
     assert!(
-        listed.iter().any(|name| name == "devmap_dead_symbols"),
-        "core server must list devmap_dead_symbols: {listed:?}"
-    );
-    assert!(
-        listed.iter().any(|name| name == "devmap_clones"),
-        "core server must list devmap_clones: {listed:?}"
+        !listed.iter().any(|name| name == "devmap_cypher"),
+        "devmap_cypher must stay outside the core set: {listed:?}"
     );
 
     // A tool the full server has and this one did not list returns an in-band
@@ -728,6 +735,178 @@ fn a_test_server_runs_in_its_own_scratch_directory() {
             cwd.display()
         );
     }
+
+    server.shutdown();
+}
+
+#[test]
+fn core_diagnostics_facade_serves_dead_symbols_filtered_clones_and_graph_health() {
+    let dir = scratch("core-diagnostics");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let dup_body = "\
+def compute_score(items, scale, offset):
+    total = 0
+    for item in items:
+        if item > 0:
+            total += item * scale + offset
+        else:
+            total -= offset
+    return total
+";
+    std::fs::write(
+        src.join("dup_a.py"),
+        format!("{dup_body}\n\ndef unused_helper():\n    return 42\n"),
+    )
+    .unwrap();
+    std::fs::write(src.join("dup_b.py"), dup_body).unwrap();
+    let db = dir.join("devmap.sqlite");
+
+    let built = Command::new(devmap())
+        .arg("--db")
+        .arg(&db)
+        .arg("build")
+        .arg("--manifest")
+        .arg(&dir)
+        .output()
+        .expect("devmap build --manifest runs");
+    assert!(
+        built.status.success(),
+        "devmap build --manifest must succeed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let mut server = Server::spawn(&db, &[("DEVMAP_MCP_TOOLS", "core")]);
+    server.request(
+        json!(1),
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "devmap-e2e", "version": "0"}
+        }),
+        "initialize",
+    );
+
+    // 1. dead_symbols via devmap_diagnostics in core mode.
+    let dead_reply = server.request(
+        json!(2),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {"check": "dead_symbols", "budget": 2000}
+        }),
+        "devmap_diagnostics dead_symbols",
+    );
+    assert_eq!(
+        dead_reply["result"]["isError"],
+        json!(false),
+        "{dead_reply}"
+    );
+    let dead_sc = &dead_reply["result"]["structuredContent"];
+    assert_eq!(dead_sc["check"], json!("dead_symbols"), "{dead_sc}");
+    assert!(dead_sc["items"].is_array(), "{dead_sc}");
+    assert!(
+        devmap_serve::mcp::structured_content_violation("devmap_diagnostics", dead_sc).is_none(),
+        "{dead_sc}"
+    );
+
+    // 2. filtered clones via devmap_diagnostics in core mode.
+    let clones_reply = server.request(
+        json!(3),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {
+                "check": "clones",
+                "budget": 2000,
+                "kind": "exact",
+                "min_nodes": 1,
+                "path": "src/dup_a.py"
+            }
+        }),
+        "devmap_diagnostics filtered clones",
+    );
+    assert_eq!(
+        clones_reply["result"]["isError"],
+        json!(false),
+        "{clones_reply}"
+    );
+    let clones_sc = &clones_reply["result"]["structuredContent"];
+    assert_eq!(clones_sc["check"], json!("clones"), "{clones_sc}");
+    assert!(clones_sc["groups"]["items"].is_array(), "{clones_sc}");
+    assert!(clones_sc["signed_symbols"].is_u64(), "{clones_sc}");
+    assert!(clones_sc["unsigned_symbols"].is_u64(), "{clones_sc}");
+    assert!(
+        devmap_serve::mcp::structured_content_violation("devmap_diagnostics", clones_sc).is_none(),
+        "{clones_sc}"
+    );
+
+    // 3. graph_health via devmap_diagnostics in core mode.
+    let health_reply = server.request(
+        json!(4),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {"check": "graph_health"}
+        }),
+        "devmap_diagnostics graph_health",
+    );
+    assert_eq!(
+        health_reply["result"]["isError"],
+        json!(false),
+        "{health_reply}"
+    );
+    let health_sc = &health_reply["result"]["structuredContent"];
+    assert_eq!(health_sc["check"], json!("graph_health"), "{health_sc}");
+    assert_eq!(health_sc["available"], json!(true), "{health_sc}");
+    assert!(health_sc["god_nodes"].is_array(), "{health_sc}");
+    assert_eq!(health_sc["god_nodes_computed"], json!(true), "{health_sc}");
+    assert!(health_sc["circular_imports"].is_array(), "{health_sc}");
+    assert_eq!(
+        health_sc["circular_imports_computed"],
+        json!(true),
+        "{health_sc}"
+    );
+    assert!(health_sc["hotspots"].is_array(), "{health_sc}");
+    assert!(health_sc["hotspots_computed"].is_boolean(), "{health_sc}");
+    assert!(
+        health_sc["hotspots_unavailable_reason"].is_string(),
+        "{health_sc}"
+    );
+    assert!(health_sc["god_nodes_truncated"].is_boolean(), "{health_sc}");
+    assert!(
+        health_sc["circular_imports_truncated"].is_boolean(),
+        "{health_sc}"
+    );
+    assert!(health_sc["hotspots_truncated"].is_boolean(), "{health_sc}");
+    assert!(
+        devmap_serve::mcp::structured_content_violation("devmap_diagnostics", health_sc).is_none(),
+        "{health_sc}"
+    );
+
+    // 4. Strict validation: clone-only filters rejected when check != "clones".
+    let bad_reply = server.request(
+        json!(5),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {"check": "dead_symbols", "kind": "exact"}
+        }),
+        "devmap_diagnostics rejects clone-only params for dead_symbols",
+    );
+    assert_eq!(bad_reply["result"]["isError"], json!(true), "{bad_reply}");
+
+    let bad_health = server.request(
+        json!(6),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {"check": "graph_health", "path": "src/dup_a.py"}
+        }),
+        "devmap_diagnostics rejects clone-only params for graph_health",
+    );
+    assert_eq!(bad_health["result"]["isError"], json!(true), "{bad_health}");
 
     server.shutdown();
 }

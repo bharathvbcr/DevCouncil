@@ -123,7 +123,7 @@ async fn raw_state_directory_aliases_are_refused_before_canonicalization() {
 }
 
 #[test]
-fn every_tool_declares_required_repo_path_and_omits_legacy_root_alias() {
+fn every_tool_declares_required_repo_path_and_omits_root() {
     for spec in tool_specs() {
         let name = spec["name"].as_str().unwrap();
         let properties = spec["inputSchema"]["properties"]
@@ -135,7 +135,7 @@ fn every_tool_declares_required_repo_path_and_omits_legacy_root_alias() {
         );
         assert!(
             !properties.contains_key("root"),
-            "{name} must not advertise legacy root alias in inputSchema"
+            "{name} must omit root from published inputSchema for waylode-mcp parity"
         );
         let description = spec["description"].as_str().unwrap_or("");
         assert!(
@@ -144,11 +144,11 @@ fn every_tool_declares_required_repo_path_and_omits_legacy_root_alias() {
         );
         assert!(
             description.contains("repository.root"),
-            "{name} description must mention repository.root: {description}"
+            "{name} description must tell callers to check repository.root: {description}"
         );
         assert!(
             description.contains("Cursor shares one process across tabs"),
-            "{name} description must carry the Cursor multi-tab warning: {description}"
+            "{name} description must include the Cursor multi-tab warning: {description}"
         );
         let required = spec["inputSchema"]["required"]
             .as_array()
@@ -156,20 +156,20 @@ fn every_tool_declares_required_repo_path_and_omits_legacy_root_alias() {
             .unwrap_or_default();
         assert!(
             required.iter().any(|v| v.as_str() == Some("repo_path")),
-            "{name}: standalone unpinned schema must declare repo_path as required"
+            "{name}: repo_path must be required in published inputSchema"
         );
     }
 }
 
 #[test]
-fn to_ipc_command_accepts_repo_path_and_legacy_root_without_forwarding_them() {
+fn to_ipc_command_accepts_repo_path_and_silent_root_alias_without_forwarding_them() {
     to_ipc_command(
         "devmap_status",
         Some(&json!({"repo_path": "/tmp/some-repo"})),
     )
     .unwrap_or_else(|err| panic!("repo_path must not be an unknown argument: {err:?}"));
     to_ipc_command("devmap_status", Some(&json!({"root": "/tmp/some-repo"})))
-        .unwrap_or_else(|err| panic!("legacy root must still be accepted at runtime: {err:?}"));
+        .unwrap_or_else(|err| panic!("legacy root alias must still be accepted: {err:?}"));
 }
 
 #[tokio::test]
@@ -1900,190 +1900,6 @@ async fn mcp_dead_over_a_lane_drops_the_cluster_scan_when_the_delta_deletes_the_
 }
 
 #[tokio::test]
-async fn stacked_worktree_mcp_blast_suspects_use_delta_and_routes_answer_from_lane() {
-    fn git(cwd: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
-            .args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    }
-    let base = scratch("stacked-mcp-blast-routes");
-    let anchor = base.join("anchor");
-    let lane = base.join("lane");
-    std::fs::create_dir_all(anchor.join("src")).unwrap();
-
-    git(&anchor, &["init", "-q", "-b", "main"]);
-    let lib_v1 = "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n";
-    let routes_src = "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/api/items')\ndef list_items():\n    return []\n";
-    std::fs::write(anchor.join("src/lib.rs"), lib_v1).unwrap();
-    std::fs::write(anchor.join("src/routes.py"), routes_src).unwrap();
-    git(&anchor, &["add", "."]);
-    git(&anchor, &["commit", "-qm", "c1"]);
-    let c1 = git(&anchor, &["rev-parse", "HEAD"]);
-
-    let lib_v2 = "pub fn target_fn(x: i32) -> i32 {\n    x + 42\n}\n";
-    std::fs::write(anchor.join("src/lib.rs"), lib_v2).unwrap();
-    git(&anchor, &["add", "src/lib.rs"]);
-    git(&anchor, &["commit", "-qm", "c2"]);
-    let c2 = git(&anchor, &["rev-parse", "HEAD"]);
-
-    let anchor_db = devmap_extract::paths::store_path(&anchor);
-    std::fs::create_dir_all(anchor_db.parent().unwrap()).unwrap();
-    {
-        let store = devmap_store::Store::open(&anchor_db).unwrap();
-        store
-            .bind_repo_root(&anchor.canonicalize().unwrap())
-            .unwrap();
-        let exts = vec![
-            devmap_extract::extract_file("src/lib.rs", lib_v2),
-            devmap_extract::extract_file("src/routes.py", routes_src),
-        ];
-        let mut resolver = devmap_resolve::Resolver::new();
-        resolver.index_extractions(&exts);
-        let res = resolver.resolve_all(&exts).unwrap();
-        let analysis = devmap_analyze::analyze(&exts, &res);
-        store
-            .save_generation_with_metadata(
-                &exts,
-                &res,
-                &analysis,
-                devmap_store::GenerationWriteOpts::default(),
-                &c2,
-            )
-            .unwrap();
-    }
-
-    git(
-        &anchor,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "lane-mcp",
-            lane.to_str().unwrap(),
-        ],
-    );
-    devmap_query::stacked::provision_stacked_worktree(&anchor, &lane).unwrap();
-
-    // Add a new caller in the stacked worktree, commit it (advancing HEAD past c2), and sync delta.
-    std::fs::write(
-        lane.join("src/delta_caller.rs"),
-        "use crate::lib::target_fn;\npub fn delta_symptom() -> i32 {\n    target_fn(7)\n}\n",
-    )
-    .unwrap();
-    git(&lane, &["add", "src/delta_caller.rs"]);
-    git(&lane, &["commit", "-qm", "c3 lane caller"]);
-    {
-        let mut s = devmap_query::stacked::StackedStore::open(&lane).unwrap();
-        s.sync_worktree().unwrap();
-    }
-
-    let slot = Arc::new(StoreSlot::resolving(
-        None,
-        lane.clone(),
-        Some(anchor.clone()),
-    ));
-    let repo = lane.display().to_string();
-
-    // MCP devmap_blast uses StoreGraph::from_stacked and sees delta_symptom.
-    let blast = call(
-        &slot,
-        "devmap_blast",
-        json!({"repo_path": repo, "since": c1}),
-    )
-    .await;
-    assert_eq!(blast["result"]["isError"], json!(false), "{blast}");
-    // Since #284 the committed, synced delta file attributes cleanly against
-    // the worktree HEAD blob, so delta_symptom (added by c3) is a seed of the
-    // range rather than only an impacted caller; either way the blast reaches it.
-    let blast_answer = structured(&blast);
-    assert!(
-        blast_answer["seeds"]
-            .to_string()
-            .contains("src/delta_caller.rs::delta_symptom")
-            || blast_answer["impacted"]
-                .to_string()
-                .contains("src/delta_caller.rs::delta_symptom"),
-        "stacked MCP devmap_blast must reach delta_symptom: {blast}"
-    );
-
-    // MCP devmap_suspects uses StoreGraph::from_stacked and blames c2 for delta_symptom.
-    let suspects = call(
-        &slot,
-        "devmap_suspects",
-        json!({"repo_path": repo, "symptom": "delta_symptom", "since": c1}),
-    )
-    .await;
-    assert_eq!(suspects["result"]["isError"], json!(false), "{suspects}");
-    assert!(
-        structured(&suspects)["suspects"].to_string().contains(&c2),
-        "stacked MCP devmap_suspects must blame c2 via delta edge: {suspects}"
-    );
-
-    // An unsynced worktree edit propagates walk_incomplete on stacked MCP blast/suspects.
-    std::fs::write(
-        lane.join("src/unsynced.rs"),
-        "pub fn unsynced() -> i32 { 0 }\n",
-    )
-    .unwrap();
-    let blast_unsynced = call(
-        &slot,
-        "devmap_blast",
-        json!({"repo_path": repo, "since": c1}),
-    )
-    .await;
-    assert_eq!(
-        blast_unsynced["result"]["isError"],
-        json!(false),
-        "{blast_unsynced}"
-    );
-    assert!(
-        structured(&blast_unsynced).get("walk_incomplete").is_some(),
-        "unsynced stacked MCP devmap_blast must propagate walk_incomplete: {blast_unsynced}"
-    );
-
-    // MCP devmap_routes and devmap_api_impact answered stacked worktrees with a
-    // fail-closed error when #282 landed; #284 then built the stacked route view
-    // (base merged with the lane's delta, scanned from the worktree root), so the
-    // pin now is that both answer, and are never misclassified as lane corruption.
-    // What they answer is pinned by
-    // mcp_stacked_lane_answers_blast_suspects_routes_and_api_impact_from_worktree.
-    for (tool, args) in [
-        ("devmap_routes", json!({"repo_path": repo})),
-        (
-            "devmap_api_impact",
-            json!({"repo_path": repo, "route": "/api/items"}),
-        ),
-    ] {
-        let resp = call(&slot, tool, args).await;
-        assert_ne!(
-            resp["result"]["isError"],
-            json!(true),
-            "{tool} must answer from the stacked worktree: {resp}"
-        );
-        let text = resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            !text.contains("corrupt") && !text.contains("damaged"),
-            "{tool} must not be misclassified as lane corruption: {text}"
-        );
-    }
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-#[tokio::test]
 async fn mcp_stacked_lane_answers_blast_suspects_routes_and_api_impact_from_worktree() {
     fn git(cwd: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
@@ -2283,6 +2099,191 @@ async fn mcp_stacked_lane_answers_blast_suspects_routes_and_api_impact_from_work
             .as_str()
             .is_some_and(|w| w.contains("unsynced_mcp.py")),
         "MCP routes over lagging lane must emit walk_incomplete: {lagging}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn stacked_worktree_mcp_blast_suspects_use_delta_and_routes_answer_from_lane() {
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+    let base = scratch("stacked-mcp-blast-routes");
+    let anchor = base.join("anchor");
+    let lane = base.join("lane");
+    std::fs::create_dir_all(anchor.join("src")).unwrap();
+
+    git(&anchor, &["init", "-q", "-b", "main"]);
+    let lib_v1 = "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n";
+    let routes_src = "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/api/items')\ndef list_items():\n    return []\n";
+    std::fs::write(anchor.join("src/lib.rs"), lib_v1).unwrap();
+    std::fs::write(anchor.join("src/routes.py"), routes_src).unwrap();
+    git(&anchor, &["add", "."]);
+    git(&anchor, &["commit", "-qm", "c1"]);
+    let c1 = git(&anchor, &["rev-parse", "HEAD"]);
+
+    let lib_v2 = "pub fn target_fn(x: i32) -> i32 {\n    x + 42\n}\n";
+    std::fs::write(anchor.join("src/lib.rs"), lib_v2).unwrap();
+    git(&anchor, &["add", "src/lib.rs"]);
+    git(&anchor, &["commit", "-qm", "c2"]);
+    let c2 = git(&anchor, &["rev-parse", "HEAD"]);
+
+    let anchor_db = devmap_extract::paths::store_path(&anchor);
+    std::fs::create_dir_all(anchor_db.parent().unwrap()).unwrap();
+    {
+        let store = devmap_store::Store::open(&anchor_db).unwrap();
+        store
+            .bind_repo_root(&anchor.canonicalize().unwrap())
+            .unwrap();
+        let exts = vec![
+            devmap_extract::extract_file("src/lib.rs", lib_v2),
+            devmap_extract::extract_file("src/routes.py", routes_src),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &c2,
+            )
+            .unwrap();
+    }
+
+    git(
+        &anchor,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane-mcp",
+            lane.to_str().unwrap(),
+        ],
+    );
+    devmap_query::stacked::provision_stacked_worktree(&anchor, &lane).unwrap();
+
+    // Add a new caller in the stacked worktree, commit it (advancing HEAD past c2), and sync delta.
+    std::fs::write(
+        lane.join("src/delta_caller.rs"),
+        "use crate::lib::target_fn;\npub fn delta_symptom() -> i32 {\n    target_fn(7)\n}\n",
+    )
+    .unwrap();
+    git(&lane, &["add", "src/delta_caller.rs"]);
+    git(&lane, &["commit", "-qm", "c3 lane caller"]);
+    {
+        let mut s = devmap_query::stacked::StackedStore::open(&lane).unwrap();
+        s.sync_worktree().unwrap();
+    }
+
+    let slot = Arc::new(StoreSlot::resolving(
+        None,
+        lane.clone(),
+        Some(anchor.clone()),
+    ));
+    let repo = lane.display().to_string();
+
+    // MCP devmap_blast uses StoreGraph::from_stacked and sees delta_symptom.
+    let blast = call(
+        &slot,
+        "devmap_blast",
+        json!({"repo_path": repo, "since": c1}),
+    )
+    .await;
+    assert_eq!(blast["result"]["isError"], json!(false), "{blast}");
+    // Since #284 the committed, synced delta file attributes cleanly against
+    // the worktree HEAD blob, so delta_symptom (added by c3) is a seed of the
+    // range rather than only an impacted caller; either way the blast reaches it.
+    let blast_answer = structured(&blast);
+    assert!(
+        blast_answer["seeds"]
+            .to_string()
+            .contains("src/delta_caller.rs::delta_symptom")
+            || blast_answer["impacted"]
+                .to_string()
+                .contains("src/delta_caller.rs::delta_symptom"),
+        "stacked MCP devmap_blast must reach delta_symptom: {blast}"
+    );
+
+    // MCP devmap_suspects uses StoreGraph::from_stacked and blames c2 for delta_symptom.
+    let suspects = call(
+        &slot,
+        "devmap_suspects",
+        json!({"repo_path": repo, "symptom": "delta_symptom", "since": c1}),
+    )
+    .await;
+    assert_eq!(suspects["result"]["isError"], json!(false), "{suspects}");
+    assert!(
+        structured(&suspects)["suspects"].to_string().contains(&c2),
+        "stacked MCP devmap_suspects must blame c2 via delta edge: {suspects}"
+    );
+
+    // An unsynced worktree edit propagates walk_incomplete on stacked MCP blast/suspects.
+    std::fs::write(
+        lane.join("src/unsynced.rs"),
+        "pub fn unsynced() -> i32 { 0 }\n",
+    )
+    .unwrap();
+    let blast_unsynced = call(
+        &slot,
+        "devmap_blast",
+        json!({"repo_path": repo, "since": c1}),
+    )
+    .await;
+    assert_eq!(
+        blast_unsynced["result"]["isError"],
+        json!(false),
+        "{blast_unsynced}"
+    );
+    assert!(
+        structured(&blast_unsynced).get("walk_incomplete").is_some(),
+        "unsynced stacked MCP devmap_blast must propagate walk_incomplete: {blast_unsynced}"
+    );
+
+    // MCP devmap_routes and devmap_api_impact answer from the stacked lane
+    // (base merged with the synced delta) now that stacked graph_core
+    // construction exists. The lane never touched src/routes.py, so its
+    // /api/items route is the lane's own route, not a donor leak.
+    let routes = call(&slot, "devmap_routes", json!({"repo_path": repo})).await;
+    assert_eq!(routes["result"]["isError"], json!(false), "{routes}");
+    assert!(
+        structured(&routes)["routes"]
+            .to_string()
+            .contains("/api/items"),
+        "stacked MCP devmap_routes must list the lane's /api/items route: {routes}"
+    );
+    let api_impact = call(
+        &slot,
+        "devmap_api_impact",
+        json!({"repo_path": repo, "route": "/api/items"}),
+    )
+    .await;
+    assert_eq!(
+        api_impact["result"]["isError"],
+        json!(false),
+        "{api_impact}"
+    );
+    assert_eq!(
+        structured(&api_impact)["found"],
+        json!(true),
+        "{api_impact}"
     );
 
     let _ = std::fs::remove_dir_all(&base);

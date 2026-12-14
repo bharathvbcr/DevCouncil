@@ -426,68 +426,8 @@ impl Store {
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        let (count_sql, page_sql, mut params) = if exact {
-            let bucket_size = crate::schema::LITERAL_VALUE_BUCKET_SIZE;
-            let cte = format!(
-                "WITH literal_buckets(bucket) AS (
-                    SELECT DISTINCT r.payload_id / {bucket_size}
-                      FROM file_rows r
-                      JOIN generations g
-                        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                 )"
-            );
-            // `CROSS JOIN` pins the bucket list as the outer loop: since v37
-            // made `payload_literals` a rowid table with a `(payload_id, ...)`
-            // unique index, the planner otherwise prefers scanning that index
-            // and filtering by bucket, which never touches the value index.
-            let count_sql = format!(
-                "{cte}
-                 SELECT COUNT(*)
-                   FROM literal_buckets b
-                  CROSS JOIN payload_literals l
-                     ON (l.payload_id / {bucket_size}) = b.bucket AND l.value = ?
-                   JOIN file_rows r ON r.payload_id = l.payload_id
-                   JOIN generations g
-                     ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)"
-            );
-            let page_sql = format!(
-                "{cte}
-                 SELECT p.path, l.line, l.span_start, l.value,
-                        COALESCE(n.qualified_name, ''), COALESCE(n.name, '')
-                   FROM literal_buckets b
-                  CROSS JOIN payload_literals l
-                     ON (l.payload_id / {bucket_size}) = b.bucket AND l.value = ?
-                   JOIN file_rows r ON r.payload_id = l.payload_id
-                   JOIN generations g
-                     ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                   JOIN paths p ON p.id = r.file_id
-                   LEFT JOIN payload_nodes n
-                     ON n.payload_id = l.payload_id AND n.ord_in_file = l.symbol_ord
-                  ORDER BY p.path, l.line, l.span_start
-                  LIMIT ?"
-            );
-            let params: Vec<Box<dyn ToSql>> = vec![
-                Box::new(i64::from(generation)),
-                Box::new(query.to_string()),
-                Box::new(i64::from(generation)),
-            ];
-            (count_sql, page_sql, params)
-        } else {
-            let (predicate, params) = literal_predicate(generation, query, false);
-            let count_sql = format!("SELECT COUNT(*) FROM {LITERAL_SITES} WHERE {predicate}");
-            let page_sql = format!(
-                "SELECT p.path, l.line, l.span_start, l.value,
-                        COALESCE(n.qualified_name, ''), COALESCE(n.name, '')
-                 FROM {LITERAL_SITES}
-                 JOIN paths p ON p.id = r.file_id
-                 LEFT JOIN payload_nodes n
-                   ON n.payload_id = l.payload_id AND n.ord_in_file = l.symbol_ord
-                 WHERE {predicate}
-                 ORDER BY p.path, l.line, l.span_start
-                 LIMIT ?"
-            );
-            (count_sql, page_sql, params)
-        };
+        let (predicate, mut params) = literal_predicate(generation, query, exact);
+        let count_sql = format!("SELECT COUNT(*) FROM {LITERAL_SITES} WHERE {predicate}");
         // These statements read the literal sites and never `nodes_fts`, so a
         // corrupt read here is not index damage and is not worded as such.
         let count: i64 =
@@ -496,6 +436,14 @@ impl Store {
             })?;
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
+        let page_sql = format!(
+            "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+             FROM {LITERAL_SITES}
+             JOIN paths p ON p.id = r.file_id
+             WHERE {predicate}
+             ORDER BY p.path, l.line, l.span_start
+             LIMIT ?"
+        );
         let limit = i64::try_from(page_cap.max(1)).unwrap_or(i64::MAX);
         params.push(Box::new(limit));
         let mut stmt = snapshot.prepare(&page_sql)?;
@@ -2418,7 +2366,13 @@ impl Store {
                 Some((d, _)) => d,
                 None => "",
             };
-            let prefix = format!("package:{dir}/%");
+            // The resolver names the repository root's package `package:./<pkg>`
+            // (`parent_dir` of a root file is `.`), never `package:/<pkg>`.
+            let prefix = if dir.is_empty() {
+                "package:./%".to_string()
+            } else {
+                format!("package:{dir}/%")
+            };
             let pkg_count: i64 = snapshot.query_row(
                 "SELECT COUNT(*)
                  FROM generation_edges e
@@ -2540,21 +2494,6 @@ impl Store {
                 unsigned += 1;
                 continue;
             };
-            let sketch = sketch_blob.and_then(|bytes| {
-                let expected = devmap_extract::model::BODY_SKETCH_LEN * 4;
-                if bytes.len() != expected {
-                    return None;
-                }
-                let mut arr = [0u32; devmap_extract::model::BODY_SKETCH_LEN];
-                let (chunks, remainder) = bytes.as_chunks::<4>();
-                if !remainder.is_empty() || chunks.len() != arr.len() {
-                    return None;
-                }
-                for (slot, chunk) in arr.iter_mut().zip(chunks) {
-                    *slot = u32::from_le_bytes(*chunk);
-                }
-                Some(arr)
-            });
             let (span_start, span_end) = checked_span(&path, &name, start, end)?;
             candidates.push(CloneCandidate {
                 file_path: path,
@@ -2567,10 +2506,80 @@ impl Store {
                 exact: exact as u64,
                 structural: structural as u64,
                 nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
-                sketch,
+                sketch: decode_sketch(sketch_blob),
+                is_block: false,
+                block_kind: None,
             });
         }
         Ok((candidates, unsigned))
+    }
+
+    /// Reads every compound sub-function AST block signature of the latest
+    /// generation from `payload_clone_blocks`. Available in read-only builds
+    /// without the `parse` feature.
+    pub fn latest_clone_block_candidates(&self) -> Result<Vec<CloneCandidate>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
+                    b.span_start, b.span_end, b.body_exact, b.body_structural,
+                    b.body_nodes, b.body_sketch
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_clone_blocks b ON b.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY r.row_id, b.ord_in_file",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<Vec<u8>>>(9)?,
+            ))
+        })?;
+
+        let mut candidates = Vec::new();
+        for row in rows {
+            let (
+                path,
+                owner_name,
+                owner_qn,
+                block_kind,
+                start,
+                end,
+                exact,
+                structural,
+                nodes,
+                sketch_blob,
+            ) = row?;
+            let (span_start, span_end) = checked_span(&path, &owner_name, start, end)?;
+            candidates.push(CloneCandidate {
+                file_path: path,
+                symbol_name: owner_name,
+                qualified_name: owner_qn,
+                span_start,
+                span_end,
+                kind: SymbolKind::Function,
+                exact: exact as u64,
+                structural: structural as u64,
+                nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
+                sketch: decode_sketch(sketch_blob),
+                is_block: true,
+                block_kind: Some(block_kind),
+            });
+        }
+        Ok(candidates)
     }
 
     /// Read symbol spans, `body_nodes`, symbol kinds, and export flags from
@@ -2801,6 +2810,117 @@ impl Store {
     /// Called only when a search came back empty, so a query that matched
     /// nothing pays two `EXISTS` probes — both primary-key range lookups on
     /// `WITHOUT ROWID` tables — and a query that matched pays nothing.
+    /// Read normalized architectural layers, subsystems, file membership, and
+    /// cross-subsystem edges for the latest generation without reading
+    /// `generations.analysis_json`.
+    pub fn latest_architecture(&self) -> Result<Option<crate::architecture::StoredArchitecture>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::architecture_in(&snapshot, gen)?))
+    }
+
+    /// Read normalized architectural rows for one generation.
+    pub(crate) fn architecture_in(
+        snapshot: &Connection,
+        gen: u32,
+    ) -> Result<crate::architecture::StoredArchitecture> {
+        use crate::architecture::{
+            StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem,
+            StoredSubsystemEdge,
+        };
+
+        let mut layer_stmt = snapshot.prepare(
+            "SELECT layer_name, rank, subsystem_count, file_count
+             FROM generation_layers
+             WHERE generation_id = ?1
+             ORDER BY rank, layer_name",
+        )?;
+        let layers: Vec<StoredLayer> = layer_stmt
+            .query_map(params![gen], |row| {
+                Ok(StoredLayer {
+                    layer_name: row.get(0)?,
+                    rank: row.get(1)?,
+                    subsystem_count: row.get(2)?,
+                    file_count: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut sub_stmt = snapshot.prepare(
+            "SELECT subsystem_id, name, layer_name, parent_id, depth, summary,
+                    cohesion_score, file_count, symbol_count, entry_points_json
+             FROM generation_subsystems
+             WHERE generation_id = ?1
+             ORDER BY subsystem_id",
+        )?;
+        let subsystems: Vec<StoredSubsystem> = sub_stmt
+            .query_map(params![gen], |row| {
+                let ep_json: String = row.get(9)?;
+                let entry_points: Vec<String> = serde_json::from_str(&ep_json).unwrap_or_default();
+                Ok(StoredSubsystem {
+                    subsystem_id: row.get(0)?,
+                    name: row.get(1)?,
+                    layer_name: row.get(2)?,
+                    parent_id: row.get(3)?,
+                    depth: row.get(4)?,
+                    summary: row.get(5)?,
+                    cohesion_score: row.get::<_, f64>(6)? as f32,
+                    file_count: row.get(7)?,
+                    symbol_count: row.get(8)?,
+                    entry_points,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut file_stmt = snapshot.prepare(
+            "SELECT p.path, gfs.subsystem_id, gfs.layer_name, gfs.is_entry_point
+             FROM generation_file_subsystems gfs
+             JOIN paths p ON p.id = gfs.file_id
+             WHERE gfs.generation_id = ?1
+             ORDER BY p.path",
+        )?;
+        let files: Vec<StoredFileSubsystem> = file_stmt
+            .query_map(params![gen], |row| {
+                Ok(StoredFileSubsystem {
+                    file_path: row.get(0)?,
+                    subsystem_id: row.get(1)?,
+                    layer_name: row.get(2)?,
+                    is_entry_point: row.get::<_, i64>(3)? != 0,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut edge_stmt = snapshot.prepare(
+            "SELECT source_subsystem, target_subsystem, edge_count, sample_edges_json
+             FROM generation_subsystem_edges
+             WHERE generation_id = ?1
+             ORDER BY edge_count DESC, source_subsystem, target_subsystem",
+        )?;
+        let edges: Vec<StoredSubsystemEdge> = edge_stmt
+            .query_map(params![gen], |row| {
+                let samples_json: String = row.get(3)?;
+                let sample_edges: Vec<String> =
+                    serde_json::from_str(&samples_json).unwrap_or_default();
+                Ok(StoredSubsystemEdge {
+                    source_subsystem: row.get(0)?,
+                    target_subsystem: row.get(1)?,
+                    edge_count: row.get(2)?,
+                    sample_edges,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        Ok(StoredArchitecture {
+            generation_id: gen,
+            layers,
+            subsystems,
+            files,
+            edges,
+        })
+    }
+
     fn require_searchable_index(conn: &Connection, gen: u32) -> Result<()> {
         let has_symbols: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM generation_nodes WHERE generation_id = ?1)",
@@ -3846,4 +3966,19 @@ fn append_dead_filter_clauses(
         sql.push_str(" AND ROUND(d.confidence * 1000) >= ?");
         params.push(Box::new(confidence_millis(f.min_confidence)));
     }
+}
+
+fn decode_sketch(
+    blob: Option<Vec<u8>>,
+) -> Option<[u32; devmap_extract::model::SHINGLE_SKETCH_LEN]> {
+    let bytes = blob?;
+    let expected = devmap_extract::model::SHINGLE_SKETCH_LEN * 4;
+    if bytes.len() != expected {
+        return None;
+    }
+    let mut out = [0u32; devmap_extract::model::SHINGLE_SKETCH_LEN];
+    for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *slot = u32::from_le_bytes(*chunk);
+    }
+    Some(out)
 }

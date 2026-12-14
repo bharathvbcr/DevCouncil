@@ -60,7 +60,7 @@ const (
 	RuleCommandEmpty          RuleID = "command.empty"
 	RuleCommandNoLease        RuleID = "command.no_lease"
 	RuleCommandNotAllowed     RuleID = "command.not_allowed"
-	RuleCommandBypassFlag     RuleID = "command.bypass_flag" // --no-gpg-sign only; --no-verify is allowed
+	RuleCommandBypassFlag     RuleID = "command.bypass_flag" // --no-verify, -n, --no-gpg-sign, core.hooksPath, git config writes, GIT_CONFIG_PARAMETERS, raw plumbing
 	RuleCommandForcePush      RuleID = "command.force_push"
 	RuleCommandRemotePush     RuleID = "command.remote_push"
 	RuleCommandProtectedReset RuleID = "command.protected_reset"
@@ -185,6 +185,14 @@ const (
 	// nothing a grant could be scoped to.
 	RulePathEngineUnavailable    RuleID = "path.engine_unavailable"
 	RuleCommandEngineUnavailable RuleID = "command.engine_unavailable"
+
+	// Capability rules govern non-shell external capabilities (MCP tools,
+	// MCP resources, Open Plugins) evaluated without shell command-chain
+	// parsing.
+	RuleCapabilityMalformed         RuleID = "capability.malformed"
+	RuleCapabilityNoLease           RuleID = "capability.no_lease"
+	RuleCapabilityNotAllowed        RuleID = "capability.not_allowed"
+	RuleCapabilityEngineUnavailable RuleID = "capability.engine_unavailable"
 )
 
 // severities is the authoritative classification. A rule absent from this map
@@ -208,27 +216,31 @@ var severities = map[RuleID]Severity{
 	// the whole system reasons about, and no scope decision authorises that.
 	// (--no-verify, which skips the repository's own hooks, is allowed by owner
 	// decision; see gitSafetyVariant.)
-	RuleCommandEmpty:               Hard,
-	RuleCommandBypassFlag:          Hard,
-	RuleCommandForcePush:           Hard,
-	RuleCommandRemotePush:          Soft,
-	RuleCommandProtectedReset:      Hard,
-	RuleCommandProtectedPush:       WarnSeverity,
-	RuleCommandNoLease:             Soft,
-	RuleCommandNotAllowed:          Soft,
-	RuleCommandSubstitution:        Hard,
-	RuleCommandHeredoc:             Hard,
-	RuleCommandReparse:             Hard,
-	RuleCommandTooLong:             Hard,
-	RuleCommandDirectoryChange:     Hard,
-	RuleSecretRead:                 Hard,
-	RuleCommandSecretRead:          Hard,
-	RuleCommandHarnessOnly:         Hard,
-	RuleCommandRemotePrMutation:    Hard,
-	RuleCommandGitReadArgument:     Hard,
-	RuleCommandOperandUnverifiable: Hard,
-	RulePathEngineUnavailable:      Hard,
-	RuleCommandEngineUnavailable:   Hard,
+	RuleCommandEmpty:                Hard,
+	RuleCommandBypassFlag:           Hard,
+	RuleCommandForcePush:            Hard,
+	RuleCommandRemotePush:           Soft,
+	RuleCommandProtectedReset:       Hard,
+	RuleCommandProtectedPush:        WarnSeverity,
+	RuleCommandNoLease:              Soft,
+	RuleCommandNotAllowed:           Soft,
+	RuleCommandSubstitution:         Hard,
+	RuleCommandHeredoc:              Hard,
+	RuleCommandReparse:              Hard,
+	RuleCommandTooLong:              Hard,
+	RuleCommandDirectoryChange:      Hard,
+	RuleSecretRead:                  Hard,
+	RuleCommandSecretRead:           Hard,
+	RuleCommandHarnessOnly:          Hard,
+	RuleCommandRemotePrMutation:     Hard,
+	RuleCommandGitReadArgument:      Hard,
+	RuleCommandOperandUnverifiable:  Hard,
+	RulePathEngineUnavailable:       Hard,
+	RuleCommandEngineUnavailable:    Hard,
+	RuleCapabilityMalformed:         Hard,
+	RuleCapabilityNoLease:           Soft,
+	RuleCapabilityNotAllowed:        Soft,
+	RuleCapabilityEngineUnavailable: Hard,
 }
 
 // Subject says what a rule's Target names: a path on disk, or a shell command.
@@ -254,6 +266,8 @@ const (
 	SubjectPath Subject = "path"
 	// SubjectCommand means Target is a shell command line.
 	SubjectCommand Subject = "command"
+	// SubjectCapability means Target is a structured external capability (MCP tool, resource, or Open Plugin).
+	SubjectCapability Subject = "capability"
 )
 
 // subjects classifies every rule that severities classifies. The two maps are
@@ -291,8 +305,12 @@ var subjects = map[RuleID]Subject{
 	RuleCommandHarnessOnly:      SubjectCommand,
 	RuleCommandRemotePrMutation: SubjectCommand,
 
-	RulePathEngineUnavailable:    SubjectPath,
-	RuleCommandEngineUnavailable: SubjectCommand,
+	RulePathEngineUnavailable:       SubjectPath,
+	RuleCommandEngineUnavailable:    SubjectCommand,
+	RuleCapabilityMalformed:         SubjectCapability,
+	RuleCapabilityNoLease:           SubjectCapability,
+	RuleCapabilityNotAllowed:        SubjectCapability,
+	RuleCapabilityEngineUnavailable: SubjectCapability,
 }
 
 // SubjectOf returns what a rule's Target names.
@@ -323,6 +341,9 @@ func RuleKnown(rule RuleID) bool {
 
 // IsCommandRule reports whether this rule decided about a shell command.
 func IsCommandRule(rule RuleID) bool { return SubjectOf(rule) == SubjectCommand }
+
+// IsCapabilityRule reports whether this rule decided about an external capability.
+func IsCapabilityRule(rule RuleID) bool { return SubjectOf(rule) == SubjectCapability }
 
 // unreadableRules refuse a command line because the ladder could not read it to
 // the end — not because of anything it read. They are hard for the reason given

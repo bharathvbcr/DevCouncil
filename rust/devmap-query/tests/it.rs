@@ -123,6 +123,8 @@ mod neighbors_adversarial;
 #[cfg(feature = "parse")]
 mod neighbors_composition;
 #[cfg(feature = "parse")]
+mod package_anchored_subsystems;
+#[cfg(feature = "parse")]
 mod paired_reads_are_one_generation;
 #[cfg(feature = "parse")]
 mod persisted_engine_answers;
@@ -176,6 +178,8 @@ mod stateful_stacked_store;
 mod stored_edge_resolution_is_read_not_guessed;
 #[cfg(feature = "parse")]
 mod stored_edges_keep_the_confidence_their_evidence_earned;
+#[cfg(feature = "parse")]
+mod subsystem_boundary_surfaces;
 mod subsystem_handoff_paths_are_computed;
 #[cfg(feature = "parse")]
 mod subsystem_neighbours_are_computed;

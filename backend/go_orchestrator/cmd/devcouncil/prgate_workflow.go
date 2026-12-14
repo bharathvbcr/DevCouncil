@@ -53,6 +53,10 @@ type prGateEvalOptions struct {
 	GraphEnrich          bool
 	BlastDetail          string
 	GraphBudget          int
+	// StrictUnattributed and FullSuiteVerifiedSHA select main's #335 tiered
+	// blast policy (strict outside_every_symbol, trusted full-suite fallback).
+	StrictUnattributed   bool
+	FullSuiteVerifiedSHA string
 	// LLMReview is the opt-in Stage 2 multi-persona review, run after the
 	// deterministic report is emitted.
 	LLMReview prGateLLMReviewOptions
@@ -86,6 +90,9 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		return rep, rep.ExitCode
 	}
 
+	// Resolve optional dcredact egress scrubber outside repository.
+	// If --dcredact (or DCREDACT_BIN) is explicitly passed and missing, inside
+	// the repo, or fails during scrubbing, fail closed with ExitError.
 	scrubber, dcredactErr := resolvePRGateDCRedact(opts.Root, opts.DCRedactFlag)
 	if dcredactErr != nil {
 		console.Errorf("pr-gate: %v\n", dcredactErr)
@@ -166,8 +173,11 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		state, rangeGitErr = verify.CollectRangeState(ctx, opts.Root, diffBaseSHA, headSHA)
 	}
 
+	// Resolve dcverify strictly outside the repository under analysis.
 	rigorClient, dcverifyErr := resolvePRGateDCVerify(opts.Root, opts.DCVerifyFlag)
 	if dcverifyErr != nil {
+		// Pass nil client so verify.RunRange records dcverify_missing / error
+		// (fail closed, no AllowNoRigor).
 		rigorClient = nil
 	}
 
@@ -185,54 +195,69 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast + diff-check on diffBase..headSHA,
-	// plus advisory multi-query structural diagnostics scoped to changed files,
-	// then optional bounded graph enrichment over a single warm devmap session.
+	// Run DevMap build (if requested) + blast + breaking-check + diff-check +
+	// diagnostics on diffBase..headSHA, plus advisory multi-query structural
+	// diagnostics scoped to changed files, then optional bounded graph
+	// enrichment over a single warm devmap session.
 	// The per-file preview and API shape-check breaking-change pass runs
 	// whenever blast succeeded, alongside the range diff-check. Both can report
 	// the same breaking_symbol_removed / breaking_signature_changed /
 	// api_shape_mismatch break; prgate.Evaluate reports such a break once (the
 	// diff-check finding wins) and keeps any break only one producer saw.
-	var blast *devmap.Blast
-	var blastErr error
-	var diffCheck *devmap.DiffCheck
-	var diffCheckErr error
-	var structuralGaps []verify.Gap
-	var structuralReport *verify.StructuralReport
-	var accessSummary *prgate.AccessProvenanceSummary
-	var enrichment *prgate.GraphEnrichment
-	var previews []prgate.PreviewCheckResult
-	var shapeCheck *devmap.ShapeCheckReport
-	var shapeCheckErr error
+	var (
+		blast            *devmap.Blast
+		blastErr         error
+		diffCheck        *devmap.DiffCheck
+		diffCheckErr     error
+		previews         []prgate.PreviewCheckResult
+		shapeCheck       *devmap.ShapeCheckReport
+		shapeCheckErr    error
+		breaking         *devmap.BreakingCheckReport
+		breakingErr      error
+		structuralGaps   []verify.Gap
+		structuralReport *verify.StructuralReport
+		diag             *devmap.Diagnostics
+		diagErr          error
+		accessSummary    *prgate.AccessProvenanceSummary
+		enrichment       *prgate.GraphEnrichment
+	)
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
 		diffCheckErr = rangeGitErr
+		diagErr = rangeGitErr
 	} else {
 		dmBin, dmErr := resolvePRGateDevmap(opts.Root, opts.DevmapFlag)
 		if dmErr != nil {
 			blastErr = dmErr
 			diffCheckErr = dmErr
+			diagErr = dmErr
 		} else {
+			gateCtx, gateCancel := context.WithTimeout(ctx, opts.Timeout)
+			defer gateCancel()
+
 			dm := devmap.NewWarm(dmBin, opts.Root)
 			dm.EnableWarmMCPContext(ctx)
 			defer func() { _ = dm.Close() }()
 			dm.Timeout = opts.Timeout
 			dm.Budget = opts.GraphBudget
 			if opts.BuildIndex {
-				if _, buildErr := dm.Build(ctx, opts.Timeout); buildErr != nil {
+				if _, buildErr := dm.Build(gateCtx, opts.Timeout); buildErr != nil {
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
 					diffCheckErr = blastErr
+					diagErr = blastErr
 				}
 			}
 			if blastErr == nil {
-				blast, blastErr = dm.Blast(ctx, diffBaseSHA)
-				diffCheck, diffCheckErr = dm.DiffCheck(ctx, diffBaseSHA)
+				blast, blastErr = dm.Blast(gateCtx, diffBaseSHA)
+				diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, diffBaseSHA)
+				breaking, breakingErr = dm.BreakingCheck(gateCtx, diffBaseSHA, headSHA)
+				diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
+					Paths: state.Changed,
+				})
 			}
 			if blastErr == nil {
-				gateCtx, gateCancel := context.WithTimeout(ctx, opts.Timeout)
 				previews = runPRGatePreviews(gateCtx, git, dm, diffBaseSHA, rangeRes.ChangedFiles, blast)
 				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
-				gateCancel()
 			}
 			if blastErr == nil && len(rangeRes.ChangedFiles) > 0 {
 				gaps, srep := verify.EvaluateStructural(ctx, dm, "", rangeRes.ChangedFiles, verify.StructuralOptions{
@@ -303,6 +328,10 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		AttestationErr:       attestationErr,
 		DiffCheck:            diffCheck,
 		DiffCheckErr:         diffCheckErr,
+		Diagnostics:          diag,
+		DiagnosticsErr:       diagErr,
+		Breaking:             breaking,
+		BreakingErr:          breakingErr,
 		RepoMap:              repoMap,
 		StructuralGaps:       structuralGaps,
 		Structural:           structuralReport,
@@ -310,6 +339,8 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		AllowIncompleteBlast: opts.AllowIncompleteBlast,
 		BlastDetail:          opts.BlastDetail,
 		Enrichment:           enrichment,
+		StrictUnattributed:   opts.StrictUnattributed,
+		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
@@ -630,6 +661,9 @@ func runPRGateAction(args []string) int {
 		// (attestation_missing) when the blast names affected tests.
 		TestAttestationPath: testAttestFlag,
 		Timeout:             timeout,
+		// Same default as `pr-gate --access-provenance`: the advisory
+		// adapter never changes the exit code.
+		AccessProvenance: true,
 	})
 
 	outcome := rep.Outcome

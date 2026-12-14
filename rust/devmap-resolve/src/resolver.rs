@@ -541,8 +541,8 @@ pub struct Resolver {
     /// Keys claimed by more than one type, in either map. Never resolved:
     /// abstaining is correct, answering with the winner of a race is not.
     poisoned_receiver_keys: TrackedSet<String>,
-    type_methods: TrackedMap<(LangFamily, String, String), Vec<(String, String)>>,
-    type_fields: TrackedMap<(LangFamily, String, String), Vec<(String, String)>>,
+    type_methods: TypeMemberIndex,
+    type_fields: TypeMemberIndex,
     /// `(family, type name)` -> the type names it declares as supertypes.
     ///
     /// X42. Built from the `Heritage` / `HeritageInterface` references the
@@ -929,7 +929,7 @@ pub struct Resolver {
     /// Checked-in protocol and schema contract artifacts collected by
     /// `devmap-extract` (`ProjectManifests::contracts`), materialized as
     /// synthetic `contract:<repo-relative-path>` boundary nodes.
-    contracts: Vec<devmap_extract::ContractArtifact>,
+    contracts: TrackedVec<devmap_extract::ContractArtifact>,
     /// module name → every indexed file that constitutes it.
     swift_module_files: TrackedMap<String, BTreeSet<String>>,
     /// `(module, bare name)` → the **file-level** declarations of that name.
@@ -1246,8 +1246,8 @@ impl Resolver {
             jvm_members: Default::default(),
             field_initializers: TrackedMap::new(TableId::FieldInitializers),
             gradle_module_dirs: TrackedVec::new(TableId::GradleModuleDirs),
-            contracts: Vec::new(),
             composer_manifests: TrackedVec::new(TableId::ComposerManifests),
+            contracts: TrackedVec::new(TableId::Contracts),
             swift_module_files: TrackedMap::new(TableId::SwiftModuleFiles),
             swift_module_symbols: TrackedMap::new(TableId::SwiftModuleSymbols),
             scope_locals: TrackedSet::new(TableId::ScopeLocals),
@@ -1401,6 +1401,7 @@ impl Resolver {
         self.field_initializers.write_fingerprints(&mut out);
         self.gradle_module_dirs.write_debug_fingerprint(&mut out);
         self.composer_manifests.write_debug_fingerprint(&mut out);
+        self.contracts.write_debug_fingerprint(&mut out);
         self.swift_module_files.write_fingerprints(&mut out);
         self.swift_module_symbols.write_fingerprints(&mut out);
         self.scope_locals.write_fingerprints(&mut out);

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,14 +91,28 @@ type activeJob struct {
 }
 
 type prGateJob struct {
-	deliveryID string
-	event      PullRequestEvent
-	owner      string
-	repoName   string
-	prKey      PRKey
-	seq        uint64
-	ctx        context.Context
-	entry      *activeJob
+	deliveryID   string
+	eventType    string // "pull_request" | "merge_group"
+	action       string // pull_request action; empty for merge_group
+	baseRef      string
+	baseSHA      string
+	headSHA      string
+	beforeSHA    string // pull_request synchronize "before"; empty otherwise
+	pullNumber   int
+	repository   RepositoryBody
+	installation InstallationRef
+	owner        string
+	repoName     string
+	// headRef and crossRepository describe the pull request head branch for
+	// auto-fix intents; both are zero for merge_group jobs.
+	headRef         string
+	crossRepository bool
+	// prKey, seq, ctx and entry track supersession of in-flight jobs for the
+	// same pull request; prKey is invalid (PullNumber 0) for merge_group jobs.
+	prKey PRKey
+	seq   uint64
+	ctx   context.Context
+	entry *activeJob
 }
 
 func (j prGateJob) isSuperseded() bool {
@@ -279,46 +294,92 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "pong"})
 		return
 	}
-	if eventType != "pull_request" {
+
+	var (
+		baseRef         string
+		baseSHA         string
+		headSHA         string
+		pullNumber      int
+		headRef         string
+		crossRepository bool
+		repository      RepositoryBody
+		installation    InstallationRef
+		action          string
+		beforeSHA       string
+		afterSHA        string
+	)
+
+	switch eventType {
+	case "pull_request":
+		var ev PullRequestEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		switch ev.Action {
+		case "opened", "synchronize", "reopened":
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		baseRef = normalizeBranchRef(ev.PullRequest.Base.Ref)
+		baseSHA = ev.PullRequest.Base.SHA
+		headSHA = ev.PullRequest.Head.SHA
+		pullNumber = ev.PullRequest.Number
+		if pullNumber == 0 {
+			pullNumber = ev.Number
+		}
+		headRef = strings.TrimSpace(ev.PullRequest.Head.Ref)
+		crossRepository = ev.IsCrossRepository()
+		repository = ev.Repository
+		installation = ev.Installation
+		action = ev.Action
+		beforeSHA = ev.Before
+		afterSHA = ev.After
+
+	case "merge_group":
+		var ev MergeGroupEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		if ev.Action != "checks_requested" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		baseRef = normalizeBranchRef(ev.MergeGroup.BaseRef)
+		baseSHA = ev.MergeGroup.BaseSHA
+		headSHA = ev.MergeGroup.HeadSHA
+		repository = ev.Repository
+		installation = ev.Installation
+
+	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
 		return
 	}
 
-	var ev PullRequestEvent
-	if err := json.Unmarshal(body, &ev); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
-		return
-	}
-
-	switch ev.Action {
-	case "opened", "synchronize", "reopened":
-	default:
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
-		return
-	}
-
-	owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
+	owner, repoName, ok := splitOwnerRepo(repository.FullName)
 	if !ok {
-		owner = strings.TrimSpace(ev.Repository.Owner.Login)
-		repoName = strings.TrimSpace(ev.Repository.Name)
+		owner = strings.TrimSpace(repository.Owner.Login)
+		repoName = strings.TrimSpace(repository.Name)
 	}
 	if owner == "" || repoName == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
 		return
 	}
-	if ev.Installation.ID <= 0 {
+	if installation.ID <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
 		return
 	}
-	if !gitrev.IsSHA40(ev.PullRequest.Base.SHA) || !gitrev.IsSHA40(ev.PullRequest.Head.SHA) {
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
 		return
 	}
-	if ev.Before != "" && !gitrev.IsSHA40(ev.Before) {
+	if beforeSHA != "" && !gitrev.IsSHA40(beforeSHA) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
 		return
 	}
-	if ev.After != "" && !gitrev.IsSHA40(ev.After) {
+	if afterSHA != "" && !gitrev.IsSHA40(afterSHA) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
 		return
 	}
@@ -340,7 +401,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Per-installation + repository rate limiting (C5). On rejection, clear
 	// deliveryID so a later redelivery is not permanently dropped (C4).
-	rateKey := fmt.Sprintf("%d:%s/%s", ev.Installation.ID, owner, repoName)
+	rateKey := fmt.Sprintf("%d:%s/%s", installation.ID, owner, repoName)
 	if !s.limiter.Allow(rateKey) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "60")
@@ -349,16 +410,25 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
-	prNum := prNumber(ev)
 	if !s.enqueue(prGateJob{
-		deliveryID: deliveryID,
-		event:      ev,
-		owner:      owner,
-		repoName:   repoName,
+		deliveryID:      deliveryID,
+		eventType:       eventType,
+		action:          action,
+		baseRef:         baseRef,
+		baseSHA:         baseSHA,
+		headSHA:         headSHA,
+		beforeSHA:       beforeSHA,
+		pullNumber:      pullNumber,
+		repository:      repository,
+		installation:    installation,
+		owner:           owner,
+		repoName:        repoName,
+		headRef:         headRef,
+		crossRepository: crossRepository,
 		prKey: PRKey{
 			Owner:      owner,
 			Repo:       repoName,
-			PullNumber: prNum,
+			PullNumber: pullNumber,
 		},
 	}) {
 		s.deliveries.Remove(deliveryID)
@@ -371,13 +441,6 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		"status":      "accepted",
 		"delivery_id": deliveryID,
 	})
-}
-
-func prNumber(ev PullRequestEvent) int {
-	if ev.PullRequest.Number > 0 {
-		return ev.PullRequest.Number
-	}
-	return ev.Number
 }
 
 func (s *Server) enqueue(job prGateJob) bool {
@@ -393,8 +456,8 @@ func (s *Server) enqueue(job prGateJob) bool {
 	jobCtx, jobCancel := context.WithCancel(s.baseCtx)
 	entry := &activeJob{
 		seq:       seq,
-		headSHA:   job.event.PullRequest.Head.SHA,
-		beforeSHA: job.event.Before,
+		headSHA:   job.headSHA,
+		beforeSHA: job.beforeSHA,
 		cancel:    jobCancel,
 	}
 	job.seq = seq
@@ -402,7 +465,7 @@ func (s *Server) enqueue(job prGateJob) bool {
 	job.entry = entry
 	// A late synchronize delivery for a head an active job already replaced
 	// must not cancel the newer head's job; it is discarded instead.
-	stale := job.prKey.valid() && job.event.Action == "synchronize" && staleSynchronize(s.activeJobs[job.prKey], entry)
+	stale := job.prKey.valid() && job.action == "synchronize" && staleSynchronize(s.activeJobs[job.prKey], entry)
 	if stale {
 		entry.superseded.Store(true)
 	}
@@ -413,7 +476,7 @@ func (s *Server) enqueue(job prGateJob) bool {
 		// A stale job is dropped before it runs; it neither cancels nor
 		// joins the active jobs.
 		if job.prKey.valid() && !stale {
-			if job.event.Action == "synchronize" {
+			if job.action == "synchronize" {
 				for _, prev := range s.activeJobs[job.prKey] {
 					prev.superseded.Store(true)
 					prev.cancel()
@@ -494,8 +557,7 @@ func (s *Server) processJob(job prGateJob) {
 	ctx, cancel := context.WithTimeout(parentCtx, s.jobTimeout)
 	defer cancel()
 
-	ev := job.event
-	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
+	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, job.installation.ID, job.repoName)
 	if err != nil {
 		if job.isSuperseded() {
 			return
@@ -513,7 +575,7 @@ func (s *Server) processJob(job prGateJob) {
 	var checkRunID int64
 	if initialResp, initErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, CheckRunRequest{
 		Name:    CheckRunName,
-		HeadSHA: ev.PullRequest.Head.SHA,
+		HeadSHA: job.headSHA,
 		Status:  "in_progress",
 		Output: CheckRunOutput{
 			Title:   "DevCouncil PR Gate: running verification",
@@ -527,7 +589,7 @@ func (s *Server) processJob(job prGateJob) {
 		return
 	}
 
-	publishFinal := func(req CheckRunRequest) (int64, error) {
+	publishPRGateFinal := func(req CheckRunRequest) (int64, error) {
 		var resp *CheckRunResponse
 		var postErr error
 		if checkRunID > 0 {
@@ -547,18 +609,26 @@ func (s *Server) processJob(job prGateJob) {
 		return finalID, nil
 	}
 
-	// Stage 1: Unlimited deterministic static checks (public repos always run
-	// free; private repos require server-side entitlement from gitpulse-relay).
+	publishAuxiliaryCheckRun := func(req CheckRunRequest) {
+		if _, postErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req); postErr != nil {
+			s.deliveries.Remove(job.deliveryID)
+		}
+	}
+
+	// Stage 1: Unlimited deterministic static checks. Entitlement gate:
+	//   - Public repositories ALWAYS run free and never consult the relay.
+	//   - Private / internal repositories require server-side HMAC-authenticated
+	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
 	var ent EntitlementResult
-	if !ev.Repository.IsPublic() {
+	if !job.repository.IsPublic() {
 		var deniedCheck *CheckRunRequest
-		ent, deniedCheck = s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName)
+		ent, deniedCheck = s.checkPrivateEntitlement(ctx, job)
 		if deniedCheck != nil {
 			if job.isSuperseded() {
 				s.cancelSupersededCheckRun(installToken, job, checkRunID)
 				return
 			}
-			if _, err := publishFinal(*deniedCheck); err != nil && job.isSuperseded() {
+			if _, err := publishPRGateFinal(*deniedCheck); err != nil && job.isSuperseded() {
 				s.cancelSupersededCheckRun(installToken, job, checkRunID)
 			}
 			return
@@ -579,32 +649,51 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
-	report, checkReq, ok, nonDegraded := s.runStage1StaticChecks(ctx, installToken, job, lastReviewedSHA, lastMergeBaseSHA)
+	// Discover bounded open sibling PRs on the same base branch before running
+	// the ephemeral checkout so CLIRunner can fetch overlapping sibling SHAs
+	// before purging installation credentials.
+	siblings, inspectedCount, dedupDegraded := s.discoverSiblingPRs(ctx, installToken, job)
+
+	stage1 := s.runStage1StaticChecks(ctx, installToken, job, stage1Inputs{
+		lastReviewedSHA:   lastReviewedSHA,
+		lastMergeBaseSHA:  lastMergeBaseSHA,
+		siblings:          siblings,
+		inspectedSiblings: inspectedCount,
+		dedupDegraded:     dedupDegraded,
+	})
 	if job.isSuperseded() {
 		// Superseded commit: exit cleanly without publishing a degraded
 		// failure Check Run or advancing PRStateStore.
 		s.cancelSupersededCheckRun(installToken, job, checkRunID)
 		return
 	}
+	report := stage1.report
+	prGateReq := stage1.prGate
 	var runReport *prgate.Report
-	if ok {
+	if stage1.ok {
 		reportCopy := report
 		runReport = &reportCopy
 	}
 
+	// Structured auto-fix intent for failing pull_request Check Runs. Merge-group
+	// runs have no pull request branch to fix, so they never emit an intent.
 	var intent *AutoFixIntent
-	if checkReq.Conclusion == "failure" {
-		built := BuildAutoFixIntent(job, checkReq, runReport, time.Now())
-		checkReq.Output.Summary = AppendAutoFixIntentSummary(checkReq.Output.Summary, built)
+	if job.eventType == "pull_request" && prGateReq.Conclusion == "failure" {
+		built := BuildAutoFixIntent(job, prGateReq, runReport, time.Now())
+		prGateReq.Output.Summary = AppendAutoFixIntentSummary(prGateReq.Output.Summary, built)
 		intent = &built
 	}
 
-	finalCheckRunID, postErr := publishFinal(checkReq)
+	finalCheckRunID, postErr := publishPRGateFinal(prGateReq)
 	if postErr != nil && job.isSuperseded() {
 		// Superseded while the verdict was in flight: that update failed on
 		// the cancelled job context, so the run would stay in_progress.
 		s.cancelSupersededCheckRun(installToken, job, checkRunID)
 		return
+	}
+	if !job.isSuperseded() {
+		publishAuxiliaryCheckRun(stage1.verify)
+		publishAuxiliaryCheckRun(stage1.dedup)
 	}
 
 	if intent != nil && s.cfg.Notifier != nil {
@@ -617,34 +706,35 @@ func (s *Server) processJob(job prGateJob) {
 	// Advance the incremental baseline only on an accepted (success) verdict.
 	// A blocking but non-degraded failure must stay inside the next run's
 	// range, or its unresolved findings would drop out of enforcement.
-	if postErr == nil && nonDegraded && checkReq.Conclusion == "success" && !job.isSuperseded() && s.stateStore != nil && job.prKey.valid() {
+	if postErr == nil && stage1.nonDegraded && prGateReq.Conclusion == "success" && !job.isSuperseded() && s.stateStore != nil && job.prKey.valid() {
 		mergeBase := report.MergeBaseSHA
 		if !gitrev.IsSHA40(mergeBase) {
 			mergeBase = ""
 		}
 		_ = s.stateStore.Put(ctx, job.prKey, PRState{
-			LastReviewedSHA:  ev.PullRequest.Head.SHA,
+			LastReviewedSHA:  job.headSHA,
 			LastMergeBaseSHA: mergeBase,
 			LastCheckRunID:   finalCheckRunID,
 			UpdatedAt:        time.Now().UTC(),
 		})
 	}
-	if !ok || job.isSuperseded() {
+	if !stage1.ok || job.isSuperseded() {
 		return
 	}
 
 	// Stage 2: Metered multi-persona LLM review (and optional opt-in auto-fix).
-	// Base repositories never invoke any LLM provider.
-	if s.cfg.Reviewer == nil {
+	// Base repositories never invoke any LLM provider, and merge_group runs
+	// have no pull request to review.
+	if s.cfg.Reviewer == nil || job.eventType != "pull_request" || job.pullNumber <= 0 {
 		return
 	}
-	if ev.Repository.IsPublic() && s.cfg.Entitlements != nil {
-		ent, _ = s.checkEntitlementRaw(ctx, ev, job.owner, job.repoName)
+	if job.repository.IsPublic() && s.cfg.Entitlements != nil {
+		ent, _ = s.checkEntitlementRaw(ctx, job)
 	}
 	if !ent.Allowed || !ent.MeteredReviewAllowed {
 		return
 	}
-	s.runStage2MeteredReview(ctx, installToken, job, ent, report)
+	s.runStage2MeteredReview(ctx, job, ent, report)
 }
 
 // cancelSupersededCheckRun completes the in_progress Check Run of a job that a
@@ -660,7 +750,7 @@ func (s *Server) cancelSupersededCheckRun(installToken string, job prGateJob, ch
 	defer cancel()
 	_, _ = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, CheckRunRequest{
 		Name:       CheckRunName,
-		HeadSHA:    job.event.PullRequest.Head.SHA,
+		HeadSHA:    job.headSHA,
 		Status:     "completed",
 		Conclusion: "cancelled",
 		Output: CheckRunOutput{
@@ -670,59 +760,129 @@ func (s *Server) cancelSupersededCheckRun(installToken string, job prGateJob, ch
 	})
 }
 
-// runStage1StaticChecks runs the deterministic PR Gate. ok reports that the
-// runner produced a report; nonDegraded reports that the resulting Check Run is
-// a real verdict, which is the condition for advancing PRStateStore.
-func (s *Server) runStage1StaticChecks(ctx context.Context, installToken string, job prGateJob, lastReviewedSHA, lastMergeBaseSHA string) (report prgate.Report, checkReq CheckRunRequest, ok bool, nonDegraded bool) {
-	ev := job.event
+// stage1Inputs carries the incremental-review baseline and the discovered
+// sibling PRs into runStage1StaticChecks.
+type stage1Inputs struct {
+	lastReviewedSHA   string
+	lastMergeBaseSHA  string
+	siblings          []SiblingPR
+	inspectedSiblings int
+	dedupDegraded     []string
+}
+
+// stage1Result is the outcome of the deterministic Stage 1 suite. ok reports
+// that the runner produced a pr-gate report; nonDegraded reports that the
+// pr-gate Check Run is a real verdict, which is the condition for advancing
+// PRStateStore. verify and dedup are the auxiliary Check Runs.
+type stage1Result struct {
+	report      prgate.Report
+	ok          bool
+	nonDegraded bool
+	prGate      CheckRunRequest
+	verify      CheckRunRequest
+	dedup       CheckRunRequest
+}
+
+// runStage1StaticChecks runs the deterministic PR Gate suite (pr-gate,
+// verify, and pr-dedup).
+func (s *Server) runStage1StaticChecks(ctx context.Context, installToken string, job prGateJob, in stage1Inputs) stage1Result {
+	var res stage1Result
 	if s.cfg.Runner == nil {
-		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured"), false, false
+		res.prGate = buildDegradedCheckRun(job.headSHA, "DevCouncil PR Gate runner is not configured")
+		res.verify = buildDegradedVerifyCheckRun(job.headSHA, "DevCouncil Manvi verification runner is not configured")
+		res.dedup = buildDegradedDedupCheckRun(job.headSHA, "DevCouncil PR Dedup runner is not configured")
+		return res
 	}
-	prNum := prNumber(ev)
-	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	cloneURL := strings.TrimSpace(job.repository.CloneURL)
 	if cloneURL == "" {
 		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 	}
-	report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-		Owner:            job.owner,
-		Repo:             job.repoName,
-		CloneURL:         cloneURL,
-		InstallToken:     installToken,
-		BaseSHA:          ev.PullRequest.Base.SHA,
-		HeadSHA:          ev.PullRequest.Head.SHA,
-		LastReviewedSHA:  lastReviewedSHA,
-		LastMergeBaseSHA: lastMergeBaseSHA,
-		BeforeSHA:        ev.Before,
-		PullNumber:       prNum,
-		Private:          !ev.Repository.IsPublic(),
-	})
-	if runErr != nil {
-		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed"), false, false
+	runReq := RunRequest{
+		Owner:             job.owner,
+		Repo:              job.repoName,
+		CloneURL:          cloneURL,
+		InstallToken:      installToken,
+		BaseRef:           job.baseRef,
+		BaseSHA:           job.baseSHA,
+		HeadSHA:           job.headSHA,
+		LastReviewedSHA:   in.lastReviewedSHA,
+		LastMergeBaseSHA:  in.lastMergeBaseSHA,
+		BeforeSHA:         job.beforeSHA,
+		PullNumber:        job.pullNumber,
+		EventType:         job.eventType,
+		Private:           !job.repository.IsPublic(),
+		Siblings:          in.siblings,
+		InspectedSiblings: in.inspectedSiblings,
+		DedupDegraded:     in.dedupDegraded,
 	}
-	checkReq, nonDegraded = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
-	return report, checkReq, true, nonDegraded
+
+	if suiteRunner, isSuite := s.cfg.Runner.(SuiteRunner); isSuite {
+		suite, runErr := suiteRunner.RunSuite(ctx, runReq)
+		if runErr != nil {
+			res.prGate = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+			res.verify = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
+			res.dedup = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+			return res
+		}
+		if suite.PRGateErr != nil {
+			res.prGate = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+		} else {
+			res.report = suite.PRGate
+			res.ok = true
+			res.prGate, res.nonDegraded = s.buildReportCheckRun(ctx, job.headSHA, suite.PRGate)
+		}
+		res.verify = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
+		res.dedup = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+		return res
+	}
+
+	report, runErr := s.cfg.Runner.Run(ctx, runReq)
+	if runErr != nil {
+		res.prGate = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+		res.verify = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
+	} else {
+		res.report = report
+		res.ok = true
+		res.prGate, res.nonDegraded = s.buildReportCheckRun(ctx, job.headSHA, report)
+		res.verify = s.buildVerifyCheckRun(ctx, job.headSHA, deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report))
+	}
+	// Fallback API-level dedup report when legacy Runner is injected.
+	fallbackDedup := DedupReport{
+		BaseRef:           job.baseRef,
+		BaseSHA:           job.baseSHA,
+		HeadSHA:           job.headSHA,
+		InspectedSiblings: in.inspectedSiblings,
+		Degraded:          in.dedupDegraded,
+	}
+	for _, sib := range in.siblings {
+		if len(sib.OverlappingPaths) > 0 {
+			fallbackDedup.Overlaps = append(fallbackDedup.Overlaps, SiblingOverlap{
+				Number:           sib.Number,
+				HeadSHA:          sib.HeadSHA,
+				OverlappingPaths: sib.OverlappingPaths,
+			})
+		}
+	}
+	res.dedup = s.buildDedupCheckRun(ctx, job.headSHA, fallbackDedup)
+	return res
 }
 
-func (s *Server) runStage2MeteredReview(ctx context.Context, installToken string, job prGateJob, ent EntitlementResult, staticReport prgate.Report) {
-	ev := job.event
-	prNum := ev.PullRequest.Number
-	if prNum == 0 {
-		prNum = ev.Number
-	}
+func (s *Server) runStage2MeteredReview(ctx context.Context, job prGateJob, ent EntitlementResult, staticReport prgate.Report) {
+	prNum := job.pullNumber
 	prKey := fmt.Sprintf("%s/%s#%d", job.owner, job.repoName, prNum)
 
 	s.lastHeadMu.Lock()
 	prevHeadSHA := s.lastHeadSHAs[prKey]
 	s.lastHeadMu.Unlock()
 
-	isFork := ev.PullRequest.IsFork(ev.Repository)
+	isFork := job.crossRepository
 	out, err := s.cfg.Reviewer.Review(ctx, Stage2ReviewRequest{
 		Owner:           job.owner,
 		Repo:            job.repoName,
 		PullNumber:      prNum,
-		BaseSHA:         ev.PullRequest.Base.SHA,
-		HeadSHA:         ev.PullRequest.Head.SHA,
-		HeadRef:         ev.PullRequest.Head.Ref,
+		BaseSHA:         job.baseSHA,
+		HeadSHA:         job.headSHA,
+		HeadRef:         job.headRef,
 		PreviousHeadSHA: prevHeadSHA,
 		IsFork:          isFork,
 		BudgetNanoUSD:   ent.ReviewBudgetNanoUSD,
@@ -734,7 +894,7 @@ func (s *Server) runStage2MeteredReview(ctx context.Context, installToken string
 	}
 
 	s.lastHeadMu.Lock()
-	s.lastHeadSHAs[prKey] = ev.PullRequest.Head.SHA
+	s.lastHeadSHAs[prKey] = job.headSHA
 	s.lastHeadMu.Unlock()
 
 	// Publish scrubbed inline PR review comments (Event is forced to "COMMENT";
@@ -762,12 +922,18 @@ func (s *Server) runStage2MeteredReview(ctx context.Context, installToken string
 				Body: body,
 			})
 		}
-		_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, prNum, PullRequestReviewRequest{
-			CommitID: ev.PullRequest.Head.SHA,
-			Body:     "DevCouncil multi-persona review",
-			Event:    "COMMENT",
-			Comments: comments,
-		})
+		// The job token is pull_requests:read; posting the review uses a
+		// separate short-lived pull_requests:write token. If it cannot be
+		// minted, no review is posted.
+		reviewToken, tokenErr := s.cfg.GitHub.CreateReviewInstallationToken(ctx, job.installation.ID, job.repoName)
+		if tokenErr == nil && reviewToken != "" {
+			_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, reviewToken, job.owner, job.repoName, prNum, PullRequestReviewRequest{
+				CommitID: job.headSHA,
+				Body:     "DevCouncil multi-persona review",
+				Event:    "COMMENT",
+				Comments: comments,
+			})
+		}
 	}
 
 	// Opt-in verified auto-fix commit: strictly non-fork, verified by dcverify +
@@ -775,30 +941,128 @@ func (s *Server) runStage2MeteredReview(ctx context.Context, installToken string
 	// NEVER merges the pull request.
 	if ent.AutoFixAllowed && !isFork && s.cfg.AutoFixPusher != nil &&
 		out.AutoFix != nil && out.AutoFix.Verified && out.AutoFix.RigorPassed && out.AutoFix.DevMapPassed {
-		writeToken, tokenErr := s.cfg.GitHub.CreateWriteInstallationToken(ctx, ev.Installation.ID, job.repoName)
+		writeToken, tokenErr := s.cfg.GitHub.CreateWriteInstallationToken(ctx, job.installation.ID, job.repoName)
 		if tokenErr == nil && writeToken != "" {
-			_ = s.cfg.AutoFixPusher.PushAutoFix(ctx, writeToken, job.owner, job.repoName, ev.PullRequest.Head.Ref, out.AutoFix.Patch)
+			_ = s.cfg.AutoFixPusher.PushAutoFix(ctx, writeToken, job.owner, job.repoName, job.headRef, out.AutoFix.Patch)
 		}
 	}
 }
 
-func (s *Server) checkEntitlementRaw(ctx context.Context, ev PullRequestEvent, owner, repoName string) (EntitlementResult, error) {
+func (s *Server) entitlementRequest(job prGateJob) EntitlementRequest {
+	return EntitlementRequest{
+		HeadSHA:              job.headSHA,
+		InstallationID:       job.installation.ID,
+		RepositoryID:         fmt.Sprintf("%d", job.repository.ID),
+		RepositoryName:       job.owner + "/" + job.repoName,
+		RepositoryOwnerID:    job.repository.Owner.ID,
+		RepositoryVisibility: job.repository.NormalizedVisibility(),
+	}
+}
+
+func (s *Server) checkEntitlementRaw(ctx context.Context, job prGateJob) (EntitlementResult, error) {
 	if s.cfg.Entitlements == nil {
 		return EntitlementResult{}, nil
 	}
-	entReq := EntitlementRequest{
-		HeadSHA:              ev.PullRequest.Head.SHA,
-		InstallationID:       ev.Installation.ID,
-		RepositoryID:         fmt.Sprintf("%d", ev.Repository.ID),
-		RepositoryName:       owner + "/" + repoName,
-		RepositoryOwnerID:    ev.Repository.Owner.ID,
-		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
-	}
-	return s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
+	return s.cfg.Entitlements.CheckPrivateRepo(ctx, s.entitlementRequest(job))
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) (EntitlementResult, *CheckRunRequest) {
-	headSHA := ev.PullRequest.Head.SHA
+func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGateJob) ([]SiblingPR, int, []string) {
+	openPRs, err := s.cfg.GitHub.ListOpenPullRequests(ctx, token, job.owner, job.repoName, job.baseRef, MaxSiblingPRs)
+	if err != nil {
+		return nil, 0, []string{"list_open_prs_failed"}
+	}
+
+	// Exclude self (by PR number or identical head SHA).
+	var candidates []OpenPullRequest
+	for _, pr := range openPRs {
+		if job.pullNumber > 0 && pr.Number == job.pullNumber {
+			continue
+		}
+		if pr.Head.SHA == "" || pr.Head.SHA == job.headSHA {
+			continue
+		}
+		candidates = append(candidates, pr)
+		if len(candidates) >= MaxSiblingPRs {
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, 0, nil
+	}
+
+	// Deterministic ordering by PR number ascending.
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Number < candidates[j].Number
+	})
+
+	// For merge_group events (pullNumber == 0), select up to MaxSiblingFetches
+	// open sibling PRs on the same base branch so CLIRunner can diff target
+	// files locally and run patch-id + merge-tree checks.
+	if job.pullNumber <= 0 {
+		limit := len(candidates)
+		if limit > MaxSiblingFetches {
+			limit = MaxSiblingFetches
+		}
+		out := make([]SiblingPR, 0, limit)
+		for _, pr := range candidates[:limit] {
+			out = append(out, SiblingPR{
+				Number:  pr.Number,
+				HeadSHA: pr.Head.SHA,
+				BaseSHA: pr.Base.SHA,
+			})
+		}
+		return out, len(candidates), nil
+	}
+
+	targetFiles, err := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
+	if err != nil {
+		return nil, len(candidates), []string{"list_target_pr_files_failed"}
+	}
+	targetSet := make(map[string]struct{}, len(targetFiles))
+	for _, f := range targetFiles {
+		if f.Filename != "" && gitrev.CheckRepoPath(f.Filename) == nil {
+			targetSet[f.Filename] = struct{}{}
+		}
+	}
+	if len(targetSet) == 0 {
+		return nil, len(candidates), nil
+	}
+
+	var (
+		overlapping []SiblingPR
+		degraded    []string
+	)
+	for _, pr := range candidates {
+		sibFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, pr.Number, MaxPRFilesPerPR)
+		if fileErr != nil {
+			degraded = append(degraded, fmt.Sprintf("list_sibling_files_failed_pr_%d", pr.Number))
+			continue
+		}
+		var shared []string
+		for _, f := range sibFiles {
+			if _, ok := targetSet[f.Filename]; ok {
+				shared = append(shared, f.Filename)
+			}
+		}
+		if len(shared) == 0 {
+			continue
+		}
+		sort.Strings(shared)
+		overlapping = append(overlapping, SiblingPR{
+			Number:           pr.Number,
+			HeadSHA:          pr.Head.SHA,
+			BaseSHA:          pr.Base.SHA,
+			OverlappingPaths: shared,
+		})
+		if len(overlapping) >= MaxSiblingFetches {
+			break
+		}
+	}
+	return overlapping, len(candidates), degraded
+}
+
+func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) (EntitlementResult, *CheckRunRequest) {
+	headSHA := job.headSHA
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
 			Name:       CheckRunName,
@@ -813,7 +1077,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 		return EntitlementResult{}, &req
 	}
 
-	res, err := s.checkEntitlementRaw(ctx, ev, owner, repoName)
+	res, err := s.checkEntitlementRaw(ctx, job)
 	if err == nil && res.Allowed {
 		return res, nil
 	}

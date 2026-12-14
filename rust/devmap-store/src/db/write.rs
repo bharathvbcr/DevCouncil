@@ -22,7 +22,7 @@ use rusqlite::OptionalExtension;
 #[cfg(feature = "parse")]
 use rusqlite::{params, params_from_iter, Connection, Result, ToSql};
 #[cfg(feature = "parse")]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 #[cfg(feature = "parse")]
 use std::path::Path;
 #[cfg(feature = "parse")]
@@ -63,8 +63,8 @@ const ASK_FTS_50_SQL: &str = concat!(
 
 #[cfg(feature = "parse")]
 const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
-    (payload_id, line, span_start, value, symbol_ord)
- VALUES (?1, ?2, ?3, ?4, ?5)";
+    (payload_id, line, span_start, value, qualified_name, symbol_name)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
@@ -591,8 +591,8 @@ impl Store {
         // generation copy to reach separately.
         let mut withhold = tx.prepare(
             "INSERT OR IGNORE INTO payload_literals
-                (payload_id, line, span_start, value, symbol_ord)
-             SELECT payload_id, line, span_start, ?2, symbol_ord
+                (payload_id, line, span_start, value, qualified_name, symbol_name)
+             SELECT payload_id, line, span_start, ?2, qualified_name, symbol_name
                FROM payload_literals
               WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
                 AND value <> ?2",
@@ -666,43 +666,45 @@ impl Store {
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         if state == PayloadState::Reused {
-            let stored: i64 = tx
+            let stored_nodes: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             let stored_routes: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
-            if usize::try_from(stored).ok() == Some(extraction.symbols.len())
+            let stored_blocks: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1")?
+                .query_row(params![payload_id], |row| row.get(0))?;
+            if usize::try_from(stored_nodes).ok() == Some(extraction.symbols.len())
                 && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
+                && usize::try_from(stored_blocks).ok() == Some(extraction.clone_blocks.len())
             {
                 return Ok(());
             }
             Self::delete_payload_rows(tx, payload_id)?;
         }
+        let encode_sketch =
+            |sketch: Option<[u32; devmap_extract::model::SHINGLE_SKETCH_LEN]>| -> Option<Vec<u8>> {
+                sketch.map(|vals| {
+                    let mut buf = Vec::with_capacity(vals.len() * 4);
+                    for v in vals {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    buf
+                })
+            };
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
         let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
             Vec::with_capacity(FTS_CHUNK_SIZE);
-        // The first symbol of each (qualified name, name), by place in the
-        // payload: what a literal's `symbol_ord` names (v37).
-        let mut symbol_ords: HashMap<(&str, &str), i64> = if extraction.literals.is_empty() {
-            HashMap::new()
-        } else {
-            HashMap::with_capacity(extraction.symbols.len())
-        };
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
             {
                 let _charge = charge(&mut spent.nodes);
-                if !extraction.literals.is_empty() {
-                    symbol_ords
-                        .entry((sym.qualified_name.as_str(), sym.name.as_str()))
-                        .or_insert(ord_in_file as i64);
-                }
+                let sketch_blob = encode_sketch(sym.body_signature.and_then(|s| s.sketch));
                 tx.prepare_cached(
                     "INSERT INTO payload_nodes
                         (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                         span_end, is_exported, body_exact, body_structural, body_nodes,
-                         body_sketch)
+                         span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?
                 .execute(params![
@@ -724,13 +726,7 @@ impl Store {
                     sym.body_signature.map(|s| s.exact as i64),
                     sym.body_signature.map(|s| s.structural as i64),
                     sym.body_signature.map(|s| i64::from(s.nodes)),
-                    sym.body_signature.and_then(|s| s.sketch).map(|sketch| {
-                        let mut bytes = Vec::with_capacity(sketch.len() * 4);
-                        for v in sketch {
-                            bytes.extend_from_slice(&v.to_le_bytes());
-                        }
-                        bytes
-                    }),
+                    sketch_blob,
                 ])?;
             }
             fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
@@ -789,29 +785,47 @@ impl Store {
                 single_ask_stmt.execute(params![rowid, name, qname, doc])?;
             }
         }
+        if !extraction.clone_blocks.is_empty() {
+            let _charge = charge(&mut spent.nodes);
+            let mut block_stmt = tx.prepare_cached(
+                "INSERT INTO payload_clone_blocks
+                    (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
+                     span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for (ord_in_file, block) in extraction.clone_blocks.iter().enumerate() {
+                let sketch_blob = encode_sketch(block.sketch);
+                block_stmt.execute(params![
+                    payload_id,
+                    ord_in_file as i64,
+                    block.owner_name,
+                    block.owner_qualified_name,
+                    block.block_kind,
+                    i64::try_from(block.span.start_byte).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    i64::try_from(block.span.end_byte).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    block.exact as i64,
+                    block.structural as i64,
+                    i64::from(block.nodes),
+                    sketch_blob,
+                ])?;
+            }
+        }
         let _charge = charge(&mut spent.literals);
         for lit in &extraction.literals {
             if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
                 continue;
             }
-            let symbol_ord =
-                if lit.enclosing_qualified_name.is_empty() && lit.enclosing_name.is_empty() {
-                    -1
-                } else {
-                    symbol_ords
-                        .get(&(
-                            lit.enclosing_qualified_name.as_str(),
-                            lit.enclosing_name.as_str(),
-                        ))
-                        .copied()
-                        .unwrap_or(-1)
-                };
             tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
                 payload_id,
                 i64::from(lit.line),
                 i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
                 lit.value,
-                symbol_ord,
+                lit.enclosing_qualified_name,
+                lit.enclosing_name,
             ])?;
         }
         for (ord_in_file, route) in extraction.routes.iter().enumerate() {
@@ -1389,7 +1403,7 @@ impl Store {
             };
             let inserted = (|| -> Result<()> {
                 // On a cold write into an empty `payload_literals` table, drop
-                // `idx_payload_literals_bucket_value` before the bulk insert loop and
+                // `idx_payload_literals_value` before the bulk insert loop and
                 // rebuild it once afterwards so SQLite sorts the index entries
                 // in one pass instead of doing random B-tree inserts per row.
                 //
@@ -1416,9 +1430,7 @@ impl Store {
                         )?;
                         if literals_table_empty {
                             tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
-                            tx.execute_batch(
-                                "DROP INDEX IF EXISTS idx_payload_literals_bucket_value",
-                            )?;
+                            tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
                             true
                         } else {
                             false
@@ -1516,11 +1528,8 @@ impl Store {
                         .map(|stmt| stmt.discard());
                     if loop_result.is_ok() {
                         tx.execute_batch(
-                            // The same index, expression included, that
-                            // `MIGRATION_V34_TO_V35` creates: exact literal
-                            // search probes it by `payload_id / 64`.
-                            "CREATE INDEX IF NOT EXISTS idx_payload_literals_bucket_value
-                                ON payload_literals (payload_id / 64, value)",
+                            "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
+                                ON payload_literals (value)",
                         )?;
                     }
                 }
@@ -2252,6 +2261,93 @@ impl Store {
             )?;
         }
         drop(dead_charge);
+
+        // v36: normalized architectural layers, subsystems, file membership,
+        // and cross-subsystem edges so live queries never read `analysis_json`.
+        {
+            let arch = crate::architecture::derive_generation_architecture(
+                gen_id,
+                extractions,
+                resolution,
+                analysis,
+            );
+            let mut insert_layer = tx.prepare(
+                "INSERT INTO generation_layers
+                 (generation_id, layer_name, rank, subsystem_count, file_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for layer in &arch.layers {
+                insert_layer.execute(params![
+                    gen_id,
+                    layer.layer_name,
+                    layer.rank,
+                    layer.subsystem_count,
+                    layer.file_count,
+                ])?;
+            }
+            let mut insert_subsystem = tx.prepare(
+                "INSERT INTO generation_subsystems
+                 (generation_id, subsystem_id, name, layer_name, parent_id, depth,
+                  summary, cohesion_score, file_count, symbol_count, entry_points_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for sub in &arch.subsystems {
+                let entry_points_json = serde_json::to_string(&sub.entry_points).map_err(|e| {
+                    refusal(format!(
+                        "subsystem entry_points serialization failed for {}: {e}",
+                        sub.subsystem_id
+                    ))
+                })?;
+                insert_subsystem.execute(params![
+                    gen_id,
+                    sub.subsystem_id,
+                    sub.name,
+                    sub.layer_name,
+                    sub.parent_id,
+                    sub.depth,
+                    sub.summary,
+                    f64::from(sub.cohesion_score),
+                    sub.file_count,
+                    sub.symbol_count,
+                    entry_points_json,
+                ])?;
+            }
+            let mut insert_file_sub = tx.prepare(
+                "INSERT OR REPLACE INTO generation_file_subsystems
+                 (generation_id, file_id, subsystem_id, layer_name, is_entry_point)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for file in &arch.files {
+                let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &file.file_path)?;
+                insert_file_sub.execute(params![
+                    gen_id,
+                    file_id,
+                    file.subsystem_id,
+                    file.layer_name,
+                    file.is_entry_point as i32,
+                ])?;
+            }
+            let mut insert_sub_edge = tx.prepare(
+                "INSERT INTO generation_subsystem_edges
+                 (generation_id, source_subsystem, target_subsystem, edge_count, sample_edges_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for edge in &arch.edges {
+                let sample_edges_json = serde_json::to_string(&edge.sample_edges).map_err(|e| {
+                    refusal(format!(
+                        "subsystem sample_edges serialization failed for {}->{}: {e}",
+                        edge.source_subsystem, edge.target_subsystem
+                    ))
+                })?;
+                insert_sub_edge.execute(params![
+                    gen_id,
+                    edge.source_subsystem,
+                    edge.target_subsystem,
+                    edge.edge_count,
+                    sample_edges_json,
+                ])?;
+            }
+        }
 
         // D17: the unresolved-call ledger. Written inside the same transaction
         // as everything else, so a generation can never be observable while
@@ -3030,12 +3126,30 @@ impl Store {
             .build_started
             .map(|started| i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
 
+        let boundary_cfg = opts
+            .repo_root
+            .as_deref()
+            .map(|root| std::path::Path::new(root).join(".devcouncil/boundaries.toml"))
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| devmap_analyze::BoundaryConfig::from_toml(&text).ok());
+        let arch_min_conf = boundary_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.defaults.min_confidence)
+            .unwrap_or(devmap_analyze::DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
+        let arch_summary = devmap_analyze::analyze_architecture(
+            &resolution.edges,
+            boundary_cfg.as_ref(),
+            arch_min_conf,
+            usize::MAX,
+        );
+
         tx.execute(
             "INSERT OR REPLACE INTO build_history
              (generation_id, built_at, head_sha, files, symbols, edges,
               dead_confident, dead_ambiguous, parse_failed, languages_covered,
-              build_ms, db_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+              build_ms, db_bytes,
+              subsystem_cycles, boundary_violations, cross_subsystem_edges)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 gen_id,
                 now,
@@ -3049,6 +3163,9 @@ impl Store {
                 languages_covered,
                 build_ms,
                 page_count.saturating_mul(page_size),
+                arch_summary.subsystem_cycles_total as i64,
+                arch_summary.boundary_violations_total as i64,
+                arch_summary.cross_subsystem_edges_total as i64,
             ],
         )?;
         // Retention is by row count, not by surviving generation: history must
@@ -3124,6 +3241,47 @@ impl Store {
                     i64::from(unconverted_payloads == 0),
                 ],
             )?;
+        }
+
+        if let Some(manifests) = opts.package_manifests.as_ref() {
+            let mut insert_pkg = tx.prepare(
+                "INSERT INTO generation_packages
+                 (generation_id, package_id, name, ecosystem, root_dir, manifest_path, is_root)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut insert_member = tx.prepare(
+                "INSERT INTO generation_package_members
+                 (generation_id, package_id, member_prefix)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            let mut insert_dep = tx.prepare(
+                "INSERT INTO generation_package_deps
+                 (generation_id, package_id, target_name, target_package_id, dep_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for pkg in &manifests.packages {
+                insert_pkg.execute(params![
+                    gen_id,
+                    pkg.package_id,
+                    pkg.name,
+                    pkg.ecosystem,
+                    pkg.root_dir,
+                    pkg.manifest_path,
+                    i32::from(pkg.is_root),
+                ])?;
+                for prefix in &pkg.member_prefixes {
+                    insert_member.execute(params![gen_id, pkg.package_id, prefix])?;
+                }
+                for dep in &pkg.dependencies {
+                    insert_dep.execute(params![
+                        gen_id,
+                        pkg.package_id,
+                        dep.target_name,
+                        dep.target_package_id,
+                        dep.kind,
+                    ])?;
+                }
+            }
         }
 
         {

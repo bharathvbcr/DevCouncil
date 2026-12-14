@@ -363,7 +363,12 @@ async fn every_published_default_is_the_default_that_is_applied() {
             | "devmap_dead_symbols"
             | "devmap_clones"
             | "devmap_bloat"
-            | "devmap_intel" => json!({}),
+            | "devmap_intel"
+            | "devmap_architecture"
+            // `min_confidence` (default 0.9) is the declared default here; the
+            // corpus has a persisted generation, so both arms run the check.
+            | "devmap_arch_check" => json!({}),
+            "devmap_diagnostics" => json!({"check": "dead_symbols"}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_dependencies" | "devmap_impact" => json!({"target": "core.py"}),
             "devmap_trace" => json!({"from": "helper"}),

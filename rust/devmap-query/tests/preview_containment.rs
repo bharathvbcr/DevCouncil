@@ -186,17 +186,17 @@ fn an_absolute_path_inside_the_root_is_accepted() {
 
 /// Build a multi-file fixture with a caller and a test caller for `src/foo.py`.
 fn multi_file_fixture(root: &Path) -> Store {
-    let foo_source = "def compute(rows):\n    return sum(rows)\n";
+    let foo_src = "def compute(rows):\n    return sum(rows)\n";
     let caller = "from src.foo import compute\n\ndef run(xs):\n    return compute(xs)\n";
     let test_caller =
         "from src.caller import run\n\ndef test_run():\n    assert run([1, 2]) == 3\n";
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::create_dir_all(root.join("tests")).unwrap();
-    std::fs::write(root.join("src/foo.py"), foo_source).unwrap();
+    std::fs::write(root.join("src/foo.py"), foo_src).unwrap();
     std::fs::write(root.join("src/caller.py"), caller).unwrap();
     std::fs::write(root.join("tests/test_caller.py"), test_caller).unwrap();
     let extractions = vec![
-        extract_file("src/foo.py", foo_source),
+        extract_file("src/foo.py", foo_src),
         extract_file("src/caller.py", caller),
         extract_file("tests/test_caller.py", test_caller),
     ];
@@ -300,13 +300,13 @@ fn traversal_and_dependency_queries_normalize_dot_slash_and_absolute_paths() {
 
     // dependencies_at_rung on file path
     let deps_canon = engine
-        .dependencies_at_rung(req("src/caller.py".into()), None)
+        .dependencies_at_rung(req("src/caller.py".into()), None, None)
         .unwrap();
     let deps_dot = engine
-        .dependencies_at_rung(req("./src/caller.py".into()), None)
+        .dependencies_at_rung(req("./src/caller.py".into()), None, None)
         .unwrap();
     let deps_abs = engine
-        .dependencies_at_rung(req(abs_caller.clone()), None)
+        .dependencies_at_rung(req(abs_caller.clone()), None, None)
         .unwrap();
     assert!(!deps_canon.items.is_empty());
     assert_eq!(as_json(&deps_dot.items), as_json(&deps_canon.items));

@@ -1213,6 +1213,7 @@ fn write_guides_for_mode(
         .into_iter()
         .map(crate::resolved_edge_from_stored)
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let package_manifests = store.latest_package_manifests()?;
     check_artifact_cancel(request)?;
 
     let placeholder = crate::FreshnessInfo {
@@ -1221,12 +1222,14 @@ fn write_guides_for_mode(
         pending_count: 0,
         stamped: crate::StampedFreshness::default(),
     };
-    let (_manifest, json_str) = crate::generate_manifest_with_edges(
+    let (_manifest, json_str) = crate::generate_manifest_with_edges_and_packages(
         &extractions,
         &analysis,
         placeholder,
         &edges,
         Some(tree),
+        None,
+        Some(&package_manifests),
     );
     let map: serde_json::Value = serde_json::from_str(&json_str)?;
     check_artifact_cancel(request)?;
@@ -1483,18 +1486,20 @@ pub fn write_consumer_artifacts(
     }
 
     check_artifact_cancel(&request)?;
-    let (extractions, analysis, edges) = run_hook_phase(hooks, "artifacts:load", || {
-        let extractions = store.latest_extractions()?;
-        let analysis = store.latest_analysis()?.ok_or_else(|| {
-            anyhow::anyhow!("manifest unavailable: build a persisted generation first")
+    let (extractions, analysis, edges, package_manifests) =
+        run_hook_phase(hooks, "artifacts:load", || {
+            let extractions = store.latest_extractions()?;
+            let analysis = store.latest_analysis()?.ok_or_else(|| {
+                anyhow::anyhow!("manifest unavailable: build a persisted generation first")
+            })?;
+            let edges = store
+                .latest_edges(0.0)?
+                .into_iter()
+                .map(crate::resolved_edge_from_stored)
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let package_manifests = store.latest_package_manifests()?;
+            Ok((extractions, analysis, edges, package_manifests))
         })?;
-        let edges = store
-            .latest_edges(0.0)?
-            .into_iter()
-            .map(crate::resolved_edge_from_stored)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok((extractions, analysis, edges))
-    })?;
     check_artifact_cancel(&request)?;
 
     let freshness = crate::FreshnessInfo {
@@ -1505,15 +1510,15 @@ pub fn write_consumer_artifacts(
     };
     let (json_str, graph_json, compact_graph_json) =
         run_hook_phase(hooks, "artifacts:render", || {
-            let (_manifest, json_str) =
-                crate::manifest::generate_manifest_with_edges_and_inventory_cap(
-                    &extractions,
-                    &analysis,
-                    freshness.clone(),
-                    &edges,
-                    Some(tree.as_path()),
-                    inventory_capped_from,
-                );
+            let (_manifest, json_str) = crate::manifest::generate_manifest_with_edges_and_packages(
+                &extractions,
+                &analysis,
+                freshness.clone(),
+                &edges,
+                Some(tree.as_path()),
+                inventory_capped_from,
+                Some(&package_manifests),
+            );
             let (graph_json, compact_graph_json) = if request.include_code_graph {
                 let (graph, compact) =
                     crate::code_graph::generate_code_graph_encodings_with_inventory_cap(

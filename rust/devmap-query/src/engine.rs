@@ -1,22 +1,7 @@
-use devmap_analyze::clones::group_clones_with_threshold;
 use devmap_analyze::traversal::{traverse_graph_indexed, TraversalLimits, TraversalStop};
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
 use devmap_store::{GenerationEdges, Store, StoredEdge, StoredSymbol};
-
-/// Optional filters for [`StoreQueryEngine::clones_with_options`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CloneOptions {
-    /// Include symbols from test files (`devmap_extract::languages::is_test_path`).
-    /// Defaults to `false` so test fixtures do not crowd production clone reports.
-    pub include_tests: bool,
-    /// Restrict results to clone groups whose members span at least two files.
-    pub cross_file_only: bool,
-    /// Minimum MinHash Jaccard similarity for Type-3 (`Near`) clone groups.
-    /// When `None`, defaults to [`devmap_analyze::DEFAULT_NEAR_SIMILARITY`].
-    /// Values below [`devmap_analyze::MIN_NEAR_SIMILARITY`] or above `1.0` are rejected.
-    pub min_similarity: Option<f32>,
-}
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -221,6 +206,38 @@ impl<'a> StoreQueryEngine<'a> {
     pub fn with_stacked(mut self, stacked: Option<&'a crate::stacked::StackedStore>) -> Self {
         self.stacked = stacked;
         self
+    }
+
+    /// Read the latest generation's normalized package boundaries directly from
+    /// SQLite without touching the repository filesystem.
+    pub fn package_manifests(&self) -> anyhow::Result<devmap_extract::PackageManifestSet> {
+        Ok(self.store.latest_package_manifests()?)
+    }
+
+    /// Resolve which declared non-root package owns `file_path` directly from
+    /// SQLite, returning `None` when the file sits outside any non-root
+    /// manifest. Works even when `repo_root` is unavailable.
+    pub fn package_for_file(
+        &self,
+        file_path: &str,
+    ) -> anyhow::Result<Option<devmap_extract::PackageBoundary>> {
+        let manifests = self.store.latest_package_manifests()?;
+        Ok(manifests.owner_of(file_path).cloned())
+    }
+
+    /// Return all internal packages in the latest generation that declare a
+    /// dependency on `package_id`, sorted deterministically by `package_id`.
+    /// Works even when `repo_root` is unavailable.
+    pub fn package_dependents(
+        &self,
+        package_id: &str,
+    ) -> anyhow::Result<Vec<devmap_extract::PackageBoundary>> {
+        let manifests = self.store.latest_package_manifests()?;
+        Ok(manifests
+            .dependents_of(package_id)
+            .into_iter()
+            .cloned()
+            .collect())
     }
 
     pub(super) fn latest_file(
@@ -699,11 +716,11 @@ impl<'a> StoreQueryEngine<'a> {
     }
 
     pub fn dependencies(&self, req: Request<String>) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.dependencies_at_rung(req, None)
+        self.dependencies_at_rung(req, None, None)
     }
 
     /// [`Self::dependencies`], narrowed to a named rung on the resolution
-    /// ladder.
+    /// ladder and/or symbol access modes.
     ///
     /// The floor is applied here rather than folded into `min_confidence` at
     /// the transport, because the store drops rows below its threshold before
@@ -717,6 +734,7 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         self.exit(|| {
             self.cancel.check()?;
@@ -736,7 +754,7 @@ impl<'a> StoreQueryEngine<'a> {
                     .file_edges(&normalized_query, req.min_confidence)?
             };
             let Some(snapshot) = snapshot else {
-                return self.symbol_dependencies(req, &normalized_query, min_rung);
+                return self.symbol_dependencies(req, &normalized_query, min_rung, access_modes);
             };
             if matches!(snapshot.file.parse_outcome, ParseOutcome::Failed { .. }) {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -770,6 +788,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .into_iter()
                 .map(stored_edge_to_resolved)
                 .collect::<anyhow::Result<Vec<_>>>()?;
+            let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
             let outbound_before_rung = edges.len();
             let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
             edges.sort_by(dependency_order);
@@ -799,11 +818,20 @@ impl<'a> StoreQueryEngine<'a> {
             let mut response = budget_take(edges, req.token_budget, |_| 25);
             response.rungs = Some(rungs);
             response.note = note;
+            let unrecorded_note = access_accounting
+                .as_ref()
+                .and_then(crate::access::unrecorded_reason);
+            if let Some(accounting) = access_accounting.as_mut() {
+                accounting.truncated = response.truncated || coverage_gap.is_some();
+            }
+            response.access_accounting = access_accounting;
             // Composed, not assigned: `budget_take` may already have set a reason
             // of its own, and a reader deciding whether to act on this list needs
             // every qualification the answer holds, not the last one written.
-            response.walk_incomplete =
-                devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap);
+            response.walk_incomplete = devmap_analyze::combine_reasons(
+                devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
+                unrecorded_note,
+            );
             Ok(response)
         })
     }
@@ -827,6 +855,7 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         normalized_query: &str,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         let min_confidence = devmap_store::checked_min_confidence(req.min_confidence)?;
         if self.require_built_generation()?.is_none() {
@@ -899,6 +928,7 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check_every(checked)?;
             edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
         }
+        let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
         let outbound_before_rung = edges.len();
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
         edges.sort_by(dependency_order);
@@ -962,6 +992,14 @@ impl<'a> StoreQueryEngine<'a> {
         let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         response.note = note;
+        let unrecorded_note = access_accounting
+            .as_ref()
+            .and_then(crate::access::unrecorded_reason);
+        if let Some(accounting) = access_accounting.as_mut() {
+            accounting.truncated =
+                response.truncated || coverage_gap.is_some() || call_blind.reason().is_some();
+        }
+        response.access_accounting = access_accounting;
         if let Some(gap) = coverage_gap {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::CoverageGap,
@@ -972,21 +1010,29 @@ impl<'a> StoreQueryEngine<'a> {
         if let Some(caveat) = call_blind.honesty_caveat() {
             response.add_honesty_caveat(caveat);
         }
+        if let Some(note) = unrecorded_note {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                note,
+            ));
+        }
         Ok(response)
     }
 
     pub fn impact(&self, req: Request<String>) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.impact_at_rung(req, None)
+        self.impact_at_rung(req, None, None)
     }
 
-    /// [`Self::impact`], narrowed to a named rung. See
+    /// [`Self::impact`], narrowed to a named rung and/or symbol access modes. See
     /// [`Self::dependencies_at_rung`] for why the floor is not a confidence.
     pub fn impact_at_rung(
         &self,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.exit(|| self.traverse(req, true, min_rung))
+        self.exit(|| self.traverse(req, true, min_rung, access_modes))
     }
 
     /// [`Self::impact`], with the reached symbols banded by distance.
@@ -1049,6 +1095,7 @@ impl<'a> StoreQueryEngine<'a> {
                     token_budget: edge_budget,
                     ..req
                 },
+                None,
                 None,
                 Some(layer_budget),
             )?;
@@ -1177,10 +1224,10 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
     ) -> anyhow::Result<Vec<Neighbors>> {
-        self.neighbors_at_rung(targets, token_budget, min_confidence, max_depth, None)
+        self.neighbors_at_rung(targets, token_budget, min_confidence, max_depth, None, None)
     }
 
-    /// [`Self::neighbors`], narrowed to a named rung.
+    /// [`Self::neighbors`], narrowed to a named rung and/or symbol access modes.
     ///
     /// A composition must accept every filter its parts accept. `min_rung` was
     /// pinned to `None` inside this fan-out while `impact` and `deps` — the two
@@ -1203,6 +1250,7 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Vec<Neighbors>> {
         self.exit(|| {
             if targets.len() > MAX_NEIGHBOR_TARGETS {
@@ -1239,7 +1287,16 @@ impl<'a> StoreQueryEngine<'a> {
             // direction instead of being smoothed over, because a caller that
             // cannot tell is the actual defect.
             self.read_composed(
-                || self.neighbors_once(targets, token_budget, min_confidence, max_depth, min_rung),
+                || {
+                    self.neighbors_once(
+                        targets,
+                        token_budget,
+                        min_confidence,
+                        max_depth,
+                        min_rung,
+                        access_modes,
+                    )
+                },
                 |answers, note| {
                     for entry in answers {
                         qualify_response(&mut entry.callers, note);
@@ -1289,6 +1346,7 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Vec<Neighbors>> {
         // Nothing asked, nothing read. Without this the hoisted load below
         // would pull the whole edge table to answer a request with no targets.
@@ -1368,7 +1426,7 @@ impl<'a> StoreQueryEngine<'a> {
             // once, in the shared `resolved_edges(min_confidence)` above, and
             // again inside `traverse_over` — so the two halves cannot diverge
             // by construction rather than by both remembering to pass it.
-            let callers = self.traverse_over(
+            let mut callers = self.traverse_over(
                 &index,
                 &inbound,
                 Request {
@@ -1378,7 +1436,11 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth,
                 },
                 min_rung,
+                access_modes,
             )?;
+            if access_modes.is_some() {
+                self.note_failed_parses(&mut callers)?;
+            }
             // Outbound edges come from whichever query can actually answer
             // for this target's shape.
             //
@@ -1437,6 +1499,7 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth,
                 },
                 min_rung,
+                access_modes,
             )?;
             answers.push(Neighbors {
                 target: target.clone(),
@@ -1458,7 +1521,7 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.exit(|| self.traverse(req, false, min_rung))
+        self.exit(|| self.traverse(req, false, min_rung, None))
     }
 
     /// Return one deterministic shortest path from `from` to `to`.
@@ -1752,6 +1815,7 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         reverse: bool,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         // Before the generation lookup, not after: an unevaluable threshold is
         // a refusal whatever the store holds, and answering "no persisted
@@ -1777,14 +1841,16 @@ impl<'a> StoreQueryEngine<'a> {
             ..req
         };
         if !reverse {
-            let mut response = self.traverse_over(&index, &direction, normalized_req, min_rung)?;
+            let mut response =
+                self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?;
             attach_component_note(&mut response, component);
             return Ok(response);
         }
         let target = normalized_query;
         let min_confidence = normalized_req.min_confidence;
         let token_budget = normalized_req.token_budget;
-        let mut response = self.traverse_over(&index, &direction, normalized_req, min_rung)?;
+        let mut response =
+            self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?;
         attach_component_note(&mut response, component);
         self.attach_unresolved_namesakes(
             generation,
@@ -1794,6 +1860,14 @@ impl<'a> StoreQueryEngine<'a> {
             token_budget,
             &mut response,
         )?;
+        if let (Some(accounting), Some(namesakes)) = (
+            response.access_accounting.as_mut(),
+            response.unresolved_namesakes.as_ref(),
+        ) {
+            if namesakes.truncated || namesakes.names_not_checked > 0 {
+                accounting.truncated = true;
+            }
+        }
         // A failed caller file publishes no call, so the walk above cannot
         // name it. The note is the lower bound. Forward `dependencies` does
         // not attach it: a parse failure is not an outbound edge.
@@ -2077,9 +2151,10 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         Ok(self
-            .traverse_walked(index, direction, req, min_rung, None)?
+            .traverse_walked(index, direction, req, min_rung, access_modes, None)?
             .0)
     }
 
@@ -2089,9 +2164,10 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<DeferredAttributionGap>)> {
         let (response, _, deferred) =
-            self.traverse_walked_inner(index, direction, req, min_rung, None, true)?;
+            self.traverse_walked_inner(index, direction, req, min_rung, access_modes, None, true)?;
         Ok((response, deferred))
     }
 
@@ -2117,19 +2193,29 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<BlastRadius>)> {
-        let (response, bands, _) =
-            self.traverse_walked_inner(index, direction, req, min_rung, band_budget, false)?;
+        let (response, bands, _) = self.traverse_walked_inner(
+            index,
+            direction,
+            req,
+            min_rung,
+            access_modes,
+            band_budget,
+            false,
+        )?;
         Ok((response, bands))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn traverse_walked_inner(
         &self,
         index: &GenerationEdges,
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
         defer_attribution: bool,
     ) -> anyhow::Result<(
@@ -2272,6 +2358,12 @@ impl<'a> StoreQueryEngine<'a> {
                 let (edges, rungs) = crate::rung::narrow(Vec::new(), min_rung);
                 let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
                 response.rungs = Some(rungs);
+                if access_modes.is_some() {
+                    response.access_accounting = Some(crate::access::AccessAccounting {
+                        truncated: coverage_gap.is_some(),
+                        ..crate::access::AccessAccounting::default()
+                    });
+                }
                 response.walk_incomplete = coverage_gap.clone();
                 let bands = band_budget.map(|budget| {
                     blast_radius_from_edges(
@@ -2340,7 +2432,8 @@ impl<'a> StoreQueryEngine<'a> {
             },
         );
         self.cancel.check()?;
-        let mut traversed = indexed_traversed_edges(index, &walk, min_confidence, &self.cancel)?;
+        let (mut traversed, mut access_accounting) =
+            indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
         traversed.sort_by(|a, b| {
             b.confidence
                 .0
@@ -2390,6 +2483,10 @@ impl<'a> StoreQueryEngine<'a> {
         // every banded node is an endpoint of an edge this answer measured —
         // the two halves partition one set, and a node can appear in one and not
         // the other only if the budgeter trimmed it, which the budgeter counts.
+        let walk_stop_reason = walk.stop.reason(max_depth, max_nodes);
+        let unrecorded_note = access_accounting
+            .as_ref()
+            .and_then(crate::access::unrecorded_reason);
         let mut honesty =
             crate::honesty::HonestySummary::from_traversal_stop(&walk.stop, max_depth, max_nodes);
         if let Some(gap) = coverage_gap {
@@ -2401,6 +2498,9 @@ impl<'a> StoreQueryEngine<'a> {
             if let Some(caveat) = call_blind.honesty_caveat() {
                 honesty.push(caveat);
             }
+        }
+        if let Some(note) = unrecorded_note {
+            honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, note);
         }
         let incomplete = honesty.legacy_walk_incomplete();
         // Refused rather than qualified only when nothing was measured: every
@@ -2419,6 +2519,10 @@ impl<'a> StoreQueryEngine<'a> {
         });
         let mut response = budget_take(traversed, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
+        if let Some(accounting) = access_accounting.as_mut() {
+            accounting.truncated = response.truncated || walk_stop_reason.is_some();
+        }
+        response.access_accounting = access_accounting;
         // Two independent qualifications, composed rather than ranked.
         //
         // The budgeter counts what it received. When the walk itself stopped
@@ -2721,6 +2825,7 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth: 1,
                 },
                 None,
+                None,
             )?;
             definition.callers = callers;
             if let Some(gap) = callers_deferred {
@@ -2735,6 +2840,7 @@ impl<'a> StoreQueryEngine<'a> {
                     min_confidence,
                     max_depth: 1,
                 },
+                None,
                 None,
             )?;
             definition.callees = callees;
@@ -3246,11 +3352,14 @@ impl<'a> StoreQueryEngine<'a> {
                 );
             }
             // A dirty lane's page carries the unwired scan recomputed over the
-            // merged graph (`StackedStore::dead_page_filtered`), so it needs no
-            // lane-specific caveat here.
+            // merged graph (`StackedStore::dead_page_filtered`). Only when a
+            // dirty lane's page carries none is the base's list withheld, with
+            // the reason naming the delta it cannot see.
             if let Some(scan) = page.unwired {
                 response.unwired_excluded = Some(scan.excluded());
                 response.unwired_candidates = Some(scan.paths);
+            } else if let Some(reason) = self.stacked.and_then(|s| s.unwired_dropped_reason()) {
+                response.unwired_incomplete = Some(reason);
             } else {
                 response.unwired_incomplete = Some(
                     "unwired scan was not recorded for this generation; run `devmap build` to compute it"
@@ -3329,6 +3438,26 @@ impl<'a> StoreQueryEngine<'a> {
     /// default budget showed 48 of 396 groups, and the two copies of a
     /// `step.rs` an auditor asked about were in none of them, with no way to
     /// ask for that file's groups short of paging through all of them.
+    pub fn architecture(
+        &self,
+        query: &crate::architecture::ArchitectureQuery,
+    ) -> anyhow::Result<crate::architecture::ArchitectureReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let arch = if let Some(stacked) = self.stacked {
+                stacked.latest_architecture()?
+            } else {
+                self.store.latest_architecture()?
+            };
+            let Some(arch) = arch else {
+                return Ok(crate::architecture::ArchitectureReport::unavailable(
+                    "no persisted generation is available",
+                ));
+            };
+            Ok(crate::architecture::build_architecture_report(arch, query))
+        })
+    }
+
     pub fn clones(
         &self,
         token_budget: u32,
@@ -3338,39 +3467,39 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<CloneReport> {
         self.clones_with_options(
             token_budget,
-            kind,
-            min_nodes,
-            under,
-            CloneOptions::default(),
+            &CloneQueryOptions {
+                kind,
+                min_nodes,
+                under,
+                ..CloneQueryOptions::default()
+            },
         )
     }
 
+    /// Query duplicate and near-duplicate code groups with test-file filtering,
+    /// cross-file filtering, Type-3 similarity floor, and symbol/block
+    /// granularity controls.
     pub fn clones_with_options(
         &self,
         token_budget: u32,
-        kind: Option<devmap_analyze::CloneKind>,
-        min_nodes: u32,
-        under: Option<&str>,
-        options: CloneOptions,
+        options: &CloneQueryOptions<'_>,
     ) -> anyhow::Result<CloneReport> {
         self.exit(|| {
-            let threshold = match options.min_similarity {
-                None => devmap_analyze::DEFAULT_NEAR_SIMILARITY,
-                Some(sim)
-                    if sim.is_finite()
-                        && (devmap_analyze::MIN_NEAR_SIMILARITY..=1.0).contains(&sim) =>
-                {
-                    sim
-                }
-                Some(sim) => {
-                    return Err(anyhow::Error::new(InvalidParameter {
-                        message: format!(
-                            "min_similarity must be between {:.2} and 1.00, got {sim}",
-                            devmap_analyze::MIN_NEAR_SIMILARITY
-                        ),
-                    }));
-                }
-            };
+            // Main's (0.0, 1.0] range, narrowed to the 0.70 floor #306 set:
+            // below it a Type-3 match is noise, and a refusal is safer than an
+            // answer padded with it.
+            if !options.min_similarity.is_finite()
+                || options.min_similarity < devmap_analyze::MIN_NEAR_SIMILARITY
+                || options.min_similarity > 1.0
+            {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: format!(
+                        "clone min_similarity must be a finite number in [{:.2}, 1.0], got {}",
+                        devmap_analyze::MIN_NEAR_SIMILARITY,
+                        options.min_similarity
+                    ),
+                }));
+            }
             if self.store.latest_generation_id()?.is_none() {
                 return Ok(CloneReport {
                     groups: unavailable_response(ResolutionAvailability::Unavailable {
@@ -3388,8 +3517,25 @@ impl<'a> StoreQueryEngine<'a> {
             } else {
                 self.store.latest_clone_candidates()?
             };
+            if matches!(
+                options.granularity,
+                devmap_analyze::CloneGranularity::Blocks | devmap_analyze::CloneGranularity::All
+            ) {
+                self.cancel.check()?;
+                let blocks = if let Some(stacked) = self.stacked {
+                    stacked.latest_clone_block_candidates()?
+                } else {
+                    self.store.latest_clone_block_candidates()?
+                };
+                candidates.extend(blocks);
+            }
+            if !options.include_tests {
+                candidates.retain(|candidate| {
+                    !devmap_extract::languages::is_test_path(&candidate.file_path)
+                });
+            }
             self.cancel.check()?;
-            let under = match under {
+            let under = match options.under {
                 None => None,
                 Some(raw) => {
                     let root = self.latest_repo_root()?;
@@ -3418,36 +3564,27 @@ impl<'a> StoreQueryEngine<'a> {
                     Some(scope)
                 }
             };
-            if !options.include_tests {
-                candidates.retain(|candidate| {
-                    !devmap_extract::languages::is_test_path(&candidate.file_path)
-                });
-            }
-            let summary = group_clones_with_threshold(&candidates, unsigned, threshold);
-            let touched = under
-                .as_deref()
-                .map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
+            let include_near =
+                options.kind.is_none() || options.kind == Some(devmap_analyze::CloneKind::Near);
+            let summary = devmap_analyze::group_clones_with_options(
+                &candidates,
+                unsigned,
+                devmap_analyze::CloneGroupOptions {
+                    min_similarity: options.min_similarity,
+                    include_near,
+                    cross_file_only: options.cross_file_only,
+                    under: under.as_deref(),
+                },
+            );
             let matching: Vec<_> = summary
                 .groups
                 .into_iter()
-                .filter(|group| kind.is_none_or(|wanted| group.kind == wanted))
-                .filter(|group| group.min_nodes >= min_nodes)
-                .filter(|group| !options.cross_file_only || group.is_cross_file())
-                .filter(|group| {
-                    touched
-                        .as_ref()
-                        .is_none_or(|(exact, structural)| match group.kind {
-                            devmap_analyze::CloneKind::Exact => exact.contains(&group.signature),
-                            devmap_analyze::CloneKind::Structural => {
-                                structural.contains(&group.signature)
-                            }
-                            devmap_analyze::CloneKind::Near => under.as_deref().is_some_and(|u| {
-                                group
-                                    .members
-                                    .iter()
-                                    .any(|m| devmap_analyze::path_is_under(&m.file_path, u))
-                            }),
-                        })
+                .filter(|group| options.kind.is_none_or(|wanted| group.kind == wanted))
+                .filter(|group| group.min_nodes >= options.min_nodes)
+                .filter(|group| match options.granularity {
+                    devmap_analyze::CloneGranularity::Symbols => !group.is_block,
+                    devmap_analyze::CloneGranularity::Blocks => group.is_block,
+                    devmap_analyze::CloneGranularity::All => true,
                 })
                 .collect();
             Ok(CloneReport {
@@ -3749,6 +3886,287 @@ impl<'a> StoreQueryEngine<'a> {
                 hotspots_computed: intel.hotspots_computed,
                 hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
                 hotspots_churn_truncated: intel.hotspots_churn_truncated,
+            })
+        })
+    }
+
+    /// Unified, diff-scoped structural diagnostics over a single index
+    /// generation.
+    ///
+    /// Combines dead symbols (with abandoned cycles and exclusion metadata),
+    /// unwired candidates, duplicate bodies (`clones`), and graph intelligence
+    /// (`god_nodes`, `hotspots`, `circular_imports`) in one versioned envelope.
+    /// When `paths` is non-empty, findings are scoped to those repository-
+    /// relative files or directory prefixes while preserving all cluster,
+    /// exclusion, truncation, and incomplete-walk metadata.
+    pub fn diagnostics(
+        &self,
+        token_budget: u32,
+        paths: &[String],
+        include_churn: bool,
+    ) -> anyhow::Result<DiagnosticsReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                stacked.delta_source_freshness()
+            } else {
+                SourceFreshness::from_store(self.store.query_source_freshness())
+            };
+            let Some(gen_before) = self.store.latest_generation_id()? else {
+                let reason = "no persisted generation is available".to_string();
+                return Ok(DiagnosticsReport {
+                    schema_version: DIAGNOSTICS_SCHEMA_VERSION,
+                    generation_id: None,
+                    source_freshness: freshness,
+                    resolution: ResolutionAvailability::Unavailable {
+                        reason: reason.clone(),
+                    },
+                    scoped_paths: Vec::new(),
+                    dead: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.clone(),
+                    }),
+                    unwired: UnwiredReport {
+                        incomplete_reason: Some(reason.clone()),
+                        ..UnwiredReport::default()
+                    },
+                    clones: CloneReport {
+                        groups: unavailable_response(ResolutionAvailability::Unavailable {
+                            reason: reason.clone(),
+                        }),
+                        signed_symbols: 0,
+                        unsigned_symbols: 0,
+                    },
+                    graph_intel: DiagnosticsGraphIntel {
+                        hotspots_computed: false,
+                        hotspots_unavailable_reason: reason.clone(),
+                        incomplete_reason: Some(reason),
+                        ..DiagnosticsGraphIntel::default()
+                    },
+                });
+            };
+
+            let repo_root = self.latest_repo_root()?;
+            let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
+            let in_scope = |file_path: &str| -> bool {
+                scoped_paths.is_empty()
+                    || scoped_paths
+                        .iter()
+                        .any(|scope| devmap_analyze::path_is_under(file_path, scope))
+            };
+
+            // Split token budget across dead symbols and clones so neither
+            // starves the other.
+            let dead_budget = (token_budget / 2).max(DEAD_SYMBOL_TOKENS);
+            let clone_budget = token_budget.saturating_sub(dead_budget).max(128);
+
+            // 1. Dead symbols + abandoned clusters + excluded population.
+            // When scoped, read a generous page before filtering so legacy
+            // dead symbols outside the diff do not starve changed files.
+            let dead_limit = if scoped_paths.is_empty() {
+                (dead_budget / DEAD_SYMBOL_TOKENS) as usize + 1
+            } else {
+                ((dead_budget / DEAD_SYMBOL_TOKENS) as usize)
+                    .saturating_mul(16)
+                    .clamp(512, 8192)
+            };
+            self.cancel.check()?;
+            let dead_page = if let Some(stacked) = self.stacked {
+                stacked.dead_page(dead_limit, &self.cancel)?
+            } else {
+                self.store.dead_page(dead_limit)?
+            };
+            let mut dead = match dead_page {
+                None => unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: "no persisted generation is available".to_string(),
+                }),
+                Some(page) => {
+                    let page_truncated_before_scope =
+                        !scoped_paths.is_empty() && page.total_non_exempt > page.rows.len();
+                    let mut rows: Vec<_> = page
+                        .rows
+                        .into_iter()
+                        .filter(|row| in_scope(&row.file_path))
+                        .collect();
+                    self.locate_dead_evidence(&mut rows)?;
+                    let mut response = budget_take(rows, dead_budget, |_| DEAD_SYMBOL_TOKENS);
+                    response.source_freshness = freshness.clone();
+                    response.excluded = Some(page.excluded);
+                    if scoped_paths.is_empty() {
+                        response.total = u32::try_from(page.total_non_exempt)
+                            .unwrap_or(u32::MAX)
+                            .max(response.shown);
+                        response.hidden = response.total.saturating_sub(response.shown);
+                        response.truncated = response.hidden > 0;
+                    }
+                    response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
+                    if page_truncated_before_scope {
+                        response.walk_incomplete = devmap_analyze::combine_reasons(
+                            response.walk_incomplete.take(),
+                            Some(format!(
+                                "dead symbol scan capped at {} of {} generation rows before path scoping",
+                                dead_limit, page.total_non_exempt
+                            )),
+                        );
+                    }
+                    self.note_failed_parses(&mut response)?;
+                    if let Some(scan) = page.dead_clusters {
+                        if scan.refused_oversized_graph {
+                            response.dead_clusters_incomplete = Some(format!(
+                                "the call graph exceeded {} distinct symbols, so no \
+                                 component scan ran for this generation",
+                                devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
+                            ));
+                        } else {
+                            response.dead_clusters_truncated = scan.truncated_clusters;
+                            let clusters: Vec<_> = scan
+                                .clusters
+                                .into_iter()
+                                .filter(|cluster| {
+                                    scoped_paths.is_empty()
+                                        || cluster.members.iter().any(|member| {
+                                            let file = member.split("::").next().unwrap_or(member);
+                                            in_scope(file)
+                                        })
+                                })
+                                .collect();
+                            response.dead_clusters = Some(clusters);
+                        }
+                    }
+                    response
+                }
+            };
+
+            // 2. Clones (scoped to groups touching any scoped path, keeping
+            // every member of matching groups so the duplicate location is visible).
+            self.cancel.check()?;
+            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
+                stacked.latest_clone_candidates()?
+            } else {
+                self.store.latest_clone_candidates()?
+            };
+            self.cancel.check()?;
+            let summary = devmap_analyze::group_clones(&candidates, unsigned);
+            let matching_clones: Vec<_> = summary
+                .groups
+                .into_iter()
+                .filter(|group| {
+                    scoped_paths.is_empty()
+                        || group.members.iter().any(|member| in_scope(&member.file_path))
+                })
+                .collect();
+            let mut clone_groups = budget_take(matching_clones, clone_budget, clone_group_tokens);
+            clone_groups.source_freshness = freshness.clone();
+            let clones = CloneReport {
+                groups: clone_groups,
+                signed_symbols: summary.signed_symbols,
+                unsigned_symbols: summary.unsigned_symbols,
+            };
+
+            // 3. Extractions + edges for unwired_candidates and graph_intel.
+            self.cancel.check()?;
+            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            self.cancel.check()?;
+            let edges = self
+                .store
+                .latest_edges(0.0)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, edge)| {
+                    self.cancel.check_every(index + 1)?;
+                    resolved_edge_from_stored(edge)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            self.cancel.check()?;
+
+            let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
+            let unwired_total = unwired_scan.paths.len();
+            let unwired_paths: Vec<String> = unwired_scan
+                .paths
+                .into_iter()
+                .filter(|path| in_scope(path))
+                .collect();
+            let mut unwired = UnwiredReport {
+                paths: unwired_paths,
+                total: unwired_total,
+                excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
+                excluded_import_blind: unwired_scan.excluded_import_blind,
+                excluded_not_code: unwired_scan.excluded_not_code,
+                excluded_exempt: unwired_scan.excluded_exempt,
+                incomplete_reason: None,
+            };
+
+            let known_files: std::collections::BTreeSet<&str> = extractions
+                .iter()
+                .map(|ext| ext.file_path.as_str())
+                .collect();
+            let churn = if !include_churn {
+                devmap_analyze::FileChurn::unavailable("churn skipped by caller (--no-churn)")
+            } else {
+                match repo_root.as_deref() {
+                    Some(root) => crate::inventory::churn(Path::new(root)),
+                    None => devmap_analyze::FileChurn::unavailable(
+                        "no repo root recorded for this generation",
+                    ),
+                }
+            };
+            let intel = devmap_analyze::graph_intel(&edges, &churn, &known_files);
+            let god_nodes_truncated = intel.god_nodes_truncated();
+            let circular_imports_truncated = intel.circular_imports_truncated();
+            let hotspots_truncated = intel.hotspots_truncated();
+            let mut graph_intel = DiagnosticsGraphIntel {
+                god_nodes: intel
+                    .god_nodes
+                    .into_iter()
+                    .filter(|node| in_scope(&node.path))
+                    .collect(),
+                god_nodes_total: intel.god_nodes_total,
+                god_nodes_truncated,
+                circular_imports: intel
+                    .circular_imports
+                    .into_iter()
+                    .filter(|cycle| {
+                        scoped_paths.is_empty() || cycle.nodes.iter().any(|node| in_scope(node))
+                    })
+                    .collect(),
+                circular_imports_total: intel.circular_imports_total,
+                circular_imports_truncated,
+                hotspots: intel
+                    .hotspots
+                    .into_iter()
+                    .filter(|spot| in_scope(&spot.path))
+                    .collect(),
+                hotspots_total: intel.hotspots_total,
+                hotspots_truncated,
+                hotspots_computed: intel.hotspots_computed,
+                hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
+                hotspots_churn_truncated: intel.hotspots_churn_truncated,
+                incomplete_reason: None,
+            };
+
+            // Verify single-generation consistency: if the store advanced while
+            // we were reading, mark the sections incomplete rather than
+            // presenting a torn snapshot as clean.
+            let gen_after = self.store.latest_generation_id()?;
+            if gen_after != Some(gen_before) {
+                let torn = format!(
+                    "index generation changed during diagnostics read (started at {gen_before}, ended at {gen_after:?})"
+                );
+                dead.walk_incomplete =
+                    devmap_analyze::combine_reasons(dead.walk_incomplete.take(), Some(torn.clone()));
+                unwired.incomplete_reason = Some(torn.clone());
+                graph_intel.incomplete_reason = Some(torn);
+            }
+
+            Ok(DiagnosticsReport {
+                schema_version: DIAGNOSTICS_SCHEMA_VERSION,
+                generation_id: Some(gen_before),
+                source_freshness: freshness,
+                resolution: ResolutionAvailability::Available,
+                scoped_paths,
+                dead,
+                unwired,
+                clones,
+                graph_intel,
             })
         })
     }
@@ -4183,6 +4601,15 @@ impl<'a> StoreQueryEngine<'a> {
                 limits: crate::doc_drift::Limits::default(),
             },
         )
+    }
+
+    /// Subsystem-level cycle detection, declarative boundary rule checking, and
+    /// optional generation-over-generation structural diffing.
+    pub fn arch_check(
+        &self,
+        opts: &crate::arch_check::ArchCheckOptions,
+    ) -> anyhow::Result<crate::arch_check::ArchCheckReport> {
+        crate::arch_check::arch_check_report(self.store, opts)
     }
 
     /// The symbol rows a ranking runs over: the whole latest generation, or
@@ -5102,6 +5529,7 @@ impl<'a> StoreQueryEngine<'a> {
                 note: None,
                 scope: None,
                 recovery: None,
+                access_accounting: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
@@ -5420,6 +5848,32 @@ fn parse_status_name(outcome: &ParseOutcome) -> &'static str {
     }
 }
 
+/// Options for [`StoreQueryEngine::clones_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct CloneQueryOptions<'a> {
+    pub kind: Option<devmap_analyze::CloneKind>,
+    pub min_nodes: u32,
+    pub under: Option<&'a str>,
+    pub include_tests: bool,
+    pub cross_file_only: bool,
+    pub min_similarity: f32,
+    pub granularity: devmap_analyze::CloneGranularity,
+}
+
+impl Default for CloneQueryOptions<'_> {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            min_nodes: 0,
+            under: None,
+            include_tests: false,
+            cross_file_only: false,
+            min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+            granularity: devmap_analyze::CloneGranularity::Symbols,
+        }
+    }
+}
+
 /// Parse a clone kind from a caller-supplied string.
 ///
 /// `None` for an unrecognised name rather than a default, so a caller can
@@ -5429,6 +5883,16 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
         "exact" => Some(devmap_analyze::CloneKind::Exact),
         "structural" => Some(devmap_analyze::CloneKind::Structural),
         "near" => Some(devmap_analyze::CloneKind::Near),
+        _ => None,
+    }
+}
+
+/// Parse a clone granularity from a caller-supplied string.
+pub fn parse_clone_granularity(name: &str) -> Option<devmap_analyze::CloneGranularity> {
+    match name {
+        "symbols" => Some(devmap_analyze::CloneGranularity::Symbols),
+        "blocks" => Some(devmap_analyze::CloneGranularity::Blocks),
+        "all" => Some(devmap_analyze::CloneGranularity::All),
         _ => None,
     }
 }
@@ -5453,6 +5917,29 @@ pub fn parse_graph_intel_kind(name: &str) -> Option<GraphIntelKind> {
 /// and an absolute path, unless `repo_root` is given and it lies under it, in
 /// which case it is the relative path it denotes — the convention
 /// `contained_repo_path` follows for the other path-taking commands.
+/// Normalize a list of repository-relative (or repo-contained absolute) scope
+/// paths for `diagnostics`. Rejects path traversal (`..`) and out-of-repo
+/// absolute paths, deduplicates and sorts the result, and allows paths that are
+/// absent from the index (e.g. deleted or non-code files in a git diff).
+fn normalize_diagnostic_scopes(
+    paths: &[String],
+    repo_root: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let scope = clone_path_scope(trimmed, repo_root)
+            .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+        normalized.push(scope);
+    }
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
+}
+
 pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, String> {
     let whole = || {
         format!(
@@ -5862,6 +6349,7 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
         resolution: None,
         evidence: Some(evidence),
         details: None,
+        access_mode: None,
     })
 }
 

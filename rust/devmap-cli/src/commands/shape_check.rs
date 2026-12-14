@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::commands::routes::{repo_root_for, report_scan, scan_budget};
-use crate::output::{emit_json, open_for_read, ReadStore};
+use crate::output::{open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "ShapeCheck")]
@@ -45,13 +45,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             devmap_query::api_routes::shape_check(&root, &graph, &budget, filter.as_deref())
         }
     };
-    match &read_store {
-        ReadStore::Plain(_) if cli.json => emit_json(cli, &checked)?,
-        _ if cli.json => read_store.emit_answer(cli, checked)?,
-        _ => {
-            report_shape_check(&checked);
-            read_store.warn_incomplete()?;
-        }
+    if cli.json {
+        read_store.emit_answer(cli, checked)?;
+    } else {
+        report_shape_check(&checked);
+        read_store.warn_incomplete()?;
     }
     Ok(())
 }

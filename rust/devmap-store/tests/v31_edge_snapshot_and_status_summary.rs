@@ -307,16 +307,15 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 }
 
 #[test]
-fn v32_store_migrates_cleanly_to_v33_and_stamps_the_current_reader_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 37);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 37);
+fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
+    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
 
     let (dir, _repo, db) = build_fixture("v32-compat");
-    // v33 and v34 kept the floor at 30; v35 raised it (it replaces the literal
-    // value index an older reader's schema gate demands), so a fresh store
-    // stamps 35.
+    // A fresh v33 store stamps min_reader_schema = 30 so v30 read-only readers
+    // (such as embedding readers) can still open it without re-vendoring.
     {
         let conn = Connection::open(&db).unwrap();
         let floor: i32 = conn
@@ -324,13 +323,9 @@ fn v32_store_migrates_cleanly_to_v33_and_stamps_the_current_reader_floor() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(floor, MIN_READER_SCHEMA_VERSION);
+        assert_eq!(floor, 30);
 
-        conn.execute_batch(v27_shape::REDUCE_V37_TO_V36).unwrap();
-
-        conn.execute_batch(v27_shape::REDUCE_V36_TO_V35).unwrap();
-        conn.execute_batch(v27_shape::REDUCE_V35_TO_V34).unwrap();
-
+        conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();
         conn.execute_batch("PRAGMA user_version = 32;").unwrap();
@@ -345,8 +340,8 @@ fn v32_store_migrates_cleanly_to_v33_and_stamps_the_current_reader_floor() {
         Some((32, CURRENT_SCHEMA_VERSION))
     );
 
-    // Read-write open migrates v32 -> v33 -> v34 -> v35 cleanly and preserves full queryability.
-    let rw = Store::open(&db).expect("v32 migrates to v35");
+    // Read-write open migrates v32 -> v33 -> v34 -> v35 -> v36 -> v37 -> v38 -> v39 cleanly and preserves full queryability.
+    let rw = Store::open(&db).expect("v32 migrates to v39");
     let edges = rw.generation_edges().unwrap().expect("fallback edges");
     assert!(!edges.is_empty());
     let status = rw.status(&db.to_string_lossy()).unwrap();

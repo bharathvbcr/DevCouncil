@@ -57,6 +57,7 @@ func runPRGate(args []string) int {
                      [--access-provenance=true|false]
                      [--allow-incomplete-blast]
                      [--graph-enrich=true|false] [--graph-budget N]
+                     [--strict-unattributed] [--full-suite-verified SHA]
                      [--coverage PATH] [--test-attestation PATH] [--timeout 5m]
                      [--llm-review --budget-cap-usd USD [--bedrock-region R]
                       [--bedrock-model ID] [--bedrock-tier flex|batch]
@@ -75,38 +76,40 @@ Exit codes:
 	}
 
 	var (
-		baseFlag             string
-		headFlag             string
-		lastReviewedFlag     string
-		lastMergeBaseFlag    string
-		repoFlag             string
-		projectRootFlag      string
-		modeFlag             string
-		devmapFlag           string
-		dcverifyFlag         string
-		dcredactFlag         string
-		formatFlag           string
-		jsonOut              string
-		markdownOut          string
-		sarifOut             string
-		emitAnnotations      bool
-		buildIndex           bool
-		allowIncompleteBlast bool
-		accessProvenance     bool
-		graphEnrich          bool
-		blastDetailFlag      string
-		graphBudget          int
-		coveragePath         string
-		testAttestationPath  string
-		timeout              time.Duration
-		llmReview            bool
-		bedrockRegion        string
-		bedrockModel         string
-		bedrockTier          string
-		budgetCapUSD         float64
-		budgetLedger         string
-		reviewRecordOut      string
-		signingKeyID         string
+		baseFlag              string
+		headFlag              string
+		lastReviewedFlag      string
+		lastMergeBaseFlag     string
+		repoFlag              string
+		projectRootFlag       string
+		modeFlag              string
+		devmapFlag            string
+		dcverifyFlag          string
+		dcredactFlag          string
+		formatFlag            string
+		jsonOut               string
+		markdownOut           string
+		sarifOut              string
+		emitAnnotations       bool
+		buildIndex            bool
+		allowIncompleteBlast  bool
+		accessProvenance      bool
+		strictUnattributed    bool
+		fullSuiteVerifiedFlag string
+		graphEnrich           bool
+		blastDetailFlag       string
+		graphBudget           int
+		coveragePath          string
+		testAttestationPath   string
+		timeout               time.Duration
+		llmReview             bool
+		bedrockRegion         string
+		bedrockModel          string
+		bedrockTier           string
+		budgetCapUSD          float64
+		budgetLedger          string
+		reviewRecordOut       string
+		signingKeyID          string
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -129,6 +132,8 @@ Exit codes:
 	fs.BoolVar(&allowIncompleteBlast, "allow-incomplete-blast", false, "allow incomplete DevMap blast analysis by downgrading completeness gaps to notices (never read from PR tree)")
 	fs.BoolVar(&graphEnrich, "graph-enrich", true, "run bounded DevMap neighbors, deps, dead, and preview enrichment after blast")
 	fs.IntVar(&graphBudget, "graph-budget", prgate.DefaultGraphBudget, "token budget per DevMap enrichment query")
+	fs.BoolVar(&strictUnattributed, "strict-unattributed", false, "promote outside_every_symbol blast notices to degraded checks")
+	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.StringVar(&testAttestationPath, "test-attestation", "", "optional Go test attestation JSON path bound to --head")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
@@ -240,6 +245,10 @@ Exit codes:
 			console.Errorf("pr-gate: --last-merge-base-sha must be a 40-character lowercase hex commit SHA (got %q)\n", lastMergeBaseFlag)
 			return prgate.ExitUsage
 		}
+		if fullSuiteVerifiedFlag != "" && !gitrev.IsSHA40(fullSuiteVerifiedFlag) {
+			console.Errorf("pr-gate: --full-suite-verified must be a 40-character lowercase hex commit SHA (got %q)\n", fullSuiteVerifiedFlag)
+			return prgate.ExitUsage
+		}
 	}
 
 	_, exitCode := evaluateAndEmitPRGate(ctx, prGateEvalOptions{
@@ -263,6 +272,8 @@ Exit codes:
 		Timeout:              timeout,
 		AccessProvenance:     accessProvenance,
 		AllowIncompleteBlast: allowIncompleteBlast,
+		StrictUnattributed:   strictUnattributed,
+		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
 		GraphEnrich:          graphEnrich,
 		BlastDetail:          blastDetail,
 		GraphBudget:          graphBudget,

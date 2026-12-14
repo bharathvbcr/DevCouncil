@@ -2015,6 +2015,58 @@ impl StackedStore {
         ))
     }
 
+    /// Why the base's unwired-file scan is not reported over this lane, or
+    /// `None` when the delta changes nothing. The scan is a whole-graph pass
+    /// over the base; a delta that adds or removes imports or files makes the
+    /// base's unwired list stale, so it is dropped rather than passed through.
+    pub fn unwired_dropped_reason(&self) -> Option<String> {
+        let delta = self.delta_files_summary()?;
+        Some(format!(
+            "unwired candidates are not reported over this lane: the base's unwired scan cannot see the stacked delta, which {delta}; run `devmap build` for the unwired-file list"
+        ))
+    }
+
+    /// "edits or adds N file(s) (..) and deletes M (..)" for the delta, or
+    /// `None` when it changes nothing.
+    fn delta_files_summary(&self) -> Option<String> {
+        if !self.has_delta_changes() {
+            return None;
+        }
+        let mut edited: Vec<String> = self
+            .overlay
+            .modified_files
+            .keys()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let mut deleted: Vec<String> = self
+            .overlay
+            .tombstoned_files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        edited.sort();
+        deleted.sort();
+        let name = |files: &[String]| {
+            let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
+            format!(
+                "{}{}",
+                shown.join(", "),
+                if files.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            )
+        };
+        Some(format!(
+            "edits or adds {} file(s) ({}) and deletes {} ({})",
+            edited.len(),
+            name(&edited),
+            deleted.len(),
+            name(&deleted)
+        ))
+    }
+
     /// What a lane answer may be missing, or `None` when it is complete.
     ///
     /// A lane answers from an immutable base plus a delta that a detached hook
@@ -2132,7 +2184,7 @@ impl StackedStore {
         self.overlay.rebuild_delta_edges();
         self.delta_extraction_schema_version =
             Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string());
-        self.invalidate_merged_edges()
+        self.invalidate_merged_caches()
     }
 
     /// Mark `rel_path` as deleted in the worktree's private `delta.sqlite` and
@@ -2161,7 +2213,7 @@ impl StackedStore {
             base_syms.get(&normalized),
         );
         self.overlay.rebuild_delta_edges();
-        self.invalidate_merged_edges()
+        self.invalidate_merged_caches()
     }
 
     /// Clear `rel_path` from `delta.sqlite` when it matches the base snapshot again.
@@ -2179,12 +2231,12 @@ impl StackedStore {
         self.writable_delta()?.remove_clean_file(&normalized)?;
         self.overlay.clear_path(&normalized);
         self.overlay.rebuild_delta_edges();
-        self.invalidate_merged_edges()
+        self.invalidate_merged_caches()
     }
 
-    /// Drop the caches built from the overlay that was just patched: the
-    /// merged edge index and the merged dead-analysis answer.
-    fn invalidate_merged_edges(&mut self) -> Result<()> {
+    /// Drop every cache derived from the overlay: the merged edge index and
+    /// the merged dead-analysis diagnostics. Every overlay patch calls this.
+    fn invalidate_merged_caches(&mut self) -> Result<()> {
         *self
             .merged_edges
             .get_mut()
@@ -2429,7 +2481,7 @@ impl StackedStore {
                         self.delta_extraction_schema_version = delta.extraction_schema_version()?;
                     }
                 }
-                self.invalidate_merged_edges()?;
+                self.invalidate_merged_caches()?;
             }
             None
         };
@@ -3764,6 +3816,88 @@ impl StackedStore {
         ));
         unsigned += devmap_analyze::clone_coverage(&delta_extractions).unsigned_symbols;
         Ok((candidates, unsigned))
+    }
+
+    /// Read base generation architecture merged with per-worktree `delta.sqlite`
+    /// overrides (dirty files, tombstones, and cross-subsystem delta edges).
+    pub fn latest_architecture(&self) -> Result<Option<devmap_store::StoredArchitecture>> {
+        let Some(base_arch) = self.base.latest_architecture()? else {
+            return Ok(None);
+        };
+        let Some(delta) = self.delta.as_ref() else {
+            return Ok(Some(base_arch));
+        };
+        let overrides = delta.load_architecture_overrides()?;
+        if overrides.dirty_paths.is_empty()
+            && overrides.file_subsystems.is_empty()
+            && overrides.subsystem_edges.is_empty()
+        {
+            return Ok(Some(base_arch));
+        }
+        let snapshot = delta.load_snapshot()?;
+        Ok(Some(crate::architecture::merge_architecture_with_delta(
+            base_arch,
+            &overrides,
+            &snapshot.symbols,
+            &snapshot.edges,
+        )))
+    }
+
+    /// Execute a live, filtered, token-budgeted architecture query over this
+    /// stacked worktree lane.
+    pub fn architecture(
+        &self,
+        query: &crate::architecture::ArchitectureQuery,
+    ) -> Result<crate::architecture::ArchitectureReport> {
+        let Some(merged) = self.latest_architecture()? else {
+            return Ok(crate::architecture::ArchitectureReport::unavailable(
+                "no persisted generation is available",
+            ));
+        };
+        let mut report = crate::architecture::build_architecture_report(merged, query);
+        if self.has_delta_changes() {
+            report.source_freshness = self.delta_source_freshness();
+        } else {
+            report.source_freshness =
+                crate::model::SourceFreshness::from_store(self.base.query_source_freshness());
+        }
+        Ok(report)
+    }
+
+    pub fn latest_clone_block_candidates(&self) -> Result<Vec<devmap_analyze::CloneCandidate>> {
+        let mut candidates = self.base.latest_clone_block_candidates()?;
+        if !self.has_delta_changes() {
+            return Ok(candidates);
+        }
+        candidates.retain(|cand| {
+            let p = Path::new(&cand.file_path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self.overlay.is_symbol_tombstoned(&cand.qualified_name)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            if let Some(ext) = self.overlay.added_extractions.get(path) {
+                for block in &ext.clone_blocks {
+                    candidates.push(devmap_analyze::CloneCandidate {
+                        file_path: path.clone(),
+                        symbol_name: block.owner_name.clone(),
+                        qualified_name: block.owner_qualified_name.clone(),
+                        span_start: block.span.start_byte,
+                        span_end: block.span.end_byte,
+                        kind: devmap_extract::model::SymbolKind::Function,
+                        exact: block.exact,
+                        structural: block.structural,
+                        nodes: block.nodes,
+                        sketch: block.sketch,
+                        is_block: true,
+                        block_kind: Some(block.block_kind.clone()),
+                    });
+                }
+            }
+        }
+        Ok(candidates)
     }
 
     pub fn latest_symbol_sizes(&self) -> Result<(Vec<devmap_analyze::SymbolSizeRecord>, usize)> {
@@ -6294,11 +6428,11 @@ fn collect_target_dirty_nodes(
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
     cancel.check()?;
     if is_worktree {
-        let diff_out = run_git_bytes(git_dir, &["diff", "--name-status", "-z", base_ref, "--"])?;
+        let diff_out = run_git_checked(git_dir, &["diff", "--name-status", "-z", base_ref, "--"])?;
         for (p, k) in parse_nul_name_status(&diff_out) {
             delta_map.insert(p, k);
         }
-        if let Ok(untracked) = run_git_bytes(
+        if let Ok(untracked) = run_git_checked(
             git_dir,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         ) {
@@ -6312,7 +6446,7 @@ fn collect_target_dirty_nodes(
         // Every later diff names the commit id, never the caller's text.
         target_sha = resolve_commit_sha(repo_root, target)
             .with_context(|| format!("target revision or worktree not found: {target}"))?;
-        let diff_out = run_git_bytes(
+        let diff_out = run_git_checked(
             repo_root,
             &["diff", "--name-status", "-z", base_ref, &target_sha, "--"],
         )?;
@@ -6355,7 +6489,7 @@ fn collect_target_dirty_nodes(
         }
 
         let spec = format!("{base_ref}:{rel_path}");
-        let Ok(blob_bytes) = run_git_bytes(git_dir, &["show", &spec]) else {
+        let Ok(blob_bytes) = run_git_checked(git_dir, &["show", &spec]) else {
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
             continue;
         };
@@ -6375,7 +6509,7 @@ fn collect_target_dirty_nodes(
 
         cancel.check()?;
         let diff_bytes = if is_worktree {
-            run_git_bytes(
+            run_git_checked(
                 git_dir,
                 &[
                     "diff",
@@ -6387,7 +6521,7 @@ fn collect_target_dirty_nodes(
                 ],
             )
         } else {
-            run_git_bytes(
+            run_git_checked(
                 repo_root,
                 &[
                     "diff",
@@ -6473,7 +6607,7 @@ pub fn query_semantic_conflicts(
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| {
-            run_git_bytes(repo_root, &["rev-parse", "HEAD"])
+            run_git_checked(repo_root, &["rev-parse", "HEAD"])
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok())
                 .map(|s| s.trim().to_string())
@@ -11370,9 +11504,7 @@ mod tests {
         assert!(paged.shown < paged.total);
         assert!(paged.truncated);
 
-        // Patching the overlay invalidates the cache. (The PR exercised this
-        // through `reload_overlay`, which the branch replaced with incremental
-        // overlay patching; every patch path goes through the same invalidation.)
+        // Patching the overlay invalidates the cache.
         drop(engine);
         let mut dirty = dirty;
         dirty.record_deleted_file("src/fresh.rs").unwrap();
@@ -13483,6 +13615,83 @@ mod tests {
             STACKED_MERGE_FULL_FALLBACKS.with(|c| c.get()),
             1,
             "affected closure >= half of corpus must fall back to full resolver and cache result"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[test]
+    fn stacked_architecture_merges_live_worktree_edits_and_deletions() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-arch-live-delta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("api")).unwrap();
+        fs::create_dir_all(anchor.join("store")).unwrap();
+        fs::write(
+            anchor.join("store/db.ts"),
+            "export function fetchRow() { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("api/handler.ts"),
+            "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["store/db.ts", "api/handler.ts"]);
+
+        let lane = add_lane(&anchor, &root, "lane-arch");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // Add a new file in a new `service` subsystem importing `../store/db`.
+        fs::create_dir_all(lane.join("service")).unwrap();
+        fs::write(
+            lane.join("service/worker.ts"),
+            "import { fetchRow } from '../store/db';\nexport function runJob() { return fetchRow(); }\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let report = stacked
+            .architecture(&crate::ArchitectureQuery::default())
+            .expect("stacked architecture after add");
+        assert!(
+            report
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "service"),
+            "expected new `service` subsystem from delta: {report:?}"
+        );
+        assert!(
+            report
+                .edges
+                .iter()
+                .any(|e| e.source_subsystem == "service" && e.target_subsystem == "store"),
+            "expected live `service -> store` edge from delta: {report:?}"
+        );
+
+        // Delete `api/handler.ts` in the worktree and sync -> `api` subsystem disappears.
+        fs::remove_file(lane.join("api/handler.ts")).unwrap();
+        stacked.sync_file_from_disk("api/handler.ts").unwrap();
+        let after_delete = stacked
+            .architecture(&crate::ArchitectureQuery::default())
+            .expect("stacked architecture after delete");
+        assert!(
+            !after_delete
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "api"),
+            "tombstoned `api` subsystem should be absent: {after_delete:?}"
         );
 
         let _ = remove_readonly_tree(&root);

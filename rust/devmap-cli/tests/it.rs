@@ -48,6 +48,7 @@ mod a_v98_extraction_is_not_served_after_the_bump;
 mod a_workspace_registry_is_trusted_only_when_untracked;
 mod agents_install;
 mod api_views_are_honest;
+mod arch_check_and_history;
 mod artifacts_say_when_they_lag_the_store;
 mod ast_reports_its_own_totals;
 mod attack_ah_damaged_store;
@@ -119,6 +120,9 @@ mod passive_diagnostics;
 mod paths_answers_about_one_repository;
 mod paths_answers_without_opening_a_store;
 mod phase1_status_doctor_mcp;
+// Both of its tests read Linux `/proc`; on other targets it would compile to
+// nothing but unused helpers.
+#[cfg(target_os = "linux")]
 mod process_inspection_hardening;
 mod record_names_no_private_identity;
 mod redirected_stdout_has_no_terminal_control_bytes;

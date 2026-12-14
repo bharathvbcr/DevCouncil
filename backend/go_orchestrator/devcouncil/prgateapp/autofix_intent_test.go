@@ -232,13 +232,23 @@ func TestCreateInstallationTokenRemainsStrictlyReadOnlyContents(t *testing.T) {
 	if gotPerms["checks"] != "write" {
 		t.Fatalf("checks permission = %q, want \"write\"", gotPerms["checks"])
 	}
-	// #356 (Stage 2 review) added pull_requests: write to the read-only
-	// installation token so review comments can be posted; contents stays read.
-	if gotPerms["pull_requests"] != "write" {
-		t.Fatalf("pull_requests permission = %q, want \"write\"", gotPerms["pull_requests"])
+	// #342 deliberately adds read-only pull_requests for sibling PR dedup.
+	// #356's Stage 2 review comments use a separate pull_requests:write token
+	// (CreateReviewInstallationToken), so the job token stays read.
+	if gotPerms["pull_requests"] != "read" {
+		t.Fatalf("pull_requests permission = %q, must stay strictly \"read\"", gotPerms["pull_requests"])
 	}
 	if len(gotPerms) != 3 {
 		t.Fatalf("unexpected extra permissions requested: %+v", gotPerms)
+	}
+
+	gotPerms = nil
+	reviewTok, err := client.CreateReviewInstallationToken(context.Background(), 99, "widget")
+	if err != nil || reviewTok == "" {
+		t.Fatalf("CreateReviewInstallationToken: tok=%q err=%v", reviewTok, err)
+	}
+	if len(gotPerms) != 1 || gotPerms["pull_requests"] != "write" {
+		t.Fatalf("review token must request strictly pull_requests:write, got %+v", gotPerms)
 	}
 }
 
@@ -266,7 +276,7 @@ func TestForkPRMarksCrossRepositoryInIntent(t *testing.T) {
 	if !ev.IsCrossRepository() {
 		t.Fatal("expected fork PR to report IsCrossRepository() == true")
 	}
-	intent := BuildAutoFixIntent(prGateJob{event: ev, owner: "acme", repoName: "widget"}, CheckRunRequest{Conclusion: "failure"}, nil, time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC))
+	intent := BuildAutoFixIntent(prGateJob{owner: "acme", repoName: "widget", pullNumber: ev.PullRequest.Number, baseSHA: ev.PullRequest.Base.SHA, headSHA: ev.PullRequest.Head.SHA, headRef: ev.PullRequest.Head.Ref, crossRepository: ev.IsCrossRepository()}, CheckRunRequest{Conclusion: "failure"}, nil, time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC))
 	if !intent.IsCrossRepository {
 		t.Fatal("expected intent.IsCrossRepository == true for fork PR")
 	}

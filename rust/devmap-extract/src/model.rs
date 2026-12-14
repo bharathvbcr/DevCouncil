@@ -1015,14 +1015,21 @@ impl ExtractedSymbol {
     }
 }
 
-/// Number of 32-bit MinHash components in a symbol's body sketch.
+/// Number of MinHash values stored in a compact AST shingle sketch.
 ///
-/// 32 × 4 = 128 bytes per signed symbol: compact enough to keep SQLite store
-/// size bounded while supporting 8-band × 4-row LSH for Type-3 near-clones.
-pub const BODY_SKETCH_LEN: usize = 32;
+/// 32 `u32` values (128 bytes) partition into 8 LSH bands of 4 rows each,
+/// giving >98% recall at Jaccard >= 0.80 with <0.1% false candidate rate for
+/// unrelated bodies.
+pub const SHINGLE_SKETCH_LEN: usize = 32;
 
-/// Fixed-size MinHash sketch over body AST k-shingles.
-pub type BodySketch = [u32; BODY_SKETCH_LEN];
+/// The name PR #306 gave [`SHINGLE_SKETCH_LEN`]. Both pull requests stored the
+/// same 32 × `u32` MinHash sketch in the same `sketch` field; the merge keeps
+/// one producer (PR #307's AST shingle sketch) and this name for callers
+/// written against PR #306.
+pub const BODY_SKETCH_LEN: usize = SHINGLE_SKETCH_LEN;
+
+/// Fixed-size MinHash sketch over body AST shingles.
+pub type BodySketch = [u32; SHINGLE_SKETCH_LEN];
 
 /// Two hashes and an optional MinHash sketch of one symbol body, from
 /// [`crate::clonesig`].
@@ -1039,10 +1046,33 @@ pub struct BodySignature {
     /// Non-comment nodes hashed. The weight behind a match — a 500-node
     /// collision is evidence, a 24-node one is a coincidence waiting to happen.
     pub nodes: u32,
-    /// Compact MinHash sketch over body AST k-shingles for Type-3 near-clone
-    /// detection. `None` for pre-migration rows or unsigned symbols.
+    /// Compact AST shingle MinHash sketch for Type-3 near-clone LSH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sketch: Option<BodySketch>,
+    pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
+}
+
+/// An eligible compound sub-function AST block (loop, conditional, match arm,
+/// try/catch, or statement block) extracted from a `Function` or `Method` body
+/// for sub-function clone detection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedCloneBlock {
+    /// Bare name of the owning function or method.
+    pub owner_name: String,
+    /// Qualified name of the owning function or method.
+    pub owner_qualified_name: String,
+    /// Grammar node kind of the compound block (e.g. `for_statement`, `if_statement`).
+    pub block_kind: String,
+    /// Byte span of the block in the source file.
+    pub span: Span,
+    /// Delimited exact hash (Type-1).
+    pub exact: u64,
+    /// Delimited structural hash (Type-2).
+    pub structural: u64,
+    /// Non-comment AST node count.
+    pub nodes: u32,
+    /// Compact AST shingle MinHash sketch for Type-3 near-clone LSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2634,6 +2664,10 @@ pub struct Extraction {
     /// non-PHP files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub php_namespace_scopes: Vec<PhpNamespaceScope>,
+    /// Eligible compound sub-function AST blocks extracted from `Function` and
+    /// `Method` bodies for sub-function clone detection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clone_blocks: Vec<ExtractedCloneBlock>,
     /// Static process-invocation sites (`exec.CommandContext`, `Command::new`,
     /// `execFileSync`, `subprocess.run`) extracted for deterministic
     /// cross-language seam resolution. Sorted and deduplicated.

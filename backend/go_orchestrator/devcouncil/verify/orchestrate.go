@@ -277,6 +277,22 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
 	}
 
+	// Unified, diff-scoped DevMap structural diagnostics: evaluates a
+	// pre-fetched `devmap diagnostics` envelope (dead symbols, abandoned
+	// clusters, unwired files, clones, graph_intel) over changed/planned files
+	// without ever deleting code. A live DevMap client is evaluated by the
+	// multi-query structural pass below instead, so one run never reports the
+	// same structural finding from both evaluators.
+	if in.DevMapDiagnostics != nil || in.DevMapDiagnosticsErr != nil {
+		scopePaths := in.ChangedFiles
+		if len(scopePaths) == 0 {
+			scopePaths = plannedExpectingChange(planned)
+		}
+		structEval := EvaluateStructuralDiagnostics(taskID, in.DevMapDiagnostics, in.DevMapDiagnosticsErr, scopePaths, meta.GateMode)
+		gaps = append(gaps, structEval.Gaps...)
+		meta.DegradedReasons = append(meta.DegradedReasons, structEval.DegradedReasons...)
+	}
+
 	if in.DevMap != nil {
 		scopedFiles := in.ChangedFiles
 		if len(scopedFiles) == 0 {

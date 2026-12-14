@@ -308,11 +308,20 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
         let grew = after[table] - rows;
         // `generation_dead_symbols` is a whole-graph result, written per
         // generation in full (see `MIGRATION_V27_TO_V28`), and `generations` and
-        // `build_history` get a row per build by definition.
+        // `build_history` get a row per build by definition. The v36 architecture
+        // tables (#295, `MIGRATION_V35_TO_V36`) are the same kind of result:
+        // subsystem detection is whole-graph, and each generation stores its own
+        // normalized snapshot so live queries never parse `analysis_json`.
         if *rows >= 100
             && !matches!(
                 table.as_str(),
-                "generations" | "build_history" | "generation_dead_symbols"
+                "generations"
+                    | "build_history"
+                    | "generation_dead_symbols"
+                    | "generation_layers"
+                    | "generation_subsystems"
+                    | "generation_file_subsystems"
+                    | "generation_subsystem_edges"
             )
         {
             assert!(
@@ -471,7 +480,7 @@ fn literal_index_rootpage(conn: &rusqlite::Connection) -> Option<i64> {
     use rusqlite::OptionalExtension;
     conn.query_row(
         "SELECT rootpage FROM sqlite_master
-          WHERE type = 'index' AND name = 'idx_payload_literals_bucket_value'
+          WHERE type = 'index' AND name = 'idx_payload_literals_value'
             AND tbl_name = 'payload_literals'",
         [],
         |row| row.get(0),
@@ -498,7 +507,7 @@ fn assert_integrity_ok(conn: &rusqlite::Connection) {
 }
 
 /// Cold writes into an empty `payload_literals` table drop and rebuild
-/// `idx_payload_literals_bucket_value` once, while incremental writes keep it live
+/// `idx_payload_literals_value` once, while incremental writes keep it live
 /// without dropping it and continue indexing new literals on the same `Store`.
 #[test]
 fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
@@ -509,7 +518,7 @@ fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
     let inspect = rusqlite::Connection::open(&db).unwrap();
     assert!(
         literal_index_rootpage(&inspect).is_some(),
-        "schema creation must install idx_payload_literals_bucket_value"
+        "schema creation must install idx_payload_literals_value"
     );
     let schema_before_cold = schema_version(&inspect);
 
@@ -529,21 +538,17 @@ fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
         .unwrap();
 
     let rootpage_after_cold = literal_index_rootpage(&inspect)
-        .expect("cold write must rebuild idx_payload_literals_bucket_value");
+        .expect("cold write must rebuild idx_payload_literals_value");
     let schema_after_cold = schema_version(&inspect);
     assert!(
         schema_after_cold > schema_before_cold,
-        "cold write with literals must drop and rebuild idx_payload_literals_bucket_value \
+        "cold write with literals must drop and rebuild idx_payload_literals_value \
          (schema_version stayed at {schema_after_cold})"
     );
     assert_integrity_ok(&inspect);
 
     let plan: Vec<String> = inspect
-        .prepare(
-            // Exact literal search probes each live bucket (schema v35).
-            "EXPLAIN QUERY PLAN SELECT symbol_ord FROM payload_literals \
-             WHERE (payload_id / 64) = 0 AND value = ?1",
-        )
+        .prepare("EXPLAIN QUERY PLAN SELECT symbol_name FROM payload_literals WHERE value = ?1")
         .unwrap()
         .query_map(["value-0-0"], |row| row.get::<_, String>(3))
         .unwrap()
@@ -551,8 +556,8 @@ fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
         .collect();
     assert!(
         plan.iter()
-            .any(|detail| detail.contains("idx_payload_literals_bucket_value")),
-        "query by literal value must use idx_payload_literals_bucket_value: {plan:?}"
+            .any(|detail| detail.contains("idx_payload_literals_value")),
+        "query by literal value must use idx_payload_literals_value: {plan:?}"
     );
     let cold_hits: i64 = inspect
         .query_row(
@@ -574,11 +579,11 @@ fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
         .unwrap();
 
     let rootpage_after_inc = literal_index_rootpage(&inspect)
-        .expect("incremental write must keep idx_payload_literals_bucket_value");
+        .expect("incremental write must keep idx_payload_literals_value");
     let schema_after_inc = schema_version(&inspect);
     assert_eq!(
         rootpage_after_inc, rootpage_after_cold,
-        "incremental write must not drop and recreate idx_payload_literals_bucket_value"
+        "incremental write must not drop and recreate idx_payload_literals_value"
     );
     assert_eq!(
         schema_after_inc, schema_after_cold,
@@ -606,7 +611,7 @@ fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
 }
 
 /// A cold write with no insertable literals (empty or NUL-only) leaves
-/// `idx_payload_literals_bucket_value` untouched instead of dropping and rebuilding it.
+/// `idx_payload_literals_value` untouched instead of dropping and rebuilding it.
 #[test]
 fn cold_write_with_no_insertable_literals_leaves_literal_index_untouched() {
     let dir = tmp_dir("write-breakdown-literal-index-zero");
@@ -615,7 +620,7 @@ fn cold_write_with_no_insertable_literals_leaves_literal_index_untouched() {
 
     let inspect = rusqlite::Connection::open(&db).unwrap();
     let rootpage_before = literal_index_rootpage(&inspect)
-        .expect("schema creation must install idx_payload_literals_bucket_value");
+        .expect("schema creation must install idx_payload_literals_value");
     let schema_before = schema_version(&inspect);
 
     let files = [("plain.py", "def plain():\n    return 42\n")];
@@ -638,7 +643,7 @@ fn cold_write_with_no_insertable_literals_leaves_literal_index_untouched() {
     assert_eq!(
         literal_index_rootpage(&inspect),
         Some(rootpage_before),
-        "zero-literal cold write must leave idx_payload_literals_bucket_value untouched"
+        "zero-literal cold write must leave idx_payload_literals_value untouched"
     );
     assert_eq!(
         schema_version(&inspect),
@@ -652,7 +657,7 @@ fn cold_write_with_no_insertable_literals_leaves_literal_index_untouched() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// If a cold write fails mid-insert after dropping `idx_payload_literals_bucket_value`,
+/// If a cold write fails mid-insert after dropping `idx_payload_literals_value`,
 /// transaction rollback restores the index cleanly and a subsequent write on
 /// the same `Store` succeeds.
 #[test]
@@ -663,7 +668,7 @@ fn failed_cold_write_rolls_back_literal_index_drop_cleanly() {
 
     let inspect = rusqlite::Connection::open(&db).unwrap();
     let rootpage_before = literal_index_rootpage(&inspect)
-        .expect("schema creation must install idx_payload_literals_bucket_value");
+        .expect("schema creation must install idx_payload_literals_value");
     // Fail on the second literal insert so the first insert populates the
     // cached statement while the index is absent before the write aborts.
     inspect
@@ -695,7 +700,7 @@ fn failed_cold_write_rolls_back_literal_index_drop_cleanly() {
     assert_eq!(
         literal_index_rootpage(&inspect),
         Some(rootpage_before),
-        "transaction rollback must restore idx_payload_literals_bucket_value"
+        "transaction rollback must restore idx_payload_literals_value"
     );
     let remaining: i64 = inspect
         .query_row("SELECT COUNT(*) FROM payload_literals", [], |row| {
@@ -720,7 +725,7 @@ fn failed_cold_write_rolls_back_literal_index_drop_cleanly() {
 
     assert!(
         literal_index_rootpage(&inspect).is_some(),
-        "recovered cold write must rebuild idx_payload_literals_bucket_value"
+        "recovered cold write must rebuild idx_payload_literals_value"
     );
     assert_integrity_ok(&inspect);
     let hits: i64 = inspect

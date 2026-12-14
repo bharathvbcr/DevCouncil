@@ -13,11 +13,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 use devmap_extract::languages::{liveness_unit_for_language, LivenessUnit};
 #[cfg(feature = "parse")]
 use devmap_extract::model::{ExtractedSymbol, ParseOutcome};
+use devmap_extract::subprocess::{git, run_bounded, Bounds, Captured};
 use devmap_store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -169,25 +171,28 @@ fn validate_rev(rev: &str, label: &str) -> Result<String> {
 }
 
 /// Bounds for every git read here. A diff-check runs inside the PR gate, so a
-/// git that hangs or floods must fail the check rather than the gate.
-const GIT_BOUNDS: devmap_extract::subprocess::Bounds = devmap_extract::subprocess::Bounds {
-    deadline: std::time::Duration::from_secs(30),
-    stdout_cap: 64 * 1024 * 1024,
+/// git that hangs or floods must fail the check rather than the gate: a
+/// rev-parse or a name-status listing that does not answer in this time, or
+/// answers with more than this many bytes, is an error rather than a partial
+/// change set.
+const GIT_BOUNDS: Bounds = Bounds {
+    deadline: Duration::from_secs(60),
+    stdout_cap: 32 * 1024 * 1024,
     stderr_cap: 64 * 1024,
 };
 
 /// Run git in `root` through the kernel's bounded runner (deadline, output
-/// caps, no prompts), with `stdout_cap` as the stdout bound.
-fn run_git(
-    root: &Path,
-    args: &[&str],
-    stdout_cap: usize,
-) -> Result<devmap_extract::subprocess::Captured> {
-    let mut command = devmap_extract::subprocess::git(root, args.iter().copied())
+/// caps, no prompts), with `stdout_cap` as the stdout bound. A spawn failure
+/// or a missed deadline is an `Err`; a non-zero exit and a capped stdout
+/// (`stdout_truncated`) are returned for the caller to judge, because a blob
+/// read cut one byte past its limit is how an over-budget blob is recognised.
+/// Every caller refuses a truncated answer as incomplete.
+fn run_git(root: &Path, args: &[&str], stdout_cap: usize) -> Result<Captured> {
+    let mut command = git(root, args.iter().copied())
         .map_err(|e| anyhow::anyhow!("git {args:?} in {}: {e}", root.display()))?;
-    devmap_extract::subprocess::run_bounded(
+    run_bounded(
         &mut command,
-        devmap_extract::subprocess::Bounds {
+        Bounds {
             stdout_cap,
             ..GIT_BOUNDS
         },
@@ -207,6 +212,12 @@ fn git_rev_parse(root: &Path, rev: &str) -> Result<String> {
         anyhow::bail!(
             "git rev-parse {rev} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    if out.stdout_truncated {
+        anyhow::bail!(
+            "git rev-parse {rev} produced more than {} bytes; the answer would be incomplete",
+            GIT_BOUNDS.stdout_cap
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())

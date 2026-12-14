@@ -1417,19 +1417,6 @@ pub const INDEXES_REMOVED_BY_V28: &[&str] = &[
     "idx_file_payloads_identity",
 ];
 
-/// Indexes removed by v35 (`MIGRATION_V34_TO_V35`) whose `CREATE INDEX` is
-/// still in an earlier batch of [`FRESH_SCHEMA_BATCHES`].
-pub const INDEXES_REMOVED_BY_V35: &[&str] = &["idx_payload_literals_value"];
-
-/// Bucket width (in `payload_id`s) for `idx_payload_literals_bucket_value`.
-///
-/// Partitioning the literal-value index by `payload_id / LITERAL_VALUE_BUCKET_SIZE`
-/// confines incremental writes on `Copy`-seeded lanes to the rightmost 1–2
-/// buckets instead of scattering B-tree page dirties across the entire literal
-/// keyspace (~16.8 MiB per 20-file edit on the unpartitioned index). Exact
-/// literal queries probe each active generation bucket with a B-tree seek.
-pub const LITERAL_VALUE_BUCKET_SIZE: i64 = 64;
-
 /// v28: symbols, literals and full-text rows belong to a *payload*, and a
 /// file's membership and digests live for a *range* of generations.
 ///
@@ -1927,103 +1914,182 @@ CREATE TABLE IF NOT EXISTS payload_routes (
 ) WITHOUT ROWID;
 "#;
 
-/// v35: replace the global `idx_payload_literals_value(value)` B-tree with a
-/// payload-bucketed index `(payload_id / 64, value)`.
+/// v35: generation-keyed SQLite cache tables for shared breaking-change checks
+/// (`dc-breaking-check`).
 ///
-/// On `Copy`-seeded worktree lanes, a 20-file incremental build inserts new
-/// monotonically increasing `payload_id`s whose string literals span the entire
-/// alphabetical keyspace. With an unpartitioned `(value)` index, those inserts
-/// dirty ~1,075 distinct 16 KiB pages (16.8 MiB of 28.7 MiB total divergence).
-/// Leading with `payload_id / 64` confines incremental writes to the rightmost
-/// 1–2 buckets while exact literal queries still use indexed B-tree seeks per
-/// active bucket.
+/// Both tables are purely additive caches:
+/// - `breaking_file_decl_cache` caches per-file declaration hash snapshots
+///   keyed by `(file_path, content_sha256, extractor_mode)` so unchanged files
+///   across stacked or rebased PRs skip re-parsing.
+/// - `breaking_range_verdict_cache` caches evaluated commit-range verdicts
+///   keyed by `(base_sha, head_sha, generation_id, extractor_mode)` so
+///   overlapping PR checks reuse deterministic verdicts in O(1).
 pub const MIGRATION_V34_TO_V35: &str = r#"
-DROP INDEX IF EXISTS idx_payload_literals_value;
+CREATE TABLE IF NOT EXISTS breaking_file_decl_cache (
+    file_path       TEXT NOT NULL,
+    content_sha256  TEXT NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    symbols_json    TEXT NOT NULL,
+    PRIMARY KEY (file_path, content_sha256, extractor_mode)
+) WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS idx_payload_literals_bucket_value
-    ON payload_literals (payload_id / 64, value);
+CREATE TABLE IF NOT EXISTS breaking_range_verdict_cache (
+    base_sha        TEXT NOT NULL,
+    head_sha        TEXT NOT NULL,
+    generation_id   INTEGER NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    verdict_json    TEXT NOT NULL,
+    PRIMARY KEY (base_sha, head_sha, generation_id, extractor_mode)
+) WITHOUT ROWID;
 "#;
 
-/// v36: store a compact fixed-size MinHash sketch (32 × u32 = 128 bytes) per
-/// signed symbol on `payload_nodes` for Type-3 near-clone detection. Nullable
-/// so unsigned symbols and pre-migration rows stay `NULL` and are skipped
-/// cleanly; a v35 reader never selects this column, so the reader floor stays
-/// at 35. (Its branch numbered this rung v31; the merge takes v36.)
+/// v36: normalized architectural layers, subsystems, file-to-subsystem
+/// membership, and cross-subsystem edges per generation so live queries never
+/// scan `generations.analysis_json`.
 pub const MIGRATION_V35_TO_V36: &str = r#"
-ALTER TABLE payload_nodes ADD COLUMN body_sketch BLOB;
+CREATE TABLE IF NOT EXISTS generation_layers (
+    generation_id   INTEGER NOT NULL,
+    layer_name      TEXT NOT NULL,
+    rank            INTEGER NOT NULL,
+    subsystem_count INTEGER NOT NULL,
+    file_count      INTEGER NOT NULL,
+    PRIMARY KEY (generation_id, layer_name)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_subsystems (
+    generation_id     INTEGER NOT NULL,
+    subsystem_id      TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    layer_name        TEXT NOT NULL,
+    parent_id         TEXT,
+    depth             INTEGER NOT NULL,
+    summary           TEXT NOT NULL,
+    cohesion_score    REAL NOT NULL,
+    file_count        INTEGER NOT NULL,
+    symbol_count      INTEGER NOT NULL,
+    entry_points_json TEXT NOT NULL,
+    PRIMARY KEY (generation_id, subsystem_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_subsystems_layer
+    ON generation_subsystems(generation_id, layer_name);
+
+CREATE TABLE IF NOT EXISTS generation_file_subsystems (
+    generation_id  INTEGER NOT NULL,
+    file_id        INTEGER NOT NULL REFERENCES paths(id),
+    subsystem_id   TEXT NOT NULL,
+    layer_name     TEXT NOT NULL,
+    is_entry_point INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (generation_id, file_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_file_subsystems_sub
+    ON generation_file_subsystems(generation_id, subsystem_id);
+
+CREATE TABLE IF NOT EXISTS generation_subsystem_edges (
+    generation_id    INTEGER NOT NULL,
+    source_subsystem TEXT NOT NULL,
+    target_subsystem TEXT NOT NULL,
+    edge_count       INTEGER NOT NULL,
+    sample_edges_json TEXT NOT NULL,
+    PRIMARY KEY (generation_id, source_subsystem, target_subsystem)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_subsystem_edges_target
+    ON generation_subsystem_edges(generation_id, target_subsystem);
 "#;
 
-/// v37: normalize `payload_literals` to a rowid-backed table referencing
-/// `payload_nodes(payload_id, ord_in_file)` via `symbol_ord` (`-1` when
-/// unenclosed) instead of duplicating `qualified_name` and `symbol_name` in
-/// the `WITHOUT ROWID` primary key and the literal value index. The
-/// `generation_literals` view keeps its seven columns by joining the node back.
-/// (Its branch numbered this rung v31 and rebuilt `idx_payload_literals_value`;
-/// the merge takes v37 and rebuilds the v35 bucketed index instead.)
+/// v37: add AST shingle MinHash sketches (`payload_nodes.body_sketch`) and a
+/// payload-scoped `payload_clone_blocks` table for compound sub-function AST
+/// blocks (`for`/`if`/`match`/`block` >= `MIN_SIGNATURE_NODES`).
+///
+/// Additive only (one nullable column on `payload_nodes` and one new table
+/// older readers never select), so `MIN_READER_SCHEMA_VERSION` remains 30.
+pub const MIGRATION_V36_TO_V37_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_clone_blocks (
+    payload_id           INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file          INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_name           TEXT NOT NULL,
+    owner_qualified_name TEXT NOT NULL,
+    block_kind           TEXT NOT NULL,
+    span_start           INTEGER NOT NULL,
+    span_end             INTEGER NOT NULL,
+    body_exact           INTEGER NOT NULL,
+    body_structural      INTEGER NOT NULL,
+    body_nodes           INTEGER NOT NULL,
+    body_sketch          BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
 pub const MIGRATION_V36_TO_V37: &str = r#"
-CREATE TABLE payload_literals_v37 (
-    id          INTEGER PRIMARY KEY,
-    payload_id  INTEGER NOT NULL REFERENCES file_payloads(payload_id),
-    line        INTEGER NOT NULL,
-    span_start  INTEGER NOT NULL,
-    value       TEXT NOT NULL,
-    symbol_ord  INTEGER NOT NULL DEFAULT -1,
-    UNIQUE(payload_id, span_start, value, symbol_ord)
-);
-
-INSERT OR IGNORE INTO payload_literals_v37
-    (payload_id, line, span_start, value, symbol_ord)
-SELECT l.payload_id,
-       l.line,
-       l.span_start,
-       l.value,
-       CASE
-           WHEN l.qualified_name = '' THEN -1
-           ELSE COALESCE(
-               (SELECT n.ord_in_file
-                  FROM payload_nodes n
-                 WHERE n.payload_id = l.payload_id
-                   AND n.qualified_name = l.qualified_name
-                   AND n.name = l.symbol_name
-                 ORDER BY n.ord_in_file
-                 LIMIT 1),
-               (SELECT n.ord_in_file
-                  FROM payload_nodes n
-                 WHERE n.payload_id = l.payload_id
-                   AND n.qualified_name = l.qualified_name
-                 ORDER BY n.ord_in_file
-                 LIMIT 1),
-               -1
-           )
-       END
-  FROM payload_literals l;
-
-DROP VIEW IF EXISTS generation_literals;
-DROP TABLE payload_literals;
-ALTER TABLE payload_literals_v37 RENAME TO payload_literals;
-
-CREATE INDEX IF NOT EXISTS idx_payload_literals_bucket_value
-    ON payload_literals (payload_id / 64, value);
-
-CREATE VIEW generation_literals AS
-SELECT g.id                           AS generation_id,
-       r.file_id                      AS file_id,
-       l.line                         AS line,
-       l.span_start                   AS span_start,
-       l.value                        AS value,
-       COALESCE(n.qualified_name, '') AS qualified_name,
-       COALESCE(n.name, '')           AS symbol_name
-  FROM file_rows r
-  JOIN generations g
-    ON g.id >= r.valid_from
-   AND (r.valid_to IS NULL OR g.id < r.valid_to)
-  JOIN payload_literals l ON l.payload_id = r.payload_id
-  LEFT JOIN payload_nodes n
-    ON n.payload_id = l.payload_id
-   AND n.ord_in_file = l.symbol_ord;
+ALTER TABLE payload_nodes ADD COLUMN body_sketch BLOB;
+CREATE TABLE IF NOT EXISTS payload_clone_blocks (
+    payload_id           INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file          INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_name           TEXT NOT NULL,
+    owner_qualified_name TEXT NOT NULL,
+    block_kind           TEXT NOT NULL,
+    span_start           INTEGER NOT NULL,
+    span_end             INTEGER NOT NULL,
+    body_exact           INTEGER NOT NULL,
+    body_structural      INTEGER NOT NULL,
+    body_nodes           INTEGER NOT NULL,
+    body_sketch          BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 37;
+/// v38: additive structural summary columns on `build_history` so longitudinal
+/// history tracks subsystem cycles, boundary violations, and cross-subsystem
+/// couplings across generations. Existing rows keep NULL (unrecorded); v30
+/// readers never select these columns so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V37_TO_V38: &str = r#"
+ALTER TABLE build_history ADD COLUMN subsystem_cycles INTEGER;
+ALTER TABLE build_history ADD COLUMN boundary_violations INTEGER;
+ALTER TABLE build_history ADD COLUMN cross_subsystem_edges INTEGER;
+"#;
+
+/// v39: persist normalized package boundaries, member path prefixes, and
+/// declared inter-package dependencies per generation. Additive tables only,
+/// and v30 readers never select them, so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V38_TO_V39: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_packages (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    ecosystem     TEXT NOT NULL,
+    root_dir      TEXT NOT NULL,
+    manifest_path TEXT NOT NULL,
+    is_root       INTEGER NOT NULL CHECK (is_root IN (0, 1)),
+    PRIMARY KEY (generation_id, package_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_members (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    member_prefix TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, member_prefix)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_deps (
+    generation_id     INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id        TEXT NOT NULL,
+    target_name       TEXT NOT NULL,
+    target_package_id TEXT,
+    dep_kind          TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, target_name, dep_kind)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_packages_root
+    ON generation_packages(generation_id, root_dir);
+CREATE INDEX IF NOT EXISTS idx_generation_package_members_prefix
+    ON generation_package_members(generation_id, member_prefix);
+CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
+    ON generation_package_deps(generation_id, target_package_id);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 39;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2051,16 +2117,11 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 37;
 ///   joining it by `rowid & 4294967295` would resolve a payload's symbols to
 ///   the wrong rows and answer without an error. v29 is this as well: it
 ///   changes the storage class of `file_payloads.extraction_json` from `TEXT`
-///   to a compressed `BLOB`, which no earlier binary can decode. v35 is this
-///   too: it drops `idx_payload_literals_value`, which an older reader's
-///   schema gate (`declared_index_names`) still demands, so that reader would
-///   refuse the store as damaged rather than read it. v37 is this as well: it
-///   removes `payload_literals.qualified_name`/`symbol_name`, which an older
-///   reader's literal search selects.
+///   to a compressed `BLOB`, which no earlier binary can decode.
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 37;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2076,9 +2137,11 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (32, 30),
     (33, 30),
     (34, 30),
-    (35, 35),
-    (36, 35),
-    (37, 37),
+    (35, 30),
+    (36, 30),
+    (37, 30),
+    (38, 30),
+    (39, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2167,12 +2230,16 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V32_TO_V33,
     // v34 adds `payload_routes` for direct indexed route queries.
     MIGRATION_V33_TO_V34,
-    // v35 replaces `idx_payload_literals_value` with `idx_payload_literals_bucket_value`.
+    // v35 adds breaking-change declaration and range verdict cache tables.
     MIGRATION_V34_TO_V35,
-    // v36 adds nullable `body_sketch` BLOB on `payload_nodes`.
+    // v36 adds normalized generation architecture tables.
     MIGRATION_V35_TO_V36,
-    // v37 normalizes `payload_literals` to a rowid-backed table with `symbol_ord`.
+    // v37 adds `payload_nodes.body_sketch` and `payload_clone_blocks`.
     MIGRATION_V36_TO_V37,
+    // v38 adds structural summary columns on `build_history`.
+    MIGRATION_V37_TO_V38,
+    // v39 adds generation-scoped package boundary tables.
+    MIGRATION_V38_TO_V39,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2265,9 +2332,9 @@ pub fn declared_index_statements() -> Vec<String> {
                 continue;
             };
             let statement = format!("CREATE {};", chunk[..end].trim());
-            let idx_name = index_name_of(body);
-            if INDEXES_REMOVED_BY_V28.contains(&idx_name)
-                || INDEXES_REMOVED_BY_V35.contains(&idx_name)
+            if INDEXES_REMOVED_BY_V28
+                .iter()
+                .any(|removed| index_name_of(body) == *removed)
             {
                 continue;
             }
@@ -2298,10 +2365,7 @@ pub fn declared_index_names() -> Vec<String> {
                 .chars()
                 .take_while(|c| !c.is_whitespace() && *c != '(' && *c != ';')
                 .collect();
-            if !name.is_empty()
-                && !INDEXES_REMOVED_BY_V28.contains(&name.as_str())
-                && !INDEXES_REMOVED_BY_V35.contains(&name.as_str())
-            {
+            if !name.is_empty() && !INDEXES_REMOVED_BY_V28.contains(&name.as_str()) {
                 names.push(name);
             }
         }
