@@ -208,6 +208,9 @@ impl<'a> UsePosition<'a> {
     }
 }
 
+/// Member index keyed by `(LangFamily, type_name, member_name)` -> `(file, qualified_name)`.
+pub(super) type TypeMemberIndex = BTreeMap<(LangFamily, String, String), Vec<(String, String)>>;
+
 /// Whether a file's stylesheet applies to the whole document.
 ///
 /// True for a standalone stylesheet and for a plain page; false for every
@@ -539,6 +542,7 @@ pub struct Resolver {
     /// abstaining is correct, answering with the winner of a race is not.
     poisoned_receiver_keys: TrackedSet<String>,
     type_methods: TrackedMap<(LangFamily, String, String), Vec<(String, String)>>,
+    type_fields: TrackedMap<(LangFamily, String, String), Vec<(String, String)>>,
     /// `(family, type name)` -> the type names it declares as supertypes.
     ///
     /// X42. Built from the `Heritage` / `HeritageInterface` references the
@@ -1149,6 +1153,7 @@ impl Resolver {
             scoped_receiver_types: TrackedMap::new(TableId::ScopedReceiverTypes),
             poisoned_receiver_keys: TrackedSet::new(TableId::PoisonedReceiverKeys),
             type_methods: TrackedMap::new(TableId::TypeMethods),
+            type_fields: TrackedMap::new(TableId::TypeFields),
             supertypes: TrackedMap::new(TableId::Supertypes),
             python_bases: TrackedMap::new(TableId::PythonBases),
             python_import_binds: TrackedMap::new(TableId::PythonImportBinds),

@@ -1047,7 +1047,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// hashed full declaration nodes (leaking symbol names into `exact`) and
 /// carries neither shingle sketches nor sub-function clone blocks. (Its branch
 /// stamped 110; the merge takes 120.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "120";
+///
+/// v121 adds dedicated per-language `SymbolKind::Field` extraction for Rust,
+/// Go, TypeScript/TSX, and Python (independent of `langfields` type-annotation
+/// filtering), retains private module-level `SymbolKind::Variable` bindings in
+/// Rust, Go, and JS/TS/TSX without file-scope local shadowing, and tags
+/// structural field metadata (`RUST_DERIVED_FIELD`, `GO_TAGGED_FIELD`,
+/// `GO_EMBEDDED_FIELD`, `PYTHON_DATACLASS_FIELD`) for liveness exemptions. A
+/// v120 row has no Rust/Go/TS/Python `Field` symbols and omits private module
+/// globals and their `Name` references. (Its branch stamped 110; the merge
+/// takes 121.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "121";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

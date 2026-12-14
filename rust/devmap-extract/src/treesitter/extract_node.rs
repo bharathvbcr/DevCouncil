@@ -1176,14 +1176,14 @@ pub(super) fn extract_node(
                     });
                 }
             }
-            "struct_item" | "enum_item" | "trait_item" => {
+            "struct_item" | "enum_item" | "union_item" | "trait_item" => {
                 if let Some(n) = get_child_text(node, "name", source) {
                     let text = get_node_text(node, source);
                     symbols.push(ExtractedSymbol {
                         name: n.clone(),
                         qualified_name: scoped_qualified_name(node, source, file_symbol_name, &n),
                         kind: match kind {
-                            "struct_item" => SymbolKind::Struct,
+                            "struct_item" | "union_item" => SymbolKind::Struct,
                             "enum_item" => SymbolKind::Enum,
                             _ => SymbolKind::Trait,
                         },
@@ -1927,4 +1927,5 @@ pub(super) fn extract_node(
     // takes `c_family`, so the one position that serves every grammar — and
     // keeps serving one that gains a specialised arm later — is this one.
     let _ = crate::langfields::extract_field_type(lang, node, source, file_symbol_name, references);
+    extract_field_symbols(lang, node, source, file_symbol_name, symbols);
 }
