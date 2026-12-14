@@ -74,6 +74,7 @@ fn extract_command_call(
         enclosing_symbol: caller_symbol.clone(),
         assigned_to: None,
         receiver_expr: None,
+        access_mode: None,
     });
     calls.push(ExtractedCall {
         caller_symbol,
@@ -118,6 +119,7 @@ fn extract_method_invocation(
         enclosing_symbol: caller_symbol.clone(),
         assigned_to: None,
         receiver_expr: None,
+        access_mode: None,
     });
     calls.push(ExtractedCall {
         caller_symbol,

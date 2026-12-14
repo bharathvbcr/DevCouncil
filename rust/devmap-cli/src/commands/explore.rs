@@ -243,6 +243,7 @@ mod tests {
             note: None,
             scope: None,
             recovery: None,
+            access_accounting: None,
         }
     }
 

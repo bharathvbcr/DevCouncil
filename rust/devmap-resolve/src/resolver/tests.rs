@@ -578,3 +578,74 @@ pub fn invoke(r: &Runner) {\n\
         "cfg-duplicated visible method in same file must bind to canonical identity; got {from_invoke:?}"
     );
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_receiver_allows_cross_crate_pub_trait_and_trait_impl_methods() {
+    let result = resolve_files(&[
+        (
+            "crate_a/src/lib.rs",
+            "\
+pub trait Speak {\n\
+    fn speak(&self);\n\
+}\n\
+pub struct Dog;\n\
+impl Speak for Dog {\n\
+    fn speak(&self) {}\n\
+}\n\
+trait HiddenTrait {\n\
+    fn whisper(&self);\n\
+}\n\
+struct HiddenDog;\n\
+impl Speak for HiddenDog {\n\
+    fn speak(&self) {}\n\
+}\n\
+",
+        ),
+        (
+            "crate_b/src/lib.rs",
+            "\
+pub fn call_dyn(s: &dyn Speak) {\n\
+    s.speak();\n\
+}\n\
+pub fn call_dog(d: &Dog) {\n\
+    d.speak();\n\
+}\n\
+pub fn call_hidden_trait(h: &dyn HiddenTrait) {\n\
+    h.whisper();\n\
+}\n\
+pub fn call_hidden_dog(h: &HiddenDog) {\n\
+    h.speak();\n\
+}\n\
+",
+        ),
+    ]);
+    let from_dyn = call_targets(&result, "::call_dyn");
+    assert!(
+        from_dyn.iter().any(|(target, kind)| {
+            target == "crate_a/src/lib.rs::Speak.speak" && kind == "ReceiverType"
+        }),
+        "cross-crate pub trait method must bind as ReceiverType; got {from_dyn:?}"
+    );
+    let from_dog = call_targets(&result, "::call_dog");
+    assert!(
+        from_dog.iter().any(|(target, kind)| {
+            target == "crate_a/src/lib.rs::Dog.speak" && kind == "ReceiverType"
+        }),
+        "cross-crate trait-impl method on pub struct must bind as ReceiverType; got {from_dog:?}"
+    );
+    let from_hidden_trait = call_targets(&result, "::call_hidden_trait");
+    assert!(
+        from_hidden_trait
+            .iter()
+            .all(|(target, _)| target != "crate_a/src/lib.rs::HiddenTrait.whisper"),
+        "cross-crate private trait method must not bind; got {from_hidden_trait:?}"
+    );
+    let from_hidden_dog = call_targets(&result, "::call_hidden_dog");
+    assert!(
+        from_hidden_dog
+            .iter()
+            .all(|(target, _)| target != "crate_a/src/lib.rs::HiddenDog.speak"),
+        "cross-crate trait-impl method on private struct must not bind; got {from_hidden_dog:?}"
+    );
+}

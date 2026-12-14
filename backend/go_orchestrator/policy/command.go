@@ -1807,7 +1807,7 @@ func scanShellWords(command string) []shellWordSpan {
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
 		switch {
-		case quote != '\'' && r == '\\' && i+1 < len(runes) && runes[i+1] == '\n':
+		case quote != '\'' && quote != ansiCQuote && r == '\\' && i+1 < len(runes) && runes[i+1] == '\n':
 			// Line continuation: both characters vanish.
 			i++
 		case quote == 0 && r == '\\' && i+1 < len(runes):
@@ -1818,15 +1818,36 @@ func scanShellWords(command string) []shellWordSpan {
 			cur.WriteRune(runes[i+1])
 			i++
 			started = true
-		case quote == 0 && (r == '\'' || r == '"'):
-			if i > 0 && runes[i-1] == '$' && started {
-				ansiC = true
+		case quote == 0 && r == '$' && i+1 < len(runes) && (runes[i+1] == '\'' || runes[i+1] == '"'):
+			expands = true
+			bareExpands = true
+			ansiC = true
+			anyQuoted = true
+			raw.WriteRune(r)
+			raw.WriteRune(runes[i+1])
+			cur.WriteRune(r)
+			if runes[i+1] == '\'' {
+				quote = ansiCQuote
+			} else {
+				quote = '"'
 			}
+			started = true
+			i++
+		case quote == 0 && (r == '\'' || r == '"'):
 			quotedHead = quotedHead || !started
 			anyQuoted = true
 			raw.WriteRune(r)
 			quote = r
 			started = true
+		case quote == ansiCQuote && r == '\\' && i+1 < len(runes):
+			raw.WriteRune(r)
+			raw.WriteRune(runes[i+1])
+			cur.WriteRune(r)
+			cur.WriteRune(runes[i+1])
+			i++
+		case quote == ansiCQuote && r == '\'':
+			raw.WriteRune(r)
+			quote = 0
 		case quote != 0 && r == quote:
 			raw.WriteRune(r)
 			quote = 0
@@ -1908,6 +1929,27 @@ func shellDequote(s string) string {
 				b.WriteRune(runes[i+1])
 				i++
 			}
+		case '$':
+			if i+1 < len(runes) && runes[i+1] == '\'' {
+				j := i + 2
+				for ; j < len(runes); j++ {
+					if runes[j] == '\\' && j+1 < len(runes) {
+						b.WriteRune(runes[j+1])
+						j++
+						continue
+					}
+					if runes[j] == '\'' {
+						break
+					}
+					b.WriteRune(runes[j])
+				}
+				if j >= len(runes) {
+					return b.String()
+				}
+				i = j
+				continue
+			}
+			b.WriteRune(r)
 		case '\'':
 			// Scan for the closing quote in rune space. IndexRune on a
 			// re-encoded substring returns a BYTE offset, and mixing the two

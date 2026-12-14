@@ -1047,7 +1047,31 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// hashed full declaration nodes (leaking symbol names into `exact`) and
 /// carries neither shingle sketches nor sub-function clone blocks. (Its branch
 /// stamped 110; the merge takes 120.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "120";
+///
+/// v121 adds dedicated per-language `SymbolKind::Field` extraction for Rust,
+/// Go, TypeScript/TSX, and Python (independent of `langfields` type-annotation
+/// filtering), retains private module-level `SymbolKind::Variable` bindings in
+/// Rust, Go, and JS/TS/TSX without file-scope local shadowing, and tags
+/// structural field metadata (`RUST_DERIVED_FIELD`, `GO_TAGGED_FIELD`,
+/// `GO_EMBEDDED_FIELD`, `PYTHON_DATACLASS_FIELD`) for liveness exemptions. A
+/// v120 row has no Rust/Go/TS/Python `Field` symbols and omits private module
+/// globals and their `Name` references. (Its branch stamped 110; the merge
+/// takes 121.)
+///
+/// v122 adds durable cross-language seam facts on `Extraction`:
+/// `process_invocations`, `go_binary_hints`, `embedded_assets`, and
+/// `http_client_calls`. A v121 payload carries none of these, so a cached build
+/// would omit cross-language `WiredTo` seam edges. (Its branch stamped 119;
+/// the merge takes 122.)
+///
+/// v123 extends manifest-based `ModulePrivateScope` wiring annotations to
+/// Python (`pyproject.toml` application manifests without library/build-backend
+/// packaging), C/C++ (`CMakeLists.txt` with `add_executable` and no
+/// `add_library`), and C# (`.csproj` with `OutputType` `Exe`/`WinExe` and
+/// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
+/// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
+/// wiring annotations. (Its branch stamped 119; the merge takes 123.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "123";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
