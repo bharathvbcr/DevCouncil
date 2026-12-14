@@ -2010,6 +2010,7 @@ func TestPRGateE2EIncrementalRangeDiffAndFallback(t *testing.T) {
 		"--base", base,
 		"--head", rewrittenHead,
 		"--last-reviewed-sha", head,
+		"--last-merge-base-sha", base,
 		"--devmap", devmapRD,
 		"--dcverify", dcverifyB,
 		"--format", "json",

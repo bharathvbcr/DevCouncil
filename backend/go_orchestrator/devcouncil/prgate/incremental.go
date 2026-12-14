@@ -74,7 +74,9 @@ var rangeDiffEntryStartRe = regexp.MustCompile(`^\s*(?:\d+|-):\s`)
 //     recorded merge base (for example after a retarget to an older branch)
 //     falls back to merge_base..headSHA.
 //   - When lastReviewedSHA is reachable but NOT an ancestor of headSHA
-//     (rebase / force-push), runs guarded `git range-diff` between
+//     (rebase / force-push), falls back to merge_base..headSHA when the
+//     recorded merge base is missing or differs, and otherwise runs guarded
+//     `git range-diff` between
 //     old_merge_base..lastReviewedSHA and merge_base..headSHA. If a leading
 //     prefix of rewritten commits is identical (`=`) and no commits were
 //     dropped (`<`), narrows DiffBaseSHA to the last unchanged commit in the
@@ -163,6 +165,20 @@ func ResolveDiffScope(ctx context.Context, git *proc.GitSession, baseSHA, headSH
 			DiffBaseSHA:     lastReviewedSHA,
 			LastReviewedSHA: lastReviewedSHA,
 			AnalysisMode:    AnalysisModeIncremental,
+		}, nil
+	}
+
+	// The old merge base below is recomputed from the current base, so after a
+	// retarget to an older branch it matches the current merge base and the
+	// drift check in selectRangeDiffBase cannot see the move. Narrowing past
+	// an `=` prefix needs the recorded merge base to hold here too.
+	if mergeBaseFallback != "" {
+		return DiffScope{
+			MergeBaseSHA:    mergeBaseSHA,
+			DiffBaseSHA:     mergeBaseSHA,
+			LastReviewedSHA: lastReviewedSHA,
+			AnalysisMode:    AnalysisModeFullFallback,
+			FallbackReason:  mergeBaseFallback,
 		}, nil
 	}
 
