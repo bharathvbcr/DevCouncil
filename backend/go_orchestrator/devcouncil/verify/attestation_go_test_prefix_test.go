@@ -163,10 +163,77 @@ func TestGoTestArgsListReadsEachWordOnceLikeTheShell(t *testing.T) {
 	}
 }
 
+// When -list is given more than once, go 1.27 uses the last one, in every
+// spelling pair, in the '=' and the next-word form, before and after the
+// package and after -args: an empty last pattern runs the tests and a
+// non-empty one only lists. Rows record what go 1.27 did through /bin/sh -c.
+func TestGoTestArgsListLastOccurrenceWins(t *testing.T) {
+	for _, tc := range []struct {
+		cmd      string
+		wantList bool
+	}{
+		// Real go: ran.
+		{`go test -v -list=. -test.list= ./pkg/a`, false},
+		{`go test -v -list=. --list= ./pkg/a`, false},
+		{`go test -v -list=. --test.list= ./pkg/a`, false},
+		{`go test -v -list . -list '' ./pkg/a`, false},
+		{`go test -v --list . --list '' ./pkg/a`, false},
+		{`go test -v -test.list . -test.list '' ./pkg/a`, false},
+		{`go test -v --test.list . --test.list '' ./pkg/a`, false},
+		{`go test -v -list . --test.list= ./pkg/a`, false},
+		{`go test -v -list=. ./pkg/a -list=`, false},
+		{`go test -v ./pkg/a -list=. -list=`, false},
+		{`go test -v -list=. ./pkg/a -args -test.list=`, false},
+		{`go test -v -list=. ./pkg/a --args -test.list=`, false},
+		{`go test -v ./pkg/a -args -test.list=. -test.list=`, false},
+		{`go test -v ./pkg/a -args -test.list . -test.list ''`, false},
+		{`go test -v -list=x -list= ./pkg/a`, false},
+		{`go test -v -list=. -short -list= ./pkg/a`, false},
+		{`go test -v -list=. -count 1 -list= ./pkg/a`, false},
+		// Real go: listed.
+		{`go test -v -test.list= -list=. ./pkg/a`, true},
+		{`go test -v --list= -list=. ./pkg/a`, true},
+		{`go test -v --test.list= --list=. ./pkg/a`, true},
+		{`go test -v -list '' -list . ./pkg/a`, true},
+		{`go test -v --list '' --list . ./pkg/a`, true},
+		{`go test -v -test.list '' -test.list . ./pkg/a`, true},
+		{`go test -v --test.list '' --test.list . ./pkg/a`, true},
+		{`go test -v --test.list= -list . ./pkg/a`, true},
+		{`go test -v -list= ./pkg/a -list=.`, true},
+		{`go test -v ./pkg/a -list= -list=.`, true},
+		{`go test -v -list= ./pkg/a -args -test.list=.`, true},
+		{`go test -v ./pkg/a -args -test.list= -test.list=.`, true},
+		{`go test -v ./pkg/a -args -test.list '' -test.list .`, true},
+		{`go test -v -list=. -list=x ./pkg/a`, true},
+		// Real go: listed. The last -list= is the value of -run, not a flag.
+		{`go test -v -list=. -run -list= ./pkg/a`, true},
+		// Real go: listed. The shell drops the comment, so the first -list
+		// stands.
+		{`go test -v -list=. ./pkg/a # -list=`, true},
+		// Real go: listed. The # and the -list= sit inside quotes that the
+		// split at spaces cut, so neither is what it looks like.
+		{`go test -v -run 'a #b' -list=. ./pkg/a`, true},
+		{`go test -v -list=. -run 'x y -list= z' ./pkg/a`, true},
+		// Not bounded, so taken as listing: a later occurrence whose value is
+		// an expansion, a later empty occurrence that may be the value of a
+		// flag this check does not know, and an unprefixed -list after -args,
+		// which the test binary rejects.
+		{`go test -v -list= -list=$X ./pkg/a`, true},
+		{`go test -v -list=. -list= $X ./pkg/a`, true},
+		{`go test -v -list=. -custom -list= ./pkg/a`, true},
+		{`go test -v ./pkg/a -args -list=`, true},
+	} {
+		if got := goTestArgsList(runnerStageFields(tc.cmd)[2:]); got != tc.wantList {
+			t.Errorf("goTestArgsList(%q) = %v, want %v", tc.cmd, got, tc.wantList)
+		}
+	}
+}
+
 // go test -v with -list= and two apostrophes, all in double quotes, passes
-// two apostrophes as the list pattern (the first table row above): go 1.27
-// printed only "ok  \texample.com/probe/a\t0.003s" and ran no test. That ok
-// line must not attest the package.
+// two apostrophes as the list pattern (the first row of
+// TestGoTestArgsListReadsEachWordOnceLikeTheShell): go 1.27 printed only
+// "ok  \texample.com/probe/a\t0.003s" and ran no test. That ok line must not
+// attest the package.
 func TestCaptureCommandAttestationQuotedApostropheListPatternAttestsNothing(t *testing.T) {
 	const cmd = `go test -v "-list=''" ./pkg/a`
 	att := captureCommandAttestation("", "", []commandExecution{{

@@ -473,31 +473,69 @@ func commandListsGoTests(cmd string) bool {
 // --list, with the test. prefix or without, and with its pattern after '='
 // or as the next word. go test -list prints the matching test names and runs
 // none of them, yet exits 0. An empty pattern lists nothing and runs the tests
-// as usual, so it is not a listing run.
+// as usual, so it is not a listing run. When -list is given more than once
+// the last one decides, as it does for go test (checked against go 1.27 for
+// every spelling pair, both value forms, before and after the package and
+// after -args).
 //
 // Each word is read once, the way sh reads it (readShellWord), and only then
 // split into flag name and value, so a quote character that survives the
 // reading is a literal pattern character: double quotes around -list= and two
-// apostrophes leave a pattern of two apostrophes, which lists. A word this
-// reading cannot bound — an unterminated quote, a word cut at a space inside
-// quotes, an expansion, a glob — is taken as a listing run, which attests
-// nothing, whenever it is or may become a -list word or its value.
+// apostrophes leave a pattern of two apostrophes, which lists. A word that
+// starts a comment ends the arguments, as it does for the shell, unless an
+// earlier word may have left a quote open.
+//
+// Whatever cannot be bounded is taken as a listing run, which attests
+// nothing: a word the reading cannot bound (an unterminated quote, a word cut
+// at a space inside quotes, an expansion, a glob) that is or may become a
+// -list word or its value, any such word in a command that gives -list at
+// all, a missing value, and an unprefixed -list after -args, which the test
+// binary rejects. An empty pattern overrides an earlier non-empty one only
+// when the word before it cannot have taken it as its own value: in
+// `-list=. -run -list=` the last word is the -run pattern and go lists.
 func goTestArgsList(args []string) bool {
+	listing, sawList, sawUnknown, afterArgs := false, false, false, false
+	// prevMayTakeValue: the word before may be a flag that takes the next
+	// word as its value.
+	prevMayTakeValue := false
 	for i := 0; i < len(args); i++ {
+		if strings.HasPrefix(args[i], "#") {
+			if sawUnknown {
+				// An earlier word may have opened a quote that this word
+				// is still inside, so it may not start a comment.
+				return true
+			}
+			// The shell drops the rest of the stage as a comment.
+			break
+		}
 		word, partial, ok := readShellWord(args[i])
 		if !ok {
 			if mayBeGoTestListWord(partial) {
 				return true
 			}
+			sawUnknown = true
+			prevMayTakeValue = true
+			continue
+		}
+		if !afterArgs && (word == "-args" || word == "--args") {
+			// The rest goes to the test binary as is, which reads only the
+			// test.-prefixed spellings.
+			afterArgs = true
+			prevMayTakeValue = false
 			continue
 		}
 		name, value, hasValue := strings.Cut(word, "=")
-		name = goTestFlagShortForm(name)
-		if name != "-list" && name != "--list" {
+		short := goTestFlagShortForm(name)
+		if short != "-list" && short != "--list" {
+			prevMayTakeValue = goTestFlagMayTakeNextWord(word)
 			continue
 		}
+		if afterArgs && name == short {
+			return true
+		}
+		sawList = true
 		if !hasValue {
-			if i+1 >= len(args) {
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "#") {
 				return true
 			}
 			i++
@@ -505,11 +543,35 @@ func goTestArgsList(args []string) bool {
 				return true
 			}
 		}
-		if value != "" {
-			return true
+		switch {
+		case value != "":
+			listing = true
+		case !prevMayTakeValue:
+			listing = false
 		}
+		prevMayTakeValue = false
 	}
-	return false
+	return listing || (sawList && sawUnknown)
+}
+
+// goTestBoolFlags are the go test and build flags (short form, without
+// dashes) that take no value, so the word after one of them is never its
+// value.
+var goTestBoolFlags = map[string]bool{
+	"v": true, "short": true, "failfast": true, "fullpath": true, "json": true,
+	"cover": true, "benchmem": true, "a": true, "n": true, "x": true,
+	"race": true, "msan": true, "asan": true, "work": true, "trimpath": true,
+	"linkshared": true, "modcacherw": true,
+}
+
+// goTestFlagMayTakeNextWord reports whether word, read, is a flag that may
+// take the next word as its value: a flag without '=' that is not known to
+// be boolean.
+func goTestFlagMayTakeNextWord(word string) bool {
+	if !strings.HasPrefix(word, "-") || word == "-" || word == "--" || strings.Contains(word, "=") {
+		return false
+	}
+	return !goTestBoolFlags[strings.TrimLeft(goTestFlagShortForm(word), "-")]
 }
 
 // goTestListSpellings are the flag names go test reads as -list.
