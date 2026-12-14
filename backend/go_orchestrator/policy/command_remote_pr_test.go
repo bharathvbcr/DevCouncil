@@ -107,7 +107,7 @@ func TestApprovalTicketVerifyConsumeReplayAndTamper(t *testing.T) {
 	verifier := NewTicketVerifier([]ed25519.PublicKey{pub}, ledger).WithClock(func() time.Time { return now.Add(time.Minute) })
 
 	// Altered head_oid in command -> hard denial, nonce NOT consumed.
-	mergeWrongOID := "gh pr merge 42 --squash --match-head-commit " + otherOID
+	mergeWrongOID := "gh pr merge 42 --squash --delete-branch --match-head-commit " + otherOID
 	if err := verifier.VerifyAndConsumeForCommand(ticket, mergeWrongOID, ""); err == nil || !strings.Contains(err.Error(), "head_oid mismatch") {
 		t.Fatalf("expected head_oid mismatch error, got: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestApprovalTicketVerifyConsumeReplayAndTamper(t *testing.T) {
 	}
 
 	// Valid command succeeds and consumes nonce.
-	mergeCmd := "gh pr merge 42 --squash --match-head-commit " + oid
+	mergeCmd := "gh pr merge 42 --squash --delete-branch --match-head-commit " + oid
 	if err := verifier.VerifyAndConsumeForCommand(ticket, mergeCmd, ""); err != nil {
 		t.Fatalf("expected valid ticket to succeed, got: %v", err)
 	}
@@ -271,5 +271,61 @@ func TestApprovalTicketRejectsUnclassifiedRestMutation(t *testing.T) {
 	closeCmd := "gh api -X PATCH repos/acme/waylode/pulls/43 -f state=closed"
 	if err := verifier.VerifyAndConsumeForCommand(ticket, closeCmd, closeOID); err != nil {
 		t.Fatalf("VerifyAndConsumeForCommand(%q) = %v, want success", closeCmd, err)
+	}
+}
+
+func TestApprovalTicketBindsMergeMethodAndDeleteBranch(t *testing.T) {
+	oid := "0123456789abcdef0123456789abcdef01234567"
+	closeOID := "fedcba9876543210fedcba9876543210fedcba98"
+	items := []BulkPlanItem{
+		{Number: 42, Action: "merge", HeadOID: oid, Method: "squash", DeleteBranch: false},
+		{Number: 43, Action: "close", HeadOID: closeOID, DeleteBranch: true},
+	}
+	pin := " --match-head-commit " + oid
+
+	rejected := []string{
+		"gh pr merge 42 --rebase" + pin,
+		"gh pr merge 42 --merge" + pin,
+		"gh pr merge 42 -r" + pin,
+		"gh pr merge 42 --squash --delete-branch" + pin,
+		"gh pr merge 42 --rebase --delete-branch" + pin,
+		"gh pr merge 42 -s -d" + pin,
+		"gh pr merge 42 -sd" + pin,
+		"gh pr merge 42 --squash --delete-branch=true" + pin,
+		"gh pr merge 42 --squash=false --rebase" + pin,
+		"gh pr merge 42 --squash --rebase" + pin,
+		// No method: gh would prompt or refuse; the verifier does not guess.
+		"gh pr merge 42" + pin,
+		"gh pr merge 42 --squash=maybe" + pin,
+		"gh api -X PUT repos/acme/waylode/pulls/42/merge -f sha=" + oid + " -f merge_method=rebase",
+		// The REST default merge method is "merge", not the signed "squash".
+		"gh api -X PUT repos/acme/waylode/pulls/42/merge -f sha=" + oid,
+		"gh api -X PUT repos/acme/waylode/pulls/42/merge -f sha=" + oid + " -f merge_method=fast-forward",
+		// The close was signed with branch deletion.
+		"gh pr close 43",
+		"gh pr close 43 --delete-branch=false",
+		"gh api -X PATCH repos/acme/waylode/pulls/43 -f state=closed",
+	}
+	ticket, verifier := newTestTicketVerifier(t, "acme/waylode", items)
+	for _, cmd := range rejected {
+		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, closeOID); err == nil {
+			t.Fatalf("VerifyAndConsumeForCommand(%q) authorized options the signed plan does not pin", cmd)
+		}
+	}
+
+	accepted := []string{
+		"gh pr merge 42 --squash" + pin,
+		"gh pr merge 42 -s" + pin,
+		"gh pr merge 42 --squash --delete-branch=false" + pin,
+		"gh pr merge --match-head-commit=" + oid + " -s 42",
+		"gh api -X PUT repos/acme/waylode/pulls/42/merge -f sha=" + oid + " -f merge_method=squash",
+		"gh pr close 43 --delete-branch",
+		"gh pr close 43 -d",
+	}
+	for _, cmd := range accepted {
+		ticket, verifier := newTestTicketVerifier(t, "acme/waylode", items)
+		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, closeOID); err != nil {
+			t.Errorf("VerifyAndConsumeForCommand(%q) = %v, want success", cmd, err)
+		}
 	}
 }

@@ -380,8 +380,14 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 	if mut.Action != "merge" && mut.Action != "close" {
 		return fmt.Errorf("remote PR mutation (%s) does not resolve to an exact signed plan action", mut.Action)
 	}
+	if mut.unresolved != "" {
+		return fmt.Errorf("remote PR mutation options cannot be resolved exactly: %s", mut.unresolved)
+	}
 	if mut.Number == 0 {
 		return errors.New("remote PR mutation command does not name a concrete PR number")
+	}
+	if mut.Action == "merge" && mut.Method == "" {
+		return errors.New("gh pr merge requires an explicit --merge, --squash or --rebase matching the signed approval plan")
 	}
 	effectiveHead := strings.ToLower(strings.TrimSpace(mut.HeadOID))
 	if effectiveHead == "" {
@@ -398,6 +404,18 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 		}
 		itemAction := strings.ToLower(strings.TrimSpace(item.Action))
 		if itemAction != mut.Action {
+			continue
+		}
+		if mut.Action == "merge" {
+			itemMethod := strings.ToLower(strings.TrimSpace(item.Method))
+			if itemMethod == "" {
+				itemMethod = "merge"
+			}
+			if itemMethod != mut.Method {
+				continue
+			}
+		}
+		if item.DeleteBranch != mut.DeleteBranch {
 			continue
 		}
 		if effectiveHead != "" && !strings.EqualFold(item.HeadOID, effectiveHead) {

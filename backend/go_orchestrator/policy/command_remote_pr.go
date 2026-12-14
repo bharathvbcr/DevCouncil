@@ -14,8 +14,18 @@ type RemotePrMutation struct {
 	Number uint64
 	// HeadOID is the commit SHA pinned via --match-head-commit (or sha field), if present.
 	HeadOID string
+	// Method is the merge method the command selects ("merge", "squash" or
+	// "rebase") for a merge, or "" when it names none.
+	Method string
+	// DeleteBranch reports whether the command deletes the head branch.
+	DeleteBranch bool
 	// Reason is a human-readable description of why the command was flagged.
 	Reason string
+
+	// unresolved explains why the command's effective options could not be
+	// read exactly (a conflicting or unparseable flag), or is "" when they
+	// were. A ticket is never matched against an unresolved command.
+	unresolved string
 }
 
 // ParseRemotePrMutation inspects a shell command line and reports whether any
@@ -143,59 +153,115 @@ func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
 	verb := strings.ToLower(args[idx].text)
 	switch verb {
 	case "merge", "close", "reopen":
-		num, headOID := extractGhPrNumberAndHead(verb, args[idx+1:])
-		return RemotePrMutation{
-			Action:  verb,
-			Number:  num,
-			HeadOID: headOID,
-			Reason:  "Remote pull-request mutation (`gh pr " + verb + "`) requires a valid, single-use signed approval ticket.",
-		}, true
+		m := extractGhPrArgs(args[idx+1:])
+		m.Action = verb
+		m.Reason = "Remote pull-request mutation (`gh pr " + verb + "`) requires a valid, single-use signed approval ticket."
+		return m, true
 	default:
 		return RemotePrMutation{}, false
 	}
 }
 
-func extractGhPrNumberAndHead(verb string, args []shellWord) (uint64, string) {
+// ghPrValuedShort maps the gh pr merge/close/reopen shorthand flags that take
+// a value; ghPrBoolShort maps the boolean shorthands to their long names.
+var ghPrValuedShort = map[byte]bool{'R': true, 'b': true, 'F': true, 't': true, 'A': true, 'c': true}
+
+var ghPrBoolShort = map[byte]string{'m': "merge", 's': "squash", 'r': "rebase", 'd': "delete-branch"}
+
+func extractGhPrArgs(args []shellWord) RemotePrMutation {
 	valuedFlags := map[string]bool{
-		"-R": true, "--repo": true,
-		"-b": true, "--body": true,
-		"-F": true, "--body-file": true,
-		"-t": true, "--subject": true,
-		"-c": true, "--comment": true,
+		"--repo":              true,
+		"--body":              true,
+		"--body-file":         true,
+		"--subject":           true,
+		"--comment":           true,
 		"--match-head-commit": true,
 		"--author-email":      true,
 	}
-	var num uint64
-	var headOID string
+	var m RemotePrMutation
+	methods := map[string]bool{}
+	setBool := func(name, raw string, explicit bool) {
+		on := true
+		if explicit {
+			b, err := strconv.ParseBool(raw)
+			if err != nil {
+				m.unresolved = "unparseable value for --" + name
+				return
+			}
+			on = b
+		}
+		switch name {
+		case "merge", "squash", "rebase":
+			methods[name] = on
+		case "delete-branch":
+			m.DeleteBranch = on
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		tok := args[i].text
 		if tok == "--" {
-			if i+1 < len(args) && num == 0 {
-				num = parsePrNumberToken(args[i+1].text)
+			if i+1 < len(args) && m.Number == 0 {
+				m.Number = parsePrNumberToken(args[i+1].text)
 			}
 			break
 		}
 		if strings.HasPrefix(tok, "--match-head-commit=") {
-			headOID = strings.ToLower(strings.TrimPrefix(tok, "--match-head-commit="))
+			m.HeadOID = strings.ToLower(strings.TrimPrefix(tok, "--match-head-commit="))
 			continue
 		}
 		if tok == "--match-head-commit" && i+1 < len(args) {
-			headOID = strings.ToLower(args[i+1].text)
+			m.HeadOID = strings.ToLower(args[i+1].text)
 			i++
 			continue
 		}
-		if strings.HasPrefix(tok, "-") {
-			if !strings.Contains(tok, "=") && valuedFlags[tok] && i+1 < len(args) {
-				i++
+		if strings.HasPrefix(tok, "--") {
+			name, value, explicit := strings.Cut(tok[2:], "=")
+			switch name {
+			case "merge", "squash", "rebase", "delete-branch":
+				setBool(name, value, explicit)
+			default:
+				if !explicit && valuedFlags[tok] && i+1 < len(args) {
+					i++
+				}
 			}
 			continue
 		}
-		if num == 0 {
-			num = parsePrNumberToken(tok)
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			// A shorthand cluster such as -sd or -sRowner/repo: booleans
+			// first, then at most one valued flag taking the rest of the
+			// word (after an optional '=') or the next word.
+			for j := 1; j < len(tok); j++ {
+				c := tok[j]
+				if name, ok := ghPrBoolShort[c]; ok {
+					setBool(name, "", false)
+					continue
+				}
+				if ghPrValuedShort[c] {
+					if j+1 == len(tok) && i+1 < len(args) {
+						i++
+					}
+					break
+				}
+				m.unresolved = "unrecognised flag " + tok
+				break
+			}
+			continue
+		}
+		if m.Number == 0 {
+			m.Number = parsePrNumberToken(tok)
 		}
 	}
-	_ = verb
-	return num, headOID
+	for _, name := range []string{"merge", "squash", "rebase"} {
+		if !methods[name] {
+			continue
+		}
+		if m.Method != "" {
+			m.unresolved = "more than one merge method selected"
+			break
+		}
+		m.Method = name
+	}
+	return m
 }
 
 func parsePrNumberToken(tok string) uint64 {
@@ -351,11 +417,27 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 	if !bodyOpaque {
 		action = classifyApiPrMutation(method, endpoint, fields)
 	}
+	mergeMethod, unresolved := "", ""
+	if action == "merge" {
+		// The REST merge endpoint merges with "merge" unless merge_method
+		// names another, and never deletes the head branch.
+		mergeMethod = "merge"
+		for _, field := range fields {
+			if key, value, _ := strings.Cut(field, "="); key == "merge_method" {
+				mergeMethod = value
+			}
+		}
+		if mergeMethod != "merge" && mergeMethod != "squash" && mergeMethod != "rebase" {
+			unresolved = "unsupported merge_method " + mergeMethod
+		}
+	}
 	return RemotePrMutation{
-		Action:  action,
-		Number:  prNum,
-		HeadOID: headOID,
-		Reason:  "Mutating GitHub pull-request API call (`gh api " + endpoint + "`) requires a valid, single-use signed approval ticket.",
+		Action:     action,
+		Number:     prNum,
+		HeadOID:    headOID,
+		Method:     mergeMethod,
+		unresolved: unresolved,
+		Reason:     "Mutating GitHub pull-request API call (`gh api " + endpoint + "`) requires a valid, single-use signed approval ticket.",
 	}, true
 }
 
