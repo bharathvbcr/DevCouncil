@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // scopeCmd answers one question for a run that may leave the full suite out (a
@@ -12,17 +13,19 @@ import (
 // for it? selected-tests.yml runs the full suite unless this exits 0.
 //
 // Exit 0 only when the plan loads (the same strict read `run` uses) and names
-// a selection that is neither everything nor empty, every command of which has
-// an argv, from a blast that did not stop at its cap. Exit 1, the full suite
-// runs, for everything else: a missing, unreadable or foreign plan;
-// "everything", on which the selected phase skips and runs nothing; an empty
-// selection, which would pass having run nothing; a selected command with no
-// argv; a plan with no blast summary; and a blast that reports
-// impact_incomplete or affected_tests_incomplete. BuildPlan keeps such a
-// selection on purpose, as a lower bound the full suite gates; with no full
-// suite after it, a lower bound is a selection the tool could not make. Exit 2 is a usage error, which the workflow
-// also reads as "run the full suite". So no answer this command cannot give
-// with confidence lets the full suite be skipped.
+// a selection that is neither everything nor empty, has no deferred full-suite
+// commands, every command of which has an argv, from a blast that did not stop
+// at its cap. Exit 1, the full suite runs, for everything else: a missing,
+// unreadable or foreign plan; "everything", on which the selected phase skips
+// and runs nothing; deferred full-suite commands dropped from the fast phase
+// alongside another subset; an empty selection, which would pass having run
+// nothing; a selected command with no argv; a plan with no blast summary; and a
+// blast that reports impact_incomplete or affected_tests_incomplete. BuildPlan
+// keeps such a selection on purpose, as a lower bound the full suite gates;
+// with no full suite after it, a lower bound is a selection the tool could not
+// make. Exit 2 is a usage error, which the workflow also reads as "run the full
+// suite". So no answer this command cannot give with confidence lets the full
+// suite be skipped.
 func scopeCmd(args []string, stdout io.Writer) (int, error) {
 	fs := flag.NewFlagSet("scope", flag.ContinueOnError)
 	planPath := fs.String("plan", "plan.json", "the plan to judge")
@@ -42,6 +45,8 @@ func scopeCmd(args []string, stdout io.Writer) (int, error) {
 		return full("the plan is unusable (" + err.Error() + ")")
 	case plan.Everything:
 		return full("the selection is everything")
+	case len(plan.DeferredFull) > 0:
+		return full("the selection deferred full suite(s) (" + strings.Join(plan.DeferredFull, ", ") + ") to the full phase")
 	case len(plan.Selected) == 0:
 		return full("the selection is empty, and a phase that runs nothing proves nothing")
 	case plan.Blast == nil:
