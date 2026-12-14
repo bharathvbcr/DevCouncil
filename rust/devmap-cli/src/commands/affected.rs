@@ -1,9 +1,10 @@
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
+use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
-    emit_blast_radius, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
-    WIDEN_BUDGET,
+    emit_blast_radius, emit_daemon_answer, emit_truncation, emit_unavailable, emit_walk_incomplete,
+    open_for_read, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -26,6 +27,30 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         depth,
         min_confidence,
     } = args;
+    match try_query(
+        cli,
+        serde_json::json!({
+            "version": devmap_serve::PROTOCOL_VERSION,
+            "cmd": "affected",
+            "targets": targets,
+            "budget": *budget,
+            "depth": *depth,
+            "min_confidence": *min_confidence,
+        }),
+    ) {
+        DaemonQueryOutcome::Answered(value) => {
+            if cli.json {
+                emit_daemon_answer(cli, &cli.db(), value)?;
+                return Ok(());
+            }
+            if let Ok(report) = serde_json::from_value::<devmap_query::AffectedTestsReport>(value) {
+                emit_affected(&report, cli.verbose);
+                return Ok(());
+            }
+        }
+        DaemonQueryOutcome::Rejected(err) => return Err(err),
+        DaemonQueryOutcome::Fallback => {}
+    }
     let store = open_for_read(cli)?;
     let report = store
         .engine()
