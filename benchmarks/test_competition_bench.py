@@ -1,6 +1,9 @@
 """Negative controls for the benchmark's evidence and process boundaries."""
+import hashlib
+import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import subprocess
@@ -9,9 +12,16 @@ import time
 import unittest
 from unittest.mock import patch
 
-from competition_bench import (BenchError, MCP, Recorder, callers_projection, counterbalanced_orders, fixture_sources,
-                               run_rounds, search_projection, stop, summarize_latency, qualify_search, source_guard)
+from competition_bench import (
+    BenchError, MCP, Recorder, accuracy_mode, bootstrap_median_ci,
+    callers_projection, check_host_load, classify_latency_difference,
+    compute_noise_floor, counterbalanced_orders, fixture_sources,
+    latency_mode, load_scip_manifest, parse_args, parse_perf_instructions,
+    qualify_search, run_rounds, score_stratified_callers, search_projection,
+    source_guard, stop, summarize_latency,
+)
 import ground_truth
+import scip_oracle
 
 
 class ProjectionTests(unittest.TestCase):
@@ -340,6 +350,460 @@ class CallersProjectionTests(unittest.TestCase):
         for tool in ("devmap", "codegraph", "cbm"):
             with self.subTest(tool=tool), self.assertRaises(BenchError):
                 callers_projection(tool, "leaf", {"error": "x"})
+
+    def test_cbm_callers_projection_accepts_structured_rows(self):
+        native = {"callers": [{"file": "src/a.py", "name": "pkg.caller_fn"}], "has_more": False}
+        rows, incomplete, _ = callers_projection("cbm", "leaf", native)
+        self.assertEqual(rows, {("src/a.py", "caller_fn")})
+        self.assertFalse(incomplete)
+
+
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    if value < 0:
+        value += 1 << 32
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            break
+    return bytes(out)
+
+
+def _pb_len(field_num: int, payload: bytes) -> bytes:
+    return _pb_varint((field_num << 3) | 2) + _pb_varint(len(payload)) + payload
+
+
+def _pb_varint_field(field_num: int, value: int) -> bytes:
+    return _pb_varint((field_num << 3) | 0) + _pb_varint(value)
+
+
+def _pb_packed_int32(field_num: int, values: list[int]) -> bytes:
+    return _pb_len(field_num, b"".join(_pb_varint(v) for v in values))
+
+
+def _encode_scip_index(documents: list[dict]) -> bytes:
+    chunks = []
+    for doc in documents:
+        doc_bytes = bytearray()
+        doc_bytes += _pb_len(1, doc["relative_path"].encode())
+        doc_bytes += _pb_len(4, doc.get("language", "").encode())
+        for occ in doc.get("occurrences", []):
+            occ_bytes = bytearray()
+            occ_bytes += _pb_packed_int32(1, occ["range"])
+            occ_bytes += _pb_len(2, occ["symbol"].encode())
+            if occ.get("symbol_roles"):
+                occ_bytes += _pb_varint_field(3, occ["symbol_roles"])
+            if occ.get("enclosing_range"):
+                occ_bytes += _pb_packed_int32(7, occ["enclosing_range"])
+            doc_bytes += _pb_len(2, bytes(occ_bytes))
+        for info in doc.get("symbols", []):
+            info_bytes = bytearray()
+            info_bytes += _pb_len(1, info["symbol"].encode())
+            for rel in info.get("relationships", []):
+                rel_bytes = bytearray()
+                rel_bytes += _pb_len(1, rel["symbol"].encode())
+                if rel.get("is_implementation"):
+                    rel_bytes += _pb_varint_field(3, 1)
+                info_bytes += _pb_len(3, bytes(rel_bytes))
+            if info.get("kind"):
+                info_bytes += _pb_varint_field(4, info["kind"])
+            if info.get("display_name"):
+                info_bytes += _pb_len(5, info["display_name"].encode())
+            doc_bytes += _pb_len(3, bytes(info_bytes))
+        chunks.append(_pb_len(2, bytes(doc_bytes)))
+    return b"".join(chunks)
+
+
+class ScipOracleTests(unittest.TestCase):
+    def _sample_scip_docs(self) -> list[dict]:
+        return [
+            {
+                "language": "python",
+                "relative_path": "./src/service.py",
+                "symbols": [
+                    {"symbol": "scip-python python demo 0.1 `src/service`/direct_target().", "kind": 17, "display_name": "direct_target"},
+                    {"symbol": "scip-python python demo 0.1 `src/service`/parse().", "kind": 17, "display_name": "parse"},
+                    {"symbol": "scip-python python demo 0.1 `src/service`/Handler#handle().", "kind": 66, "display_name": "handle"},
+                    {"symbol": "scip-python python demo 0.1 `src/service`/ImplHandler#handle().", "kind": 26, "display_name": "handle",
+                     "relationships": [{"symbol": "scip-python python demo 0.1 `src/service`/Handler#handle().", "is_implementation": True}]},
+                    {"symbol": "scip-python python demo 0.1 `src/service`/entry().", "kind": 17, "display_name": "entry"},
+                ],
+                "occurrences": [
+                    {"range": [1, 4, 17], "enclosing_range": [1, 0, 3, 0],
+                     "symbol": "scip-python python demo 0.1 `src/service`/direct_target().", "symbol_roles": scip_oracle.ROLE_DEFINITION},
+                    {"range": [5, 4, 9], "enclosing_range": [5, 0, 7, 0],
+                     "symbol": "scip-python python demo 0.1 `src/service`/parse().", "symbol_roles": scip_oracle.ROLE_DEFINITION},
+                    {"range": [9, 8, 14], "enclosing_range": [9, 4, 11, 0],
+                     "symbol": "scip-python python demo 0.1 `src/service`/Handler#handle().", "symbol_roles": scip_oracle.ROLE_DEFINITION},
+                    {"range": [13, 8, 14], "enclosing_range": [13, 4, 15, 0],
+                     "symbol": "scip-python python demo 0.1 `src/service`/ImplHandler#handle().", "symbol_roles": scip_oracle.ROLE_DEFINITION},
+                    {"range": [17, 4, 9], "enclosing_range": [17, 0, 23, 0],
+                     "symbol": "scip-python python demo 0.1 `src/service`/entry().", "symbol_roles": scip_oracle.ROLE_DEFINITION},
+                    # Calls inside entry()
+                    {"range": [18, 4, 17], "symbol": "scip-python python demo 0.1 `src/service`/direct_target().", "symbol_roles": 0},
+                    {"range": [19, 4, 9], "symbol": "scip-python python demo 0.1 `src/service`/parse().", "symbol_roles": 0},
+                    {"range": [20, 4, 10], "symbol": "scip-python python demo 0.1 `src/service`/Handler#handle().", "symbol_roles": 0},
+                    # Import should not be counted as a caller edge
+                    {"range": [0, 0, 10], "symbol": "scip-python python demo 0.1 `src/service`/direct_target().", "symbol_roles": scip_oracle.ROLE_IMPORT},
+                ],
+            },
+            {
+                "language": "python",
+                "relative_path": "src/other.py",
+                "symbols": [
+                    {"symbol": "scip-python python demo 0.1 `src/other`/parse().", "kind": 17, "display_name": "parse"},
+                ],
+                "occurrences": [
+                    {"range": [0, 4, 9], "enclosing_range": [0, 0, 2, 0],
+                     "symbol": "scip-python python demo 0.1 `src/other`/parse().", "symbol_roles": scip_oracle.ROLE_DEFINITION},
+                ],
+            },
+        ]
+
+    def test_binary_protobuf_and_json_scip_produce_identical_stratified_manifest(self):
+        docs = self._sample_scip_docs()
+        binary_data = _encode_scip_index(docs)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scip_bin = root / "index.scip"
+            scip_json = root / "index.scip.json"
+            scip_bin.write_bytes(binary_data)
+            scip_json.write_text(json.dumps({"documents": docs}))
+
+            from_bin = scip_oracle.extract_caller_truth(scip_oracle.load_scip_index(scip_bin), language="python")
+            from_json = scip_oracle.extract_caller_truth(scip_oracle.load_scip_index(scip_json), language="python")
+            self.assertEqual(from_bin, from_json)
+
+        self.assertEqual(from_bin["schema"], scip_oracle.SCHEMA_VERSION)
+        self.assertEqual(from_bin["counts"]["edges"], 3)
+        self.assertEqual(from_bin["counts"]["by_stratum"], {"direct": 1, "namesake": 1, "interface": 1})
+        strata = {e["callee"]["symbol"]: e["stratum"] for e in from_bin["edges"]}
+        self.assertEqual(strata, {"direct_target": "direct", "parse": "namesake", "handle": "interface"})
+        # Paths normalized without ./ and lines are 1-indexed.
+        for edge in from_bin["edges"]:
+            self.assertEqual(edge["caller"]["file"], "src/service.py")
+            self.assertEqual(edge["caller"]["symbol"], "entry")
+            self.assertEqual(edge["caller"]["line"], 18)
+
+    def test_truth_manifest_refuses_path_inside_indexed_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            outside = Path(tmp) / "truth.json"
+            inside = repo / "truth.json"
+            manifest_data = scip_oracle.extract_caller_truth({"documents": self._sample_scip_docs()}, language="python")
+            with self.assertRaisesRegex(BenchError, "outside the indexed repository"):
+                scip_oracle.write_truth_manifest(manifest_data, inside, repo_root=repo)
+            written = scip_oracle.write_truth_manifest(manifest_data, outside, repo_root=repo)
+            self.assertTrue(written.is_file())
+
+    def test_verify_binary_sha256_enforces_exact_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "indexer"
+            binary.write_bytes(b"pinned-indexer-v1")
+            expected = hashlib.sha256(b"pinned-indexer-v1").hexdigest()
+            self.assertEqual(scip_oracle.verify_binary_sha256(binary, expected), expected)
+            with self.assertRaisesRegex(BenchError, "mismatch"):
+                scip_oracle.verify_binary_sha256(binary, "0" * 64)
+            with self.assertRaisesRegex(BenchError, "invalid pinned SHA-256"):
+                scip_oracle.verify_binary_sha256(binary, "not-a-sha")
+
+    def test_multi_language_merge_scales_past_200_edges(self):
+        manifests = []
+        for lang in ("python", "go", "rust", "typescript"):
+            symbols = []
+            occurrences = []
+            for i in range(60):
+                callee_sym = f"scip-{lang} pkg demo 1.0 mod/fn_{i}()."
+                caller_sym = f"scip-{lang} pkg demo 1.0 mod/caller_{i}()."
+                symbols.append({"symbol": callee_sym, "kind": 17, "display_name": f"fn_{i}"})
+                symbols.append({"symbol": caller_sym, "kind": 17, "display_name": f"caller_{i}"})
+                base = i * 10
+                occurrences.append({"range": [base, 0, 5], "enclosing_range": [base, 0, base + 2, 0],
+                                    "symbol": callee_sym, "symbol_roles": scip_oracle.ROLE_DEFINITION})
+                occurrences.append({"range": [base + 4, 0, 8], "enclosing_range": [base + 4, 0, base + 8, 0],
+                                    "symbol": caller_sym, "symbol_roles": scip_oracle.ROLE_DEFINITION})
+                occurrences.append({"range": [base + 5, 4, 9], "symbol": callee_sym, "symbol_roles": 0})
+            doc = {"language": lang, "relative_path": f"src/mod.{lang}", "symbols": symbols, "occurrences": occurrences}
+            manifests.append(scip_oracle.extract_caller_truth({"documents": [doc]}, language=lang))
+        merged = scip_oracle.merge_manifests(manifests)
+        self.assertEqual(merged["counts"]["edges"], 240)
+        self.assertGreaterEqual(merged["counts"]["edges"], 200)
+
+
+class AccuracyScoringTests(unittest.TestCase):
+    def _manifest(self) -> dict:
+        return {
+            "schema": scip_oracle.SCHEMA_VERSION,
+            "edges": [
+                {"caller": {"file": "a.py", "symbol": "c1", "line": 10},
+                 "callee": {"file": "b.py", "symbol": "direct_fn", "line": 2},
+                 "stratum": "direct", "language": "python"},
+                {"caller": {"file": "a.py", "symbol": "c2", "line": 20},
+                 "callee": {"file": "b.py", "symbol": "parse", "line": 5},
+                 "stratum": "namesake", "language": "python"},
+                {"caller": {"file": "a.py", "symbol": "c3", "line": 30},
+                 "callee": {"file": "b.py", "symbol": "handle", "line": 8},
+                 "stratum": "interface", "language": "python"},
+            ],
+        }
+
+    def test_load_scip_manifest_rejects_invalid_schema_or_stratum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad.json"
+            p.write_text(json.dumps({"schema": "wrong/v0", "edges": []}))
+            with self.assertRaisesRegex(BenchError, "unsupported SCIP manifest"):
+                load_scip_manifest(p)
+            p.write_text(json.dumps({"schema": scip_oracle.SCHEMA_VERSION, "edges": [
+                {"caller": {"file": "a.py", "symbol": "c"}, "callee": {"file": "b.py", "symbol": "d"}, "stratum": "bogus"}
+            ]}))
+            with self.assertRaisesRegex(BenchError, "invalid edge stratum"):
+                load_scip_manifest(p)
+
+    def test_stratified_precision_recall_f1_and_unverified_cells(self):
+        obs = {
+            "direct_fn": {"status": "measured", "returned": {("./a.py", "c1")}, "incomplete": False},
+            "parse": {"status": "measured", "returned": {("a.py", "c2"), ("z.py", "extra")}, "incomplete": False},
+            "handle": {"status": "unverified", "error": "schema error"},
+        }
+        scored = score_stratified_callers(self._manifest(), obs)
+        self.assertEqual(scored["status"], "partially_unverified")
+        self.assertEqual(scored["unverified_cells"], 1)
+        self.assertEqual(scored["by_stratum"]["direct"]["precision"], 1.0)
+        self.assertEqual(scored["by_stratum"]["direct"]["recall"], 1.0)
+        self.assertEqual(scored["by_stratum"]["direct"]["f1"], 1.0)
+        self.assertAlmostEqual(scored["by_stratum"]["namesake"]["precision"], 0.5)
+        self.assertAlmostEqual(scored["by_stratum"]["namesake"]["recall"], 1.0)
+        self.assertAlmostEqual(scored["by_stratum"]["namesake"]["f1"], 2 / 3)
+        self.assertEqual(scored["by_stratum"]["interface"]["unverified_cells"], 1)
+        self.assertIsNone(scored["by_stratum"]["interface"]["precision"])
+
+    def test_accuracy_mode_scores_cli_and_mcp_against_scip_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "a.py").write_text("def c1():\n    return direct_fn()\n")
+            (repo / "b.py").write_text("def direct_fn():\n    return 1\n")
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "a.py", "b.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            manifest_path = root / "truth.json"
+            manifest_path.write_text(json.dumps(self._manifest()))
+
+            stub = root / "stub_devmap.py"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "def impact_payload(sym):\n"
+                "    mapping = {'direct_fn': ('a.py', 'c1'), 'parse': ('a.py', 'c2')}\n"
+                "    items = []\n"
+                "    if sym in mapping:\n"
+                "        f, c = mapping[sym]\n"
+                "        items.append({'edge_kind': 'Calls', 'source_file': f, 'source_symbol': f'{f}::{c}', 'target_symbol': f'b.py::{sym}'})\n"
+                "    return {'items': items, 'truncated': False, 'hidden': 0, 'resolution': 'Available'}\n"
+                "if '--version' in args:\n"
+                "    print('stub-devmap 0.1.0')\n"
+                "elif 'paths' in args:\n"
+                "    r = args[-1]\n"
+                "    print(json.dumps({'root': r, 'db_path': str(pathlib.Path(r).parent / 'devmap.sqlite')}))\n"
+                "elif 'build' in args:\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif 'impact' in args:\n"
+                "    sym = args[args.index('impact') + 1]\n"
+                "    print(json.dumps(impact_payload(sym)))\n"
+                "elif 'mcp' in args:\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if 'id' not in req:\n"
+                "            continue\n"
+                "        m = req['method']\n"
+                "        if m == 'initialize':\n"
+                "            res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "        elif m == 'tools/list':\n"
+                "            res = {'tools': [{'name': 'devmap_impact'}]}\n"
+                "        elif m == 'tools/call':\n"
+                "            sym = req['params']['arguments']['symbol']\n"
+                "            res = {'structuredContent': impact_payload(sym)}\n"
+                "        else:\n"
+                "            res = {}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+
+            out_dir = root / "out"
+            out_dir.mkdir()
+            cfg = {"devmap": str(stub), "repositories": [{"name": "demo", "path": str(repo), "revision": commit}]}
+            args = parse_args(["accuracy", "--config", "c.json", "--out", str(out_dir), "--manifest", str(manifest_path)])
+            accuracy_mode(args, cfg, out_dir, Recorder(out_dir))
+            summary = json.loads((out_dir / "summary.json").read_text())
+            self.assertEqual(summary["mode"], "accuracy")
+            for transport in ("cli", "mcp"):
+                cell = summary["cells"][f"demo/devmap/{transport}"]
+                self.assertEqual(cell["by_stratum"]["direct"]["recall"], 1.0)
+                self.assertEqual(cell["by_stratum"]["namesake"]["recall"], 1.0)
+                self.assertEqual(cell["by_stratum"]["interface"]["recall"], 0.0)
+                self.assertEqual(cell["unverified_cells"], 0)
+
+
+class NoiseFloorAndLoadGateTests(unittest.TestCase):
+    def test_bootstrap_median_ci_is_deterministic_and_bounded(self):
+        vals = [10.0, 12.0, 14.0, 16.0, 18.0]
+        ci1 = bootstrap_median_ci(vals, resamples=500, seed=42)
+        ci2 = bootstrap_median_ci(vals, resamples=500, seed=42)
+        self.assertEqual(ci1, ci2)
+        self.assertLessEqual(ci1[0], 14.0)
+        self.assertGreaterEqual(ci1[1], 14.0)
+        self.assertIsNone(bootstrap_median_ci([]))
+        self.assertEqual(bootstrap_median_ci([7.5]), [7.5, 7.5])
+
+    def test_noise_floor_flags_sub_floor_differences_as_indistinguishable(self):
+        aa_a = [100.0, 102.0, 98.0, 101.0, 99.0, 103.0]
+        aa_b = [99.0, 103.0, 101.0, 98.0, 102.0, 100.0]
+        nf = compute_noise_floor((aa_a, aa_b), resamples=500, seed=7)
+        self.assertEqual(nf["status"], "calibrated")
+        self.assertGreater(nf["mde_ms"], 0.0)
+
+        # Tiny 0.5 ms shift is inside the A/A noise floor -> indistinguishable.
+        tiny = classify_latency_difference(
+            [100.0, 100.0, 100.0, 100.0],
+            [99.5, 99.5, 99.5, 99.5],
+            nf,
+            resamples=500,
+            seed=7,
+        )
+        self.assertEqual(tiny["verdict"], "indistinguishable")
+        self.assertEqual(tiny["reason"], "within_noise_floor")
+
+        # Clear 30 ms speedup exceeds both CI and noise floor -> faster.
+        clear = classify_latency_difference(
+            [100.0, 101.0, 99.0, 100.5],
+            [70.0, 71.0, 69.0, 70.5],
+            nf,
+            resamples=500,
+            seed=7,
+        )
+        self.assertEqual(clear["verdict"], "faster")
+
+        # Failed host-load gate always rejects speedup claims -> unverified.
+        gated = classify_latency_difference(
+            [100.0, 101.0], [50.0, 51.0], nf, load_gate_passed=False
+        )
+        self.assertEqual(gated["verdict"], "unverified")
+        self.assertEqual(gated["reason"], "load_gate_failed")
+
+    def test_host_load_gate_accepts_quiet_and_rejects_loaded_hosts(self):
+        ok, load1 = check_host_load(4.0, load_fn=lambda: (1.25, 1.0, 0.8))
+        self.assertTrue(ok)
+        self.assertEqual(load1, 1.25)
+
+        ok_high, load1_high = check_host_load(4.0, load_fn=lambda: (22.5, 18.0, 15.0))
+        self.assertFalse(ok_high)
+        self.assertEqual(load1_high, 22.5)
+
+        with self.assertRaises(BenchError):
+            check_host_load(0.0, load_fn=lambda: (0.5, 0.5, 0.5))
+
+    def test_parse_perf_instructions(self):
+        sample = "29041234567,,instructions:u,123456789,100.00,,\n"
+        self.assertEqual(parse_perf_instructions(sample), 29041234567)
+        self.assertIsNone(parse_perf_instructions("<not supported>,,instructions:u,0,100.00,,\n"))
+        self.assertIsNone(parse_perf_instructions(""))
+
+    def test_summarize_latency_includes_ci95_and_instructions(self):
+        samples = [
+            {"arm": "devmap", "scenario": "edit", "position": 0, "wall_ms": 10.0,
+             "verified": True, "instructions_retired": 1000},
+            {"arm": "devmap", "scenario": "edit", "position": 1, "wall_ms": 12.0,
+             "verified": True, "instructions_retired": 1100},
+            {"arm": "devmap", "scenario": "edit", "position": 0, "wall_ms": 14.0,
+             "verified": True, "instructions_retired": 1200},
+        ]
+        summary = summarize_latency(samples, bootstrap_resamples=200, seed=1)
+        cell = summary["devmap/edit"]
+        self.assertIn("ci95_ms", cell)
+        self.assertEqual(len(cell["ci95_ms"]), 2)
+        self.assertEqual(cell["instructions_retired"]["median"], 1100.0)
+
+    def test_parse_args_supports_subcommands_and_mode_flag(self):
+        a1 = parse_args(["accuracy", "--config", "c.json", "--out", "o", "--manifest", "m.json"])
+        a2 = parse_args(["--mode", "accuracy", "--config", "c.json", "--out", "o", "--manifest", "m.json"])
+        self.assertEqual((a1.mode, a2.mode), ("accuracy", "accuracy"))
+        self.assertEqual(a1.manifest, Path("m.json"))
+
+        l1 = parse_args(["latency", "--config", "c.json", "--out", "o", "--max-load", "3.5", "--collect-instructions"])
+        l2 = parse_args(["--mode", "latency", "--config", "c.json", "--out", "o", "--max-load", "3.5", "--collect-instructions"])
+        self.assertEqual((l1.mode, l2.mode), ("latency", "latency"))
+        self.assertEqual((l1.max_load, l2.max_load), (3.5, 3.5))
+        self.assertTrue(l1.collect_instructions and l2.collect_instructions)
+
+    def test_latency_mode_rejects_rounds_above_load_gate_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "src-repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("def hello():\n    return 1\n")
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            stub = root / "stub_devmap.py"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--version' in args:\n"
+                "    print('stub-devmap 0.1.0')\n"
+                "elif 'paths' in args:\n"
+                "    r = args[-1]\n"
+                "    print(json.dumps({'root': r, 'db_path': str(pathlib.Path(r).parent / 'devmap.sqlite')}))\n"
+                "elif 'build' in args:\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif 'search' in args:\n"
+                "    q = args[args.index('search') + 1]\n"
+                "    p = pathlib.Path('gt_python/m0.py')\n"
+                "    items = [{'file_path': 'gt_python/m0.py', 'symbol_name': q}] if p.exists() and q in p.read_text() else []\n"
+                "    print(json.dumps({'items': items, 'truncated': False, 'resolution': 'Available', 'total': len(items), 'shown': len(items), 'hidden': 0}))\n"
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+
+            cfg = {
+                "devmap": str(stub),
+                "devmap_b": str(stub),
+                "repositories": [{"name": "demo", "path": str(repo), "revision": commit}],
+            }
+            out_loaded = root / "out-loaded"
+            out_loaded.mkdir()
+            args_loaded = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_loaded),
+                                      "--repeat", "2", "--aa-rounds", "2", "--max-load", "1.0"])
+            latency_mode(args_loaded, cfg, out_loaded, Recorder(out_loaded), load_fn=lambda: (25.0, 20.0, 18.0))
+            summary_loaded = json.loads((out_loaded / "summary.json").read_text())
+            self.assertFalse(summary_loaded["load_gate"]["passed"])
+            self.assertGreater(summary_loaded["load_gate"]["rounds_rejected"], 0)
+            self.assertEqual(summary_loaded["comparisons"]["devmap_b_vs_devmap/edit"]["verdict"], "unverified")
+
+            out_quiet = root / "out-quiet"
+            out_quiet.mkdir()
+            args_quiet = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_quiet),
+                                     "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0"])
+            latency_mode(args_quiet, cfg, out_quiet, Recorder(out_quiet), load_fn=lambda: (0.5, 0.4, 0.3))
+            summary_quiet = json.loads((out_quiet / "summary.json").read_text())
+            self.assertTrue(summary_quiet["load_gate"]["passed"])
+            self.assertEqual(summary_quiet["load_gate"]["rounds_rejected"], 0)
+            self.assertEqual(summary_quiet["noise_floor"]["status"], "calibrated")
+            self.assertIn("ci95_ms", summary_quiet["cells"]["devmap/edit"])
 
 
 if __name__ == "__main__":
