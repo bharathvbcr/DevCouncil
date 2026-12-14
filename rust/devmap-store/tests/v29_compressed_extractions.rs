@@ -210,7 +210,33 @@ fn reduce_to_v28(db: &Path) {
         .unwrap();
     }
     conn.execute_batch(
-        "ALTER TABLE generations DROP COLUMN policy_rule_set;
+        "DROP VIEW IF EXISTS generation_nodes;
+         ALTER TABLE payload_nodes DROP COLUMN docstring;
+         CREATE VIEW generation_nodes AS
+         SELECT g.id AS generation_id,
+                (n.payload_id << 24) | n.ord_in_file AS ordinal,
+                r.file_id         AS file_id,
+                n.name            AS name,
+                n.qualified_name  AS qualified_name,
+                n.kind            AS kind,
+                n.span_start      AS span_start,
+                n.span_end        AS span_end,
+                n.is_exported     AS is_exported,
+                n.body_exact      AS body_exact,
+                n.body_structural AS body_structural,
+                n.body_nodes      AS body_nodes
+           FROM file_rows r
+           JOIN generations g
+             ON g.id >= r.valid_from
+            AND (r.valid_to IS NULL OR g.id < r.valid_to)
+           JOIN payload_nodes n ON n.payload_id = r.payload_id;
+         DROP TABLE IF EXISTS payload_routes;
+         DROP INDEX IF EXISTS idx_file_payloads_unconverted;
+         DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
+         DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
+         DROP TABLE IF EXISTS generation_edge_snapshots;
+         DROP TABLE IF EXISTS generation_status_summary;
+         ALTER TABLE generations DROP COLUMN policy_rule_set;
          ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;
          UPDATE reader_compat SET min_reader_schema = 28;
          PRAGMA user_version = 28;",
@@ -221,7 +247,7 @@ fn reduce_to_v28(db: &Path) {
 #[test]
 fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
     let (dir, db) = written_store("frames");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 31);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert_eq!(
         one::<i64>(&db, "PRAGMA user_version"),

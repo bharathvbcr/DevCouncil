@@ -1,0 +1,8 @@
+# Dead-code truth for PHP accuracy fixture.
+# verdict	symbol_id	why
+truly_dead	src/Util/MathUtil.php::MathUtil.unusedHelper	private static method, uncalled
+truly_dead	src/Store/DataStore.php::DataStore.deadCleanup	private method, uncalled
+exempt	src/Service/AppService.php::AppService	public class
+exempt	src/Service/AppService.php::AppService.loadItem	public method
+exempt	src/Other/OtherStore.php::OtherStore	public class
+exempt	src/Other/OtherStore.php::OtherStore.fetch	public method

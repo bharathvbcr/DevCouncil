@@ -13,6 +13,45 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v35's `payload_nodes.docstring` column and its projection in `generation_nodes`.
+#[allow(dead_code)]
+pub const REDUCE_V35_TO_V34: &str = "DROP VIEW generation_nodes;
+     ALTER TABLE payload_nodes DROP COLUMN docstring;
+     CREATE VIEW generation_nodes AS
+     SELECT g.id AS generation_id,
+            (n.payload_id << 24) | n.ord_in_file AS ordinal,
+            r.file_id         AS file_id,
+            n.name            AS name,
+            n.qualified_name  AS qualified_name,
+            n.kind            AS kind,
+            n.span_start      AS span_start,
+            n.span_end        AS span_end,
+            n.is_exported     AS is_exported,
+            n.body_exact      AS body_exact,
+            n.body_structural AS body_structural,
+            n.body_nodes      AS body_nodes
+       FROM file_rows r
+       JOIN generations g
+         ON g.id >= r.valid_from
+        AND (r.valid_to IS NULL OR g.id < r.valid_to)
+       JOIN payload_nodes n ON n.payload_id = r.payload_id;";
+
+/// v34's `payload_routes` table.
+#[allow(dead_code)]
+pub const REDUCE_V34_TO_V33: &str = "DROP TABLE IF EXISTS payload_routes;";
+
+/// v33's two generation-keyed precomputed tables and partial indexes.
+#[allow(dead_code)]
+pub const REDUCE_V33_TO_V32: &str = "DROP INDEX IF EXISTS idx_file_payloads_unconverted;
+     DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
+     DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
+     DROP TABLE IF EXISTS generation_edge_snapshots;
+     DROP TABLE IF EXISTS generation_status_summary;";
+
+/// v32's `ask_fts` virtual table.
+#[allow(dead_code)]
+pub const REDUCE_V32_TO_V31: &str = "DROP TABLE IF EXISTS ask_fts;";
+
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 

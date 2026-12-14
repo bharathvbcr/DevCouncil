@@ -910,6 +910,30 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
                 upd.execute(rusqlite::params![compressed, digest, payload_id])?;
             }
         }
+        let has_payload_nodes_docstring: bool = tx
+            .prepare("PRAGMA table_info(payload_nodes)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .try_fold(false, |found, name| {
+                Ok::<_, rusqlite::Error>(found || name? == "docstring")
+            })?;
+        if has_payload_nodes_docstring {
+            tx.execute(
+                "UPDATE payload_nodes SET docstring = NULL WHERE docstring IS NOT NULL",
+                [],
+            )?;
+        }
+        let has_ask_fts: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_ask_fts > 0 {
+            tx.execute(
+                "UPDATE ask_fts SET docstring = '' WHERE docstring <> ''",
+                [],
+            )?;
+            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
+        }
         tx.commit()?;
 
         let target = vacuumed

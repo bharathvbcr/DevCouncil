@@ -189,30 +189,21 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
-        // MIGRATION_V30_TO_V31: `payload_nodes.docstring` and its projection in
-        // `generation_nodes`. Drop the view before dropping the column so SQLite
-        // does not reject the ALTER TABLE, then restore the v30 view.
+        // MIGRATION_V34_TO_V35: `payload_nodes.docstring` and its projection in
+        // `generation_nodes`.
+        35 => v27_shape::REDUCE_V35_TO_V34,
+        // MIGRATION_V33_TO_V34: `payload_routes`.
+        34 => v27_shape::REDUCE_V34_TO_V33,
+        // MIGRATION_V32_TO_V33: `generation_edge_snapshots`, `generation_status_summary`
+        // and their partial-index guards.
+        33 => v27_shape::REDUCE_V33_TO_V32,
+        // MIGRATION_V31_TO_V32: `ask_fts` virtual table.
+        32 => v27_shape::REDUCE_V32_TO_V31,
+        // MIGRATION_V30_TO_V31: the live-source index and the partial
+        // `source_symbol` index on `unresolved_rows`.
         31 => {
-            "DROP VIEW generation_nodes;
-             ALTER TABLE payload_nodes DROP COLUMN docstring;
-             CREATE VIEW generation_nodes AS
-             SELECT g.id AS generation_id,
-                    (n.payload_id << 24) | n.ord_in_file AS ordinal,
-                    r.file_id         AS file_id,
-                    n.name            AS name,
-                    n.qualified_name  AS qualified_name,
-                    n.kind            AS kind,
-                    n.span_start      AS span_start,
-                    n.span_end        AS span_end,
-                    n.is_exported     AS is_exported,
-                    n.body_exact      AS body_exact,
-                    n.body_structural AS body_structural,
-                    n.body_nodes      AS body_nodes
-               FROM file_rows r
-               JOIN generations g
-                 ON g.id >= r.valid_from
-                AND (r.valid_to IS NULL OR g.id < r.valid_to)
-               JOIN payload_nodes n ON n.payload_id = r.payload_id;"
+            "DROP INDEX idx_unresolved_rows_live_source;
+             DROP INDEX idx_unresolved_rows_source_symbol;"
         }
         // MIGRATION_V29_TO_V30: `generations.policy_rule_set`.
         30 => v27_shape::REDUCE_V30_TO_V29,
@@ -434,10 +425,11 @@ fn schema_objects(conn: &Connection) -> BTreeMap<String, String> {
     })
     .unwrap()
     .map(Result::unwrap)
-    // `nodes_fts` is an FTS5 virtual table; SQLite creates and owns
-    // `nodes_fts_data`, `_idx`, `_content`, `_docsize` and `_config` beneath it,
-    // and their presence follows from the virtual table alone.
+    // `nodes_fts` and `ask_fts` are FTS5 virtual tables; SQLite creates and owns
+    // their `_data`, `_idx`, `_content`, `_docsize` and `_config` shadow tables
+    // beneath them, and their presence follows from the virtual tables alone.
     .filter(|(_, name, _)| !name.starts_with("nodes_fts_") || name == "nodes_fts_map")
+    .filter(|(_, name, _)| !name.starts_with("ask_fts_"))
     .map(|(kind, name, sql)| (format!("{kind}:{name}"), normalise_sql(&sql)))
     .collect()
 }
