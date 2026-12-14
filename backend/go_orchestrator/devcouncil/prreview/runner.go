@@ -481,11 +481,18 @@ func parsePersonaFindings(raw string) (*rawPersonaResponse, error) {
 			s = s[idx : end+1]
 		}
 	}
-	var out rawPersonaResponse
-	if err := json.Unmarshal([]byte(s), &out); err != nil {
+	// A missing or null findings key is not a completed review: only an
+	// explicit array (possibly empty) counts.
+	var decoded struct {
+		Findings *[]rawPersonaFinding `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(s), &decoded); err != nil {
 		return nil, fmt.Errorf("parse persona JSON findings: %w", err)
 	}
-	return &out, nil
+	if decoded.Findings == nil {
+		return nil, errors.New("parse persona JSON findings: missing or null findings array")
+	}
+	return &rawPersonaResponse{Findings: *decoded.Findings}, nil
 }
 
 func normalizeSeverity(raw string) dc.FindingSeverity {

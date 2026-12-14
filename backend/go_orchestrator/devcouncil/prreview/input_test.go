@@ -119,3 +119,42 @@ func TestAutoFixScrubsPromptBeforeProviderCall(t *testing.T) {
 		t.Fatalf("expected 0 provider calls after a scrub failure, got %d", failing.calls.Load())
 	}
 }
+
+func TestRunnerRequiresExplicitFindingsArray(t *testing.T) {
+	for _, reply := range []string{`{}`, `null`, `{"findings":null}`, `{"verdict":"ok"}`} {
+		mock := newMockBedrockServer(t, []string{reply, reply})
+		runner, err := NewRunner(Config{
+			Bedrock:          mock.bedrockConfig(bedrock.ServiceTierFlex),
+			BudgetLedgerPath: filepath.Join(t.TempDir(), "budget.json"),
+			BudgetCapNanoUSD: 5_000_000_000,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		_, err = runner.Run(context.Background(), ReviewRequest{
+			TaskID:      "pr-empty-reply",
+			SubjectHash: "git-head:2222222222222222222222222222222222222222",
+			Diff:        "diff --git a/a.go b/a.go\n+++ b/a.go\n@@ -1,1 +1,2 @@\n+x := 1\n",
+		})
+		if err == nil || !strings.Contains(err.Error(), "only 0/2 independent reviewers completed") {
+			t.Fatalf("reply %s: expected no completed reviewers, got err=%v", reply, err)
+		}
+	}
+
+	mock := newMockBedrockServer(t, []string{`{"findings":[]}`, `{"findings":[]}`})
+	runner, err := NewRunner(Config{
+		Bedrock:          mock.bedrockConfig(bedrock.ServiceTierFlex),
+		BudgetLedgerPath: filepath.Join(t.TempDir(), "budget.json"),
+		BudgetCapNanoUSD: 5_000_000_000,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if _, err := runner.Run(context.Background(), ReviewRequest{
+		TaskID:      "pr-clean-reply",
+		SubjectHash: "git-head:2222222222222222222222222222222222222222",
+		Diff:        "diff --git a/a.go b/a.go\n+++ b/a.go\n@@ -1,1 +1,2 @@\n+x := 1\n",
+	}); err != nil {
+		t.Fatalf("explicit empty findings array must count as a completed review: %v", err)
+	}
+}
