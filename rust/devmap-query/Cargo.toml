@@ -53,13 +53,12 @@ regex.workspace = true
 # `open(2)` forever. Already a workspace dependency, linked by dc-grep and
 # devmap-cli, so nothing new enters the tree.
 libc.workspace = true
+# Workspace-level materialized index cache (`.devmap/workspace_index.sqlite`).
+# Already a workspace dependency built for devmap-store, so no new crate enters
+# the tree.
+rusqlite.workspace = true
 
 [dev-dependencies]
-# `a_query_only_build_can_call_a_store_current` has to seed a generation with
-# grammars off, where the store writes none, so it inserts the rows by SQL.
-# Already a workspace dependency built for devmap-store, so no new crate enters
-# the tree — the same reasoning devmap-serve records for its own dev use.
-rusqlite.workspace = true
 # The pause seam (`set_generation_read_pause`) the pruned-generation tests race.
 # A dev-dependency feature does not reach release builds under resolver 3.
 devmap-store = { path = "../devmap-store", default-features = false, features = ["test-hooks"] }
