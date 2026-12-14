@@ -308,6 +308,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	}
 	meta.RigorApplied = rigor.applied
 	meta.RigorSkippedReason = rigor.skippedReason
+	meta.CoverageEnforced = isCoverageEnforced(in.VerificationConfig.DiffCoverage, in.VerificationConfig.Rigor, meta.Difficulty)
 	meta.CoverageMeasured = rigor.coverageMeasured
 	meta.CoverageSkippedReason = rigor.coverageSkippedReason
 	meta.DegradedReasons = append(meta.DegradedReasons, rigor.degradedReasons...)
@@ -342,6 +343,7 @@ type runMeta struct {
 	GateMode              string
 	Difficulty            string
 	DiffEmpty             bool
+	CoverageEnforced      bool
 	CoverageMeasured      bool
 	CoverageSkippedReason string
 	CompilerActive        bool
@@ -422,6 +424,22 @@ func Verdict(gaps []Gap, meta runMeta) (status string, passed bool, reasons []st
 		return status, passed, nil
 	}
 	reasons = append(reasons, meta.DegradedReasons...)
+	if meta.CoverageEnforced && !meta.CoverageMeasured && !meta.DiffEmpty {
+		hasCoverageReason := false
+		for _, r := range reasons {
+			if strings.HasPrefix(r, "diff coverage enforcement ") {
+				hasCoverageReason = true
+				break
+			}
+		}
+		if !hasCoverageReason {
+			reason := "diff coverage enforcement is active but coverage was not measured"
+			if meta.CoverageSkippedReason != "" {
+				reason += ": " + meta.CoverageSkippedReason
+			}
+			reasons = append(reasons, reason)
+		}
+	}
 	if modeAdvisory(meta.GateMode) {
 		for _, g := range gaps {
 			if g.Blocking && g.GapType == "test_failed" {

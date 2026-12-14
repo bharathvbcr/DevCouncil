@@ -11,15 +11,17 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // DiffCoverageConfig controls diff∩coverage measurement and enforcement
 // under `verification.diff_coverage.*` in `.devcouncil/config.yaml`.
 type DiffCoverageConfig struct {
-	Enforce    bool
-	Measure    bool
-	MeasureSet bool
-	MinRatio   float64
+	Enforce     bool
+	Measure     bool
+	MeasureSet  bool
+	MinRatio    float64
+	ProfilePath string
 }
 
 // ShouldMeasure reports whether diff coverage measurement is enabled.
@@ -112,6 +114,7 @@ var allowedVerificationKeys = map[string]struct{}{
 	"verification.diff_coverage.enforce":                  {},
 	"verification.diff_coverage.measure":                  {},
 	"verification.diff_coverage.min_ratio":                {},
+	"verification.diff_coverage.profile_path":             {},
 	"verification.rigor.enabled":                          {},
 	"verification.rigor.coarse_acceptance_proof":          {},
 	"verification.rigor.effort_heuristics":                {},
@@ -303,6 +306,19 @@ func LoadVerificationConfig(root string) VerificationConfig {
 	} else if ok {
 		cfg.DiffCoverage.MinRatio = v
 	}
+	if raw, hasVal := layer.Values["verification.diff_coverage.profile_path"]; hasVal || layer.Lines["verification.diff_coverage.profile_path"] > 0 {
+		line := layer.Lines["verification.diff_coverage.profile_path"]
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			cfg.Err = fmt.Sprintf("%s:%d: verification.diff_coverage.profile_path must be a non-empty repository-relative path", path, line)
+			return cfg
+		}
+		if err := safefile.ValidRepoPath(val); err != nil {
+			cfg.Err = fmt.Sprintf("%s:%d: verification.diff_coverage.profile_path must resolve inside the repository root: %v", path, line, err)
+			return cfg
+		}
+		cfg.DiffCoverage.ProfilePath = val
+	}
 
 	if v, ok, err := parseBoolKey("verification.rigor.enabled"); err != nil {
 		cfg.Err = err.Error()
@@ -368,4 +384,93 @@ func LoadVerificationConfig(root string) VerificationConfig {
 	}
 
 	return cfg
+}
+
+// ResolveConfiguredCoveragePath validates and resolves a configured
+// `verification.diff_coverage.profile_path` against root. It ensures the path
+// stays inside the repository root without following symlinks and names an
+// existing regular file. If the path is invalid, escapes root, is a symlink,
+// or does not exist, ok is false and skipReason explains why.
+func ResolveConfiguredCoveragePath(root, relPath string) (absPath string, skipReason string, ok bool) {
+	rel := strings.TrimSpace(relPath)
+	if root == "" || rel == "" {
+		return "", "", false
+	}
+	if err := safefile.ValidRepoPath(rel); err != nil {
+		return "", fmt.Sprintf("configured coverage profile %q is invalid: %v", rel, err), false
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		resolvedRoot = filepath.Clean(root)
+	}
+	candidate := filepath.Join(resolvedRoot, filepath.FromSlash(rel))
+	info, err := os.Lstat(candidate)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Sprintf("configured coverage profile %q does not exist", rel), false
+		}
+		return "", fmt.Sprintf("configured coverage profile %q could not be inspected: %v", rel, err), false
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Sprintf("configured coverage profile %q is a symlink (refused)", rel), false
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Sprintf("configured coverage profile %q is not a regular file", rel), false
+	}
+	resolvedCandidate, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Sprintf("configured coverage profile %q could not be resolved: %v", rel, err), false
+	}
+	relToRoot, err := filepath.Rel(resolvedRoot, resolvedCandidate)
+	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(os.PathSeparator)) {
+		return "", fmt.Sprintf("configured coverage profile %q resolves outside the repository root", rel), false
+	}
+	return resolvedCandidate, "", true
+}
+
+// checkConfiguredCoverageFreshness rejects a configured profile_path when it is
+// strictly older than the latest modification time of any changed working-tree
+// file (excluding the profile itself).
+func checkConfiguredCoverageFreshness(root, relPath, absPath string, changedFiles []string) (skipReason string, fresh bool) {
+	profInfo, err := os.Lstat(absPath)
+	if err != nil {
+		return fmt.Sprintf("configured coverage profile %q could not be inspected: %v", relPath, err), false
+	}
+	profTime := profInfo.ModTime()
+	cleanRel := filepath.ToSlash(filepath.Clean(relPath))
+	for _, cf := range changedFiles {
+		norm := filepath.ToSlash(filepath.Clean(cf))
+		if norm == cleanRel {
+			continue
+		}
+		full := filepath.Join(root, filepath.FromSlash(cf))
+		info, err := os.Lstat(full)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if os.SameFile(profInfo, info) {
+			continue
+		}
+		if profTime.Before(info.ModTime()) {
+			return fmt.Sprintf("configured coverage profile %q is stale (older than working tree modification of %s)", relPath, cf), false
+		}
+	}
+	return "", true
+}
+
+func sameFilePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA == nil && errB == nil && ra == rb {
+		return true
+	}
+	ia, errA := os.Lstat(a)
+	ib, errB := os.Lstat(b)
+	return errA == nil && errB == nil && os.SameFile(ia, ib)
 }

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -35,7 +36,8 @@ func runPRGate(args []string) int {
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
-                     [--coverage PATH] [--timeout 5m]
+                     [--coverage PATH] [--enforce-coverage] [--min-coverage-ratio RATIO]
+                     [--timeout 5m]
 
 Exit codes:
   0   passed (or mode=off skipped)
@@ -46,22 +48,24 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
-		emitAnnotations bool
-		buildIndex      bool
-		coveragePath    string
-		timeout         time.Duration
+		baseFlag         string
+		headFlag         string
+		repoFlag         string
+		projectRootFlag  string
+		modeFlag         string
+		devmapFlag       string
+		dcverifyFlag     string
+		dcredactFlag     string
+		formatFlag       string
+		jsonOut          string
+		markdownOut      string
+		sarifOut         string
+		emitAnnotations  bool
+		buildIndex       bool
+		coveragePath     string
+		enforceCoverage  bool
+		minCoverageRatio float64
+		timeout          time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -78,6 +82,8 @@ Exit codes:
 	fs.BoolVar(&emitAnnotations, "annotations", false, "also print GitHub workflow annotations")
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
+	fs.BoolVar(&enforceCoverage, "enforce-coverage", false, "require diff coverage measurement and block on uncovered added lines (never read from PR tree)")
+	fs.Float64Var(&minCoverageRatio, "min-coverage-ratio", 0.0, "minimum added-line coverage ratio in [0.0, 1.0] when --enforce-coverage is set")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 
 	if err := fs.Parse(args); err != nil {
@@ -102,6 +108,10 @@ Exit codes:
 	case "json", "markdown", "sarif", "annotations":
 	default:
 		console.Errorf("pr-gate: invalid --format %q (expected json, markdown, sarif, or annotations)\n", formatFlag)
+		return prgate.ExitUsage
+	}
+	if math.IsNaN(minCoverageRatio) || math.IsInf(minCoverageRatio, 0) || minCoverageRatio < 0.0 || minCoverageRatio > 1.0 {
+		console.Errorf("pr-gate: --min-coverage-ratio must be in [0.0, 1.0] (got %v)\n", minCoverageRatio)
 		return prgate.ExitUsage
 	}
 
@@ -250,14 +260,16 @@ Exit codes:
 	}
 
 	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:         root,
-		BaseSHA:      mergeBaseSHA,
-		HeadSHA:      headSHA,
-		GateMode:     mode,
-		State:        state,
-		GitErr:       rangeGitErr,
-		Rigor:        rigorClient,
-		CoveragePath: coveragePath,
+		Root:             root,
+		BaseSHA:          mergeBaseSHA,
+		HeadSHA:          headSHA,
+		GateMode:         mode,
+		State:            state,
+		GitErr:           rangeGitErr,
+		Rigor:            rigorClient,
+		CoveragePath:     coveragePath,
+		EnforceCoverage:  enforceCoverage,
+		MinCoverageRatio: minCoverageRatio,
 	})
 	if dcverifyErr != nil && rangeRes.RigorError {
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()

@@ -61,6 +61,7 @@ const (
 	DegradedSensitivePathChanged    = "sensitive_path_changed"
 	DegradedStubASTFallback         = "stub_ast_degraded"
 	DegradedBinarySecretScanSkipped = "binary_secret_scan_skipped"
+	DegradedCoverageNotMeasured     = "coverage_not_measured"
 )
 
 // RangeDegraded is one structured degradation observed during range verification.
@@ -91,14 +92,16 @@ var ErrDirtyTrackedWorktree = errors.New("tracked working tree has uncommitted c
 // from the untrusted PR tree's `.devcouncil/config.yaml`. AllowNoRigor does not
 // exist here: PR gate fails closed when dcverify is missing or fails.
 type RangeInput struct {
-	Root         string
-	BaseSHA      string
-	HeadSHA      string
-	GateMode     string
-	State        RangeState
-	GitErr       error
-	Rigor        *dcverify.Client
-	CoveragePath string
+	Root             string
+	BaseSHA          string
+	HeadSHA          string
+	GateMode         string
+	State            RangeState
+	GitErr           error
+	Rigor            *dcverify.Client
+	CoveragePath     string
+	EnforceCoverage  bool
+	MinCoverageRatio float64
 }
 
 // RangeResult is the deterministic outcome of verifying a commit range.
@@ -773,15 +776,25 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			}
 			binaryPlanned = binaryPlanned[:maxToolStateBinaryPaths]
 		}
+		var verifyCfg VerificationConfig
+		if in.EnforceCoverage {
+			verifyCfg.DiffCoverage = DiffCoverageConfig{
+				Enforce:    true,
+				Measure:    true,
+				MeasureSet: true,
+				MinRatio:   in.MinCoverageRatio,
+			}
+		}
 		inner := Input{
-			Root:         in.Root,
-			GateMode:     mode,
-			ChangedFiles: in.State.Changed,
-			AddedFiles:   in.State.Added,
-			DiffContent:  in.State.Diff,
-			DiffEmpty:    in.State.Empty,
-			Rigor:        in.Rigor,
-			CoveragePath: in.CoveragePath,
+			Root:               in.Root,
+			GateMode:           mode,
+			ChangedFiles:       in.State.Changed,
+			AddedFiles:         in.State.Added,
+			DiffContent:        in.State.Diff,
+			DiffEmpty:          in.State.Empty,
+			Rigor:              in.Rigor,
+			CoveragePath:       in.CoveragePath,
+			VerificationConfig: verifyCfg,
 		}
 		rigor := runDiffRigorGates(ctx, inner, taskID, binaryPlanned)
 		gaps = append(gaps, rigor.gaps...)
@@ -790,6 +803,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		res.CoverageSkippedReason = rigor.coverageSkippedReason
 		meta.RigorApplied = rigor.applied
 		meta.RigorSkippedReason = rigor.skippedReason
+		meta.CoverageEnforced = in.EnforceCoverage
 		meta.CoverageMeasured = rigor.coverageMeasured
 		meta.CoverageSkippedReason = rigor.coverageSkippedReason
 		meta.DegradedReasons = append(meta.DegradedReasons, rigor.degradedReasons...)
@@ -798,6 +812,8 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			switch {
 			case strings.HasPrefix(reason, "secret scan did not read "):
 				res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedBinarySecretScanSkipped})
+			case strings.HasPrefix(reason, "diff coverage enforcement "):
+				res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedCoverageNotMeasured})
 			default:
 				res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedStubASTFallback})
 			}
