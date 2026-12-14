@@ -3051,30 +3051,50 @@ mod tests {
                 name: "c0".into(),
                 members: vec!["cli/main.py".into()],
                 cohesion_score: 1.0,
+                package_root: None,
+                package_id: None,
+                ecosystem: None,
+                sub_clusters: Vec::new(),
             },
             CommunityReport {
                 community_id: 1,
                 name: "c1".into(),
                 members: vec!["orch/runner.py".into()],
                 cohesion_score: 1.0,
+                package_root: None,
+                package_id: None,
+                ecosystem: None,
+                sub_clusters: Vec::new(),
             },
             CommunityReport {
                 community_id: 2,
                 name: "c2".into(),
                 members: vec!["domain/order.py".into()],
                 cohesion_score: 1.0,
+                package_root: None,
+                package_id: None,
+                ecosystem: None,
+                sub_clusters: Vec::new(),
             },
             CommunityReport {
                 community_id: 3,
                 name: "c3".into(),
                 members: vec!["foundation/store.py".into()],
                 cohesion_score: 1.0,
+                package_root: None,
+                package_id: None,
+                ecosystem: None,
+                sub_clusters: Vec::new(),
             },
             CommunityReport {
                 community_id: 4,
                 name: "c4".into(),
                 members: vec!["isolated/notes.md".into()],
                 cohesion_score: 1.0,
+                package_root: None,
+                package_id: None,
+                ecosystem: None,
+                sub_clusters: Vec::new(),
             },
         ];
         let mut analysis = empty_analysis();
@@ -3091,6 +3111,7 @@ mod tests {
             &edges,
             &crate::inventory::RepoInventory::unavailable("fixture"),
             None,
+            None,
         );
         let second_json = consumer_manifest_json(
             &extractions,
@@ -3099,6 +3120,7 @@ mod tests {
             &lean,
             &edges,
             &crate::inventory::RepoInventory::unavailable("fixture"),
+            None,
             None,
         );
         assert_eq!(
