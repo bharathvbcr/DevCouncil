@@ -1050,7 +1050,22 @@ func (c *Client) callCeiling() time.Duration {
 // withCallCeiling caps ctx at callCeiling, keeping the earlier of any parent
 // deadline and callCeiling.
 func (c *Client) withCallCeiling(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, c.callCeiling())
+	return withCeiling(ctx, c.callCeiling())
+}
+
+// withCeiling bounds ctx by ceiling from now. When the parent's deadline is at
+// or before that bound, the parent's deadline is the one that ends the call:
+// no second timer is started. context.WithTimeout keeps only a strictly
+// earlier parent deadline, and on a clock as coarse as Windows' monotonic time
+// a parent made a moment ago with the same budget reads as the same instant.
+// Two timers for one instant then race, and when the child's wins, the
+// caller's own context has not expired yet, so a caller that tells its own
+// timeout from someone else's (Manager.withOperationBudget) misreports it.
+func withCeiling(ctx context.Context, ceiling time.Duration) (context.Context, context.CancelFunc) {
+	if parent, ok := ctx.Deadline(); ok && !parent.After(time.Now().Add(ceiling)) {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, ceiling)
 }
 
 // initCeiling is the upper bound on Initialize for this server. When
@@ -1066,7 +1081,7 @@ func (c *Client) initCeiling() time.Duration {
 // withInitCeiling caps ctx at initCeiling, keeping the earlier of any parent
 // deadline and initCeiling.
 func (c *Client) withInitCeiling(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, c.initCeiling())
+	return withCeiling(ctx, c.initCeiling())
 }
 
 // send registers a pending entry for a new request and writes it. It is the
