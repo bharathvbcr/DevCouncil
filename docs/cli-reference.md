@@ -187,9 +187,11 @@ devcouncil integrate HOST [--apply|--check|--dry-run] [--project-root DIR]
 ```
 
 `Hosts` lists `cursor`, `claude`, `codex`, `opencode`, `warp` and
-`antigravity`, matching DevMap's accepted names. Outputs differ by host. The
-Go Codex adapter remains comment-only; the Rust integrator installs DevMap's
-user-level Codex MCP registration. Other adapters merge their owned entries
+`antigravity`, matching DevMap's accepted names. Outputs differ by host. Go
+Codex integration delegates to `devmap integrate codex` and writes
+`[mcp_servers.devcouncil]` into the project `.codex/config.toml` without
+rewriting other bytes; the Rust integrator also installs DevMap's Codex MCP
+registration. Other adapters merge their owned entries
 into host documents. See the [integration matrix](coding-cli-integration.md)
 for the separate Go/Rust surfaces, hooks and user-level changes. Legacy
 `gemini` and `aider` targets are refused by these adapters.
@@ -469,7 +471,7 @@ dcstore --db <PATH> handoff-get --id <HANDOFF_ID>
 dcstore --db <PATH> work
 ```
 
-`review-append` and `reviews` store the [independent review](#independent-reviews-llm_review) record (dc-store schema 11), while `work` serves the workbench profile store (workbench schema 17). `review-append` refuses an unknown task, a subject hash outside `a-z0-9:-`, and a record that is not one JSON object; `reviews` embeds each record as the object it was stored as, or `null` beside a `record_error`.
+`review-append` and `reviews` store the [independent review](#independent-reviews-llm_review) record (dc-store schema 11), while `work` serves the workbench profile store (workbench schema 18). `review-append` refuses an unknown task, a subject hash outside `a-z0-9:-`, and a record that is not one JSON object; `reviews` embeds each record as the object it was stored as, or `null` beside a `record_error`.
 
 ### Deterministic Verifier (`dcverify`, `dcjsoncheck`)
 
@@ -489,6 +491,7 @@ dcjsoncheck [--version|-V|-v|version]
 Ignore-aware high-speed repository search with optional trigram index:
 
 ```bash
+dcgrep [--help|-h|help]
 dcgrep [--version|-V|-v|version]
 dcgrep health
 dcgrep search < request.json

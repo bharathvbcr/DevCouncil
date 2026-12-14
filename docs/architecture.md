@@ -111,7 +111,7 @@ flowchart TD
     end
 
     subgraph DevMapMCP["devmap mcp (Code Intelligence)"]
-        DM_Tools["21 Read-Only MCP Tools:<br/>- Inspection & Query: status, search, ask, ask_evidence<br/>- Navigation: explore, dependencies, impact, trace, neighbors<br/>- Analysis: dead_symbols, skeleton, clones, preview, literals, doc_drift, affected_tests<br/>- Structural & Routes: routes, api_impact, cypher<br/>- Git-Graph: blast (forward), suspects (backward)"]
+        DM_Tools["24 Read-Only MCP Tools:<br/>- Inspection & Query: status, search, ask, ask_evidence<br/>- Navigation: explore, dependencies, impact, trace, neighbors<br/>- Analysis: dead_symbols, skeleton, clones, preview, literals, doc_drift, affected_tests<br/>- Structural & Routes: routes, api_impact, cypher<br/>- Git-Graph: blast (forward), suspects (backward)<br/>- Workspace & Federation: workspace_search, workspace_links, federate_impact"]
         DM_Envelope["Multi-repo envelope check:<br/>Client sends repo_path<br/>Validates repository.root"]
     end
 
@@ -149,7 +149,7 @@ flowchart TD
    reached, candidate lists degrade gracefully (marking exported maps partial)
    rather than aborting the build.
 3. `devmap-analyze` computes graph analysis, lexical scoping (`scoping.rs`), normalized defect rates across the 9-class unresolved taxonomy (`resolution_rate.rs`), reachability, and liveness candidates.
-4. `devmap-store` owns SQLite persistence (schema 30, reader floor 30) with zstd
+4. `devmap-store` owns SQLite persistence (schema 34, reader floor 30) with zstd
    level-1 compressed extraction documents (`extraction_json`, `entry_wiring_json`,
    `extraction_cache`, and `symbol_details` payloads), multi-row batched FTS
    inserts (`FTS_50_SQL`; ledger rows stay one per execute, which measured faster
