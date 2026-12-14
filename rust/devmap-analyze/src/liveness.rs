@@ -2389,6 +2389,9 @@ fn module_private_proof<'a>(
             }
             "xcode"
         }
+        "python" => "python",
+        "c" | "cpp" => "cmake",
+        "csharp" => "csproj",
         _ => return None,
     };
     nearest_manifest_proof(scopes, family, &ext.file_path)
@@ -5096,5 +5099,88 @@ mod tests {
             reason.contains("src/Cap.svelte is charged as partially parsed"),
             "{lonely:?}"
         );
+    }
+
+    #[test]
+    fn module_private_proof_covers_python_c_cpp_and_csharp_app_manifests() {
+        let check = |manifest_path: &str, manifest_src: &str, code_path: &str, code_src: &str| {
+            let exts = vec![
+                devmap_extract::extract_file(manifest_path, manifest_src),
+                devmap_extract::extract_file(code_path, code_src),
+            ];
+            let scopes = manifest_scopes(&exts);
+            let sym = exts[1]
+                .symbols
+                .iter()
+                .find(|s| s.name == "helper")
+                .expect("helper symbol extracted");
+            module_private_proof(&exts[1], sym, &scopes, &HashMap::new(), &HashMap::new()).is_some()
+        };
+
+        // Python
+        assert!(check(
+            "svc/pyproject.toml",
+            "[project]\nname = \"svc\"\nversion = \"0.1.0\"\n",
+            "svc/app.py",
+            "def helper():\n    return 1\n",
+        ));
+        assert!(!check(
+            "lib/pyproject.toml",
+            "[project]\nname = \"lib\"\n\n[build-system]\nrequires = [\"hatchling\"]\n",
+            "lib/app.py",
+            "def helper():\n    return 1\n",
+        ));
+        assert!(!check(
+            "bad/pyproject.toml",
+            "[project\nname = ",
+            "bad/app.py",
+            "def helper():\n    return 1\n",
+        ));
+
+        // C & C++
+        assert!(check(
+            "capp/CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.20)\nadd_executable(capp main.c)\n",
+            "capp/util.c",
+            "int helper(void) { return 1; }\n",
+        ));
+        assert!(check(
+            "cppapp/CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.20)\nadd_executable(cppapp main.cpp)\n",
+            "cppapp/util.cpp",
+            "int helper() { return 1; }\n",
+        ));
+        assert!(!check(
+            "clib/CMakeLists.txt",
+            "add_library(clib STATIC util.c)\n",
+            "clib/util.c",
+            "int helper(void) { return 1; }\n",
+        ));
+        assert!(!check(
+            "cbad/CMakeLists.txt",
+            "add_executable(cbad main.c\n",
+            "cbad/util.c",
+            "int helper(void) { return 1; }\n",
+        ));
+
+        // C#
+        assert!(check(
+            "csapp/App.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>",
+            "csapp/Util.cs",
+            "public class Util { public static int helper() => 1; }\n",
+        ));
+        assert!(!check(
+            "cslib/Lib.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>",
+            "cslib/Util.cs",
+            "public class Util { public static int helper() => 1; }\n",
+        ));
+        assert!(!check(
+            "csbad/Bad.csproj",
+            "<Project><PropertyGroup><OutputType>Exe",
+            "csbad/Util.cs",
+            "public class Util { public static int helper() => 1; }\n",
+        ));
     }
 }

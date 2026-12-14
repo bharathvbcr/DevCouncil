@@ -1161,8 +1161,11 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v122 adds durable cross-language seam facts (`process_invocations`,
     // `go_binary_hints`, `embedded_assets`, `http_client_calls`; stamped 119
     // on its branch).
+    // v123 extends manifest-based `ModulePrivateScope` wiring annotations to
+    // Python (`pyproject.toml`), C/C++ (`CMakeLists.txt`), and C# (`.csproj`;
+    // stamped 119 on its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "122",
+        EXTRACTION_SCHEMA_VERSION, "123",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

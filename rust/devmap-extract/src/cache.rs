@@ -1063,7 +1063,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `http_client_calls`. A v121 payload carries none of these, so a cached build
 /// would omit cross-language `WiredTo` seam edges. (Its branch stamped 119;
 /// the merge takes 122.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "122";
+///
+/// v123 extends manifest-based `ModulePrivateScope` wiring annotations to
+/// Python (`pyproject.toml` application manifests without library/build-backend
+/// packaging), C/C++ (`CMakeLists.txt` with `add_executable` and no
+/// `add_library`), and C# (`.csproj` with `OutputType` `Exe`/`WinExe` and
+/// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
+/// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
+/// wiring annotations. (Its branch stamped 119; the merge takes 123.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "123";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
