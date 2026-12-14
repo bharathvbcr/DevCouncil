@@ -348,3 +348,236 @@ func TestRunAccessAndWritersFallbackAndVerbatimUnrecordedSites(t *testing.T) {
 		}
 	})
 }
+
+func TestHelpAdvertisesFlagBoundaries(t *testing.T) {
+	help := "Usage: devmap writers [OPTIONS] <SYMBOL>\n" +
+		"Options:\n" +
+		"      --depth-max <N>\n" +
+		"      --budget=<TOKENS>\n" +
+		"  -l, --limit <LIMIT>\n"
+	if helpAdvertisesFlag(help, "--depth") {
+		t.Fatalf("--depth falsely matched --depth-max")
+	}
+	if !helpAdvertisesFlag(help, "--budget") {
+		t.Fatalf("--budget did not match --budget=<TOKENS>")
+	}
+	if !helpAdvertisesFlag(help, "--limit") {
+		t.Fatalf("--limit did not match --limit <LIMIT>")
+	}
+}
+
+func TestSupportsSubcommandProbeCacheReuseAndInvalidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`
+
+	t.Run("reuses cached probe across repeated calls", func(t *testing.T) {
+		dir := t.TempDir()
+		helpCount := filepath.Join(dir, "help-count")
+		bin := filepath.Join(dir, "devmap-cached")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
+			"if [ \"$2\" = \"--help\" ]; then echo x >> " + helpCount + "; echo 'Usage: devmap writers <SYM>'; exit 0; fi\n" +
+			"if [ \"$1\" = \"writers\" ]; then printf '{\"items\":[],\"total\":0}\\n'; exit 0; fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		c := devmap.New(bin, dir)
+		if !SupportsSubcommand(context.Background(), c, "writers") {
+			t.Fatal("first SupportsSubcommand = false, want true")
+		}
+		if !SupportsSubcommand(context.Background(), c, "writers") {
+			t.Fatal("second SupportsSubcommand = false, want true")
+		}
+		if _, err := Run(context.Background(), c, Query{Kind: QueryWriters, Query: "pkg/a.go::Counter"}); err != nil {
+			t.Fatalf("Run(writers) failed: %v", err)
+		}
+		raw, err := os.ReadFile(helpCount)
+		if err != nil {
+			t.Fatalf("read help-count: %v", err)
+		}
+		if got := len(strings.Fields(string(raw))); got != 1 {
+			t.Fatalf("--help subprocess ran %d times, want 1", got)
+		}
+	})
+
+	t.Run("invalidates cache when binary changes in place", func(t *testing.T) {
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "devmap-upgraded")
+		oldScript := "#!/bin/sh\necho \"error: unrecognized subcommand '$1'\" >&2\nexit 2\n"
+		if err := os.WriteFile(bin, []byte(oldScript), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		c := devmap.New(bin, dir)
+		if SupportsSubcommand(context.Background(), c, "writers") {
+			t.Fatal("old binary unexpectedly reported writers supported")
+		}
+
+		newScript := "#!/bin/sh\nif [ \"$2\" = \"--help\" ]; then echo 'Usage: devmap writers --budget <N> <SYM>'; exit 0; fi\nexit 0\n"
+		if err := os.WriteFile(bin, []byte(newScript), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		future := time.Now().Add(2 * time.Second)
+		if err := os.Chtimes(bin, future, future); err != nil {
+			t.Fatal(err)
+		}
+		if !SupportsSubcommand(context.Background(), c, "writers") {
+			t.Fatal("upgraded binary still returned stale negative cache entry")
+		}
+	})
+
+	t.Run("invalidates cache when symlink target changes", func(t *testing.T) {
+		dir := t.TempDir()
+		oldBin := filepath.Join(dir, "devmap-v1")
+		newBin := filepath.Join(dir, "devmap-v2")
+		link := filepath.Join(dir, "devmap-link")
+		if err := os.WriteFile(oldBin, []byte("#!/bin/sh\nexit 2\n"), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(newBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		if err := os.Symlink(oldBin, link); err != nil {
+			t.Fatal(err)
+		}
+		c := devmap.New(link, dir)
+		if SupportsSubcommand(context.Background(), c, "access") {
+			t.Fatal("v1 symlink unexpectedly reported access supported")
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(newBin, link); err != nil {
+			t.Fatal(err)
+		}
+		if !SupportsSubcommand(context.Background(), c, "access") {
+			t.Fatal("v2 symlink still returned stale negative cache entry")
+		}
+	})
+
+	t.Run("transient probe timeout is not cached", func(t *testing.T) {
+		dir := t.TempDir()
+		readyFile := filepath.Join(dir, "ready")
+		bin := filepath.Join(dir, "devmap-slow-probe")
+		script := "#!/bin/sh\n" +
+			"if [ ! -f " + readyFile + " ]; then sleep 5; fi\n" +
+			"echo 'Usage: devmap writers <SYM>'\n" +
+			"exit 0\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		c := devmap.New(bin, dir)
+		c.Timeout = 100 * time.Millisecond
+		if SupportsSubcommand(context.Background(), c, "writers") {
+			t.Fatal("timed-out probe unexpectedly succeeded")
+		}
+		if err := os.WriteFile(readyFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.Timeout = 2 * time.Second
+		if !SupportsSubcommand(context.Background(), c, "writers") {
+			t.Fatal("transient probe timeout stuck in cache")
+		}
+	})
+}
+
+func TestRunFiltersUnadvertisedFlagsAndRetriesClapMismatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`
+
+	t.Run("omits unadvertised optional flags and passes advertised ones", func(t *testing.T) {
+		dir := t.TempDir()
+		argsLog := filepath.Join(dir, "args.log")
+		bin := filepath.Join(dir, "devmap-flag-filter")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
+			"if [ \"$2\" = \"--help\" ]; then\n" +
+			"  echo 'Usage: devmap writers [OPTIONS] <SYM>'\n" +
+			"  echo '  --budget <BUDGET>  Token budget'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"echo \"$*\" > " + argsLog + "\n" +
+			"printf '{\"items\":[],\"total\":0}\\n'\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		c := devmap.New(bin, dir)
+		_, err := Run(context.Background(), c, Query{
+			Kind:   QueryWriters,
+			Query:  "pkg/a.go::Counter",
+			Depth:  2,
+			Budget: 1500,
+			Limit:  10,
+		})
+		if err != nil {
+			t.Fatalf("Run(writers) failed: %v", err)
+		}
+		raw, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("read args log: %v", err)
+		}
+		got := strings.TrimSpace(string(raw))
+		if !strings.Contains(got, "--budget 1500") {
+			t.Fatalf("advertised --budget was omitted: %q", got)
+		}
+		if strings.Contains(got, "--depth") || strings.Contains(got, "--limit") {
+			t.Fatalf("unadvertised flags were passed: %q", got)
+		}
+	})
+
+	t.Run("retries once without optional flags on clap unexpected-argument error", func(t *testing.T) {
+		dir := t.TempDir()
+		attemptsLog := filepath.Join(dir, "attempts.log")
+		bin := filepath.Join(dir, "devmap-clap-mismatch")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
+			"if [ \"$2\" = \"--help\" ]; then\n" +
+			"  echo 'Usage: devmap access --depth <N> --budget <N> --limit <N> <SYM>'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"echo \"$*\" >> " + attemptsLog + "\n" +
+			"case \" $* \" in\n" +
+			"  *\" --depth \"*|*\" --budget \"*|*\" --limit \"*)\n" +
+			"    echo \"error: unexpected argument '--budget' found\" >&2\n" +
+			"    exit 2\n" +
+			"    ;;\n" +
+			"esac\n" +
+			"printf '{\"items\":[],\"total\":0}\\n'\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		c := devmap.New(bin, dir)
+		res, err := Run(context.Background(), c, Query{
+			Kind:   QueryAccess,
+			Query:  "pkg/a.go::Counter",
+			Depth:  2,
+			Budget: 3000,
+			Limit:  25,
+		})
+		if err != nil {
+			t.Fatalf("Run(access) did not recover on clap flag mismatch: %v", err)
+		}
+		if string(res.Data) != `{"items":[],"total":0}` {
+			t.Fatalf("unexpected payload: %s", res.Data)
+		}
+		raw, err := os.ReadFile(attemptsLog)
+		if err != nil {
+			t.Fatalf("read attempts log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 attempts (initial + 1 retry), got %d:\n%s", len(lines), raw)
+		}
+		if strings.Contains(lines[1], "--depth") || strings.Contains(lines[1], "--budget") || strings.Contains(lines[1], "--limit") {
+			t.Fatalf("retry still included optional flags: %q", lines[1])
+		}
+	})
+}
