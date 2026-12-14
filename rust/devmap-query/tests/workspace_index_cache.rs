@@ -13,9 +13,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(unix)]
 use devmap_query::workspace_answer::{self, WorkspaceQuestion};
+#[cfg(unix)]
+use devmap_query::Cancel;
 use devmap_query::{
-    federate_impact_in, link_candidates, sync_workspace_index, workspace_index_path, Cancel,
+    federate_impact_in, link_candidates, sync_workspace_index, workspace_index_path,
     FederateOptions, Freshness, OpenedWorkspace,
 };
 use devmap_resolve::Resolver;

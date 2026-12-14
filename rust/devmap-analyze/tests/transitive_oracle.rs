@@ -15,6 +15,7 @@ fn edge(from: usize, to: usize, kind: EdgeKind, confidence: f32) -> ResolvedEdge
         resolution: None,
         details: None,
         evidence: None,
+        access_mode: None,
     }
 }
 

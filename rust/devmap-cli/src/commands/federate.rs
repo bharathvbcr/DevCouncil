@@ -1,11 +1,12 @@
-//! Cross-repo org graph federation CLI (`devmap federate status|impact`).
+//! Cross-repo org graph federation CLI (`devmap federate status|impact|clones|dead`).
 
 use std::path::PathBuf;
 
 use clap::Subcommand;
 use devmap_query::{
-    federate_impact_in, federate_status_in, workspace::workspace_path, FederateOptions, Freshness,
-    OpenedWorkspace, DEFAULT_FEDERATE_LIMIT,
+    federate_clones_with_opts, federate_dead_with_opts, federate_impact_in, federate_status_in,
+    parse_clone_kind, workspace::workspace_path, FederateOptions, Freshness, OpenedWorkspace,
+    DEFAULT_FEDERATE_LIMIT,
 };
 
 use crate::cli::{root_parser, Cli};
@@ -53,6 +54,44 @@ pub(crate) enum FederateAction {
         /// Walk each repository's working tree to verify freshness before querying.
         #[arg(long, default_value_t = false)]
         check_freshness: bool,
+    },
+    /// Detect exact and structural duplicate code across sibling repositories in a workspace.
+    Clones {
+        /// Path to multi-repo workspace.json (defaults to this repository's workspace.json).
+        #[arg(long, value_parser = root_parser())]
+        workspace: Option<PathBuf>,
+        /// Filter by clone kind (`exact` or `structural`). Omit for both.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Minimum AST node count for reported clone groups.
+        #[arg(long, default_value_t = 0)]
+        min_nodes: u32,
+        /// Only report clone groups spanning two or more distinct repositories.
+        #[arg(long, default_value_t = false)]
+        cross_repo_only: bool,
+        /// Maximum clone groups to return (bounded completeness envelope; default 200, max 1000).
+        #[arg(long, default_value_t = DEFAULT_FEDERATE_LIMIT)]
+        limit: usize,
+        /// Allow repository roots outside the workspace manifest's parent directory.
+        /// Not needed for this repository's own registry while Git does not track it.
+        #[arg(long, default_value_t = false)]
+        allow_external_roots: bool,
+    },
+    /// Evaluate exported symbols for cross-repo consumers (direct imports and transitive re-exports).
+    Dead {
+        /// Path to multi-repo workspace.json (defaults to this repository's workspace.json).
+        #[arg(long, value_parser = root_parser())]
+        workspace: Option<PathBuf>,
+        /// Optional repository name to restrict candidate exported symbols to (all repos are still scanned as consumers).
+        #[arg(long)]
+        source_repo: Option<String>,
+        /// Maximum exported symbols to return (bounded completeness envelope; default 200, max 1000).
+        #[arg(long, default_value_t = DEFAULT_FEDERATE_LIMIT)]
+        limit: usize,
+        /// Allow repository roots outside the workspace manifest's parent directory.
+        /// Not needed for this repository's own registry while Git does not track it.
+        #[arg(long, default_value_t = false)]
+        allow_external_roots: bool,
     },
 }
 
@@ -191,6 +230,137 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         hit.confidence,
                         hit.evidence
                     );
+                }
+                for deg in &report.repos_degraded {
+                    outln!("  degraded [{}] {}", deg.repo, deg.degraded_reason);
+                }
+            }
+        }
+        FederateAction::Clones {
+            workspace,
+            kind,
+            min_nodes,
+            cross_repo_only,
+            limit,
+            allow_external_roots,
+        } => {
+            let parsed_kind = match kind.as_deref() {
+                Some(raw) => Some(parse_clone_kind(raw).ok_or_else(|| {
+                    anyhow::anyhow!("unknown clone kind {raw:?}: expected `exact` or `structural`")
+                })?),
+                None => None,
+            };
+            let (ws_path, registry_owner) = resolve_workspace_path(cli, workspace.as_ref());
+            let opts = FederateOptions {
+                allow_external_roots: *allow_external_roots,
+                registry_owner,
+            };
+            let report = federate_clones_with_opts(
+                &ws_path,
+                parsed_kind,
+                *min_nodes,
+                *cross_repo_only,
+                *limit,
+                opts,
+            )?;
+            if cli.json {
+                emit_json(cli, &serde_json::to_value(&report)?)?;
+            } else {
+                outln!(
+                    "workspace={} repos_queried={}/{} degraded={} signed={} unsigned={} shown={}/{} truncated={} walk_incomplete={}",
+                    report.workspace_path,
+                    report.repos_queried,
+                    report.repos_total,
+                    report.repos_degraded.len(),
+                    report.signed_symbols,
+                    report.unsigned_symbols,
+                    report.shown,
+                    report.total,
+                    report.truncated,
+                    report.walk_incomplete
+                );
+                for group in &report.groups {
+                    outln!(
+                        "  group    kind={:?} sig={:#018x} min_nodes={} repos={} cross_repo={} members={}",
+                        group.kind,
+                        group.signature,
+                        group.min_nodes,
+                        group.repo_count,
+                        group.cross_repo,
+                        group.members.len() + group.members_omitted
+                    );
+                    for member in &group.members {
+                        outln!(
+                            "    member [{}] {}:{} ({}, nodes={})",
+                            member.repo,
+                            member.file_path,
+                            member.symbol_name,
+                            member.qualified_name,
+                            member.nodes
+                        );
+                    }
+                }
+                for deg in &report.repos_degraded {
+                    outln!("  degraded [{}] {}", deg.repo, deg.degraded_reason);
+                }
+            }
+        }
+        FederateAction::Dead {
+            workspace,
+            source_repo,
+            limit,
+            allow_external_roots,
+        } => {
+            let (ws_path, registry_owner) = resolve_workspace_path(cli, workspace.as_ref());
+            let opts = FederateOptions {
+                allow_external_roots: *allow_external_roots,
+                registry_owner,
+            };
+            let report = federate_dead_with_opts(&ws_path, source_repo.as_deref(), *limit, opts)?;
+            if cli.json {
+                emit_json(cli, &serde_json::to_value(&report)?)?;
+            } else {
+                outln!(
+                    "workspace={} repos_queried={}/{} degraded={} examined={} confirmed_dead={} unverified_unused={} active={} coverage_complete={} walk_incomplete={}",
+                    report.workspace_path,
+                    report.repos_queried,
+                    report.repos_total,
+                    report.repos_degraded.len(),
+                    report.examined_exports,
+                    report.confirmed_dead_count,
+                    report.unverified_unused_count,
+                    report.active_count,
+                    report.coverage_complete,
+                    report.walk_incomplete
+                );
+                for item in &report.unused_exports {
+                    outln!(
+                        "  unused   [{:?}] [{}] {}:{}",
+                        item.status,
+                        item.repo,
+                        item.file_path,
+                        item.symbol_name
+                    );
+                }
+                for item in &report.active_exports {
+                    outln!(
+                        "  active   [{:?}] [{}] {}:{} (consumers={})",
+                        item.status,
+                        item.repo,
+                        item.file_path,
+                        item.symbol_name,
+                        item.consumers.len()
+                    );
+                    for consumer in &item.consumers {
+                        outln!(
+                            "    used   [{}] {} ({:?}, hops={}): {}",
+                            consumer.repo,
+                            consumer.file_path,
+                            consumer.kind,
+                            consumer.reexport_hops,
+                            consumer.evidence
+                        );
+                    }
                 }
                 for deg in &report.repos_degraded {
                     outln!("  degraded [{}] {}", deg.repo, deg.degraded_reason);

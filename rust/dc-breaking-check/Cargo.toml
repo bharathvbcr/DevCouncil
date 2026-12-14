@@ -1,0 +1,29 @@
+[package]
+name = "dc-breaking-check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared, generation-cached breaking-change engine unifying symbol preview, transitive caller impact, and API route contract checks"
+
+[dependencies]
+dc-proc = { path = "../dc-proc" }
+dc-glob = { path = "../dc-glob" }
+devmap-extract = { path = "../devmap-extract", default-features = false }
+devmap-store = { path = "../devmap-store", default-features = false }
+devmap-query = { path = "../devmap-query", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+anyhow.workspace = true
+
+[features]
+default = ["parse"]
+parse = ["devmap-extract/parse", "devmap-store/parse", "devmap-query/parse"]
+
+[dev-dependencies]
+rusqlite.workspace = true
+
+[lints]
+workspace = true

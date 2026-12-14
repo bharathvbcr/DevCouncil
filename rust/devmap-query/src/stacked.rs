@@ -1773,6 +1773,55 @@ pub enum SyncTarget {
     NoLease,
 }
 
+/// Cached whole-graph dead-symbol and abandoned-cycle analysis over the merged
+/// base + delta extractions, built on the first dirty `dead_page` query and
+/// dropped whenever the overlay is rebuilt.
+#[derive(Debug, Clone)]
+struct CachedDeadAnalysis {
+    generation: u32,
+    analysis: Option<devmap_analyze::model::AnalysisDisclosure>,
+    dead_clusters: Option<devmap_analyze::DeadClusterScan>,
+    /// All non-exempt dead rows, sorted identically to `Store::dead_symbols_page_in`
+    /// (`confidence DESC, file_path ASC, symbol_name ASC, ordinal ASC`).
+    non_exempt_rows: Vec<devmap_analyze::DeadSymbolReport>,
+    /// Persisted kinds of the symbols each non-exempt row names, aligned with
+    /// `non_exempt_rows`, so a dirty lane applies the store's `kinds` filter.
+    non_exempt_kinds: Vec<Vec<String>>,
+    total_non_exempt: usize,
+    excluded: devmap_analyze::model::ExcludedPopulation,
+    /// Path and exemption reason of every exempt row, so a filtered answer
+    /// recounts `excluded` over the rows the store's filter would keep.
+    exempt_rows: Vec<(String, Option<String>)>,
+    /// Language of every merged file, for the `languages` filter.
+    languages_by_path: HashMap<String, String>,
+}
+
+/// Persisted kinds of the extracted symbols a dead row names, matched the way
+/// the store's `kinds` filter matches `generation_nodes`: within the row's
+/// file, by `file::symbol` qualified name, by bare qualified name, or by name.
+fn dead_row_kinds(
+    extraction: Option<&Extraction>,
+    row: &devmap_analyze::DeadSymbolReport,
+) -> Vec<String> {
+    let Some(extraction) = extraction else {
+        return Vec::new();
+    };
+    let qualified = format!("{}::{}", row.file_path, row.symbol_name);
+    let mut kinds: Vec<String> = extraction
+        .symbols
+        .iter()
+        .filter(|sym| {
+            sym.qualified_name == qualified
+                || sym.qualified_name == row.symbol_name
+                || sym.name == row.symbol_name
+        })
+        .map(|sym| sym.kind.as_str().to_string())
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
 pub struct StackedStore {
     worktree_root: PathBuf,
     lease: StackLease,
@@ -1791,6 +1840,10 @@ pub struct StackedStore {
     /// The base edge index merged with the delta's edges, built on first use and
     /// dropped whenever the overlay is rebuilt. Unused while the delta is empty.
     merged_edges: Mutex<Option<(u32, Arc<GenerationEdges>)>>,
+    /// Cached whole-graph dead-symbol and abandoned-cycle diagnostics over the
+    /// merged graph, built on first dirty `dead_page` query and dropped
+    /// whenever the overlay is rebuilt. Unused while the delta is empty.
+    merged_dead_analysis: Mutex<Option<Arc<CachedDeadAnalysis>>>,
 }
 
 impl std::fmt::Debug for StackedStore {
@@ -1876,6 +1929,7 @@ impl StackedStore {
             delta_extraction_schema_version,
             overlay,
             merged_edges: Mutex::new(None),
+            merged_dead_analysis: Mutex::new(None),
         })
     }
 
@@ -1983,32 +2037,14 @@ impl StackedStore {
         ))
     }
 
-    /// Why `dead` over this lane may be missing symbols, or `None` when the
-    /// delta changes nothing (the answer is then the base's own).
-    ///
-    /// `dead_page` filters the base's dead rows against the merged edges, so it
-    /// can only ever drop rows the delta resurrected. It cannot add the two
-    /// kinds the delta creates: a base symbol whose only caller the delta edited
-    /// away or deleted, and a symbol the delta adds with no caller. Listing
-    /// them would take the base's exemption rules (entry points, tests,
-    /// visibility) re-applied over the merged graph, so the answer says it is a
-    /// lower bound instead, naming the delta files that can cause it.
-    pub fn dead_lower_bound_reason(&self) -> Option<String> {
-        let delta = self.delta_files_summary()?;
-        Some(format!(
-            "dead symbols over this lane are a lower bound: the stacked delta {delta}, so a base symbol whose only caller the delta removed, and a symbol the delta adds with no caller, may be missing from the list; run `devmap build` for a complete answer"
-        ))
-    }
-
-    /// Why the base's abandoned-cycle scan is not reported over this lane, or
+    /// Why the base's unwired-file scan is not reported over this lane, or
     /// `None` when the delta changes nothing. The scan is a whole-graph pass
-    /// over the base; a delta that deletes a cycle's file, or adds a caller
-    /// into one, makes its clusters false, and the engine does not re-run it
-    /// over the merged edges, so it is dropped rather than passed through.
-    pub fn dead_clusters_dropped_reason(&self) -> Option<String> {
+    /// over the base; a delta that adds or removes imports or files makes the
+    /// base's unwired list stale, so it is dropped rather than passed through.
+    pub fn unwired_dropped_reason(&self) -> Option<String> {
         let delta = self.delta_files_summary()?;
         Some(format!(
-            "abandoned-cycle clusters are not reported over this lane: the base's cluster scan cannot see the stacked delta, which {delta}; run `devmap build` for the cluster list"
+            "unwired candidates are not reported over this lane: the base's unwired scan cannot see the stacked delta, which {delta}; run `devmap build` for the unwired-file list"
         ))
     }
 
@@ -2170,7 +2206,7 @@ impl StackedStore {
         self.overlay.rebuild_delta_edges();
         self.delta_extraction_schema_version =
             Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string());
-        self.invalidate_merged_edges()
+        self.invalidate_merged_caches()
     }
 
     /// Mark `rel_path` as deleted in the worktree's private `delta.sqlite` and
@@ -2199,7 +2235,7 @@ impl StackedStore {
             base_syms.get(&normalized),
         );
         self.overlay.rebuild_delta_edges();
-        self.invalidate_merged_edges()
+        self.invalidate_merged_caches()
     }
 
     /// Clear `rel_path` from `delta.sqlite` when it matches the base snapshot again.
@@ -2217,14 +2253,21 @@ impl StackedStore {
         self.writable_delta()?.remove_clean_file(&normalized)?;
         self.overlay.clear_path(&normalized);
         self.overlay.rebuild_delta_edges();
-        self.invalidate_merged_edges()
+        self.invalidate_merged_caches()
     }
 
-    fn invalidate_merged_edges(&mut self) -> Result<()> {
+    /// Drop every cache derived from the overlay: the merged edge index and
+    /// the merged dead-analysis diagnostics. Every overlay patch calls this.
+    fn invalidate_merged_caches(&mut self) -> Result<()> {
         *self
             .merged_edges
             .get_mut()
             .map_err(|_| anyhow::anyhow!("StackedStore merged_edges mutex poisoned"))? = None;
+        *self
+            .merged_dead_analysis
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("StackedStore merged_dead_analysis mutex poisoned"))? =
+            None;
         Ok(())
     }
 
@@ -2460,7 +2503,7 @@ impl StackedStore {
                         self.delta_extraction_schema_version = delta.extraction_schema_version()?;
                     }
                 }
-                self.invalidate_merged_edges()?;
+                self.invalidate_merged_caches()?;
             }
             None
         };
@@ -2598,6 +2641,10 @@ impl StackedStore {
         self.base_file = None;
         *self
             .merged_edges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .merged_dead_analysis
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.base = Store::open_in_memory()
@@ -2820,10 +2867,33 @@ impl StackedStore {
         if self.overlay.is_file_tombstoned(p) {
             return Ok(None);
         }
+        if self.overlay.modified_files.contains_key(p) {
+            return Ok(self.overlay.added_extractions.get(&normalized).cloned());
+        }
         if let Some(ext) = self.overlay.added_extractions.get(&normalized) {
             return Ok(Some(ext.clone()));
         }
         Ok(self.base.latest_extraction_for_path(&normalized)?)
+    }
+
+    /// `References` edges persisted in `delta.sqlite`'s `delta_edges` table,
+    /// filtered to live (non-tombstoned) files and symbols.
+    pub(crate) fn delta_reference_edges(&self) -> Result<Vec<DeltaEdgeRecord>> {
+        let Some(delta) = self.delta.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for edge in delta.reference_edges()? {
+            let p = Path::new(&edge.path);
+            if self.overlay.is_file_tombstoned(p)
+                || self.overlay.is_symbol_tombstoned(&edge.source_symbol)
+                || self.overlay.is_symbol_tombstoned(&edge.target_symbol)
+            {
+                continue;
+            }
+            out.push(edge);
+        }
+        Ok(out)
     }
 
     /// A unified `GenerationEdges` adjacency: the base's edges that the delta did
@@ -3370,52 +3440,277 @@ impl StackedStore {
         Ok(symbols)
     }
 
+    /// Recompute whole-graph liveness and abandoned-cycle clusters over the
+    /// merged base + delta extractions, caching the result until the overlay is
+    /// rebuilt.
+    ///
+    /// Checks `cancel` before and between every expensive phase; a cancelled
+    /// recomputation returns [`crate::cancel::QueryCancelled`] and leaves the
+    /// cache untouched.
+    fn recompute_dead_analysis(
+        &self,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<Arc<CachedDeadAnalysis>>> {
+        let mut guard = self
+            .merged_dead_analysis
+            .lock()
+            .map_err(|_| anyhow::anyhow!("StackedStore merged_dead_analysis mutex poisoned"))?;
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        cancel.check()?;
+        let Some(generation) = self.base.latest_generation_id()? else {
+            return Ok(None);
+        };
+        let mut extractions = self.merged_extractions_cancellable(cancel)?;
+        extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        cancel.check()?;
+
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        cancel.check()?;
+        let resolution = resolver.resolve_all(&extractions)?;
+        cancel.check()?;
+
+        let liveness = devmap_analyze::analyze_liveness_with_coverage(
+            &extractions,
+            &resolution,
+            devmap_analyze::DiscoveryCoverage::none(),
+        );
+        cancel.check()?;
+
+        let mut dead_clusters = devmap_analyze::dead_clusters::dead_clusters_with(
+            &extractions,
+            &resolution,
+            &liveness.exempt_names,
+            &liveness.unresolved_names,
+        );
+        let degraded = !liveness.coverage.is_complete();
+        for cluster in &mut dead_clusters.clusters {
+            cluster.confidence = liveness
+                .coverage
+                .cap_cluster(cluster.confidence, cluster.size);
+            if degraded {
+                cluster.reason.push_str(
+                    " — but call extraction did not cover every file, and one \
+                     missed call edge into this component makes the whole \
+                     finding wrong",
+                );
+            }
+        }
+        cancel.check()?;
+
+        let lang_by_path: HashMap<&str, &str> = extractions
+            .iter()
+            .map(|ext| (ext.file_path.as_str(), ext.language.as_str()))
+            .collect();
+        let ext_by_path: HashMap<&str, &Extraction> = extractions
+            .iter()
+            .map(|ext| (ext.file_path.as_str(), ext))
+            .collect();
+        let mut grouped_exempt: BTreeMap<(String, Option<String>), u64> = BTreeMap::new();
+        let mut exempt_rows = Vec::new();
+        let mut non_exempt: Vec<(devmap_analyze::DeadSymbolReport, Vec<String>)> = Vec::new();
+        for report in liveness.reports {
+            if report.is_exempt {
+                let lang = lang_by_path
+                    .get(report.file_path.as_str())
+                    .copied()
+                    .unwrap_or("")
+                    .to_string();
+                *grouped_exempt
+                    .entry((lang, report.exemption_reason.clone()))
+                    .or_default() += 1;
+                exempt_rows.push((report.file_path, report.exemption_reason));
+            } else {
+                let kinds =
+                    dead_row_kinds(ext_by_path.get(report.file_path.as_str()).copied(), &report);
+                non_exempt.push((report, kinds));
+            }
+        }
+        let excluded = devmap_analyze::model::ExcludedPopulation::from_grouped_rows(
+            grouped_exempt
+                .into_iter()
+                .map(|((lang, reason), count)| (lang, reason, count)),
+        );
+        non_exempt.sort_by(|(a, _), (b, _)| {
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.symbol_name.cmp(&b.symbol_name))
+        });
+        let (non_exempt_rows, non_exempt_kinds): (Vec<_>, Vec<_>) = non_exempt.into_iter().unzip();
+        let total_non_exempt = non_exempt_rows.len();
+        let languages_by_path: HashMap<String, String> = lang_by_path
+            .iter()
+            .map(|(path, lang)| ((*path).to_string(), (*lang).to_string()))
+            .collect();
+
+        let budget_gaps = resolution.budget_gaps();
+        let budget_reason = (!budget_gaps.is_empty()).then(|| {
+            budget_gaps
+                .iter()
+                .map(devmap_resolve::model::ResolutionBudgetGap::describe)
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+        let corpus_wide = budget_reason.is_some();
+        let status = match devmap_analyze::combine_reasons(
+            liveness.coverage.degraded_reason(),
+            budget_reason,
+        ) {
+            None => devmap_analyze::model::AnalysisStatus::Ok,
+            Some(reason) => devmap_analyze::model::AnalysisStatus::Partial { reason },
+        };
+        let partial_causes = matches!(
+            status,
+            devmap_analyze::model::AnalysisStatus::Partial { .. }
+        )
+        .then(|| devmap_analyze::model::PartialCauses {
+            parse_failed: liveness.coverage.parse_failed_files,
+            pattern_recovered: liveness.coverage.pattern_recovered_files,
+            call_blind: liveness.coverage.call_blind_files,
+            over_limit: liveness.coverage.over_limit_files,
+            partial_charged: liveness.coverage.partial_parse_files,
+            discovery_refused: None,
+            corpus_wide,
+        });
+        let rate = devmap_analyze::resolution_rate(&extractions, &resolution);
+        let analysis = Some(devmap_analyze::model::AnalysisDisclosure {
+            total_files: extractions.len(),
+            total_symbols: extractions.iter().map(|e| e.symbols.len()).sum(),
+            total_edges: resolution.edges.len(),
+            status,
+            partial_causes,
+            unresolved_calls: Some(resolution.unresolved.len()),
+            resolution_rate: Some(devmap_analyze::model::AttributionCoverage {
+                unresolved_sites: rate.unresolved_sites,
+                explained_sites: rate.explained_sites,
+            }),
+        });
+
+        let built = Arc::new(CachedDeadAnalysis {
+            generation,
+            analysis,
+            dead_clusters: Some(dead_clusters),
+            non_exempt_rows,
+            non_exempt_kinds,
+            total_non_exempt,
+            excluded,
+            exempt_rows,
+            languages_by_path,
+        });
+        *guard = Some(Arc::clone(&built));
+        Ok(Some(built))
+    }
+
     pub fn dead_page(
         &self,
         limit: usize,
         cancel: &crate::cancel::Cancel,
     ) -> Result<Option<DeadPage>> {
+        self.dead_page_filtered(limit, None, cancel)
+    }
+
+    pub fn dead_page_filtered(
+        &self,
+        limit: usize,
+        filter: Option<&devmap_store::DeadFilter>,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<DeadPage>> {
         if !self.has_delta_changes() {
-            return Ok(self.base.dead_page(limit)?);
+            return Ok(self.base.dead_page_filtered(limit, filter)?);
         }
-        let fetch = limit.saturating_add(self.overlay.modified_files.len() * 8 + 64);
-        let Some(mut page) = self.base.dead_page(fetch)? else {
+        if let Some(f) = filter {
+            devmap_store::checked_min_confidence(f.min_confidence)?;
+        }
+        let Some(cached) = self.recompute_dead_analysis(cancel)? else {
             return Ok(None);
         };
-        let edges_opt = self.generation_edges_with_id(cancel)?.map(|(_, idx)| idx);
-        let before_filter = page.rows.len();
-        page.rows.retain(|row| {
-            let p = Path::new(&row.file_path);
-            let qn = node_id_of(&row.file_path, &row.symbol_name);
-            if self.overlay.is_file_tombstoned(p)
-                || self.overlay.modified_files.contains_key(p)
-                || self.overlay.is_symbol_tombstoned(&qn)
-                || self.overlay.is_symbol_tombstoned(&row.symbol_name)
-            {
-                return false;
-            }
-            if let Some(ref idx) = edges_opt {
-                let has_inbound_call = idx
-                    .into_target_symbol(&qn)
+        // The unwired scan needs the base's manifest and entry roots and is not
+        // recomputed over the merged graph; the engine reports
+        // `unwired_dropped_reason` for a dirty lane instead.
+        let Some(f) = filter.filter(|f| !f.is_empty()) else {
+            let rows = cached.non_exempt_rows.iter().take(limit).cloned().collect();
+            return Ok(Some(DeadPage {
+                generation: cached.generation,
+                analysis: cached.analysis.clone(),
+                dead_clusters: cached.dead_clusters.clone(),
+                unwired: None,
+                rows,
+                total_non_exempt: cached.total_non_exempt,
+                excluded: cached.excluded.clone(),
+            }));
+        };
+        // The same predicates `Store::dead_page_filtered` applies in SQL, over
+        // the merged rows: `paths` and `languages` narrow rows, the exempt
+        // population and unreachable files; `kinds` and `min_confidence`
+        // narrow rows only.
+        let file_matches = |path: &str| {
+            let path_ok = f.paths.is_empty()
+                || f.paths
                     .iter()
-                    .chain(idx.into_target_symbol(&row.symbol_name).iter())
-                    .any(|id| {
-                        idx.kind(*id) != devmap_extract::model::EdgeKind::Contains
-                            && idx.source_symbol(*id) != qn
-                            && idx.source_symbol(*id) != row.symbol_name
-                    });
-                if has_inbound_call {
-                    return false;
-                }
+                    .any(|prefix| crate::scope::under_prefix(path, prefix));
+            let lang_ok = f.languages.is_empty()
+                || cached.languages_by_path.get(path).is_some_and(|lang| {
+                    let lang = lang.to_lowercase();
+                    f.languages.contains(&lang)
+                });
+            path_ok && lang_ok
+        };
+        let min_millis = (f.min_confidence > 0.0)
+            .then(|| devmap_extract::model::confidence_millis(f.min_confidence));
+        let mut rows = Vec::new();
+        let mut total_non_exempt = 0usize;
+        for (row, kinds) in cached.non_exempt_rows.iter().zip(&cached.non_exempt_kinds) {
+            if !file_matches(&row.file_path) {
+                continue;
             }
-            true
-        });
-        let removed_count = before_filter.saturating_sub(page.rows.len());
-        page.total_non_exempt = page.total_non_exempt.saturating_sub(removed_count);
-        if page.rows.len() > limit {
-            page.rows.truncate(limit);
+            if !f.kinds.is_empty() && !kinds.iter().any(|kind| f.kinds.contains(kind)) {
+                continue;
+            }
+            if min_millis
+                .is_some_and(|min| devmap_extract::model::confidence_millis(row.confidence) < min)
+            {
+                continue;
+            }
+            total_non_exempt += 1;
+            if rows.len() < limit {
+                rows.push(row.clone());
+            }
         }
-        Ok(Some(page))
+        let mut grouped_exempt: BTreeMap<(String, Option<String>), u64> = BTreeMap::new();
+        for (path, reason) in &cached.exempt_rows {
+            if !file_matches(path) {
+                continue;
+            }
+            let lang = cached
+                .languages_by_path
+                .get(path)
+                .cloned()
+                .unwrap_or_default();
+            *grouped_exempt.entry((lang, reason.clone())).or_default() += 1;
+        }
+        let excluded = devmap_analyze::model::ExcludedPopulation::from_grouped_rows(
+            grouped_exempt
+                .into_iter()
+                .map(|((lang, reason), count)| (lang, reason, count)),
+        );
+        let mut dead_clusters = cached.dead_clusters.clone();
+        if !f.paths.is_empty() || !f.languages.is_empty() {
+            if let Some(ref mut scan) = dead_clusters {
+                scan.unreachable_files.retain(|path| file_matches(path));
+            }
+        }
+        Ok(Some(DeadPage {
+            generation: cached.generation,
+            analysis: cached.analysis.clone(),
+            dead_clusters,
+            unwired: None,
+            rows,
+            total_non_exempt,
+            excluded,
+        }))
     }
 
     pub fn callers_page(
@@ -3561,9 +3856,86 @@ impl StackedStore {
     }
 
     pub fn latest_clone_candidates(&self) -> Result<(Vec<devmap_analyze::CloneCandidate>, usize)> {
-        let (mut candidates, mut unsigned) = self.base.latest_clone_candidates()?;
         if !self.has_delta_changes() {
-            return Ok((candidates, unsigned));
+            return Ok(self.base.latest_clone_candidates()?);
+        }
+        let mut excluded_paths: HashSet<&str> = HashSet::new();
+        for path in &self.overlay.tombstoned_files {
+            if let Some(s) = path.to_str() {
+                excluded_paths.insert(s);
+            }
+        }
+        for path in self.overlay.modified_files.keys() {
+            if let Some(s) = path.to_str() {
+                excluded_paths.insert(s);
+            }
+        }
+        let (mut candidates, mut unsigned) = self
+            .base
+            .latest_clone_candidates_excluding(&excluded_paths)?;
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        let delta_extractions: Vec<Extraction> = dirty_paths
+            .into_iter()
+            .filter_map(|path| self.overlay.added_extractions.get(path).cloned())
+            .collect();
+        candidates.extend(devmap_analyze::candidates_from_extractions(
+            &delta_extractions,
+        ));
+        unsigned += devmap_analyze::clone_coverage(&delta_extractions).unsigned_symbols;
+        Ok((candidates, unsigned))
+    }
+
+    /// Read base generation architecture merged with per-worktree `delta.sqlite`
+    /// overrides (dirty files, tombstones, and cross-subsystem delta edges).
+    pub fn latest_architecture(&self) -> Result<Option<devmap_store::StoredArchitecture>> {
+        let Some(base_arch) = self.base.latest_architecture()? else {
+            return Ok(None);
+        };
+        let Some(delta) = self.delta.as_ref() else {
+            return Ok(Some(base_arch));
+        };
+        let overrides = delta.load_architecture_overrides()?;
+        if overrides.dirty_paths.is_empty()
+            && overrides.file_subsystems.is_empty()
+            && overrides.subsystem_edges.is_empty()
+        {
+            return Ok(Some(base_arch));
+        }
+        let snapshot = delta.load_snapshot()?;
+        Ok(Some(crate::architecture::merge_architecture_with_delta(
+            base_arch,
+            &overrides,
+            &snapshot.symbols,
+            &snapshot.edges,
+        )))
+    }
+
+    /// Execute a live, filtered, token-budgeted architecture query over this
+    /// stacked worktree lane.
+    pub fn architecture(
+        &self,
+        query: &crate::architecture::ArchitectureQuery,
+    ) -> Result<crate::architecture::ArchitectureReport> {
+        let Some(merged) = self.latest_architecture()? else {
+            return Ok(crate::architecture::ArchitectureReport::unavailable(
+                "no persisted generation is available",
+            ));
+        };
+        let mut report = crate::architecture::build_architecture_report(merged, query);
+        if self.has_delta_changes() {
+            report.source_freshness = self.delta_source_freshness();
+        } else {
+            report.source_freshness =
+                crate::model::SourceFreshness::from_store(self.base.query_source_freshness());
+        }
+        Ok(report)
+    }
+
+    pub fn latest_clone_block_candidates(&self) -> Result<Vec<devmap_analyze::CloneCandidate>> {
+        let mut candidates = self.base.latest_clone_block_candidates()?;
+        if !self.has_delta_changes() {
+            return Ok(candidates);
         }
         candidates.retain(|cand| {
             let p = Path::new(&cand.file_path);
@@ -3575,26 +3947,57 @@ impl StackedStore {
         dirty_paths.sort();
         for path in dirty_paths {
             if let Some(ext) = self.overlay.added_extractions.get(path) {
-                for sym in &ext.symbols {
-                    if let Some(sig) = sym.body_signature {
-                        candidates.push(devmap_analyze::CloneCandidate {
-                            file_path: path.clone(),
-                            symbol_name: sym.name.clone(),
-                            qualified_name: sym.qualified_name.clone(),
-                            span_start: sym.span.start_byte,
-                            span_end: sym.span.end_byte,
-                            kind: sym.kind,
-                            exact: sig.exact,
-                            structural: sig.structural,
-                            nodes: sig.nodes,
-                        });
-                    } else {
-                        unsigned += 1;
-                    }
+                for block in &ext.clone_blocks {
+                    candidates.push(devmap_analyze::CloneCandidate {
+                        file_path: path.clone(),
+                        symbol_name: block.owner_name.clone(),
+                        qualified_name: block.owner_qualified_name.clone(),
+                        span_start: block.span.start_byte,
+                        span_end: block.span.end_byte,
+                        kind: devmap_extract::model::SymbolKind::Function,
+                        exact: block.exact,
+                        structural: block.structural,
+                        nodes: block.nodes,
+                        sketch: block.sketch,
+                        is_block: true,
+                        block_kind: Some(block.block_kind.clone()),
+                    });
                 }
             }
         }
-        Ok((candidates, unsigned))
+        Ok(candidates)
+    }
+
+    pub fn latest_symbol_sizes(&self) -> Result<(Vec<devmap_analyze::SymbolSizeRecord>, usize)> {
+        let (mut records, unrecognized) = self.base.latest_symbol_sizes()?;
+        if !self.has_delta_changes() {
+            return Ok((records, unrecognized));
+        }
+        records.retain(|rec| {
+            let p = Path::new(&rec.file_path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self.overlay.is_symbol_tombstoned(&rec.qualified_name)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            if let Some(ext) = self.overlay.added_extractions.get(path) {
+                for sym in &ext.symbols {
+                    records.push(devmap_analyze::SymbolSizeRecord {
+                        file_path: path.clone(),
+                        symbol_name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        kind: sym.kind,
+                        span_start: sym.span.start_byte,
+                        span_end: sym.span.end_byte,
+                        is_exported: sym.is_exported,
+                        body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                    });
+                }
+            }
+        }
+        Ok((records, unrecognized))
     }
 
     pub fn search_literals(
@@ -5947,6 +6350,329 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
 fn sha256_str_hex(text: &str) -> String {
     use sha2::{Digest, Sha256};
     crate::digest::hex(&Sha256::digest(text.as_bytes()))
+}
+
+const MAX_CONFLICT_DELTA_FILES: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictDeltaKind {
+    Modified,
+    Deleted,
+}
+
+fn parse_nul_name_status(stdout: &[u8]) -> Vec<(String, ConflictDeltaKind)> {
+    let mut out = Vec::new();
+    let mut iter = stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(status_raw) = iter.next() {
+        let Ok(status) = std::str::from_utf8(status_raw) else {
+            continue;
+        };
+        let code = status.as_bytes().first().copied().unwrap_or(b'M');
+        if code == b'R' || code == b'C' {
+            let Some(old_raw) = iter.next() else { break };
+            let Some(new_raw) = iter.next() else { break };
+            if code == b'R' {
+                if let Ok(old_path) = std::str::from_utf8(old_raw) {
+                    out.push((old_path.to_string(), ConflictDeltaKind::Deleted));
+                }
+            }
+            if let Ok(new_path) = std::str::from_utf8(new_raw) {
+                out.push((new_path.to_string(), ConflictDeltaKind::Modified));
+            }
+        } else {
+            let Some(path_raw) = iter.next() else { break };
+            if let Ok(path) = std::str::from_utf8(path_raw) {
+                let kind = if code == b'D' {
+                    ConflictDeltaKind::Deleted
+                } else {
+                    ConflictDeltaKind::Modified
+                };
+                out.push((path.to_string(), kind));
+            }
+        }
+    }
+    out
+}
+
+fn candidate_names_for_stored_symbol(rel_path: &str, row: &StoredSymbol) -> Vec<String> {
+    let mut names = Vec::with_capacity(3);
+    if !row.qualified_name.is_empty() {
+        names.push(row.qualified_name.clone());
+    }
+    if row.name != row.qualified_name && !row.name.is_empty() {
+        names.push(row.name.clone());
+    }
+    let prefix = format!("{rel_path}::");
+    let scoped = if row.name.starts_with(&prefix) {
+        row.name.clone()
+    } else {
+        format!("{rel_path}::{}", row.name)
+    };
+    if !names.contains(&scoped) {
+        names.push(scoped);
+    }
+    names
+}
+
+fn insert_file_wide_nodes(
+    lookup: &crate::overlay::CsrDigestLookup,
+    rel_path: &str,
+    rows: &[StoredSymbol],
+    dirty: &mut RoaringBitmap,
+    node_symbols: &mut HashMap<u32, crate::overlay::SemanticSymbolRef>,
+) {
+    let mut all_names = Vec::with_capacity(rows.len() * 3);
+    for row in rows {
+        if row.kind.eq_ignore_ascii_case("file") {
+            continue;
+        }
+        let candidates = candidate_names_for_stored_symbol(rel_path, row);
+        let sym_ref = crate::overlay::SemanticSymbolRef {
+            file_path: rel_path.to_string(),
+            qualified_name: if row.qualified_name.is_empty() {
+                row.name.clone()
+            } else {
+                row.qualified_name.clone()
+            },
+        };
+        for nid in lookup.matching_nodes(rel_path, &candidates) {
+            node_symbols.entry(nid).or_insert_with(|| sym_ref.clone());
+        }
+        all_names.extend(candidates);
+    }
+    for nid in lookup.matching_nodes_file_wide(rel_path, &all_names) {
+        dirty.insert(nid);
+        node_symbols
+            .entry(nid)
+            .or_insert_with(|| crate::overlay::SemanticSymbolRef {
+                file_path: rel_path.to_string(),
+                qualified_name: rel_path.to_string(),
+            });
+    }
+}
+
+fn collect_target_dirty_nodes(
+    repo_root: &Path,
+    store: &Store,
+    lookup: &crate::overlay::CsrDigestLookup,
+    base_ref: &str,
+    target: &str,
+) -> Result<(
+    RoaringBitmap,
+    HashMap<u32, crate::overlay::SemanticSymbolRef>,
+    bool,
+)> {
+    let target_path = Path::new(target);
+    let is_worktree = target_path.is_dir();
+    let git_dir = if is_worktree { target_path } else { repo_root };
+
+    let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
+    if is_worktree {
+        let diff_out = run_git_checked(git_dir, &["diff", "--name-status", "-z", base_ref, "--"])?;
+        for (p, k) in parse_nul_name_status(&diff_out) {
+            delta_map.insert(p, k);
+        }
+        if let Ok(untracked) = run_git_checked(
+            git_dir,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        ) {
+            for raw in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                if let Ok(p) = std::str::from_utf8(raw) {
+                    delta_map.insert(p.to_string(), ConflictDeltaKind::Modified);
+                }
+            }
+        }
+    } else {
+        // Verify branch/rev exists before diffing.
+        let verify_spec = format!("{target}^{{commit}}");
+        run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
+            .with_context(|| format!("target revision or worktree not found: {target}"))?;
+        let diff_out = run_git_checked(
+            repo_root,
+            &["diff", "--name-status", "-z", base_ref, target, "--"],
+        )?;
+        for (p, k) in parse_nul_name_status(&diff_out) {
+            delta_map.insert(p, k);
+        }
+    }
+
+    delta_map.retain(|path, _| {
+        !devmap_extract::paths::STATE_DIR_NAMES
+            .iter()
+            .any(|dir| path == *dir || path.starts_with(&format!("{dir}/")))
+            && path != ".gitpulse"
+            && !path.starts_with(".gitpulse/")
+    });
+
+    let mut deltas: Vec<(String, ConflictDeltaKind)> = delta_map.into_iter().collect();
+    deltas.sort_by(|a, b| a.0.cmp(&b.0));
+    let truncated = deltas.len() > MAX_CONFLICT_DELTA_FILES;
+    if truncated {
+        deltas.truncate(MAX_CONFLICT_DELTA_FILES);
+    }
+
+    let mut dirty = RoaringBitmap::new();
+    let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
+
+    for (rel_path, kind) in deltas {
+        let rows = store
+            .latest_symbols_for_file(&rel_path)
+            .ok()
+            .flatten()
+            .map(|page| page.rows)
+            .unwrap_or_default();
+        if kind == ConflictDeltaKind::Deleted || rows.is_empty() {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        }
+
+        let spec = format!("{base_ref}:{rel_path}");
+        let Ok(blob_bytes) = run_git_checked(git_dir, &["show", &spec]) else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+        let Ok(base_source) = std::str::from_utf8(&blob_bytes) else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+
+        let diff_bytes = if is_worktree {
+            run_git_checked(
+                git_dir,
+                &[
+                    "diff",
+                    "--unified=0",
+                    "--no-color",
+                    base_ref,
+                    "--",
+                    &rel_path,
+                ],
+            )
+        } else {
+            run_git_checked(
+                repo_root,
+                &[
+                    "diff",
+                    "--unified=0",
+                    "--no-color",
+                    base_ref,
+                    target,
+                    "--",
+                    &rel_path,
+                ],
+            )
+        };
+        let Ok(diff_bytes) = diff_bytes else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+        let Ok(diff_text) = std::str::from_utf8(&diff_bytes) else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+
+        let hunks = crate::overlay::parse_old_side_ranges(diff_text);
+        if hunks.is_empty() {
+            continue;
+        }
+
+        let Some(touched) =
+            crate::overlay::resolve_hunk_touched_symbols(base_source, &rows, &hunks)
+        else {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        };
+
+        for row in touched {
+            let candidates = candidate_names_for_stored_symbol(&rel_path, row);
+            let sym_ref = crate::overlay::SemanticSymbolRef {
+                file_path: rel_path.clone(),
+                qualified_name: if row.qualified_name.is_empty() {
+                    row.name.clone()
+                } else {
+                    row.qualified_name.clone()
+                },
+            };
+            for nid in lookup.matching_nodes(&rel_path, &candidates) {
+                dirty.insert(nid);
+                node_symbols.entry(nid).or_insert_with(|| sym_ref.clone());
+            }
+        }
+    }
+
+    Ok((dirty, node_symbols, truncated))
+}
+
+/// Cross-branch and multi-worktree semantic conflict query against the shared base CSR graph.
+///
+/// Each target (`target_a`, `target_b`) may be either a git branch/revision name or a
+/// worktree directory path. Diffs each target against the base snapshot's `head_sha`
+/// (or explicit `base_ref`), intersects `--unified=0` diff hunks with innermost indexed
+/// symbol spans (falling back to file-wide marking only for deleted files or hunks outside
+/// indexed symbols), and checks direct overlap plus 1-hop CSR caller/callee adjacency.
+pub fn query_semantic_conflicts(
+    repo_root: &Path,
+    store: &Store,
+    target_a: &str,
+    target_b: &str,
+    base_ref: Option<&str>,
+    limit: usize,
+) -> Result<crate::overlay::SemanticConflictsReport> {
+    let resolved_base = base_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            store
+                .latest_generation_head_sha()
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            run_git_checked(repo_root, &["rev-parse", "HEAD"])
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
+        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            resolved_base,
+            "CSR graph sidecar unavailable; rebuild index with `devmap build` to enable semantic conflict detection",
+        ));
+    };
+
+    let Some(base_sha) = resolved_base else {
+        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            None,
+            "base revision could not be resolved for semantic conflict comparison",
+        ));
+    };
+
+    let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
+    let (bits_a, syms_a, trunc_a) =
+        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
+    let (bits_b, syms_b, trunc_b) =
+        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
+
+    Ok(crate::overlay::compare_dirty_bitmaps_with_csr(
+        target_a,
+        target_b,
+        Some(base_sha),
+        &bits_a,
+        &syms_a,
+        &bits_b,
+        &syms_b,
+        &csr_reader,
+        limit,
+        trunc_a || trunc_b,
+    ))
 }
 
 #[cfg(test)]
@@ -10615,47 +11341,262 @@ mod tests {
 
     #[cfg(all(feature = "parse", unix))]
     #[test]
-    fn dead_over_a_lane_is_a_named_lower_bound_exactly_when_the_delta_changes_something() {
+    fn dead_over_a_dirty_lane_recomputes_symbols_and_clusters_with_delta_caching() {
         let (root, _anchor, lane) = lane_over(
-            "dead-lower-bound",
+            "dead-recompute-cache",
             &[
-                ("src/helper.rs", "pub fn helper() -> i32 { 1 }\n"),
-                ("src/user.rs", "pub fn user() -> i32 { helper() }\n"),
+                (
+                    "src/ring.rs",
+                    "fn helper() -> i32 { 1 }\n\
+                     fn cyc_a() -> i32 { cyc_b() }\n\
+                     fn cyc_b() -> i32 { cyc_c() }\n\
+                     fn cyc_c() -> i32 { cyc_a() }\n\
+                     pub fn entry() -> i32 { helper() + cyc_a() }\n",
+                ),
+                ("src/user.rs", "fn caller() -> i32 { entry() }\n"),
             ],
         );
+
+        // Clean lane stays on the fast base path and never populates the dirty cache.
         let clean = StackedStore::open(&lane).unwrap();
-        assert_eq!(clean.dead_lower_bound_reason(), None);
-        let engine = crate::StoreQueryEngine::new(clean.base_store()).with_stacked(Some(&clean));
+        let clean_engine =
+            crate::StoreQueryEngine::new(clean.base_store()).with_stacked(Some(&clean));
+        let clean_answer = clean_engine.dead_symbols(4000).unwrap();
+        assert!(
+            clean.merged_dead_analysis.lock().unwrap().is_none(),
+            "clean lane must not populate merged_dead_analysis cache"
+        );
+        assert!(
+            clean_answer
+                .walk_incomplete
+                .as_deref()
+                .is_none_or(|r| !r.contains("lower bound")),
+            "clean lane walk_incomplete: {:?}",
+            clean_answer.walk_incomplete
+        );
+
+        // Remove the entry caller of `helper` and `cyc_a`/`cyc_b`/`cyc_c`, and add a new uncalled delta symbol.
+        fs::write(
+            lane.join("src/ring.rs"),
+            "fn helper() -> i32 { 1 }\n\
+             fn cyc_a() -> i32 { cyc_b() }\n\
+             fn cyc_b() -> i32 { cyc_c() }\n\
+             fn cyc_c() -> i32 { cyc_a() }\n\
+             pub fn entry() -> i32 { 0 }\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("src/fresh.rs"),
+            "fn fresh_orphan() -> i32 { 3 }\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+
+        let dirty = StackedStore::open(&lane).unwrap();
+        assert!(dirty.merged_dead_analysis.lock().unwrap().is_none());
+
+        // Pre-cancelled query aborts cleanly and does not populate the cache.
+        let (cancel, _) = counting_cancel(Some(1));
+        let err = dirty
+            .dead_page(10, &cancel)
+            .expect_err("pre-cancelled dead_page must error");
+        assert!(err
+            .downcast_ref::<crate::cancel::QueryCancelled>()
+            .is_some());
+        assert!(
+            dirty.merged_dead_analysis.lock().unwrap().is_none(),
+            "cancelled recomputation must not populate cache"
+        );
+
+        // First real query recomputes over the merged graph and populates the cache.
+        let engine = crate::StoreQueryEngine::new(dirty.base_store()).with_stacked(Some(&dirty));
         let answer = engine.dead_symbols(4000).unwrap();
+        assert!(
+            dirty.merged_dead_analysis.lock().unwrap().is_some(),
+            "dirty dead_symbols must populate merged_dead_analysis cache"
+        );
         assert!(
             answer
                 .walk_incomplete
                 .as_deref()
                 .is_none_or(|r| !r.contains("lower bound")),
-            "a lane with no delta answers as its base: {:?}",
+            "dirty lane must not emit lower-bound warning: {:?}",
             answer.walk_incomplete
+        );
+        assert!(
+            answer.dead_clusters_incomplete.is_none(),
+            "dirty lane must not drop dead_clusters: {:?}",
+            answer.dead_clusters_incomplete
         );
 
-        fs::remove_file(lane.join("src/user.rs")).unwrap();
-        fs::write(lane.join("src/fresh.rs"), "pub fn fresh() -> i32 { 3 }\n").unwrap();
-        a3_sync(&lane);
-        let dirty = StackedStore::open(&lane).unwrap();
-        let reason = dirty
-            .dead_lower_bound_reason()
-            .expect("a delta that edits and deletes files is a lower bound");
+        // Build a cold flat store over the exact same working tree and assert parity.
+        let cold_db = root.join("cold_dead.sqlite");
+        let cold_store = Store::open(&cold_db).unwrap();
+        let cold_exts: Vec<_> = ["src/ring.rs", "src/user.rs", "src/fresh.rs"]
+            .iter()
+            .map(|rel| {
+                devmap_extract::extract_file(rel, &fs::read_to_string(lane.join(rel)).unwrap())
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&cold_exts);
+        let cold_res = resolver.resolve_all(&cold_exts).unwrap();
+        let cold_analysis = devmap_analyze::analyze(&cold_exts, &cold_res);
+        cold_store
+            .save_generation_with_opts(
+                &cold_exts,
+                &cold_res,
+                &cold_analysis,
+                devmap_store::GenerationWriteOpts::default(),
+            )
+            .unwrap();
+        let cold_answer = crate::StoreQueryEngine::new(&cold_store)
+            .dead_symbols(4000)
+            .unwrap();
+
+        let stacked_dead: BTreeSet<(String, String)> = answer
+            .items
+            .iter()
+            .map(|d| (d.file_path.clone(), d.symbol_name.clone()))
+            .collect();
+        let cold_dead: BTreeSet<(String, String)> = cold_answer
+            .items
+            .iter()
+            .map(|d| (d.file_path.clone(), d.symbol_name.clone()))
+            .collect();
+        assert_eq!(stacked_dead, cold_dead);
         assert!(
-            reason.contains("src/fresh.rs") && reason.contains("src/user.rs"),
-            "the reason names the delta's files: {reason}"
+            stacked_dead.contains(&("src/ring.rs".to_string(), "helper".to_string())),
+            "newly abandoned base symbol must be reported: {stacked_dead:?}"
         );
-        let engine = crate::StoreQueryEngine::new(dirty.base_store()).with_stacked(Some(&dirty));
-        let answer = engine.dead_symbols(4000).unwrap();
         assert!(
-            answer
-                .walk_incomplete
+            stacked_dead.contains(&("src/fresh.rs".to_string(), "fresh_orphan".to_string())),
+            "newly added uncalled delta symbol must be reported: {stacked_dead:?}"
+        );
+        assert_eq!(answer.total, cold_answer.total);
+        assert_eq!(answer.truncated, cold_answer.truncated);
+        assert_eq!(answer.excluded, cold_answer.excluded);
+
+        let canonical_clusters = |clusters: &Option<Vec<devmap_analyze::DeadClusterReport>>| {
+            clusters
                 .as_deref()
-                .is_some_and(|r| r.contains("lower bound") && r.contains("src/user.rs")),
-            "{:?}",
-            answer.walk_incomplete
+                .unwrap_or(&[])
+                .iter()
+                .map(|c| {
+                    let mut m = c.members.clone();
+                    m.sort();
+                    m
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let stacked_clusters = canonical_clusters(&answer.dead_clusters);
+        let cold_clusters = canonical_clusters(&cold_answer.dead_clusters);
+        assert_eq!(stacked_clusters, cold_clusters);
+        assert!(
+            !stacked_clusters.is_empty(),
+            "newly abandoned cyc_a/cyc_b cycle must be detected on dirty lane"
+        );
+
+        // Repeated query with a tighter budget serves from the exact same cached Arc without recomputing.
+        let cached_ptr = Arc::as_ptr(dirty.merged_dead_analysis.lock().unwrap().as_ref().unwrap());
+        let paged = engine.dead_symbols(30).unwrap();
+        assert_eq!(
+            Arc::as_ptr(dirty.merged_dead_analysis.lock().unwrap().as_ref().unwrap()),
+            cached_ptr,
+            "repeated dead_symbols must reuse cached Arc"
+        );
+        assert_eq!(paged.total, answer.total);
+        assert!(paged.shown < paged.total);
+        assert!(paged.truncated);
+
+        // Patching the overlay invalidates the cache.
+        drop(engine);
+        let mut dirty = dirty;
+        dirty.record_deleted_file("src/fresh.rs").unwrap();
+        assert!(
+            dirty.merged_dead_analysis.lock().unwrap().is_none(),
+            "an overlay patch must invalidate merged_dead_analysis cache"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn clones_over_a_dirty_lane_matches_cold_unsigned_and_groups_after_edits_and_deletions() {
+        let dup_body = "fn dup_one(a: i32, b: i32) -> i32 {\n\
+            let x = a + b;\n\
+            let y = x * 2;\n\
+            let z = y - a;\n\
+            let w = z + b * 3;\n\
+            if w > 10 { w + x + y } else { w - z - x }\n\
+        }\n";
+        let dup_body_2 = dup_body.replace("dup_one", "dup_two");
+        let (root, _anchor, lane) = lane_over(
+            "clones-dirty-parity",
+            &[
+                (
+                    "src/a.rs",
+                    &format!("{dup_body}\nfn tiny_a() -> i32 {{ 1 }}\n"),
+                ),
+                (
+                    "src/b.rs",
+                    &format!("{dup_body_2}\nfn tiny_b() -> i32 {{ 2 }}\n"),
+                ),
+                (
+                    "src/c.rs",
+                    "fn tiny_c1() -> i32 { 3 }\nfn tiny_c2() -> i32 { 4 }\n",
+                ),
+            ],
+        );
+
+        // Modify src/a.rs (replacing its unsigned tiny function) and delete src/c.rs (removing two unsigned symbols).
+        fs::write(
+            lane.join("src/a.rs"),
+            format!("{dup_body}\nfn tiny_a_renamed() -> i32 {{ 9 }}\n"),
+        )
+        .unwrap();
+        fs::remove_file(lane.join("src/c.rs")).unwrap();
+        a3_sync(&lane);
+
+        let dirty = StackedStore::open(&lane).unwrap();
+        let stacked_report = crate::StoreQueryEngine::new(dirty.base_store())
+            .with_stacked(Some(&dirty))
+            .clones(4000, None, 0, None)
+            .unwrap();
+
+        let cold_db = root.join("cold_clones.sqlite");
+        let cold_store = Store::open(&cold_db).unwrap();
+        let cold_exts: Vec<_> = ["src/a.rs", "src/b.rs"]
+            .iter()
+            .map(|rel| {
+                devmap_extract::extract_file(rel, &fs::read_to_string(lane.join(rel)).unwrap())
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&cold_exts);
+        let cold_res = resolver.resolve_all(&cold_exts).unwrap();
+        let cold_analysis = devmap_analyze::analyze(&cold_exts, &cold_res);
+        cold_store
+            .save_generation_with_opts(
+                &cold_exts,
+                &cold_res,
+                &cold_analysis,
+                devmap_store::GenerationWriteOpts::default(),
+            )
+            .unwrap();
+        let cold_report = crate::StoreQueryEngine::new(&cold_store)
+            .clones(4000, None, 0, None)
+            .unwrap();
+
+        assert_eq!(stacked_report.signed_symbols, cold_report.signed_symbols);
+        assert_eq!(
+            stacked_report.unsigned_symbols, cold_report.unsigned_symbols,
+            "dirty stacked unsigned_symbols must not double-count modified or deleted base files"
+        );
+        assert_eq!(
+            stacked_report.groups.items.len(),
+            cold_report.groups.items.len()
         );
         let _ = remove_readonly_tree(&root);
     }
@@ -12681,6 +13622,409 @@ mod tests {
             "affected closure >= half of corpus must fall back to full resolver and cache result"
         );
 
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_architecture_merges_live_worktree_edits_and_deletions() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-arch-live-delta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("api")).unwrap();
+        fs::create_dir_all(anchor.join("store")).unwrap();
+        fs::write(
+            anchor.join("store/db.ts"),
+            "export function fetchRow() { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("api/handler.ts"),
+            "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["store/db.ts", "api/handler.ts"]);
+
+        let lane = add_lane(&anchor, &root, "lane-arch");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // Add a new file in a new `service` subsystem importing `../store/db`.
+        fs::create_dir_all(lane.join("service")).unwrap();
+        fs::write(
+            lane.join("service/worker.ts"),
+            "import { fetchRow } from '../store/db';\nexport function runJob() { return fetchRow(); }\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let report = stacked
+            .architecture(&crate::ArchitectureQuery::default())
+            .expect("stacked architecture after add");
+        assert!(
+            report
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "service"),
+            "expected new `service` subsystem from delta: {report:?}"
+        );
+        assert!(
+            report
+                .edges
+                .iter()
+                .any(|e| e.source_subsystem == "service" && e.target_subsystem == "store"),
+            "expected live `service -> store` edge from delta: {report:?}"
+        );
+
+        // Delete `api/handler.ts` in the worktree and sync -> `api` subsystem disappears.
+        fs::remove_file(lane.join("api/handler.ts")).unwrap();
+        stacked.sync_file_from_disk("api/handler.ts").unwrap();
+        let after_delete = stacked
+            .architecture(&crate::ArchitectureQuery::default())
+            .expect("stacked architecture after delete");
+        assert!(
+            !after_delete
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "api"),
+            "tombstoned `api` subsystem should be absent: {after_delete:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_disjoint_functions_in_same_file_have_zero_conflicts() {
+        let root = temp_repo_dir("sem-disjoint");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        // Branch A edits only alpha
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 10;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha"]);
+
+        // Branch B edits only beta
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("let y = 2;", "let y = 20;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit beta"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available, "CSR sidecar should be loaded");
+        assert_eq!(
+            report.direct_dirty_node_overlap, 0,
+            "disjoint functions in one file must not collide: {report:?}"
+        );
+        assert_eq!(
+            report.caller_callee_linked_nodes, 0,
+            "disjoint functions without call edges must not link: {report:?}"
+        );
+        assert!(report.direct_symbols.is_empty());
+        assert!(report.caller_callee_links.is_empty());
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_unplaced_import_hunk_falls_back_to_file_wide() {
+        let root = temp_repo_dir("sem-fallback");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha() -> i32 {
+    let _ = fmt::Error;
+    1
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        // Branch A edits the top-level import (outside any function symbol span)
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("use std::fmt;", "use std::fmt;\nuse std::io;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit import"]);
+
+        // Branch B edits alpha()
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("1\n}", "42\n}"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert!(
+            report.direct_dirty_node_overlap >= 1,
+            "unplaced top-level import hunk must fall back to file-wide marking: {report:?}"
+        );
+        assert!(
+            report
+                .direct_symbols
+                .iter()
+                .any(|s| s.qualified_name.ends_with("alpha")),
+            "fallback overlap should include alpha: {report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_cross_file_caller_callee_branches_and_worktrees() {
+        let root = temp_repo_dir("sem-caller-callee");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let callee_src = "\
+pub fn helper() -> i32 {
+    1
+}
+
+pub fn unrelated() -> i32 {
+    99
+}
+";
+        let caller_src = "\
+use crate::callee::helper;
+
+pub fn entry() -> i32 {
+    helper() + 1
+}
+";
+        fs::write(anchor.join("src/callee.rs"), callee_src).unwrap();
+        fs::write(anchor.join("src/caller.rs"), caller_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/callee.rs", "src/caller.rs"]);
+
+        // 1. Branch pair: branch-a edits helper(), branch-b edits entry()
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/callee.rs"),
+            callee_src.replace("1\n}", "10\n}"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit helper"]);
+
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/caller.rs"),
+            caller_src.replace("helper() + 1", "helper() + 2"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit entry"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let branch_report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(branch_report.csr_graph_available);
+        assert_eq!(branch_report.direct_dirty_node_overlap, 0);
+        assert!(
+            branch_report.caller_callee_linked_nodes >= 1,
+            "cross-file caller/callee edit must report 1-hop link: {branch_report:?}"
+        );
+        assert!(
+            branch_report.caller_callee_links.iter().any(|l| {
+                l.caller_symbol.ends_with("entry") && l.callee_symbol.ends_with("helper")
+            }),
+            "expected entry -> helper link, got: {branch_report:?}"
+        );
+        assert!(
+            !branch_report.caller_callee_links.iter().any(|l| {
+                l.caller_symbol.ends_with("unrelated") || l.callee_symbol.ends_with("unrelated")
+            }),
+            "unrelated symbol must not appear in diagnostics: {branch_report:?}"
+        );
+
+        // 2. Worktree pair: lane-a has uncommitted edit to helper(), lane-b to entry()
+        let lane_a = add_lane(&anchor, &root, "lane-a");
+        let lane_b = add_lane(&anchor, &root, "lane-b");
+        fs::write(
+            lane_a.join("src/callee.rs"),
+            callee_src.replace("1\n}", "100\n}"),
+        )
+        .unwrap();
+        fs::write(
+            lane_b.join("src/caller.rs"),
+            caller_src.replace("helper() + 1", "helper() + 200"),
+        )
+        .unwrap();
+
+        let wt_report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            lane_a.to_str().unwrap(),
+            lane_b.to_str().unwrap(),
+            None,
+            16,
+        )
+        .unwrap();
+
+        assert!(wt_report.csr_graph_available);
+        assert!(
+            wt_report.caller_callee_linked_nodes >= 1,
+            "worktree-pair cross-file caller/callee edit must report 1-hop link: {wt_report:?}"
+        );
+        assert!(
+            wt_report.caller_callee_links.iter().any(|l| {
+                l.caller_symbol.ends_with("entry") && l.callee_symbol.ends_with("helper")
+            }),
+            "expected entry -> helper link for worktrees, got: {wt_report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn graph_core_for_stacked_merges_route_additions_edits_tombstones_and_honors_cancel() {
+        let (root, _anchor, lane) = lane_over(
+            "graph-core-stacked",
+            &[
+                (
+                    "base_api.py",
+                    "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/base')\ndef get_base():\n    return {'ok': True}\n",
+                ),
+                (
+                    "removed_api.py",
+                    "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/gone')\ndef get_gone():\n    return {'gone': True}\n",
+                ),
+            ],
+        );
+
+        // Edit base_api.py, add delta_api.py, and delete removed_api.py in the lane.
+        fs::write(
+            lane.join("base_api.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/base-v2')\ndef get_base_v2():\n    return {'v': 2}\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("delta_api.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\n@app.post('/delta')\ndef post_delta():\n    return {'delta': True}\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("removed_api.py")).unwrap();
+        fs::write(
+            lane.join("client.ts"),
+            "export async function run() {\n  await fetch('/delta', { method: 'POST' });\n}\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let graph = crate::graph_core_for_stacked(&stacked).unwrap();
+        let mapped = crate::api_routes::route_map(
+            stacked.worktree_root(),
+            &graph,
+            &crate::api_routes::ScanBudget::default(),
+        );
+        let paths: Vec<&str> = mapped["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"/base-v2"),
+            "edited route missing: {mapped}"
+        );
+        assert!(paths.contains(&"/delta"), "added route missing: {mapped}");
+        assert!(
+            !paths.contains(&"/base"),
+            "replaced base route should not remain: {mapped}"
+        );
+        assert!(
+            !paths.contains(&"/gone"),
+            "tombstoned route should not remain: {mapped}"
+        );
+
+        let delta_route = mapped["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == "/delta")
+            .unwrap();
+        assert_eq!(
+            delta_route["consumers"].as_array().map(Vec::len),
+            Some(1),
+            "worktree client scan should find fetch('/delta'): {delta_route}"
+        );
+
+        // Pre-tripped Cancel must fail with QueryCancelled.
+        let cancel = crate::Cancel::new();
+        cancel.cancel();
+        let err = crate::graph_core_for_stacked_cancellable(&stacked, &cancel)
+            .expect_err("cancelled stacked graph core must fail");
+        assert!(
+            err.downcast_ref::<crate::QueryCancelled>().is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+
+        drop(stacked);
         let _ = remove_readonly_tree(&root);
     }
 }

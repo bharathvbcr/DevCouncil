@@ -1,4 +1,3 @@
-use devmap_analyze::clones::group_clones;
 use devmap_analyze::traversal::{traverse_graph_indexed, TraversalLimits, TraversalStop};
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
@@ -209,6 +208,38 @@ impl<'a> StoreQueryEngine<'a> {
         self
     }
 
+    /// Read the latest generation's normalized package boundaries directly from
+    /// SQLite without touching the repository filesystem.
+    pub fn package_manifests(&self) -> anyhow::Result<devmap_extract::PackageManifestSet> {
+        Ok(self.store.latest_package_manifests()?)
+    }
+
+    /// Resolve which declared non-root package owns `file_path` directly from
+    /// SQLite, returning `None` when the file sits outside any non-root
+    /// manifest. Works even when `repo_root` is unavailable.
+    pub fn package_for_file(
+        &self,
+        file_path: &str,
+    ) -> anyhow::Result<Option<devmap_extract::PackageBoundary>> {
+        let manifests = self.store.latest_package_manifests()?;
+        Ok(manifests.owner_of(file_path).cloned())
+    }
+
+    /// Return all internal packages in the latest generation that declare a
+    /// dependency on `package_id`, sorted deterministically by `package_id`.
+    /// Works even when `repo_root` is unavailable.
+    pub fn package_dependents(
+        &self,
+        package_id: &str,
+    ) -> anyhow::Result<Vec<devmap_extract::PackageBoundary>> {
+        let manifests = self.store.latest_package_manifests()?;
+        Ok(manifests
+            .dependents_of(package_id)
+            .into_iter()
+            .cloned()
+            .collect())
+    }
+
     pub(super) fn latest_file(
         &self,
         path: &str,
@@ -272,6 +303,113 @@ impl<'a> StoreQueryEngine<'a> {
         } else {
             Ok(self.store.latest_test_entry_symbols()?)
         }
+    }
+
+    /// Forward access query: inspect what symbols `target` (typically a function
+    /// or method) reads and mutates by hydrating its outgoing `References` edges
+    /// from the source file's `extraction_json`.
+    pub fn symbol_accesses(
+        &self,
+        target: &str,
+        options: crate::access::AccessQueryOptions,
+    ) -> anyhow::Result<crate::access::AccessHydrationReport> {
+        self.hydrate_accesses(target, crate::access::AccessDirection::Forward, options)
+    }
+
+    /// Reverse access query: inspect all functions/symbols that access `target`
+    /// (for example a shared struct field) by hydrating incoming `References`
+    /// edges from each distinct source file's `extraction_json`, up to
+    /// `options.max_hydrated_files`.
+    pub fn field_accessors(
+        &self,
+        target: &str,
+        options: crate::access::AccessQueryOptions,
+    ) -> anyhow::Result<crate::access::AccessHydrationReport> {
+        self.hydrate_accesses(target, crate::access::AccessDirection::Reverse, options)
+    }
+
+    /// Hydrate outgoing (`Forward`) or incoming (`Reverse`) `References` edges
+    /// for `target` with optional `AccessMode` semantics loaded on demand from
+    /// `file_payloads.extraction_json` (clean files) or `delta_files.extraction_json`
+    /// (dirty worktree files in `StackedStore`).
+    pub fn hydrate_accesses(
+        &self,
+        target: &str,
+        direction: crate::access::AccessDirection,
+        options: crate::access::AccessQueryOptions,
+    ) -> anyhow::Result<crate::access::AccessHydrationReport> {
+        let min_confidence = devmap_store::checked_min_confidence(options.min_confidence)?;
+        let reverse = direction == crate::access::AccessDirection::Reverse;
+        let mut edges: Vec<StoredEdge> = Vec::new();
+
+        if let Some((_, index)) = self.generation_edges_with_id()? {
+            let exact_ids = if reverse {
+                index.into_target_symbol(target)
+            } else {
+                index.from_source_symbol(target)
+            };
+            if !exact_ids.is_empty() {
+                for &id in exact_ids {
+                    self.cancel.check_every(edges.len())?;
+                    if index.kind(id) == EdgeKind::References && index.admits(id, min_confidence) {
+                        edges.push(index.stored_edge(id));
+                    }
+                }
+            } else {
+                for (sym, ids) in index.symbols(reverse) {
+                    if !crate::access::symbol_matches_target(sym, target) {
+                        continue;
+                    }
+                    for &id in ids {
+                        self.cancel.check_every(edges.len())?;
+                        if index.kind(id) == EdgeKind::References
+                            && index.admits(id, min_confidence)
+                        {
+                            edges.push(index.stored_edge(id));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(stacked) = self.stacked {
+            let min_millis = devmap_extract::model::confidence_millis(min_confidence);
+            for rec in stacked.delta_reference_edges()? {
+                self.cancel.check_every(edges.len())?;
+                let confidence = f32::from(rec.confidence) / 100.0;
+                if devmap_extract::model::confidence_millis(confidence) < min_millis {
+                    continue;
+                }
+                let matched = if reverse {
+                    crate::access::symbol_matches_target(&rec.target_symbol, target)
+                } else {
+                    crate::access::symbol_matches_target(&rec.source_symbol, target)
+                };
+                if !matched {
+                    continue;
+                }
+                let target_file = rec
+                    .target_symbol
+                    .split_once("::")
+                    .map(|(prefix, _)| prefix.to_string())
+                    .filter(|prefix| prefix.contains('/') || prefix.contains('.'))
+                    .unwrap_or_default();
+                edges.push(StoredEdge {
+                    source_file: rec.path,
+                    target_file,
+                    source_symbol: rec.source_symbol,
+                    target_symbol: rec.target_symbol,
+                    edge_kind: rec.edge_kind,
+                    confidence,
+                    resolution: None,
+                });
+            }
+        }
+
+        crate::access::hydrate_access_edges(target, direction, edges, &options, |path| {
+            self.cancel.check()?;
+            self.latest_extraction_for_path(path)
+        })
     }
 
     /// Run `hook` between building an answer and reading its freshness verdict.
@@ -578,11 +716,11 @@ impl<'a> StoreQueryEngine<'a> {
     }
 
     pub fn dependencies(&self, req: Request<String>) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.dependencies_at_rung(req, None)
+        self.dependencies_at_rung(req, None, None)
     }
 
     /// [`Self::dependencies`], narrowed to a named rung on the resolution
-    /// ladder.
+    /// ladder and/or symbol access modes.
     ///
     /// The floor is applied here rather than folded into `min_confidence` at
     /// the transport, because the store drops rows below its threshold before
@@ -596,6 +734,7 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         self.exit(|| {
             self.cancel.check()?;
@@ -605,13 +744,17 @@ impl<'a> StoreQueryEngine<'a> {
             // An indexed file path is read first and wins a spelling collision with
             // a symbol. Anything else is a symbol query and goes through the same
             // resolution `impact` uses.
+            let repo_root = self.latest_repo_root()?;
+            let normalized_query =
+                crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
             let snapshot = if let Some(stacked) = self.stacked {
-                stacked.file_edges(&req.query, req.min_confidence, &self.cancel)?
+                stacked.file_edges(&normalized_query, req.min_confidence, &self.cancel)?
             } else {
-                self.store.file_edges(&req.query, req.min_confidence)?
+                self.store
+                    .file_edges(&normalized_query, req.min_confidence)?
             };
             let Some(snapshot) = snapshot else {
-                return self.symbol_dependencies(req, min_rung);
+                return self.symbol_dependencies(req, &normalized_query, min_rung, access_modes);
             };
             if matches!(snapshot.file.parse_outcome, ParseOutcome::Failed { .. }) {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -645,13 +788,14 @@ impl<'a> StoreQueryEngine<'a> {
                 .into_iter()
                 .map(stored_edge_to_resolved)
                 .collect::<anyhow::Result<Vec<_>>>()?;
+            let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
             let outbound_before_rung = edges.len();
             let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
             edges.sort_by(dependency_order);
             // Which symbols the file's spelling also names. Only a spelling with no
             // path separator can, and the index is the same one a symbol query
             // reads, so a warm daemon pays nothing for the check.
-            let shadowed_symbols = if req.query.contains(['/', '\\']) {
+            let shadowed_symbols = if normalized_query.contains(['/', '\\']) {
                 0
             } else if let Some(index) = self.generation_edges()? {
                 let names: BTreeSet<&str> = index
@@ -659,12 +803,12 @@ impl<'a> StoreQueryEngine<'a> {
                     .chain(index.symbols(true))
                     .map(|(name, _)| name)
                     .collect();
-                shadowed_symbol_count(&req.query, names.into_iter())
+                shadowed_symbol_count(&normalized_query, names.into_iter())
             } else {
                 0
             };
             let note = dependency_note(&DependencyFacts {
-                query: &req.query,
+                query: &normalized_query,
                 outbound_before_rung,
                 outbound_after_rung: edges.len(),
                 inbound: snapshot.inbound_edges,
@@ -674,11 +818,20 @@ impl<'a> StoreQueryEngine<'a> {
             let mut response = budget_take(edges, req.token_budget, |_| 25);
             response.rungs = Some(rungs);
             response.note = note;
+            let unrecorded_note = access_accounting
+                .as_ref()
+                .and_then(crate::access::unrecorded_reason);
+            if let Some(accounting) = access_accounting.as_mut() {
+                accounting.truncated = response.truncated || coverage_gap.is_some();
+            }
+            response.access_accounting = access_accounting;
             // Composed, not assigned: `budget_take` may already have set a reason
             // of its own, and a reader deciding whether to act on this list needs
             // every qualification the answer holds, not the last one written.
-            response.walk_incomplete =
-                devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap);
+            response.walk_incomplete = devmap_analyze::combine_reasons(
+                devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
+                unrecorded_note,
+            );
             Ok(response)
         })
     }
@@ -700,7 +853,9 @@ impl<'a> StoreQueryEngine<'a> {
     fn symbol_dependencies(
         &self,
         req: Request<String>,
+        normalized_query: &str,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         let min_confidence = devmap_store::checked_min_confidence(req.min_confidence)?;
         if self.require_built_generation()?.is_none() {
@@ -709,7 +864,7 @@ impl<'a> StoreQueryEngine<'a> {
         let Some(index) = self.generation_edges()? else {
             return Ok(unbuilt_response(self.index_recovery_action()));
         };
-        let target = req.query.trim();
+        let target = normalized_query.trim();
         let outbound_starts =
             indexed_traversal_starts(&index, target, false, min_confidence, &self.cancel)?;
         let inbound_starts =
@@ -773,6 +928,7 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check_every(checked)?;
             edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
         }
+        let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
         let outbound_before_rung = edges.len();
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
         edges.sort_by(dependency_order);
@@ -826,7 +982,7 @@ impl<'a> StoreQueryEngine<'a> {
             }
         }
         let note = dependency_note(&DependencyFacts {
-            query: &req.query,
+            query: normalized_query,
             outbound_before_rung,
             outbound_after_rung: edges.len(),
             inbound: inbound_ids.len(),
@@ -836,6 +992,14 @@ impl<'a> StoreQueryEngine<'a> {
         let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         response.note = note;
+        let unrecorded_note = access_accounting
+            .as_ref()
+            .and_then(crate::access::unrecorded_reason);
+        if let Some(accounting) = access_accounting.as_mut() {
+            accounting.truncated =
+                response.truncated || coverage_gap.is_some() || call_blind.reason().is_some();
+        }
+        response.access_accounting = access_accounting;
         if let Some(gap) = coverage_gap {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::CoverageGap,
@@ -846,21 +1010,29 @@ impl<'a> StoreQueryEngine<'a> {
         if let Some(caveat) = call_blind.honesty_caveat() {
             response.add_honesty_caveat(caveat);
         }
+        if let Some(note) = unrecorded_note {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                note,
+            ));
+        }
         Ok(response)
     }
 
     pub fn impact(&self, req: Request<String>) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.impact_at_rung(req, None)
+        self.impact_at_rung(req, None, None)
     }
 
-    /// [`Self::impact`], narrowed to a named rung. See
+    /// [`Self::impact`], narrowed to a named rung and/or symbol access modes. See
     /// [`Self::dependencies_at_rung`] for why the floor is not a confidence.
     pub fn impact_at_rung(
         &self,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.exit(|| self.traverse(req, true, min_rung))
+        self.exit(|| self.traverse(req, true, min_rung, access_modes))
     }
 
     /// [`Self::impact`], with the reached symbols banded by distance.
@@ -912,15 +1084,18 @@ impl<'a> StoreQueryEngine<'a> {
                 });
             };
             let direction = index.directed(true, req.min_confidence);
-            let target = req.query.clone();
+            let repo_root = self.latest_repo_root()?;
+            let target = crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
             let min_confidence = req.min_confidence;
             let (mut edges, bands) = self.traverse_walked(
                 &index,
                 &direction,
                 Request {
+                    query: target.clone(),
                     token_budget: edge_budget,
                     ..req
                 },
+                None,
                 None,
                 Some(layer_budget),
             )?;
@@ -1049,10 +1224,10 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
     ) -> anyhow::Result<Vec<Neighbors>> {
-        self.neighbors_at_rung(targets, token_budget, min_confidence, max_depth, None)
+        self.neighbors_at_rung(targets, token_budget, min_confidence, max_depth, None, None)
     }
 
-    /// [`Self::neighbors`], narrowed to a named rung.
+    /// [`Self::neighbors`], narrowed to a named rung and/or symbol access modes.
     ///
     /// A composition must accept every filter its parts accept. `min_rung` was
     /// pinned to `None` inside this fan-out while `impact` and `deps` — the two
@@ -1075,6 +1250,7 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Vec<Neighbors>> {
         self.exit(|| {
             if targets.len() > MAX_NEIGHBOR_TARGETS {
@@ -1111,7 +1287,16 @@ impl<'a> StoreQueryEngine<'a> {
             // direction instead of being smoothed over, because a caller that
             // cannot tell is the actual defect.
             self.read_composed(
-                || self.neighbors_once(targets, token_budget, min_confidence, max_depth, min_rung),
+                || {
+                    self.neighbors_once(
+                        targets,
+                        token_budget,
+                        min_confidence,
+                        max_depth,
+                        min_rung,
+                        access_modes,
+                    )
+                },
                 |answers, note| {
                     for entry in answers {
                         qualify_response(&mut entry.callers, note);
@@ -1161,6 +1346,7 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Vec<Neighbors>> {
         // Nothing asked, nothing read. Without this the hoisted load below
         // would pull the whole edge table to answer a request with no targets.
@@ -1216,6 +1402,7 @@ impl<'a> StoreQueryEngine<'a> {
         };
         let inbound = index.directed(true, min_confidence);
         let outbound = index.directed(false, min_confidence);
+        let repo_root = self.latest_repo_root()?;
         let mut answers = Vec::with_capacity(targets.len());
         for target in targets {
             // Plain `check`, not `check_every`: the latter consults the flag
@@ -1229,6 +1416,8 @@ impl<'a> StoreQueryEngine<'a> {
             // composition stops partway through either way. It closes the gap
             // *between* sub-queries, and costs one relaxed load per target.
             self.cancel.check()?;
+            let normalized_target =
+                crate::path_norm::normalize_query_target(target, repo_root.as_deref());
             // `min_confidence` applies to *both* directions. It was hardcoded to
             // 0.0 here, which silently discarded the caller's filter on the
             // inbound side: one composed answer would report every caller while
@@ -1237,17 +1426,21 @@ impl<'a> StoreQueryEngine<'a> {
             // once, in the shared `resolved_edges(min_confidence)` above, and
             // again inside `traverse_over` — so the two halves cannot diverge
             // by construction rather than by both remembering to pass it.
-            let callers = self.traverse_over(
+            let mut callers = self.traverse_over(
                 &index,
                 &inbound,
                 Request {
-                    query: target.clone(),
+                    query: normalized_target.clone(),
                     token_budget,
                     min_confidence,
                     max_depth,
                 },
                 min_rung,
+                access_modes,
             )?;
+            if access_modes.is_some() {
+                self.note_failed_parses(&mut callers)?;
+            }
             // Outbound edges come from whichever query can actually answer
             // for this target's shape.
             //
@@ -1300,12 +1493,13 @@ impl<'a> StoreQueryEngine<'a> {
                 &index,
                 &outbound,
                 Request {
-                    query: target.clone(),
+                    query: normalized_target,
                     token_budget,
                     min_confidence,
                     max_depth,
                 },
                 min_rung,
+                access_modes,
             )?;
             answers.push(Neighbors {
                 target: target.clone(),
@@ -1327,7 +1521,7 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.exit(|| self.traverse(req, false, min_rung))
+        self.exit(|| self.traverse(req, false, min_rung, None))
     }
 
     /// Return one deterministic shortest path from `from` to `to`.
@@ -1348,8 +1542,11 @@ impl<'a> StoreQueryEngine<'a> {
                 }));
             };
             let (from, to) = req.query;
-            let from = from.trim();
-            let to = to.trim();
+            let repo_root = self.latest_repo_root()?;
+            let from_norm = crate::path_norm::normalize_query_target(&from, repo_root.as_deref());
+            let to_norm = crate::path_norm::normalize_query_target(&to, repo_root.as_deref());
+            let from = from_norm.as_str();
+            let to = to_norm.as_str();
             if from.is_empty() || to.is_empty() {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "scoped trace endpoints must not be empty".to_string(),
@@ -1618,6 +1815,7 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         reverse: bool,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         // Before the generation lookup, not after: an unevaluable threshold is
         // a refusal whatever the store holds, and answering "no persisted
@@ -1634,16 +1832,25 @@ impl<'a> StoreQueryEngine<'a> {
             }));
         };
         let direction = index.directed(reverse, req.min_confidence);
-        let component = component_note(&index, req.query.trim(), reverse, &self.cancel)?;
+        let repo_root = self.latest_repo_root()?;
+        let normalized_query =
+            crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
+        let component = component_note(&index, &normalized_query, reverse, &self.cancel)?;
+        let normalized_req = Request {
+            query: normalized_query.clone(),
+            ..req
+        };
         if !reverse {
-            let mut response = self.traverse_over(&index, &direction, req, min_rung)?;
+            let mut response =
+                self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?;
             attach_component_note(&mut response, component);
             return Ok(response);
         }
-        let target = req.query.clone();
-        let min_confidence = req.min_confidence;
-        let token_budget = req.token_budget;
-        let mut response = self.traverse_over(&index, &direction, req, min_rung)?;
+        let target = normalized_query;
+        let min_confidence = normalized_req.min_confidence;
+        let token_budget = normalized_req.token_budget;
+        let mut response =
+            self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?;
         attach_component_note(&mut response, component);
         self.attach_unresolved_namesakes(
             generation,
@@ -1653,6 +1860,14 @@ impl<'a> StoreQueryEngine<'a> {
             token_budget,
             &mut response,
         )?;
+        if let (Some(accounting), Some(namesakes)) = (
+            response.access_accounting.as_mut(),
+            response.unresolved_namesakes.as_ref(),
+        ) {
+            if namesakes.truncated || namesakes.names_not_checked > 0 {
+                accounting.truncated = true;
+            }
+        }
         // A failed caller file publishes no call, so the walk above cannot
         // name it. The note is the lower bound. Forward `dependencies` does
         // not attach it: a parse failure is not an outbound edge.
@@ -1936,9 +2151,10 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         Ok(self
-            .traverse_walked(index, direction, req, min_rung, None)?
+            .traverse_walked(index, direction, req, min_rung, access_modes, None)?
             .0)
     }
 
@@ -1948,9 +2164,10 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<DeferredAttributionGap>)> {
         let (response, _, deferred) =
-            self.traverse_walked_inner(index, direction, req, min_rung, None, true)?;
+            self.traverse_walked_inner(index, direction, req, min_rung, access_modes, None, true)?;
         Ok((response, deferred))
     }
 
@@ -1976,19 +2193,29 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<BlastRadius>)> {
-        let (response, bands, _) =
-            self.traverse_walked_inner(index, direction, req, min_rung, band_budget, false)?;
+        let (response, bands, _) = self.traverse_walked_inner(
+            index,
+            direction,
+            req,
+            min_rung,
+            access_modes,
+            band_budget,
+            false,
+        )?;
         Ok((response, bands))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn traverse_walked_inner(
         &self,
         index: &GenerationEdges,
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
         defer_attribution: bool,
     ) -> anyhow::Result<(
@@ -2131,6 +2358,12 @@ impl<'a> StoreQueryEngine<'a> {
                 let (edges, rungs) = crate::rung::narrow(Vec::new(), min_rung);
                 let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
                 response.rungs = Some(rungs);
+                if access_modes.is_some() {
+                    response.access_accounting = Some(crate::access::AccessAccounting {
+                        truncated: coverage_gap.is_some(),
+                        ..crate::access::AccessAccounting::default()
+                    });
+                }
                 response.walk_incomplete = coverage_gap.clone();
                 let bands = band_budget.map(|budget| {
                     blast_radius_from_edges(
@@ -2199,7 +2432,8 @@ impl<'a> StoreQueryEngine<'a> {
             },
         );
         self.cancel.check()?;
-        let mut traversed = indexed_traversed_edges(index, &walk, min_confidence, &self.cancel)?;
+        let (mut traversed, mut access_accounting) =
+            indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
         traversed.sort_by(|a, b| {
             b.confidence
                 .0
@@ -2249,6 +2483,10 @@ impl<'a> StoreQueryEngine<'a> {
         // every banded node is an endpoint of an edge this answer measured —
         // the two halves partition one set, and a node can appear in one and not
         // the other only if the budgeter trimmed it, which the budgeter counts.
+        let walk_stop_reason = walk.stop.reason(max_depth, max_nodes);
+        let unrecorded_note = access_accounting
+            .as_ref()
+            .and_then(crate::access::unrecorded_reason);
         let mut honesty =
             crate::honesty::HonestySummary::from_traversal_stop(&walk.stop, max_depth, max_nodes);
         if let Some(gap) = coverage_gap {
@@ -2260,6 +2498,9 @@ impl<'a> StoreQueryEngine<'a> {
             if let Some(caveat) = call_blind.honesty_caveat() {
                 honesty.push(caveat);
             }
+        }
+        if let Some(note) = unrecorded_note {
+            honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, note);
         }
         let incomplete = honesty.legacy_walk_incomplete();
         // Refused rather than qualified only when nothing was measured: every
@@ -2278,6 +2519,10 @@ impl<'a> StoreQueryEngine<'a> {
         });
         let mut response = budget_take(traversed, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
+        if let Some(accounting) = access_accounting.as_mut() {
+            accounting.truncated = response.truncated || walk_stop_reason.is_some();
+        }
+        response.access_accounting = access_accounting;
         // Two independent qualifications, composed rather than ranked.
         //
         // The budgeter counts what it received. When the walk itself stopped
@@ -2580,6 +2825,7 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth: 1,
                 },
                 None,
+                None,
             )?;
             definition.callers = callers;
             if let Some(gap) = callers_deferred {
@@ -2594,6 +2840,7 @@ impl<'a> StoreQueryEngine<'a> {
                     min_confidence,
                     max_depth: 1,
                 },
+                None,
                 None,
             )?;
             definition.callees = callees;
@@ -2836,9 +3083,11 @@ impl<'a> StoreQueryEngine<'a> {
         let depth_cap = max_depth.min(MAX_TRAVERSAL_DEPTH);
         let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
         let mut unmatched: Vec<String> = Vec::new();
+        let repo_root = self.latest_repo_root()?;
         for target in targets {
+            let normalized = crate::path_norm::normalize_query_target(target, repo_root.as_deref());
             let matched =
-                indexed_traversal_starts(index, target.trim(), true, min_confidence, &self.cancel)?;
+                indexed_traversal_starts(index, &normalized, true, min_confidence, &self.cancel)?;
             if matched.is_empty() {
                 unmatched.push(target.clone());
                 continue;
@@ -2995,7 +3244,46 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         token_budget: u32,
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        self.dead_symbols_filtered(token_budget, None, 0.0)
+    }
+
+    /// [`Self::dead_symbols`] with optional `paths`, `languages`, `kinds`, and
+    /// `min_confidence` filters applied in SQL (and `paths`/`languages` applied
+    /// to `unreachable_files` and `unwired_candidates`).
+    pub fn dead_symbols_filtered(
+        &self,
+        token_budget: u32,
+        filter: Option<&crate::scope::NameQueryFilter>,
+        min_confidence: f32,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
+            devmap_store::checked_min_confidence(min_confidence)?;
+            let dead_filter = match filter {
+                Some(f) => {
+                    let repo_root = self
+                        .stacked
+                        .map(|s| s.worktree_root().to_string_lossy().into_owned())
+                        .or_else(|| self.store.latest_repo_root().ok().flatten());
+                    let mut paths = Vec::with_capacity(f.paths().len());
+                    for raw in f.paths() {
+                        let rel = crate::scope::relative_to_root(raw, repo_root.as_deref())?;
+                        if !paths.contains(&rel) {
+                            paths.push(rel);
+                        }
+                    }
+                    Some(devmap_store::DeadFilter {
+                        paths,
+                        languages: f.languages().to_vec(),
+                        kinds: f.kinds().to_vec(),
+                        min_confidence,
+                    })
+                }
+                None if min_confidence > 0.0 => Some(devmap_store::DeadFilter {
+                    min_confidence,
+                    ..devmap_store::DeadFilter::default()
+                }),
+                None => None,
+            };
             // One snapshot. This resolved the generation three times — an existence
             // check, the analysis, then the rows — so the coverage disclosure could
             // describe a different generation than the findings it was attached to.
@@ -3012,9 +3300,9 @@ impl<'a> StoreQueryEngine<'a> {
             let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
             self.cancel.check()?;
             let page = if let Some(stacked) = self.stacked {
-                stacked.dead_page(limit, &self.cancel)?
+                stacked.dead_page_filtered(limit, dead_filter.as_ref(), &self.cancel)?
             } else {
-                self.store.dead_page(limit)?
+                self.store.dead_page_filtered(limit, dead_filter.as_ref())?
             };
             let Some(page) = page else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -3035,12 +3323,6 @@ impl<'a> StoreQueryEngine<'a> {
             response.hidden = response.total.saturating_sub(response.shown);
             response.truncated = response.hidden > 0;
             response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
-            // A lane's list is the base's with the delta's resurrections
-            // removed; what the delta killed is not in it, so say so.
-            if let Some(reason) = self.stacked.and_then(|s| s.dead_lower_bound_reason()) {
-                response.walk_incomplete =
-                    devmap_analyze::combine_reasons(response.walk_incomplete.take(), Some(reason));
-            }
             self.note_failed_parses(&mut response)?;
             // The other half of the answer, and until now the half nothing could
             // see. A one-hop inbound-edge join structurally cannot report a
@@ -3049,11 +3331,7 @@ impl<'a> StoreQueryEngine<'a> {
             // entire class of finding. `DeadClusterScan::clusters` is capped at
             // `DEAD_CLUSTER_CAP` by the producer, so this needs no budget of its
             // own; what the cap dropped travels beside it.
-            let dropped = self.stacked.and_then(|s| s.dead_clusters_dropped_reason());
-            if let Some(reason) = dropped {
-                // The base's scan describes the base, not this lane.
-                response.dead_clusters_incomplete = Some(reason);
-            } else if let Some(scan) = page.dead_clusters {
+            if let Some(scan) = page.dead_clusters {
                 if scan.refused_oversized_graph {
                     // The one outcome an `Option<Vec<_>>` cannot hold. Leaving the
                     // empty list here would say the walk ran and found nothing.
@@ -3065,7 +3343,25 @@ impl<'a> StoreQueryEngine<'a> {
                 } else {
                     response.dead_clusters_truncated = scan.truncated_clusters;
                     response.dead_clusters = Some(scan.clusters);
+                    response.unreachable_files = Some(scan.unreachable_files);
                 }
+            } else {
+                response.dead_clusters_incomplete = Some(
+                    "component scan was not recorded for this generation; run `devmap build` to compute it"
+                        .to_string(),
+                );
+            }
+            let unwired_dropped = self.stacked.and_then(|s| s.unwired_dropped_reason());
+            if let Some(reason) = unwired_dropped {
+                response.unwired_incomplete = Some(reason);
+            } else if let Some(scan) = page.unwired {
+                response.unwired_excluded = Some(scan.excluded());
+                response.unwired_candidates = Some(scan.paths);
+            } else {
+                response.unwired_incomplete = Some(
+                    "unwired scan was not recorded for this generation; run `devmap build` to compute it"
+                        .to_string(),
+                );
             }
             Ok(response)
         })
@@ -3139,6 +3435,26 @@ impl<'a> StoreQueryEngine<'a> {
     /// default budget showed 48 of 396 groups, and the two copies of a
     /// `step.rs` an auditor asked about were in none of them, with no way to
     /// ask for that file's groups short of paging through all of them.
+    pub fn architecture(
+        &self,
+        query: &crate::architecture::ArchitectureQuery,
+    ) -> anyhow::Result<crate::architecture::ArchitectureReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let arch = if let Some(stacked) = self.stacked {
+                stacked.latest_architecture()?
+            } else {
+                self.store.latest_architecture()?
+            };
+            let Some(arch) = arch else {
+                return Ok(crate::architecture::ArchitectureReport::unavailable(
+                    "no persisted generation is available",
+                ));
+            };
+            Ok(crate::architecture::build_architecture_report(arch, query))
+        })
+    }
+
     pub fn clones(
         &self,
         token_budget: u32,
@@ -3146,7 +3462,37 @@ impl<'a> StoreQueryEngine<'a> {
         min_nodes: u32,
         under: Option<&str>,
     ) -> anyhow::Result<CloneReport> {
+        self.clones_with_options(
+            token_budget,
+            &CloneQueryOptions {
+                kind,
+                min_nodes,
+                under,
+                ..CloneQueryOptions::default()
+            },
+        )
+    }
+
+    /// Query duplicate and near-duplicate code groups with test-file filtering,
+    /// cross-file filtering, Type-3 similarity floor, and symbol/block
+    /// granularity controls.
+    pub fn clones_with_options(
+        &self,
+        token_budget: u32,
+        options: &CloneQueryOptions<'_>,
+    ) -> anyhow::Result<CloneReport> {
         self.exit(|| {
+            if !options.min_similarity.is_finite()
+                || options.min_similarity <= 0.0
+                || options.min_similarity > 1.0
+            {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: format!(
+                        "clone min_similarity must be a finite number in (0.0, 1.0], got {}",
+                        options.min_similarity
+                    ),
+                }));
+            }
             if self.store.latest_generation_id()?.is_none() {
                 return Ok(CloneReport {
                     groups: unavailable_response(ResolutionAvailability::Unavailable {
@@ -3159,13 +3505,30 @@ impl<'a> StoreQueryEngine<'a> {
             // Both the candidate read and the grouping cover every signed symbol of
             // the generation before the budget cuts anything.
             self.cancel.check()?;
-            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
+            let (mut candidates, unsigned) = if let Some(stacked) = self.stacked {
                 stacked.latest_clone_candidates()?
             } else {
                 self.store.latest_clone_candidates()?
             };
+            if matches!(
+                options.granularity,
+                devmap_analyze::CloneGranularity::Blocks | devmap_analyze::CloneGranularity::All
+            ) {
+                self.cancel.check()?;
+                let blocks = if let Some(stacked) = self.stacked {
+                    stacked.latest_clone_block_candidates()?
+                } else {
+                    self.store.latest_clone_block_candidates()?
+                };
+                candidates.extend(blocks);
+            }
+            if !options.include_tests {
+                candidates.retain(|candidate| {
+                    !devmap_extract::languages::is_test_path(&candidate.file_path)
+                });
+            }
             self.cancel.check()?;
-            let under = match under {
+            let under = match options.under {
                 None => None,
                 Some(raw) => {
                     let root = self.latest_repo_root()?;
@@ -3194,30 +3557,609 @@ impl<'a> StoreQueryEngine<'a> {
                     Some(scope)
                 }
             };
-            let summary = group_clones(&candidates, unsigned);
-            let touched = under
-                .as_deref()
-                .map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
+            let include_near =
+                options.kind.is_none() || options.kind == Some(devmap_analyze::CloneKind::Near);
+            let summary = devmap_analyze::group_clones_with_options(
+                &candidates,
+                unsigned,
+                devmap_analyze::CloneGroupOptions {
+                    min_similarity: options.min_similarity,
+                    include_near,
+                    cross_file_only: options.cross_file_only,
+                    under: under.as_deref(),
+                },
+            );
             let matching: Vec<_> = summary
                 .groups
                 .into_iter()
-                .filter(|group| kind.is_none_or(|wanted| group.kind == wanted))
-                .filter(|group| group.min_nodes >= min_nodes)
-                .filter(|group| {
-                    touched
-                        .as_ref()
-                        .is_none_or(|(exact, structural)| match group.kind {
-                            devmap_analyze::CloneKind::Exact => exact.contains(&group.signature),
-                            devmap_analyze::CloneKind::Structural => {
-                                structural.contains(&group.signature)
-                            }
-                        })
+                .filter(|group| options.kind.is_none_or(|wanted| group.kind == wanted))
+                .filter(|group| group.min_nodes >= options.min_nodes)
+                .filter(|group| match options.granularity {
+                    devmap_analyze::CloneGranularity::Symbols => !group.is_block,
+                    devmap_analyze::CloneGranularity::Blocks => group.is_block,
+                    devmap_analyze::CloneGranularity::All => true,
                 })
                 .collect();
             Ok(CloneReport {
                 groups: budget_take(matching, token_budget, clone_group_tokens),
                 signed_symbols: summary.signed_symbols,
                 unsigned_symbols: summary.unsigned_symbols,
+            })
+        })
+    }
+
+    /// Store-backed bloat diagnostics: oversized symbols and god files.
+    ///
+    /// Reads symbol spans, `body_nodes`, kinds, and export flags directly from
+    /// `payload_nodes` (schema v30) and reports explicit measurement
+    /// denominators so unmeasured files never read as clean.
+    pub fn bloat(
+        &self,
+        token_budget: u32,
+        min_nodes: Option<u32>,
+        min_bytes: Option<usize>,
+        under: Option<&str>,
+    ) -> anyhow::Result<BloatReport> {
+        self.exit(|| {
+            if min_nodes == Some(0) {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "min_nodes must be at least 1".to_string(),
+                }));
+            }
+            if min_bytes == Some(0) {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "min_bytes must be at least 1".to_string(),
+                }));
+            }
+            if self.store.latest_generation_id()?.is_none() {
+                let reason = "no persisted generation is available";
+                return Ok(BloatReport {
+                    oversized_symbols: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    god_files: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    total_symbols: 0,
+                    measured_symbols: 0,
+                    unmeasured_symbols: 0,
+                    total_files: 0,
+                    unmeasured_files: 0,
+                });
+            }
+            self.cancel.check()?;
+            let (mut records, unrecognized) = if let Some(stacked) = self.stacked {
+                stacked.latest_symbol_sizes()?
+            } else {
+                self.store.latest_symbol_sizes()?
+            };
+            self.cancel.check()?;
+            let scoped_unrecognized = match under {
+                None => unrecognized,
+                Some(raw) => {
+                    let root = self.latest_repo_root()?;
+                    let scope = clone_path_scope(raw, root.as_deref())
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+                    let indexed = records
+                        .iter()
+                        .any(|rec| devmap_analyze::path_is_under(&rec.file_path, &scope))
+                        || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
+                            files
+                                .iter()
+                                .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
+                        });
+                    if !indexed {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "bloat path {raw:?}: no indexed file is under {scope:?}, so a \
+                                 report narrowed to it would be empty for want of a file, not for \
+                                 want of bloat; name a repository-relative file or directory the \
+                                 index holds"
+                            ),
+                        }));
+                    }
+                    records.retain(|rec| devmap_analyze::path_is_under(&rec.file_path, &scope));
+                    0
+                }
+            };
+
+            let mut thresholds = devmap_analyze::BloatThresholds::default();
+            if let Some(nodes) = min_nodes {
+                thresholds.min_body_nodes = nodes;
+            }
+            if let Some(bytes) = min_bytes {
+                thresholds.min_symbol_bytes = bytes;
+            }
+            let summary = devmap_analyze::analyze_bloat(&records, scoped_unrecognized, &thresholds);
+
+            let (symbol_budget, file_budget) = if summary.god_files.is_empty() {
+                (token_budget, 1)
+            } else if summary.oversized_symbols.is_empty() {
+                (1, token_budget)
+            } else {
+                let sym = ((u64::from(token_budget) * 60) / 100).max(1) as u32;
+                let file = token_budget.saturating_sub(sym).max(1);
+                (sym, file)
+            };
+
+            Ok(BloatReport {
+                oversized_symbols: budget_take(
+                    summary.oversized_symbols,
+                    symbol_budget,
+                    oversized_symbol_tokens,
+                ),
+                god_files: budget_take(summary.god_files, file_budget, god_file_tokens),
+                total_symbols: summary.total_symbols,
+                measured_symbols: summary.measured_symbols,
+                unmeasured_symbols: summary.unmeasured_symbols,
+                total_files: summary.total_files,
+                unmeasured_files: summary.unmeasured_files,
+            })
+        })
+    }
+
+    /// Interactive graph intelligence: deduplicated god nodes with symbol size
+    /// context, confidence-filtered import cycles excluding package barrels,
+    /// and churn × coupling hotspots incorporating call fan-in and file size.
+    ///
+    /// Reuses [`devmap_analyze::graph_intel_with_options`] — the exact same
+    /// scoring engine used by `code_graph.json` — so interactive rankings and
+    /// static exports agree for the same generation.
+    pub fn graph_intel(
+        &self,
+        token_budget: u32,
+        kind: Option<GraphIntelKind>,
+        under: Option<&str>,
+    ) -> anyhow::Result<GraphIntelReport> {
+        self.exit(|| {
+            let Some((_, repo_root, files)) = self.latest_scope_inputs()? else {
+                let reason = "no persisted generation is available";
+                return Ok(GraphIntelReport {
+                    god_nodes: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    circular_imports: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    hotspots: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    hotspots_computed: false,
+                    hotspots_unavailable_reason: reason.to_string(),
+                    hotspots_churn_truncated: false,
+                });
+            };
+            self.cancel.check()?;
+
+            let known_files: std::collections::BTreeSet<&str> =
+                files.iter().map(|(path, _)| path.as_str()).collect();
+            let scope = match under {
+                None => None,
+                Some(raw) => {
+                    let scope = clone_path_scope(raw, repo_root.as_deref())
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+                    let indexed = known_files
+                        .iter()
+                        .any(|path| devmap_analyze::path_is_under(path, &scope));
+                    if !indexed {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "intel path {raw:?}: no indexed file is under {scope:?}, so a \
+                                 report narrowed to it would be empty for want of a file, not for \
+                                 want of findings; name a repository-relative file or directory \
+                                 the index holds"
+                            ),
+                        }));
+                    }
+                    Some(scope)
+                }
+            };
+
+            let mut edges = Vec::new();
+            if let Some((_, index)) = self.generation_edges_with_id()? {
+                for id in 0..index.len() as u32 {
+                    if id & 4095 == 0 {
+                        self.cancel.check()?;
+                    }
+                    // Matches `METRIC_FLOOR_MILLIS` (400) in `devmap_analyze::graph_intel`.
+                    if !index.admits(id, 0.4) {
+                        continue;
+                    }
+                    edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
+                }
+            }
+            self.cancel.check()?;
+
+            let (symbol_sizes, _) = if let Some(stacked) = self.stacked {
+                stacked.latest_symbol_sizes()?
+            } else {
+                self.store.latest_symbol_sizes()?
+            };
+            self.cancel.check()?;
+
+            let churn = match kind {
+                Some(GraphIntelKind::GodNodes) => devmap_analyze::FileChurn::unavailable(
+                    "not requested (filtered to god_nodes)",
+                ),
+                Some(GraphIntelKind::CircularImports) => devmap_analyze::FileChurn::unavailable(
+                    "not requested (filtered to circular_imports)",
+                ),
+                None | Some(GraphIntelKind::Hotspots) => match repo_root.as_deref() {
+                    Some(root) => crate::inventory::churn(std::path::Path::new(root)),
+                    None => devmap_analyze::FileChurn::unavailable(
+                        "no repository root was recorded for this generation, so no history was read",
+                    ),
+                },
+            };
+
+            let intel = devmap_analyze::graph_intel_with_options(
+                &edges,
+                &churn,
+                &known_files,
+                &symbol_sizes,
+                devmap_analyze::GraphIntelCaps::UNCAPPED,
+            );
+
+            let want_gods = matches!(kind, None | Some(GraphIntelKind::GodNodes));
+            let want_cycles = matches!(kind, None | Some(GraphIntelKind::CircularImports));
+            let want_hotspots = matches!(kind, None | Some(GraphIntelKind::Hotspots));
+
+            let god_nodes: Vec<_> = if want_gods {
+                intel
+                    .god_nodes
+                    .into_iter()
+                    .filter(|node| {
+                        scope
+                            .as_deref()
+                            .is_none_or(|s| devmap_analyze::path_is_under(&node.path, s))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let circular_imports: Vec<_> = if want_cycles {
+                intel
+                    .circular_imports
+                    .into_iter()
+                    .filter(|cycle| {
+                        scope.as_deref().is_none_or(|s| {
+                            cycle
+                                .nodes
+                                .iter()
+                                .any(|path| devmap_analyze::path_is_under(path, s))
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hotspots: Vec<_> = if want_hotspots {
+                intel
+                    .hotspots
+                    .into_iter()
+                    .filter(|h| {
+                        scope
+                            .as_deref()
+                            .is_none_or(|s| devmap_analyze::path_is_under(&h.path, s))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let (god_budget, cycle_budget, hotspot_budget) = match kind {
+                Some(GraphIntelKind::GodNodes) => (token_budget, 1, 1),
+                Some(GraphIntelKind::CircularImports) => (1, token_budget, 1),
+                Some(GraphIntelKind::Hotspots) => (1, 1, token_budget),
+                None => {
+                    let active = usize::from(!god_nodes.is_empty())
+                        + usize::from(!circular_imports.is_empty())
+                        + usize::from(!hotspots.is_empty());
+                    if active <= 1 {
+                        (token_budget, token_budget, token_budget)
+                    } else {
+                        let share = (token_budget / active as u32).max(1);
+                        let remainder = token_budget.saturating_sub(share * active as u32);
+                        let g = if god_nodes.is_empty() {
+                            1
+                        } else {
+                            share.saturating_add(remainder)
+                        };
+                        let c = if circular_imports.is_empty() { 1 } else { share };
+                        let h = if hotspots.is_empty() { 1 } else { share };
+                        (g, c, h)
+                    }
+                }
+            };
+
+            Ok(GraphIntelReport {
+                god_nodes: budget_take(god_nodes, god_budget, god_node_tokens),
+                circular_imports: budget_take(circular_imports, cycle_budget, import_cycle_tokens),
+                hotspots: budget_take(hotspots, hotspot_budget, hotspot_tokens),
+                hotspots_computed: intel.hotspots_computed,
+                hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
+                hotspots_churn_truncated: intel.hotspots_churn_truncated,
+            })
+        })
+    }
+
+    /// Unified, diff-scoped structural diagnostics over a single index
+    /// generation.
+    ///
+    /// Combines dead symbols (with abandoned cycles and exclusion metadata),
+    /// unwired candidates, duplicate bodies (`clones`), and graph intelligence
+    /// (`god_nodes`, `hotspots`, `circular_imports`) in one versioned envelope.
+    /// When `paths` is non-empty, findings are scoped to those repository-
+    /// relative files or directory prefixes while preserving all cluster,
+    /// exclusion, truncation, and incomplete-walk metadata.
+    pub fn diagnostics(
+        &self,
+        token_budget: u32,
+        paths: &[String],
+        include_churn: bool,
+    ) -> anyhow::Result<DiagnosticsReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                stacked.delta_source_freshness()
+            } else {
+                SourceFreshness::from_store(self.store.query_source_freshness())
+            };
+            let Some(gen_before) = self.store.latest_generation_id()? else {
+                let reason = "no persisted generation is available".to_string();
+                return Ok(DiagnosticsReport {
+                    schema_version: DIAGNOSTICS_SCHEMA_VERSION,
+                    generation_id: None,
+                    source_freshness: freshness,
+                    resolution: ResolutionAvailability::Unavailable {
+                        reason: reason.clone(),
+                    },
+                    scoped_paths: Vec::new(),
+                    dead: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.clone(),
+                    }),
+                    unwired: UnwiredReport {
+                        incomplete_reason: Some(reason.clone()),
+                        ..UnwiredReport::default()
+                    },
+                    clones: CloneReport {
+                        groups: unavailable_response(ResolutionAvailability::Unavailable {
+                            reason: reason.clone(),
+                        }),
+                        signed_symbols: 0,
+                        unsigned_symbols: 0,
+                    },
+                    graph_intel: DiagnosticsGraphIntel {
+                        hotspots_computed: false,
+                        hotspots_unavailable_reason: reason.clone(),
+                        incomplete_reason: Some(reason),
+                        ..DiagnosticsGraphIntel::default()
+                    },
+                });
+            };
+
+            let repo_root = self.latest_repo_root()?;
+            let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
+            let in_scope = |file_path: &str| -> bool {
+                scoped_paths.is_empty()
+                    || scoped_paths
+                        .iter()
+                        .any(|scope| devmap_analyze::path_is_under(file_path, scope))
+            };
+
+            // Split token budget across dead symbols and clones so neither
+            // starves the other.
+            let dead_budget = (token_budget / 2).max(DEAD_SYMBOL_TOKENS);
+            let clone_budget = token_budget.saturating_sub(dead_budget).max(128);
+
+            // 1. Dead symbols + abandoned clusters + excluded population.
+            // When scoped, read a generous page before filtering so legacy
+            // dead symbols outside the diff do not starve changed files.
+            let dead_limit = if scoped_paths.is_empty() {
+                (dead_budget / DEAD_SYMBOL_TOKENS) as usize + 1
+            } else {
+                ((dead_budget / DEAD_SYMBOL_TOKENS) as usize)
+                    .saturating_mul(16)
+                    .clamp(512, 8192)
+            };
+            self.cancel.check()?;
+            let dead_page = if let Some(stacked) = self.stacked {
+                stacked.dead_page(dead_limit, &self.cancel)?
+            } else {
+                self.store.dead_page(dead_limit)?
+            };
+            let mut dead = match dead_page {
+                None => unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: "no persisted generation is available".to_string(),
+                }),
+                Some(page) => {
+                    let page_truncated_before_scope =
+                        !scoped_paths.is_empty() && page.total_non_exempt > page.rows.len();
+                    let mut rows: Vec<_> = page
+                        .rows
+                        .into_iter()
+                        .filter(|row| in_scope(&row.file_path))
+                        .collect();
+                    self.locate_dead_evidence(&mut rows)?;
+                    let mut response = budget_take(rows, dead_budget, |_| DEAD_SYMBOL_TOKENS);
+                    response.source_freshness = freshness.clone();
+                    response.excluded = Some(page.excluded);
+                    if scoped_paths.is_empty() {
+                        response.total = u32::try_from(page.total_non_exempt)
+                            .unwrap_or(u32::MAX)
+                            .max(response.shown);
+                        response.hidden = response.total.saturating_sub(response.shown);
+                        response.truncated = response.hidden > 0;
+                    }
+                    response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
+                    if page_truncated_before_scope {
+                        response.walk_incomplete = devmap_analyze::combine_reasons(
+                            response.walk_incomplete.take(),
+                            Some(format!(
+                                "dead symbol scan capped at {} of {} generation rows before path scoping",
+                                dead_limit, page.total_non_exempt
+                            )),
+                        );
+                    }
+                    self.note_failed_parses(&mut response)?;
+                    if let Some(scan) = page.dead_clusters {
+                        if scan.refused_oversized_graph {
+                            response.dead_clusters_incomplete = Some(format!(
+                                "the call graph exceeded {} distinct symbols, so no \
+                                 component scan ran for this generation",
+                                devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
+                            ));
+                        } else {
+                            response.dead_clusters_truncated = scan.truncated_clusters;
+                            let clusters: Vec<_> = scan
+                                .clusters
+                                .into_iter()
+                                .filter(|cluster| {
+                                    scoped_paths.is_empty()
+                                        || cluster.members.iter().any(|member| {
+                                            let file = member.split("::").next().unwrap_or(member);
+                                            in_scope(file)
+                                        })
+                                })
+                                .collect();
+                            response.dead_clusters = Some(clusters);
+                        }
+                    }
+                    response
+                }
+            };
+
+            // 2. Clones (scoped to groups touching any scoped path, keeping
+            // every member of matching groups so the duplicate location is visible).
+            self.cancel.check()?;
+            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
+                stacked.latest_clone_candidates()?
+            } else {
+                self.store.latest_clone_candidates()?
+            };
+            self.cancel.check()?;
+            let summary = devmap_analyze::group_clones(&candidates, unsigned);
+            let matching_clones: Vec<_> = summary
+                .groups
+                .into_iter()
+                .filter(|group| {
+                    scoped_paths.is_empty()
+                        || group.members.iter().any(|member| in_scope(&member.file_path))
+                })
+                .collect();
+            let mut clone_groups = budget_take(matching_clones, clone_budget, clone_group_tokens);
+            clone_groups.source_freshness = freshness.clone();
+            let clones = CloneReport {
+                groups: clone_groups,
+                signed_symbols: summary.signed_symbols,
+                unsigned_symbols: summary.unsigned_symbols,
+            };
+
+            // 3. Extractions + edges for unwired_candidates and graph_intel.
+            self.cancel.check()?;
+            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            self.cancel.check()?;
+            let edges = self
+                .store
+                .latest_edges(0.0)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, edge)| {
+                    self.cancel.check_every(index + 1)?;
+                    resolved_edge_from_stored(edge)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            self.cancel.check()?;
+
+            let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
+            let unwired_total = unwired_scan.paths.len();
+            let unwired_paths: Vec<String> = unwired_scan
+                .paths
+                .into_iter()
+                .filter(|path| in_scope(path))
+                .collect();
+            let mut unwired = UnwiredReport {
+                paths: unwired_paths,
+                total: unwired_total,
+                excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
+                excluded_import_blind: unwired_scan.excluded_import_blind,
+                excluded_not_code: unwired_scan.excluded_not_code,
+                excluded_exempt: unwired_scan.excluded_exempt,
+                incomplete_reason: None,
+            };
+
+            let known_files: std::collections::BTreeSet<&str> = extractions
+                .iter()
+                .map(|ext| ext.file_path.as_str())
+                .collect();
+            let churn = if !include_churn {
+                devmap_analyze::FileChurn::unavailable("churn skipped by caller (--no-churn)")
+            } else {
+                match repo_root.as_deref() {
+                    Some(root) => crate::inventory::churn(Path::new(root)),
+                    None => devmap_analyze::FileChurn::unavailable(
+                        "no repo root recorded for this generation",
+                    ),
+                }
+            };
+            let intel = devmap_analyze::graph_intel(&edges, &churn, &known_files);
+            let god_nodes_truncated = intel.god_nodes_truncated();
+            let circular_imports_truncated = intel.circular_imports_truncated();
+            let hotspots_truncated = intel.hotspots_truncated();
+            let mut graph_intel = DiagnosticsGraphIntel {
+                god_nodes: intel
+                    .god_nodes
+                    .into_iter()
+                    .filter(|node| in_scope(&node.path))
+                    .collect(),
+                god_nodes_total: intel.god_nodes_total,
+                god_nodes_truncated,
+                circular_imports: intel
+                    .circular_imports
+                    .into_iter()
+                    .filter(|cycle| {
+                        scoped_paths.is_empty() || cycle.nodes.iter().any(|node| in_scope(node))
+                    })
+                    .collect(),
+                circular_imports_total: intel.circular_imports_total,
+                circular_imports_truncated,
+                hotspots: intel
+                    .hotspots
+                    .into_iter()
+                    .filter(|spot| in_scope(&spot.path))
+                    .collect(),
+                hotspots_total: intel.hotspots_total,
+                hotspots_truncated,
+                hotspots_computed: intel.hotspots_computed,
+                hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
+                hotspots_churn_truncated: intel.hotspots_churn_truncated,
+                incomplete_reason: None,
+            };
+
+            // Verify single-generation consistency: if the store advanced while
+            // we were reading, mark the sections incomplete rather than
+            // presenting a torn snapshot as clean.
+            let gen_after = self.store.latest_generation_id()?;
+            if gen_after != Some(gen_before) {
+                let torn = format!(
+                    "index generation changed during diagnostics read (started at {gen_before}, ended at {gen_after:?})"
+                );
+                dead.walk_incomplete =
+                    devmap_analyze::combine_reasons(dead.walk_incomplete.take(), Some(torn.clone()));
+                unwired.incomplete_reason = Some(torn.clone());
+                graph_intel.incomplete_reason = Some(torn);
+            }
+
+            Ok(DiagnosticsReport {
+                schema_version: DIAGNOSTICS_SCHEMA_VERSION,
+                generation_id: Some(gen_before),
+                source_freshness: freshness,
+                resolution: ResolutionAvailability::Available,
+                scoped_paths,
+                dead,
+                unwired,
+                clones,
+                graph_intel,
             })
         })
     }
@@ -3345,6 +4287,7 @@ impl<'a> StoreQueryEngine<'a> {
                         _ => (None, Some("not extracted".to_string())),
                     };
                     SkeletonSymbol {
+                        file_path: path.clone(),
                         qualified_name: sym.qualified_name.clone(),
                         kind: sym.kind.as_str().to_string(),
                         start_line,
@@ -3708,6 +4651,15 @@ impl<'a> StoreQueryEngine<'a> {
                 limits: crate::doc_drift::Limits::default(),
             },
         )
+    }
+
+    /// Subsystem-level cycle detection, declarative boundary rule checking, and
+    /// optional generation-over-generation structural diffing.
+    pub fn arch_check(
+        &self,
+        opts: &crate::arch_check::ArchCheckOptions,
+    ) -> anyhow::Result<crate::arch_check::ArchCheckReport> {
+        crate::arch_check::arch_check_report(self.store, opts)
     }
 
     fn search_semantic_over(
@@ -4121,6 +5073,9 @@ impl<'a> StoreQueryEngine<'a> {
             names_only: false,
             need_bm25_stats: false,
         };
+        // Check cancellation before querying `ask_fts` so a caller that has
+        // already gone does not pay for the store's FTS5 read.
+        self.cancel.check()?;
         let page_opt = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
             stacked.ask_fts_candidates(&query_terms, &probe_terms, candidate_limit, opts)?
         } else {
@@ -4558,7 +5513,14 @@ impl<'a> StoreQueryEngine<'a> {
             if new_source.len() as u64 > devmap_extract::MAX_SOURCE_BYTES {
                 anyhow::bail!("preview source exceeds the 1 MiB source ceiling");
             }
-            let candidate = devmap_extract::extract_file(path, new_source);
+            // Containment and canonical repository-relative normalization run
+            // before extraction and any store/disk reads so `./`, `//`, `\`,
+            // and in-root absolute paths resolve to the exact store key.
+            let source_root = self.latest_repo_root()?;
+            let contained = contained_repo_path(source_root.as_deref(), path)?;
+            let canonical_path = contained.repo_relative.as_str();
+
+            let candidate = devmap_extract::extract_file(canonical_path, new_source);
             let parse_status = parse_status_name(&candidate.parse_outcome).to_string();
 
             let empty_callers = || Response {
@@ -4580,11 +5542,16 @@ impl<'a> StoreQueryEngine<'a> {
                 dead_clusters: None,
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: None,
+                unreachable_files: None,
+                unwired_candidates: None,
+                unwired_excluded: None,
+                unwired_incomplete: None,
                 excluded: None,
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
                 recovery: None,
+                access_accounting: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
@@ -4596,10 +5563,10 @@ impl<'a> StoreQueryEngine<'a> {
                 &candidate.parse_outcome
             {
                 return Ok(PreviewReport {
-                    file_path: path.to_string(),
+                    file_path: canonical_path.to_string(),
                     parse_status,
                     delta_available: false,
-                    file_is_indexed: self.latest_extraction_for_path(path)?.is_some(),
+                    file_is_indexed: self.latest_extraction_for_path(canonical_path)?.is_some(),
                     compared_against: "nothing".to_string(),
                     degraded_reason: Some(format!(
                         "the buffer was not parsed ({reason}); no delta is reported, \
@@ -4621,19 +5588,7 @@ impl<'a> StoreQueryEngine<'a> {
             // candidate change. The store is still consulted, but only for the
             // caller graph, where being a generation behind is a known and stated
             // property rather than a wrong diff.
-            let file_is_indexed = self.latest_extraction_for_path(path)?.is_some();
-            // Resolved against the generation's own root, not the process's working
-            // directory. Indexed paths are repository-relative, and the two callers
-            // of this have different working directories: the CLI runs wherever the
-            // user is, the daemon wherever it was spawned. Reading `path` directly
-            // works for one of them and silently finds nothing for the other —
-            // which reads as "no such file", i.e. every symbol added.
-            //
-            // Containment is enforced *before* the read: `path` arrives from an IPC
-            // caller, and this is the only query that reads a file the caller
-            // names. See `contained_repo_path`.
-            let source_root = self.latest_repo_root()?;
-            contained_repo_path(source_root.as_deref(), path)?;
+            let file_is_indexed = self.latest_extraction_for_path(canonical_path)?.is_some();
             // `.ok()` here used to collapse two different facts into one. "There is
             // no such file" and "the file is there and I could not read it"
             // (non-UTF-8, EACCES, EISDIR) both became `None`, and `None` means
@@ -4648,7 +5603,7 @@ impl<'a> StoreQueryEngine<'a> {
             // by a comparison that never ran.
             let (on_disk, read_failure) = match devmap_extract::safe_fs::read_repo_source(
                 source_root.as_deref().map(Path::new),
-                path,
+                canonical_path,
                 devmap_extract::MAX_SOURCE_BYTES,
             ) {
                 Ok(source) => (Some(source), None),
@@ -4664,7 +5619,7 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let previous = on_disk
                 .as_deref()
-                .map(|source| devmap_extract::extract_file(path, source).symbols)
+                .map(|source| devmap_extract::extract_file(canonical_path, source).symbols)
                 .unwrap_or_default();
 
             let mut old_by_name: BTreeMap<&str, &ExtractedSymbol> = BTreeMap::new();
@@ -4684,6 +5639,7 @@ impl<'a> StoreQueryEngine<'a> {
             for (qualified, now) in &new_by_name {
                 match old_by_name.get(qualified) {
                     None => symbols.push(PreviewSymbol {
+                        file_path: path.to_string(),
                         symbol_name: now.name.clone(),
                         qualified_name: now.qualified_name.clone(),
                         kind: now.kind.as_str().to_string(),
@@ -4732,6 +5688,7 @@ impl<'a> StoreQueryEngine<'a> {
                             },
                         };
                         symbols.push(PreviewSymbol {
+                            file_path: path.to_string(),
                             symbol_name: now.name.clone(),
                             qualified_name: now.qualified_name.clone(),
                             kind: now.kind.as_str().to_string(),
@@ -4752,6 +5709,7 @@ impl<'a> StoreQueryEngine<'a> {
                     continue;
                 }
                 symbols.push(PreviewSymbol {
+                    file_path: path.to_string(),
                     symbol_name: was.name.clone(),
                     qualified_name: was.qualified_name.clone(),
                     kind: was.kind.as_str().to_string(),
@@ -4796,9 +5754,10 @@ impl<'a> StoreQueryEngine<'a> {
             // generation the floored set is a subset of the unfiltered one, so the
             // subtraction cannot underflow at all.
             let page = if let Some(stacked) = self.stacked {
-                stacked.callers_page(&at_risk, path, min_confidence, &self.cancel)?
+                stacked.callers_page(&at_risk, canonical_path, min_confidence, &self.cancel)?
             } else {
-                self.store.callers_page(&at_risk, path, min_confidence)?
+                self.store
+                    .callers_page(&at_risk, canonical_path, min_confidence)?
             };
             let (caller_edges, total_unfiltered) = match page {
                 Some(page) => (page.callers, page.total_unfiltered),
@@ -4855,7 +5814,7 @@ against nothing and no symbol can be reported as removed; this is not a clean de
             };
 
             Ok(PreviewReport {
-                file_path: path.to_string(),
+                file_path: canonical_path.to_string(),
                 parse_status,
                 delta_available,
                 file_is_indexed,
@@ -4911,6 +5870,32 @@ fn parse_status_name(outcome: &ParseOutcome) -> &'static str {
     }
 }
 
+/// Options for [`StoreQueryEngine::clones_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct CloneQueryOptions<'a> {
+    pub kind: Option<devmap_analyze::CloneKind>,
+    pub min_nodes: u32,
+    pub under: Option<&'a str>,
+    pub include_tests: bool,
+    pub cross_file_only: bool,
+    pub min_similarity: f32,
+    pub granularity: devmap_analyze::CloneGranularity,
+}
+
+impl Default for CloneQueryOptions<'_> {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            min_nodes: 0,
+            under: None,
+            include_tests: false,
+            cross_file_only: false,
+            min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+            granularity: devmap_analyze::CloneGranularity::Symbols,
+        }
+    }
+}
+
 /// Parse a clone kind from a caller-supplied string.
 ///
 /// `None` for an unrecognised name rather than a default, so a caller can
@@ -4919,6 +5904,26 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
     match name {
         "exact" => Some(devmap_analyze::CloneKind::Exact),
         "structural" => Some(devmap_analyze::CloneKind::Structural),
+        "near" => Some(devmap_analyze::CloneKind::Near),
+        _ => None,
+    }
+}
+
+/// Parse a clone granularity from a caller-supplied string.
+pub fn parse_clone_granularity(name: &str) -> Option<devmap_analyze::CloneGranularity> {
+    match name {
+        "symbols" => Some(devmap_analyze::CloneGranularity::Symbols),
+        "blocks" => Some(devmap_analyze::CloneGranularity::Blocks),
+        "all" => Some(devmap_analyze::CloneGranularity::All),
+        _ => None,
+    }
+}
+
+pub fn parse_graph_intel_kind(name: &str) -> Option<GraphIntelKind> {
+    match name {
+        "god_nodes" => Some(GraphIntelKind::GodNodes),
+        "circular_imports" => Some(GraphIntelKind::CircularImports),
+        "hotspots" => Some(GraphIntelKind::Hotspots),
         _ => None,
     }
 }
@@ -4934,6 +5939,29 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
 /// and an absolute path, unless `repo_root` is given and it lies under it, in
 /// which case it is the relative path it denotes — the convention
 /// `contained_repo_path` follows for the other path-taking commands.
+/// Normalize a list of repository-relative (or repo-contained absolute) scope
+/// paths for `diagnostics`. Rejects path traversal (`..`) and out-of-repo
+/// absolute paths, deduplicates and sorts the result, and allows paths that are
+/// absent from the index (e.g. deleted or non-code files in a git diff).
+fn normalize_diagnostic_scopes(
+    paths: &[String],
+    repo_root: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let scope = clone_path_scope(trimmed, repo_root)
+            .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+        normalized.push(scope);
+    }
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
+}
+
 pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, String> {
     let whole = || {
         format!(
@@ -4941,58 +5969,32 @@ pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, St
              repository-relative file or directory"
         )
     };
-    // `is_absolute` alone misses a rooted path without a drive on Windows
-    // (`/etc/passwd`, `\\x`) and a drive-relative one (`C:x`): neither is
-    // repository-relative, so each is placed under the root like any
-    // absolute path, and refused when it is not under it.
-    let path = Path::new(raw);
-    let rooted = path.is_absolute()
-        || path.has_root()
-        || matches!(
-            path.components().next(),
-            Some(std::path::Component::Prefix(_))
-        );
-    let relative = if rooted {
+    let normalized = crate::path_norm::normalize_lexical_path(raw);
+    if normalized.is_empty() {
+        return Err(whole());
+    }
+    if crate::path_norm::has_parent_dir(&normalized) {
+        return Err(format!(
+            "clone path {raw:?} has a `..` component; name a repository-relative file or \
+             directory without one"
+        ));
+    }
+    if crate::path_norm::is_rooted_or_absolute(&normalized) {
         let Some(root) = repo_root else {
             return Err(format!(
                 "clone path {raw:?} is absolute, and this index records no repository root to \
                  place it under; name a repository-relative file or directory"
             ));
         };
-        match Path::new(raw).strip_prefix(root) {
-            Ok(rest) if rest.as_os_str().is_empty() => return Err(whole()),
-            Ok(rest) => rest.to_string_lossy().into_owned(),
-            Err(_) => {
-                return Err(format!(
-                    "clone path {raw:?} is absolute and outside the indexed repository ({root})"
-                ))
-            }
-        }
-    } else {
-        raw.to_string()
-    };
-    if Path::new(&relative)
-        .components()
-        .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "clone path {raw:?} has a `..` component; name a repository-relative file or \
-             directory without one"
-        ));
+        return match crate::path_norm::strip_repo_root(&normalized, root) {
+            Some(rest) if rest.is_empty() => Err(whole()),
+            Some(rest) => Ok(rest),
+            None => Err(format!(
+                "clone path {raw:?} is absolute and outside the indexed repository ({root})"
+            )),
+        };
     }
-    // `./a`, `a/./b`, `a//b` and `a/` are spellings of the path the index
-    // stores as `a` and `a/b`.
-    let parts: Vec<String> = Path::new(&relative)
-        .components()
-        .filter_map(|part| match part {
-            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    if parts.is_empty() {
-        return Err(whole());
-    }
-    Ok(parts.join("/"))
+    Ok(normalized)
 }
 
 /// Token cost of one clone group: a header line plus one line per member.
@@ -5007,6 +6009,28 @@ pub fn clone_group_tokens(group: &devmap_analyze::CloneGroup) -> u32 {
     /// One member line: a path, a symbol name, and a span.
     const MEMBER_TOKENS: u32 = 25;
     HEADER_TOKENS + group.members.len() as u32 * MEMBER_TOKENS
+}
+
+pub fn oversized_symbol_tokens(sym: &devmap_analyze::OversizedSymbol) -> u32 {
+    const BASE_TOKENS: u32 = 28;
+    BASE_TOKENS + sym.reasons.len() as u32 * 6
+}
+
+pub fn god_file_tokens(file: &devmap_analyze::GodFile) -> u32 {
+    const BASE_TOKENS: u32 = 30;
+    BASE_TOKENS + file.reasons.len() as u32 * 6
+}
+
+pub fn god_node_tokens(_node: &devmap_analyze::GodNode) -> u32 {
+    24
+}
+
+pub fn import_cycle_tokens(cycle: &devmap_analyze::ImportCycle) -> u32 {
+    10 + cycle.nodes.len() as u32 * 8
+}
+
+pub fn hotspot_tokens(_hotspot: &devmap_analyze::Hotspot) -> u32 {
+    24
 }
 
 fn edge_node_matches(file: &str, symbol: &str, query: &str) -> bool {
@@ -5107,45 +6131,64 @@ impl std::error::Error for InvalidParameter {}
 /// the process's working directory exactly as before, which rule 1 keeps from
 /// climbing out of it.
 #[cfg(feature = "parse")]
+pub(crate) struct ContainedRepoPath {
+    #[allow(dead_code)]
+    pub(crate) disk_path: PathBuf,
+    pub(crate) repo_relative: String,
+}
+
+#[cfg(feature = "parse")]
 pub(crate) fn contained_repo_path(
     repo_root: Option<&str>,
     path: &str,
-) -> Result<PathBuf, PathOutsideRepoRoot> {
+) -> Result<ContainedRepoPath, PathOutsideRepoRoot> {
     let refuse = |reason: &str| PathOutsideRepoRoot {
         requested: path.to_string(),
         reason: reason.to_string(),
     };
-    if path.is_empty() {
+    if path.trim().is_empty() {
         return Err(refuse("is empty"));
     }
-    let raw = Path::new(path);
-    if raw
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
+    let normalized = crate::path_norm::normalize_lexical_path(path);
+    if normalized.is_empty() {
+        return Err(refuse("is empty"));
+    }
+    if crate::path_norm::has_parent_dir(&normalized)
+        || Path::new(path)
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
     {
         return Err(refuse("contains a parent traversal component"));
     }
 
+    let is_abs =
+        crate::path_norm::is_rooted_or_absolute(&normalized) || Path::new(path).is_absolute();
     let Some(root) = repo_root else {
-        if raw.is_absolute() {
+        if is_abs {
             return Err(refuse(
                 "is absolute, and this generation records no repository root to \
                  contain it within",
             ));
         }
-        return Ok(PathBuf::from(path));
+        return Ok(ContainedRepoPath {
+            disk_path: PathBuf::from(&normalized),
+            repo_relative: normalized,
+        });
     };
-    let root = Path::new(root);
+    let root_path = Path::new(root);
 
-    let candidate = if raw.is_absolute() {
-        match raw.strip_prefix(root) {
-            Ok(relative) => root.join(relative),
-            Err(_) => return Err(refuse("is outside the indexed repository root")),
+    let repo_relative = if is_abs {
+        match crate::path_norm::strip_repo_root(&normalized, root) {
+            Some(rel) if !rel.is_empty() => rel,
+            Some(_) => return Err(refuse("names the repository root rather than a file")),
+            None => return Err(refuse("is outside the indexed repository root")),
         }
     } else {
-        root.join(raw)
+        normalized
     };
-    if !candidate.starts_with(root) {
+
+    let candidate = root_path.join(&repo_relative);
+    if !candidate.starts_with(root_path) {
         return Err(refuse("is outside the indexed repository root"));
     }
 
@@ -5154,7 +6197,9 @@ pub(crate) fn contained_repo_path(
     // previewed. Rules 1 and 3 already bound where a non-existent path could
     // point.
     if candidate.exists() {
-        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical_root = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.to_path_buf());
         match candidate.canonicalize() {
             Ok(canonical) if !canonical.starts_with(&canonical_root) => {
                 return Err(refuse("resolves outside the indexed repository root"));
@@ -5163,7 +6208,10 @@ pub(crate) fn contained_repo_path(
             Err(_) => return Err(refuse("could not be resolved for containment checking")),
         }
     }
-    Ok(candidate)
+    Ok(ContainedRepoPath {
+        disk_path: candidate,
+        repo_relative,
+    })
 }
 
 pub fn resolved_edge_from_stored(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
@@ -5223,6 +6271,71 @@ pub fn graph_core_for_store_cancellable(
     ))
 }
 
+/// The stacked lane's graph core — base extractions and edges merged with the
+/// worktree's delta overlay, rooted at [`StackedStore::worktree_root`].
+pub fn graph_core_for_stacked(stacked: &crate::StackedStore) -> anyhow::Result<serde_json::Value> {
+    graph_core_for_stacked_cancellable(stacked, &Cancel::new())
+}
+
+/// [`graph_core_for_stacked`], stopped when `cancel` is tripped.
+///
+/// Strictly read-only: never writes to `delta.sqlite` or the donor base store.
+pub fn graph_core_for_stacked_cancellable(
+    stacked: &crate::StackedStore,
+    cancel: &Cancel,
+) -> anyhow::Result<serde_json::Value> {
+    cancel.check()?;
+    let base = stacked.base_store();
+    base.latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    let base_extractions = latest_extractions_cancellable(base, cancel)?;
+    cancel.check()?;
+    let overlay = stacked.overlay();
+    let mut extractions =
+        Vec::with_capacity(base_extractions.len() + overlay.added_extractions.len());
+    for (index, ext) in base_extractions.into_iter().enumerate() {
+        cancel.check_every(index + 1)?;
+        let path = std::path::Path::new(&ext.file_path);
+        if overlay.is_file_tombstoned(path)
+            || overlay.modified_files.contains_key(path)
+            || overlay.added_extractions.contains_key(&ext.file_path)
+        {
+            continue;
+        }
+        extractions.push(ext);
+    }
+    for (index, (path, ext)) in overlay.added_extractions.iter().enumerate() {
+        cancel.check_every(index + 1)?;
+        if overlay.is_file_tombstoned(std::path::Path::new(path)) {
+            continue;
+        }
+        extractions.push(ext.clone());
+    }
+    cancel.check()?;
+    let analysis = base
+        .latest_analysis()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    cancel.check()?;
+    let edges = match stacked.generation_edges_with_id(cancel)? {
+        Some((_, index)) => (0..index.len() as u32)
+            .enumerate()
+            .map(|(i, id)| {
+                cancel.check_every(i + 1)?;
+                resolved_edge_from_stored(index.stored_edge(id))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    cancel.check()?;
+    let repo_root = stacked.worktree_root().to_string_lossy();
+    Ok(crate::build_graph_core_value(
+        &extractions,
+        &analysis,
+        &edges,
+        Some(repo_root.as_ref()),
+    ))
+}
+
 /// Every extraction of the latest generation, abandoned between rows once
 /// `cancel` is tripped. The decode holds the store's connection, so stopping
 /// between rows is what hands it back to the next query.
@@ -5258,6 +6371,7 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
         resolution: None,
         evidence: Some(evidence),
         details: None,
+        access_mode: None,
     })
 }
 
