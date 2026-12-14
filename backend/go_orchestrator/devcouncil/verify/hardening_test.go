@@ -357,8 +357,8 @@ func TestTrivialTrueCommandCannotDischargeTestCriteriaAndCoarseProofDegrades(t *
 		AllowNoRigor:        true,
 		AllowCoarseFallback: true,
 		ChangedFiles:        []string{"src/a.go"},
-		DiffContent:  "diff --git a/src/a.go b/src/a.go\n",
-		WorkPresent:  true,
+		DiffContent:         "diff --git a/src/a.go b/src/a.go\n",
+		WorkPresent:         true,
 		RunCommand: func(string) verify.CommandOutcome {
 			return verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.01s\n", OutputCaptured: true}
 		},
