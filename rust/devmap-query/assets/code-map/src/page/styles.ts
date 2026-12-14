@@ -191,6 +191,7 @@ ul { padding: 0; list-style: none; }
 .cm-stage { position: relative; flex: 1; min-height: 240px; overflow: hidden; background: var(--cm-canvas); }
 .cm-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 .cm-canvas:active { cursor: grabbing; }
+.cm-canvas-gl { pointer-events: none; }
 .cm-panel { position: absolute; top: 8px; max-height: calc(100% - 72px); overflow: auto; padding: 8px; border-radius: 14px; background: var(--cm-surface); box-shadow: var(--cm-shadow); font-size: 12px; }
 .cm-results { left: 16px; width: min(320px, calc(100% - 32px)); }
 .cm-neighbors { right: 16px; width: 308px; }
