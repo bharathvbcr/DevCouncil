@@ -51,6 +51,23 @@ type PullRequestEvent struct {
 	Installation InstallationRef `json:"installation"`
 }
 
+// MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
+// consumed by the PR Gate GitHub App for GitHub Merge Queues.
+type MergeGroupEvent struct {
+	Action       string          `json:"action"`
+	MergeGroup   MergeGroupBody  `json:"merge_group"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// MergeGroupBody carries the synthetic merge-queue commit SHAs and base ref.
+type MergeGroupBody struct {
+	HeadSHA string `json:"head_sha"`
+	HeadRef string `json:"head_ref,omitempty"`
+	BaseSHA string `json:"base_sha"`
+	BaseRef string `json:"base_ref,omitempty"`
+}
+
 // PullRequestBody carries the PR base and head commits.
 type PullRequestBody struct {
 	Number int          `json:"number"`
@@ -59,10 +76,25 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// GitCommitRef identifies a commit SHA, optional branch ref, and its repository.
 type GitCommitRef struct {
 	SHA  string          `json:"sha"`
+	Ref  string          `json:"ref,omitempty"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// IsCrossRepository reports whether the PR head originates from a fork
+// repository distinct from the base repository.
+func (e PullRequestEvent) IsCrossRepository() bool {
+	if e.PullRequest.Head.Repo == nil {
+		return false
+	}
+	if e.PullRequest.Head.Repo.ID != 0 && e.Repository.ID != 0 {
+		return e.PullRequest.Head.Repo.ID != e.Repository.ID
+	}
+	headFull := strings.TrimSpace(e.PullRequest.Head.Repo.FullName)
+	baseFull := strings.TrimSpace(e.Repository.FullName)
+	return headFull != "" && baseFull != "" && !strings.EqualFold(headFull, baseFull)
 }
 
 // RepositoryBody identifies the target repository and its visibility.
