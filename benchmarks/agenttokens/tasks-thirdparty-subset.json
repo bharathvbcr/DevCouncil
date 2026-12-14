@@ -1,0 +1,224 @@
+{
+  "pins": {
+    "cobra": "27be41434d8149d6d08273b751ec070ad9bf6479",
+    "marked": "3ec2160b4cb0599bc83502e728a3c6dea2ef77a7",
+    "semver": "9e60e4c214ce1d6df47e0db031eb5bf9453789d4",
+    "click": "7e2545f4d99bf0233020e6e1c04d2f4e2f46b259"
+  },
+  "repo_urls": {
+    "cobra": "https://github.com/spf13/cobra.git",
+    "marked": "https://github.com/markedjs/marked.git",
+    "semver": "https://github.com/dtolnay/semver.git",
+    "click": "https://github.com/pallets/click.git"
+  },
+  "tasks": [
+    {
+      "id": "cobra-nav-findsuggestions-twohop",
+      "repo": "cobra",
+      "kind": "nav",
+      "stratum": "callers-twohop",
+      "order": 1,
+      "callers": {
+        "min_recall": 0.85,
+        "min_precision": 0.85,
+        "key": [
+          {
+            "name": "legacyArgs",
+            "path": "args.go"
+          },
+          {
+            "name": "OnlyValidArgs",
+            "path": "args.go"
+          },
+          {
+            "name": "Find",
+            "path": "command.go"
+          }
+        ]
+      },
+      "prompt": "Read-only question about spf13/cobra (Go module at the repository root). Do not modify any file. Method `(*Command).findSuggestions` in `command.go` computes command-name suggestions. List every non-test function or method within two call hops of `findSuggestions`: direct callers (hop 1) and direct callers of those callers (hop 2). Count direct function/method invocations only (do not count passing a function as a callback value such as `MatchAll(..., OnlyValidArgs)`). For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function or method name, without receiver or package. List each caller once."
+    },
+    {
+      "id": "marked-nav-parser-parseinline-ambiguous",
+      "repo": "marked",
+      "kind": "nav",
+      "stratum": "callers-ambiguous",
+      "order": 2,
+      "callers": {
+        "min_recall": 0.85,
+        "min_precision": 0.9,
+        "key": [
+          {
+            "name": "parseInline",
+            "path": "src/Parser.ts"
+          },
+          {
+            "name": "heading",
+            "path": "src/Renderer.ts"
+          },
+          {
+            "name": "paragraph",
+            "path": "src/Renderer.ts"
+          },
+          {
+            "name": "tablecell",
+            "path": "src/Renderer.ts"
+          },
+          {
+            "name": "strong",
+            "path": "src/Renderer.ts"
+          },
+          {
+            "name": "em",
+            "path": "src/Renderer.ts"
+          },
+          {
+            "name": "del",
+            "path": "src/Renderer.ts"
+          },
+          {
+            "name": "link",
+            "path": "src/Renderer.ts"
+          },
+          {
+            "name": "image",
+            "path": "src/Renderer.ts"
+          },
+          {
+            "name": "text",
+            "path": "src/Renderer.ts"
+          },
+          {
+            "name": "strong",
+            "path": "src/TextRenderer.ts"
+          },
+          {
+            "name": "em",
+            "path": "src/TextRenderer.ts"
+          },
+          {
+            "name": "del",
+            "path": "src/TextRenderer.ts"
+          },
+          {
+            "name": "link",
+            "path": "src/TextRenderer.ts"
+          },
+          {
+            "name": "image",
+            "path": "src/TextRenderer.ts"
+          }
+        ]
+      },
+      "prompt": "Read-only question about markedjs/marked (TypeScript under `src/`). Do not modify any file. Both `_Parser` (`src/Parser.ts`) and `Marked` (`src/Instance.ts`) define a `parseInline` method. List every non-test function or method that directly calls `_Parser.prototype.parseInline` (the instance method defined on `_Parser` in `src/Parser.ts`). Do NOT include callers of `Marked.parseInline` (such as `markedInstance.parseInline` in `src/marked.ts`). For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function or method name> <file path>\nUse the bare function or method name without class qualifier. List each caller once."
+    },
+    {
+      "id": "semver-nav-matches-exact-twohop",
+      "repo": "semver",
+      "kind": "nav",
+      "stratum": "callers-twohop",
+      "order": 3,
+      "callers": {
+        "min_recall": 0.85,
+        "min_precision": 0.85,
+        "key": [
+          {
+            "name": "matches_impl",
+            "path": "src/eval.rs"
+          },
+          {
+            "name": "matches_req",
+            "path": "src/eval.rs"
+          },
+          {
+            "name": "matches_comparator",
+            "path": "src/eval.rs"
+          }
+        ]
+      },
+      "prompt": "Read-only question about dtolnay/semver (Rust crate under `src/`). Do not modify any file. Function `matches_exact` in `src/eval.rs` checks exact comparator matches. List every non-test function within two call hops of `matches_exact`: direct callers (hop 1) and direct callers of those callers (hop 2). For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function name> <file path>\nUse the bare function name without module qualifier. List each caller once."
+    },
+    {
+      "id": "click-nav-shell-complete-dispatch",
+      "repo": "click",
+      "kind": "nav",
+      "stratum": "callers-dispatch",
+      "order": 4,
+      "callers": {
+        "min_recall": 0.85,
+        "min_precision": 0.85,
+        "key": [
+          {
+            "name": "shell_complete",
+            "path": "src/click/core.py"
+          },
+          {
+            "name": "get_completions",
+            "path": "src/click/shell_completion.py"
+          }
+        ]
+      },
+      "prompt": "Read-only question about pallets/click (Python package under `src/click/`). Do not modify any file. Click defines both a standalone function `shell_completion.shell_complete(...)` and a polymorphic `shell_complete(self, ctx, incomplete)` method implemented across `Command`, `Group`, `Parameter`, and `ParamType`. List every non-test function or method that calls the polymorphic `.shell_complete(...)` method on an object (including `super().shell_complete(...)`, `self.type.shell_complete(...)`, or `obj.shell_complete(...)`). Do NOT include callers of the standalone `shell_completion.shell_complete(...)` function or `_custom_shell_complete`. For each caller write exactly one line in this form, with the path relative to the repository root:\nCALLER <function or method name> <file path>\nUse the bare function or method name without class qualifier. List each caller once."
+    },
+    {
+      "id": "cobra-edit-completion-os-args",
+      "repo": "cobra",
+      "kind": "edit",
+      "stratum": "edit-go",
+      "order": 5,
+      "fix_commit": "746ef07158728502482cea9f880a6f4b21ef29a9",
+      "hidden_tests": [
+        "completions_test.go"
+      ],
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "^TestCompletionDoesNotMutateOsArgs$",
+        "."
+      ],
+      "prompt": "Bug in spf13/cobra (Go module at the repository root). When `getCompletions` checks for interspersed flags, appending `\"--\"` to `finalArgs` can mutate the caller's backing array (for example `os.Args[1:]` when `TraverseChildren` is enabled and `finalArgs` is a sub-slice with spare capacity). Prevent `getCompletions` from mutating the caller's slice backing array. Keep the change focused on this defect. You may run `go test`; grading uses hidden tests."
+    },
+    {
+      "id": "semver-edit-empty-version-error",
+      "repo": "semver",
+      "kind": "edit",
+      "stratum": "edit-rust",
+      "order": 6,
+      "fix_commit": "d92a4d8ff7d1a90caf9fcac9bf120c360455d8d9",
+      "hidden_tests": [
+        "tests/test_version.rs"
+      ],
+      "test_cmd": [
+        "cargo",
+        "test",
+        "--test",
+        "test_version",
+        "test_parse"
+      ],
+      "prompt": "Bug in dtolnay/semver (Rust crate at the repository root). Parsing an empty string `\"\"` as a `Version` currently reports `\"unexpected end of input while parsing major version number\"` instead of a dedicated empty-string error message `\"empty string, expected a semver version\"`. Add a dedicated empty-input error variant/display and return it when parsing an empty `Version` string. Keep the change focused on this defect. You may run `cargo test`; grading uses hidden tests."
+    },
+    {
+      "id": "click-edit-normalized-option-clash",
+      "repo": "click",
+      "kind": "edit",
+      "stratum": "edit-python",
+      "order": 7,
+      "fix_commit": "7e2545f4d99bf0233020e6e1c04d2f4e2f46b259",
+      "hidden_tests": [
+        "tests/test_options.py"
+      ],
+      "test_cmd": [
+        "pytest",
+        "-q",
+        "-o",
+        "pythonpath=src",
+        "tests/test_options.py",
+        "-k",
+        "test_option_names_collide_after_normalization or test_option_names_of_same_option_normalize_together or test_duplicate_option_name_with_normalization_only_warns"
+      ],
+      "prompt": "Bug in pallets/click (Python package under `src/click/`). When a command configures `token_normalize_func` (for example `str.lower`), two distinct option names such as `-s` and `-S` (either on a flag with secondary name `-s/-S` or on separate options `-v` and `-V`) can normalize to the same token, silently making one option unreachable. Detect when distinct option names collide after normalization and raise a `TypeError` naming both conflicting options (e.g. `'{first}' and '{second}' both normalize to ...`), while still allowing the same option name to normalize cleanly and keeping duplicate non-normalized names as a warning. Keep the change focused on this defect. You may run `pytest -o pythonpath=src`; grading uses hidden tests."
+    }
+  ]
+}

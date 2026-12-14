@@ -1060,11 +1060,11 @@ fn is_unsafe_root(root: &Path) -> bool {
 /// An index nothing queries costs build time and saves nothing: the tool
 /// names are the adoption lever, and the caveat is what keeps an empty answer
 /// from being read as proof of absence.
-const DEVMAP_DIRECTIVE: &str = "Ask DevMap before reading files: \
-     `devmap impact <name> --depth 1 --no-tests` (callers), `devmap search <name>`, \
-     `devmap ask --evidence \"<question>\"` (files, source, tests); MCP: devmap_search, \
-     devmap_impact, devmap_ask_evidence. Check truncated/walk_incomplete before \
-     treating an empty list as \"does not exist\".";
+const DEVMAP_DIRECTIVE: &str = "Ask DevMap before reading files or grepping: \
+     run `devmap impact <name> --depth 1 --no-tests` (callers; `--depth 2` for 2-hop), \
+     `devmap search <name>`, or `devmap ask --evidence \"<question>\"` via Bash first \
+     (MCP: devmap_impact, devmap_search, devmap_ask_evidence). Check truncated/walk_incomplete \
+     before treating an empty list as \"does not exist\".";
 
 /// Longest per-repository clause. Bounds one repository's contribution so a
 /// pathological status payload cannot crowd out the directive or the notes.
@@ -12801,6 +12801,30 @@ mod attack_hook_trust {
         assert!(
             text.contains("Ask DevMap before reading files"),
             "an unrefused root that ran out of time must keep the directive: {text}"
+        );
+    }
+
+    #[test]
+    fn session_start_directive_covers_grepping_bash_first_and_stays_compact() {
+        assert!(
+            DEVMAP_DIRECTIVE.starts_with("Ask DevMap before reading files or grepping:"),
+            "directive must explicitly cover grepping before reading files: {DEVMAP_DIRECTIVE}"
+        );
+        for required in [
+            "devmap impact <name> --depth 1 --no-tests",
+            "--depth 2",
+            "via Bash first",
+            "truncated/walk_incomplete",
+        ] {
+            assert!(
+                DEVMAP_DIRECTIVE.contains(required),
+                "directive omits {required}: {DEVMAP_DIRECTIVE}"
+            );
+        }
+        assert!(
+            DEVMAP_DIRECTIVE.len() < 360,
+            "directive grew too large ({} bytes): {DEVMAP_DIRECTIVE}",
+            DEVMAP_DIRECTIVE.len()
         );
     }
 

@@ -186,7 +186,7 @@ func (c *config) restore(t Task, arm string) (root string, err error) {
 	if err := os.RemoveAll(root); err != nil {
 		return "", err
 	}
-	return root, run("", nil, "cp", "-cR", snap, root)
+	return root, cloneTree(snap, root)
 }
 
 func (c *config) runOne(t Task, rep int, arm, order string) Row {

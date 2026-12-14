@@ -171,11 +171,20 @@ func (c *config) prepareOne(t Task, arm string) error {
 	if err := os.MkdirAll(filepath.Dir(snap), 0o755); err != nil {
 		return err
 	}
-	// cp -c makes APFS clones: sealing and restoring are near-free.
-	if err := run("", nil, "cp", "-cR", root, snap); err != nil {
+	if err := cloneTree(root, snap); err != nil {
 		return err
 	}
 	return os.WriteFile(snap+".stamp", []byte(c.stamp(t, arm)), 0o644)
+}
+
+// cloneTree copies a directory tree, using APFS copy-on-write clones on macOS
+// and standard archive copies on other Unix hosts.
+func cloneTree(src, dst string) error {
+	if err := run("", nil, "cp", "-cR", src, dst); err == nil {
+		return nil
+	}
+	_ = os.RemoveAll(dst)
+	return run("", nil, "cp", "-a", src, dst)
 }
 
 // stampVersion changes whenever prepare's output for an unchanged task spec
@@ -415,8 +424,8 @@ type searchItem struct {
 }
 
 var (
-	hunkCtx = regexp.MustCompile(`^@@[^@]*@@\s*(?:.*?\bfunc\s+(?:\([^)]*\)\s*)?|.*?\bfunction\s+|.*?\bfn\s+|.*?\b)([A-Za-z_][A-Za-z0-9_]*)\s*[(<]`)
-	declRe  = regexp.MustCompile(`^\+\s*(?:func\s+(?:\([^)]*\)\s*)?|(?:export\s+)?(?:async\s+)?function\s+|(?:pub(?:\([a-z]+\))?\s+)?fn\s+)([A-Za-z_][A-Za-z0-9_]*)`)
+	hunkCtx = regexp.MustCompile(`^@@[^@]*@@\s*(?:.*?\bfunc\s+(?:\([^)]*\)\s*)?|.*?\bfunction\s+|.*?\bfn\s+|.*?\bdef\s+|.*?\b)([A-Za-z_][A-Za-z0-9_]*)\s*[(<]`)
+	declRe  = regexp.MustCompile(`^\+\s*(?:func\s+(?:\([^)]*\)\s*)?|(?:export\s+)?(?:async\s+)?function\s+|(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+|(?:async\s+)?def\s+)([A-Za-z_][A-Za-z0-9_]*)`)
 )
 
 // diffIdentifiers returns the names the diff declares on added lines and the
@@ -477,7 +486,16 @@ func distinctiveLines(diff []byte) (added, removed []string) {
 }
 
 func isTestPath(p string) bool {
-	return strings.Contains(p, "_test.go") || strings.Contains(p, ".test.ts") || strings.Contains(p, "/__tests__/") || strings.Contains(p, "/tests/")
+	base := filepath.Base(p)
+	return strings.Contains(p, "_test.go") ||
+		strings.Contains(p, ".test.ts") ||
+		strings.Contains(p, ".spec.ts") ||
+		strings.Contains(p, "_test.rs") ||
+		strings.Contains(p, "/__tests__/") ||
+		strings.HasPrefix(p, "tests/") ||
+		strings.Contains(p, "/tests/") ||
+		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
+		strings.HasSuffix(base, "_test.py")
 }
 
 // saveHidden copies the task's hidden tests out of the pinned commit into a

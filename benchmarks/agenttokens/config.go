@@ -162,13 +162,14 @@ func (c *config) loadTasks() ([]Task, error) {
 		return nil, err
 	}
 	var doc struct {
-		Pins  map[string]string `json:"pins"`
-		Tasks []Task            `json:"tasks"`
+		Pins     map[string]string `json:"pins"`
+		RepoURLs map[string]string `json:"repo_urls,omitempty"`
+		Tasks    []Task            `json:"tasks"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return nil, fmt.Errorf("%s: %w", c.tasksFile, err)
 	}
-	if err := c.checkPins(doc.Pins); err != nil {
+	if err := c.checkPins(doc.Pins, doc.RepoURLs); err != nil {
 		return nil, err
 	}
 	live := doc.Tasks[:0]
@@ -200,12 +201,31 @@ func (c *config) loadTasks() ([]Task, error) {
 
 // checkPins refuses to run when a pristine clone is not at its pinned commit:
 // a task's answer key is only true at the commit it was verified against.
-func (c *config) checkPins(pins map[string]string) error {
+// When a repository is absent from c.devtools and repoURLs names its remote,
+// checkPins fetches the pinned commit from that URL into c.pristine(repo).
+func (c *config) checkPins(pins, repoURLs map[string]string) error {
 	for repo, want := range pins {
 		dir := c.pristine(repo)
 		if _, err := os.Stat(dir); err != nil {
-			if err := run("", nil, "git", "clone", "-q", "--shared", "--no-checkout", filepath.Join(c.devtools, repo), dir); err != nil {
-				return err
+			local := filepath.Join(c.devtools, repo)
+			if _, lerr := os.Stat(local); lerr == nil {
+				if err := run("", nil, "git", "clone", "-q", "--shared", "--no-checkout", local, dir); err != nil {
+					return err
+				}
+			} else if url := repoURLs[repo]; url != "" {
+				if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+					return err
+				}
+				if err := run("", nil, "git", "clone", "-q", "--no-checkout", url, dir); err != nil {
+					return fmt.Errorf("clone %s (%s): %w", repo, url, err)
+				}
+				if err := run(dir, nil, "git", "cat-file", "-e", want+"^{commit}"); err != nil {
+					if ferr := run(dir, nil, "git", "fetch", "-q", "origin", want); ferr != nil {
+						return fmt.Errorf("fetch %s %s: %w", repo, want, ferr)
+					}
+				}
+			} else {
+				return fmt.Errorf("missing local repo %s and no repo_urls entry for %s", local, repo)
 			}
 			if err := run(dir, nil, "git", "checkout", "-q", "--detach", want); err != nil {
 				return err
