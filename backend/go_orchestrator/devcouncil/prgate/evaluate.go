@@ -37,6 +37,8 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case GapTypeSymbolCollision:
+		return "Changed symbol overlaps with an active branch claim in refs/notes/waylode-claims."
 	default:
 		return "Verification finding detected."
 	}
@@ -58,6 +60,8 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case DegradedCollisionCheckIncomplete:
+		return "Cross-branch symbol collision check could not complete; claims in refs/notes/waylode-claims were not fully verified."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -147,6 +151,32 @@ func Evaluate(in EvalInput) Report {
 		}
 	}
 
+	if in.Collisions != nil {
+		for _, c := range in.Collisions.Collisions {
+			redactedPath := redactSecretPath(c.Path)
+			shortHash := strings.TrimPrefix(c.SymbolHash, "sha256:")
+			if len(shortHash) > 12 {
+				shortHash = shortHash[:12]
+			}
+			blocking := mode == "enforce"
+			item := FindingItem{
+				ID:         fmt.Sprintf("%s:%s:%s", GapTypeSymbolCollision, redactedPath, shortHash),
+				GapType:    GapTypeSymbolCollision,
+				Severity:   "high",
+				Blocking:   blocking,
+				HardSafety: false,
+				Path:       redactedPath,
+				Message:    FixedGapMessage(GapTypeSymbolCollision),
+			}
+			findings = append(findings, item)
+			if blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
+	}
+
 	sort.Slice(stubAllowed, func(i, j int) bool {
 		if stubAllowed[i].Path != stubAllowed[j].Path {
 			return stubAllowed[i].Path < stubAllowed[j].Path
@@ -167,6 +197,12 @@ func Evaluate(in EvalInput) Report {
 			Code:    d.Code,
 			Path:    redactSecretPath(d.Path),
 			Message: d.Message,
+		})
+	}
+	if in.Collisions != nil && in.Collisions.Incomplete {
+		degraded = append(degraded, DegradedItem{
+			Code:    DegradedCollisionCheckIncomplete,
+			Message: FixedDegradedMessage(DegradedCollisionCheckIncomplete),
 		})
 	}
 	degraded = sortDegradedItems(degraded)
@@ -197,6 +233,9 @@ func Evaluate(in EvalInput) Report {
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
 	if gatesRun == nil {
 		gatesRun = []string{}
+	}
+	if in.Collisions != nil && in.Collisions.Checked && in.Collisions.NotesRefFound {
+		gatesRun = append(gatesRun, "symbol_collisions")
 	}
 	sort.Strings(gatesRun)
 

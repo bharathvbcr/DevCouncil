@@ -56,6 +56,8 @@ type EvalInput struct {
 	Range        verify.RangeResult
 	Blast        *devmap.Blast
 	BlastErr     error
+	// Collisions holds optional cross-branch symbol collision results from refs/notes/waylode-claims.
+	Collisions *CollisionCheckResult
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }

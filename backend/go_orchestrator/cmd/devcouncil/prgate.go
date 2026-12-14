@@ -35,6 +35,7 @@ func runPRGate(args []string) int {
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
+                     [--check-collisions=true|false]
                      [--coverage PATH] [--timeout 5m]
 
 Exit codes:
@@ -60,6 +61,7 @@ Exit codes:
 		sarifOut        string
 		emitAnnotations bool
 		buildIndex      bool
+		checkCollisions bool
 		coveragePath    string
 		timeout         time.Duration
 	)
@@ -77,6 +79,7 @@ Exit codes:
 	fs.StringVar(&sarifOut, "sarif-out", "", "write SARIF 2.1.0 report to PATH")
 	fs.BoolVar(&emitAnnotations, "annotations", false, "also print GitHub workflow annotations")
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
+	fs.BoolVar(&checkCollisions, "check-collisions", true, "check current PR devmap blast Seeds against refs/notes/waylode-claims on active remote branches")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 
@@ -286,6 +289,12 @@ Exit codes:
 		}
 	}
 
+	var collisions *prgate.CollisionCheckResult
+	if checkCollisions {
+		res := prgate.CheckRemoteClaimCollisions(ctx, git, blast, headSHA, baseFlag)
+		collisions = &res
+	}
+
 	rep := prgate.Evaluate(prgate.EvalInput{
 		Mode:         mode,
 		BaseSHA:      baseFlag,
@@ -294,6 +303,7 @@ Exit codes:
 		Range:        rangeRes,
 		Blast:        blast,
 		BlastErr:     blastErr,
+		Collisions:   collisions,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
