@@ -384,11 +384,21 @@ fn a_schema_20_profile_is_current_and_a_newer_one_is_refused_as_unsupported() {
         assert_eq!(result.unwrap_err().code, "schema_unsupported");
     }
     assert_eq!(version(&path), 21, "a newer profile was rewritten");
+    // Neither the current schema nor the refused one may name a backup; only
+    // the earlier upgrade from 16 left one.
+    let current = dc_store::workbench::WORKBENCH_SCHEMA;
+    let refused_names = [
+        format!("pre-schema-{current}"),
+        format!("pre-schema-{}", current + 1),
+    ];
     let backups = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().contains(".bak"))
-        .filter(|e| e.file_name().to_string_lossy().contains("pre-schema-21"))
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            refused_names.iter().any(|tag| name.contains(tag.as_str()))
+        })
         .count();
     assert_eq!(backups, 0, "a refused profile was backed up");
 }
