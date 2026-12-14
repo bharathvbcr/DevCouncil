@@ -235,6 +235,29 @@ pub struct ChangeCoverage {
     pub skipped_files: usize,
 }
 
+/// Coverage metadata attached when a change set could not include every
+/// touched file within the diff byte or file-count budget, or was summarized
+/// against a merge commit's first parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialCoverage {
+    pub total_files: usize,
+    pub included_files: usize,
+    pub excluded_paths: Vec<String>,
+}
+
+/// How a merge commit is handled when reading a single commit's change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMode {
+    /// Refuse merge commits (default fail-closed behavior).
+    #[default]
+    Refuse,
+    /// Opt-in first-parent summary mode (`<commit>^1..<commit>`). Always
+    /// attaches [`PartialCoverage`] so any resulting report is marked
+    /// incomplete.
+    FirstParentSummary,
+}
+
 /// Explicit parent basis selected when analyzing a merge commit.
 ///
 /// Carried on [`ChangeSet`] and [`crate::BlastReport`] whenever a caller opts
@@ -263,6 +286,11 @@ pub struct ChangeSet {
     /// parent index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_parent_basis: Option<MergeParentBasis>,
+    /// Present when only a prioritized subset of changed files was read within
+    /// the diff byte or file budget, or when a merge commit was summarized
+    /// against its first parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_coverage: Option<PartialCoverage>,
 }
 
 impl ChangeSet {
@@ -310,6 +338,7 @@ impl ChangeSet {
                 skipped_files: 0,
             },
             merge_parent_basis: None,
+            partial_coverage: None,
         }
     }
 }
@@ -410,12 +439,12 @@ pub fn parent_count(
 /// against a specific parent may supply an explicit 1-based `parent_index`
 /// (e.g. `Some(1)` for the first parent), in which case the returned
 /// [`ChangeSet`] is tagged with [`MergeParentBasis`].
-pub fn changes_for_commit(
+pub fn changes_for_commit_with_parent(
     repo: &Path,
     commit: &str,
     parent_index: Option<usize>,
 ) -> Result<ChangeSet, ChangeRefusal> {
-    changes_for_commit_with_program(
+    changes_for_commit_with_parent_and_program(
         std::ffi::OsStr::new("git"),
         repo,
         commit,
@@ -424,9 +453,9 @@ pub fn changes_for_commit(
     )
 }
 
-/// [`changes_for_commit`] with an explicit git program and shared [`Budget`].
+/// [`changes_for_commit_with_parent`] with an explicit git program and shared [`Budget`].
 #[doc(hidden)]
-pub fn changes_for_commit_with_program(
+pub fn changes_for_commit_with_parent_and_program(
     program: &std::ffi::OsStr,
     repo: &Path,
     commit: &str,
@@ -484,6 +513,57 @@ pub fn changes_for_commit_with_program(
 /// The lines `since..until` changed, as post-image ranges.
 pub fn changes_between(repo: &Path, since: &str, until: &str) -> Result<ChangeSet, ChangeRefusal> {
     changes_between_with_program(std::ffi::OsStr::new("git"), repo, since, until)
+}
+
+/// The lines a single commit changed, with explicit handling for merge commits.
+///
+/// With [`MergeMode::Refuse`] (the default), merge commits return
+/// [`ChangeRefusal::MergeCommit`]. With [`MergeMode::FirstParentSummary`], a
+/// merge commit is diffed against its first parent (`<commit>^1..<commit>`)
+/// and ALWAYS carries [`PartialCoverage`] so downstream reports are marked
+/// incomplete.
+pub fn changes_for_commit(
+    repo: &Path,
+    commit: &str,
+    merge_mode: MergeMode,
+) -> Result<ChangeSet, ChangeRefusal> {
+    changes_for_commit_with_options(std::ffi::OsStr::new("git"), repo, commit, merge_mode)
+}
+
+#[doc(hidden)]
+pub fn changes_for_commit_with_options(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    commit: &str,
+    merge_mode: MergeMode,
+) -> Result<ChangeSet, ChangeRefusal> {
+    let git_refusal = |refusal: HistoryRefusal| ChangeRefusal::Git {
+        reason: refusal.describe(),
+    };
+    let oid = commit_oid(program, repo, commit).map_err(git_refusal)?;
+    let parents = parent_count(program, repo, &oid).map_err(git_refusal)?;
+    if parents == 0 {
+        return Err(ChangeRefusal::Git {
+            reason: format!("{oid} is a root commit with no parent to diff against"),
+        });
+    }
+    if parents > 1 && merge_mode == MergeMode::Refuse {
+        return Err(ChangeRefusal::MergeCommit {
+            commit: oid,
+            parents,
+        });
+    }
+    let first_parent = format!("{oid}^1");
+    let mut set = changes_between_with_program(program, repo, &first_parent, &oid)?;
+    if parents > 1 && set.partial_coverage.is_none() {
+        let total = set.files.len();
+        set.partial_coverage = Some(PartialCoverage {
+            total_files: total,
+            included_files: total,
+            excluded_paths: Vec::new(),
+        });
+    }
+    Ok(set)
 }
 
 /// The options both reads of the diff carry, so they describe one set of file
@@ -557,7 +637,7 @@ pub fn changes_between_bounded(
     let raw = read_raw(&raw_args, "git diff --raw")?;
     let entries = parse_raw(&raw.stdout)?;
     if entries.is_empty() {
-        return Ok(finish_with_coverage(Vec::new(), 0, 0, None));
+        return Ok(finish_with_coverage(Vec::new(), 0, 0, Vec::new(), None));
     }
 
     // Fast path for small diffs: try a single patch read first. If it exceeds
@@ -587,10 +667,12 @@ pub fn changes_between_bounded(
         }
     }
 
-    // Step 2: Stream `git diff --unified=0` in deterministic path batches.
+    // Step 2: Stream `git diff --unified=0` in deterministic, risk-prioritized
+    // path batches.
     let total_files = entries.len();
     let mut files: Vec<FileChange> = Vec::with_capacity(total_files);
     let mut skipped_files: usize = 0;
+    let mut excluded_paths: Vec<String> = Vec::new();
 
     // Separate non-UTF-8 paths (which cannot be passed as UTF-8 pathspecs and
     // are always recorded as Unreadable) while preserving deterministic order.
@@ -610,12 +692,24 @@ pub fn changes_between_bounded(
         }
     }
 
+    // Prioritize sensitive config/workflow files and application source ahead
+    // of lockfiles/generated/fixture assets so any budget exhaustion still
+    // analyzes highest-risk files first.
+    utf8_entries.sort_by(|a, b| {
+        let pa = std::str::from_utf8(a.new.as_ref().unwrap_or(&a.old)).unwrap_or("");
+        let pb = std::str::from_utf8(b.new.as_ref().unwrap_or(&b.old)).unwrap_or("");
+        classify_path_priority(pa)
+            .cmp(&classify_path_priority(pb))
+            .then_with(|| pa.cmp(pb))
+    });
+
     for chunk in utf8_entries.chunks(DIFF_BATCH_SIZE) {
-        if let Err(stop) = budget.check() {
-            // Budget exhausted mid-stream: record remaining entries as skipped
+        if let Err(_stop) = budget.check() {
+            // Budget exhausted mid-stream: record remaining entries as excluded
             // so coverage is exact and BlastReport stays fail-closed.
             for entry in chunk {
-                files.push(unreadable_entry(entry, stop.describe()));
+                let post = entry.new.as_ref().unwrap_or(&entry.old);
+                excluded_paths.push(String::from_utf8_lossy(post).into_owned());
                 skipped_files += 1;
             }
             continue;
@@ -629,6 +723,7 @@ pub fn changes_between_bounded(
             budget,
             &mut files,
             &mut skipped_files,
+            &mut excluded_paths,
         )?;
     }
 
@@ -636,6 +731,7 @@ pub fn changes_between_bounded(
         files,
         total_files,
         skipped_files,
+        excluded_paths,
         None,
     ))
 }
@@ -647,22 +743,6 @@ fn unreadable_non_utf8(post: &[u8]) -> FileChange {
         status: ChangeStatus::Unreadable {
             reason: "the path is not valid UTF-8, so it cannot name an indexed file".to_string(),
         },
-        ranges: Vec::new(),
-    }
-}
-
-fn unreadable_entry(entry: &RawEntry, reason: String) -> FileChange {
-    let post = entry.new.as_ref().unwrap_or(&entry.old);
-    let path = String::from_utf8_lossy(post).into_owned();
-    let renamed_from = entry
-        .new
-        .as_ref()
-        .map(|_| String::from_utf8_lossy(&entry.old).into_owned())
-        .filter(|old| *old != path);
-    FileChange {
-        path,
-        renamed_from,
-        status: ChangeStatus::Unreadable { reason },
         ranges: Vec::new(),
     }
 }
@@ -679,13 +759,15 @@ fn collect_patch_batch(
     budget: &Budget,
     out: &mut Vec<FileChange>,
     skipped_files: &mut usize,
+    excluded_paths: &mut Vec<String>,
 ) -> Result<(), ChangeRefusal> {
     if batch.is_empty() {
         return Ok(());
     }
-    if let Err(stop) = budget.check() {
+    if let Err(_stop) = budget.check() {
         for entry in batch {
-            out.push(unreadable_entry(entry, stop.describe()));
+            let post = entry.new.as_ref().unwrap_or(&entry.old);
+            excluded_paths.push(String::from_utf8_lossy(post).into_owned());
             *skipped_files += 1;
         }
         return Ok(());
@@ -725,7 +807,7 @@ fn collect_patch_batch(
             out.extend(parsed);
             Ok(())
         }
-        Err(HistoryRefusal::OutputCapped { cap, .. }) => {
+        Err(HistoryRefusal::OutputCapped { .. }) => {
             if batch.len() > 1 {
                 let mid = batch.len() / 2;
                 collect_patch_batch(
@@ -737,6 +819,7 @@ fn collect_patch_batch(
                     budget,
                     out,
                     skipped_files,
+                    excluded_paths,
                 )?;
                 collect_patch_batch(
                     program,
@@ -747,25 +830,22 @@ fn collect_patch_batch(
                     budget,
                     out,
                     skipped_files,
+                    excluded_paths,
                 )
             } else {
-                // Single file exceeded DIFF_OUTPUT_CAP: record it as unreadable
-                // and increment skipped_files so the caller stays fail-closed
-                // while still analyzing all other files in the change.
-                out.push(unreadable_entry(
-                    batch[0],
-                    format!("diff for this file exceeded {cap} bytes"),
-                ));
+                // Single file exceeded DIFF_OUTPUT_CAP: record its path in
+                // excluded_paths and increment skipped_files so the caller stays
+                // fail-closed while still analyzing all other files in the change.
+                let post = batch[0].new.as_ref().unwrap_or(&batch[0].old);
+                excluded_paths.push(String::from_utf8_lossy(post).into_owned());
                 *skipped_files += 1;
                 Ok(())
             }
         }
-        Err(HistoryRefusal::Deadline { what }) => {
+        Err(HistoryRefusal::Deadline { .. }) => {
             for entry in batch {
-                out.push(unreadable_entry(
-                    entry,
-                    format!("{what} exceeded the remaining budget"),
-                ));
+                let post = entry.new.as_ref().unwrap_or(&entry.old);
+                excluded_paths.push(String::from_utf8_lossy(post).into_owned());
                 *skipped_files += 1;
             }
             Ok(())
@@ -773,6 +853,88 @@ fn collect_patch_batch(
         Err(other) => Err(ChangeRefusal::Git {
             reason: other.describe(),
         }),
+    }
+}
+
+/// Deterministic priority tier for budgeted diff selection.
+///
+/// - Tier 0: sensitive config/workflow files (`.github/workflows/*`, `.gitattributes`,
+///   `.devcouncil/*`, `.devmap/*`, etc.)
+/// - Tier 1: application source files
+/// - Tier 2: lockfiles, snapshots, generated/minified files, vendored/fixture assets
+pub fn classify_path_priority(path: &str) -> u8 {
+    let norm = path.replace('\\', "/");
+    let lower = norm.trim_start_matches("./").to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+
+    if lower.starts_with(".github/workflows/")
+        || lower.starts_with(".github/actions/")
+        || lower.starts_with(".devcouncil/")
+        || lower.starts_with(".devmap/")
+        || matches!(
+            base,
+            ".gitattributes"
+                | ".gitmodules"
+                | ".devmapignore"
+                | ".devcouncilignore"
+                | "action.yml"
+                | "action.yaml"
+        )
+    {
+        return 0;
+    }
+
+    let is_lockfile = matches!(
+        base,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "pipfile.lock"
+            | "gemfile.lock"
+            | "composer.lock"
+            | "go.sum"
+            | "flake.lock"
+            | "podfile.lock"
+            | "package.resolved"
+            | "uv.lock"
+            | "mix.lock"
+            | "pubspec.lock"
+    );
+    let is_snapshot = base.ends_with(".snap")
+        || base.ends_with(".snapshot")
+        || lower.contains("/__snapshots__/")
+        || lower.starts_with("__snapshots__/");
+    let is_generated = base.ends_with(".min.js")
+        || base.ends_with(".min.css")
+        || base.ends_with(".map")
+        || base.ends_with(".pb.go")
+        || base.ends_with("_pb2.py")
+        || base.ends_with(".g.dart")
+        || base.contains(".generated.")
+        || base.contains(".gen.");
+    let is_vendored_or_fixture = lower.starts_with("vendor/")
+        || lower.contains("/vendor/")
+        || lower.starts_with("vendored/")
+        || lower.contains("/vendored/")
+        || lower.starts_with("node_modules/")
+        || lower.contains("/node_modules/")
+        || lower.starts_with("dist/")
+        || lower.contains("/dist/")
+        || lower.starts_with("fixtures/")
+        || lower.contains("/fixtures/")
+        || lower.starts_with("__fixtures__/")
+        || lower.contains("/__fixtures__/")
+        || lower.starts_with("testdata/")
+        || lower.contains("/testdata/");
+
+    if is_lockfile || is_snapshot || is_generated || is_vendored_or_fixture {
+        2
+    } else {
+        1
     }
 }
 
@@ -924,20 +1086,32 @@ fn file_change(
 /// later line-count arithmetic a plain sum.
 fn finish(files: Vec<FileChange>) -> ChangeSet {
     let total_files = files.len();
-    finish_with_coverage(files, total_files, 0, None)
+    finish_with_coverage(files, total_files, 0, Vec::new(), None)
 }
 
 fn finish_with_coverage(
     mut files: Vec<FileChange>,
     total_files: usize,
     skipped_files: usize,
+    mut excluded_paths: Vec<String>,
     merge_parent_basis: Option<MergeParentBasis>,
 ) -> ChangeSet {
     for file in &mut files {
         file.ranges = merge_ranges(std::mem::take(&mut file.ranges));
     }
+    excluded_paths.sort();
+    excluded_paths.dedup();
     let analyzed_files = total_files.saturating_sub(skipped_files);
     let capped = skipped_files > 0;
+    let partial_coverage = if !excluded_paths.is_empty() {
+        Some(PartialCoverage {
+            total_files,
+            included_files: files.len(),
+            excluded_paths,
+        })
+    } else {
+        None
+    };
     ChangeSet {
         files,
         capped,
@@ -947,6 +1121,7 @@ fn finish_with_coverage(
             skipped_files,
         },
         merge_parent_basis,
+        partial_coverage,
     }
 }
 
@@ -1744,6 +1919,7 @@ mod tests {
                 skipped_files: 0,
             },
             merge_parent_basis: None,
+            partial_coverage: None,
         };
         assert_eq!(set.touched_lines(), 4);
     }

@@ -40,11 +40,12 @@ use serde::{Deserialize, Serialize};
 use crate::blob::BlobReader;
 use crate::budget::Budget;
 use crate::change::{
-    changes_between_bounded, changes_for_commit_with_program, ChangeCoverage, ChangeSet,
-    ChangeStatus, ChangedRange, FileChange, MergeParentBasis, WHOLE_FILE_END_LINE,
+    changes_between_bounded, changes_for_commit_with_options,
+    changes_for_commit_with_parent_and_program, ChangeCoverage, ChangeSet, ChangeStatus,
+    ChangedRange, FileChange, MergeMode, MergeParentBasis, WHOLE_FILE_END_LINE,
 };
 use crate::history;
-use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
+use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable, WalkCompleteness};
 
 /// How far the inbound walk goes by default.
 ///
@@ -68,8 +69,13 @@ pub const OWNER_COMMIT_CAP: usize = 32;
 /// Wall clock for the whole owner pass across every changed path.
 pub const OWNER_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Bytes of one path's `git log` kept while collecting owners.
+/// Bytes of one chunk's `git log` kept while collecting owners.
 pub const OWNER_OUTPUT_CAP: usize = 256 * 1024;
+
+/// Maximum number of paths passed to a single `git log` invocation when
+/// collecting owners. Keeps subprocess count low while bounding argument list
+/// length and per-chunk commit caps.
+pub const OWNER_PATH_CHUNK_SIZE: usize = 16;
 
 /// A symbol the change landed inside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,8 +498,13 @@ pub fn blast_commit_bounded<G: CodeGraph>(
         Some(idx) => format!("{commit}^{idx}..{commit}"),
         None => commit.to_string(),
     };
-    let change = match changes_for_commit_with_program(program, repo, commit, parent_index, budget)
-    {
+    let change = match changes_for_commit_with_parent_and_program(
+        program,
+        repo,
+        commit,
+        parent_index,
+        budget,
+    ) {
         Ok(change) => change,
         Err(refusal) => {
             return BlastReport::refused(
@@ -506,6 +517,56 @@ pub fn blast_commit_bounded<G: CodeGraph>(
     };
     blast_change_inner(
         program, repo, graph, &change, &label, commit, depth, budget, false,
+    )
+}
+
+/// Run the analysis over a single commit with explicit [`MergeMode`] handling.
+///
+/// With [`MergeMode::FirstParentSummary`], a merge commit is summarized
+/// against its first parent and always marked incomplete via
+/// [`Unavailable::PartialCoverage`].
+pub fn blast_commit_with_options<G: CodeGraph>(
+    repo: &Path,
+    graph: &G,
+    commit: &str,
+    depth: u32,
+    merge_mode: MergeMode,
+) -> BlastReport {
+    blast_commit_with_options_bounded(
+        std::ffi::OsStr::new("git"),
+        repo,
+        graph,
+        commit,
+        depth,
+        merge_mode,
+        &Budget::default(),
+    )
+}
+
+#[doc(hidden)]
+pub fn blast_commit_with_options_bounded<G: CodeGraph>(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    graph: &G,
+    commit: &str,
+    depth: u32,
+    merge_mode: MergeMode,
+    budget: &Budget,
+) -> BlastReport {
+    let _config = dc_proc::config_scope();
+    let change = match changes_for_commit_with_options(program, repo, commit, merge_mode) {
+        Ok(change) => change,
+        Err(refusal) => {
+            return BlastReport::refused(
+                commit.to_string(),
+                vec![Unavailable::ChangeUnreadable {
+                    reason: refusal.describe(),
+                }],
+            )
+        }
+    };
+    blast_change_inner(
+        program, repo, graph, &change, commit, commit, depth, budget, false,
     )
 }
 
@@ -599,7 +660,13 @@ fn blast_change_inner<G: CodeGraph>(
         change.coverage
     };
 
-    if change.capped || effective_coverage.skipped_files > 0 {
+    if let Some(partial) = &change.partial_coverage {
+        unavailable.push(Unavailable::PartialCoverage {
+            total_files: partial.total_files,
+            included_files: partial.included_files,
+            excluded_paths: partial.excluded_paths.clone(),
+        });
+    } else if change.capped || effective_coverage.skipped_files > 0 {
         unavailable.push(Unavailable::ChangedFilesCapped {
             considered: effective_coverage.analyzed_files,
             cap: if effective_coverage.total_files > 0 && effective_coverage.skipped_files > 0 {
@@ -699,15 +766,16 @@ fn blast_change_inner<G: CodeGraph>(
     // with an empty `files` list, reporting that a change which demonstrably
     // touched a file had touched none. The roll-up is below every branch now,
     // so there is no second path for it to be forgotten on.
-    let (reached, walk_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (reached, walk_completeness) = if seed_names.is_empty() {
+        (Vec::new(), WalkCompleteness::Complete)
     } else {
         graph.impacted(&seed_names, depth)
     };
-    if walk_incomplete {
+    if let WalkCompleteness::Incomplete { reason } = walk_completeness {
         unavailable.push(Unavailable::ImpactIncomplete {
             depth,
             reached: reached.len(),
+            reason,
         });
     }
 
@@ -715,13 +783,17 @@ fn blast_change_inner<G: CodeGraph>(
     let files = roll_up_files(&impacted, &ordered, &changed_paths);
     let mut modules = roll_up_modules(&files);
 
-    let (tests, tests_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (tests, tests_completeness) = if seed_names.is_empty() {
+        (Vec::new(), WalkCompleteness::Complete)
     } else {
         graph.affected_tests(&seed_names, depth)
     };
-    if tests_incomplete {
-        unavailable.push(Unavailable::AffectedTestsIncomplete { found: tests.len() });
+    let tests_incomplete = tests_completeness.is_incomplete();
+    if let WalkCompleteness::Incomplete { reason } = tests_completeness {
+        unavailable.push(Unavailable::AffectedTestsIncomplete {
+            found: tests.len(),
+            reason,
+        });
     }
 
     annotate_test_signals(
@@ -1321,14 +1393,13 @@ pub fn owners_for_paths_with_program(
     let mut examined = 0usize;
 
     // Batch owner lookups when many paths changed so large multi-file ranges
-    // (1,000+ files) do not spawn one git process per file and exhaust
+    // (1,000+ files) do not spawn too many git processes and exhaust
     // OWNER_DEADLINE.
-    const OWNER_BATCH_THRESHOLD: usize = 32;
-    const OWNER_BATCH_SIZE: usize = 64;
-    let batch_size = if paths.len() > OWNER_BATCH_THRESHOLD {
-        OWNER_BATCH_SIZE
+    const LARGE_OWNER_BATCH_SIZE: usize = 64;
+    let batch_size = if paths.len() > LARGE_OWNER_BATCH_SIZE {
+        LARGE_OWNER_BATCH_SIZE
     } else {
-        1
+        OWNER_PATH_CHUNK_SIZE
     };
 
     for chunk in paths.chunks(batch_size) {
@@ -1343,16 +1414,16 @@ pub fn owners_for_paths_with_program(
             break;
         }
 
-        let max_count = format!("--max-count={commit_cap}");
+        let chunk_cap = commit_cap.saturating_mul(chunk.len());
+        let max_count = format!("--max-count={chunk_cap}");
         let what = if chunk.len() == 1 {
             format!("git log -- {}", chunk[0])
         } else {
-            format!("git log -- ({} paths)", chunk.len())
+            format!("git log -- {} (+{} path(s))", chunk[0], chunk.len() - 1)
         };
-        let mut args: Vec<&str> = Vec::with_capacity(5 + chunk.len());
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
         args.extend(["log", &max_count, "--format=%an%x00%ae", "--"]);
         args.extend(chunk.iter().map(String::as_str));
-
         match history::run_git_with_deadline(
             program,
             repo,
@@ -1392,7 +1463,7 @@ pub fn owners_for_paths_with_program(
                 unavailable.push(Unavailable::OwnersUnavailable {
                     reason: refusal.describe(),
                 });
-                // A spawn failure means every later path will fail the same
+                // A spawn failure means every later chunk will fail the same
                 // way; stop rather than fill the ledger with duplicates.
                 if matches!(refusal, history::HistoryRefusal::GitUnavailable { .. }) {
                     break;

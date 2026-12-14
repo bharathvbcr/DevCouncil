@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use dc_regress::blast::{blast_commit, BlastReport};
-use dc_regress::change::{changes_between, changes_for_commit, ChangeRefusal, ChangeStatus};
-use dc_regress::{blast, AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol};
+use dc_regress::change::{
+    changes_between, changes_for_commit_with_parent, ChangeRefusal, ChangeStatus,
+};
+use dc_regress::{
+    blast, AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, WalkCompleteness,
+};
 
 fn temp_repo(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -56,16 +60,20 @@ impl CodeGraph for ExactGraph {
             .unwrap_or_else(|| (Vec::new(), BlobIdentity::Unknown))
     }
 
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
 
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
 
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (Vec::new(), false)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
 }
 
@@ -188,8 +196,11 @@ fn single_oversized_file_marks_incomplete_while_analyzing_other_files() {
     assert_eq!(small.status, ChangeStatus::Modified);
     assert!(!small.ranges.is_empty());
 
-    let oversized = change.files.iter().find(|f| f.path == "huge.txt").unwrap();
-    assert!(matches!(oversized.status, ChangeStatus::Unreadable { .. }));
+    let partial = change
+        .partial_coverage
+        .as_ref()
+        .expect("partial_coverage must record oversized file");
+    assert_eq!(partial.excluded_paths, vec!["huge.txt"]);
 
     let blob_oid = git(&dir, &["rev-parse", &format!("{head}:small.rs")]);
     let mut blobs = BTreeMap::new();
@@ -254,15 +265,16 @@ fn merge_commit_refused_by_default_and_attributed_with_parent_basis() {
     let merge_oid = git(&dir, &["rev-parse", "HEAD"]);
 
     // Default: refused with ChangeRefusal::MergeCommit.
-    let err =
-        changes_for_commit(&dir, &merge_oid, None).expect_err("merge must be refused by default");
+    let err = changes_for_commit_with_parent(&dir, &merge_oid, None)
+        .expect_err("merge must be refused by default");
     assert!(matches!(
         err,
         ChangeRefusal::MergeCommit { ref commit, parents: 2 } if commit == &merge_oid
     ));
 
     // Explicit first-parent basis: succeeds and tags merge_parent_basis.
-    let set = changes_for_commit(&dir, &merge_oid, Some(1)).expect("explicit parent 1 succeeds");
+    let set = changes_for_commit_with_parent(&dir, &merge_oid, Some(1))
+        .expect("explicit parent 1 succeeds");
     let basis = set
         .merge_parent_basis
         .as_ref()

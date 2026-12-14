@@ -32,9 +32,9 @@ if [ "$SIZE" -gt 33554432 ]; then
   exit 2
 fi
 if grep -q "TRIGGER_STUB_MARKER" "$TMP"; then
-  printf '%s\n' '{"ok":true,"files":1,"in_scope":[],"orphans":["z_trailing.go"],"untouched_planned":[],"findings":[{"gate":"stub_detection","severity":"blocking","strength":"derived","path":"z_trailing.go","line":2,"message":"placeholder stub detected","evidence":"TRIGGER_STUB_MARKER"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
+  printf '%s\n' '{"schema_version":2,"ok":true,"files":1,"in_scope":[],"orphans":["z_trailing.go"],"untouched_planned":[],"findings":[{"gate":"stub_detection","severity":"blocking","strength":"derived","path":"z_trailing.go","line":2,"message":"placeholder stub detected","evidence":"TRIGGER_STUB_MARKER"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
 else
-  printf '%s\n' '{"ok":true,"files":1,"in_scope":[],"orphans":["chunk.txt"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
+  printf '%s\n' '{"schema_version":2,"ok":true,"files":1,"in_scope":[],"orphans":["chunk.txt"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
 fi
 `
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
@@ -184,9 +184,9 @@ N=$(cat %q 2>/dev/null || echo 0)
 N=$((N+1))
 echo "$N" > %q
 if [ "$N" -eq 1 ]; then
-  printf '%%s\n' '{"ok":true,"files":1,"in_scope":[],"orphans":["a.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
+  printf '%%s\n' '{"schema_version":2,"ok":true,"files":1,"in_scope":[],"orphans":["a.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
 else
-  printf '%%s\n' '{"ok":true,"files":1,"in_scope":[],"orphans":["b.txt"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":0,"runner_hijack_checked":false,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
+  printf '%%s\n' '{"schema_version":2,"ok":true,"files":1,"in_scope":[],"orphans":["b.txt"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":0,"runner_hijack_checked":false,"lean_tcb_checked":false,"stub_ast_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}'
 fi
 `, counter, counter)
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {

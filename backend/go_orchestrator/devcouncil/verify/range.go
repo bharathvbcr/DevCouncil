@@ -28,9 +28,12 @@ import (
 //   - Text paths whose diff git suppressed as binary (e.g. `.gitattributes -diff`
 //     or `binary`) are recorded in BinarySuppressed (degrading the run) AND
 //     re-diffed with `--text` so hidden secrets/stubs are still scanned.
-//   - A diff exceeding gitDiffLimit sets DiffTooLarge and clears Diff rather
-//     than running a partial scan.
-//
+//   - A diff exceeding gitDiffLimit partitions changed paths in risk-priority
+//     order (SensitiveFiles, BinarySuppressed, non-generated source, then
+//     generated/lockfile paths) into bounded DiffBatches that each fit within
+//     gitDiffLimit, recording any single oversized path in UnscannedPaths and
+//     setting DiffTooLarge when any path remains unscanned.
+
 // DiffBatch is one bounded slice of a commit range's unified diff that fits
 // within gitDiffLimit (and dcverify's MAX_CHECK_BYTES).
 type DiffBatch struct {
@@ -121,6 +124,7 @@ type RangeResult struct {
 
 	DiffEmpty        bool
 	ChangedFiles     []string
+	UnscannedPaths   []string
 	SensitiveFiles   []string
 	DependencyFiles  []string
 	BinarySuppressed []string
@@ -142,7 +146,6 @@ type RangeResult struct {
 	CoverageMeasured      bool
 	CoverageSkippedReason string
 
-	UnscannedPaths  []string
 	Degraded        []RangeDegraded
 	DegradedReasons []string
 }
@@ -186,9 +189,49 @@ func IsDependencyManifestPath(path string) bool {
 	return ok
 }
 
+// isGeneratedOrLockfilePRPath reports whether path is a lockfile, snapshot,
+// generated asset, or vendored/fixture file that should be deprioritized
+// behind sensitive and application source files when a PR diff exceeds
+// gitDiffLimit.
+func isGeneratedOrLockfilePRPath(path string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+	norm = strings.TrimPrefix(norm, "./")
+	base := norm
+	if i := strings.LastIndexByte(norm, '/'); i >= 0 {
+		base = norm[i+1:]
+	}
+	switch base {
+	case "cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+		"bun.lock", "bun.lockb", "poetry.lock", "pipfile.lock",
+		"gemfile.lock", "composer.lock", "go.sum", "flake.lock",
+		"podfile.lock", "package.resolved", "uv.lock", "mix.lock", "pubspec.lock":
+		return true
+	}
+	if strings.HasSuffix(base, ".snap") || strings.HasSuffix(base, ".snapshot") ||
+		strings.HasPrefix(norm, "__snapshots__/") || strings.Contains(norm, "/__snapshots__/") {
+		return true
+	}
+	if strings.HasSuffix(base, ".min.js") || strings.HasSuffix(base, ".min.css") ||
+		strings.HasSuffix(base, ".map") || strings.HasSuffix(base, ".pb.go") ||
+		strings.HasSuffix(base, "_pb2.py") || strings.HasSuffix(base, ".g.dart") ||
+		strings.Contains(base, ".generated.") || strings.Contains(base, ".gen.") {
+		return true
+	}
+	for _, dir := range []string{"vendor/", "vendored/", "node_modules/", "dist/", "fixtures/", "__fixtures__/", "testdata/"} {
+		if strings.HasPrefix(norm, dir) || strings.Contains(norm, "/"+dir) {
+			return true
+		}
+	}
+	return false
+}
+
 // CollectRangeState collects changed files, gitlinks, binary-suppression
 // signals, sensitive/dependency paths, and the unified diff for baseSHA..headSHA.
 func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (RangeState, error) {
+	return collectRangeStateWithLimit(ctx, root, baseSHA, headSHA, gitDiffLimit)
+}
+
+func collectRangeStateWithLimit(ctx context.Context, root, baseSHA, headSHA string, diffLimit int) (RangeState, error) {
 	if !gitrev.IsFullSHA(baseSHA) {
 		return RangeState{}, fmt.Errorf("base revision %q is not a full commit SHA", baseSHA)
 	}
@@ -320,7 +363,7 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 		}
 	}
 	needsBatching := false
-	diffBytes, err := runGit(ctx, git, gitDiffLimit, primaryArgs...)
+	diffBytes, err := runGit(ctx, git, diffLimit, primaryArgs...)
 	if errors.Is(err, ErrGitOutputTruncated) {
 		needsBatching = true
 	} else if err != nil {
@@ -331,7 +374,7 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 	if !needsBatching {
 		combined.Write(diffBytes)
 		if len(state.BinarySuppressed) > 0 {
-			remaining := gitDiffLimit - combined.Len()
+			remaining := diffLimit - combined.Len()
 			if remaining <= 0 {
 				needsBatching = true
 			} else {
@@ -346,7 +389,7 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 						combined.WriteByte('\n')
 					}
 					combined.Write(textBytes)
-					if combined.Len() > gitDiffLimit {
+					if combined.Len() > diffLimit {
 						needsBatching = true
 					}
 				}
@@ -363,15 +406,17 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 		for _, p := range state.BinaryPaths {
 			binarySet[p] = struct{}{}
 		}
-		batches, unscanned, batchErr := collectRangeDiffBatches(ctx, git, baseSHA, headSHA, state.Changed, suppressedSet, binarySet)
+		ordered := prioritizeRangePaths(state.Changed, state.SensitiveFiles, state.BinarySuppressed)
+		batches, unscanned, batchErr := collectRangeDiffBatches(ctx, git, baseSHA, headSHA, ordered, suppressedSet, binarySet, diffLimit)
 		if batchErr != nil {
 			return RangeState{}, batchErr
 		}
+		batches = coalesceDiffBatches(batches, diffLimit)
 		sort.Strings(unscanned)
 		state.DiffBatches = batches
 		state.UnscannedPaths = unscanned
 		state.DiffTooLarge = len(unscanned) > 0
-		if len(batches) == 1 && len(unscanned) == 0 {
+		if len(batches) == 1 {
 			state.Diff = batches[0].Diff
 		} else {
 			state.Diff = ""
@@ -386,20 +431,93 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 }
 
 // rangeDiffBatchSize is the initial number of paths requested per git diff
-// batch when a range diff exceeds gitDiffLimit. Oversized batches bisect
+// batch when a range diff exceeds diffLimit. Oversized batches bisect
 // deterministically down to single files.
 const rangeDiffBatchSize = 64
 
+// prioritizeRangePaths returns changed paths ordered by risk priority:
+//  1. sensitiveFiles (lexicographically sorted)
+//  2. binarySuppressed (remaining, lexicographically sorted)
+//  3. non-generated source files (lexicographically sorted)
+//  4. generated/lockfile/vendored paths (lexicographically sorted)
+func prioritizeRangePaths(changed, sensitiveFiles, binarySuppressed []string) []string {
+	assigned := make(map[string]struct{}, len(changed))
+	out := make([]string, 0, len(changed))
+	var source, generated []string
+
+	for _, p := range copySorted(sensitiveFiles) {
+		if _, dup := assigned[p]; dup {
+			continue
+		}
+		assigned[p] = struct{}{}
+		out = append(out, p)
+	}
+	for _, p := range copySorted(binarySuppressed) {
+		if _, dup := assigned[p]; dup {
+			continue
+		}
+		assigned[p] = struct{}{}
+		out = append(out, p)
+	}
+	for _, p := range copySorted(changed) {
+		if _, dup := assigned[p]; dup {
+			continue
+		}
+		assigned[p] = struct{}{}
+		if isGeneratedOrLockfilePRPath(p) {
+			generated = append(generated, p)
+		} else {
+			source = append(source, p)
+		}
+	}
+	out = append(out, source...)
+	out = append(out, generated...)
+	return out
+}
+
+// coalesceDiffBatches merges adjacent DiffBatches whenever their combined diff
+// fits within diffLimit, reducing dcverify invocations without exceeding the
+// per-batch byte budget.
+func coalesceDiffBatches(batches []DiffBatch, diffLimit int) []DiffBatch {
+	if len(batches) <= 1 {
+		return batches
+	}
+	merged := make([]DiffBatch, 0, len(batches))
+	cur := batches[0]
+	for _, next := range batches[1:] {
+		sep := 0
+		if len(cur.Diff) > 0 && len(next.Diff) > 0 && !strings.HasSuffix(cur.Diff, "\n") {
+			sep = 1
+		}
+		if len(cur.Diff)+sep+len(next.Diff) <= diffLimit {
+			if sep == 1 {
+				cur.Diff += "\n" + next.Diff
+			} else {
+				cur.Diff += next.Diff
+			}
+			cur.Paths = copySorted(append(cur.Paths, next.Paths...))
+			cur.BinarySuppressed = copySorted(append(cur.BinarySuppressed, next.BinarySuppressed...))
+			cur.BinaryPaths = copySorted(append(cur.BinaryPaths, next.BinaryPaths...))
+		} else {
+			merged = append(merged, cur)
+			cur = next
+		}
+	}
+	merged = append(merged, cur)
+	return merged
+}
+
 // collectRangeDiffBatches partitions changed paths into deterministic batches
-// whose unified diff each fits within gitDiffLimit (32 MiB). Any single path
-// whose own diff exceeds gitDiffLimit is recorded in unscanned rather than
-// aborting the rest of the range.
+// whose unified diff each fits within diffLimit (default gitDiffLimit = 32 MiB).
+// Any single path whose own diff exceeds diffLimit is recorded in unscanned
+// rather than aborting the rest of the range.
 func collectRangeDiffBatches(
 	ctx context.Context,
 	git *proc.GitSession,
 	baseSHA, headSHA string,
 	changed []string,
 	suppressedSet, binarySet map[string]struct{},
+	diffLimit int,
 ) ([]DiffBatch, []string, error) {
 	var batches []DiffBatch
 	var unscanned []string
@@ -408,7 +526,7 @@ func collectRangeDiffBatches(
 		if end > len(changed) {
 			end = len(changed)
 		}
-		if err := collectDiffBatchSlice(ctx, git, baseSHA, headSHA, changed[start:end], suppressedSet, binarySet, &batches, &unscanned); err != nil {
+		if err := collectDiffBatchSlice(ctx, git, baseSHA, headSHA, changed[start:end], suppressedSet, binarySet, diffLimit, &batches, &unscanned); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -421,6 +539,7 @@ func collectDiffBatchSlice(
 	baseSHA, headSHA string,
 	paths []string,
 	suppressedSet, binarySet map[string]struct{},
+	diffLimit int,
 	batches *[]DiffBatch,
 	unscanned *[]string,
 ) error {
@@ -448,7 +567,7 @@ func collectDiffBatchSlice(
 
 	if len(normalPaths) > 0 {
 		args := append([]string{"-c", "core.quotePath=false", "diff", "--no-renames", "--end-of-options", baseSHA, headSHA}, literalSpec(normalPaths, false)...)
-		out, err := runGit(ctx, git, gitDiffLimit, args...)
+		out, err := runGit(ctx, git, diffLimit, args...)
 		if errors.Is(err, ErrGitOutputTruncated) {
 			truncated = true
 		} else if err != nil {
@@ -459,7 +578,7 @@ func collectDiffBatchSlice(
 	}
 
 	if !truncated && len(suppressedPaths) > 0 {
-		remaining := gitDiffLimit - combined.Len()
+		remaining := diffLimit - combined.Len()
 		if remaining <= 0 {
 			truncated = true
 		} else {
@@ -474,7 +593,7 @@ func collectDiffBatchSlice(
 					combined.WriteByte('\n')
 				}
 				combined.Write(out)
-				if combined.Len() > gitDiffLimit {
+				if combined.Len() > diffLimit {
 					truncated = true
 				}
 			}
@@ -484,10 +603,10 @@ func collectDiffBatchSlice(
 	if truncated {
 		if len(paths) > 1 {
 			mid := len(paths) / 2
-			if err := collectDiffBatchSlice(ctx, git, baseSHA, headSHA, paths[:mid], suppressedSet, binarySet, batches, unscanned); err != nil {
+			if err := collectDiffBatchSlice(ctx, git, baseSHA, headSHA, paths[:mid], suppressedSet, binarySet, diffLimit, batches, unscanned); err != nil {
 				return err
 			}
-			return collectDiffBatchSlice(ctx, git, baseSHA, headSHA, paths[mid:], suppressedSet, binarySet, batches, unscanned)
+			return collectDiffBatchSlice(ctx, git, baseSHA, headSHA, paths[mid:], suppressedSet, binarySet, diffLimit, batches, unscanned)
 		}
 		*unscanned = append(*unscanned, paths[0])
 		return nil
@@ -620,6 +739,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		HeadSHA:          in.HeadSHA,
 		DiffEmpty:        in.State.Empty,
 		ChangedFiles:     copySorted(in.State.Changed),
+		UnscannedPaths:   copySorted(in.State.UnscannedPaths),
 		SensitiveFiles:   copySorted(in.State.SensitiveFiles),
 		DependencyFiles:  copySorted(in.State.DependencyFiles),
 		BinarySuppressed: copySorted(in.State.BinarySuppressed),
@@ -628,7 +748,6 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		Gaps:             []Gap{},
 		StubAllowed:      []Gap{},
 		RigorApplied:     []string{},
-		UnscannedPaths:   copySorted(in.State.UnscannedPaths),
 		Degraded:         []RangeDegraded{},
 	}
 
@@ -665,15 +784,20 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 	// Record structural range degradations first (these hold regardless of
 	// dcverify findings).
 	if len(res.UnscannedPaths) > 0 {
+		detail := fmt.Sprintf("unscanned_paths=%d", len(res.UnscannedPaths))
 		for _, p := range res.UnscannedPaths {
 			res.Degraded = append(res.Degraded, RangeDegraded{
-				Code: DegradedDiffTooLarge,
-				Path: p,
+				Code:   DegradedDiffTooLarge,
+				Path:   p,
+				Detail: detail,
 			})
 			meta.DegradedReasons = append(meta.DegradedReasons, "diff exceeded size limit on path: "+toolStatePath(p))
 		}
 	} else if in.State.DiffTooLarge {
-		res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedDiffTooLarge})
+		res.Degraded = append(res.Degraded, RangeDegraded{
+			Code:   DegradedDiffTooLarge,
+			Detail: fmt.Sprintf("unscanned_paths=%d", len(in.State.UnscannedPaths)),
+		})
 		meta.DegradedReasons = append(meta.DegradedReasons, diffTooLargeError{}.Error())
 	}
 	for _, gl := range in.State.MovedGitlinks {
@@ -714,13 +838,26 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			RecommendedFix: "Install dcverify and pass --dcverify or ensure it is on PATH outside the repository.",
 			Blocking:       true,
 		})
-	} else if len(in.State.DiffBatches) > 0 || !in.State.DiffTooLarge {
+	} else if len(in.State.DiffBatches) > 0 || !in.State.DiffTooLarge || strings.TrimSpace(in.State.Diff) != "" {
 		// Pass BinaryPaths as planned so dcverify reads and secret-scans the
 		// post-image bytes of binary sections from the clean working tree
 		// (same pattern as addToolStateSecretScan's ToolStateBinaryPaths).
 		// Cap at maxToolStateBinaryPaths and degrade any overflow so no binary
 		// path is silently skipped.
 		binaryPlanned := copySorted(in.State.BinaryPaths)
+		if in.State.DiffTooLarge && len(in.State.UnscannedPaths) > 0 {
+			unscannedSet := make(map[string]struct{}, len(in.State.UnscannedPaths))
+			for _, p := range in.State.UnscannedPaths {
+				unscannedSet[p] = struct{}{}
+			}
+			filtered := binaryPlanned[:0]
+			for _, p := range binaryPlanned {
+				if _, skip := unscannedSet[p]; !skip {
+					filtered = append(filtered, p)
+				}
+			}
+			binaryPlanned = filtered
+		}
 		if len(binaryPlanned) > maxToolStateBinaryPaths {
 			for _, extra := range binaryPlanned[maxToolStateBinaryPaths:] {
 				res.Degraded = append(res.Degraded, RangeDegraded{
