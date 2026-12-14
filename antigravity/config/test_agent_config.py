@@ -132,7 +132,8 @@ def test_all_21_devmap_tools_and_8_devcouncil_tools_synced_across_manifests():
     assert json_cfg["mcpServers"]["devmap"]["tools"] == EXPECTED_21_DEVMAP_TOOLS
     assert _yaml_server_tools(yaml_text, "devmap") == EXPECTED_21_DEVMAP_TOOLS
 
-    assert len(DEVCOUNCIL_TOOLS) == 8
+    assert len(DEVCOUNCIL_TOOLS) == 9
+    assert "devcouncil_policy_check_command" in DEVCOUNCIL_TOOLS
     assert json_cfg["mcpServers"]["devcouncil"]["tools"] == DEVCOUNCIL_TOOLS
     assert _yaml_server_tools(yaml_text, "devcouncil") == DEVCOUNCIL_TOOLS
 
@@ -248,6 +249,7 @@ def no_server(monkeypatch):
     [
         ("devcouncil", "devcouncil_verify_task"),
         ("devcouncil", "devcouncil_policy_check_write"),
+        ("devcouncil", "devcouncil_policy_check_command"),
         ("devcouncil", "devcouncil_checkout_task"),
         ("waylode", "waylode_collision_risk"),
         ("gitpulse", "gitpulse_collision_risk"),

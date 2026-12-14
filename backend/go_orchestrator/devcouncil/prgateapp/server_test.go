@@ -44,6 +44,42 @@ type fakeGitHub struct {
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
+	openPRsErr    error
+	prFiles       map[int][]PullRequestFile
+	prFilesErr    error
+}
+
+func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, limit int) ([]OpenPullRequest, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listPRCalls++
+	if f.openPRsErr != nil {
+		return nil, f.openPRsErr
+	}
+	if f.listPRErr != nil {
+		return nil, f.listPRErr
+	}
+	out := make([]OpenPullRequest, len(f.openPRs))
+	copy(out, f.openPRs)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, pullNumber int, limit int) ([]PullRequestFile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prFilesErr != nil {
+		return nil, f.prFilesErr
+	}
+	files := f.prFiles[pullNumber]
+	out := make([]PullRequestFile, len(files))
+	copy(out, files)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
@@ -79,24 +115,28 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	return &CheckRunResponse{ID: id}, nil
 }
 
-func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _ string, limit int) ([]OpenPullRequest, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.listPRCalls++
-	if f.listPRErr != nil {
-		return nil, f.listPRErr
-	}
-	if limit > 0 && len(f.openPRs) > limit {
-		return append([]OpenPullRequest(nil), f.openPRs[:limit]...), nil
-	}
-	return append([]OpenPullRequest(nil), f.openPRs...), nil
-}
-
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]CheckRunRequest, len(f.updateCalls))
 	copy(out, f.updateCalls)
+	return out
+}
+
+func (f *fakeGitHub) allCompletedCheckRuns() map[string]CheckRunRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]CheckRunRequest)
+	for _, c := range f.createCalls {
+		if c.Status == "completed" {
+			out[c.Name] = c
+		}
+	}
+	for _, u := range f.updateCalls {
+		if u.Status == "completed" {
+			out[u.Name] = u
+		}
+	}
 	return out
 }
 
@@ -301,8 +341,8 @@ func TestWebhookAsync202AcceptedAndDuplicateDeliveryReplayIgnored(t *testing.T) 
 		t.Fatalf("expected X-DevCouncil-Duplicate: true on replay, got %q", rec2.Header().Get("X-DevCouncil-Duplicate"))
 	}
 	waitIdle(t, srv)
-	if len(runner.calls) != 1 || len(gh.createCalls) != 1 || len(gh.finalCheckRuns()) != 1 {
-		t.Fatalf("expected 1 runner, 1 initial in_progress check, 1 final update; got runner=%d create=%d update=%d",
+	if len(runner.calls) != 1 || len(gh.createCalls) != 3 || len(gh.finalCheckRuns()) != 1 {
+		t.Fatalf("expected 1 runner, 3 creates (in_progress pr-gate + completed verify + completed pr-dedup), 1 final update; got runner=%d create=%d update=%d",
 			len(runner.calls), len(gh.createCalls), len(gh.finalCheckRuns()))
 	}
 	if gh.createCalls[0].Status != "in_progress" {
@@ -310,6 +350,16 @@ func TestWebhookAsync202AcceptedAndDuplicateDeliveryReplayIgnored(t *testing.T) 
 	}
 	if gh.finalCheckRuns()[0].Conclusion != "success" {
 		t.Fatalf("expected final conclusion success, got %q", gh.finalCheckRuns()[0].Conclusion)
+	}
+	completed := gh.allCompletedCheckRuns()
+	for _, wantName := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
+		cr, ok := completed[wantName]
+		if !ok {
+			t.Fatalf("expected completed check run %q, got keys %+v", wantName, completed)
+		}
+		if cr.Conclusion != "success" {
+			t.Fatalf("expected %q conclusion success, got %q", wantName, cr.Conclusion)
+		}
 	}
 }
 
@@ -783,11 +833,11 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	if token != "ghs_minted_scoped_token" {
 		t.Fatalf("unexpected token %q", token)
 	}
-	openPRs, err := client.ListOpenPullRequests(context.Background(), token, "acme", "widget", 10)
+	openPRs, err := client.ListOpenPullRequests(context.Background(), token, "acme", "widget", "", 10)
 	if err != nil {
 		t.Fatalf("ListOpenPullRequests: %v", err)
 	}
-	if len(openPRs) != 1 || openPRs[0].Number != 7 || openPRs[0].BaseRef != "main" {
+	if len(openPRs) != 1 || openPRs[0].Number != 7 || openPRs[0].Base.Ref != "main" {
 		t.Fatalf("unexpected openPRs: %+v", openPRs)
 	}
 	created, err := client.CreateCheckRun(context.Background(), token, "acme", "widget", CheckRunRequest{
@@ -1190,9 +1240,9 @@ func TestColdStartBoundedBackfillPopulatesPRIndex(t *testing.T) {
 
 	gh := &fakeGitHub{
 		openPRs: []OpenPullRequest{
-			{Number: 5, State: "open", BaseRef: "main", BaseSHA: testBaseSHA, HeadSHA: strings.Repeat("5", 40)},
-			{Number: 6, State: "open", BaseRef: "main", BaseSHA: testBaseSHA, HeadSHA: strings.Repeat("6", 40)},
-			{Number: 7, State: "open", BaseRef: "main", BaseSHA: testBaseSHA, HeadSHA: strings.Repeat("7", 40)},
+			{Number: 5, State: "open", Base: GitCommitRef{Ref: "main", SHA: testBaseSHA}, Head: GitCommitRef{SHA: strings.Repeat("5", 40)}},
+			{Number: 6, State: "open", Base: GitCommitRef{Ref: "main", SHA: testBaseSHA}, Head: GitCommitRef{SHA: strings.Repeat("6", 40)}},
+			{Number: 7, State: "open", Base: GitCommitRef{Ref: "main", SHA: testBaseSHA}, Head: GitCommitRef{SHA: strings.Repeat("7", 40)}},
 		},
 	}
 	runner := &dynamicRunner{

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ type ServerConfig struct {
 	MergeGroupRunner   MergeGroupRunner
 	PRIndex            prdedup.IndexStore
 	BackfillLimit      int
+	Notifier           RelayNotifier
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -48,20 +50,23 @@ type ServerConfig struct {
 	RateLimitPerMinute int
 }
 
-type jobKind int
-
-const (
-	jobKindPullRequest jobKind = iota
-	jobKindMergeGroup
-)
-
 type prGateJob struct {
-	kind       jobKind
-	deliveryID string
-	event      PullRequestEvent
-	mgEvent    MergeGroupEvent
-	owner      string
-	repoName   string
+	deliveryID   string
+	eventType    string // "pull_request" | "merge_group"
+	baseRef      string
+	baseSHA      string
+	headSHA      string
+	pullNumber   int
+	repository   RepositoryBody
+	installation InstallationRef
+	owner        string
+	repoName     string
+	// headRef and crossRepository describe the pull request head branch for
+	// auto-fix intents; both are zero for merge_group jobs.
+	headRef         string
+	crossRepository bool
+	// mgHeadRef carries MergeGroup.HeadRef for merge_group jobs.
+	mgHeadRef string
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -235,80 +240,118 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	eventType := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
-	switch eventType {
-	case "ping":
+	if eventType == "ping" {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "pong"})
 		return
+	}
+
+	var (
+		baseRef         string
+		baseSHA         string
+		headSHA         string
+		pullNumber      int
+		headRef         string
+		mgHeadRef       string
+		crossRepository bool
+		repository      RepositoryBody
+		installation    InstallationRef
+	)
+
+	switch eventType {
 	case "pull_request":
-		s.handlePullRequestWebhook(w, body, deliveryID)
-		return
+		var ev PullRequestEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
+		if !ok {
+			owner = strings.TrimSpace(ev.Repository.Owner.Login)
+			repoName = strings.TrimSpace(ev.Repository.Name)
+		}
+		switch ev.Action {
+		case "opened", "synchronize", "reopened":
+		case "closed":
+			if owner == "" || repoName == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+				return
+			}
+			prNum := ev.PullRequest.Number
+			if prNum == 0 {
+				prNum = ev.Number
+			}
+			if prNum <= 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_pull_number"})
+				return
+			}
+			if s.deliveries.SeenOrRecord(deliveryID) {
+				w.Header().Set("X-DevCouncil-Duplicate", "true")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"status":      "duplicate_ignored",
+					"duplicate":   true,
+					"delivery_id": deliveryID,
+				})
+				return
+			}
+			_ = s.prIndex.Remove(owner+"/"+repoName, prNum)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":      "evicted",
+				"delivery_id": deliveryID,
+				"pr_number":   prNum,
+			})
+			return
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		baseRef = normalizeBranchRef(ev.PullRequest.Base.Ref)
+		baseSHA = ev.PullRequest.Base.SHA
+		headSHA = ev.PullRequest.Head.SHA
+		pullNumber = ev.PullRequest.Number
+		if pullNumber == 0 {
+			pullNumber = ev.Number
+		}
+		headRef = strings.TrimSpace(ev.PullRequest.Head.Ref)
+		crossRepository = ev.IsCrossRepository()
+		repository = ev.Repository
+		installation = ev.Installation
+
 	case "merge_group":
-		s.handleMergeGroupWebhook(w, body, deliveryID)
-		return
+		var ev MergeGroupEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		if ev.Action != "checks_requested" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		baseRef = normalizeBranchRef(ev.MergeGroup.BaseRef)
+		baseSHA = ev.MergeGroup.BaseSHA
+		headSHA = ev.MergeGroup.HeadSHA
+		mgHeadRef = ev.MergeGroup.HeadRef
+		repository = ev.Repository
+		installation = ev.Installation
+
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})
 		return
 	}
-}
 
-func (s *Server) handlePullRequestWebhook(w http.ResponseWriter, body []byte, deliveryID string) {
-	var ev PullRequestEvent
-	if err := json.Unmarshal(body, &ev); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
-		return
-	}
-
-	owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
+	owner, repoName, ok := splitOwnerRepo(repository.FullName)
 	if !ok {
-		owner = strings.TrimSpace(ev.Repository.Owner.Login)
-		repoName = strings.TrimSpace(ev.Repository.Name)
+		owner = strings.TrimSpace(repository.Owner.Login)
+		repoName = strings.TrimSpace(repository.Name)
 	}
-
-	switch ev.Action {
-	case "opened", "synchronize", "reopened":
-	case "closed":
-		if owner == "" || repoName == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
-			return
-		}
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
-		}
-		if prNum <= 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_pull_number"})
-			return
-		}
-		if s.deliveries.SeenOrRecord(deliveryID) {
-			w.Header().Set("X-DevCouncil-Duplicate", "true")
-			writeJSON(w, http.StatusOK, map[string]any{
-				"status":      "duplicate_ignored",
-				"duplicate":   true,
-				"delivery_id": deliveryID,
-			})
-			return
-		}
-		_ = s.prIndex.Remove(owner+"/"+repoName, prNum)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":      "evicted",
-			"delivery_id": deliveryID,
-			"pr_number":   prNum,
-		})
-		return
-	default:
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
-		return
-	}
-
 	if owner == "" || repoName == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
 		return
 	}
-	if ev.Installation.ID <= 0 {
+	if installation.ID <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
 		return
 	}
-	if !gitrev.IsSHA40(ev.PullRequest.Base.SHA) || !gitrev.IsSHA40(ev.PullRequest.Head.SHA) {
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
 		return
 	}
@@ -330,7 +373,7 @@ func (s *Server) handlePullRequestWebhook(w http.ResponseWriter, body []byte, de
 
 	// Per-installation + repository rate limiting (C5). On rejection, clear
 	// deliveryID so a later redelivery is not permanently dropped (C4).
-	rateKey := fmt.Sprintf("%d:%s/%s", ev.Installation.ID, owner, repoName)
+	rateKey := fmt.Sprintf("%d:%s/%s", installation.ID, owner, repoName)
 	if !s.limiter.Allow(rateKey) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "60")
@@ -340,81 +383,19 @@ func (s *Server) handlePullRequestWebhook(w http.ResponseWriter, body []byte, de
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
 	if !s.enqueue(prGateJob{
-		kind:       jobKindPullRequest,
-		deliveryID: deliveryID,
-		event:      ev,
-		owner:      owner,
-		repoName:   repoName,
-	}) {
-		s.deliveries.Remove(deliveryID)
-		w.Header().Set("Retry-After", "30")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker_queue_full"})
-		return
-	}
-
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"status":      "accepted",
-		"delivery_id": deliveryID,
-	})
-}
-
-func (s *Server) handleMergeGroupWebhook(w http.ResponseWriter, body []byte, deliveryID string) {
-	var ev MergeGroupEvent
-	if err := json.Unmarshal(body, &ev); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
-		return
-	}
-	if ev.Action != "checks_requested" {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
-		return
-	}
-
-	owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
-	if !ok {
-		owner = strings.TrimSpace(ev.Repository.Owner.Login)
-		repoName = strings.TrimSpace(ev.Repository.Name)
-	}
-	if owner == "" || repoName == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
-		return
-	}
-	if ev.Installation.ID <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
-		return
-	}
-	if !gitrev.IsSHA40(ev.MergeGroup.BaseSHA) || !gitrev.IsSHA40(ev.MergeGroup.HeadSHA) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"})
-		return
-	}
-	if s.cfg.GitHub == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github_client_unconfigured"})
-		return
-	}
-
-	if s.deliveries.SeenOrRecord(deliveryID) {
-		w.Header().Set("X-DevCouncil-Duplicate", "true")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":      "duplicate_ignored",
-			"duplicate":   true,
-			"delivery_id": deliveryID,
-		})
-		return
-	}
-
-	rateKey := fmt.Sprintf("%d:%s/%s", ev.Installation.ID, owner, repoName)
-	if !s.limiter.Allow(rateKey) {
-		s.deliveries.Remove(deliveryID)
-		w.Header().Set("Retry-After", "60")
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
-		return
-	}
-
-	if !s.enqueue(prGateJob{
-		kind:       jobKindMergeGroup,
-		deliveryID: deliveryID,
-		mgEvent:    ev,
-		owner:      owner,
-		repoName:   repoName,
+		deliveryID:      deliveryID,
+		eventType:       eventType,
+		baseRef:         baseRef,
+		baseSHA:         baseSHA,
+		headSHA:         headSHA,
+		pullNumber:      pullNumber,
+		repository:      repository,
+		installation:    installation,
+		owner:           owner,
+		repoName:        repoName,
+		headRef:         headRef,
+		crossRepository: crossRepository,
+		mgHeadRef:       mgHeadRef,
 	}) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
@@ -453,8 +434,14 @@ func (s *Server) workerLoop() {
 }
 
 func (s *Server) processJob(job prGateJob) {
-	if job.kind == jobKindMergeGroup {
-		s.processMergeGroupJob(job)
+	if job.eventType == "merge_group" {
+		hasMGRunner := s.resolveMergeGroupRunner() != nil
+		if hasMGRunner {
+			s.processMergeGroupJob(job)
+		}
+		if s.cfg.Runner != nil || !hasMGRunner {
+			s.processPullRequestJob(job)
+		}
 		return
 	}
 	s.processPullRequestJob(job)
@@ -464,8 +451,7 @@ func (s *Server) processPullRequestJob(job prGateJob) {
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
-	ev := job.event
-	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
+	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, job.installation.ID, job.repoName)
 	if err != nil {
 		// Transient GitHub auth failure: clear delivery ID so redelivery retries (C4).
 		s.deliveries.Remove(job.deliveryID)
@@ -477,7 +463,7 @@ func (s *Server) processPullRequestJob(job prGateJob) {
 	var checkRunID int64
 	if initialResp, initErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, CheckRunRequest{
 		Name:    CheckRunName,
-		HeadSHA: ev.PullRequest.Head.SHA,
+		HeadSHA: job.headSHA,
 		Status:  "in_progress",
 		Output: CheckRunOutput{
 			Title:   "DevCouncil PR Gate: running verification",
@@ -487,7 +473,7 @@ func (s *Server) processPullRequestJob(job prGateJob) {
 		checkRunID = initialResp.ID
 	}
 
-	publishFinal := func(req CheckRunRequest) {
+	publishPRGateFinal := func(req CheckRunRequest) {
 		var postErr error
 		if checkRunID > 0 {
 			_, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
@@ -500,70 +486,161 @@ func (s *Server) processPullRequestJob(job prGateJob) {
 		}
 	}
 
+	publishAuxiliaryCheckRun := func(req CheckRunRequest) {
+		if _, postErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req); postErr != nil {
+			s.deliveries.Remove(job.deliveryID)
+		}
+	}
+
 	// Entitlement gate:
 	//   - Public repositories ALWAYS run free and never consult the relay.
 	//   - Private / internal repositories require server-side HMAC-authenticated
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
-	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, ev.PullRequest.Head.SHA, ev.Installation.ID, ev.Repository, job.owner, job.repoName, CheckRunName); deniedCheck != nil {
-			publishFinal(*deniedCheck)
+	if !job.repository.IsPublic() {
+		if deniedCheck := s.checkPrivateEntitlement(ctx, job, CheckRunName); deniedCheck != nil {
+			publishPRGateFinal(*deniedCheck)
 			return
 		}
 	}
 
-	// Dispatch pluggable PR Gate runner.
-	var checkReq CheckRunRequest
+	// Discover bounded open sibling PRs on the same base branch before running
+	// the ephemeral checkout so CLIRunner can fetch overlapping sibling SHAs
+	// before purging installation credentials.
+	openPRs, openPRsErr, siblings, inspectedCount, dedupDegraded := s.discoverSiblingPRs(ctx, installToken, job)
+
+	var (
+		prGateReq CheckRunRequest
+		verifyReq CheckRunRequest
+		dedupReq  CheckRunRequest
+	)
+
+	var runReport *prgate.Report
 	if s.cfg.Runner == nil {
-		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
+		prGateReq = buildDegradedCheckRun(job.headSHA, "DevCouncil PR Gate runner is not configured")
+		verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "DevCouncil Manvi verification runner is not configured")
+		dedupReq = buildDegradedDedupCheckRun(job.headSHA, "DevCouncil PR Dedup runner is not configured")
 	} else {
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
-		}
-		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+		cloneURL := strings.TrimSpace(job.repository.CloneURL)
 		if cloneURL == "" {
 			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 		}
 		repoKey := prdedup.NormalizeRepoKey(job.owner + "/" + job.repoName)
-		if !s.prIndex.RepoInitialized(repoKey) {
-			_ = s.backfillRepo(ctx, installToken, job.owner, job.repoName, cloneURL, prNum, !ev.Repository.IsPublic())
+		if job.eventType == "pull_request" && !s.prIndex.RepoInitialized(repoKey) && openPRsErr == nil {
+			s.backfillRepoFromOpenPRs(ctx, installToken, job.owner, job.repoName, cloneURL, job.pullNumber, !job.repository.IsPublic(), openPRs)
 		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-			Owner:        job.owner,
-			Repo:         job.repoName,
-			CloneURL:     cloneURL,
-			InstallToken: installToken,
-			BaseRef:      ev.PullRequest.Base.Ref,
-			BaseSHA:      ev.PullRequest.Base.SHA,
-			HeadSHA:      ev.PullRequest.Head.SHA,
-			PullNumber:   prNum,
-			Private:      !ev.Repository.IsPublic(),
-		})
-		if runErr != nil {
-			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+		runReq := RunRequest{
+			Owner:             job.owner,
+			Repo:              job.repoName,
+			CloneURL:          cloneURL,
+			InstallToken:      installToken,
+			BaseRef:           job.baseRef,
+			BaseSHA:           job.baseSHA,
+			HeadSHA:           job.headSHA,
+			PullNumber:        job.pullNumber,
+			EventType:         job.eventType,
+			Private:           !job.repository.IsPublic(),
+			Siblings:          siblings,
+			InspectedSiblings: inspectedCount,
+			DedupDegraded:     dedupDegraded,
+		}
+
+		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
+			suite, runErr := suiteRunner.RunSuite(ctx, runReq)
+			if runErr != nil {
+				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
+				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+			} else {
+				if suite.PRGateErr != nil {
+					prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+				} else {
+					suiteReport := suite.PRGate
+					runReport = &suiteReport
+					prGateReq = s.buildReportCheckRun(ctx, job.headSHA, suite.PRGate)
+					if job.eventType == "pull_request" {
+						entry := buildPREntry(repoKey, job.pullNumber, job.baseRef, job.baseSHA, job.headSHA, suite.PRGate)
+						collisions := s.prIndex.LookupCollisions(repoKey, entry)
+						if job.pullNumber > 0 {
+							_ = s.prIndex.Upsert(entry)
+						}
+						if len(collisions.DuplicateOfPRs) > 0 || len(collisions.SymbolOverlaps) > 0 {
+							s.appendPRCollisionSection(ctx, &prGateReq, collisions)
+						}
+					}
+				}
+				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
+				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+			}
 		} else {
-			entry := buildPREntry(repoKey, prNum, ev.PullRequest.Base.Ref, ev.PullRequest.Base.SHA, ev.PullRequest.Head.SHA, report)
-			collisions := s.prIndex.LookupCollisions(repoKey, entry)
-			if prNum > 0 {
-				_ = s.prIndex.Upsert(entry)
+			report, runErr := s.cfg.Runner.Run(ctx, runReq)
+			if runErr != nil {
+				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
+			} else {
+				reportCopy := report
+				runReport = &reportCopy
+				prGateReq = s.buildReportCheckRun(ctx, job.headSHA, report)
+				if job.eventType == "pull_request" {
+					entry := buildPREntry(repoKey, job.pullNumber, job.baseRef, job.baseSHA, job.headSHA, report)
+					collisions := s.prIndex.LookupCollisions(repoKey, entry)
+					if job.pullNumber > 0 {
+						_ = s.prIndex.Upsert(entry)
+					}
+					if len(collisions.DuplicateOfPRs) > 0 || len(collisions.SymbolOverlaps) > 0 {
+						s.appendPRCollisionSection(ctx, &prGateReq, collisions)
+					}
+				}
+				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report))
 			}
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
-			if len(collisions.DuplicateOfPRs) > 0 || len(collisions.SymbolOverlaps) > 0 {
-				s.appendPRCollisionSection(ctx, &checkReq, collisions)
+			// Fallback API-level dedup report when legacy Runner is injected.
+			fallbackDedup := DedupReport{
+				BaseRef:           job.baseRef,
+				BaseSHA:           job.baseSHA,
+				HeadSHA:           job.headSHA,
+				InspectedSiblings: inspectedCount,
+				Degraded:          dedupDegraded,
 			}
+			for _, sib := range siblings {
+				if len(sib.OverlappingPaths) > 0 {
+					fallbackDedup.Overlaps = append(fallbackDedup.Overlaps, SiblingOverlap{
+						Number:           sib.Number,
+						HeadSHA:          sib.HeadSHA,
+						OverlappingPaths: sib.OverlappingPaths,
+					})
+				}
+			}
+			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, fallbackDedup)
 		}
 	}
 
-	publishFinal(checkReq)
+	// Structured auto-fix intent for failing pull_request Check Runs. Merge-group
+	// runs have no pull request branch to fix, so they never emit an intent.
+	var intent *AutoFixIntent
+	if job.eventType == "pull_request" && prGateReq.Conclusion == "failure" {
+		built := BuildAutoFixIntent(job, prGateReq, runReport, time.Now())
+		prGateReq.Output.Summary = AppendAutoFixIntentSummary(prGateReq.Output.Summary, built)
+		intent = &built
+	}
+
+	publishPRGateFinal(prGateReq)
+	publishAuxiliaryCheckRun(verifyReq)
+	publishAuxiliaryCheckRun(dedupReq)
+
+	if intent != nil && s.cfg.Notifier != nil {
+		// Best-effort relay notification: never fail Check Run delivery if the
+		// optional notification hook is unavailable.
+		notifyCtx, notifyCancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
+		notifyCancel()
+	}
 }
 
 func (s *Server) processMergeGroupJob(job prGateJob) {
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
-	ev := job.mgEvent
-	headSHA := ev.MergeGroup.HeadSHA
-	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
+	headSHA := job.headSHA
+	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, job.installation.ID, job.repoName)
 	if err != nil {
 		s.deliveries.Remove(job.deliveryID)
 		return
@@ -594,8 +671,8 @@ func (s *Server) processMergeGroupJob(job prGateJob) {
 		}
 	}
 
-	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, headSHA, ev.Installation.ID, ev.Repository, job.owner, job.repoName, MergeQueueCheckRunName); deniedCheck != nil {
+	if !job.repository.IsPublic() {
+		if deniedCheck := s.checkPrivateEntitlement(ctx, job, MergeQueueCheckRunName); deniedCheck != nil {
 			publishFinal(*deniedCheck)
 			return
 		}
@@ -607,17 +684,17 @@ func (s *Server) processMergeGroupJob(job prGateJob) {
 		return
 	}
 
-	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	cloneURL := strings.TrimSpace(job.repository.CloneURL)
 	if cloneURL == "" {
 		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 	}
 	repoKey := prdedup.NormalizeRepoKey(job.owner + "/" + job.repoName)
-	candidatePR := parseMergeGroupPRNumber(ev.MergeGroup.HeadRef)
+	candidatePR := parseMergeGroupPRNumber(job.mgHeadRef)
 
 	// Fail-closed invariant: if the repo index is uninitialized on cold start,
 	// attempt bounded backfill; if backfill fails, conclude as failure.
 	if !s.prIndex.RepoInitialized(repoKey) {
-		if backfillErr := s.backfillRepo(ctx, installToken, job.owner, job.repoName, cloneURL, candidatePR, !ev.Repository.IsPublic()); backfillErr != nil || !s.prIndex.RepoInitialized(repoKey) {
+		if backfillErr := s.backfillRepo(ctx, installToken, job.owner, job.repoName, job.baseRef, cloneURL, candidatePR, !job.repository.IsPublic()); backfillErr != nil || !s.prIndex.RepoInitialized(repoKey) {
 			publishFinal(buildMergeQueueDegradedCheckRun(headSHA, "PR overlap index is uninitialized and cold-start backfill failed; failing closed."))
 			return
 		}
@@ -628,18 +705,18 @@ func (s *Server) processMergeGroupJob(job prGateJob) {
 		Repo:         job.repoName,
 		CloneURL:     cloneURL,
 		InstallToken: installToken,
-		BaseRef:      ev.MergeGroup.BaseRef,
-		BaseSHA:      ev.MergeGroup.BaseSHA,
-		HeadRef:      ev.MergeGroup.HeadRef,
+		BaseRef:      job.baseRef,
+		BaseSHA:      job.baseSHA,
+		HeadRef:      job.mgHeadRef,
 		HeadSHA:      headSHA,
-		Private:      !ev.Repository.IsPublic(),
+		Private:      !job.repository.IsPublic(),
 	})
 	if runErr != nil {
 		publishFinal(buildMergeQueueDegradedCheckRun(headSHA, "Merge-tree simulation or DevMap blast evaluation failed; failing closed."))
 		return
 	}
 
-	candidate := buildPREntry(repoKey, candidatePR, ev.MergeGroup.BaseRef, ev.MergeGroup.BaseSHA, headSHA, mgRes.Report)
+	candidate := buildPREntry(repoKey, candidatePR, job.baseRef, job.baseSHA, headSHA, mgRes.Report)
 	collisions := s.prIndex.LookupCollisions(repoKey, candidate)
 
 	publishFinal(s.buildMergeQueueCheckRun(ctx, headSHA, mgRes, collisions))
@@ -655,11 +732,16 @@ func (s *Server) resolveMergeGroupRunner() MergeGroupRunner {
 	return nil
 }
 
-func (s *Server) backfillRepo(ctx context.Context, installToken, owner, repoName, cloneURL string, excludePR int, isPrivate bool) error {
-	openPRs, err := s.cfg.GitHub.ListOpenPullRequests(ctx, installToken, owner, repoName, s.backfillLimit)
+func (s *Server) backfillRepo(ctx context.Context, installToken, owner, repoName, baseBranch, cloneURL string, excludePR int, isPrivate bool) error {
+	openPRs, err := s.cfg.GitHub.ListOpenPullRequests(ctx, installToken, owner, repoName, baseBranch, s.backfillLimit)
 	if err != nil {
 		return err
 	}
+	s.backfillRepoFromOpenPRs(ctx, installToken, owner, repoName, cloneURL, excludePR, isPrivate, openPRs)
+	return nil
+}
+
+func (s *Server) backfillRepoFromOpenPRs(ctx context.Context, installToken, owner, repoName, cloneURL string, excludePR int, isPrivate bool, openPRs []OpenPullRequest) {
 	repoKey := prdedup.NormalizeRepoKey(owner + "/" + repoName)
 	count := 0
 	for _, pr := range openPRs {
@@ -672,30 +754,29 @@ func (s *Server) backfillRepo(ctx context.Context, installToken, owner, repoName
 		entry := prdedup.PREntry{
 			Repo:       repoKey,
 			Number:     pr.Number,
-			BaseBranch: pr.BaseRef,
-			BaseSHA:    pr.BaseSHA,
-			HeadSHA:    pr.HeadSHA,
+			BaseBranch: pr.Base.Ref,
+			BaseSHA:    pr.Base.SHA,
+			HeadSHA:    pr.Head.SHA,
 		}
-		if s.cfg.Runner != nil && gitrev.IsSHA40(pr.BaseSHA) && gitrev.IsSHA40(pr.HeadSHA) {
+		if s.cfg.Runner != nil && gitrev.IsSHA40(pr.Base.SHA) && gitrev.IsSHA40(pr.Head.SHA) {
 			if report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
 				Owner:        owner,
 				Repo:         repoName,
 				CloneURL:     cloneURL,
 				InstallToken: installToken,
-				BaseRef:      pr.BaseRef,
-				BaseSHA:      pr.BaseSHA,
-				HeadSHA:      pr.HeadSHA,
+				BaseRef:      pr.Base.Ref,
+				BaseSHA:      pr.Base.SHA,
+				HeadSHA:      pr.Head.SHA,
 				PullNumber:   pr.Number,
 				Private:      isPrivate,
 			}); runErr == nil {
-				entry = buildPREntry(repoKey, pr.Number, pr.BaseRef, pr.BaseSHA, pr.HeadSHA, report)
+				entry = buildPREntry(repoKey, pr.Number, pr.Base.Ref, pr.Base.SHA, pr.Head.SHA, report)
 			}
 		}
 		_ = s.prIndex.Upsert(entry)
 		count++
 	}
 	s.prIndex.MarkRepoInitialized(repoKey)
-	return nil
 }
 
 func buildPREntry(repoKey string, prNum int, baseBranch, baseSHA, headSHA string, report prgate.Report) prdedup.PREntry {
@@ -883,7 +964,103 @@ func buildMergeQueueDegradedCheckRun(headSHA, summary string) CheckRunRequest {
 	}
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, headSHA string, installationID int64, repo RepositoryBody, owner, repoName, checkRunName string) *CheckRunRequest {
+func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGateJob) ([]OpenPullRequest, error, []SiblingPR, int, []string) {
+	openPRs, err := s.cfg.GitHub.ListOpenPullRequests(ctx, token, job.owner, job.repoName, job.baseRef, MaxSiblingPRs)
+	if err != nil {
+		return nil, err, nil, 0, []string{"list_open_prs_failed"}
+	}
+
+	// Exclude self (by PR number or identical head SHA).
+	var candidates []OpenPullRequest
+	for _, pr := range openPRs {
+		if job.pullNumber > 0 && pr.Number == job.pullNumber {
+			continue
+		}
+		if pr.Head.SHA == "" || pr.Head.SHA == job.headSHA {
+			continue
+		}
+		candidates = append(candidates, pr)
+		if len(candidates) >= MaxSiblingPRs {
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return openPRs, nil, nil, 0, nil
+	}
+
+	// Deterministic ordering by PR number ascending.
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Number < candidates[j].Number
+	})
+
+	// For merge_group events (pullNumber == 0), select up to MaxSiblingFetches
+	// open sibling PRs on the same base branch so CLIRunner can diff target
+	// files locally and run patch-id + merge-tree checks.
+	if job.pullNumber <= 0 {
+		limit := len(candidates)
+		if limit > MaxSiblingFetches {
+			limit = MaxSiblingFetches
+		}
+		out := make([]SiblingPR, 0, limit)
+		for _, pr := range candidates[:limit] {
+			out = append(out, SiblingPR{
+				Number:  pr.Number,
+				HeadSHA: pr.Head.SHA,
+				BaseSHA: pr.Base.SHA,
+			})
+		}
+		return openPRs, nil, out, len(candidates), nil
+	}
+
+	targetFiles, err := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
+	if err != nil {
+		return openPRs, nil, nil, len(candidates), []string{"list_target_pr_files_failed"}
+	}
+	targetSet := make(map[string]struct{}, len(targetFiles))
+	for _, f := range targetFiles {
+		if f.Filename != "" && gitrev.CheckRepoPath(f.Filename) == nil {
+			targetSet[f.Filename] = struct{}{}
+		}
+	}
+	if len(targetSet) == 0 {
+		return openPRs, nil, nil, len(candidates), nil
+	}
+
+	var (
+		overlapping []SiblingPR
+		degraded    []string
+	)
+	for _, pr := range candidates {
+		sibFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, pr.Number, MaxPRFilesPerPR)
+		if fileErr != nil {
+			degraded = append(degraded, fmt.Sprintf("list_sibling_files_failed_pr_%d", pr.Number))
+			continue
+		}
+		var shared []string
+		for _, f := range sibFiles {
+			if _, ok := targetSet[f.Filename]; ok {
+				shared = append(shared, f.Filename)
+			}
+		}
+		if len(shared) == 0 {
+			continue
+		}
+		sort.Strings(shared)
+		overlapping = append(overlapping, SiblingPR{
+			Number:           pr.Number,
+			HeadSHA:          pr.Head.SHA,
+			BaseSHA:          pr.Base.SHA,
+			OverlappingPaths: shared,
+		})
+		if len(overlapping) >= MaxSiblingFetches {
+			break
+		}
+	}
+	return openPRs, nil, overlapping, len(candidates), degraded
+}
+
+func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob, checkRunName string) *CheckRunRequest {
+	headSHA := job.headSHA
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
 			Name:       checkRunName,
@@ -900,11 +1077,11 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, headSHA string, in
 
 	entReq := EntitlementRequest{
 		HeadSHA:              headSHA,
-		InstallationID:       installationID,
-		RepositoryID:         fmt.Sprintf("%d", repo.ID),
-		RepositoryName:       owner + "/" + repoName,
-		RepositoryOwnerID:    repo.Owner.ID,
-		RepositoryVisibility: repo.NormalizedVisibility(),
+		InstallationID:       job.installation.ID,
+		RepositoryID:         fmt.Sprintf("%d", job.repository.ID),
+		RepositoryName:       job.owner + "/" + job.repoName,
+		RepositoryOwnerID:    job.repository.Owner.ID,
+		RepositoryVisibility: job.repository.NormalizedVisibility(),
 	}
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
 	if err == nil && res.Allowed {
