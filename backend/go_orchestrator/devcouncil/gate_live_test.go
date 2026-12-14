@@ -107,3 +107,39 @@ func TestALiveHostFollowsTheGateConfigAndFailsClosedWhenItCannotRead(t *testing.
 		t.Errorf("no blocking gate_config_invalid gap: %v", ver["blocking_gaps"])
 	}
 }
+
+func TestVerifyTaskReturnsSkippedPayloadUnderValidModeOff(t *testing.T) {
+	root := t.TempDir()
+	cfg := filepath.Join(root, ".devcouncil", "config.yaml")
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, []byte("gates:\n  mode: off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	client := store.New(testsupport.DCStore(t), filepath.Join(t.TempDir(), "state.sqlite"))
+	t.Cleanup(client.Close)
+	if _, err := client.ActiveLeases(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	testsupport.SeedTask(t, client.DB, testsupport.TaskSeed{ID: "TASK-OFF", Title: "off"})
+	reg := devcouncil.NewRegistry(root, client, nil)
+
+	co := call(t, reg, "devcouncil_checkout_task", map[string]any{"task_id": "TASK-OFF", "client_id": "c1"})
+	ver := call(t, reg, "devcouncil_verify_task", map[string]any{"task_id": "TASK-OFF", "lease_token": co["lease_token"]})
+	if ver["ok"] != true {
+		t.Fatalf("verify_task under valid mode off failed: %v", ver)
+	}
+	if ver["code"] == "verify_error" {
+		t.Fatalf("verify_task returned verify_error instead of skipped MCP payload: %v", ver)
+	}
+	if ver["status"] != "skipped" {
+		t.Errorf("status = %v, want skipped (payload=%v)", ver["status"], ver)
+	}
+	if ver["passed"] != false {
+		t.Errorf("passed = %v, want false", ver["passed"])
+	}
+	if ver["verification_skipped"] != true {
+		t.Errorf("verification_skipped = %v, want true", ver["verification_skipped"])
+	}
+}
