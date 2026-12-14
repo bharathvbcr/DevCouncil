@@ -298,3 +298,207 @@ fn the_binary_does_not_follow_a_diff_path_out_of_root() {
         "a path outside --root was read as the post-change source: {reply}"
     );
 }
+
+#[test]
+fn javascript_and_jsx_files_are_parsed_for_stubs_and_test_rigor() {
+    let diff = "\
+diff --git a/src/auth.js b/src/auth.js
+new file mode 100644
+--- /dev/null
++++ b/src/auth.js
+@@ -0,0 +1,7 @@
++export function login() {}
++export function logout() {
++  // TODO
++}
++export function refresh() {
++  throw new Error(\"not implemented\");
++}
+diff --git a/tests/auth.test.js b/tests/auth.test.js
+new file mode 100644
+--- /dev/null
++++ b/tests/auth.test.js
+@@ -0,0 +1,2 @@
++test.skip(\"auth works\", () => { expect(1).toBe(1); });
++test(\"hollow\", () => { const x = 1; });
+diff --git a/src/App.jsx b/src/App.jsx
+new file mode 100644
+--- /dev/null
++++ b/src/App.jsx
+@@ -0,0 +1,4 @@
++export function App() {
++  throw new Error(\"not implemented\");
++}
++export const el = <div />;
+diff --git a/src/mod.mjs b/src/mod.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/mod.mjs
+@@ -0,0 +1 @@
++export function emptyMjs() {}
+diff --git a/src/mod.cjs b/src/mod.cjs
+new file mode 100644
+--- /dev/null
++++ b/src/mod.cjs
+@@ -0,0 +1 @@
++function emptyCjs() {}
+";
+    let files = dc_verify::parse_unified(diff).unwrap();
+    let report = dc_verify::rigor::detect_stubs_report(&files, &|_| None);
+    assert!(
+        report.unparsed.is_empty(),
+        "JS/JSX/MJS/CJS files must not degrade as unparsed: {:?}",
+        report.unparsed
+    );
+    assert_eq!(report.parsed_files, 5);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.path == "src/auth.js" && f.gate == "stub_detection" && f.line == 1),
+        "empty function in src/auth.js should be detected: {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().any(|f| f.path == "src/auth.js"
+            && f.gate == "stub_detection"
+            && f.severity == dc_verify::rigor::Severity::Blocking
+            && f.line == 2),
+        "unfinished empty function in src/auth.js should block: {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().any(|f| f.path == "src/auth.js"
+            && f.gate == "stub_detection"
+            && f.severity == dc_verify::rigor::Severity::Blocking
+            && f.line == 6),
+        "throw new Error(\"not implemented\") in src/auth.js should block: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.path == "tests/auth.test.js" && f.gate == "skipped_test"),
+        "test.skip in tests/auth.test.js should be detected: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.path == "tests/auth.test.js" && f.gate == "assert_free_test"),
+        "assert-free test in tests/auth.test.js should be detected: {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().any(|f| f.path == "src/App.jsx"
+            && f.gate == "stub_detection"
+            && f.severity == dc_verify::rigor::Severity::Blocking),
+        "JSX placeholder should block: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.path == "src/mod.mjs" && f.gate == "stub_detection"),
+        "empty function in .mjs should be detected: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.path == "src/mod.cjs" && f.gate == "stub_detection"),
+        "empty function in .cjs should be detected: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn unsupported_code_languages_degrade_while_docs_and_data_do_not() {
+    let diff = "\
+diff --git a/scripts/deploy.sh b/scripts/deploy.sh
+new file mode 100644
+--- /dev/null
++++ b/scripts/deploy.sh
+@@ -0,0 +1,2 @@
++#!/usr/bin/env bash
++echo \"deploying\"
+diff --git a/lib/helper.rb b/lib/helper.rb
+new file mode 100644
+--- /dev/null
++++ b/lib/helper.rb
+@@ -0,0 +1,2 @@
++def helper
++end
+diff --git a/README.md b/README.md
+new file mode 100644
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1 @@
++# Hello
+diff --git a/notes.txt b/notes.txt
+new file mode 100644
+--- /dev/null
++++ b/notes.txt
+@@ -0,0 +1 @@
++note
+diff --git a/config.json b/config.json
+new file mode 100644
+--- /dev/null
++++ b/config.json
+@@ -0,0 +1 @@
++{\"ok\": true}
+diff --git a/config.yaml b/config.yaml
+new file mode 100644
+--- /dev/null
++++ b/config.yaml
+@@ -0,0 +1 @@
++ok: true
+diff --git a/config.toml b/config.toml
+new file mode 100644
+--- /dev/null
++++ b/config.toml
+@@ -0,0 +1 @@
++ok = true
+";
+    let files = dc_verify::parse_unified(diff).unwrap();
+    let report = dc_verify::rigor::detect_stubs_report(&files, &|_| None);
+    let degraded_paths: Vec<&str> = report.unparsed.iter().map(|u| u.path.as_str()).collect();
+    assert_eq!(degraded_paths, vec!["scripts/deploy.sh", "lib/helper.rb"]);
+    for u in &report.unparsed {
+        assert_eq!(
+            u.reason,
+            dc_verify::stub_ast::Unparsed::UnsupportedLanguage.as_str()
+        );
+    }
+}
+
+#[test]
+fn allow_stub_never_downgrades_skipped_or_assert_free_tests() {
+    let diff = "\
+diff --git a/tests/auth.test.js b/tests/auth.test.js
+new file mode 100644
+--- /dev/null
++++ b/tests/auth.test.js
+@@ -0,0 +1,4 @@
++// allow-stub: later
++test.skip(\"auth works\", () => { expect(1).toBe(1); });
++// allow-stub: later
++test(\"hollow\", () => { const x = 1; });
+";
+    let files = dc_verify::parse_unified(diff).unwrap();
+    let report = dc_verify::rigor::detect_stubs_report(&files, &|_| None);
+    assert!(
+        report.findings.iter().any(|f| f.gate == "skipped_test"),
+        "allow-stub must never downgrade skipped_test: {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().any(|f| f.gate == "assert_free_test"),
+        "allow-stub must never downgrade assert_free_test: {:?}",
+        report.findings
+    );
+}

@@ -526,3 +526,81 @@ fn java_facts_capture_generic_annotated_types_type_params_ctors_and_anon_subclas
         serde_json::from_str(&json).expect("deserialize");
     assert_eq!(reloaded.java_facts.as_ref(), Some(facts));
 }
+
+#[test]
+fn typescript_abstract_class_and_interface_extract_heritage() {
+    for path in ["W.ts", "W.tsx"] {
+        let abs = extract_file(
+            path,
+            "abstract class AbsDerived extends Base implements IFace { abstract m(): void; }\n",
+        );
+        let extends: Vec<(&str, Option<&str>)> = abs
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Heritage)
+            .map(|r| (r.name.as_str(), r.enclosing_symbol.as_deref()))
+            .collect();
+        let implements: Vec<(&str, Option<&str>)> = abs
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::HeritageInterface)
+            .map(|r| (r.name.as_str(), r.enclosing_symbol.as_deref()))
+            .collect();
+        let expected_owner = format!("{path}::AbsDerived");
+        assert_eq!(
+            extends,
+            vec![("Base", Some(expected_owner.as_str()))],
+            "{path}: abstract class extends"
+        );
+        assert_eq!(
+            implements,
+            vec![("IFace", Some(expected_owner.as_str()))],
+            "{path}: abstract class implements"
+        );
+
+        let iface = extract_file(
+            path,
+            "interface SubFace extends IFace, OtherFace<string> { id: string; }\n",
+        );
+        let mut iface_extends: Vec<(&str, Option<&str>)> = iface
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Heritage)
+            .map(|r| (r.name.as_str(), r.enclosing_symbol.as_deref()))
+            .collect();
+        iface_extends.sort();
+        let expected_iface = format!("{path}::SubFace");
+        assert_eq!(
+            iface_extends,
+            vec![
+                ("IFace", Some(expected_iface.as_str())),
+                ("OtherFace", Some(expected_iface.as_str())),
+            ],
+            "{path}: interface extends"
+        );
+    }
+}
+
+#[test]
+fn rust_trait_extracts_supertraits_and_ignores_lifetime_bounds() {
+    let extraction = extract_file(
+        "traits.rs",
+        "pub trait SubTrait: BaseTrait + OtherTrait<u32> + 'static {\n    fn run(&self);\n}\n",
+    );
+    let mut extends: Vec<(&str, Option<&str>)> = extraction
+        .references
+        .iter()
+        .filter(|r| r.kind == ReferenceKind::Heritage)
+        .map(|r| (r.name.as_str(), r.enclosing_symbol.as_deref()))
+        .collect();
+    extends.sort();
+    assert_eq!(
+        extends,
+        vec![
+            ("BaseTrait", Some("traits.rs::SubTrait")),
+            ("OtherTrait", Some("traits.rs::SubTrait")),
+        ],
+        "supertraits should be attributed to SubTrait and lifetime bounds ignored: {:?}",
+        extraction.references
+    );
+}
