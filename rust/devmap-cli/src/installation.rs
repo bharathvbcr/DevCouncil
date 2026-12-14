@@ -2373,6 +2373,61 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
     ))
 }
 
+/// Whether a DevMap `UserPromptSubmit` hook is configured for `cwd` in the
+/// active Claude profile, project `.claude/settings*.json`, an enabled Claude
+/// DevMap plugin, or a project `.codex-plugin/hooks/hooks.json`. Read-only.
+pub(crate) fn user_prompt_submit_configured(cwd: &Path) -> bool {
+    let project_settings = cwd.join(".claude");
+    let mut settings_docs = vec![
+        project_settings.join("settings.json"),
+        project_settings.join("settings.local.json"),
+        cwd.join(".codex-plugin").join("hooks").join("hooks.json"),
+    ];
+    let mut plugin_docs = Vec::new();
+    if let Some(home) = user_home_dir() {
+        let config_dir = claude::claude_config_dir(&home);
+        settings_docs.push(config_dir.join("settings.json"));
+        let install = claude::claude_plugin_install(&home);
+        if install.enabled == Some(true) {
+            for plugin in &install.loaded {
+                plugin_docs.push(plugin.dir.join("hooks").join("hooks.json"));
+            }
+        }
+    }
+    user_prompt_submit_configured_in(&settings_docs, &plugin_docs)
+}
+
+/// [`user_prompt_submit_configured`] over explicit settings and plugin hook
+/// documents.
+pub(crate) fn user_prompt_submit_configured_in(
+    settings_docs: &[PathBuf],
+    plugin_docs: &[PathBuf],
+) -> bool {
+    let read_hooks = |path: &Path| -> Option<serde_json::Value> {
+        let text = integrate::read_host_config(path).ok()?;
+        let config: serde_json::Value = serde_json::from_str(&text).ok()?;
+        config.get("hooks").cloned()
+    };
+    for path in settings_docs {
+        if let Some(hooks) = read_hooks(path) {
+            if hooks
+                .get("UserPromptSubmit")
+                .is_some_and(|entry| entry.to_string().contains("devmap"))
+            {
+                return true;
+            }
+        }
+    }
+    for path in plugin_docs {
+        if let Some(hooks) = read_hooks(path) {
+            if hooks.get("UserPromptSubmit").is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Dev Map's PostToolUse hook is installed with a matcher older than the one
 /// this binary writes.
 ///

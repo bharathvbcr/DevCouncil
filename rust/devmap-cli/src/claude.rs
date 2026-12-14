@@ -1704,11 +1704,14 @@ pub fn hooks_block(executable: &Path, subcommands: &[String]) -> anyhow::Result<
     hooks_block_without(executable, subcommands, &[])
 }
 
-/// Events in [`DEVMAP_HOOKS`] that Codex does not document; the documented
-/// list and its source page are `CODEX_DOCUMENTED_EVENTS` below. Codex has no
-/// failure event; it runs `PostToolUse` for Bash after a non-zero exit too
-/// (same page), so a failed shell write is still refreshed.
-const CODEX_UNSUPPORTED_EVENTS: &[&str] = &["PostToolUseFailure"];
+/// Events in [`DEVMAP_HOOKS`] omitted from Codex's `hooks.json`:
+/// - `PostToolUseFailure`: Codex does not document a failure event (the
+///   documented list is `CODEX_DOCUMENTED_EVENTS` below); it runs `PostToolUse`
+///   for Bash after a non-zero exit too, so failed shell writes still refresh.
+/// - `UserPromptSubmit`: Codex does not export a runtime-verified host session
+///   environment variable to MCP servers, so `attribution_seen` would remain
+///   false and the nudge hook would stay permanently silent.
+const CODEX_UNSUPPORTED_EVENTS: &[&str] = &["PostToolUseFailure", "UserPromptSubmit"];
 
 /// The hook events Codex documents (https://learn.chatgpt.com/docs/hooks, read
 /// 2026-11-22). A test holds every rendered Codex `hooks.json` to this list, so
@@ -3767,6 +3770,7 @@ mod tests {
             if is_codex {
                 codex += 1;
                 assert!(document["hooks"].get("PostToolUseFailure").is_none());
+                assert!(document["hooks"].get("UserPromptSubmit").is_none());
                 assert!(document["hooks"]["PostToolUse"].is_array());
                 for event in document["hooks"].as_object().unwrap().keys() {
                     assert!(
@@ -3776,6 +3780,7 @@ mod tests {
                 }
             } else {
                 assert!(document["hooks"]["PostToolUseFailure"].is_array());
+                assert!(document["hooks"]["UserPromptSubmit"].is_array());
             }
         }
         assert_eq!(codex, 1);

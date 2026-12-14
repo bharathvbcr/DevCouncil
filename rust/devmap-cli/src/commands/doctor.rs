@@ -10,7 +10,7 @@ use crate::installation::{
     duplicate_registration_message, host_command_defect_warning, host_mcp_binary_inventory,
     inventory_devmap_binaries, mcp_registration_inventory, missing_binary_warning,
     plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning, profile_hooks_warning,
-    stale_server_warning, stray_state_warning, user_home_dir,
+    stale_server_warning, stray_state_warning, user_home_dir, user_prompt_submit_configured,
 };
 use crate::output::emit_json;
 
@@ -120,6 +120,7 @@ fn doctor_report(
             &crate::hook::canonicalize_existing(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
+        "session_attribution_warning": session_attribution_warning(db, &abs_root),
         "session_telemetry_warning": crate::session::zero_query_sessions_warning(db),
         "mcp_registrations": mcp_registrations,
         "host_mcp_binaries": host_mcp_binary_inventory(&abs_root),
@@ -133,6 +134,31 @@ fn doctor_report(
     });
     extend_agent_tools(&mut report, root);
     Ok(report)
+}
+
+/// Warn when a DevMap `UserPromptSubmit` hook is configured on a store where
+/// `attribution_seen` is false, which silently suppresses every zero-query
+/// prompt nudge until attribution capability or an attributed query is
+/// recorded. Read-only.
+fn session_attribution_warning(db: &Path, cwd: &Path) -> Option<String> {
+    session_attribution_warning_for(db, user_prompt_submit_configured(cwd))
+}
+
+fn session_attribution_warning_for(db: &Path, prompt_hook_configured: bool) -> Option<String> {
+    if !prompt_hook_configured
+        || !devmap_serve::session_log::has_store_anchor(db)
+        || devmap_serve::session_log::attribution_seen(db)
+    {
+        return None;
+    }
+    Some(format!(
+        "UserPromptSubmit hook is configured, but session attribution has never been seen beside \
+         {} (`attribution_seen` is false), so zero-query prompt nudges are suppressed; start a \
+         session from a host that exports {} (triggering MCP `initialize` or `SessionStart`) or \
+         remove `UserPromptSubmit` on hosts without session attribution",
+        db.display(),
+        devmap_serve::session_log::HOST_SESSION_ENV,
+    ))
 }
 
 /// Whether every skill file recorded in `.devcouncil-skills.json` under `root`
@@ -788,5 +814,85 @@ mod tests {
             "git": { "warning": "git too old", "error": null },
         });
         assert!(has_active_warnings(&with_git_warning));
+    }
+
+    #[test]
+    fn session_attribution_warning_detects_deadlock_and_clears_after_capability() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-doctor-attr-warning-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let codeintel = dir.join("codeintel");
+        std::fs::create_dir_all(&codeintel).unwrap();
+        let db = codeintel.join("devmap.sqlite");
+
+        // No store anchor yet -> no warning.
+        assert!(session_attribution_warning_for(&db, true).is_none());
+
+        // Store exists, UserPromptSubmit not configured -> no warning.
+        std::fs::write(&db, b"").unwrap();
+        assert!(session_attribution_warning_for(&db, false).is_none());
+
+        // Store exists, UserPromptSubmit configured, attribution_seen == false -> warns.
+        let warning = session_attribution_warning_for(&db, true)
+            .expect("expected attribution deadlock warning");
+        assert!(warning.contains("UserPromptSubmit"), "{warning}");
+        assert!(warning.contains("attribution_seen"), "{warning}");
+        assert!(
+            !devmap_serve::session_log::sessions_dir(&db).exists(),
+            "doctor attribution check must remain read-only"
+        );
+
+        // Recording attribution capability clears the warning.
+        assert!(devmap_serve::session_log::record_attribution_capability(&db).unwrap());
+        assert!(session_attribution_warning_for(&db, true).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_prompt_submit_configured_in_detects_project_settings_and_plugin_hooks() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-doctor-ups-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let settings = dir.join("settings.json");
+        let plugin = dir.join("hooks.json");
+
+        assert!(!crate::installation::user_prompt_submit_configured_in(
+            std::slice::from_ref(&settings),
+            std::slice::from_ref(&plugin),
+        ));
+
+        // Non-devmap UserPromptSubmit in settings.json does not match.
+        std::fs::write(
+            &settings,
+            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(!crate::installation::user_prompt_submit_configured_in(
+            std::slice::from_ref(&settings),
+            &[],
+        ));
+
+        // DevMap UserPromptSubmit in settings.json matches.
+        std::fs::write(
+            &settings,
+            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"'/usr/local/bin/devmap' hook user-prompt-submit"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(crate::installation::user_prompt_submit_configured_in(
+            std::slice::from_ref(&settings),
+            &[],
+        ));
+
+        // Enabled DevMap plugin hooks.json with UserPromptSubmit matches.
+        std::fs::write(&plugin, r#"{"hooks":{"UserPromptSubmit":[]}}"#).unwrap();
+        assert!(crate::installation::user_prompt_submit_configured_in(
+            &[],
+            std::slice::from_ref(&plugin),
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

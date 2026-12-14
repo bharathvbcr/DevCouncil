@@ -324,6 +324,27 @@ untracked registry lists, or call through an unpinned server.",
             *crate::lock_recover(&self.unusable_mcp_roots) = skipped.saturating_add(overflow);
             *crate::lock_recover(roots_error) = None;
         }
+        self.record_attribution_capability();
+    }
+
+    /// Record attribution capability beside the resolved store when this server
+    /// process carries a recognized host session variable.
+    pub(crate) fn record_attribution_capability(&self) {
+        if crate::session_log::host_session_id().is_none() {
+            return;
+        }
+        self.record_attribution_capability_now();
+    }
+
+    /// Record attribution capability beside the resolved store unconditionally
+    /// (split out for deterministic unit testing without mutating process env).
+    fn record_attribution_capability_now(&self) {
+        let Ok(db_path) = self.resolve_path() else {
+            return;
+        };
+        if let Err(error) = crate::session_log::record_attribution_capability(&db_path) {
+            tracing::warn!("attribution capability marker skipped: {error}");
+        }
     }
 
     /// Apply a sequenced `devmap-roots-N` result. Returns false when `seq` is
@@ -5349,6 +5370,7 @@ pub async fn handle_method_cancellable(
         mcp_negotiation::RequestDecision::Initialize { protocol_version } => {
             let result = initialize_result(protocol_version, store.tool_set());
             store.set_client_has_roots(client_advertises_roots(params.as_ref()));
+            store.record_attribution_capability();
             result
         }
         mcp_negotiation::RequestDecision::Discover { .. } => discover_result(store.tool_set()),
@@ -7962,6 +7984,29 @@ mod cache_open_stat_and_poison_tests {
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
         assert_eq!(contract_keys.len(), 29);
+    }
+
+    #[test]
+    fn store_slot_records_attribution_capability_only_when_store_anchor_exists() {
+        let scratch_dir = scratch("mcp-attr-cap");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+
+        let slot = StoreSlot::resolving(None, root.clone(), None);
+        assert!(!crate::session_log::attribution_seen(&db));
+        slot.record_attribution_capability_now();
+        assert!(crate::session_log::attribution_seen(&db));
+        assert!(!crate::session_log::session_has_queried(&db, "s-init"));
+        assert!(!crate::session_log::queried_dir(&db).exists());
+
+        // An unresolved directory with no store anchor creates no sessions/ directory.
+        let empty_dir = scratch("mcp-attr-empty");
+        let empty_root = empty_dir.0.canonicalize().unwrap();
+        let empty_slot = StoreSlot::resolving(None, empty_root.clone(), None);
+        empty_slot.record_attribution_capability_now();
+        let missing_db = devmap_extract::paths::store_path(&empty_root);
+        assert!(!crate::session_log::sessions_dir(&missing_db).exists());
+        assert!(!crate::session_log::attribution_seen(&missing_db));
     }
 
     #[tokio::test]
