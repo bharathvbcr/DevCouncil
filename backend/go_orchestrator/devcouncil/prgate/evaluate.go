@@ -242,17 +242,25 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	var diffCheckQ *DiffCheckQualification
-	// reportedBreaks holds the identities of breaks the range diff-check has
-	// already reported; the preview and shape-check producers below skip a
-	// break with the same identity so each break is reported once.
-	reportedBreaks := map[string]struct{}{}
-	if in.DiffCheck != nil || in.DiffCheckErr != nil {
-		dcQ, dcFindings, dcDegraded := QualifyDiffCheck(in.DiffCheck, in.DiffCheckErr, in.HeadSHA, mode)
-		diffCheckQ = &dcQ
-		if dcQ.Available {
-			reportedBreaks = diffCheckBreakKeys(in.DiffCheck)
+	// breaks holds the breaks the range diff-check has already reported, with
+	// their finding indexes; the preview and shape-check producers below fold
+	// a copy of the same break into that finding (keeping the stronger
+	// severity and blocking flag) instead of reporting it twice.
+	var breaks reportedBreaks
+	// strengthen folds a second copy of a break into the kept finding.
+	strengthen := func(index int, severity string, blocking bool) {
+		if strengthenFinding(&findings[index], severity, blocking) {
+			advisoryCount--
+			blockingCount++
 		}
-		for _, item := range dcFindings {
+	}
+	if in.DiffCheck != nil || in.DiffCheckErr != nil {
+		dcQ, dcFindings, dcBreaks, dcDegraded := qualifyDiffCheck(in.DiffCheck, in.DiffCheckErr, in.HeadSHA, mode)
+		diffCheckQ = &dcQ
+		for i, item := range dcFindings {
+			if dcQ.Available {
+				breaks.add(len(findings), dcBreaks[i])
+			}
 			findings = append(findings, item)
 			if item.Blocking {
 				blockingCount++
@@ -328,7 +336,8 @@ func Evaluate(in EvalInput) Report {
 			if gapType == "" {
 				continue
 			}
-			if _, dup := reportedBreaks[breakingSymbolKey(gapType, path, sym.QualifiedName)]; dup {
+			if idx, dup := breaks.takeSymbol(breakingSymbolKey(gapType, path, sym.QualifiedName)); dup {
+				strengthen(idx, "high", blockingBreaking)
 				continue
 			}
 			previewFindingSeq++
@@ -368,29 +377,36 @@ func Evaluate(in EvalInput) Report {
 				Message: FixedDegradedMessage("shape_check_incomplete"),
 			})
 		}
-		seenMismatch := make(map[string]struct{})
+		// Every distinct route row, mismatched or not: matching a diff-check
+		// break needs to know how many routes share its verb and path.
+		// A key listed twice keeps a mismatched copy over a clean one.
+		seenRow := make(map[string]int)
+		var rows []devmap.ShapeCheckItem
+		for _, list := range [][]devmap.ShapeCheckItem{in.ShapeCheck.Mismatches, in.ShapeCheck.Checks} {
+			for _, c := range list {
+				key := shapeRowKey(c)
+				if at, dup := seenRow[key]; dup {
+					if shapeRowIsMismatch(c) && !shapeRowIsMismatch(rows[at]) {
+						rows[at] = c
+					}
+					continue
+				}
+				seenRow[key] = len(rows)
+				rows = append(rows, c)
+			}
+		}
+		matchedRoutes := breaks.matchRoutes(rows)
 		var mismatchKeys []string
-		collectMismatch := func(c devmap.ShapeCheckItem) {
-			if !c.Mismatch && len(c.MissingInHandler) == 0 {
-				return
+		for _, c := range rows {
+			if !shapeRowIsMismatch(c) {
+				continue
 			}
-			key := c.RouteID
-			if key == "" {
-				key = c.Verb + " " + c.Route
+			key := shapeRowKey(c)
+			if idx, dup := matchedRoutes[key]; dup {
+				strengthen(idx, "high", blockingBreaking)
+				continue
 			}
-			if _, dup := reportedBreaks[apiShapeRouteKey(c.Verb, c.Route, c.RouteID)]; dup {
-				return
-			}
-			if _, dup := seenMismatch[key]; !dup {
-				seenMismatch[key] = struct{}{}
-				mismatchKeys = append(mismatchKeys, key)
-			}
-		}
-		for _, m := range in.ShapeCheck.Mismatches {
-			collectMismatch(m)
-		}
-		for _, c := range in.ShapeCheck.Checks {
-			collectMismatch(c)
+			mismatchKeys = append(mismatchKeys, key)
 		}
 		sort.Strings(mismatchKeys)
 		for i := range mismatchKeys {

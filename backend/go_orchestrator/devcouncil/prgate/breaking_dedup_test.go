@@ -220,3 +220,182 @@ func TestEvaluateBreakSeenByOneProducerIsStillReported(t *testing.T) {
 type errDiffCheckForTest struct{}
 
 func (errDiffCheckForTest) Error() string { return "diff-check unavailable" }
+
+// twoFilesSameRoute builds a shape-check report where two files each serve
+// GET /users (DevMap route ids "svc_a/api.py::GET /users" and
+// "svc_b/api.py::GET /users") and both handlers miss a field their consumers
+// read: two distinct breaks that share a verb and a path.
+func twoFilesSameRoute() *devmap.ShapeCheckReport {
+	a := devmap.ShapeCheckItem{Route: "/users", Verb: "GET", RouteID: "svc_a/api.py::GET /users", MissingInHandler: []string{"email"}, Mismatch: true, Verdict: "mismatch", ConsumerCount: 1}
+	b := devmap.ShapeCheckItem{Route: "/users", Verb: "GET", RouteID: "svc_b/api.py::GET /users", MissingInHandler: []string{"email"}, Mismatch: true, Verdict: "mismatch", ConsumerCount: 1}
+	return &devmap.ShapeCheckReport{
+		Checks:        []devmap.ShapeCheckItem{a, b},
+		MismatchCount: 2,
+		Mismatches:    []devmap.ShapeCheckItem{a, b},
+		Scan:          devmap.RouteScanStatus{Complete: true},
+	}
+}
+
+func routeOnlyDiffCheck(headSHA, path string) *devmap.DiffCheck {
+	base := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	return &devmap.DiffCheck{
+		Change: base + ".." + headSHA, BaseSHA: base, HeadSHA: headSHA, Complete: true, FilesTotal: 1, FilesChecked: 1,
+		Findings: []devmap.DiffCheckFinding{{
+			Kind: "api_shape_mismatch", Path: path, Route: "/users", Verb: "GET", MissingInHandler: []string{"email"},
+		}},
+		Degraded: []devmap.DiffCheckDegraded{},
+	}
+}
+
+// Two routes with the same verb and path in different files are two breaks.
+// When the diff-check reports only svc_a's, svc_b's break - seen only by
+// shape-check - must still be reported: 2 findings, not 1.
+func TestEvaluateSameVerbAndPathInTwoFilesAreTwoBreaks(t *testing.T) {
+	headSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	rng, blast := baseCleanRangeAndBlast(headSHA)
+	rep := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HeadSHA: headSHA, Range: rng, Blast: blast,
+		DiffCheck: routeOnlyDiffCheck(headSHA, "svc_a/api.py"), ShapeCheck: twoFilesSameRoute(),
+	})
+	got := countGapTypes(rep.Findings)
+	if rep.Summary.BlockingFindings != 2 || got["api_shape_mismatch"] != 2 {
+		t.Fatalf("blocking=%d api_shape_mismatch=%d want 2/2: %+v", rep.Summary.BlockingFindings, got["api_shape_mismatch"], rep.Findings)
+	}
+	// The svc_a break is the diff-check copy (it carries the path); the
+	// svc_b break is the shape-check copy.
+	withPath := 0
+	for _, f := range rep.Findings {
+		if f.GapType == "api_shape_mismatch" && f.Path == "svc_a/api.py" {
+			withPath++
+		}
+	}
+	if withPath != 1 {
+		t.Fatalf("want the svc_a diff-check finding kept once, got %d: %+v", withPath, rep.Findings)
+	}
+}
+
+// A diff-check route finding whose file does not identify the route (no path,
+// or a consumer file that declares neither route) is not matched when more
+// than one shape-check route shares its verb and path: all three copies are
+// reported rather than one route's break dropped on a guess. With a single
+// candidate route the same finding still de-duplicates.
+func TestEvaluateRouteFindingWithoutIdentifyingFileIsNotGuessed(t *testing.T) {
+	headSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	base := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	rng, blast := baseCleanRangeAndBlast(headSHA)
+	for _, path := range []string{"", "web/client.ts"} {
+		rep := Evaluate(EvalInput{
+			Mode: "enforce", BaseSHA: base, HeadSHA: headSHA, Range: rng, Blast: blast,
+			DiffCheck: routeOnlyDiffCheck(headSHA, path), ShapeCheck: twoFilesSameRoute(),
+		})
+		got := countGapTypes(rep.Findings)
+		if rep.Summary.BlockingFindings != 3 || got["api_shape_mismatch"] != 3 {
+			t.Fatalf("path %q: blocking=%d api_shape_mismatch=%d want 3/3: %+v", path, rep.Summary.BlockingFindings, got["api_shape_mismatch"], rep.Findings)
+		}
+	}
+
+	single := twoFilesSameRoute()
+	single.Checks = single.Checks[:1]
+	single.Mismatches = single.Mismatches[:1]
+	single.MismatchCount = 1
+	rep := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: base, HeadSHA: headSHA, Range: rng, Blast: blast,
+		DiffCheck: routeOnlyDiffCheck(headSHA, ""), ShapeCheck: single,
+	})
+	if got := countGapTypes(rep.Findings); rep.Summary.BlockingFindings != 1 || got["api_shape_mismatch"] != 1 {
+		t.Fatalf("single candidate route: blocking=%d api_shape_mismatch=%d want 1/1: %+v", rep.Summary.BlockingFindings, got["api_shape_mismatch"], rep.Findings)
+	}
+}
+
+// Overloads can share one qualified name in one file. The diff-check reports
+// at most one finding per qualified name, the preview one per symbol row, so
+// two removed overloads are two breaks even though one key names both.
+func TestEvaluateOverloadsSharingAQualifiedNameAreNotMerged(t *testing.T) {
+	headSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	base := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	rng, blast := baseCleanRangeAndBlast(headSHA)
+	line3 := 3
+	dc := &devmap.DiffCheck{
+		Change: base + ".." + headSHA, BaseSHA: base, HeadSHA: headSHA, Complete: true, FilesTotal: 1, FilesChecked: 1,
+		Findings: []devmap.DiffCheckFinding{{
+			Kind: "breaking_symbol_removed", Path: "src/shape.cpp", Line: &line3, Symbol: "area", QualifiedName: "src/shape.cpp::Shape::area",
+		}},
+		Degraded: []devmap.DiffCheckDegraded{},
+	}
+	previews := []PreviewCheckResult{{
+		Path: "src/shape.cpp",
+		Report: &devmap.PreviewReport{
+			FilePath: "src/shape.cpp", ParseStatus: "Clean", DeltaAvailable: true, FileIsIndexed: true, ComparedAgainst: "disk",
+			Symbols: []devmap.PreviewSymbol{
+				{SymbolName: "area", QualifiedName: "src/shape.cpp::Shape::area", Kind: "method", Change: devmap.PreviewChangeRemoved},
+				{SymbolName: "area", QualifiedName: "src/shape.cpp::Shape::area", Kind: "method", Change: devmap.PreviewChangeRemoved},
+			},
+			BrokenCallers: devmap.PreviewCallersPage{Items: []devmap.PreviewCaller{}},
+		},
+	}}
+	rep := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: base, HeadSHA: headSHA, Range: rng, Blast: blast,
+		DiffCheck: dc, Previews: previews,
+	})
+	if got := countGapTypes(rep.Findings); rep.Summary.BlockingFindings != 2 || got["breaking_symbol_removed"] != 2 {
+		t.Fatalf("blocking=%d removed=%d want 2/2: %+v", rep.Summary.BlockingFindings, got["breaking_symbol_removed"], rep.Findings)
+	}
+}
+
+// A diff-check finding of a kind pr-gate does not know is reported as a
+// signature change, but it is not known to be the preview's signature change
+// of the same symbol, so the two are not merged.
+func TestEvaluateUnknownDiffCheckKindIsNotMergedWithPreview(t *testing.T) {
+	headSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	base := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	rng, blast := baseCleanRangeAndBlast(headSHA)
+	_, previews, _ := dedupBreakFixture(headSHA)
+	line5 := 5
+	dc := &devmap.DiffCheck{
+		Change: base + ".." + headSHA, BaseSHA: base, HeadSHA: headSHA, Complete: true, FilesTotal: 1, FilesChecked: 1,
+		Findings: []devmap.DiffCheckFinding{{
+			Kind: "breaking_visibility_changed", Path: "src/api.go", Line: &line5, Symbol: "Run", QualifiedName: "src/api.go::Run",
+		}},
+		Degraded: []devmap.DiffCheckDegraded{},
+	}
+	rep := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: base, HeadSHA: headSHA, Range: rng, Blast: blast,
+		DiffCheck: dc, Previews: previews,
+	})
+	// Preview: RemovedFn removed + Run signature changed; diff-check: the
+	// unknown-kind finding on Run. Three findings, two of them on Run.
+	if got := countGapTypes(rep.Findings); rep.Summary.BlockingFindings != 3 || got["breaking_signature_changed"] != 2 {
+		t.Fatalf("blocking=%d signature_changed=%d want 3/2: %+v", rep.Summary.BlockingFindings, got["breaking_signature_changed"], rep.Findings)
+	}
+}
+
+// A break reported once must not end weaker than either producer alone would
+// have made it. In advisory mode the diff-check grades a break medium and the
+// preview and shape-check grade it high; the kept finding is high.
+func TestEvaluateDeduplicatedBreakKeepsTheStrongerSeverity(t *testing.T) {
+	headSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	rng, blast := baseCleanRangeAndBlast(headSHA)
+	dc, previews, shape := dedupBreakFixture(headSHA)
+	rep := Evaluate(EvalInput{
+		Mode: "advisory", BaseSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HeadSHA: headSHA, Range: rng, Blast: blast,
+		DiffCheck: dc, Previews: previews, ShapeCheck: shape,
+	})
+	if rep.Summary.BlockingFindings != 0 || rep.Summary.AdvisoryFindings != 3 || len(rep.Findings) != 3 {
+		t.Fatalf("blocking=%d advisory=%d findings=%d want 0/3/3: %+v", rep.Summary.BlockingFindings, rep.Summary.AdvisoryFindings, len(rep.Findings), rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if f.Severity != "high" || f.Blocking {
+			t.Fatalf("advisory dedup: want severity high, non-blocking, got %+v", f)
+		}
+	}
+
+	// strengthenFinding itself: never lowers a severity, and a blocking copy
+	// makes the kept finding blocking.
+	item := FindingItem{Severity: "high", Blocking: false}
+	if became := strengthenFinding(&item, "medium", true); !became || item.Severity != "high" || !item.Blocking {
+		t.Fatalf("strengthenFinding(high/false, medium/true) = %v %+v, want became=true high/true", became, item)
+	}
+	if became := strengthenFinding(&item, "high", false); became || !item.Blocking {
+		t.Fatalf("strengthenFinding must not clear blocking: became=%v %+v", became, item)
+	}
+}
