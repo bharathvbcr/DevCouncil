@@ -1139,7 +1139,8 @@ func everyGitPushIsDryRun(text string) bool {
 				continue
 			}
 			found = true
-			if !gitPushArgsDryRun(words[j+1:]) {
+			args, ok := pushArgsWithoutRedirects(words[j+1:])
+			if !ok || !gitPushArgsDryRun(args) {
 				return false
 			}
 		}
@@ -1147,12 +1148,45 @@ func everyGitPushIsDryRun(text string) bool {
 	return found
 }
 
+// pushArgsWithoutRedirects returns the words of a git push that git itself
+// is handed: a redirection operator and its target are the shell's, not
+// git's, so `git push origin feat <> -n` opens a file named -n and pushes for
+// real. Only an unquoted word that is wholly a redirection (`<>`, `2<>x`,
+// `<`, `2>&1`) is stepped over, with the next word when the target is not in
+// the operator's own word. Any other word holding `<` or `>` — an operator
+// glued to an argument (`-v< -n`), a quoted or escaped one, `{fd}<>` — is one
+// this scan cannot bound, and it reports false so the line is not read as a
+// dry run.
+func pushArgsWithoutRedirects(words []shellWord) ([]shellWord, bool) {
+	args := make([]shellWord, 0, len(words))
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		if !strings.ContainsAny(w.text, "<>") {
+			args = append(args, w)
+			continue
+		}
+		if w.anyQuoted {
+			return nil, false
+		}
+		targetIsNextWord, isRedirect := redirectionPrefix(w.text)
+		if !isRedirect {
+			return nil, false
+		}
+		if targetIsNextWord {
+			i++
+		}
+	}
+	return args, true
+}
+
 // gitPushArgsDryRun reports whether git push, given these arguments, runs as
-// a dry run.
+// a dry run. Only a plain literal word sets the dry run: a word sh expands
+// (`-n$x`, `-[n]`) is not the text git is handed.
 func gitPushArgsDryRun(args []shellWord) bool {
 	dryRun := false
 	for i := 0; i < len(args); i++ {
 		tok := args[i].text
+		literal := !args[i].expands
 		switch {
 		case tok == "--":
 			return dryRun
@@ -1183,7 +1217,7 @@ func gitPushArgsDryRun(args []shellWord) bool {
 					}
 					break
 				}
-				if tok[k] == 'n' {
+				if tok[k] == 'n' && literal {
 					dryRun = true
 				}
 			}
@@ -1194,8 +1228,10 @@ func gitPushArgsDryRun(args []shellWord) bool {
 
 // withoutSubstitutions returns text with every live substitution span that
 // liveSubstitutions reports — $( … ), $(( … )), a backtick span, <( … ) and
-// >( … ) — replaced by the inert word `_`, delimiters included. It reports
-// false when a span cannot be bounded.
+// >( … ) — and every ${ … } parameter expansion and legacy $[ … ] arithmetic
+// expansion replaced by the inert word `_`, delimiters included. The words
+// inside `${x:+ -n}` or `$[ -n ]` are not arguments of the command around
+// them. It reports false when a span cannot be bounded.
 func withoutSubstitutions(text string) (string, bool) {
 	if _, err := liveSubstitutions(text); err != nil {
 		return "", false
@@ -1239,6 +1275,12 @@ func withoutSubstitutions(text string) (string, bool) {
 				return "", false
 			}
 			next = end
+		case r == '$' && i+1 < n && (runes[i+1] == '{' || runes[i+1] == '['):
+			end, ok := scanExpansionSpan(runes, i, 0)
+			if !ok {
+				return "", false
+			}
+			next = end
 		}
 		if next < 0 {
 			out.WriteRune(r)
@@ -1249,6 +1291,74 @@ func withoutSubstitutions(text string) (string, bool) {
 		i = next
 	}
 	return out.String(), true
+}
+
+// scanExpansionSpan consumes a ${ … } or $[ … ] span starting at the `$` and
+// returns the index one past its close, or false when it does not close or
+// nests past maxSubstitutionDepth. Inside the span quotes are honoured, and
+// nested $( … ), $(( … )), backtick, ${ … } and $[ … ] spans are consumed
+// whole. A bare `{` does not nest in ${ … } — bash closes `${x:-{}` at the
+// first `}` — while `[` does nest in $[ … ], as in `$[ a[0] ]`.
+func scanExpansionSpan(runes []rune, start, depth int) (int, bool) {
+	n := len(runes)
+	if depth > maxSubstitutionDepth || start+1 >= n || runes[start] != '$' {
+		return 0, false
+	}
+	open := runes[start+1]
+	closer := '}'
+	if open == '[' {
+		closer = ']'
+	} else if open != '{' {
+		return 0, false
+	}
+	level := 1
+	quote := rune(0)
+	for j := start + 2; j < n; {
+		if next, nq, handled := shellQuoteStep(runes, j, quote); handled {
+			quote = nq
+			j = next
+			continue
+		}
+		r := runes[j]
+		switch {
+		case r == '$' && j+2 < n && runes[j+1] == '(' && runes[j+2] == '(':
+			_, next, ok := scanArithmetic(runes, j)
+			if !ok {
+				return 0, false
+			}
+			j = next
+		case r == '$' && j+1 < n && runes[j+1] == '(':
+			_, next, err := scanParenSpan(runes, j+1)
+			if err != nil {
+				return 0, false
+			}
+			j = next
+		case r == '`':
+			_, next, err := scanBacktickSpan(runes, j)
+			if err != nil {
+				return 0, false
+			}
+			j = next
+		case r == '$' && j+1 < n && (runes[j+1] == '{' || runes[j+1] == '['):
+			next, ok := scanExpansionSpan(runes, j, depth+1)
+			if !ok {
+				return 0, false
+			}
+			j = next
+		case quote == 0 && open == '[' && r == '[':
+			level++
+			j++
+		case quote == 0 && r == closer:
+			level--
+			if level == 0 {
+				return j + 1, true
+			}
+			j++
+		default:
+			j++
+		}
+	}
+	return 0, false
 }
 
 func (g CommandGate) noteHardRules(d Decision) Decision {

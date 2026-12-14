@@ -372,3 +372,74 @@ func TestRemotePushDryRunIsNotReadFromASubstitution(t *testing.T) {
 		}
 	}
 }
+
+// TestRemotePushDryRunIsNotReadFromAnExpansionOrARedirect pins that a -n or
+// --dry-run counts only as a plain literal argument of the git push itself.
+// Text inside $[ … ] or ${ … } is not an argument git is handed — `$[ -n ]`
+// is 0 and `${x:+ -n}` is empty while x is unset — and the target of a
+// redirection operator is a file the shell opens, so `<> -n` hands git no -n.
+// Each of these pushes for real and needs a grant.
+func TestRemotePushDryRunIsNotReadFromAnExpansionOrARedirect(t *testing.T) {
+	permissive := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"git *"}}
+	gate := CommandGate{HardRules: true}
+
+	for _, pushCmd := range []string{
+		"git push origin feat $[ -n ]",
+		"git push origin feat $[-n]",
+		"git push origin feat $[ 1 + a[ -n ] ]",
+		`git push origin feat "$[ -n ]"`,
+		"git push origin feat ${x:+ -n}",
+		"git push origin feat ${x:+ --dry-run}",
+		`git push origin feat "${x:+ -n}"`,
+		"git push origin feat ${x:+${y:- -n}}",
+		`git push origin feat ${x:-"}" -n}`,
+		"git push origin feat ${x:-$[ -n ]}",
+		"git push origin feat ${x:+ -n",
+		"git push origin feat $[ -n",
+		"git push origin feat <> -n",
+		"git push origin feat <>-n",
+		"git push origin feat < -n",
+		"git push origin feat 0<> -n",
+		"git push origin feat 3<> -n",
+		"git push origin feat {fd}<> -n",
+		"git push origin feat -v< -n",
+		"git push -o <> -n feat",
+		"git push origin feat <> --dry-run",
+		"git push origin feat -n$x",
+		"git push origin feat -[n]",
+	} {
+		d := gate.EvaluateCommand(pushCmd, permissive)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePush || d.Severity != Soft {
+			t.Errorf("%q pushes for real and must be soft-denied under %s, got %s (%s/%s)", pushCmd, RuleCommandRemotePush, d.Action, d.Rule, d.Severity)
+		}
+	}
+
+	// Already refused by another rung; pinned so the fix cannot open them.
+	for _, pushCmd := range []string{
+		"git push origin feat <<< -n",
+		"git push origin feat > -n",
+		"git push origin feat 2> -n",
+		"git push origin feat >> -n",
+		"git push origin feat >| -n",
+		"git push origin feat &> -n",
+	} {
+		if d := gate.EvaluateCommand(pushCmd, permissive); !d.Blocked() {
+			t.Errorf("%q pushes for real and must be denied, got %s (%s)", pushCmd, d.Action, d.Rule)
+		}
+	}
+
+	for _, pushCmd := range []string{
+		"git push --dry-run origin feat",
+		"git push -n origin feat",
+		`git push origin feat "-n"`,
+		"git push origin feat '--dry-run'",
+		"git push -n origin ${BRANCH}",
+		`git push --dry-run origin "${BRANCH}"`,
+		"git push -n origin feat${x:+-n}",
+		`git push origin ${x:-"}"} -n`,
+	} {
+		if d := gate.EvaluateCommand(pushCmd, permissive); d.Blocked() {
+			t.Errorf("%q is a dry run and must not be denied, got %s (%s)", pushCmd, d.Action, d.Rule)
+		}
+	}
+}
