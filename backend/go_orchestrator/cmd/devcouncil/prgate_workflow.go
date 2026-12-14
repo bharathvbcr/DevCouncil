@@ -162,20 +162,17 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast + breaking-check + diff-check + preview + shape-check on mergeBase..headSHA,
-	// plus advisory multi-query structural diagnostics scoped to changed files.
+	// Run DevMap build (if requested) + blast + breaking-check + diff-check + diagnostics + preview + shape-check on mergeBase..headSHA.
 	var (
-		blast            *devmap.Blast
-		blastErr         error
-		diffCheck        *devmap.DiffCheck
-		diffCheckErr     error
-		previews         []prgate.PreviewCheckResult
-		shapeCheck       *devmap.ShapeCheckReport
-		shapeCheckErr    error
-		breaking         *devmap.BreakingCheckReport
-		breakingErr      error
-		structuralGaps   []verify.Gap
-		structuralReport *verify.StructuralReport
+		blast         *devmap.Blast
+		blastErr      error
+		diffCheck     *devmap.DiffCheck
+		diffCheckErr  error
+		previews      []prgate.PreviewCheckResult
+		shapeCheck    *devmap.ShapeCheckReport
+		shapeCheckErr error
+		breaking      *devmap.BreakingCheckReport
+		breakingErr   error
 	)
 	var (
 		diag    *devmap.Diagnostics
@@ -217,13 +214,6 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
 				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
 			}
-			if blastErr == nil && len(rangeRes.ChangedFiles) > 0 {
-				gaps, srep := verify.EvaluateStructural(ctx, dm, "", rangeRes.ChangedFiles, verify.StructuralOptions{
-					Advisory: true,
-				})
-				structuralGaps = gaps
-				structuralReport = &srep
-			}
 			if blastErr == nil && blast != nil && opts.AccessProvenance {
 				accessTimeout := prgate.DefaultAccessTimeout
 				if opts.Timeout > 0 && opts.Timeout < accessTimeout {
@@ -256,8 +246,6 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		DiagnosticsErr:       diagErr,
 		Breaking:             breaking,
 		BreakingErr:          breakingErr,
-		StructuralGaps:       structuralGaps,
-		Structural:           structuralReport,
 		AccessProvenance:     accessSummary,
 		StrictUnattributed:   opts.StrictUnattributed,
 		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
