@@ -30,9 +30,24 @@
 //!
 //! Every read is bounded. A protocol test that can hang is a test that will one
 //! day hang CI instead of failing it.
+//!
+//! **The server's working directory is chosen here, never inherited.** When
+//! `--db` names a file that does not exist, the server falls through to
+//! discovery on purpose, and discovery walks up from its cwd to the nearest
+//! directory holding `.git` and answers from the store there. A child left in
+//! cargo's test cwd (`rust/devmap-cli`) therefore answers from whatever index
+//! the surrounding checkout happens to hold: CI builds one before the tests,
+//! and the "unbuilt index" assertions then saw a built one. [`Server`] spawns
+//! every child in a directory of its own under the test's scratch directory,
+//! holding an empty `.git` so the walk stops there whatever `TMPDIR` is —
+//! including a `TMPDIR` inside an indexed checkout. `DEVMAP_HOME` is cleared
+//! for the same reason: it relocates every repository's store.
+//! `the_walk_up_from_a_subdirectory_answers_from_the_enclosing_repository`
+//! states the fall-through as intended behaviour, so the isolation is not
+//! mistaken for a reason to remove it.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -64,6 +79,73 @@ fn scratch(label: &str) -> PathBuf {
     dir
 }
 
+/// The working directory every [`Server`] child runs in: `server-cwd` under
+/// `scratch`, holding an empty `.git` so the server's worktree walk-up stops
+/// there and never reaches an index in an enclosing checkout.
+fn isolated_cwd(scratch: &Path) -> PathBuf {
+    let cwd = scratch.join("server-cwd");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    cwd
+}
+
+/// A git repository in scratch with one Python file, indexed by the binary
+/// under test into its own default store, as `devmap build` in a checkout
+/// does. Returns the canonical repository path.
+fn indexed_repository(label: &str) -> PathBuf {
+    let repo = scratch(label);
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let src = repo.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("lib.py"),
+        "def helper(rows):\n    return rows\n\n\ndef caller(rows):\n    return helper(rows)\n",
+    )
+    .unwrap();
+    let built = Command::new(devmap())
+        .env_remove("DEVMAP_HOME")
+        .current_dir(&repo)
+        .arg("build")
+        .output()
+        .expect("devmap build runs");
+    assert!(
+        built.status.success(),
+        "the fixture repository must build: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let store = devmap_extract::paths::resolve_state_dir(&repo, None, Path::is_dir)
+        .join("codeintel")
+        .join("devmap.sqlite");
+    assert!(
+        store.is_file(),
+        "the fixture build left no store at {}, where discovery looks",
+        store.display()
+    );
+    repo.canonicalize().unwrap()
+}
+
+/// The `cwd` the server names in its "no store" refusal.
+fn refusal_cwd(text: &str) -> PathBuf {
+    let line = text
+        .lines()
+        .find(|line| line.contains("client cwd:"))
+        .unwrap_or_else(|| panic!("the refusal names no client cwd attempt: {text}"));
+    let cwd = line
+        .rsplit_once("(cwd ")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("the client cwd attempt names no cwd: {line}"));
+    PathBuf::from(cwd)
+}
+
+fn initialize(server: &mut Server) {
+    server.request(
+        json!(1),
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "capabilities": {},
+               "clientInfo": {"name": "devmap-e2e", "version": "0"}}),
+        "initialize",
+    );
+}
+
 /// A live `devmap mcp` child, with its stdout drained on a thread so a read
 /// can be given a deadline.
 struct Server {
@@ -73,19 +155,33 @@ struct Server {
 }
 
 impl Server {
-    fn start(db: &PathBuf) -> Self {
+    fn start(db: &Path) -> Self {
         Self::spawn(db, &[])
     }
 
     /// `start`, with `env` set on the child. `DEVMAP_MCP_TOOLS` is cleared
     /// first, so an ambient value never changes what a test sees.
-    fn spawn(db: &PathBuf, env: &[(&str, &str)]) -> Self {
+    fn spawn(db: &Path, env: &[(&str, &str)]) -> Self {
         Self::spawn_with_args(db, env, &[])
     }
 
-    fn spawn_with_args(db: &PathBuf, env: &[(&str, &str)], extra_mcp_args: &[&str]) -> Self {
+    /// The one place a test's server gets its working directory: an isolated
+    /// one beside `db`, in the test's scratch directory (see the module docs).
+    fn spawn_with_args(db: &Path, env: &[(&str, &str)], extra_mcp_args: &[&str]) -> Self {
+        let scratch = db
+            .parent()
+            .expect("a test's --db path lives in its scratch directory");
+        Self::spawn_in(&isolated_cwd(scratch), db, env, extra_mcp_args)
+    }
+
+    /// `spawn_with_args` in `cwd` exactly as given. Only for a test that is
+    /// about the working directory itself; every other test goes through
+    /// `start`, `spawn` or `spawn_with_args`.
+    fn spawn_in(cwd: &Path, db: &Path, env: &[(&str, &str)], extra_mcp_args: &[&str]) -> Self {
         let mut command = Command::new(devmap());
+        command.current_dir(cwd);
         command.env_remove("DEVMAP_MCP_TOOLS");
+        command.env_remove("DEVMAP_HOME");
         for (key, value) in env {
             command.env(key, value);
         }
@@ -511,6 +607,127 @@ fn a_tool_answer_that_reaches_an_agent_matches_its_declared_schema() {
          server published for it: {:?}",
         devmap_serve::mcp::structured_content_violation("devmap_status", structured)
     );
+
+    server.shutdown();
+}
+
+/// The unbuilt-index answer does not depend on what encloses the test.
+///
+/// The scratch directory here sits inside an indexed git repository, which is
+/// the shape of a CI checkout with an index built before the tests (or of a
+/// `TMPDIR` inside one). The server must still see no index: its working
+/// directory is the isolated one, and the walk-up stops at its `.git`. Without
+/// that marker the walk reaches the repository and the call succeeds.
+#[test]
+fn the_unbuilt_index_answer_ignores_an_enclosing_indexed_repository() {
+    let repo = indexed_repository("enclosing");
+    let dir = repo.join("tests-scratch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("devmap.sqlite");
+    let mut server = Server::start(&db);
+    initialize(&mut server);
+
+    let reply = server.request(
+        json!(2),
+        "tools/call",
+        json!({"name": "devmap_status", "arguments": {}}),
+        "tools/call devmap_status inside an indexed repository",
+    );
+    assert_eq!(
+        reply["result"]["isError"],
+        json!(true),
+        "the server answered from the repository enclosing its scratch directory, so \
+         an \"unbuilt index\" test would depend on the checkout it runs in: {reply}"
+    );
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("devmap build"),
+        "the refusal must name the command that fixes it: {text}"
+    );
+
+    server.shutdown();
+}
+
+/// The product behaviour the isolation works around, stated as intended.
+///
+/// A `--db` that names no file falls through to discovery, and discovery walks
+/// up from the working directory to the enclosing git worktree and answers
+/// from its store. That is deliberate (a client started in a subdirectory of
+/// an indexed checkout is served that checkout), so the fix for a test that
+/// needs "no index" is to control its working directory, not to remove the
+/// walk-up.
+#[test]
+fn the_walk_up_from_a_subdirectory_answers_from_the_enclosing_repository() {
+    let repo = indexed_repository("walk-up");
+    let nested = repo.join("pkg").join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let db = nested.join("absent.sqlite");
+    let mut server = Server::spawn_in(&nested, &db, &[], &[]);
+    initialize(&mut server);
+
+    let reply = server.request(
+        json!(2),
+        "tools/call",
+        json!({"name": "devmap_status", "arguments": {}}),
+        "tools/call devmap_status from a subdirectory of an indexed repository",
+    );
+    assert_eq!(
+        reply["result"]["isError"],
+        json!(false),
+        "an absent --db must fall through to the repository enclosing the cwd: {reply}"
+    );
+    let repository = &reply["result"]["structuredContent"]["repository"];
+    assert_eq!(
+        repository["resolved_from"],
+        json!("cwd"),
+        "the answer must say it was found from the working directory: {reply}"
+    );
+    assert_eq!(
+        repository["root"].as_str().map(PathBuf::from),
+        Some(repo.clone()),
+        "the walk-up must stop at the enclosing worktree root {}: {reply}",
+        repo.display()
+    );
+
+    server.shutdown();
+}
+
+/// The harness's own guard: a server started the standard way runs in the
+/// test's scratch directory, not in cargo's test cwd inside this checkout.
+#[test]
+fn a_test_server_runs_in_its_own_scratch_directory() {
+    let dir = scratch("own-cwd");
+    let db = dir.join("devmap.sqlite");
+    let mut server = Server::start(&db);
+    initialize(&mut server);
+
+    let reply = server.request(
+        json!(2),
+        "tools/call",
+        json!({"name": "devmap_status", "arguments": {}}),
+        "tools/call devmap_status with no index",
+    );
+    assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let cwd = refusal_cwd(text);
+    let scratch_dir = dir.canonicalize().unwrap();
+    assert!(
+        cwd.starts_with(&scratch_dir),
+        "the server ran in {}, not under the test's scratch directory {}: {text}",
+        cwd.display(),
+        scratch_dir.display()
+    );
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    if !scratch_dir.starts_with(&manifest_dir) {
+        assert!(
+            !cwd.starts_with(&manifest_dir),
+            "the server inherited cargo's test cwd {}, inside the checkout whose index \
+             it would then answer from: {text}",
+            cwd.display()
+        );
+    }
 
     server.shutdown();
 }
