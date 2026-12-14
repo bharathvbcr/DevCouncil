@@ -319,24 +319,40 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
         "core server must list devmap_clones: {listed:?}"
     );
 
-    // A tool the full server has and this one did not list.
+    // A tool the full server has and this one did not list returns an in-band
+    // tool error naming the matching `devmap` CLI subcommand so the model can
+    // recover on the next turn.
     let reply = server.request(
         json!(3),
         "tools/call",
         json!({"name": "devmap_cypher", "arguments": {"query": "MATCH (n) RETURN n"}}),
         "tools/call devmap_cypher",
     );
-    let message = reply["error"]["message"].as_str().unwrap_or_else(|| {
-        panic!("an unlisted tool is a request fault, not a tool answer: {reply}")
-    });
+    assert!(
+        reply.get("error").is_none(),
+        "a known non-core tool returns an in-band tool error, not a protocol fault: {reply}"
+    );
+    assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    let message = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected tool error text: {reply}"));
+    assert!(message.contains("devmap cypher"), "{message}");
+    assert!(message.contains("DEVMAP_MCP_TOOLS=core"), "{message}");
+
+    // A truly unknown tool name still returns JSON-RPC -32602.
+    let reply = server.request(
+        json!(4),
+        "tools/call",
+        json!({"name": "devmap_not_a_real_tool", "arguments": {}}),
+        "tools/call devmap_not_a_real_tool",
+    );
     assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
-    assert!(message.contains("unknown tool"), "{message}");
 
     // Listed core tools — including the diagnostic tools — answer without INVALID_PARAMS.
     for (id, tool_name) in [
-        (4, "devmap_status"),
-        (5, "devmap_dead_symbols"),
-        (6, "devmap_clones"),
+        (5, "devmap_status"),
+        (6, "devmap_dead_symbols"),
+        (7, "devmap_clones"),
     ] {
         let reply = server.request(
             json!(id),
