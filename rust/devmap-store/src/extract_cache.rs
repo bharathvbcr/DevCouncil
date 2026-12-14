@@ -262,12 +262,14 @@ mod tests {
             assert_eq!(observed.len(), expected.len());
             let mut stripped_sources = 0;
             for (actual, expected) in observed.iter().zip(&expected) {
-                // The cache's canonical admission path intentionally strips
-                // source_code. Every graph-bearing field must still agree.
+                // The cache's canonical admission path stores `for_durable_store()`,
+                // which intentionally strips non-durable fields (`source_code`,
+                // `diagnostics`, and duplicate call-kind references). Every
+                // durable and graph-bearing field must still agree.
                 let mut expected = expected.clone();
                 if actual.source_code.is_none() && expected.source_code.is_some() {
                     stripped_sources += 1;
-                    expected.source_code = None;
+                    expected = expected.for_durable_store();
                 }
                 assert_eq!(
                     serde_json::to_value(actual).unwrap(),
