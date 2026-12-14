@@ -61,8 +61,10 @@ fn sample_files() -> Vec<(&'static str, &'static str)> {
             "def caller_e(obj):\n    obj.target_fn()\n",
         ),
         (
-            "infra/main.tf",
-            "resource \"null_resource\" \"demo\" {}\n",
+            // CFML is the linked grammar with no call extractor; HCL has had
+            // one since #192, so a .tf file is no longer call-blind.
+            "infra/quiet.cfm",
+            "<cfset probe = 1>\n",
         ),
     ]
 }
@@ -134,10 +136,10 @@ fn summary_snapshot_persists_and_matches_live_sqlite_ledger() {
     assert!(py_meta.is_clean);
     assert!(!py_meta.is_call_blind);
 
-    let tf_meta = summary
-        .file_meta("infra/main.tf")
-        .expect("main.tf metadata");
-    assert!(tf_meta.is_call_blind);
+    let cfm_meta = summary
+        .file_meta("infra/quiet.cfm")
+        .expect("quiet.cfm metadata");
+    assert!(cfm_meta.is_call_blind);
     assert!(summary.file_meta("does/not/exist.py").is_none());
 
     // Exact parity with live SQLite for `by_callee`, `by_source_symbol`, and `by_source_file`.
