@@ -45,6 +45,7 @@ fn build_repo(root: &Path, files: &[(&str, &str)]) {
                 repo_root: Some(root.to_string_lossy().into_owned()),
                 discovery_refusals: None,
                 over_limit: None,
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -738,6 +739,346 @@ fn cli_workspace_list_and_federate_default_to_generation_only_and_honor_check_fr
     ]);
     assert!(impact_checked.get("source_freshness").is_none());
     assert_eq!(impact_checked["walk_incomplete"], serde_json::json!(true));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_federate_clones_and_dead_emit_json_and_human_output() {
+    let base = scratch("cli-federate-clones-dead");
+    let lib = base.join("lib-repo");
+    let app = base.join("app-repo");
+
+    let shared_body = r#"export function sharedClone(nums: number[], scale: number): number {
+    let acc = 0;
+    for (let i = 0; i < nums.length; i++) {
+        if (nums[i] > 0) {
+            acc += nums[i] * scale + 1;
+        }
+    }
+    return acc;
+}
+"#;
+    build_repo(
+        &lib,
+        &[
+            (
+                "package.json",
+                r#"{"name": "@cli/lib", "main": "./src/billing.ts"}"#,
+            ),
+            (
+                "src/billing.ts",
+                &format!(
+                    "{shared_body}\n\
+                     export function usedByApp(): number {{ return 1; }}\n\
+                     export function unusedExport(): number {{ return 2; }}\n"
+                ),
+            ),
+        ],
+    );
+    build_repo(
+        &app,
+        &[
+            ("package.json", r#"{"name": "@cli/app"}"#),
+            (
+                "main.ts",
+                &format!(
+                    "import {{ usedByApp }} from '@cli/lib';\n\
+                     {shared_body}\n\
+                     function run(): number {{ return usedByApp() + sharedClone([1, 2], 3); }}\n\
+                     run();\n"
+                ),
+            ),
+        ],
+    );
+
+    let ws_path = base.join("workspace.json");
+    std::fs::write(
+        &ws_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "repos": [
+                {"name": "lib-repo", "root": lib},
+                {"name": "app-repo", "root": app},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+
+    // 1. `devmap federate clones --json --cross-repo-only`
+    let clones_json = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run devmap federate clones --json");
+    assert!(
+        clones_json.status.success(),
+        "clones --json failed: {}",
+        String::from_utf8_lossy(&clones_json.stderr)
+    );
+    let parsed_clones: serde_json::Value =
+        serde_json::from_slice(&clones_json.stdout).expect("valid clones json");
+    assert_eq!(parsed_clones["repos_queried"], serde_json::json!(2));
+    assert!(
+        parsed_clones["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["cross_repo"] == serde_json::json!(true)),
+        "expected cross-repo clone group: {parsed_clones}"
+    );
+
+    // 2. `devmap federate clones` human-readable
+    let clones_human = std::process::Command::new(bin)
+        .args([
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run devmap federate clones");
+    assert!(clones_human.status.success());
+    let human_stdout = String::from_utf8_lossy(&clones_human.stdout);
+    assert!(
+        human_stdout.contains("repos_queried=2/2") && human_stdout.contains("sharedClone"),
+        "unexpected human clones output: {human_stdout}"
+    );
+
+    // 3. `devmap federate dead --json --source-repo lib-repo`
+    let dead_json = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "dead",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--source-repo",
+            "lib-repo",
+        ])
+        .output()
+        .expect("run devmap federate dead --json");
+    assert!(
+        dead_json.status.success(),
+        "dead --json failed: {}",
+        String::from_utf8_lossy(&dead_json.stderr)
+    );
+    let parsed_dead: serde_json::Value =
+        serde_json::from_slice(&dead_json.stdout).expect("valid dead json");
+    assert_eq!(parsed_dead["coverage_complete"], serde_json::json!(true));
+    assert!(
+        parsed_dead["unused_exports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol_name"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("unusedExport")
+                && s["confirmed_dead"] == serde_json::json!(true)),
+        "expected confirmed_dead unusedExport: {parsed_dead}"
+    );
+    assert!(
+        parsed_dead["active_exports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol_name"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("usedByApp")),
+        "expected active usedByApp: {parsed_dead}"
+    );
+
+    // 4. `devmap federate dead` human-readable
+    let dead_human = std::process::Command::new(bin)
+        .args([
+            "federate",
+            "dead",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--source-repo",
+            "lib-repo",
+        ])
+        .output()
+        .expect("run devmap federate dead");
+    assert!(dead_human.status.success());
+    let dead_stdout = String::from_utf8_lossy(&dead_human.stdout);
+    assert!(
+        dead_stdout.contains("coverage_complete=true") && dead_stdout.contains("unusedExport"),
+        "unexpected human dead output: {dead_stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_workspace_sync_and_check_freshness_flags() {
+    use std::process::Command;
+
+    let base = scratch("cli-sync-freshness");
+    let lib_repo = base.join("lib-b");
+    let svc_repo = base.join("svc-a");
+    build_repo(
+        &lib_repo,
+        &[
+            ("go.mod", "module example.com/libb\n\ngo 1.22\n"),
+            (
+                "lib.go",
+                "package libb\n\nfunc ExportedOp() int { return 1 }\n",
+            ),
+        ],
+    );
+    build_repo(
+        &svc_repo,
+        &[
+            ("go.mod", "module example.com/svca\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/libb\"\n\nfunc Main() int { return libb.ExportedOp() }\n",
+            ),
+        ],
+    );
+
+    let manifest = base.join("workspace.json");
+    std::fs::write(
+        &manifest,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "repos": [
+                {"name": "libb", "root": lib_repo},
+                {"name": "svca", "root": svc_repo},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let run_cli = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+            .arg("--root")
+            .arg(&base)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "devmap {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. `devmap workspace sync --workspace <manifest>` builds `.devmap/workspace_index.sqlite`
+    let sync1 = run_cli(&[
+        "workspace",
+        "sync",
+        "--workspace",
+        manifest.to_str().unwrap(),
+    ]);
+    assert_eq!(sync1["repos_total"], 2, "{sync1:#}");
+    assert_eq!(sync1["repos_synced"], 2, "{sync1:#}");
+    assert_eq!(sync1["repos_unchanged"], 0, "{sync1:#}");
+
+    // Second sync with no changes skips both repos
+    let sync2 = run_cli(&[
+        "workspace",
+        "sync",
+        "--workspace",
+        manifest.to_str().unwrap(),
+    ]);
+    assert_eq!(sync2["repos_synced"], 0, "{sync2:#}");
+    assert_eq!(sync2["repos_unchanged"], 2, "{sync2:#}");
+
+    // 2. Edit a file on disk without rebuilding: default `federate status` and `federate impact`
+    //    use `GenerationOnly` (fast, does not walk tree), while `--check-freshness` walks the tree
+    //    and reports staleness.
+    std::fs::write(
+        svc_repo.join("main.go"),
+        "package main\n\nimport \"example.com/libb\"\n\nfunc Main() int { return libb.ExportedOp() + 1 }\n",
+    )
+    .unwrap();
+
+    let fast_status = run_cli(&[
+        "federate",
+        "status",
+        "--workspace",
+        manifest.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        fast_status["walk_incomplete"], false,
+        "default GenerationOnly status should not walk working tree: {fast_status:#}"
+    );
+
+    let full_status = run_cli(&[
+        "federate",
+        "status",
+        "--workspace",
+        manifest.to_str().unwrap(),
+        "--check-freshness",
+    ]);
+    assert_eq!(
+        full_status["walk_incomplete"], true,
+        "--check-freshness status must detect edited working tree: {full_status:#}"
+    );
+
+    let fast_impact = run_cli(&[
+        "federate",
+        "impact",
+        "ExportedOp",
+        "--workspace",
+        manifest.to_str().unwrap(),
+    ]);
+    assert_eq!(fast_impact["walk_incomplete"], false, "{fast_impact:#}");
+    assert!(
+        fast_impact["hits"]
+            .as_array()
+            .is_some_and(|h| !h.is_empty()),
+        "{fast_impact:#}"
+    );
+
+    let full_impact = run_cli(&[
+        "federate",
+        "impact",
+        "ExportedOp",
+        "--workspace",
+        manifest.to_str().unwrap(),
+        "--check-freshness",
+    ]);
+    assert_eq!(
+        full_impact["walk_incomplete"], true,
+        "--check-freshness impact must detect edited working tree: {full_impact:#}"
+    );
+
+    // 3. `devmap workspace list` defaults to GenerationOnly and supports `--check-freshness`
+    let _ = run_cli(&[
+        "workspace",
+        "add",
+        svc_repo.to_str().unwrap(),
+        "--name",
+        "svca",
+    ]);
+    let fast_list = run_cli(&["workspace", "list", "--allow-external-roots"]);
+    assert_eq!(fast_list["repos"][0]["healthy"], true, "{fast_list:#}");
+    let full_list = run_cli(&[
+        "workspace",
+        "list",
+        "--allow-external-roots",
+        "--check-freshness",
+    ]);
+    assert_eq!(full_list["repos"][0]["healthy"], false, "{full_list:#}");
 
     let _ = std::fs::remove_dir_all(&base);
 }

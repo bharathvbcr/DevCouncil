@@ -29,9 +29,12 @@ pub fn workspace_search(
     // `truncated: false`.
     let mut matched_total = 0u32;
 
-    enum RepoSearchOutcome {
-        Unavailable(RepoUnavailable),
-        Queried {
+    enum SearchEntryOutcome {
+        Unavailable {
+            stale: Option<RepoUnavailable>,
+            unavailable: RepoUnavailable,
+        },
+        Matched {
             stale: Option<RepoUnavailable>,
             total: u32,
             hits: Vec<FederatedHit>,
@@ -45,10 +48,13 @@ pub fn workspace_search(
         let opened = match workspace.open_entry(entry) {
             Ok(opened) => opened,
             Err(refused) => {
-                return RepoSearchOutcome::Unavailable(RepoUnavailable {
-                    repo: name.clone(),
-                    reason: refused.degraded_reason,
-                });
+                return SearchEntryOutcome::Unavailable {
+                    stale: None,
+                    unavailable: RepoUnavailable {
+                        repo: name.clone(),
+                        reason: refused.degraded_reason,
+                    },
+                };
             }
         };
         let stale = opened
@@ -81,20 +87,26 @@ pub fn workspace_search(
         let response = match search_result {
             Ok(response) => response,
             Err(error) => {
-                return RepoSearchOutcome::Unavailable(RepoUnavailable {
-                    repo: name.clone(),
-                    reason: format!(
-                        "search against {} could not be completed ({error}), so none of its symbols were examined",
-                        opened.db_path.display()
-                    ),
-                });
+                return SearchEntryOutcome::Unavailable {
+                    stale,
+                    unavailable: RepoUnavailable {
+                        repo: name.clone(),
+                        reason: format!(
+                            "search against {} could not be completed ({error}), so none of its symbols were examined",
+                            opened.db_path.display()
+                        ),
+                    },
+                };
             }
         };
         if let ResolutionAvailability::Unavailable { reason } = &response.resolution {
-            return RepoSearchOutcome::Unavailable(RepoUnavailable {
-                repo: name.clone(),
-                reason: reason.clone(),
-            });
+            return SearchEntryOutcome::Unavailable {
+                stale,
+                unavailable: RepoUnavailable {
+                    repo: name.clone(),
+                    reason: reason.clone(),
+                },
+            };
         }
         let hits = response
             .items
@@ -104,7 +116,7 @@ pub fn workspace_search(
                 hit,
             })
             .collect();
-        RepoSearchOutcome::Queried {
+        SearchEntryOutcome::Matched {
             stale,
             total: response.total,
             hits,
@@ -113,8 +125,16 @@ pub fn workspace_search(
 
     for outcome in outcomes {
         match outcome {
-            RepoSearchOutcome::Unavailable(row) => unavailable.push(row),
-            RepoSearchOutcome::Queried {
+            SearchEntryOutcome::Unavailable {
+                stale: repo_stale,
+                unavailable: repo_unavailable,
+            } => {
+                if let Some(row) = repo_stale {
+                    stale.push(row);
+                }
+                unavailable.push(repo_unavailable);
+            }
+            SearchEntryOutcome::Matched {
                 stale: repo_stale,
                 total,
                 hits,
@@ -692,6 +712,39 @@ impl ImportProviders {
         }
         out
     }
+
+    /// Prefix patterns that could match an import from `from_repo` into any
+    /// repository matching `target_repo_filter`, for indexed SQL range scans.
+    pub(crate) fn prefix_filter_for(
+        &self,
+        from_repo: &str,
+        target_repo_filter: impl Fn(&str) -> bool,
+    ) -> crate::workspace_index::ImportPrefixFilter {
+        let mut module_prefixes: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for (repo, decl) in &self.declared {
+            if repo != from_repo && target_repo_filter(repo) && !decl.prefix.is_empty() {
+                module_prefixes.insert(decl.prefix.clone());
+            }
+        }
+        let mut rust_spellings: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        if let Some((_, links)) = self.rust.get(from_repo) {
+            for link in links {
+                if link.to_repo != from_repo && target_repo_filter(&link.to_repo) {
+                    for spelling in &link.spellings {
+                        if !spelling.is_empty() {
+                            rust_spellings.insert(spelling.clone());
+                        }
+                    }
+                }
+            }
+        }
+        crate::workspace_index::ImportPrefixFilter {
+            module_prefixes: module_prefixes.into_iter().collect(),
+            rust_spellings: rust_spellings.into_iter().collect(),
+        }
+    }
 }
 
 /// Whether `specifier` is satisfied by a module named `prefix`.
@@ -740,15 +793,32 @@ pub fn link_candidates(
     // entry point.
     let mut entry_names: Vec<(String, String, String, Option<String>)> = Vec::new();
 
-    enum RepoLinkOutcome {
-        Gap(RepoUnavailable),
-        Queried {
+    // Open the materialized workspace index cache strictly read-only if present
+    // and valid; any missing, refused, or stale repo falls back to live reads
+    // over the v40 normalized payload tables without decompressing `file_payloads`.
+    // The reader holds one SQLite connection, which is `Send` but not `Sync`,
+    // so the parallel workers below share it through a mutex.
+    let cache_lock = std::sync::Mutex::new(
+        crate::workspace_index::WorkspaceIndexReader::open_read_only(workspace.manifest_path()),
+    );
+    let mut cached_repos: Vec<String> = Vec::new();
+
+    enum LinkEntryOutcome {
+        Gap {
             stale: Option<RepoUnavailable>,
-            import_candidates: Vec<LinkCandidate>,
-            metal_entry_points: Vec<(String, String, String, String)>,
+            gap: RepoUnavailable,
+        },
+        Cached {
+            stale: Option<RepoUnavailable>,
+            candidates: Vec<LinkCandidate>,
+            entry_points: Vec<(String, String, String, String)>,
+        },
+        Examined {
+            stale: Option<RepoUnavailable>,
+            candidates: Vec<LinkCandidate>,
+            entry_points: Vec<(String, String, String, String)>,
         },
     }
-
     let outcomes = workspace.map_entries_parallel(|entry| {
         let repo_name = entry.spec.name.as_str();
         let opened = match workspace.open_entry(entry) {
@@ -759,10 +829,13 @@ pub fn link_candidates(
                 } else {
                     "so neither its imports nor the modules it declares were examined"
                 };
-                return RepoLinkOutcome::Gap(RepoUnavailable {
-                    repo: repo_name.to_string(),
-                    reason: format!("{}, {unread}", refused.degraded_reason),
-                });
+                return LinkEntryOutcome::Gap {
+                    stale: None,
+                    gap: RepoUnavailable {
+                        repo: repo_name.to_string(),
+                        reason: format!("{}, {unread}", refused.degraded_reason),
+                    },
+                };
             }
         };
         let repo_stale = opened
@@ -773,6 +846,72 @@ pub fn link_candidates(
                 reason: reason.clone(),
             });
 
+        // Cache-hit fast path: verify the cached stamp matches this admitted
+        // repository's live (root, db, generation_id, pending_count) and query
+        // only matching cross-repo imports + Metal entry points from SQLite
+        // without opening or decompressing `file_payloads` in the sibling store.
+        {
+            let guard = cache_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache_hit = guard.as_ref().and_then(|reader| {
+                reader
+                    .repo_stamp_matches(
+                        repo_name,
+                        &opened.resolved_root,
+                        &opened.db_path,
+                        opened.latest_generation,
+                        opened.pending_count,
+                    )
+                    .map(|_| reader)
+            });
+            if let Some(reader) = cache_hit {
+                let prefix_filter = providers.prefix_filter_for(repo_name, |_| true);
+                if let (Ok(cached_eps), Ok(cached_imports)) = (
+                    reader.metal_entry_points(repo_name),
+                    reader.imports_matching_prefixes(repo_name, &prefix_filter),
+                ) {
+                    let mut repo_candidates: Vec<LinkCandidate> = Vec::new();
+                    let repo_entry_points: Vec<(String, String, String, String)> = cached_eps
+                        .into_iter()
+                        .map(|(file_path, name, qualified_name)| {
+                            (name, repo_name.to_string(), file_path, qualified_name)
+                        })
+                        .collect();
+                    for item in cached_imports {
+                        let specifier = item.import.module_specifier.trim();
+                        if specifier.is_empty() || specifier.starts_with('.') {
+                            continue;
+                        }
+                        for Provision {
+                            repo: to_repo,
+                            evidence,
+                            ..
+                        } in providers.providers_of(repo_name, &item.file_path, specifier)
+                        {
+                            repo_candidates.push(LinkCandidate {
+                                kind: LinkKind::Import,
+                                from_repo: repo_name.to_string(),
+                                from_file: item.file_path.clone(),
+                                module_specifier: specifier.to_string(),
+                                to_repo: to_repo.to_string(),
+                                evidence: evidence.to_string(),
+                                from_symbol: None,
+                                to_symbol: None,
+                            });
+                        }
+                    }
+                    return LinkEntryOutcome::Cached {
+                        stale: repo_stale,
+                        candidates: repo_candidates,
+                        entry_points: repo_entry_points,
+                    };
+                }
+            }
+        }
+
+        // Live indexed path: query the normalized v40 payload tables directly
+        // without decompressing `file_payloads.extraction_json`.
         let mut stopped_why = None;
         let imports = match opened.store.latest_link_imports_until(&mut || {
             stopped_why = workspace.bound_spent();
@@ -781,21 +920,27 @@ pub fn link_candidates(
             Ok(Some(rows)) => rows,
             Ok(None) => {
                 let why = stopped_why.unwrap_or("the call's time budget ran out");
-                return RepoLinkOutcome::Gap(RepoUnavailable {
-                    repo: repo_name.to_string(),
-                    reason: format!(
-                        "not examined: {why} while its imports were being read, so none of its imports were examined"
-                    ),
-                });
+                return LinkEntryOutcome::Gap {
+                    stale: repo_stale,
+                    gap: RepoUnavailable {
+                        repo: repo_name.to_string(),
+                        reason: format!(
+                            "not examined: {why} while its imports were being read, so none of its imports were examined"
+                        ),
+                    },
+                };
             }
             Err(error) => {
-                return RepoLinkOutcome::Gap(RepoUnavailable {
-                    repo: repo_name.to_string(),
-                    reason: format!(
-                        "stored imports at {} could not be read ({error}), so none of its imports were examined",
-                        opened.db_path.display()
-                    ),
-                });
+                return LinkEntryOutcome::Gap {
+                    stale: repo_stale,
+                    gap: RepoUnavailable {
+                        repo: repo_name.to_string(),
+                        reason: format!(
+                            "stored imports at {} could not be read ({error}), so none of its imports were examined",
+                            opened.db_path.display()
+                        ),
+                    },
+                };
             }
         };
 
@@ -806,21 +951,27 @@ pub fn link_candidates(
             Ok(Some(rows)) => rows,
             Ok(None) => {
                 let why = stopped_why.unwrap_or("the call's time budget ran out");
-                return RepoLinkOutcome::Gap(RepoUnavailable {
-                    repo: repo_name.to_string(),
-                    reason: format!(
-                        "not examined: {why} while its entry points were being read, so none of its imports were examined"
-                    ),
-                });
+                return LinkEntryOutcome::Gap {
+                    stale: repo_stale,
+                    gap: RepoUnavailable {
+                        repo: repo_name.to_string(),
+                        reason: format!(
+                            "not examined: {why} while its entry points were being read, so none of its imports were examined"
+                        ),
+                    },
+                };
             }
             Err(error) => {
-                return RepoLinkOutcome::Gap(RepoUnavailable {
-                    repo: repo_name.to_string(),
-                    reason: format!(
-                        "stored entry points at {} could not be read ({error}), so none of its imports were examined",
-                        opened.db_path.display()
-                    ),
-                });
+                return LinkEntryOutcome::Gap {
+                    stale: repo_stale,
+                    gap: RepoUnavailable {
+                        repo: repo_name.to_string(),
+                        reason: format!(
+                            "stored entry points at {} could not be read ({error}), so none of its imports were examined",
+                            opened.db_path.display()
+                        ),
+                    },
+                };
             }
         };
 
@@ -830,6 +981,8 @@ pub fn link_candidates(
             if specifier.is_empty() || specifier.starts_with('.') {
                 continue;
             }
+            // A repository importing its own module is not a
+            // cross-repository link; `providers_of` never offers it.
             for Provision {
                 repo: to_repo,
                 evidence,
@@ -854,31 +1007,59 @@ pub fn link_candidates(
             .map(|ep| (ep.name, repo_name.to_string(), ep.file_path, ep.qualified_name))
             .collect();
 
-        RepoLinkOutcome::Queried {
+        LinkEntryOutcome::Examined {
             stale: repo_stale,
-            import_candidates,
-            metal_entry_points,
+            candidates: import_candidates,
+            entry_points: metal_entry_points,
         }
     });
 
-    let mut queried_mask: Vec<bool> = Vec::with_capacity(outcomes.len());
-    for outcome in outcomes {
+    let cache_reader = cache_lock
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut live_examined_mask: Vec<bool> = Vec::with_capacity(outcomes.len());
+    for (entry, outcome) in workspace.entries.iter().zip(outcomes) {
         match outcome {
-            RepoLinkOutcome::Gap(gap) => {
-                queried_mask.push(false);
-                coverage_gaps.push(gap);
-            }
-            RepoLinkOutcome::Queried {
+            LinkEntryOutcome::Gap {
                 stale: repo_stale,
-                import_candidates,
-                metal_entry_points,
+                gap,
             } => {
-                queried_mask.push(true);
+                live_examined_mask.push(false);
                 if let Some(row) = repo_stale {
                     stale.push(row);
                 }
-                candidates.extend(import_candidates);
-                for (name, repo, file_path, qualified_name) in metal_entry_points {
+                coverage_gaps.push(gap);
+            }
+            LinkEntryOutcome::Cached {
+                stale: repo_stale,
+                candidates: repo_candidates,
+                entry_points: repo_entry_points,
+            } => {
+                live_examined_mask.push(false);
+                if let Some(row) = repo_stale {
+                    stale.push(row);
+                }
+                candidates.extend(repo_candidates);
+                for (name, repo, file_path, qualified_name) in repo_entry_points {
+                    entry_points
+                        .entry(name)
+                        .or_default()
+                        .push((repo, file_path, qualified_name));
+                }
+                cached_repos.push(entry.spec.name.clone());
+            }
+            LinkEntryOutcome::Examined {
+                stale: repo_stale,
+                candidates: repo_candidates,
+                entry_points: repo_entry_points,
+            } => {
+                live_examined_mask.push(true);
+                if let Some(row) = repo_stale {
+                    stale.push(row);
+                }
+                candidates.extend(repo_candidates);
+                for (name, repo, file_path, qualified_name) in repo_entry_points {
                     entry_points
                         .entry(name)
                         .or_default()
@@ -889,64 +1070,86 @@ pub fn link_candidates(
     }
 
     // Only scan `EntryName` references when at least one repository in the
-    // workspace actually declares Metal runtime entry points, and filter
-    // directly to those entry-point names in SQLite.
+    // workspace actually declares Metal runtime entry points.
     if !entry_points.is_empty() {
-        let ep_names: Vec<&str> = entry_points.keys().map(String::as_str).collect();
-        let ref_outcomes = workspace.map_entries_parallel(|entry| {
-            let repo_name = entry.spec.name.as_str();
-            let opened = match workspace.open_entry(entry) {
-                Ok(opened) => opened,
-                Err(_) => return Ok(Vec::new()),
-            };
-            let mut stopped_why = None;
-            match opened
-                .store
-                .latest_entry_name_refs_for_names_until(&ep_names, &mut || {
-                    stopped_why = workspace.bound_spent();
-                    stopped_why.is_some()
-                }) {
-                Ok(Some(rows)) => Ok(rows
-                    .into_iter()
-                    .map(|reference| {
-                        let from_symbol = reference.enclosing_symbol.or_else(|| {
-                            reference
-                                .assigned_to
-                                .map(|binding| format!("{}::{binding}", reference.file_path))
-                        });
-                        (
-                            repo_name.to_string(),
-                            reference.file_path,
-                            reference.name,
-                            from_symbol,
-                        )
-                    })
-                    .collect::<Vec<_>>()),
-                Ok(None) => {
-                    let why = stopped_why.unwrap_or("the call's time budget ran out");
-                    Err(RepoUnavailable {
+        // Cache-backed repositories query `entry_name_refs` from the workspace index.
+        if let Some(reader) = &cache_reader {
+            for (ep_name, declarers) in &entry_points {
+                if declarers.len() != 1 {
+                    continue;
+                }
+                for repo_name in &cached_repos {
+                    if let Ok(refs) = reader.entry_name_refs_for(repo_name, ep_name) {
+                        for (from_file, from_symbol) in refs {
+                            entry_names.push((
+                                repo_name.clone(),
+                                from_file,
+                                ep_name.clone(),
+                                from_symbol,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Live-examined repositories filter directly to those entry-point names in SQLite.
+        if live_examined_mask.iter().any(|&examined| examined) {
+            let ep_names: Vec<&str> = entry_points.keys().map(String::as_str).collect();
+            let ref_outcomes = workspace.map_entries_parallel(|entry| {
+                let repo_name = entry.spec.name.as_str();
+                let opened = match workspace.open_entry(entry) {
+                    Ok(opened) => opened,
+                    Err(_) => return Ok(Vec::new()),
+                };
+                let mut stopped_why = None;
+                match opened
+                    .store
+                    .latest_entry_name_refs_for_names_until(&ep_names, &mut || {
+                        stopped_why = workspace.bound_spent();
+                        stopped_why.is_some()
+                    }) {
+                    Ok(Some(rows)) => Ok(rows
+                        .into_iter()
+                        .map(|reference| {
+                            let from_symbol = reference.enclosing_symbol.or_else(|| {
+                                reference
+                                    .assigned_to
+                                    .map(|binding| format!("{}::{binding}", reference.file_path))
+                            });
+                            (
+                                repo_name.to_string(),
+                                reference.file_path,
+                                reference.name,
+                                from_symbol,
+                            )
+                        })
+                        .collect::<Vec<_>>()),
+                    Ok(None) => {
+                        let why = stopped_why.unwrap_or("the call's time budget ran out");
+                        Err(RepoUnavailable {
+                            repo: repo_name.to_string(),
+                            reason: format!(
+                                "not examined: {why} while its entry-name references were being read"
+                            ),
+                        })
+                    }
+                    Err(error) => Err(RepoUnavailable {
                         repo: repo_name.to_string(),
                         reason: format!(
-                            "not examined: {why} while its entry-name references were being read"
+                            "stored entry-name references at {} could not be read ({error})",
+                            opened.db_path.display()
                         ),
-                    })
+                    }),
                 }
-                Err(error) => Err(RepoUnavailable {
-                    repo: repo_name.to_string(),
-                    reason: format!(
-                        "stored entry-name references at {} could not be read ({error})",
-                        opened.db_path.display()
-                    ),
-                }),
-            }
-        });
-        for (was_queried, outcome) in queried_mask.into_iter().zip(ref_outcomes) {
-            if !was_queried {
-                continue;
-            }
-            match outcome {
-                Ok(rows) => entry_names.extend(rows),
-                Err(gap) => coverage_gaps.push(gap),
+            });
+            for (was_live, outcome) in live_examined_mask.into_iter().zip(ref_outcomes) {
+                if !was_live {
+                    continue;
+                }
+                match outcome {
+                    Ok(rows) => entry_names.extend(rows),
+                    Err(gap) => coverage_gaps.push(gap),
+                }
             }
         }
     }

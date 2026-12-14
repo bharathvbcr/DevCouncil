@@ -42,8 +42,10 @@
 //! cross-origin browser requests regardless, because those are the ones the user
 //! never intended to make.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
@@ -231,21 +233,157 @@ fn page_response(
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
+/// Fixed LRU capacity for rendered live preview HTML pages.
+const PAGE_CACHE_CAPACITY: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PageCacheKey {
+    repo_root: PathBuf,
+    generation_id: u32,
+    path: &'static str,
+}
+
+/// Small bounded LRU cache for live-rendered `/map_preview.html` and
+/// `/code_graph.html` payloads, keyed by `(repo_root, generation_id, path)`.
+#[derive(Debug)]
+struct PageRenderCache {
+    capacity: usize,
+    entries: VecDeque<(PageCacheKey, String)>,
+}
+
+impl PageRenderCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: VecDeque::with_capacity(capacity.max(1)),
+        }
+    }
+
+    fn get(&mut self, key: &PageCacheKey) -> Option<String> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let html = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(html)
+    }
+
+    fn insert(&mut self, key: PageCacheKey, html: String) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, html));
+    }
+}
+
+fn render_live_page_from_store(
+    live_store: &devmap_store::Store,
+    repo_root: &std::path::Path,
+    generation_id: u32,
+    path: &'static str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let Some(analysis) = live_store
+        .latest_analysis()
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let extractions = live_store
+        .latest_extractions()
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let edges = live_store
+        .latest_edges(0.0)
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+        .into_iter()
+        .map(devmap_query::resolved_edge_from_stored)
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let status = live_store
+        .status("http")
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let head_sha = live_store
+        .latest_generation_head()
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+        .unwrap_or_else(|| devmap_store::UNAVAILABLE_HEAD.to_string());
+    let freshness = devmap_query::FreshnessInfo {
+        head_sha,
+        generation_id,
+        pending_count: status.pending_count,
+        stamped: devmap_query::StampedFreshness::default(),
+    };
+    if path == MAP_PREVIEW_PATH {
+        let (_manifest, json_str) = devmap_query::generate_manifest_with_edges(
+            &extractions,
+            &analysis,
+            freshness,
+            &edges,
+            Some(repo_root),
+        );
+        let map: Value = serde_json::from_str(&json_str)
+            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        let fingerprint = devmap_query::fingerprint_for(&map);
+        Ok(Some(devmap_query::render_map_preview_html(
+            &map,
+            &fingerprint,
+        )))
+    } else {
+        let root_str = repo_root.to_string_lossy();
+        let graph = devmap_query::build_code_graph_value(
+            &extractions,
+            &analysis,
+            &edges,
+            &freshness,
+            Some(root_str.as_ref()),
+        )
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        Ok(Some(devmap_query::viz::render_html(
+            &graph,
+            &devmap_query::viz::VizOptions::default(),
+        )))
+    }
+}
+
 /// Render one of the read-only pages for the repository the slot resolves.
 ///
-/// The repository comes from [`StoreSlot::repository`], the same resolution an
-/// MCP call without `repo_path` uses, so this cannot reach a repository the
-/// slot would not answer for. A missing index or artifact is a plain-text error
-/// with a status, never an empty page.
-async fn serve_page(store: Arc<StoreSlot>, path: &'static str) -> Response<Full<Bytes>> {
+/// The repository and live store come from [`StoreSlot::open_for_call`], the
+/// same resolution an MCP call without `repo_path` uses, so this cannot reach
+/// a repository the slot would not answer for. When a committed SQLite
+/// generation exists, the page is rendered directly from the live store and
+/// cached by `(repo_root, generation_id, path)`. Only when no store generation
+/// exists does this fall back to [`devmap_query::host::FilesystemArtifactProvider`].
+async fn serve_page(
+    store: Arc<StoreSlot>,
+    cache: Arc<Mutex<PageRenderCache>>,
+    path: &'static str,
+) -> Response<Full<Bytes>> {
     use devmap_query::host::{ArtifactError, ArtifactProvider, FilesystemArtifactProvider};
     const TEXT: &str = "text/plain; charset=utf-8";
     let rendered = tokio::time::timeout(
         EXCHANGE_TIMEOUT,
         tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
-            let repo = store
-                .repository()
+            let (live_store, repo) = store
+                .open_for_call(None)
                 .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+            let generation_id = live_store
+                .latest_generation_id()
+                .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+            if let Some(gen_id) = generation_id {
+                let key = PageCacheKey {
+                    repo_root: repo.root.clone(),
+                    generation_id: gen_id,
+                    path,
+                };
+                if let Some(cached) = crate::lock_recover(&cache).get(&key) {
+                    return Ok(cached);
+                }
+                if let Some(html) =
+                    render_live_page_from_store(&live_store, &repo.root, gen_id, path)?
+                {
+                    crate::lock_recover(&cache).insert(key, html.clone());
+                    return Ok(html);
+                }
+            }
             let provider = FilesystemArtifactProvider::for_repo(repo.root);
             let html = if path == MAP_PREVIEW_PATH {
                 provider.repo_map_html()
@@ -679,8 +817,8 @@ impl MirroredHeaders {
     ///
     /// Header/body *agreement* only. Whether the version they agree on is one
     /// this server serves, and whether the body's `_meta` carries the other
-    /// fields the revision requires, is decided by `classify_era` in the shared
-    /// dispatcher — because those are properties of the request, not of HTTP,
+    /// fields the revision requires, is decided by `classify_era` in the
+    /// `mcp_negotiation` crate, through the shared dispatcher — because those are properties of the request, not of HTTP,
     /// and while they lived here the stdio transport performed neither. The
     /// order still holds: a header that contradicts the body is answered before
     /// the version is judged, so a client is told its request is inconsistent
@@ -768,6 +906,7 @@ ASCII is carried as =?base64?<utf-8>?="
 
 async fn handle_request(
     store: Arc<StoreSlot>,
+    page_cache: Arc<Mutex<PageRenderCache>>,
     local: Option<SocketAddr>,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, !> {
@@ -804,7 +943,7 @@ can legitimately reach 127.0.0.1 under a public name, so this is a rebound reque
             _ => None,
         };
         if let Some(page) = page {
-            return Ok(serve_page(store, page).await);
+            return Ok(serve_page(store, page_cache, page).await);
         }
     }
 
@@ -1138,6 +1277,7 @@ pub async fn serve_http_on_with_admission(
     listener: tokio::net::TcpListener,
     admission: Admission,
 ) -> anyhow::Result<()> {
+    let page_cache = Arc::new(Mutex::new(PageRenderCache::new(PAGE_CACHE_CAPACITY)));
     loop {
         let (stream, _peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -1175,11 +1315,13 @@ pub async fn serve_http_on_with_admission(
             continue;
         };
         let store = Arc::clone(&store);
+        let page_cache = Arc::clone(&page_cache);
         tokio::spawn(async move {
             let _admitted = admitted;
             let io = TokioIo::new(stream);
-            let service =
-                service_fn(move |request| handle_request(Arc::clone(&store), local, request));
+            let service = service_fn(move |request| {
+                handle_request(Arc::clone(&store), Arc::clone(&page_cache), local, request)
+            });
             let connection = http1::Builder::new()
                 // hyper panics at connection setup if a timeout is configured
                 // with no timer to drive it — "timeout `header_read_timeout`
@@ -1212,5 +1354,41 @@ async fn close_http_stream(mut stream: tokio::net::TcpStream) {
     .await;
     if let Ok(Err(error)) = closed {
         tracing::debug!("MCP HTTP close ended: {error}");
+    }
+}
+
+#[cfg(test)]
+mod page_cache_tests {
+    use super::{PageCacheKey, PageRenderCache, CODE_GRAPH_PATH, MAP_PREVIEW_PATH};
+    use std::path::PathBuf;
+
+    #[test]
+    fn page_render_cache_evicts_least_recently_used_entry() {
+        let mut cache = PageRenderCache::new(2);
+        let k1 = PageCacheKey {
+            repo_root: PathBuf::from("/repo/a"),
+            generation_id: 1,
+            path: MAP_PREVIEW_PATH,
+        };
+        let k2 = PageCacheKey {
+            repo_root: PathBuf::from("/repo/a"),
+            generation_id: 1,
+            path: CODE_GRAPH_PATH,
+        };
+        let k3 = PageCacheKey {
+            repo_root: PathBuf::from("/repo/a"),
+            generation_id: 2,
+            path: MAP_PREVIEW_PATH,
+        };
+
+        cache.insert(k1.clone(), "html-1".to_string());
+        cache.insert(k2.clone(), "html-2".to_string());
+        // Touch k1 so k2 becomes least-recently-used.
+        assert_eq!(cache.get(&k1).as_deref(), Some("html-1"));
+        // Inserting k3 evicts k2, keeping k1 and k3.
+        cache.insert(k3.clone(), "html-3".to_string());
+        assert_eq!(cache.get(&k2), None);
+        assert_eq!(cache.get(&k1).as_deref(), Some("html-1"));
+        assert_eq!(cache.get(&k3).as_deref(), Some("html-3"));
     }
 }

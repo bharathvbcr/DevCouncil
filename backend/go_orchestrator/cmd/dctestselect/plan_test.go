@@ -364,6 +364,34 @@ func TestAnUnindexedFileRunsEverything(t *testing.T) {
 	wantEverything(t, BuildPlan(inputs(withUnattributed("rust/ca/src/new.xyz", "file_not_indexed"), withTests("rust/ca/src/engine.rs"))), "not indexed")
 }
 
+func TestAPureRenameRunsEverything(t *testing.T) {
+	in := inputs(withChanged("rust/ca/src/new.rs"), withTests("rust/ca/src/new.rs"))
+	in.Blast.Unattributed = append(in.Blast.Unattributed, devmap.BlastUnattributed{
+		Path:   "rust/ca/src/new.rs",
+		Reason: "file_renamed",
+		From:   "rust/ca/src/old.rs",
+	})
+	in.Blast.Unavailable = append(in.Blast.Unavailable, devmap.BlastUnavailable{
+		Kind: "change_unattributed",
+		Raw:  []byte(`{"kind":"change_unattributed"}`),
+	})
+	wantEverything(t, BuildPlan(in), "renamed without content edits")
+}
+
+func TestADeletedFileRunsEverything(t *testing.T) {
+	in := inputs(withChanged("rust/ca/src/gone.rs"), withTests("rust/ca/src/engine.rs"))
+	in.Blast.Unattributed = append(in.Blast.Unattributed, devmap.BlastUnattributed{
+		Path:   "rust/ca/src/gone.rs",
+		Reason: "no_post_image_lines",
+		Status: "deleted",
+	})
+	in.Blast.Unavailable = append(in.Blast.Unavailable, devmap.BlastUnavailable{
+		Kind: "change_unattributed",
+		Raw:  []byte(`{"kind":"change_unattributed"}`),
+	})
+	wantEverything(t, BuildPlan(in), "was deleted")
+}
+
 func TestImpactIncompleteIsLoggedWithItsDepthAndDoesNotWiden(t *testing.T) {
 	p := BuildPlan(inputs(withLimit("impact_incomplete", 3, 238), withTests("rust/ca/src/engine.rs")))
 	if p.Everything || len(p.Widened) != 0 {
@@ -490,7 +518,7 @@ func TestTheFullSuiteIsTheWorkspaceLessTheExcludesAndEveryGoPackage(t *testing.T
 	if len(p.Full) != 2 {
 		t.Fatalf("full = %+v", p.Full)
 	}
-	want := "cargo test --locked --workspace --exclude dc-glob --exclude dc-proc --exclude dc-redact --exclude dc-redact-cli --exclude dc-grep --exclude dc-store --exclude dc-verify --exclude dc-evidence --no-fail-fast"
+	want := "cargo test --locked --workspace --exclude dc-glob --exclude dc-proc --exclude dc-redact --exclude dc-redact-cli --exclude dc-grep --exclude dc-store --exclude dc-verify --exclude dc-evidence --exclude dc-parity --no-fail-fast"
 	if p.Full[0].Display != want || p.Full[0].Dir != "rust" || p.Full[0].Log == "" {
 		t.Errorf("rust full = %+v", p.Full[0])
 	}
@@ -706,6 +734,9 @@ func TestARustSelectionOneCrateShortOfTheUniverseIsNotCollapsed(t *testing.T) {
 	if p.Everything {
 		t.Fatalf("four of five crates must stay a selection: %v", p.Widened)
 	}
+	if len(p.DeferredFull) != 0 {
+		t.Errorf("narrow subset must not defer any full suite: %v", p.DeferredFull)
+	}
 	wantCmd(t, p, "cargo test --locked -p ca -p cb -p cc -p cf --no-fail-fast")
 }
 
@@ -722,6 +753,9 @@ func TestAFullGoSelectionBesideARustSubsetDropsOnlyTheGoCommand(t *testing.T) {
 	p := BuildPlan(in)
 	if p.Everything {
 		t.Fatalf("a Rust subset must keep its fast phase: widened=%v", p.Widened)
+	}
+	if !reflect.DeepEqual(p.DeferredFull, []string{"go"}) {
+		t.Errorf("DeferredFull = %v, want [go]", p.DeferredFull)
 	}
 	wantCmd(t, p, "cargo test --locked -p ca --no-fail-fast")
 	for _, c := range cmds(p) {
