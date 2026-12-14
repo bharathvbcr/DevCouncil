@@ -1479,17 +1479,28 @@ fn area_adjacency<'edges>(
     // Two-hop projection through synthetic contract nodes: every pair of
     // distinct areas whose concrete files bind to the same contract node
     // becomes symmetric neighbors with concrete member-file handoffs.
+    //
+    // Only a displayed area's side of a pair is aggregated: the map reads these
+    // relations back for `lookup_areas` alone, and a contract shared by `A`
+    // fallback directories would otherwise materialize `A * (A - 1)` entries in
+    // each relation. A displayed area still gets every partner, so its
+    // `neighbors` and `handoff_paths` totals stay true.
+    let displayed: BTreeSet<&str> = lookup_areas.iter().map(String::as_str).collect();
     for members in contract_members.values() {
         let mut by_area: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for &file in members {
             let area = resolved_area(file, lookup_areas);
             by_area.entry(area).or_default().push(file);
         }
-        let area_entries: Vec<(String, Vec<&str>)> = by_area.into_iter().collect();
-        for i in 0..area_entries.len() {
-            let (ref area_a, ref files_a) = area_entries[i];
+        for (area_a, files_a) in &by_area {
+            if !displayed.contains(area_a.as_str()) {
+                continue;
+            }
             let rep_a = files_a[0];
-            for (area_b, files_b) in area_entries.iter().skip(i + 1) {
+            for (area_b, files_b) in &by_area {
+                if area_b == area_a {
+                    continue;
+                }
                 let rep_b = files_b[0];
                 *handoffs
                     .entry(area_a.clone())
@@ -1500,24 +1511,10 @@ fn area_adjacency<'edges>(
                     .entry(area_a.clone())
                     .or_default()
                     .insert((rep_a, rep_b));
-                *handoffs
-                    .entry(area_b.clone())
-                    .or_default()
-                    .entry((rep_b, rep_a))
-                    .or_default() += 1;
-                contract_handoffs
-                    .entry(area_b.clone())
-                    .or_default()
-                    .insert((rep_b, rep_a));
                 *adjacency
                     .entry(area_a.clone())
                     .or_default()
                     .entry(area_b.clone())
-                    .or_default() += 1;
-                *adjacency
-                    .entry(area_b.clone())
-                    .or_default()
-                    .entry(area_a.clone())
                     .or_default() += 1;
             }
         }
@@ -2451,6 +2448,68 @@ mod tests {
                 .contains(&(go_file, rust_file)),
             "contract handoff must be recorded for prioritization"
         );
+    }
+
+    /// One contract shared by many directories must not project every pair of
+    /// them. Only displayed areas are read back, so only their side of each
+    /// pair is aggregated, and each keeps its true partner count.
+    #[test]
+    fn a_widely_shared_contract_projects_only_displayed_areas() {
+        use devmap_resolve::model::Resolution;
+        use std::sync::Arc;
+
+        const DIRS: usize = 300;
+        let contract = "contract:protocols/shared/wire.v1.json";
+        let files: Vec<String> = (0..DIRS).map(|i| format!("pkg{i:03}/use.go")).collect();
+        let lookup_areas = vec!["pkg000".to_string(), "pkg001".to_string()];
+        let file_paths: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+        let edges: Vec<ResolvedEdge> = files
+            .iter()
+            .map(|file| {
+                ResolvedEdge::resolved(
+                    file.clone(),
+                    contract.to_string(),
+                    file.clone(),
+                    contract.to_string(),
+                    EdgeKind::DependsOn,
+                    Arc::new(Resolution::Structural {
+                        target_symbol: contract.to_string(),
+                        target_file: contract.to_string(),
+                    }),
+                    None,
+                )
+            })
+            .collect();
+
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges);
+        let displayed: BTreeSet<&str> = lookup_areas.iter().map(String::as_str).collect();
+        for (name, keys) in [
+            ("adjacency", coupling.adjacency.keys().collect::<Vec<_>>()),
+            ("handoffs", coupling.handoffs.keys().collect()),
+            (
+                "contract_handoffs",
+                coupling.contract_handoffs.keys().collect(),
+            ),
+        ] {
+            assert!(
+                keys.iter().all(|area| displayed.contains(area.as_str())),
+                "{name} materialized {} areas the map cannot emit",
+                keys.iter()
+                    .filter(|a| !displayed.contains(a.as_str()))
+                    .count()
+            );
+        }
+        for area in &lookup_areas {
+            assert_eq!(
+                coupling.adjacency[area].len(),
+                DIRS - 1,
+                "{area} keeps every contract partner"
+            );
+            assert_eq!(coupling.handoffs[area].len(), DIRS - 1);
+            assert_eq!(coupling.contract_handoffs[area].len(), DIRS - 1);
+        }
+        assert_eq!(coupling.adjacency["pkg000"]["pkg001"], 1);
+        assert!(coupling.handoffs["pkg001"].contains_key(&("pkg001/use.go", "pkg000/use.go")));
     }
 
     #[test]
