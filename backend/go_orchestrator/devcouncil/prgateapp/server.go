@@ -28,17 +28,19 @@ const (
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
-	WebhookSecret      string
-	GitHub             GitHubClient
-	Entitlements       EntitlementChecker
-	Runner             Runner
-	Scrubber           *redact.Scrubber
-	Deliveries         *DeliveryCache
-	RateLimiter        *KeyedRateLimiter
-	WorkerCount        int
-	QueueCapacity      int
-	JobTimeout         time.Duration
-	RateLimitPerMinute int
+	WebhookSecret             string
+	GitHub                    GitHubClient
+	Entitlements              EntitlementChecker
+	Runner                    Runner
+	Scrubber                  *redact.Scrubber
+	StateStore                PRStateStore
+	CloseStateStoreOnShutdown bool
+	Deliveries                *DeliveryCache
+	RateLimiter               *KeyedRateLimiter
+	WorkerCount               int
+	QueueCapacity             int
+	JobTimeout                time.Duration
+	RateLimitPerMinute        int
 }
 
 type prGateJob struct {
@@ -70,7 +72,7 @@ type Server struct {
 func NewServer(cfg ServerConfig) *Server {
 	deliveries := cfg.Deliveries
 	if deliveries == nil {
-		deliveries = NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries)
+		deliveries = NewPersistentDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries, cfg.StateStore)
 	}
 	limiter := cfg.RateLimiter
 	if limiter == nil {
@@ -141,14 +143,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.wg.Wait()
 		close(done)
 	}()
+	var shutdownErr error
 	select {
 	case <-done:
 		s.cancel()
-		return nil
 	case <-ctx.Done():
 		s.cancel()
-		return ctx.Err()
+		shutdownErr = ctx.Err()
 	}
+	if s.cfg.CloseStateStoreOnShutdown && s.cfg.StateStore != nil {
+		if closeErr := s.cfg.StateStore.Close(); closeErr != nil && shutdownErr == nil {
+			shutdownErr = closeErr
+		}
+	}
+	return shutdownErr
 }
 
 // Handler returns the HTTP handler exposing `GET /healthz` and
@@ -222,6 +230,24 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 
 	switch ev.Action {
 	case "opened", "synchronize", "reopened":
+	case "closed":
+		if s.cfg.StateStore != nil && ev.Installation.ID > 0 && ev.Repository.ID > 0 {
+			prNum := ev.PullRequest.Number
+			if prNum == 0 {
+				prNum = ev.Number
+			}
+			if prNum > 0 {
+				markCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				_ = s.cfg.StateStore.MarkPRClosed(markCtx, PRStateKey{
+					InstallationID: ev.Installation.ID,
+					RepositoryID:   ev.Repository.ID,
+					PullNumber:     prNum,
+				}, time.Now().UTC())
+				cancel()
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+		return
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
 		return
@@ -373,11 +399,29 @@ func (s *Server) processJob(job prGateJob) {
 		if prNum == 0 {
 			prNum = ev.Number
 		}
+		prKey := PRStateKey{
+			InstallationID: ev.Installation.ID,
+			RepositoryID:   ev.Repository.ID,
+			PullNumber:     prNum,
+		}
+
+		// Read prior PR review state. Any storage error is treated as missing
+		// prior state so verification fails closed to a full BaseSHA..HeadSHA
+		// review without dropping the Check Run.
+		var priorState PRStateRecord
+		var hasPrior bool
+		if s.cfg.StateStore != nil && prKey.InstallationID > 0 && prKey.RepositoryID > 0 && prKey.PullNumber > 0 {
+			if rec, ok, stateErr := s.cfg.StateStore.GetPRState(ctx, prKey); stateErr == nil && ok {
+				priorState = rec
+				hasPrior = true
+			}
+		}
+
 		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
 		if cloneURL == "" {
 			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
+		runReq := RunRequest{
 			Owner:        job.owner,
 			Repo:         job.repoName,
 			CloneURL:     cloneURL,
@@ -386,11 +430,52 @@ func (s *Server) processJob(job prGateJob) {
 			HeadSHA:      ev.PullRequest.Head.SHA,
 			PullNumber:   prNum,
 			Private:      !ev.Repository.IsPublic(),
-		})
+		}
+		if gitrev.IsSHA40(ev.Before) {
+			runReq.BeforeSHA = ev.Before
+		}
+		if hasPrior {
+			runReq.LastReviewedSHA = priorState.LastReviewedSHA
+			runReq.PriorCanonicalPatchID = priorState.CanonicalPatchID
+			runReq.PriorFilePatchIDs = priorState.FilePatchIDs
+			runReq.PriorConclusion = priorState.LastConclusion
+		}
+
+		var (
+			runRes RunResult
+			runErr error
+		)
+		if par, ok := s.cfg.Runner.(PatchAwareRunner); ok {
+			runRes, runErr = par.RunWithState(ctx, runReq)
+		} else {
+			var rep prgate.Report
+			rep, runErr = s.cfg.Runner.Run(ctx, runReq)
+			runRes = RunResult{Report: rep}
+		}
+
 		if runErr != nil {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+		} else if runRes.NoOpRebase {
+			checkReq = buildNoOpRebaseCheckRun(ev.PullRequest.Head.SHA, priorState.LastReviewedSHA, runRes.CanonicalPatchID)
 		} else {
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, runRes.Report)
+		}
+
+		// Atomically update persisted PR review state after a completed review.
+		// Write failures are best-effort so the authoritative Check Run is
+		// always published.
+		if runErr == nil && s.cfg.StateStore != nil && prKey.InstallationID > 0 && prKey.RepositoryID > 0 && prKey.PullNumber > 0 {
+			_ = s.cfg.StateStore.UpsertPRState(ctx, PRStateRecord{
+				InstallationID:   prKey.InstallationID,
+				RepositoryID:     prKey.RepositoryID,
+				PullNumber:       prKey.PullNumber,
+				LastReviewedSHA:  ev.PullRequest.Head.SHA,
+				LastBaseSHA:      ev.PullRequest.Base.SHA,
+				CanonicalPatchID: runRes.CanonicalPatchID,
+				FilePatchIDs:     runRes.FilePatchIDs,
+				LastConclusion:   checkReq.Conclusion,
+				UpdatedAt:        time.Now().UTC(),
+			})
 		}
 	}
 
@@ -511,6 +596,34 @@ func buildDegradedCheckRun(headSHA, summary string) CheckRunRequest {
 		Conclusion: "failure", // NEVER neutral
 		Output: CheckRunOutput{
 			Title:   "DevCouncil PR Gate: verification degraded (failing closed)",
+			Summary: summary,
+		},
+	}
+}
+
+func buildNoOpRebaseCheckRun(headSHA, priorSHA, canonicalPatchID string) CheckRunRequest {
+	summary := "Canonical patch digest matches the previously passing verification; skipped redundant re-analysis on no-op rebase."
+	if priorSHA != "" {
+		shortPrior := priorSHA
+		if len(shortPrior) > 12 {
+			shortPrior = shortPrior[:12]
+		}
+		summary += fmt.Sprintf("\n\nPrior verified commit: `%s`", shortPrior)
+	}
+	if canonicalPatchID != "" {
+		shortPatch := canonicalPatchID
+		if len(shortPatch) > 16 {
+			shortPatch = shortPatch[:16]
+		}
+		summary += fmt.Sprintf("\nCanonical patch-id: `%s`", shortPatch)
+	}
+	return CheckRunRequest{
+		Name:       CheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: "success",
+		Output: CheckRunOutput{
+			Title:   "DevCouncil PR Gate: passed (no-op rebase — patch unchanged)",
 			Summary: summary,
 		},
 	}

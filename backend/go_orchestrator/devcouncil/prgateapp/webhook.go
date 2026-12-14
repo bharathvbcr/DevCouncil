@@ -21,6 +21,7 @@
 package prgateapp
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -43,6 +44,8 @@ const (
 type PullRequestEvent struct {
 	Action       string          `json:"action"`
 	Number       int             `json:"number"`
+	Before       string          `json:"before,omitempty"`
+	After        string          `json:"after,omitempty"`
 	PullRequest  PullRequestBody `json:"pull_request"`
 	Repository   RepositoryBody  `json:"repository"`
 	Installation InstallationRef `json:"installation"`
@@ -139,19 +142,30 @@ func ComputeWebhookSignature(secret string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// DeliveryCache is a concurrency-safe, bounded in-memory TTL replay cache for
-// `X-GitHub-Delivery` headers (scoped to a single app replica).
+// DeliveryCache is a concurrency-safe, bounded TTL replay cache for
+// `X-GitHub-Delivery` headers (scoped to a single app replica). When backed by
+// a PRStateStore, delivery deduplication survives single-replica restarts with
+// bounded TTL pruning; storage errors fall back gracefully to in-memory state.
 type DeliveryCache struct {
-	mu         sync.Mutex
-	ttl        time.Duration
-	maxEntries int
-	now        func() time.Time
-	entries    map[string]time.Time
-	order      []string
+	mu           sync.Mutex
+	ttl          time.Duration
+	maxEntries   int
+	now          func() time.Time
+	entries      map[string]time.Time
+	order        []string
+	store        PRStateStore
+	pruneEvery   time.Duration
+	lastPrunedAt time.Time
 }
 
-// NewDeliveryCache constructs a DeliveryCache with sensible bounds.
+// NewDeliveryCache constructs an in-memory DeliveryCache with sensible bounds.
 func NewDeliveryCache(ttl time.Duration, maxEntries int) *DeliveryCache {
+	return NewPersistentDeliveryCache(ttl, maxEntries, nil)
+}
+
+// NewPersistentDeliveryCache constructs a DeliveryCache backed by store (when
+// non-nil) so replay protection survives single-replica restarts.
+func NewPersistentDeliveryCache(ttl time.Duration, maxEntries int, store PRStateStore) *DeliveryCache {
 	if ttl <= 0 {
 		ttl = DefaultDeliveryTTL
 	}
@@ -163,6 +177,8 @@ func NewDeliveryCache(ttl time.Duration, maxEntries int) *DeliveryCache {
 		maxEntries: maxEntries,
 		now:        time.Now,
 		entries:    make(map[string]time.Time),
+		store:      store,
+		pruneEvery: 5 * time.Minute,
 	}
 }
 
@@ -173,6 +189,23 @@ func (c *DeliveryCache) SeenOrRecord(deliveryID string) bool {
 	defer c.mu.Unlock()
 
 	now := c.now()
+	if c.store != nil {
+		if c.pruneEvery > 0 && (c.lastPrunedAt.IsZero() || now.Sub(c.lastPrunedAt) >= c.pruneEvery) {
+			c.lastPrunedAt = now
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = c.store.Prune(ctx, now, DefaultClosedPRTTL)
+			cancel()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		seen, err := c.store.RecordDelivery(ctx, deliveryID, now.Add(c.ttl))
+		cancel()
+		if err == nil {
+			return seen
+		}
+		// Storage fault: fall back cleanly to in-memory tracking so webhooks are
+		// never dropped due to a local SQLite error.
+	}
+
 	c.evictExpiredLocked(now)
 
 	if exp, ok := c.entries[deliveryID]; ok && now.Before(exp) {
@@ -192,6 +225,11 @@ func (c *DeliveryCache) Remove(deliveryID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.entries, deliveryID)
+	if c.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = c.store.DeleteDelivery(ctx, deliveryID)
+		cancel()
+	}
 }
 
 func (c *DeliveryCache) evictExpiredLocked(now time.Time) {

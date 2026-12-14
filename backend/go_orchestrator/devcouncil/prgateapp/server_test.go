@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -776,5 +777,218 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	}
 	if created.ID != 55501 || updated.ID != 55501 || gotCreate.Status != "in_progress" || gotUpdate.Conclusion != "success" {
 		t.Fatalf("unexpected check run exchange: created=%+v updated=%+v create=%+v update=%+v", created, updated, gotCreate, gotUpdate)
+	}
+}
+
+type fakePatchAwareRunner struct {
+	mu      sync.Mutex
+	calls   []RunRequest
+	handler func(req RunRequest) (RunResult, error)
+}
+
+func (f *fakePatchAwareRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
+	res, err := f.RunWithState(ctx, req)
+	return res.Report, err
+}
+
+func (f *fakePatchAwareRunner) RunWithState(_ context.Context, req RunRequest) (RunResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, req)
+	fn := f.handler
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	return RunResult{Report: passingReport()}, nil
+}
+
+type failingPRStateStore struct {
+	err error
+}
+
+func (f failingPRStateStore) GetPRState(context.Context, PRStateKey) (PRStateRecord, bool, error) {
+	return PRStateRecord{}, false, f.err
+}
+func (f failingPRStateStore) UpsertPRState(context.Context, PRStateRecord) error { return f.err }
+func (f failingPRStateStore) MarkPRClosed(context.Context, PRStateKey, time.Time) error {
+	return f.err
+}
+func (f failingPRStateStore) RecordDelivery(context.Context, string, time.Time) (bool, error) {
+	return false, f.err
+}
+func (f failingPRStateStore) DeleteDelivery(context.Context, string) error { return f.err }
+func (f failingPRStateStore) Prune(context.Context, time.Time, time.Duration) error {
+	return f.err
+}
+func (f failingPRStateStore) Close() error { return nil }
+
+func makePRSyncPayload(t *testing.T, action, baseSHA, headSHA, beforeSHA, afterSHA string) []byte {
+	t.Helper()
+	ev := PullRequestEvent{
+		Action: action,
+		Number: 42,
+		Before: beforeSHA,
+		After:  afterSHA,
+		PullRequest: PullRequestBody{
+			Number: 42,
+			State:  "open",
+			Base:   GitCommitRef{SHA: baseSHA},
+			Head:   GitCommitRef{SHA: headSHA},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner:      AccountOwner{ID: 1001, Login: "acme", Type: "Organization"},
+		},
+		Installation: InstallationRef{ID: 777},
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	return b
+}
+
+func TestServerStateStoreSynchronizeNoOpRebaseAndRestartReplay(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "prgate.sqlite")
+	store, err := OpenSQLitePRStateStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLitePRStateStore: %v", err)
+	}
+
+	const (
+		base1 = "1111111111111111111111111111111111111111"
+		head1 = "2222222222222222222222222222222222222222"
+		base2 = "3333333333333333333333333333333333333333"
+		head2 = "4444444444444444444444444444444444444444"
+		patch = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+
+	gh := &fakeGitHub{}
+	runner := &fakePatchAwareRunner{
+		handler: func(req RunRequest) (RunResult, error) {
+			if req.HeadSHA == head1 {
+				return RunResult{
+					Report:           passingReport(),
+					CanonicalPatchID: patch,
+					FilePatchIDs:     map[string]string{"a.go": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+				}, nil
+			}
+			// Simulate no-op rebase match on head2.
+			return RunResult{
+				Report:           passingReport(),
+				CanonicalPatchID: patch,
+				FilePatchIDs:     map[string]string{"a.go": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+				NoOpRebase:       req.PriorCanonicalPatchID == patch && req.PriorConclusion == "success",
+			}, nil
+		},
+	}
+
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		StateStore:    store,
+	})
+
+	// 1. Initial `opened` webhook persists state in SQLite.
+	body1 := makePRSyncPayload(t, "opened", base1, head1, "", "")
+	rec1 := postWebhook(srv.Handler(), body1, ComputeWebhookSignature(testSecret, body1), "deliv-open-1", "pull_request")
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("opened status = %d, want 202 (%s)", rec1.Code, rec1.Body.String())
+	}
+	waitIdle(t, srv)
+
+	// 2. `synchronize` webhook with before/after SHAs receives prior state and posts passing no-op Check Run.
+	body2 := makePRSyncPayload(t, "synchronize", base2, head2, head1, head2)
+	rec2 := postWebhook(srv.Handler(), body2, ComputeWebhookSignature(testSecret, body2), "deliv-sync-2", "pull_request")
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("synchronize status = %d, want 202 (%s)", rec2.Code, rec2.Body.String())
+	}
+	waitIdle(t, srv)
+
+	if len(runner.calls) != 2 {
+		t.Fatalf("expected 2 runner calls, got %d", len(runner.calls))
+	}
+	syncReq := runner.calls[1]
+	if syncReq.LastReviewedSHA != head1 || syncReq.BeforeSHA != head1 || syncReq.PriorCanonicalPatchID != patch || syncReq.PriorConclusion != "success" {
+		t.Fatalf("unexpected synchronize RunRequest: %+v", syncReq)
+	}
+	if syncReq.PriorFilePatchIDs["a.go"] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("expected PriorFilePatchIDs to be passed, got %v", syncReq.PriorFilePatchIDs)
+	}
+
+	finals := gh.finalCheckRuns()
+	if len(finals) != 2 {
+		t.Fatalf("expected 2 final check runs, got %d", len(finals))
+	}
+	if finals[1].Conclusion != "success" || !strings.Contains(strings.ToLower(finals[1].Output.Title), "no-op rebase") {
+		t.Fatalf("expected passing no-op rebase check run, got %+v", finals[1])
+	}
+
+	// Verify SQLite state updated to head2.
+	stored, ok, err := store.GetPRState(context.Background(), PRStateKey{InstallationID: 777, RepositoryID: 42, PullNumber: 42})
+	if err != nil || !ok {
+		t.Fatalf("GetPRState: ok=%v err=%v", ok, err)
+	}
+	if stored.LastReviewedSHA != head2 || stored.LastBaseSHA != base2 || stored.LastConclusion != "success" {
+		t.Fatalf("unexpected persisted state: %+v", stored)
+	}
+
+	_ = srv.Shutdown(context.Background())
+	_ = store.Close()
+
+	// 3. Simulate restart: reopen SQLite store and verify replay protection survives.
+	reopened, err := OpenSQLitePRStateStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+	srv2 := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		StateStore:    reopened,
+	})
+	defer srv2.Shutdown(context.Background())
+
+	recReplay := postWebhook(srv2.Handler(), body2, ComputeWebhookSignature(testSecret, body2), "deliv-sync-2", "pull_request")
+	if recReplay.Code != http.StatusOK || recReplay.Header().Get("X-DevCouncil-Duplicate") != "true" {
+		t.Fatalf("expected duplicate_ignored after restart, got %d (%s)", recReplay.Code, recReplay.Body.String())
+	}
+}
+
+func TestServerCorruptStateStoreFallsBackToFullReviewWithoutDroppingCheckRun(t *testing.T) {
+	gh := &fakeGitHub{}
+	runner := &fakeRunner{report: passingReport()}
+
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		StateStore:    failingPRStateStore{err: errors.New("database disk image is malformed")},
+	})
+	defer srv.Shutdown(context.Background())
+
+	body := makePRSyncPayload(t, "synchronize", testBaseSHA, testHeadSHA, testBaseSHA, testHeadSHA)
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "deliv-corrupt-1", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 even with failing state store, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	waitIdle(t, srv)
+
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected 1 full-review runner call, got %d", len(runner.calls))
+	}
+	if runner.calls[0].LastReviewedSHA != "" || len(runner.calls[0].PriorFilePatchIDs) != 0 {
+		t.Fatalf("expected empty prior state on store read error (full BaseSHA..HeadSHA fallback), got %+v", runner.calls[0])
+	}
+	finals := gh.finalCheckRuns()
+	if len(finals) != 1 || finals[0].Conclusion != "success" {
+		t.Fatalf("expected authoritative Check Run to be posted despite store fault, got %+v", finals)
 	}
 }

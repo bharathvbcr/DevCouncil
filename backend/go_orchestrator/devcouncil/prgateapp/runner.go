@@ -3,12 +3,16 @@ package prgateapp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,20 +41,43 @@ const (
 
 // RunRequest carries the validated PR parameters handed to a gate Runner.
 type RunRequest struct {
-	Owner        string
-	Repo         string
-	CloneURL     string
-	InstallToken string
-	BaseSHA      string
-	HeadSHA      string
-	PullNumber   int
-	Private      bool
+	Owner                 string
+	Repo                  string
+	CloneURL              string
+	InstallToken          string
+	BaseSHA               string
+	HeadSHA               string
+	PullNumber            int
+	Private               bool
+	LastReviewedSHA       string
+	BeforeSHA             string
+	PriorCanonicalPatchID string
+	PriorFilePatchIDs     map[string]string
+	PriorConclusion       string
+}
+
+// RunResult carries the parsed PR Gate report alongside canonical patch-id
+// digests and incremental/rebase recovery metadata persisted by Server.
+type RunResult struct {
+	Report           prgate.Report
+	CanonicalPatchID string
+	FilePatchIDs     map[string]string
+	NoOpRebase       bool
+	ReviewedFiles    []string
+	IncrementalFrom  string
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
 // parsed `devcouncil.pr_gate/v1` report.
 type Runner interface {
 	Run(ctx context.Context, req RunRequest) (prgate.Report, error)
+}
+
+// PatchAwareRunner is an optional Runner extension implemented by CLIRunner
+// that computes canonical patch-id digests, skips no-op rebases, and recovers
+// changed file subsets across force-pushed rebases.
+type PatchAwareRunner interface {
+	RunWithState(ctx context.Context, req RunRequest) (RunResult, error)
 }
 
 // CLIRunner shallow-clones the PR head and base commits into an ephemeral
@@ -74,17 +101,28 @@ type CLIRunner struct {
 // allowlisted subprocess environment, and credentials deleted immediately after
 // the fetch loop before `git checkout` or `devcouncil pr-gate` runs.
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
+	res, err := r.RunWithState(ctx, req)
+	if err != nil {
+		return prgate.Report{}, err
+	}
+	return res.Report, nil
+}
+
+// RunWithState executes the PR Gate workflow and additionally returns the
+// computed PR-level and per-file `git patch-id --stable` digests, no-op rebase
+// skip status, and incremental/force-push recovered file list.
+func (r *CLIRunner) RunWithState(ctx context.Context, req RunRequest) (RunResult, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
-		return prgate.Report{}, errors.New("invalid base or head commit SHA")
+		return RunResult{}, errors.New("invalid base or head commit SHA")
 	}
 	if strings.TrimSpace(r.DevCouncilBin) == "" {
-		return prgate.Report{}, errors.New("devcouncil binary path is not configured")
+		return RunResult{}, errors.New("devcouncil binary path is not configured")
 	}
 	if strings.TrimSpace(req.CloneURL) == "" {
-		return prgate.Report{}, errors.New("repository clone URL is empty")
+		return RunResult{}, errors.New("repository clone URL is empty")
 	}
 	if !strings.HasPrefix(req.CloneURL, "https://") && !isLoopbackHTTP(req.CloneURL) {
-		return prgate.Report{}, errors.New("refusing non-HTTPS repository clone URL")
+		return RunResult{}, errors.New("refusing non-HTTPS repository clone URL")
 	}
 
 	timeout := r.Timeout
@@ -96,7 +134,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 
 	workDir, err := os.MkdirTemp("", "devcouncil-app-run-*")
 	if err != nil {
-		return prgate.Report{}, fmt.Errorf("create ephemeral workdir: %w", err)
+		return RunResult{}, fmt.Errorf("create ephemeral workdir: %w", err)
 	}
 	defer os.RemoveAll(workDir)
 
@@ -105,7 +143,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	tmpSubDir := filepath.Join(workDir, "tmp")
 	for _, d := range []string{repoDir, homeDir, tmpSubDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
-			return prgate.Report{}, err
+			return RunResult{}, err
 		}
 	}
 
@@ -124,12 +162,12 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		askpassPath = filepath.Join(workDir, "askpass.sh")
 		tokenPath = filepath.Join(workDir, "token")
 		if err := os.WriteFile(tokenPath, []byte(req.InstallToken), 0o600); err != nil {
-			return prgate.Report{}, err
+			return RunResult{}, err
 		}
 		script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n  *) cat %q ;;\nesac\n", tokenPath)
 		if err := os.WriteFile(askpassPath, []byte(script), 0o700); err != nil {
 			_ = os.Remove(tokenPath)
-			return prgate.Report{}, err
+			return RunResult{}, err
 		}
 		fetchEnv = append(fetchEnv, "GIT_ASKPASS="+askpassPath)
 	}
@@ -145,7 +183,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	}
 	defer purgeAuthFiles()
 
-	gitRun := func(env []string, args ...string) (string, error) {
+	gitRunBytes := func(env []string, stdin []byte, args ...string) ([]byte, error) {
 		hardened := append([]string{
 			"-c", "core.hooksPath=/dev/null",
 			"-c", "core.fsmonitor=false",
@@ -157,17 +195,27 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		cmd.WaitDelay = subprocessWaitDelay
 		cmd.Dir = repoDir
 		cmd.Env = env
+		if len(stdin) > 0 {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		err, timedOut := proc.RunBounded(runCtx, cmd.Run)
 		if timedOut {
-			return "", fmt.Errorf("git %s did not finish within the run's deadline", args[0])
+			return nil, fmt.Errorf("git %s did not finish within the run's deadline", args[0])
 		}
 		if err != nil {
-			return "", fmt.Errorf("git %s failed: %w", args[0], err)
+			return nil, fmt.Errorf("git %s failed: %w", args[0], err)
 		}
-		return strings.TrimSpace(stdout.String()), nil
+		return stdout.Bytes(), nil
+	}
+	gitRun := func(env []string, args ...string) (string, error) {
+		out, err := gitRunBytes(env, nil, args...)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(out)), nil
 	}
 
 	initialDepth := r.InitialFetchDepth
@@ -193,56 +241,77 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	)
 
 	if _, err := gitRun(fetchEnv, "init", "--quiet"); err != nil {
-		return prgate.Report{}, err
+		return RunResult{}, err
 	}
 	if _, err := gitRun(fetchEnv, "remote", "add", "origin", req.CloneURL); err != nil {
-		return prgate.Report{}, err
+		return RunResult{}, err
 	}
 	// Avoid --filter=blob:none: partial clones configure a promisor remote that
 	// triggers lazy network fetches during checkout and `devcouncil pr-gate`,
 	// breaking private repositories after purgeAuthFiles() deletes the token.
 	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", req.BaseSHA, req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return RunResult{}, err
 	}
 
 	shallowPath := filepath.Join(repoDir, ".git", "shallow")
 	fetchedDepth := initialDepth
 	deepenStep := initialDepth
+	var mergeBaseSHA string
 	for attempt := 0; ; attempt++ {
 		mb, mbErr := gitRun(noAuthGitEnv, "merge-base", req.BaseSHA, req.HeadSHA)
 		if mbErr == nil && gitrev.IsSHA40(mb) {
+			mergeBaseSHA = mb
 			break
 		}
 		if runCtx.Err() != nil {
 			if mbErr != nil {
-				return prgate.Report{}, mbErr
+				return RunResult{}, mbErr
 			}
-			return prgate.Report{}, runCtx.Err()
+			return RunResult{}, runCtx.Err()
 		}
 		if _, statErr := os.Stat(shallowPath); statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
 				if mbErr != nil {
-					return prgate.Report{}, fmt.Errorf("git merge-base failed after fetching full reachable history (unrelated histories): %w", mbErr)
+					return RunResult{}, fmt.Errorf("git merge-base failed after fetching full reachable history (unrelated histories): %w", mbErr)
 				}
-				return prgate.Report{}, fmt.Errorf("git merge-base returned invalid commit SHA %q after fetching full reachable history", mb)
+				return RunResult{}, fmt.Errorf("git merge-base returned invalid commit SHA %q after fetching full reachable history", mb)
 			}
-			return prgate.Report{}, fmt.Errorf("stat shallow marker: %w", statErr)
+			return RunResult{}, fmt.Errorf("stat shallow marker: %w", statErr)
 		}
 		if attempt >= maxDeepenAttempts || fetchedDepth >= maxDepth {
 			if mbErr != nil {
-				return prgate.Report{}, fmt.Errorf("git merge-base did not resolve within shallow fetch depth limit (%d): %w", fetchedDepth, mbErr)
+				return RunResult{}, fmt.Errorf("git merge-base did not resolve within shallow fetch depth limit (%d): %w", fetchedDepth, mbErr)
 			}
-			return prgate.Report{}, fmt.Errorf("git merge-base returned invalid commit SHA %q within shallow fetch depth limit (%d)", mb, fetchedDepth)
+			return RunResult{}, fmt.Errorf("git merge-base returned invalid commit SHA %q within shallow fetch depth limit (%d)", mb, fetchedDepth)
 		}
 		step := deepenStep
 		if remaining := maxDepth - fetchedDepth; step > remaining {
 			step = remaining
 		}
 		if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin", req.BaseSHA, req.HeadSHA); err != nil {
-			return prgate.Report{}, err
+			return RunResult{}, err
 		}
 		fetchedDepth += step
 		deepenStep *= 2
+	}
+
+	// Best-effort shallow fetch of LastReviewedSHA and BeforeSHA before
+	// purgeAuthFiles(). After a force-push these commits may be unreachable on
+	// the remote, so individual fetch errors are non-fatal and fall through to
+	// per-file patch-id delta recovery below.
+	seenExtra := map[string]bool{
+		req.BaseSHA: true,
+		req.HeadSHA: true,
+	}
+	for _, extraSHA := range []string{req.LastReviewedSHA, req.BeforeSHA} {
+		if !gitrev.IsSHA40(extraSHA) || seenExtra[extraSHA] {
+			continue
+		}
+		seenExtra[extraSHA] = true
+		if _, presentErr := gitRun(noAuthGitEnv, "cat-file", "-e", extraSHA+"^{commit}"); presentErr == nil {
+			continue
+		}
+		_, _ = gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", extraSHA)
 	}
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
@@ -250,15 +319,168 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	// untrusted tree data or invoking `devcouncil pr-gate`.
 	purgeAuthFiles()
 
+	listChangedFiles := func(fromSHA, toSHA string) ([]string, error) {
+		out, err := gitRun(noAuthGitEnv, "diff", "--name-only", fromSHA+".."+toSHA)
+		if err != nil {
+			return nil, err
+		}
+		var files []string
+		for _, line := range strings.Split(out, "\n") {
+			p := strings.TrimSpace(line)
+			if p != "" && gitrev.CheckRepoPath(p) == nil {
+				files = append(files, p)
+			}
+		}
+		slices.Sort(files)
+		return files, nil
+	}
+
+	computePatchID := func(diffBytes []byte) string {
+		if len(bytes.TrimSpace(diffBytes)) == 0 {
+			return ""
+		}
+		out, err := gitRunBytes(noAuthGitEnv, diffBytes, "patch-id", "--stable")
+		if err != nil {
+			return ""
+		}
+		fields := strings.Fields(string(out))
+		if len(fields) == 0 {
+			return ""
+		}
+		return fields[0]
+	}
+
+	// Compute PR-level and per-file `git patch-id --stable` digests over
+	// merge-base(BaseSHA, HeadSHA)..HeadSHA.
+	allPRFiles, _ := listChangedFiles(mergeBaseSHA, req.HeadSHA)
+	filePatchIDs := make(map[string]string, len(allPRFiles))
+	for _, f := range allPRFiles {
+		fileDiff, diffErr := gitRunBytes(noAuthGitEnv, nil, "diff", "--no-ext-diff", "--no-color", "--unified=3", mergeBaseSHA+".."+req.HeadSHA, "--", f)
+		if diffErr != nil {
+			continue
+		}
+		pid := computePatchID(fileDiff)
+		if pid == "" {
+			rawDiff, rawErr := gitRunBytes(noAuthGitEnv, nil, "diff", "--no-ext-diff", "--raw", "--binary", mergeBaseSHA+".."+req.HeadSHA, "--", f)
+			if rawErr == nil && len(rawDiff) > 0 {
+				sum := sha256.Sum256(rawDiff)
+				pid = "raw-sha256:" + hex.EncodeToString(sum[:])
+			}
+		}
+		if pid != "" {
+			filePatchIDs[f] = pid
+		}
+	}
+
+	var canonicalPatchID string
+	if len(allPRFiles) > 0 {
+		fullDiff, diffErr := gitRunBytes(noAuthGitEnv, nil, "diff", "--no-ext-diff", "--no-color", "--unified=3", mergeBaseSHA+".."+req.HeadSHA)
+		if diffErr == nil {
+			canonicalPatchID = computePatchID(fullDiff)
+		}
+		if canonicalPatchID == "" && len(filePatchIDs) > 0 {
+			var b strings.Builder
+			for _, f := range allPRFiles {
+				if pid, ok := filePatchIDs[f]; ok {
+					b.WriteString(f)
+					b.WriteByte('=')
+					b.WriteString(pid)
+					b.WriteByte('\n')
+				}
+			}
+			sum := sha256.Sum256([]byte(b.String()))
+			canonicalPatchID = "tree-sha256:" + hex.EncodeToString(sum[:])
+		}
+	}
+
+	// No-op rebase skip: when the PR-level canonical patch digest matches a
+	// prior passing review (and per-file digests agree when recorded), skip
+	// checkout and `devcouncil pr-gate` entirely.
+	if req.PriorConclusion == "success" &&
+		req.PriorCanonicalPatchID != "" &&
+		canonicalPatchID != "" &&
+		canonicalPatchID == req.PriorCanonicalPatchID &&
+		(len(req.PriorFilePatchIDs) == 0 || maps.Equal(filePatchIDs, req.PriorFilePatchIDs)) {
+		return RunResult{
+			Report: prgate.Report{
+				Schema:       prgate.SchemaVersion,
+				Outcome:      prgate.OutcomeSuccess,
+				ExitCode:     prgate.ExitPass,
+				ShouldPost:   true,
+				Mode:         "enforce",
+				BaseSHA:      req.BaseSHA,
+				HeadSHA:      req.HeadSHA,
+				MergeBaseSHA: mergeBaseSHA,
+				Summary:      prgate.SummaryCounts{ChangedFiles: len(allPRFiles)},
+				Blast:        prgate.BlastQualification{Available: true, Complete: true},
+			},
+			CanonicalPatchID: canonicalPatchID,
+			FilePatchIDs:     filePatchIDs,
+			NoOpRebase:       true,
+		}, nil
+	}
+
+	// Determine incremental or force-push recovered file scope.
+	effectiveBaseSHA := req.BaseSHA
+	var (
+		incrementalFrom string
+		reviewedFiles   []string
+	)
+	if gitrev.IsSHA40(req.LastReviewedSHA) {
+		if _, ancErr := gitRun(noAuthGitEnv, "merge-base", "--is-ancestor", req.LastReviewedSHA, req.HeadSHA); ancErr == nil {
+			// Normal synchronize push: LastReviewedSHA is an ancestor of HeadSHA.
+			if deltaFiles, deltaErr := listChangedFiles(req.LastReviewedSHA, req.HeadSHA); deltaErr == nil {
+				incrementalFrom = req.LastReviewedSHA
+				if len(deltaFiles) == 0 && req.PriorConclusion == "success" {
+					return RunResult{
+						Report: prgate.Report{
+							Schema:       prgate.SchemaVersion,
+							Outcome:      prgate.OutcomeSuccess,
+							ExitCode:     prgate.ExitPass,
+							ShouldPost:   true,
+							Mode:         "enforce",
+							BaseSHA:      req.BaseSHA,
+							HeadSHA:      req.HeadSHA,
+							MergeBaseSHA: mergeBaseSHA,
+							Summary:      prgate.SummaryCounts{ChangedFiles: len(allPRFiles)},
+							Blast:        prgate.BlastQualification{Available: true, Complete: true},
+						},
+						CanonicalPatchID: canonicalPatchID,
+						FilePatchIDs:     filePatchIDs,
+						NoOpRebase:       true,
+						IncrementalFrom:  incrementalFrom,
+					}, nil
+				}
+				if len(deltaFiles) > 0 {
+					reviewedFiles = deltaFiles
+					effectiveBaseSHA = req.LastReviewedSHA
+				}
+			}
+		} else if len(req.PriorFilePatchIDs) > 0 {
+			// Force-push rebase where LastReviewedSHA is unreachable or
+			// non-ancestral: compare per-file canonical patch digests to recover
+			// the exact subset of semantically changed or added files.
+			for _, f := range allPRFiles {
+				prior, ok := req.PriorFilePatchIDs[f]
+				if !ok || prior != filePatchIDs[f] {
+					reviewedFiles = append(reviewedFiles, f)
+				}
+			}
+		}
+	}
+	if len(reviewedFiles) == 0 {
+		reviewedFiles = allPRFiles
+	}
+
 	if _, err := gitRun(noAuthGitEnv, "checkout", "--detach", "--force", req.HeadSHA); err != nil {
-		return prgate.Report{}, err
+		return RunResult{}, err
 	}
 	actualHead, err := gitRun(noAuthGitEnv, "rev-parse", "HEAD")
 	if err != nil {
-		return prgate.Report{}, err
+		return RunResult{}, err
 	}
 	if actualHead != req.HeadSHA {
-		return prgate.Report{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
+		return RunResult{}, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
 	}
 
 	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
@@ -267,7 +489,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 			continue
 		}
 		if err := ensurePathOutside(repoDir, bin); err != nil {
-			return prgate.Report{}, err
+			return RunResult{}, err
 		}
 	}
 
@@ -275,7 +497,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	args := []string{
 		"pr-gate",
 		"--repo", repoDir,
-		"--base", req.BaseSHA,
+		"--base", effectiveBaseSHA,
 		"--head", req.HeadSHA,
 		"--mode", "enforce",
 		"--format", "json",
@@ -293,11 +515,18 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		args = append(args, "--dcredact", r.DCRedactBin)
 	}
 
+	cmdEnv := append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	if len(reviewedFiles) > 0 && len(reviewedFiles) < len(allPRFiles) {
+		if scopeJSON, err := json.Marshal(reviewedFiles); err == nil {
+			cmdEnv = append(cmdEnv, "DEVCOUNCIL_SCOPE_FILES="+string(scopeJSON))
+		}
+	}
+
 	cmd := exec.CommandContext(runCtx, r.DevCouncilBin, args...)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = workDir
-	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	cmd.Env = cmdEnv
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -305,7 +534,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	// A run cut off at its deadline is not a verdict, whatever it left in
 	// --json-out: the report may be one the killed process was still writing.
 	if timedOut {
-		return prgate.Report{}, fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
+		return RunResult{}, fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
 	}
 
 	// `devcouncil pr-gate` exits 1 on findings and 2 on degraded/error while
@@ -313,15 +542,21 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	reportBytes, readErr := os.ReadFile(jsonOut)
 	if readErr != nil {
 		if runErr != nil {
-			return prgate.Report{}, fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
+			return RunResult{}, fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
 		}
-		return prgate.Report{}, fmt.Errorf("read pr-gate report: %w", readErr)
+		return RunResult{}, fmt.Errorf("read pr-gate report: %w", readErr)
 	}
 	var report prgate.Report
 	if err := json.Unmarshal(reportBytes, &report); err != nil {
-		return prgate.Report{}, fmt.Errorf("decode pr-gate report: %w", err)
+		return RunResult{}, fmt.Errorf("decode pr-gate report: %w", err)
 	}
-	return report, nil
+	return RunResult{
+		Report:           report,
+		CanonicalPatchID: canonicalPatchID,
+		FilePatchIDs:     filePatchIDs,
+		ReviewedFiles:    reviewedFiles,
+		IncrementalFrom:  incrementalFrom,
+	}, nil
 }
 
 // allowlistedSubprocessEnv constructs a minimal, strict allowlist environment

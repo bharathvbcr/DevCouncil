@@ -39,6 +39,7 @@ type appConfig struct {
 	workers            int
 	queueCapacity      int
 	rateLimitPerMinute int
+	stateDB            string
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -98,16 +99,28 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	var stateStore prgateapp.PRStateStore
+	if dbPath := strings.TrimSpace(cfg.stateDB); dbPath != "" {
+		opened, storeErr := prgateapp.OpenSQLitePRStateStore(dbPath)
+		if storeErr != nil {
+			fmt.Fprintf(os.Stderr, "devcouncil-app: warning: state db %q unavailable (%v); continuing with full-diff fallback\n", dbPath, storeErr)
+		} else {
+			stateStore = opened
+		}
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
-		WebhookSecret:      webhookSecret,
-		GitHub:             ghClient,
-		Entitlements:       entChecker,
-		Runner:             runner,
-		Scrubber:           scrubber,
-		WorkerCount:        cfg.workers,
-		QueueCapacity:      cfg.queueCapacity,
-		JobTimeout:         cfg.gateTimeout,
-		RateLimitPerMinute: cfg.rateLimitPerMinute,
+		WebhookSecret:             webhookSecret,
+		GitHub:                    ghClient,
+		Entitlements:              entChecker,
+		Runner:                    runner,
+		Scrubber:                  scrubber,
+		StateStore:                stateStore,
+		CloseStateStoreOnShutdown: stateStore != nil,
+		WorkerCount:               cfg.workers,
+		QueueCapacity:             cfg.queueCapacity,
+		JobTimeout:                cfg.gateTimeout,
+		RateLimitPerMinute:        cfg.rateLimitPerMinute,
 	}), nil
 }
 
@@ -128,6 +141,7 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.StringVar(&cfg.stateDB, "state-db", os.Getenv("DEVCOUNCIL_APP_STATE_DB"), "Optional path to pure-Go SQLite WAL state database for PR review history and delivery deduplication")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
