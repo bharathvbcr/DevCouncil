@@ -15,20 +15,18 @@ import (
 const maxWorkbenchInput = 256 << 10
 const maxWorkbenchReply = 2 << 20
 
-// WorkbenchMethods is the profile API this client understands. It excludes
+// WorkbenchMethods is the profile API this Go client understands. It excludes
 // repository-local execution leases, permissions and provider operations.
 //
-// It also deliberately excludes signals.record. That method records a host's CI
-// result into task attention; its only writer is GitPulse, which calls the Rust
-// dc-store in-process, and nothing on the Go side calls it. A Go host such as
-// Manvi serve copies this list into the ops it serves, so listing it would
-// expose that write to every serve client. Access like that is opt-in. The Rust
-// dispatcher and the dcstore CLI keep the method.
+// It also deliberately excludes signals.record and store.vacuum:
+//   - signals.record records a host's CI result into task attention; its only
+//     writer is GitPulse calling the Rust dc-store in-process, and nothing on
+//     the Go side calls it.
+//   - store.vacuum rewrites the whole profile file under the write lock; the
+//     owner runs it deliberately through the dcstore CLI
+//     (`dcstore --db <profile> work --method store.vacuum --input {}`).
 //
-// store.vacuum is excluded for the same reason: it rewrites the whole profile
-// file under the write lock for as long as that takes, which a serve client
-// must not be able to start. The owner runs it deliberately through the
-// dcstore CLI (`dcstore --db <profile> work --method store.vacuum --input {}`).
+// Both methods remain available on the Rust dispatcher and the dcstore CLI.
 func WorkbenchMethods() []string {
 	return []string{
 		"workspaces.list", "workspaces.get", "workspaces.put", "workspaces.delete",

@@ -29,7 +29,10 @@ fn corpus_store() -> Store {
     build_store(&[
         (
             "src/handlers.py",
-            "def handle_request(req):\n    return validate_token(req)\n\n\
+            // Imported, not bare: since #186 an unimported cross-file Python
+            // name abstains instead of binding through `UniqueGlobal`.
+            "from .auth import validate_token\n\n\n\
+             def handle_request(req):\n    return validate_token(req)\n\n\
              def handle_response(res):\n    return format_payload(res)\n\n\
              def handle_retry(req):\n    return handle_request(req)\n\n\
              def handle_cancel(req):\n    return handle_request(req)\n\n\

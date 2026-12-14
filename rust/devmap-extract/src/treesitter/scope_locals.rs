@@ -2604,6 +2604,9 @@ pub(super) fn python_self_names_an_instance(assignment: Node, source: &str) -> b
 pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String> {
     let origin = node;
     for _ in 0..4 {
+        // The child of `node` this climb came up through: `origin` is in
+        // exactly that child's subtree and no other.
+        let came_from = node;
         node = bounded_parent(node)?;
         if node.kind() == "assignment" {
             if let Some(field) = python_self_field_binding(node, origin, source) {
@@ -2639,9 +2642,18 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
             "let_declaration" => node
                 .child_by_field_name("pattern")
                 .or_else(|| node.child_by_field_name("name")),
-            "init_declarator" => node
-                .child_by_field_name("declarator")
-                .filter(|_| field_contains(node, "value", origin)),
+            // `origin` is in the `value` field exactly when the climb came up
+            // through the `value` child. Asked of the child rather than by
+            // searching the field from the top (`field_contains`): a C array
+            // initializer is one `initializer_list` with tens of thousands of
+            // children, every call inside it reaches this arm, and a search
+            // that scans the list's children once per call is quadratic in
+            // the list — a generated tree-sitter `parser.c` went from 1.5 s
+            // to over the 25 s parse budget on it.
+            "init_declarator" => node.child_by_field_name("declarator").filter(|_| {
+                node.child_by_field_name("value")
+                    .is_some_and(|value| value.id() == came_from.id())
+            }),
             _ => None,
         };
         if let Some(binding) = binding {

@@ -32,6 +32,15 @@ type StubWaiverSet struct {
 	Waivers []StubWaiver `json:"waivers"`
 }
 
+// signingBytes is the waiver's bytes to sign and verify, the same scheme as
+// ReviewRecord.signingBytes: the waiver with its signature cleared, marshaled
+// by encoding/json from the typed struct. The layout is therefore the struct's
+// declaration order (task_id, path, reason, key_id, signature), not
+// alphabetical, with task_id omitted when empty, "signature":"" present, no
+// whitespace, and encoding/json's escaping of <, > and &. Every signature
+// already issued covers exactly these bytes, so reordering the fields of
+// StubWaiver invalidates them; the on-disk spelling of a waiver (key order,
+// whitespace) does not matter, because verification re-marshals it.
 func (w StubWaiver) signingBytes() ([]byte, error) {
 	w.Signature = ""
 	return json.Marshal(w)

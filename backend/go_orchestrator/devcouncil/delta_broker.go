@@ -2,6 +2,7 @@ package devcouncil
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -13,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	slashpath "path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -91,23 +93,15 @@ func OpenDeltaLedger(path string) (*DeltaLedger, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create delta ledger dir: %w", err)
 	}
-	if data, err := os.ReadFile(path); err == nil {
-		scanner := bufio.NewScanner(strings.NewReader(string(data)))
-		// Allow lines large enough for a 64KB base64 envelope + JSON metadata.
-		scanner.Buffer(make([]byte, 64*1024), 256*1024)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-			var frame DeltaFrame
-			if err := json.Unmarshal([]byte(line), &frame); err != nil {
-				continue
-			}
-			l.bySpace[frame.SpaceID] = append(l.bySpace[frame.SpaceID], frame)
-			if frame.Seq >= l.nextSeq[frame.SpaceID] {
-				l.nextSeq[frame.SpaceID] = frame.Seq
-			}
+	// Stream the existing ledger a line at a time rather than holding the whole
+	// file (and a string copy of it) in memory next to the index built from it.
+	endsOnLineBoundary := true
+	if existing, err := os.Open(path); err == nil {
+		var loadErr error
+		endsOnLineBoundary, loadErr = l.load(existing)
+		_ = existing.Close()
+		if loadErr != nil {
+			return nil, fmt.Errorf("read delta ledger: %w", loadErr)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read delta ledger: %w", err)
@@ -116,8 +110,52 @@ func OpenDeltaLedger(path string) (*DeltaLedger, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open delta ledger: %w", err)
 	}
+	if !endsOnLineBoundary {
+		// The last line has no newline (a write cut short, or a hand-edited
+		// file). End it here, or the next Append is glued onto it and the
+		// next load can parse neither frame.
+		if _, err := f.Write([]byte{'\n'}); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("terminate delta ledger tail: %w", err)
+		}
+	}
 	l.file = f
 	return l, nil
+}
+
+// load indexes every frame in r, one JSON object per line, and reports whether
+// the data ended on a line boundary.
+//
+// A line that is not a frame is skipped, as it always was: one damaged record
+// must not take the ledger down. A read that fails is returned instead, because
+// a ledger indexed only up to the failure would hand out sequence numbers that
+// are already on disk. Lines have no length limit for the same reason: Append
+// writes whatever frame it is given, and a loader that stopped at the first
+// line over some cap dropped every frame after it.
+func (l *DeltaLedger) load(r io.Reader) (endsOnLineBoundary bool, err error) {
+	reader := bufio.NewReaderSize(r, 64*1024)
+	endsOnLineBoundary = true
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return false, readErr
+		}
+		if len(line) > 0 {
+			endsOnLineBoundary = line[len(line)-1] == '\n'
+			if line = bytes.TrimSpace(line); len(line) > 0 {
+				var frame DeltaFrame
+				if json.Unmarshal(line, &frame) == nil {
+					l.bySpace[frame.SpaceID] = append(l.bySpace[frame.SpaceID], frame)
+					if frame.Seq >= l.nextSeq[frame.SpaceID] {
+						l.nextSeq[frame.SpaceID] = frame.Seq
+					}
+				}
+			}
+		}
+		if readErr == io.EOF {
+			return endsOnLineBoundary, nil
+		}
+	}
 }
 
 // Close closes the underlying ledger file if open.
@@ -669,7 +707,28 @@ func (t *RemoteOwnershipTracker) RecordRemoteEdit(edit RemoteSymbolEdit) {
 	if t.edits[edit.DeviceID] == nil {
 		t.edits[edit.DeviceID] = make(map[string]RemoteSymbolEdit)
 	}
-	t.edits[edit.DeviceID][filepath.ToSlash(edit.Path)] = edit
+	t.edits[edit.DeviceID][ownershipPathKey(edit.Path)] = edit
+}
+
+// ownershipPathKey is the one spelling of a repository-relative path that the
+// tracker keys recorded edits by, compares planned paths with, and hashes for
+// opaque digests: forward slashes, no empty or "." segments, ".." resolved, no
+// trailing slash. "./a/b.go", "a//b.go" and "a/x/../b.go" are all "a/b.go".
+//
+// It is deliberately not filepath.Clean: these are wire paths, and the answer
+// must not depend on the OS this process runs on (on Linux filepath leaves a
+// Windows peer's backslashes alone). It is also what the publishing peer
+// hashes: Waylode refuses to digest a path holding a backslash or an empty,
+// "." or ".." segment, so every path it does digest is already in this form
+// and cleaning the planned side can only make digests meet, never part them.
+//
+// The empty path stays empty: it names no file, and path.Clean would turn it
+// into ".".
+func ownershipPathKey(p string) string {
+	if p == "" {
+		return ""
+	}
+	return slashpath.Clean(strings.ReplaceAll(p, `\`, "/"))
 }
 
 // ClearDevice removes all active edits for deviceID (e.g. on lease release or revocation).
@@ -693,7 +752,10 @@ func (t *RemoteOwnershipTracker) ConflictsForPaths(selfClientID string, plannedP
 	pathSet := make(map[string]struct{}, len(plannedPaths))
 	digestToPath := make(map[string]string, len(plannedPaths))
 	for _, p := range plannedPaths {
-		norm := filepath.ToSlash(p)
+		norm := ownershipPathKey(p)
+		if norm == "" {
+			continue
+		}
 		pathSet[norm] = struct{}{}
 		if len(t.spaceKey) > 0 && t.repoHash != "" {
 			digestToPath[ScopedPathDigest(t.spaceKey, t.repoHash, norm)] = norm

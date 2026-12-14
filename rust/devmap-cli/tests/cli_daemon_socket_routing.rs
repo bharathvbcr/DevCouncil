@@ -434,7 +434,14 @@ fn autospawn_starts_daemon_on_first_miss_and_retires_after_idle_timeout() {
     let first = run_cli(
         root,
         &["status", "--json"],
-        &[("DEVMAP_AUTOSPAWN", "1"), ("DEVMAP_MAX_IDLE_SECS", "2")],
+        // `CI` is emptied for this child: autospawn is switched off wherever
+        // `CI` is set, so under a CI runner the daemon this test waits for was
+        // never started and the test could only time out.
+        &[
+            ("DEVMAP_AUTOSPAWN", "1"),
+            ("DEVMAP_MAX_IDLE_SECS", "2"),
+            ("CI", ""),
+        ],
     );
     assert!(
         first.status.success(),

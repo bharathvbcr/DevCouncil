@@ -31,6 +31,12 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn run_devmap(root: &Path, args: &[&str]) -> Output {
+    // The assertions below need the completed lazy verdict, not whether the
+    // walk beats the one-shot CLI default (30ms), which a debug binary on a
+    // loaded runner can miss and then answers `fresh: null` by design. That
+    // budget also bounds `devmap doctor`'s stacked-lane check. Give the walk
+    // the same room the sibling parity tests do; `cli_lazy_freshness_walk`
+    // covers the default budget and its overrun.
     Command::new(devmap_bin())
         .arg("--root")
         .arg(root)
@@ -38,7 +44,7 @@ fn run_devmap(root: &Path, args: &[&str]) -> Output {
         .current_dir(root)
         .env_remove("DEVMAP_HOME")
         .env_remove("DEVMAP_NO_CLI_FRESHNESS")
-        .env_remove("DEVMAP_CLI_FRESHNESS_BUDGET_MS")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env("DEVMAP_AUTOSPAWN", "0")
@@ -261,6 +267,15 @@ fn clean_stacked_lane_verifies_source_freshness_in_cli_mcp_and_doctor() {
         .expect("open_lane_for_call")
         .expect("lane should be leased");
     assert!(!mcp_lane.has_delta_changes());
+    assert!(
+        mcp_lane.base_store().lazy_source_verification_enabled(),
+        "open_lane_for_call must enable lazy verification on base_store()"
+    );
+    // Same reason as `run_devmap`: the in-process default walk budget is a
+    // latency bound, not part of what this step checks.
+    mcp_lane
+        .base_store()
+        .enable_lazy_source_verification_with_budget(std::time::Duration::from_secs(10));
     let mcp_verdict =
         devmap_query::SourceFreshness::from_store(mcp_lane.base_store().query_source_freshness());
     assert_eq!(

@@ -1222,6 +1222,20 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected unresolved_texts lookup to use its UNIQUE(text) autoindex, got: {text_lookup_plan}"
     );
 
+    // v34 added `payload_routes`, and an incremental build counts a reused
+    // payload's routes once per unchanged file to decide whether its rows can
+    // stay; that count must be a primary-key search on the payload, not a scan.
+    let reused_routes_plan = explain_plan(
+        &conn,
+        "SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1",
+        &[&1i64],
+    );
+    assert!(
+        reused_routes_plan.contains("SEARCH payload_routes")
+            && !reused_routes_plan.contains("SCAN"),
+        "expected the reused-payload route count to search payload_routes by payload_id, got: {reused_routes_plan}"
+    );
+
     // Confirm a v31+ store maintains the v30 reader compatibility floor.
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1233,7 +1247,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, 33);
+    assert_eq!(version, 34);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);
