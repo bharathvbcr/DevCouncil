@@ -103,6 +103,54 @@ impl Resolver {
         shapes
     }
 
+    /// Whether `caller_file`'s Cargo crate can reach `target_file`'s Cargo crate
+    /// (same crate, transitive workspace dependency in `rust_crate_dep_roots`,
+    /// or either file has no owning `Cargo.toml` manifest).
+    pub(super) fn rust_crate_can_reach(&self, caller_file: &str, target_file: &str) -> bool {
+        if caller_file == target_file {
+            return true;
+        }
+        let Some(caller_manifest) =
+            devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, caller_file)
+        else {
+            return true;
+        };
+        let Some(target_manifest) =
+            devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, target_file)
+        else {
+            return true;
+        };
+        if caller_manifest.dir == target_manifest.dir {
+            return true;
+        }
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut queue: Vec<&str> = vec![caller_manifest.dir.as_str()];
+        visited.insert(caller_manifest.dir.as_str());
+        while let Some(dir) = queue.pop() {
+            let Some(deps) = self.rust_crate_dep_roots.get(dir) else {
+                continue;
+            };
+            for dep_src in deps.values().flatten() {
+                // `dep_src` is a crate's source root (e.g. `foo/src`); find its
+                // owning manifest directory.
+                let dep_probe = format!("{dep_src}/lib.rs");
+                let Some(dep_manifest) = devmap_extract::gomod::owning_rust_crate(
+                    &self.rust_manifest_crates,
+                    &dep_probe,
+                ) else {
+                    continue;
+                };
+                if dep_manifest.dir == target_manifest.dir {
+                    return true;
+                }
+                if visited.insert(dep_manifest.dir.as_str()) {
+                    queue.push(dep_manifest.dir.as_str());
+                }
+            }
+        }
+        false
+    }
+
     /// Resolves a Rust crate name from `file`: checks the calling crate's
     /// `Cargo.toml` dependency map (handling `package = "..."` renames and
     /// `path = "..."` targets) before falling back to global `rust_crate_roots`.
@@ -617,97 +665,141 @@ impl Resolver {
                 chain.push(receiver.to_string());
                 s.module_scope_for_chain(&chain).is_some()
             });
-        if !Self::receiver_is_module_path(receiver)
-            && !matches!(receiver, "crate" | "self" | "super")
-            && !bare_crate
-            && !bare_inline
+        let module_target = if Self::receiver_is_module_path(receiver)
+            || matches!(receiver, "crate" | "self" | "super")
+            || bare_crate
+            || bare_inline
         {
-            return None;
-        }
-        match self.rust_exact_module_target_from(file, site, receiver) {
-            Some(Err(())) => return None,
-            Some(Ok((module_file, inline_chain))) => {
-                if !inline_chain.is_empty() {
-                    let scope = self.rust_site_scope.get(&module_file)?;
-                    let target_scope_id = scope.module_scope_for_chain(&inline_chain)?;
-                    if let Some((decl_symbol, kind)) =
-                        self.rust_symbol_in_scope(&module_file, target_scope_id, callee)
-                    {
-                        if !allowed_kind(Some(kind)) {
-                            return None;
-                        }
-                        if let RustVisResult::Hidden { reason } =
-                            check_vis(&module_file, &decl_symbol)
-                        {
-                            return Some(Resolution::Unresolved { reason });
-                        }
-                        return Some(Self::rust_module_resolution(
-                            file,
-                            &module_file,
-                            &decl_symbol,
-                            receiver,
-                        ));
-                    }
-                    if let Some(origin) = self
-                        .rust_item_origin(&module_file, target_scope_id, callee, &|kind| {
-                            allowed_kind(Some(kind))
-                        })
-                        .one()
-                    {
-                        let (target_file, target_name) = origin;
-                        let target_symbol = self.qualified_for(&target_file, &target_name);
-                        if let RustVisResult::Hidden { reason } =
-                            check_vis(&target_file, &target_symbol)
-                        {
-                            return Some(Resolution::Unresolved { reason });
-                        }
-                        return Some(Self::rust_module_resolution(
-                            file,
-                            &target_file,
-                            &target_symbol,
-                            receiver,
-                        ));
-                    }
-                    return None;
-                }
-                let (mut decl_file, mut decl_name) =
-                    self.declaring_site_from(LangFamily::Rust, file, site, &module_file, callee);
-                if decl_file == module_file && !self.rust_declared_file_level(&module_file, callee)
+            match self.rust_exact_module_target_from(file, site, receiver) {
+                Some(Err(())) => return None,
+                Some(Ok(hit)) => Some(hit),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let module_target = match module_target {
+            Some(hit) => Some(hit),
+            None => {
+                // Imported module alias/binding (`use crate::util::{self, ..}; util::f()`
+                // or `use waylode::mcp; mcp::validate::f()`). Only accept module/file
+                // bindings (`bound_sym` empty or equal to `bound_file`), never type
+                // bindings (`MyStruct::new()`).
+                let (head, tail) = match receiver.split_once("::") {
+                    Some((h, t)) => (h, Some(t)),
+                    None => (receiver, None),
+                };
+                if (tail.is_some() || bare_root_is_free)
+                    && Self::is_plain_ident(head)
+                    && !matches!(head, "crate" | "self" | "super")
+                    && !self.rust_import_rung_declines(LangFamily::Rust, file, head, site)
                 {
-                    if let Some(reason) =
-                        self.rust_restricted_hidden_reason(file, site, &module_file, callee)
+                    if let Some((bound_file, bound_sym)) =
+                        self.import_binding_for_site(LangFamily::Rust, file, None, head, site)
+                    {
+                        if bound_sym.is_empty() || bound_sym == bound_file {
+                            match tail {
+                                None => Some((bound_file.clone(), Vec::new())),
+                                Some(rest) => {
+                                    let rel_path = format!("self::{rest}");
+                                    match self.rust_exact_module_target_from(
+                                        bound_file,
+                                        super::rust_site_scope::Site::of(0),
+                                        &rel_path,
+                                    ) {
+                                        Some(Ok(hit)) => Some(hit),
+                                        _ => None,
+                                    }
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some((module_file, inline_chain)) = module_target {
+            if !inline_chain.is_empty() {
+                let scope = self.rust_site_scope.get(&module_file)?;
+                let target_scope_id = scope.module_scope_for_chain(&inline_chain)?;
+                if let Some((decl_symbol, kind)) =
+                    self.rust_symbol_in_scope(&module_file, target_scope_id, callee)
+                {
+                    if !allowed_kind(Some(kind)) {
+                        return None;
+                    }
+                    if let RustVisResult::Hidden { reason } = check_vis(&module_file, &decl_symbol)
                     {
                         return Some(Resolution::Unresolved { reason });
                     }
-                    if let Some((barrel_file, barrel_name)) =
-                        self.rust_import_through_barrel(file, &module_file, callee)
+                    return Some(Self::rust_module_resolution(
+                        file,
+                        &module_file,
+                        &decl_symbol,
+                        receiver,
+                    ));
+                }
+                if let Some(origin) = self
+                    .rust_item_origin(&module_file, target_scope_id, callee, &|kind| {
+                        allowed_kind(Some(kind))
+                    })
+                    .one()
+                {
+                    let (target_file, target_name) = origin;
+                    let target_symbol = self.qualified_for(&target_file, &target_name);
+                    if let RustVisResult::Hidden { reason } =
+                        check_vis(&target_file, &target_symbol)
                     {
-                        decl_file = barrel_file;
-                        decl_name = barrel_name;
-                    } else if self
-                        .rust_site_scope
-                        .get(&module_file)
-                        .is_some_and(|s| s.is_known())
-                    {
-                        return None;
+                        return Some(Resolution::Unresolved { reason });
                     }
+                    return Some(Self::rust_module_resolution(
+                        file,
+                        &target_file,
+                        &target_symbol,
+                        receiver,
+                    ));
                 }
-                let (target_file, target_symbol) =
-                    self.lookup_in_package(&decl_file, &decl_name)?;
-                if !allowed_kind(self.rust_symbol_kind_at(&target_file, &decl_name, 0)) {
-                    return None;
-                }
-                if let RustVisResult::Hidden { reason } = check_vis(&target_file, &target_symbol) {
+                return None;
+            }
+            let (mut decl_file, mut decl_name) =
+                self.declaring_site_from(LangFamily::Rust, file, site, &module_file, callee);
+            if decl_file == module_file && !self.rust_declared_file_level(&module_file, callee) {
+                if let Some(reason) =
+                    self.rust_restricted_hidden_reason(file, site, &module_file, callee)
+                {
                     return Some(Resolution::Unresolved { reason });
                 }
-                return Some(Self::rust_module_resolution(
-                    file,
-                    &target_file,
-                    &target_symbol,
-                    receiver,
-                ));
+                if let Some((barrel_file, barrel_name)) =
+                    self.rust_import_through_barrel(file, &module_file, callee)
+                {
+                    decl_file = barrel_file;
+                    decl_name = barrel_name;
+                } else if self
+                    .rust_site_scope
+                    .get(&module_file)
+                    .is_some_and(|s| s.is_known())
+                {
+                    return None;
+                }
             }
-            None => {}
+            let (target_file, target_symbol) = self.lookup_in_package(&decl_file, &decl_name)?;
+            if !allowed_kind(self.rust_symbol_kind_at(&target_file, &decl_name, 0)) {
+                return None;
+            }
+            if let RustVisResult::Hidden { reason } = check_vis(&target_file, &target_symbol) {
+                return Some(Resolution::Unresolved { reason });
+            }
+            return Some(Self::rust_module_resolution(
+                file,
+                &target_file,
+                &target_symbol,
+                receiver,
+            ));
         }
         let (module_path, type_name) = receiver.rsplit_once("::")?;
         if !Self::is_plain_ident(type_name) {
@@ -748,6 +840,17 @@ impl Resolver {
                     .filter(|(f, n)| {
                         self.rust_symbol_kind_at(f, n, 0)
                             .is_some_and(Self::rust_type_kind)
+                    })
+                    .or_else(|| {
+                        (module_path == "crate"
+                            && self
+                                .rust_module_graph
+                                .shares_crate_or_unowned(&module_file, file))
+                        .then(|| {
+                            self.rust_item_origin(&module_file, 0, type_name, &Self::rust_type_kind)
+                                .one()
+                        })
+                        .flatten()
                     })?
             } else {
                 if !self

@@ -143,25 +143,322 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         }
         let source = self.source;
         match binder_of(self, use_node, name, scope)? {
-            Binder::Value(value) => {
-                let (inner, unwrapped) = strip_unwrap(value, source);
-                if let Some(hint) = wrapped_value_hint(inner, source) {
-                    return Some(hint);
-                }
-                // Before `associated_call_hint`, which would read
-                // `Arc::clone(&x)` as the value of a function `Arc::clone`.
-                if let Some(hint) = (!unwrapped).then(|| clone_of_hint(inner, source)).flatten() {
-                    let forwarded = cloned_local(inner, source)
-                        .and_then(|(node, local)| self.hint_at(node, &local, scope, hops + 1))
-                        .filter(|shape| !names_a_value_wrapper(shape));
-                    return Some(forwarded.unwrap_or(hint));
-                }
-                associated_call_hint(inner, unwrapped, source)
-                    .or_else(|| weak_upgrade_hint(inner, unwrapped, source))
-            }
+            Binder::Value(value) => self.value_hint(value, scope, hops),
             Binder::ClosureParam(closure, index) => closure_argument_hint(closure, index, source),
-            Binder::Typed(_) | Binder::OkPattern(..) | Binder::Loop(_) => None,
+            Binder::EnumVariant(pat) => enum_variant_hint(pat, source),
+            Binder::StructField(val, field_node) => {
+                let field = get_node_text(field_node, source);
+                let base = self.resolve_path_chain(val, scope, hops + 1)?;
+                Some(format!("{base}.{field}{}", crate::model::RUST_CLONE_OF))
+            }
+            Binder::TupleElem(scrutinee, idx, elem_unwrapped) => {
+                self.tuple_elem_hint(scrutinee, idx, elem_unwrapped, scope, hops + 1)
+            }
+            Binder::OkPattern(scrutinee, _) => self
+                .elem_expr_hint(scrutinee, scope, hops + 1)
+                .map(|path| format!("{path}()")),
+            Binder::Typed(_) | Binder::Loop(_) => None,
         }
+    }
+
+    fn value_hint(
+        &mut self,
+        value: Node<'tree>,
+        scope: Node<'tree>,
+        hops: usize,
+    ) -> Option<String> {
+        let source = self.source;
+        let (inner, unwrapped) = strip_unwrap(value, source);
+        match inner.kind() {
+            "block" => {
+                let tail = block_tail_expr(inner)?;
+                return self.value_hint(tail, scope, hops);
+            }
+            "if_expression" => {
+                return self.if_expr_hint(inner, scope, hops);
+            }
+            "match_expression" => {
+                return self.match_expr_hint(inner, scope, hops);
+            }
+            _ => {}
+        }
+        if let Some(hint) = wrapped_value_hint(inner, source) {
+            return Some(hint);
+        }
+        // Before `associated_call_hint`, which would read
+        // `Arc::clone(&x)` as the value of a function `Arc::clone`.
+        if let Some(hint) = (!unwrapped).then(|| clone_of_hint(inner, source)).flatten() {
+            let forwarded = cloned_local(inner, source)
+                .and_then(|(node, local)| self.hint_at(node, &local, scope, hops + 1))
+                .filter(|shape| !names_a_value_wrapper(shape));
+            return Some(forwarded.unwrap_or(hint));
+        }
+        associated_call_hint(inner, unwrapped, source)
+            .or_else(|| weak_upgrade_hint(inner, unwrapped, source))
+            .or_else(|| method_call_hint(inner, unwrapped, source))
+    }
+
+    fn if_expr_hint(
+        &mut self,
+        if_expr: Node<'tree>,
+        scope: Node<'tree>,
+        hops: usize,
+    ) -> Option<String> {
+        let consequence = if_expr.child_by_field_name("consequence")?;
+        let alternative = if_expr.child_by_field_name("alternative")?;
+        let alt_body = alternative.named_child(0)?;
+        let h1 = self.value_hint(consequence, scope, hops)?;
+        let h2 = self.value_hint(alt_body, scope, hops)?;
+        if h1 == h2 {
+            return Some(h1);
+        }
+        // If both branches construct the same nominal type via different
+        // constructors (e.g. `T::with_id(..)` vs `T::new(..)`), both yield `T`.
+        let t1 = hint_nominal_type(&h1)?;
+        let t2 = hint_nominal_type(&h2)?;
+        (t1 == t2).then(|| format!("{t1}{{..}}"))
+    }
+
+    fn match_expr_hint(
+        &mut self,
+        match_expr: Node<'tree>,
+        scope: Node<'tree>,
+        hops: usize,
+    ) -> Option<String> {
+        let body = match_expr.child_by_field_name("body")?;
+        let mut cursor = body.walk();
+        let mut agreed: Option<String> = None;
+        for arm in body.named_children(&mut cursor) {
+            if arm.kind() != "match_arm" {
+                continue;
+            }
+            let value = arm.child_by_field_name("value")?;
+            if is_diverging_expr(value, self.source) {
+                continue;
+            }
+            let h = self.value_hint(value, scope, hops)?;
+            match &agreed {
+                None => agreed = Some(h),
+                Some(prev) if prev == &h => {}
+                Some(prev) => {
+                    let t1 = hint_nominal_type(prev)?;
+                    let t2 = hint_nominal_type(&h)?;
+                    if t1 != t2 {
+                        return None;
+                    }
+                    agreed = Some(format!("{t1}{{..}}"));
+                }
+            }
+        }
+        agreed
+    }
+
+    /// Resolve an expression like `windows.0.borrow()` or `window.webviews`
+    /// into a dotted path chain, expanding destructured struct fields, guard
+    /// locals, and collection element bindings.
+    fn resolve_path_chain(
+        &mut self,
+        mut expr: Node<'tree>,
+        scope: Node<'tree>,
+        hops: usize,
+    ) -> Option<String> {
+        if hops > MAX_PEEL {
+            return None;
+        }
+        let source = self.source;
+        for _ in 0..MAX_PEEL {
+            match expr.kind() {
+                "parenthesized_expression" | "reference_expression" | "try_expression" => {
+                    expr = expr
+                        .child_by_field_name("value")
+                        .or_else(|| expr.named_child(0))?;
+                }
+                "call_expression" => {
+                    let (recv, method, _) = method_call(expr, source)?;
+                    if matches!(
+                        method.as_str(),
+                        "borrow"
+                            | "borrow_mut"
+                            | "lock"
+                            | "read"
+                            | "write"
+                            | "unwrap"
+                            | "expect"
+                            | "as_ref"
+                            | "as_mut"
+                            | "as_deref"
+                            | "as_deref_mut"
+                            | "clone"
+                            | "cloned"
+                            | "copied"
+                    ) {
+                        expr = recv;
+                    } else {
+                        return None;
+                    }
+                }
+                _ => break,
+            }
+        }
+        match expr.kind() {
+            "identifier" => {
+                let name = get_node_text(expr, source);
+                if !is_plain_ident(&name) {
+                    return None;
+                }
+                match binder_of(self, expr, &name, scope) {
+                    Some(Binder::StructField(val, field_node)) => {
+                        let field = get_node_text(field_node, source);
+                        let base = self.resolve_path_chain(val, scope, hops + 1)?;
+                        Some(format!("{base}.{field}"))
+                    }
+                    Some(Binder::Value(val)) => {
+                        self.resolve_path_chain(val, scope, hops + 1).or(Some(name))
+                    }
+                    Some(Binder::OkPattern(scrutinee, _)) => self
+                        .elem_expr_hint(scrutinee, scope, hops + 1)
+                        .or(Some(name)),
+                    _ => Some(name),
+                }
+            }
+            "self" => Some("self".to_string()),
+            "field_expression" => {
+                let value = expr.child_by_field_name("value")?;
+                let field = get_node_text(expr.child_by_field_name("field")?, source);
+                if !is_plain_ident(&field) && !field.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                let base = self.resolve_path_chain(value, scope, hops + 1)?;
+                Some(format!("{base}.{field}"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Turn a collection lookup expression (`map.get(&k)`, `vec.iter().find(...)`,
+    /// `windows.0.borrow().get(&id)`) into `{chain}.<elem>`.
+    fn elem_expr_hint(
+        &mut self,
+        mut expr: Node<'tree>,
+        scope: Node<'tree>,
+        hops: usize,
+    ) -> Option<String> {
+        if hops > MAX_PEEL {
+            return None;
+        }
+        let source = self.source;
+        for _ in 0..MAX_PEEL {
+            match expr.kind() {
+                "parenthesized_expression" | "reference_expression" | "try_expression" => {
+                    expr = expr
+                        .child_by_field_name("value")
+                        .or_else(|| expr.named_child(0))?;
+                }
+                "call_expression" => {
+                    let (recv, method, _) = method_call(expr, source)?;
+                    if matches!(
+                        method.as_str(),
+                        "cloned" | "copied" | "clone" | "unwrap" | "expect" | "as_ref" | "as_mut"
+                    ) {
+                        expr = recv;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let (recv, method, _) = method_call(expr, source)?;
+        match method.as_str() {
+            "get" | "get_mut" | "remove" | "first" | "first_mut" | "last" | "last_mut" | "pop" => {
+                let base = self.resolve_path_chain(recv, scope, hops + 1)?;
+                Some(format!("{base}{}", crate::model::RUST_ELEM_SLOT))
+            }
+            "find" | "next" => {
+                let (iter_recv, iter_method, _) = method_call(recv, source)?;
+                if matches!(
+                    iter_method.as_str(),
+                    "iter" | "iter_mut" | "into_iter" | "values" | "values_mut"
+                ) {
+                    let base = self.resolve_path_chain(iter_recv, scope, hops + 1)?;
+                    Some(format!("{base}{}", crate::model::RUST_ELEM_SLOT))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve an element destructured from a tuple pattern, e.g.
+    /// `let w = map.get(&id).map(|w| (w.inner.clone(), w.webviews.iter().find(...).cloned()));`
+    /// `if let Some((Some(window), Some(webview))) = w { ... }`.
+    fn tuple_elem_hint(
+        &mut self,
+        mut scrutinee: Node<'tree>,
+        idx: usize,
+        elem_unwrapped: bool,
+        scope: Node<'tree>,
+        hops: usize,
+    ) -> Option<String> {
+        if hops > MAX_PEEL {
+            return None;
+        }
+        let source = self.source;
+        if scrutinee.kind() == "identifier" {
+            let local = get_node_text(scrutinee, source);
+            if let Some(Binder::Value(val)) = binder_of(self, scrutinee, &local, scope) {
+                scrutinee = val;
+            }
+        }
+        // `recv.map(|p| ... (e0, e1, ...))`
+        if let Some((recv, method, args)) = method_call(scrutinee, source) {
+            if method == "map" {
+                let mut acursor = args.walk();
+                let closure = args
+                    .named_children(&mut acursor)
+                    .find(|ch| ch.kind() == "closure_expression")?;
+                let params = closure.child_by_field_name("parameters")?;
+                let mut pcursor = params.walk();
+                let param_node = params
+                    .named_children(&mut pcursor)
+                    .find(|ch| !ch.kind().ends_with("comment"))?;
+                let param_name = get_node_text(param_node, source);
+                if !is_plain_ident(&param_name) {
+                    return None;
+                }
+                let mut body = closure.child_by_field_name("body")?;
+                if body.kind() == "block" {
+                    body = block_tail_expr(body)?;
+                }
+                if body.kind() != "tuple_expression" {
+                    return None;
+                }
+                let mut tcursor = body.walk();
+                let elem_expr = body
+                    .named_children(&mut tcursor)
+                    .filter(|ch| !ch.kind().ends_with("comment"))
+                    .nth(idx)?;
+                let elem_prefix = self.elem_expr_hint(recv, scope, hops + 1)?;
+                return mapped_tuple_element_hint(
+                    elem_expr,
+                    &param_name,
+                    &elem_prefix,
+                    elem_unwrapped,
+                    source,
+                );
+            }
+        }
+        // Direct tuple expression `(e0, e1, ...)`.
+        if scrutinee.kind() == "tuple_expression" {
+            let mut tcursor = scrutinee.walk();
+            let elem_expr = scrutinee
+                .named_children(&mut tcursor)
+                .filter(|ch| !ch.kind().ends_with("comment"))
+                .nth(idx)?;
+            return self.value_hint(elem_expr, scope, hops + 1);
+        }
+        None
     }
 
     /// The deref-transparent wrappers (`Arc`, `Rc`, `Box`) `name` holds its
@@ -322,30 +619,181 @@ fn associated_call_hint(call: Node, unwrapped: bool, source: &str) -> Option<Str
     if function.kind() != "scoped_identifier" {
         return None;
     }
-    let path = function.child_by_field_name("path")?;
+    let path_node = function.child_by_field_name("path")?;
     let method = get_node_text(function.child_by_field_name("name")?, source);
-    let path = get_node_text(path, source);
     if !is_plain_ident(&method) {
         return None;
     }
-    let type_name = path.rsplit("::").next()?.trim();
-    let type_name = type_name.split('<').next()?.trim();
-    // A type is capitalised: `T::f()`. Anything else is a module path to a free
-    // function (`sub::f()`, `crate::m::f()`), kept whole so the resolver can
-    // place the module.
-    if type_name.starts_with(|c: char| c.is_ascii_uppercase()) {
-        return is_plain_ident(type_name).then(|| format!("{type_name}::{method}(){suffix}"));
+    if let Some(type_name) = rust_path_type_name(path_node, source) {
+        if type_name.starts_with(|c: char| c.is_ascii_uppercase()) && is_plain_ident(&type_name) {
+            return Some(format!("{type_name}::{method}(){suffix}"));
+        }
     }
+    let path = get_node_text(path_node, source);
     path.split("::")
         .all(is_plain_ident)
         .then(|| format!("{path}::{method}(){suffix}"))
 }
 
-/// `|f|k|p` for parameter `p` of a closure that is argument `k` of `f(..)`.
+/// Extract the bare type name from a `scoped_identifier` path node, peeling
+/// any turbofish `generic_type` (`TrayIconBuilder::<R>` → `TrayIconBuilder`).
+fn rust_path_type_name(path_node: Node, source: &str) -> Option<String> {
+    let target = if path_node.kind() == "generic_type" {
+        path_node.child_by_field_name("type")?
+    } else {
+        path_node
+    };
+    let text = get_node_text(target, source);
+    let tail = text.rsplit("::").next()?.trim();
+    let tail = tail.split('<').next()?.trim();
+    (!tail.is_empty()).then(|| tail.to_string())
+}
+
+/// `{chain}.{method}()` / `{chain}.{method}()?` for a method-call or
+/// builder-chain initializer (`self.manager()`, `webview.resources_table()`,
+/// `app.get_webview_window(id)?`, `Self::default().focused(true)`).
+fn method_call_hint(call: Node, unwrapped: bool, source: &str) -> Option<String> {
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    let function = call.child_by_field_name("function")?;
+    if !matches!(function.kind(), "field_expression" | "generic_function") {
+        return None;
+    }
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = call;
+    for _ in 0..24 {
+        while matches!(
+            current.kind(),
+            "parenthesized_expression" | "reference_expression" | "try_expression"
+        ) {
+            let inner = current
+                .child_by_field_name("value")
+                .or_else(|| current.named_child(0))?;
+            current = inner;
+        }
+        match current.kind() {
+            "call_expression" => {
+                let mut func = current.child_by_field_name("function")?;
+                if func.kind() == "generic_function" {
+                    // Turbofish on typed accessors like `app.state::<T>()` or
+                    // `resources_table().take::<TrayIcon<R>>(rid).ok()?`: when
+                    // at the outermost call, the turbofish type argument names
+                    // the returned value's type directly.
+                    if segments.is_empty() {
+                        if let Some(inner_fn) = func.child_by_field_name("function") {
+                            let mname = if inner_fn.kind() == "field_expression" {
+                                inner_fn
+                                    .child_by_field_name("field")
+                                    .map(|f| get_node_text(f, source))
+                            } else {
+                                None
+                            };
+                            if matches!(
+                                mname.as_deref(),
+                                Some(
+                                    "take"
+                                        | "get"
+                                        | "get_mut"
+                                        | "try_get"
+                                        | "state"
+                                        | "try_state"
+                                        | "downcast"
+                                        | "downcast_ref"
+                                        | "downcast_mut"
+                                        | "parse"
+                                )
+                            ) {
+                                if let Some(targs) = func.child_by_field_name("type_arguments") {
+                                    let mut c = targs.walk();
+                                    let first_ty = targs
+                                        .named_children(&mut c)
+                                        .find(|ch| ch.kind() != "lifetime");
+                                    if let Some(ty_node) = first_ty {
+                                        if let Some(nom) =
+                                            crate::treesitter::rust_type_name(ty_node, source, 0)
+                                        {
+                                            return Some(format!("{nom}{{..}}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    func = func.child_by_field_name("function")?;
+                }
+                match func.kind() {
+                    "field_expression" => {
+                        let method = get_node_text(func.child_by_field_name("field")?, source);
+                        if !is_plain_ident(&method) {
+                            return None;
+                        }
+                        segments.push(method);
+                        current = func.child_by_field_name("value")?;
+                    }
+                    "scoped_identifier" => {
+                        let path_node = func.child_by_field_name("path")?;
+                        let method = get_node_text(func.child_by_field_name("name")?, source);
+                        if !is_plain_ident(&method) {
+                            return None;
+                        }
+                        let type_name = rust_path_type_name(path_node, source)?;
+                        if !type_name.starts_with(|c: char| c.is_ascii_uppercase())
+                            || !is_plain_ident(&type_name)
+                        {
+                            return None;
+                        }
+                        segments.push(method);
+                        segments.push(type_name);
+                        segments.reverse();
+                        let suffix = if unwrapped { "?" } else { "" };
+                        return Some(format!("{}(){suffix}", segments.join(".")));
+                    }
+                    _ => return None,
+                }
+            }
+            "field_expression" => {
+                let field = get_node_text(current.child_by_field_name("field")?, source);
+                if !is_plain_ident(&field) {
+                    return None;
+                }
+                segments.push(field);
+                current = current.child_by_field_name("value")?;
+            }
+            "identifier" | "self" => {
+                let name = get_node_text(current, source);
+                if !is_plain_ident(&name) {
+                    return None;
+                }
+                segments.push(name);
+                segments.reverse();
+                let suffix = if unwrapped { "?" } else { "" };
+                return Some(format!("{}(){suffix}", segments.join(".")));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// `|f|k|p` for parameter `p` of a closure that is argument `k` of `f(..)`,
+/// or an unwrapped method-chain hint for `Option`/`Result` combinators like
+/// `expr.and_then(|x| ..)` / `expr.map(|x| ..)`.
 fn closure_argument_hint(closure: Node, param: usize, source: &str) -> Option<String> {
     let arguments = bounded_parent(closure).filter(|node| node.kind() == "arguments")?;
     let call = bounded_parent(arguments).filter(|node| node.kind() == "call_expression")?;
     let function = call.child_by_field_name("function")?;
+    if function.kind() == "field_expression" && param == 0 {
+        let method = get_node_text(function.child_by_field_name("field")?, source);
+        if matches!(
+            method.as_str(),
+            "and_then" | "map" | "filter" | "inspect" | "map_or" | "map_or_else"
+        ) {
+            let receiver = function.child_by_field_name("value")?;
+            return method_call_hint(receiver, true, source);
+        }
+        return None;
+    }
     if function.kind() != "identifier" {
         return None;
     }
@@ -386,6 +834,15 @@ fn index_block<'tree>(
                     .child_by_field_name("type")
                     .map(Binder::Typed)
                     .or_else(|| statement.child_by_field_name("value").map(Binder::Value))
+            } else if let Some(field_node) = struct_pattern_field(pattern, &name, source) {
+                statement
+                    .child_by_field_name("value")
+                    .map(|val| Binder::StructField(val, field_node))
+            } else if let Some((idx, elem_unwrapped)) = tuple_pattern_index(pattern, &name, source)
+            {
+                statement
+                    .child_by_field_name("value")
+                    .map(|val| Binder::TupleElem(val, idx, elem_unwrapped))
             } else {
                 None
             };
@@ -418,6 +875,13 @@ enum Binder<'tree> {
     Loop(Node<'tree>),
     /// An untyped parameter of a closure, with the closure and its position.
     ClosureParam(Node<'tree>, usize),
+    /// A single-field enum tuple variant pattern (`Enum::Variant(name)`).
+    EnumVariant(Node<'tree>),
+    /// A field destructured from a struct pattern (`let S { field: name } = val`).
+    StructField(Node<'tree>, Node<'tree>),
+    /// An element destructured from a tuple pattern (`if let Some((Some(a), b)) = val`),
+    /// recording `(scrutinee, element_index, element_unwrapped)`.
+    TupleElem(Node<'tree>, usize, bool),
 }
 
 fn type_of_local<'tree>(
@@ -448,6 +912,7 @@ fn type_of_local<'tree>(
         }
         Binder::Loop(iterable) => loop_element(binders, iterable, scope, hops),
         Binder::ClosureParam(closure, index) => closure_element(binders, closure, index, hops),
+        Binder::EnumVariant(_) | Binder::StructField(..) | Binder::TupleElem(..) => None,
     }
 }
 
@@ -479,7 +944,15 @@ fn binder_of<'tree>(
                         .filter(|node| node.kind() == "match_expression")
                         .and_then(|matched| matched.child_by_field_name("value"))?;
                     return unwrap_pattern(pattern, name, source)
-                        .map(|unwrapper| Binder::OkPattern(scrutinee, unwrapper));
+                        .map(|unwrapper| Binder::OkPattern(scrutinee, unwrapper))
+                        .or_else(|| {
+                            enum_variant_pattern(pattern, name, source).map(Binder::EnumVariant)
+                        })
+                        .or_else(|| {
+                            tuple_pattern_index(pattern, name, source).map(|(idx, unwrapped)| {
+                                Binder::TupleElem(scrutinee, idx, unwrapped)
+                            })
+                        });
                 }
             }
             "if_expression" | "while_expression" => {
@@ -500,7 +973,15 @@ fn binder_of<'tree>(
                         let pattern = condition.child_by_field_name("pattern")?;
                         let value = condition.child_by_field_name("value")?;
                         return unwrap_pattern(pattern, name, source)
-                            .map(|unwrapper| Binder::OkPattern(value, unwrapper));
+                            .map(|unwrapper| Binder::OkPattern(value, unwrapper))
+                            .or_else(|| {
+                                enum_variant_pattern(pattern, name, source).map(Binder::EnumVariant)
+                            })
+                            .or_else(|| {
+                                tuple_pattern_index(pattern, name, source).map(
+                                    |(idx, unwrapped)| Binder::TupleElem(value, idx, unwrapped),
+                                )
+                            });
                     }
                 }
                 if condition.kind() == "let_chain"
@@ -619,6 +1100,213 @@ fn unwrap_pattern(pattern: Node, name: &str, source: &str) -> Option<Unwrapper> 
         .then_some(unwrapper)
 }
 
+/// If `pattern` is a single-field enum tuple-variant pattern like
+/// `MenuItemKind::Check(name)` (optionally wrapped in `match_pattern` or
+/// `reference_pattern`), return the `tuple_struct_pattern` node.
+fn enum_variant_pattern<'tree>(
+    mut pattern: Node<'tree>,
+    name: &str,
+    source: &str,
+) -> Option<Node<'tree>> {
+    for _ in 0..4 {
+        match pattern.kind() {
+            "match_pattern" | "reference_pattern" => {
+                pattern = pattern.named_child(0)?;
+            }
+            _ => break,
+        }
+    }
+    if pattern.kind() != "tuple_struct_pattern" {
+        return None;
+    }
+    let ty = pattern.child_by_field_name("type")?;
+    if ty.kind() != "scoped_identifier" {
+        return None;
+    }
+    let mut cursor = pattern.walk();
+    let bindings: Vec<Node> = pattern
+        .named_children(&mut cursor)
+        .filter(|child| child.id() != ty.id())
+        .collect();
+    matches!(bindings.as_slice(), [only] if simple_pattern_is(*only, name, source))
+        .then_some(pattern)
+}
+
+/// Turn `Enum::Variant(x)` into `Enum::Variant.<variant>` for the resolver's
+/// `rust_enum_variant_payloads` table.
+fn enum_variant_hint(pattern: Node, source: &str) -> Option<String> {
+    let ty = pattern.child_by_field_name("type")?;
+    if ty.kind() != "scoped_identifier" {
+        return None;
+    }
+    let variant = get_node_text(ty.child_by_field_name("name")?, source);
+    let path_node = ty.child_by_field_name("path")?;
+    let enum_name = rust_path_type_name(path_node, source)?;
+    if matches!(enum_name.as_str(), "Option" | "Result")
+        || !enum_name.starts_with(|c: char| c.is_ascii_uppercase())
+        || !is_plain_ident(&enum_name)
+        || !is_plain_ident(&variant)
+    {
+        return None;
+    }
+    Some(format!(
+        "{enum_name}::{variant}{}",
+        crate::model::RUST_ENUM_VARIANT_SLOT
+    ))
+}
+
+/// If `pattern` is a `struct_pattern` (`Type { field, other: name, .. }`) that
+/// binds `name` to a field, return the field-name node.
+fn struct_pattern_field<'tree>(
+    mut pattern: Node<'tree>,
+    name: &str,
+    source: &str,
+) -> Option<Node<'tree>> {
+    if pattern.kind() == "reference_pattern" {
+        pattern = pattern.named_child(0)?;
+    }
+    if pattern.kind() != "struct_pattern" {
+        return None;
+    }
+    let mut cursor = pattern.walk();
+    for child in pattern.named_children(&mut cursor) {
+        if child.kind() != "field_pattern" {
+            continue;
+        }
+        if let Some(pat) = child.child_by_field_name("pattern") {
+            if simple_pattern_is(pat, name, source) {
+                return child.child_by_field_name("name");
+            }
+        } else if let Some(shorthand) = child.child_by_field_name("name").or_else(|| {
+            let mut fc = child.walk();
+            let found = child
+                .named_children(&mut fc)
+                .find(|c| c.kind() == "shorthand_field_identifier");
+            found
+        }) {
+            if get_node_text(shorthand, source) == name {
+                return Some(shorthand);
+            }
+        }
+    }
+    None
+}
+
+/// If `pattern` is a `tuple_pattern` (optionally wrapped in `Some(...)` or
+/// `Ok(...)`) whose `idx`-th element binds `name` directly or via `Some(name)`
+/// / `Ok(name)`, return `Some((idx, elem_unwrapped))`.
+fn tuple_pattern_index(mut pattern: Node, name: &str, source: &str) -> Option<(usize, bool)> {
+    for _ in 0..4 {
+        match pattern.kind() {
+            "match_pattern" | "reference_pattern" => {
+                pattern = pattern.named_child(0)?;
+            }
+            "tuple_struct_pattern" => {
+                let ctor = get_node_text(pattern.child_by_field_name("type")?, source);
+                if matches!(ctor.as_str(), "Some" | "Ok") {
+                    let ty = pattern.child_by_field_name("type")?;
+                    let mut c = pattern.walk();
+                    let inner: Vec<Node> = pattern
+                        .named_children(&mut c)
+                        .filter(|ch| ch.id() != ty.id())
+                        .collect();
+                    if let [only] = inner.as_slice() {
+                        pattern = *only;
+                        continue;
+                    }
+                }
+                return None;
+            }
+            _ => break,
+        }
+    }
+    if pattern.kind() != "tuple_pattern" {
+        return None;
+    }
+    let mut cursor = pattern.walk();
+    for (idx, elem) in pattern
+        .named_children(&mut cursor)
+        .filter(|ch| !ch.kind().ends_with("comment"))
+        .enumerate()
+    {
+        if simple_pattern_is(elem, name, source) {
+            return Some((idx, false));
+        }
+        if unwrap_pattern(elem, name, source).is_some() {
+            return Some((idx, true));
+        }
+    }
+    None
+}
+
+/// Build a resolver hint for a tuple element expression inside `.map(|param| (...))`,
+/// substituting `param` with `elem_prefix` (e.g. `context.windows.0.<elem>`).
+fn mapped_tuple_element_hint(
+    mut expr: Node,
+    param_name: &str,
+    elem_prefix: &str,
+    elem_unwrapped: bool,
+    source: &str,
+) -> Option<String> {
+    let suffix = if elem_unwrapped { "()?" } else { "()" };
+    for _ in 0..MAX_PEEL {
+        match expr.kind() {
+            "parenthesized_expression" | "reference_expression" | "try_expression" => {
+                expr = expr
+                    .child_by_field_name("value")
+                    .or_else(|| expr.named_child(0))?;
+            }
+            "call_expression" => {
+                let (recv, method, _) = method_call(expr, source)?;
+                if matches!(
+                    method.as_str(),
+                    "clone" | "cloned" | "copied" | "as_ref" | "as_mut" | "unwrap" | "expect"
+                ) {
+                    expr = recv;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    // `param.webviews.iter().find(...)`
+    if let Some((recv, method, _)) = method_call(expr, source) {
+        if matches!(method.as_str(), "find" | "next") {
+            if let Some((iter_recv, iter_method, _)) = method_call(recv, source) {
+                if matches!(
+                    iter_method.as_str(),
+                    "iter" | "iter_mut" | "into_iter" | "values" | "values_mut"
+                ) {
+                    if let Some(chain) = plain_chain(iter_recv, source, 0) {
+                        if let Some(rest) = chain
+                            .strip_prefix(param_name)
+                            .and_then(|s| s.strip_prefix('.'))
+                        {
+                            return Some(format!(
+                                "{elem_prefix}.{rest}{}()",
+                                crate::model::RUST_ELEM_SLOT
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(chain) = plain_chain(expr, source, 0) {
+        if chain == param_name {
+            return Some(format!("{elem_prefix}{suffix}"));
+        }
+        if let Some(rest) = chain
+            .strip_prefix(param_name)
+            .and_then(|s| s.strip_prefix('.'))
+        {
+            return Some(format!("{elem_prefix}.{rest}{suffix}"));
+        }
+    }
+    None
+}
+
 /// Whether any identifier in `pattern` spells `name`. Deliberately wider than
 /// "binds": an over-match only makes the search stop early, which loses a type
 /// and never invents one. A pattern too large to read is treated as
@@ -631,7 +1319,9 @@ fn pattern_mentions(pattern: Node, name: &str, source: &str) -> bool {
         if visited > MAX_PATTERN_NODES {
             return true;
         }
-        if node.kind() == "identifier" && get_node_text(node, source) == name {
+        if matches!(node.kind(), "identifier" | "shorthand_field_identifier")
+            && get_node_text(node, source) == name
+        {
             return true;
         }
         let mut cursor = node.walk();
@@ -652,7 +1342,7 @@ fn pattern_identifiers(pattern: Node, source: &str) -> Option<Vec<String>> {
         if visited > MAX_PATTERN_NODES {
             return None;
         }
-        if node.kind() == "identifier" {
+        if matches!(node.kind(), "identifier" | "shorthand_field_identifier") {
             names.push(get_node_text(node, source));
         }
         let mut cursor = node.walk();
@@ -663,21 +1353,105 @@ fn pattern_identifiers(pattern: Node, source: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// The expression under `?`, `.unwrap()` or `.expect(..)`, and whether one of
-/// them was there.
-fn strip_unwrap<'tree>(value: Node<'tree>, source: &str) -> (Node<'tree>, bool) {
-    if value.kind() == "try_expression" {
-        if let Some(inner) = value.named_child(0) {
-            return (inner, true);
+/// The expression under `?`, `.await`, `&`, `(..)`, `.unwrap()`, `.expect(..)`,
+/// `.as_ref()`, `.as_mut()`, `.as_deref()`, `.as_deref_mut()`, or
+/// `.ok_or(..)`/`.ok_or_else(..)` (when unwrapped), and whether an unwrap occurred.
+fn strip_unwrap<'tree>(mut value: Node<'tree>, source: &str) -> (Node<'tree>, bool) {
+    let mut unwrapped = false;
+    for _ in 0..MAX_PEEL {
+        match value.kind() {
+            "try_expression" => {
+                let Some(inner) = value.named_child(0) else {
+                    break;
+                };
+                value = inner;
+                unwrapped = true;
+                continue;
+            }
+            "await_expression" | "parenthesized_expression" => {
+                let Some(inner) = value.named_child(0) else {
+                    break;
+                };
+                value = inner;
+                continue;
+            }
+            "reference_expression" => {
+                let Some(inner) = value.child_by_field_name("value") else {
+                    break;
+                };
+                value = inner;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some((receiver, method, args)) = method_call(value, source) {
+            let arity = args.named_child_count();
+            if (method == "unwrap" && arity == 0) || (method == "expect" && arity == 1) {
+                value = receiver;
+                unwrapped = true;
+                continue;
+            }
+            if matches!(
+                method.as_str(),
+                "as_ref" | "as_mut" | "as_deref" | "as_deref_mut"
+            ) && arity == 0
+            {
+                value = receiver;
+                continue;
+            }
+            if unwrapped && matches!(method.as_str(), "ok_or" | "ok_or_else") && arity == 1 {
+                value = receiver;
+                continue;
+            }
+        }
+        break;
+    }
+    (value, unwrapped)
+}
+
+fn block_tail_expr<'tree>(block: Node<'tree>) -> Option<Node<'tree>> {
+    let mut cursor = block.walk();
+    let last = block
+        .named_children(&mut cursor)
+        .filter(|child| !child.kind().ends_with("comment"))
+        .last()?;
+    if matches!(
+        last.kind(),
+        "let_declaration" | "expression_statement" | "empty_statement"
+    ) {
+        return None;
+    }
+    Some(last)
+}
+
+fn is_diverging_expr(node: Node, source: &str) -> bool {
+    match node.kind() {
+        "return_expression" | "break_expression" | "continue_expression" => true,
+        "macro_invocation" => node
+            .child_by_field_name("macro")
+            .map(|m| get_node_text(m, source))
+            .is_some_and(|m| {
+                matches!(
+                    m.as_str(),
+                    "panic" | "unreachable" | "todo" | "unimplemented"
+                )
+            }),
+        "block" => block_tail_expr(node).is_some_and(|tail| is_diverging_expr(tail, source)),
+        _ => false,
+    }
+}
+
+fn hint_nominal_type(hint: &str) -> Option<&str> {
+    if let Some(ty) = hint.strip_suffix("{..}") {
+        return is_plain_ident(ty).then_some(ty);
+    }
+    if let Some((owner, _)) = hint.split_once("::") {
+        let bare = owner.rsplit("::").next().unwrap_or(owner);
+        if bare.starts_with(|c: char| c.is_ascii_uppercase()) && is_plain_ident(bare) {
+            return Some(bare);
         }
     }
-    if let Some((receiver, method, args)) = method_call(value, source) {
-        let arity = args.named_child_count();
-        if (method == "unwrap" && arity == 0) || (method == "expect" && arity == 1) {
-            return (receiver, true);
-        }
-    }
-    (value, false)
+    None
 }
 
 /// `receiver.method(args)`, split.

@@ -853,6 +853,13 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
         if (next_flags & flag::STRUCT_EXPRESSION) != 0 && field_contains(parent, "name", current) {
             return false;
         }
+        // Rust `Some(x)`, `Ok(v)`, `MyStruct { a }`: the pattern's `type` field
+        // names a constructor/type, never a local binding.
+        if matches!(parent.kind(), "tuple_struct_pattern" | "struct_pattern")
+            && field_contains(parent, "type", current)
+        {
+            return false;
+        }
         if table.is_c_family && is_template_wrapper_name(parent, current) {
             current = parent;
             next_parent = bounded_parent(current);

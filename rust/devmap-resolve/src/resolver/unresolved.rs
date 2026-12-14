@@ -12,8 +12,18 @@ impl Resolver {
     /// filed `no_namesake` (explained, so silent) because its declaration sat
     /// inside an ERROR region of `search.go`.
     pub(super) fn bare_name_miss(&self, file_path: &str, callee_name: &str) -> UnresolvedClass {
+        let is_rust_internal_import = file_path.ends_with(".rs")
+            && self
+                .rust_site_scope
+                .get(file_path)
+                .is_some_and(|scope| scope.has_named_import(callee_name))
+            && !self
+                .external_imports
+                .get(file_path)
+                .is_some_and(|imports| imports.contains_key(callee_name));
         if self.symbol_index.contains_key(callee_name)
             || self.declaration_may_be_lost_for(file_path)
+            || is_rust_internal_import
         {
             UnresolvedClass::Unresolved
         } else {
@@ -575,7 +585,21 @@ impl Resolver {
                     };
                 }
                 if crate::builtins::is_prelude_type(family, callee_name)
-                    && !self.family_declares(family, callee_name)
+                    && (!self.family_declares(family, callee_name)
+                        || (family == LangFamily::Rust
+                            && !self.declared_at_file_level(file_path, callee_name)
+                            && !self
+                                .import_bindings
+                                .get(file_path)
+                                .is_some_and(|m| m.contains_key(callee_name))
+                            && matches!(
+                                self.rust_origin_at(
+                                    file_path,
+                                    callee_name,
+                                    super::rust_site_scope::Site::of(0)
+                                ),
+                                Some(super::rust_site_scope::RustOrigin::Absent)
+                            )))
                 {
                     return UnresolvedClass::Builtin;
                 }
@@ -627,6 +651,11 @@ impl Resolver {
             // that kept it from a namesake. Last, so that a name an explicit
             // import, a builtin or a host global already accounts for keeps
             // the more specific label.
+            if family == LangFamily::Rust
+                && local_gap.is_some_and(|imports| imports.contains_key(STAR_IMPORT))
+            {
+                return UnresolvedClass::Unresolved;
+            }
             if let Some(module) = external.and_then(|imports| imports.get(STAR_IMPORT)) {
                 return UnresolvedClass::External {
                     module: module.clone(),
@@ -654,9 +683,19 @@ impl Resolver {
             // A captured value bearing that name is a different binding.
             if receiver_binding.is_none() {
                 if let Some(module) = imports.get(root) {
-                    return UnresolvedClass::External {
-                        module: module.clone(),
-                    };
+                    let has_rust_ext_method = family == LangFamily::Rust
+                        && self
+                            .type_methods
+                            .get(&(LangFamily::Rust, root.to_string(), callee_name.to_string()))
+                            .is_some_and(|hits| {
+                                hits.iter()
+                                    .any(|(f, _)| self.rust_crate_can_reach(file_path, f))
+                            });
+                    if !has_rust_ext_method {
+                        return UnresolvedClass::External {
+                            module: module.clone(),
+                        };
+                    }
                 }
             }
 
@@ -695,10 +734,26 @@ impl Resolver {
             }
             // `use reqwest::Client; c: &Client`: no qualifier survives at the
             // use site, but the bare type name is itself an imported binding.
-            if let Some(module) = declared("@type").and_then(|t| imports.get(t)) {
-                return UnresolvedClass::External {
-                    module: module.clone(),
-                };
+            // In Rust, a workspace extension trait may still implement
+            // `callee_name` for an external/stdlib type (e.g. `LockedSpawn` on
+            // `std::process::Command`), so do not dismiss as `External` when a
+            // reachable workspace crate indexes `(declared_type, callee_name)`.
+            if let Some(t) = declared("@type") {
+                if let Some(module) = imports.get(t) {
+                    let has_rust_ext_method = family == LangFamily::Rust
+                        && self
+                            .type_methods
+                            .get(&(LangFamily::Rust, t.to_string(), callee_name.to_string()))
+                            .is_some_and(|hits| {
+                                hits.iter()
+                                    .any(|(f, _)| self.rust_crate_can_reach(file_path, f))
+                            });
+                    if !has_rust_ext_method {
+                        return UnresolvedClass::External {
+                            module: module.clone(),
+                        };
+                    }
+                }
             }
         }
 
@@ -803,6 +858,15 @@ impl Resolver {
                     .external_module_roots
                     .get(file_path)
                     .is_some_and(|roots| roots.contains(root))
+                || (family == LangFamily::Rust
+                    && !root_is_a_value_here
+                    && devmap_extract::gomod::owning_rust_crate(
+                        &self.rust_manifest_crates,
+                        file_path,
+                    )
+                    .and_then(|m| self.rust_crate_dep_roots.get(&m.dir))
+                    .is_some_and(|deps| matches!(deps.get(root), Some(None)))
+                    && !self.rust_crate_roots.contains_key(root))
             {
                 return UnresolvedClass::External {
                     module: root.to_string(),

@@ -296,13 +296,28 @@ fn operator(op: Node, owner: Node, source: &str, facts: &mut FileFacts) {
 /// body, a borrow. The callee of a call is a `function` child of the call, not
 /// one of these.
 fn value(node: Node, source: &str, facts: &mut FileFacts) {
-    let Some(parent) = node.parent() else {
+    let mut expr = node;
+    let Some(mut parent) = expr.parent() else {
         return;
     };
+    // `foo::<T> as *const ()` wraps the function identifier in a
+    // `generic_function`; treat it as a value unless that `generic_function` is
+    // the callee of a `call_expression`.
+    if parent.kind() == "generic_function"
+        && parent
+            .child_by_field_name("function")
+            .is_some_and(|f| f.id() == expr.id())
+    {
+        expr = parent;
+        let Some(next) = expr.parent() else {
+            return;
+        };
+        parent = next;
+    }
     let is_field = |name: &str| {
         parent
             .child_by_field_name(name)
-            .is_some_and(|child| child.id() == node.id())
+            .is_some_and(|child| child.id() == expr.id())
     };
     let in_value_position = match parent.kind() {
         "arguments"
@@ -311,7 +326,7 @@ fn value(node: Node, source: &str, facts: &mut FileFacts) {
         | "return_expression"
         | "parenthesized_expression"
         | "reference_expression" => true,
-        "field_initializer" => is_field("value"),
+        "field_initializer" | "match_arm" | "type_cast_expression" => is_field("value"),
         "let_declaration" | "const_item" | "static_item" => is_field("value"),
         "assignment_expression" => is_field("right"),
         "closure_expression" => is_field("body"),

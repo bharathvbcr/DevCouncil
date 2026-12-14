@@ -1069,6 +1069,110 @@ pub(super) fn extract_node(
                         receiver_expr,
                     });
                 }
+                if caller.is_none() || caller.as_deref() == Some(file_symbol_name) {
+                    let tt = {
+                        let mut mcursor = node.walk();
+                        let found = node
+                            .named_children(&mut mcursor)
+                            .find(|ch| ch.kind() == "token_tree");
+                        found
+                    };
+                    if let Some(tt) = tt {
+                        let raw_tt = get_node_text(tt, source);
+                        if raw_tt.contains("struct ") && raw_tt.len() >= 2 {
+                            let inner = &raw_tt[1..raw_tt.len() - 1];
+                            let mut parser = tree_sitter::Parser::new();
+                            if parser
+                                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                                .is_ok()
+                            {
+                                if let Some(parsed) = parser.parse(inner, None) {
+                                    let root = parsed.root_node();
+                                    let mut rcursor = root.walk();
+                                    for item in root.named_children(&mut rcursor) {
+                                        if item.kind() != "struct_item" {
+                                            continue;
+                                        }
+                                        let Some(n) = get_child_text(item, "name", inner) else {
+                                            continue;
+                                        };
+                                        let qualified = scoped_qualified_name(
+                                            node,
+                                            source,
+                                            file_symbol_name,
+                                            &n,
+                                        );
+                                        symbols.push(ExtractedSymbol {
+                                            name: n.clone(),
+                                            qualified_name: qualified.clone(),
+                                            kind: SymbolKind::Struct,
+                                            span: span.clone(),
+                                            is_exported: true,
+                                            docstring: None,
+                                            signature: None,
+                                            parent_symbol: Some(file_symbol_name.to_string()),
+                                            body_signature: None,
+                                            declaration_hash: None,
+                                            return_type: None,
+                                            php_namespace: None,
+                                        });
+                                        if let Some(body) = item.child_by_field_name("body") {
+                                            if body.kind() == "field_declaration_list" {
+                                                let mut bcursor = body.walk();
+                                                for fdecl in body.named_children(&mut bcursor) {
+                                                    if fdecl.kind() != "field_declaration" {
+                                                        continue;
+                                                    }
+                                                    let Some(fname) =
+                                                        get_child_text(fdecl, "name", inner)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let Some(fty) =
+                                                        fdecl.child_by_field_name("type")
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    if let Some(ty_name) =
+                                                        rust_type_name(fty, inner, 0)
+                                                    {
+                                                        references.push(ExtractedReference {
+                                                            name: ty_name,
+                                                            kind: ReferenceKind::Type,
+                                                            span: span.clone(),
+                                                            enclosing_symbol: Some(
+                                                                qualified.clone(),
+                                                            ),
+                                                            assigned_to: Some(fname.clone()),
+                                                            receiver_expr: None,
+                                                        });
+                                                    }
+                                                    if let Some(inner_ty) =
+                                                        rust_inner_target(fty, inner)
+                                                    {
+                                                        references.push(ExtractedReference {
+                                                            name: inner_ty,
+                                                            kind: ReferenceKind::Type,
+                                                            span: span.clone(),
+                                                            enclosing_symbol: Some(
+                                                                qualified.clone(),
+                                                            ),
+                                                            assigned_to: Some(format!(
+                                                                "{fname}{}",
+                                                                crate::model::RUST_INNER_SLOT
+                                                            )),
+                                                            receiver_expr: None,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 for (callee_name, receiver_expr) in rust_macro_calls(node, source, file_symbol_name)
                     .into_iter()
                     .map(|(callee_name, receiver_expr)| {
@@ -1156,7 +1260,8 @@ pub(super) fn extract_node(
                             SymbolKind::Function
                         },
                         span,
-                        is_exported: false,
+                        is_exported: owner.is_none()
+                            && get_node_text(node, source).starts_with("pub"),
                         docstring: None,
                         signature: rust_fn_signature(node, source),
                         parent_symbol: Some(match &owner {
@@ -1174,15 +1279,16 @@ pub(super) fn extract_node(
             "struct_item" | "enum_item" | "trait_item" => {
                 if let Some(n) = get_child_text(node, "name", source) {
                     let text = get_node_text(node, source);
+                    let qualified = scoped_qualified_name(node, source, file_symbol_name, &n);
                     symbols.push(ExtractedSymbol {
                         name: n.clone(),
-                        qualified_name: scoped_qualified_name(node, source, file_symbol_name, &n),
+                        qualified_name: qualified.clone(),
                         kind: match kind {
                             "struct_item" => SymbolKind::Struct,
                             "enum_item" => SymbolKind::Enum,
                             _ => SymbolKind::Trait,
                         },
-                        span,
+                        span: span.clone(),
                         is_exported: text.starts_with("pub"),
                         docstring: None,
                         signature: None,
@@ -1192,6 +1298,172 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                     });
+                    if kind == "struct_item" {
+                        if let Some(body) = node.child_by_field_name("body") {
+                            if body.kind() == "ordered_field_declaration_list" {
+                                let mut fcursor = body.walk();
+                                let mut idx = 0usize;
+                                for child in body.named_children(&mut fcursor) {
+                                    if matches!(
+                                        child.kind(),
+                                        "visibility_modifier"
+                                            | "attribute_item"
+                                            | "line_comment"
+                                            | "block_comment"
+                                    ) {
+                                        continue;
+                                    }
+                                    let slot = idx.to_string();
+                                    idx += 1;
+                                    if let Some(ty_name) = rust_type_name(child, source, 0) {
+                                        references.push(ExtractedReference {
+                                            name: ty_name,
+                                            kind: ReferenceKind::Type,
+                                            span: node_span(child),
+                                            enclosing_symbol: Some(qualified.clone()),
+                                            assigned_to: Some(slot.clone()),
+                                            receiver_expr: None,
+                                        });
+                                    }
+                                    if let Some(inner_ty) = rust_inner_target(child, source) {
+                                        references.push(ExtractedReference {
+                                            name: inner_ty,
+                                            kind: ReferenceKind::Type,
+                                            span: node_span(child),
+                                            enclosing_symbol: Some(qualified.clone()),
+                                            assigned_to: Some(format!(
+                                                "{slot}{}",
+                                                crate::model::RUST_INNER_SLOT
+                                            )),
+                                            receiver_expr: None,
+                                        });
+                                    }
+                                    if let Some(elem_ty) = rust_elem_target(child, source) {
+                                        references.push(ExtractedReference {
+                                            name: elem_ty,
+                                            kind: ReferenceKind::Type,
+                                            span: node_span(child),
+                                            enclosing_symbol: Some(qualified.clone()),
+                                            assigned_to: Some(format!(
+                                                "{slot}{}",
+                                                crate::model::RUST_ELEM_SLOT
+                                            )),
+                                            receiver_expr: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else if kind == "trait_item" {
+                        if let Some(body) = node.child_by_field_name("body") {
+                            let mut cursor = body.walk();
+                            for item in body.named_children(&mut cursor) {
+                                if item.kind() != "associated_type" {
+                                    continue;
+                                }
+                                let Some(assoc_name) = get_child_text(item, "name", source) else {
+                                    continue;
+                                };
+                                let mut icursor = item.walk();
+                                let Some(bounds) = item
+                                    .named_children(&mut icursor)
+                                    .find(|ch| ch.kind() == "trait_bounds")
+                                else {
+                                    continue;
+                                };
+                                let mut bcursor = bounds.walk();
+                                let bound_trait =
+                                    bounds.named_children(&mut bcursor).find_map(|b| {
+                                        if b.kind() == "lifetime" {
+                                            return None;
+                                        }
+                                        let ty = rust_type_name(b, source, 0)?;
+                                        let is_std_marker = matches!(
+                                            ty.as_str(),
+                                            "Debug"
+                                                | "Clone"
+                                                | "Copy"
+                                                | "Send"
+                                                | "Sync"
+                                                | "Sized"
+                                                | "Unpin"
+                                                | "Default"
+                                                | "PartialEq"
+                                                | "Eq"
+                                                | "Hash"
+                                                | "Ord"
+                                                | "PartialOrd"
+                                                | "Display"
+                                                | "Error"
+                                                | "From"
+                                                | "Into"
+                                                | "AsRef"
+                                                | "AsMut"
+                                        );
+                                        (!is_std_marker).then_some(ty)
+                                    });
+                                if let Some(bound_trait) = bound_trait {
+                                    references.push(ExtractedReference {
+                                        name: bound_trait,
+                                        kind: ReferenceKind::Type,
+                                        span: node_span(item),
+                                        enclosing_symbol: Some(qualified.clone()),
+                                        assigned_to: Some(format!(
+                                            "{assoc_name}{}",
+                                            crate::model::RUST_ASSOC_BOUND_SLOT
+                                        )),
+                                        receiver_expr: None,
+                                    });
+                                }
+                            }
+                        }
+                    } else if kind == "enum_item" {
+                        if let Some(body) = node.child_by_field_name("body") {
+                            let mut cursor = body.walk();
+                            for variant in body.named_children(&mut cursor) {
+                                if variant.kind() != "enum_variant" {
+                                    continue;
+                                }
+                                let Some(vname) = get_child_text(variant, "name", source) else {
+                                    continue;
+                                };
+                                let Some(fields) = variant.child_by_field_name("body") else {
+                                    continue;
+                                };
+                                if fields.kind() != "ordered_field_declaration_list" {
+                                    continue;
+                                }
+                                let mut fcursor = fields.walk();
+                                let types: Vec<Node> = fields
+                                    .named_children(&mut fcursor)
+                                    .filter(|ch| {
+                                        !matches!(
+                                            ch.kind(),
+                                            "visibility_modifier"
+                                                | "attribute_item"
+                                                | "line_comment"
+                                                | "block_comment"
+                                        )
+                                    })
+                                    .collect();
+                                if types.len() == 1 {
+                                    if let Some(payload) = rust_type_name(types[0], source, 0) {
+                                        references.push(ExtractedReference {
+                                            name: payload,
+                                            kind: ReferenceKind::Type,
+                                            span: node_span(variant),
+                                            enclosing_symbol: Some(qualified.clone()),
+                                            assigned_to: Some(format!(
+                                                "{vname}{}",
+                                                crate::model::RUST_ENUM_VARIANT_SLOT
+                                            )),
+                                            receiver_expr: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // `pub type Result<T> = …`: a named type, so a type-like kind that

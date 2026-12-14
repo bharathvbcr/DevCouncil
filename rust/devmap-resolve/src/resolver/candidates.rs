@@ -364,6 +364,9 @@ impl Resolver {
         hit: &(String, String),
         type_name: &str,
     ) -> bool {
+        if !self.rust_crate_can_reach(file, &hit.0) {
+            return false;
+        }
         if !self.candidate_is_visible_from(LangFamily::Rust, file, &hit.0, &hit.1)
             && !self.rust_trait_member_is_visible_from(file, hit)
         {

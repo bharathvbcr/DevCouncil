@@ -50,6 +50,7 @@ impl Resolver {
                     self.rust_self_method_elsewhere(file, site_pos, &enclosing, method, hits)
                 {
                     return Some(self.implicit_receiver_unique(
+                        file,
                         family,
                         &enclosing,
                         method,
@@ -62,6 +63,7 @@ impl Resolver {
                 let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
                 if local.len() == 1 {
                     return Some(self.implicit_receiver_unique(
+                        file,
                         family,
                         &enclosing,
                         method,
@@ -78,6 +80,7 @@ impl Resolver {
                         self.rust_self_method_elsewhere(file, site_pos, &enclosing, method, hits)
                     {
                         return Some(self.implicit_receiver_unique(
+                            file,
                             family,
                             &enclosing,
                             method,
@@ -108,6 +111,7 @@ impl Resolver {
                         return None;
                     }
                     return Some(self.implicit_receiver_unique(
+                        file,
                         family,
                         &enclosing,
                         method,
@@ -138,6 +142,7 @@ impl Resolver {
             return None;
         }
         Some(self.implicit_receiver_unique(
+            file,
             family,
             &enclosing,
             method,
@@ -203,8 +208,10 @@ impl Resolver {
 
     /// A unique hit on the receiver's type, or [`ImplicitReceiverAnswer::VirtualOverride`]
     /// when an indexed subtype of `enclosing` also declares `method`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn implicit_receiver_unique(
         &self,
+        file: &str,
         family: LangFamily,
         enclosing: &str,
         method: &str,
@@ -212,7 +219,14 @@ impl Resolver {
         target_symbol: String,
         receiver_type: String,
     ) -> ImplicitReceiverAnswer {
-        if self.method_overridden_by_indexed_subtype(family, enclosing, method) {
+        // In Rust, only a trait's own default method can be overridden by
+        // implementors; structs and enums have no subtypes, so a namesake trait
+        // elsewhere (e.g. `std::error::Error`) must not make `Self::new()` inside
+        // `impl Error` appear virtual.
+        let can_have_override = family != LangFamily::Rust
+            || self.symbol_kind_in(file, enclosing) == Some(SymbolKind::Trait);
+        if can_have_override && self.method_overridden_by_indexed_subtype(family, enclosing, method)
+        {
             ImplicitReceiverAnswer::VirtualOverride
         } else {
             ImplicitReceiverAnswer::Unique {

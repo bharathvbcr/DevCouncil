@@ -372,11 +372,19 @@ impl Resolver {
         name: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
-        // `rc.borrow_mut().m()`, `m.lock().unwrap().m()`: the method the
-        // wrapper's guard hands out is the wrapped value's own, so the guard
-        // chain is typed by what the root holds.
+        // `rc.borrow_mut().m()`, `self.platform.borrow_mut().m()`,
+        // `self.state.lock().unwrap().m()`, `self.inner.as_ref().unwrap().m()`:
+        // the method the wrapper's guard/unwrap hands out is the wrapped
+        // value's own. Check the `{root}.<inner>` slot first (for fields/params
+        // typed `RefCell<T>`/`Mutex<T>`/`Option<T>`), then fall back to the
+        // root's own type (for `let rc = Rc::new(RefCell::new(Bag::new()))`).
         if let Some(root) = Self::rust_wrapper_chain_root(name) {
             if self.family_of_file(file) == Some(LangFamily::Rust) {
+                if let Some(inner) =
+                    self.rust_slot_target(file, scope, root, devmap_extract::model::RUST_INNER_SLOT)
+                {
+                    return Some(inner);
+                }
                 return self.receiver_type_for(
                     file,
                     scope,
@@ -400,6 +408,23 @@ impl Resolver {
         // real methods of the enclosing type.
         if matches!(name, "self" | "Self") && self.family_of_file(file) == Some(LangFamily::Rust) {
             return None;
+        }
+        if self.family_of_file(file) == Some(LangFamily::Rust) {
+            // Struct literal receiver: `IconMenuItemPayload { ... }.create_item()`.
+            if let Some((head, _)) = name.split_once('{') {
+                let head = head.trim();
+                let bare = head.rsplit("::").next().unwrap_or(head).trim();
+                if !bare.is_empty()
+                    && bare.starts_with(|c: char| c.is_ascii_uppercase())
+                    && Self::is_plain_ident(bare)
+                {
+                    return Some(bare.to_string());
+                }
+            }
+            // Inline turbofish typed-accessor receiver: `resources_table.get::<Submenu<R>>(rid)?.items()`.
+            if let Some(nom) = Self::rust_inline_turbofish_receiver(name) {
+                return Some(nom);
+            }
         }
         if let Some(constructed) = self.swift_constructed_receiver(file, name) {
             return Some(constructed);
@@ -702,33 +727,115 @@ impl Resolver {
     /// receiver's type names it, only being the one blanket declaration of the
     /// name in the family. It does not see a method the standard library
     /// supplies under the same name.
-    pub(super) fn rust_blanket_method(&self, method: &str) -> Option<&(String, String)> {
-        match self.rust_blanket_methods.get(method)?.as_slice() {
-            [one] => Some(one),
-            _ => None,
+    pub(super) fn rust_blanket_method(
+        &self,
+        caller_file: &str,
+        class_type: &str,
+        method: &str,
+    ) -> Option<&(String, String)> {
+        let hits = self.rust_blanket_methods.get(method)?;
+        let reachable: Vec<&(String, String)> = hits
+            .iter()
+            .filter(|hit| self.rust_crate_can_reach(caller_file, &hit.0))
+            .collect();
+        let [one] = reachable.as_slice() else {
+            return None;
+        };
+        let same_crate = self
+            .rust_module_graph
+            .shares_crate_or_unowned(caller_file, &one.0);
+        if !same_crate
+            && (crate::builtins::is_prelude_type(LangFamily::Rust, class_type)
+                || !self.declares_type(LangFamily::Rust, class_type))
+        {
+            return None;
         }
+        if matches!(
+            class_type,
+            "HashMap"
+                | "BTreeMap"
+                | "HashSet"
+                | "BTreeSet"
+                | "Vec"
+                | "VecDeque"
+                | "LinkedList"
+                | "BinaryHeap"
+                | "String"
+                | "Option"
+                | "Result"
+                | "Mutex"
+                | "RwLock"
+                | "RefCell"
+                | "Cell"
+                | "Arc"
+                | "Rc"
+                | "Box"
+        ) {
+            return None;
+        }
+        if !same_crate && !self.rust_member_hit_is_visible_from(caller_file, one, "") {
+            return None;
+        }
+        // In Rust, a blanket trait method from another crate is only callable
+        // when that crate's trait (or a glob from that crate) is imported into
+        // the calling file; an unimported transitive dependency's blanket impl
+        // must not bind unrelated receivers via `UniqueGlobal`.
+        if !same_crate {
+            let imports_blanket_crate =
+                self.import_bindings
+                    .get(caller_file)
+                    .is_some_and(|bindings| {
+                        bindings.values().any(|(source_file, _)| {
+                            self.rust_module_graph
+                                .shares_crate_or_unowned(source_file, &one.0)
+                        })
+                    });
+            if !imports_blanket_crate {
+                return None;
+            }
+        }
+        Some(one)
     }
 
-    /// `x` for the guard chains `x.borrow`, `x.borrow_mut`, `x.lock.unwrap`,
-    /// `x.lock.expect`, `x.read.unwrap`, `x.write.unwrap` (and `expect`) the
-    /// extractor spells a receiver `x.lock().unwrap()` as. A field that happens
-    /// to share one of those names would be read the same way, which is why the
-    /// root's type must still declare the method called on the result.
+    /// The root path (`x` or `self.a.b`) for guard/unwrap chains like
+    /// `x.borrow`, `self.platform.borrow_mut`, `self.state.lock.unwrap`,
+    /// `self.state.lock.expect`, `x.read.unwrap`, `x.write.unwrap`,
+    /// `self.opt.as_ref.unwrap`, `self.opt.as_mut.unwrap`, `self.opt.unwrap`,
+    /// `self.opt.expect` as the extractor spells them.
     pub(super) fn rust_wrapper_chain_root(receiver: &str) -> Option<&str> {
-        let (root, chain) = receiver.split_once('.')?;
-        matches!(
-            chain,
-            "borrow"
-                | "borrow_mut"
-                | "lock.unwrap"
-                | "lock.expect"
-                | "read.unwrap"
-                | "read.expect"
-                | "write.unwrap"
-                | "write.expect"
-        )
-        .then_some(root)
-        .filter(|root| Self::is_plain_ident(root))
+        const SUFFIXES: &[&str] = &[
+            ".lock.unwrap",
+            ".lock.expect",
+            ".read.unwrap",
+            ".read.expect",
+            ".write.unwrap",
+            ".write.expect",
+            ".as_ref.unwrap",
+            ".as_ref.expect",
+            ".as_mut.unwrap",
+            ".as_mut.expect",
+            ".as_deref.unwrap",
+            ".as_deref.expect",
+            ".as_deref_mut.unwrap",
+            ".as_deref_mut.expect",
+            ".take.unwrap",
+            ".take.expect",
+            ".borrow",
+            ".borrow_mut",
+            ".lock",
+            ".read",
+            ".write",
+            ".unwrap",
+            ".expect",
+        ];
+        for suffix in SUFFIXES {
+            if let Some(root) = receiver.strip_suffix(suffix) {
+                if !root.is_empty() && root.split('.').all(Self::is_plain_ident) {
+                    return Some(root);
+                }
+            }
+        }
+        None
     }
 
     /// The `Weak<T>` binding or field path a Rust receiver upgrades and then
@@ -768,12 +875,22 @@ impl Resolver {
         scope: Option<&str>,
         chain: &str,
     ) -> Option<String> {
-        let slot = |name: &str| format!("{name}{}", devmap_extract::model::RUST_UPGRADE_SLOT);
+        self.rust_slot_target(file, scope, chain, devmap_extract::model::RUST_UPGRADE_SLOT)
+    }
+
+    pub(super) fn rust_slot_target(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        chain: &str,
+        slot_suffix: &str,
+    ) -> Option<String> {
+        let slot = |name: &str| format!("{name}{slot_suffix}");
         if Self::is_plain_ident(chain) {
             return self.lookup_declared_type_name(file, scope, &slot(chain));
         }
         let (prefix, field) = chain.rsplit_once('.')?;
-        if !Self::is_plain_ident(field) {
+        if !Self::is_plain_ident(field) && !field.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
         let owner = if Self::receiver_is_self(prefix) {
@@ -998,10 +1115,132 @@ impl Resolver {
             return Some(ty);
         };
         match generic_param(&header, &ty) {
-            GenericParam::NotDeclared => Some(ty),
+            GenericParam::NotDeclared => {
+                if let Some(bound) = self.rust_assoc_type_bound(file, &ty) {
+                    return Some(bound);
+                }
+                Some(ty)
+            }
             GenericParam::OneTrait(bound) => Some(bound.to_string()),
             GenericParam::Other => None,
         }
+    }
+
+    /// The primary trait bound of a Rust trait `associated_type` (e.g.
+    /// `WindowDispatcher` → `WindowDispatch`) when all reachable trait
+    /// declarations agree on one indexed trait and `assoc_name` does not
+    /// itself name an indexed struct/enum/trait.
+    pub(super) fn rust_assoc_type_bound(
+        &self,
+        caller_file: &str,
+        assoc_name: &str,
+    ) -> Option<String> {
+        if self.declares_type(LangFamily::Rust, assoc_name) {
+            return None;
+        }
+        let hits = self.rust_assoc_type_bounds.get(assoc_name)?;
+        let mut agreed: Option<&str> = None;
+        for (trait_file, bound) in hits {
+            if !self.rust_crate_can_reach(caller_file, trait_file) {
+                continue;
+            }
+            match agreed {
+                None => agreed = Some(bound.as_str()),
+                Some(prev) if prev == bound.as_str() => {}
+                Some(_) => return None,
+            }
+        }
+        let bound = agreed?;
+        self.unique_indexed_interface_or_mixin(LangFamily::Rust, bound)
+            .then(|| bound.to_string())
+    }
+
+    /// The payload type of a single-field Rust tuple enum variant pattern
+    /// (`MenuItemKind::Check.<variant>` → `CheckMenuItem`) when all reachable
+    /// enum declarations agree on one payload type.
+    pub(super) fn rust_enum_variant_payload(
+        &self,
+        caller_file: &str,
+        shape: &str,
+    ) -> Option<String> {
+        let rest = shape.strip_suffix(devmap_extract::model::RUST_ENUM_VARIANT_SLOT)?;
+        let (enum_name, variant_name) = rest.split_once("::")?;
+        let hits = self
+            .rust_enum_variant_payloads
+            .get(&(enum_name.to_string(), variant_name.to_string()))?;
+        let mut agreed: Option<&str> = None;
+        for (enum_file, payload) in hits {
+            if !self.rust_crate_can_reach(caller_file, enum_file) {
+                continue;
+            }
+            match agreed {
+                None => agreed = Some(payload.as_str()),
+                Some(prev) if prev == payload.as_str() => {}
+                Some(_) => return None,
+            }
+        }
+        Self::admissible_nominal_type_for(Some(LangFamily::Rust), agreed?)
+    }
+
+    /// Type argument of an inline Rust turbofish typed-accessor receiver
+    /// (`resources_table.get::<Submenu<R>>(rid)?` → `"Submenu"`).
+    fn rust_inline_turbofish_receiver(name: &str) -> Option<String> {
+        let (before, after) = name.rsplit_once("::<")?;
+        let method = before.rsplit('.').next()?.trim();
+        if !matches!(
+            method,
+            "take"
+                | "get"
+                | "get_mut"
+                | "try_get"
+                | "state"
+                | "try_state"
+                | "downcast"
+                | "downcast_ref"
+                | "downcast_mut"
+                | "parse"
+        ) {
+            return None;
+        }
+        // Must have a call right after the type args (`>(...)`), not another
+        // `.method` after it that changes the type.
+        let mut depth = 1usize;
+        let mut close_idx = None;
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close_idx?;
+        let tail = after[close + 1..].trim();
+        if !tail.starts_with('(') {
+            return None;
+        }
+        let type_arg = after[..close].trim();
+        let first_arg = type_arg
+            .split(',')
+            .map(str::trim)
+            .find(|part| !part.is_empty() && !part.starts_with('\''))?;
+        let head = first_arg.split('<').next().unwrap_or(first_arg).trim();
+        let head = head
+            .trim_start_matches('&')
+            .trim()
+            .strip_prefix("mut ")
+            .unwrap_or(head.trim_start_matches('&').trim())
+            .trim();
+        let bare = head.rsplit("::").next().unwrap_or(head).trim();
+        (!bare.is_empty()
+            && bare.starts_with(|c: char| c.is_ascii_uppercase())
+            && Self::is_plain_ident(bare))
+        .then(|| bare.to_string())
     }
 
     /// Whether exactly one indexed Rust declaration of this name exists and it
@@ -1049,6 +1288,9 @@ impl Resolver {
     ) -> Option<String> {
         use devmap_extract::rustsig;
         let shape = binding.initializer.as_deref()?;
+        if shape.ends_with(devmap_extract::model::RUST_ENUM_VARIANT_SLOT) {
+            return self.rust_enum_variant_payload(file, shape);
+        }
         if let Some(closure) = shape.strip_prefix('|') {
             let mut parts = closure.split('|');
             let (callee, arg, param) = (parts.next()?, parts.next()?, parts.next()?);
@@ -1093,6 +1335,13 @@ impl Resolver {
             Some(call) => (call, true),
             None => (shape.strip_suffix("()")?, false),
         };
+        // `{chain}.{method}()` / `{chain}.{method}()?` — a method call or
+        // builder chain (`self.manager()`, `webview.resources_table()`,
+        // `Self.default.focused()`).
+        if call.contains('.') {
+            return self
+                .resolve_chained_receiver_type_unwrapped(file, scope, call, None, unwrapped);
+        }
         // `f()?` / `m::f()?` — a free function's value, not an associated
         // function's. The last path segment before the name is a module (or
         // absent) rather than a capitalised type.
@@ -1124,7 +1373,7 @@ impl Resolver {
             self.type_methods
                 .get(&(LangFamily::Rust, type_name.clone(), function.to_string()))
         else {
-            return (function == "new" && !unwrapped).then_some(type_name);
+            return (matches!(function, "new" | "default") && !unwrapped).then_some(type_name);
         };
         let every_hit_returns_it = hits.iter().all(|(hit_file, hit_identity)| {
             self.rust_signatures
@@ -1132,7 +1381,17 @@ impl Resolver {
                 .and_then(|header| rustsig::parse_header(header))
                 .is_some_and(|header| rustsig::returns_type(&header, &type_name, unwrapped))
         });
-        (!hits.is_empty() && every_hit_returns_it).then_some(type_name)
+        if !hits.is_empty() && every_hit_returns_it {
+            return Some(type_name);
+        }
+        self.method_return_nominal_type_unwrapped(
+            LangFamily::Rust,
+            file,
+            scope,
+            &type_name,
+            function,
+            unwrapped,
+        )
     }
 
     /// Walks a structured `ReceiverChainKind::ValueChain` (`ctx.engine`,
@@ -1216,22 +1475,61 @@ impl Resolver {
         chain: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
+        self.resolve_chained_receiver_type_unwrapped(file, scope, chain, binding, false)
+    }
+
+    fn resolve_chained_receiver_type_unwrapped(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        chain: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+        unwrapped: bool,
+    ) -> Option<String> {
         let (prefix, member) = Self::split_last_member(chain)?;
-        if !Self::is_plain_ident(member) {
+        let family = self.family_of_file(file)?;
+        if family == LangFamily::Rust && member == "<elem>" {
+            return self.rust_slot_target(
+                file,
+                scope,
+                prefix,
+                devmap_extract::model::RUST_ELEM_SLOT,
+            );
+        }
+        if !Self::is_plain_ident(member)
+            && !(family == LangFamily::Rust
+                && !member.is_empty()
+                && member.chars().all(|c| c.is_ascii_digit()))
+        {
             return None;
         }
-        let family = self.family_of_file(file)?;
         let root = Self::path_root(prefix);
-        if let Some(base_type) =
+        let base_type = if Self::receiver_is_self(prefix) {
+            scope
+                .and_then(|s| self.declaring_type_of(file, s))
+                .map(str::to_string)
+        } else {
             self.receiver_type_for(file, scope, prefix, binding.filter(|b| b.name == root))
-        {
+        }
+        .and_then(|ty| self.rust_generic_receiver_type(file, family, scope, ty));
+        if let Some(base_type) = base_type {
             // 1. Check if member is a declared field on base_type
+            if unwrapped && family == LangFamily::Rust {
+                let inner_slot = format!("{member}{}", devmap_extract::model::RUST_INNER_SLOT);
+                if let Some(inner_type) =
+                    self.field_type_through(file, scope, &base_type, &inner_slot)
+                {
+                    return Some(inner_type);
+                }
+            }
             if let Some(field_type) = self.field_type_through(file, scope, &base_type, member) {
                 return Some(field_type);
             }
 
             // 2. Check if member is a method on base_type
-            return self.method_return_nominal_type(family, file, scope, &base_type, member);
+            return self.method_return_nominal_type_unwrapped(
+                family, file, scope, &base_type, member, unwrapped,
+            );
         }
 
         // Rust constructor / associated function prefix: `Client::new().send()`
@@ -1251,7 +1549,9 @@ impl Resolver {
                 } else {
                     prefix.to_string()
                 };
-                return self.method_return_nominal_type(family, file, scope, &base_type, member);
+                return self.method_return_nominal_type_unwrapped(
+                    family, file, scope, &base_type, member, unwrapped,
+                );
             }
         }
         None
@@ -1279,13 +1579,14 @@ impl Resolver {
     /// Evaluates the nominal return type of calling `method` on `base_type`.
     /// Handles builder patterns where the method returns `Self`, `&mut Self`,
     /// or `this` by propagating `base_type`.
-    pub(super) fn method_return_nominal_type(
+    fn method_return_nominal_type_unwrapped(
         &self,
         family: LangFamily,
         file: &str,
         scope: Option<&str>,
         base_type: &str,
         method: &str,
+        unwrapped: bool,
     ) -> Option<String> {
         if family == LangFamily::Kotlin
             && base_type == "String"
@@ -1308,8 +1609,15 @@ impl Resolver {
         {
             (found_file, found)
         } else if family == LangFamily::Rust {
-            let (target_file, target_sym) = self.rust_blanket_method(method)?;
-            (target_file.clone(), target_sym.clone())
+            if let Some((target_file, target_sym)) =
+                self.rust_blanket_method(file, bare_base, method)
+            {
+                (target_file.clone(), target_sym.clone())
+            } else if matches!(method, "new" | "default") && !unwrapped {
+                return Some(bare_base.to_string());
+            } else {
+                return None;
+            }
         } else {
             return None;
         };
@@ -1332,7 +1640,7 @@ impl Resolver {
 
         // Rust signature value unwrapping
         if family == LangFamily::Rust {
-            if let Some(val) = devmap_extract::rustsig::value_type(written, false) {
+            if let Some(val) = devmap_extract::rustsig::value_type(written, unwrapped) {
                 if val == "Self" {
                     return Some(bare_base.to_string());
                 }
@@ -2249,10 +2557,23 @@ impl Resolver {
     ) -> Option<String> {
         let (owner_file, owner) = self.type_elsewhere(family, file, owner)?;
         let nominal = self.field_type_on(&owner_file, &owner, field)?;
+        if family == LangFamily::Rust {
+            if let Some(bound) = self.rust_assoc_type_bound(file, &nominal) {
+                return Some(bound);
+            }
+        }
         (self.unique_indexed_type(family, &nominal)
             || self.names_one_type_in_both(file, &owner_file, &nominal)
-            || (family != LangFamily::Rust
-                && self.unique_indexed_interface_or_mixin(family, &nominal)))
+            || self.unique_indexed_interface_or_mixin(family, &nominal)
+            || (family == LangFamily::Rust
+                && self
+                    .rust_deref_targets
+                    .get(&nominal)
+                    .and_then(|t| t.as_deref())
+                    .is_some_and(|target| {
+                        self.unique_indexed_interface_or_mixin(family, target)
+                            || self.unique_indexed_type(family, target)
+                    })))
         .then_some(nominal)
     }
 
@@ -2276,7 +2597,7 @@ impl Resolver {
             .import_bindings
             .get(file)
             .and_then(|bindings| bindings.get(&owner))
-            .map(|(target_file, _)| target_file.clone());
+            .map(|(target_file, declared)| self.declaring_site(target_file, declared).0);
         let owner_file =
             imported.or_else(|| {
                 // A file that imports the name from outside the index, or from a

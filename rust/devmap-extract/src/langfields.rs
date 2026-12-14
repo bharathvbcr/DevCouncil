@@ -174,20 +174,40 @@ pub(crate) fn extract_field_type(
         }
     }
     // A `Weak<T>` field also records the `T` its `upgrade()` yields, in its
-    // own slot (see `model::RUST_UPGRADE_SLOT`).
+    // own slot (see `model::RUST_UPGRADE_SLOT`), and a `RefCell<T>`/`Mutex<T>`/
+    // `RwLock<T>`/`Option<T>` field records its wrapped `T` in `RUST_INNER_SLOT`.
     if lang == "rust" {
-        if let Some(target) = node
-            .child_by_field_name("type")
-            .and_then(|ty| crate::treesitter::rust_weak_target(ty, source))
-        {
-            references.push(ExtractedReference {
-                name: target,
-                kind: ReferenceKind::Type,
-                span: span.clone(),
-                enclosing_symbol: Some(enclosing.clone()),
-                assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_UPGRADE_SLOT)),
-                receiver_expr: None,
-            });
+        if let Some(ty_node) = node.child_by_field_name("type") {
+            if let Some(target) = crate::treesitter::rust_weak_target(ty_node, source) {
+                references.push(ExtractedReference {
+                    name: target,
+                    kind: ReferenceKind::Type,
+                    span: span.clone(),
+                    enclosing_symbol: Some(enclosing.clone()),
+                    assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_UPGRADE_SLOT)),
+                    receiver_expr: None,
+                });
+            }
+            if let Some(inner) = crate::treesitter::rust_inner_target(ty_node, source) {
+                references.push(ExtractedReference {
+                    name: inner,
+                    kind: ReferenceKind::Type,
+                    span: span.clone(),
+                    enclosing_symbol: Some(enclosing.clone()),
+                    assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_INNER_SLOT)),
+                    receiver_expr: None,
+                });
+            }
+            if let Some(elem) = crate::treesitter::rust_elem_target(ty_node, source) {
+                references.push(ExtractedReference {
+                    name: elem,
+                    kind: ReferenceKind::Type,
+                    span: span.clone(),
+                    enclosing_symbol: Some(enclosing.clone()),
+                    assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_ELEM_SLOT)),
+                    receiver_expr: None,
+                });
+            }
         }
     }
     // PHP 8 constructor property promotion (`public function __construct(private Client $client)`):

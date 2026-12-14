@@ -578,3 +578,352 @@ pub fn invoke(r: &Runner) {\n\
         "cfg-duplicated visible method in same file must bind to canonical identity; got {from_invoke:?}"
     );
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_receiver_resolves_associated_type_field_chain() {
+    let result = resolve_files(&[
+        (
+            "rt/src/lib.rs",
+            "\
+pub mod window;\n\
+pub trait WindowDispatch<T> {\n\
+    fn scale_factor(&self) -> f64;\n\
+}\n\
+pub trait Runtime<T> {\n\
+    type WindowDispatcher: WindowDispatch<T, Runtime = Self>;\n\
+}\n\
+",
+        ),
+        (
+            "rt/src/window.rs",
+            "\
+use crate::Runtime;\n\
+pub struct DetachedWindow<T, R: Runtime<T>> {\n\
+    pub dispatcher: R::WindowDispatcher,\n\
+}\n\
+",
+        ),
+        (
+            "app/src/window.rs",
+            "\
+use rt::window::DetachedWindow;\n\
+use rt::{Runtime, WindowDispatch};\n\
+pub struct Window<R: Runtime<()>> {\n\
+    pub window: DetachedWindow<(), R>,\n\
+}\n\
+impl<R: Runtime<()>> Window<R> {\n\
+    pub fn scale_factor(&self) -> f64 {\n\
+        self.window.dispatcher.scale_factor()\n\
+    }\n\
+}\n\
+",
+        ),
+    ]);
+    let from_sf = call_targets(&result, "::Window.scale_factor");
+    assert!(
+        from_sf
+            .iter()
+            .any(|(target, _)| target == "rt/src/lib.rs::WindowDispatch.scale_factor"),
+        "associated-type field chain must bind to WindowDispatch.scale_factor; got {from_sf:?}, unresolved={:?}",
+        result.unresolved
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_crate_root_alias_resolves_associated_type_field_chain() {
+    let result = resolve_files(&[
+        (
+            "rt/src/lib.rs",
+            "\
+pub mod window;\n\
+pub trait WindowDispatch<T> {\n\
+    fn set_title(&self, title: &str);\n\
+}\n\
+pub trait Runtime<T> {\n\
+    type WindowDispatcher: WindowDispatch<T, Runtime = Self>;\n\
+}\n\
+",
+        ),
+        (
+            "rt/src/window.rs",
+            "\
+use crate::Runtime;\n\
+pub struct DetachedWindow<T, R: Runtime<T>> {\n\
+    pub dispatcher: R::WindowDispatcher,\n\
+}\n\
+",
+        ),
+        ("other/src/window.rs", "pub struct Window { pub id: u32 }\n"),
+        (
+            "app/src/lib.rs",
+            "\
+pub mod window;\n\
+use rt as runtime;\n\
+pub use rt::Runtime;\n\
+",
+        ),
+        (
+            "app/src/window/mod.rs",
+            "\
+use crate::{\n\
+    Runtime,\n\
+    runtime::{\n\
+        WindowDispatch,\n\
+        window::DetachedWindow,\n\
+    },\n\
+};\n\
+pub struct Window<R: Runtime<()>> {\n\
+    pub(crate) window: DetachedWindow<(), R>,\n\
+}\n\
+impl<R: Runtime<()>> Window<R> {\n\
+    pub fn set_title(&self, title: &str) {\n\
+        self.window.dispatcher.set_title(title);\n\
+    }\n\
+}\n\
+",
+        ),
+    ]);
+    let from_st = call_targets(&result, "::Window.set_title");
+    assert!(
+        from_st
+            .iter()
+            .any(|(target, _)| target == "rt/src/lib.rs::WindowDispatch.set_title"),
+        "crate::runtime alias + associated-type field chain must bind to WindowDispatch.set_title; got {from_st:?}, unresolved={:?}",
+        result.unresolved
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_struct_tuple_destructuring_and_map_elem_resolution() {
+    let result = resolve_files(&[(
+        "src/lib.rs",
+        "\
+use std::cell::RefCell;\n\
+use std::collections::HashMap;\n\
+use std::rc::Rc;\n\
+use std::sync::Arc;\n\
+pub struct NativeWindow;\n\
+impl NativeWindow {\n\
+    pub fn scale_factor(&self) -> f64 { 1.0 }\n\
+}\n\
+pub struct WebView;\n\
+impl WebView {\n\
+    pub fn evaluate_script(&self, s: &str) {}\n\
+}\n\
+pub struct WindowWrapper {\n\
+    pub inner: Option<Arc<NativeWindow>>,\n\
+    pub webviews: Vec<WebView>,\n\
+}\n\
+pub struct WindowsStore(pub Rc<RefCell<HashMap<u32, WindowWrapper>>>);\n\
+pub struct Ctx<'a> {\n\
+    pub windows: &'a WindowsStore,\n\
+}\n\
+pub fn handle(ctx: Ctx<'_>, id: u32) {\n\
+    let Ctx { windows } = ctx;\n\
+    let w = windows.0.borrow().get(&id).map(|w| (\n\
+        w.inner.clone(),\n\
+        w.webviews.iter().find(|_| true).cloned(),\n\
+    ));\n\
+    if let Some((Some(window), Some(webview))) = w {\n\
+        let _ = window.scale_factor();\n\
+        webview.evaluate_script(\"hi\");\n\
+    }\n\
+}\n\
+",
+    )]);
+    let from_handle = call_targets(&result, "::handle");
+    assert!(
+        from_handle
+            .iter()
+            .any(|(target, _)| target == "src/lib.rs::NativeWindow.scale_factor"),
+        "window.scale_factor must resolve via struct+tuple+map destructuring; got {from_handle:?}, unresolved={:?}",
+        result.unresolved
+    );
+    assert!(
+        from_handle
+            .iter()
+            .any(|(target, _)| target == "src/lib.rs::WebView.evaluate_script"),
+        "webview.evaluate_script must resolve via struct+tuple+map+iter.find; got {from_handle:?}, unresolved={:?}",
+        result.unresolved
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_cfg_twin_platform_impl_dispatches_across_targets() {
+    let result = resolve_files(&[
+        ("src/lib.rs", "pub mod platform_impl;\npub mod window;\n"),
+        (
+            "src/platform_impl/mod.rs",
+            "\
+#[cfg(target_os = \"linux\")]\n\
+#[path = \"linux/mod.rs\"]\n\
+mod platform;\n\
+#[cfg(target_os = \"macos\")]\n\
+#[path = \"macos/mod.rs\"]\n\
+mod platform;\n\
+pub use platform::*;\n\
+",
+        ),
+        (
+            "src/platform_impl/linux/mod.rs",
+            "\
+pub struct Window;\n\
+impl Window {\n\
+    pub fn scale_factor(&self) -> f64 { 1.0 }\n\
+}\n\
+pub struct PlatformItem;\n\
+impl PlatformItem {\n\
+    pub fn set_checked(&mut self, _v: bool) {}\n\
+}\n\
+",
+        ),
+        (
+            "src/platform_impl/macos/mod.rs",
+            "\
+pub struct Window;\n\
+impl Window {\n\
+    pub fn scale_factor(&self) -> f64 { 2.0 }\n\
+}\n\
+pub struct PlatformItem;\n\
+impl PlatformItem {\n\
+    pub fn set_checked(&mut self, _v: bool) {}\n\
+}\n\
+",
+        ),
+        (
+            "src/window.rs",
+            "\
+use std::cell::RefCell;\n\
+use std::rc::Rc;\n\
+use crate::platform_impl;\n\
+use crate::platform_impl::PlatformItem;\n\
+pub struct Window {\n\
+    window: platform_impl::Window,\n\
+    item: Rc<RefCell<PlatformItem>>,\n\
+}\n\
+impl Window {\n\
+    pub fn scale_factor(&self) -> f64 {\n\
+        self.window.scale_factor()\n\
+    }\n\
+    pub fn check(&self) {\n\
+        self.item.borrow_mut().set_checked(true);\n\
+    }\n\
+}\n\
+",
+        ),
+    ]);
+    let from_scale = call_targets(&result, "::Window.scale_factor");
+    assert!(
+        from_scale
+            .iter()
+            .any(|(t, _)| t == "src/platform_impl/linux/mod.rs::Window.scale_factor")
+            && from_scale
+                .iter()
+                .any(|(t, _)| t == "src/platform_impl/macos/mod.rs::Window.scale_factor"),
+        "platform_impl::Window must dispatch to both cfg twins; got {from_scale:?}"
+    );
+    let from_check = call_targets(&result, "::Window.check");
+    assert!(
+        from_check
+            .iter()
+            .any(|(t, _)| t == "src/platform_impl/linux/mod.rs::PlatformItem.set_checked")
+            && from_check
+                .iter()
+                .any(|(t, _)| t == "src/platform_impl/macos/mod.rs::PlatformItem.set_checked"),
+        "imported PlatformItem via borrow_mut must dispatch to both cfg twins; got {from_check:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_try_operator_dispatches_across_multiple_from_impls_and_result_alias() {
+    let result = resolve_files(&[
+        (
+            "src/error.rs",
+            "\
+pub struct Error;\n\
+pub type Result<T> = std::result::Result<T, Error>;\n\
+impl From<std::io::Error> for Error {\n\
+    fn from(_: std::io::Error) -> Self { Error }\n\
+}\n\
+impl From<std::fmt::Error> for Error {\n\
+    fn from(_: std::fmt::Error) -> Self { Error }\n\
+}\n\
+",
+        ),
+        (
+            "src/lib.rs",
+            "\
+pub mod error;\n\
+use crate::error::Result;\n\
+fn load() -> Result<()> {\n\
+    let _ = std::fs::read_to_string(\"a\")?;\n\
+    Ok(())\n\
+}\n\
+",
+        ),
+    ]);
+    let from_load = call_targets(&result, "::load");
+    assert!(
+        from_load
+            .iter()
+            .any(|(t, _)| t.starts_with("src/error.rs::Error.from")),
+        "`?` inside 1-arg crate Result<T> must dispatch to Error.from impls; got {from_load:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_internal_import_alias_and_extension_trait_on_external_type_are_not_silent() {
+    let result = resolve_files(&[
+        (
+            "src/ext.rs",
+            "\
+use std::process::Command;\n\
+pub trait LockedSpawn {\n\
+    fn spawn_locked(&mut self);\n\
+}\n\
+impl LockedSpawn for Command {\n\
+    fn spawn_locked(&mut self) {}\n\
+}\n\
+",
+        ),
+        (
+            "src/lib.rs",
+            "\
+pub mod ext;\n\
+use std::process::Command;\n\
+use crate::missing::orig_fn as aliased_fn;\n\
+pub fn run(cmd: &mut Command) {\n\
+    aliased_fn();\n\
+    cmd.spawn_locked();\n\
+}\n\
+",
+        ),
+    ]);
+    let aliased_row = result
+        .unresolved
+        .iter()
+        .find(|u| u.callee_name == "aliased_fn")
+        .expect("aliased_fn should be recorded as unresolved");
+    assert_eq!(
+        aliased_row.class,
+        UnresolvedClass::Unresolved,
+        "internal import alias miss must be Unresolved, not NoNamesake"
+    );
+    if let Some(ext_row) = result
+        .unresolved
+        .iter()
+        .find(|u| u.callee_name == "spawn_locked")
+    {
+        assert!(
+            !matches!(ext_row.class, UnresolvedClass::External { .. }),
+            "workspace extension trait method on std::process::Command must not be dismissed as External; got {:?}",
+            ext_row.class
+        );
+    }
+}

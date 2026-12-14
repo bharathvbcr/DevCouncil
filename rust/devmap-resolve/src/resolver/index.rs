@@ -119,6 +119,9 @@ impl Resolver {
         self.uppercase_local_names.clear();
         self.rust_deref_targets.clear();
         self.rust_blanket_methods.clear();
+        self.rust_assoc_type_bounds.clear();
+        self.rust_enum_variant_payloads.clear();
+        self.rust_crate_root_aliases.clear();
         self.cpp_index.clear();
         self.csharp_index.clear();
         self.php_index.clear();
@@ -423,6 +426,45 @@ impl Resolver {
                     })
                     .or_insert_with(|| Some(target.clone()));
             }
+            if LangFamily::from_lang(&ext.language) == LangFamily::Rust {
+                for reference in &ext.references {
+                    if reference.kind != ReferenceKind::Type {
+                        continue;
+                    }
+                    let Some(slot) = reference.assigned_to.as_deref() else {
+                        continue;
+                    };
+                    if let Some(assoc_name) =
+                        slot.strip_suffix(devmap_extract::model::RUST_ASSOC_BOUND_SLOT)
+                    {
+                        let hit = (ext.file_path.clone(), reference.name.clone());
+                        let hits = self
+                            .rust_assoc_type_bounds
+                            .entry(assoc_name.to_string())
+                            .or_default();
+                        if !hits.contains(&hit) {
+                            hits.push(hit);
+                        }
+                    } else if let Some(variant_name) =
+                        slot.strip_suffix(devmap_extract::model::RUST_ENUM_VARIANT_SLOT)
+                    {
+                        if let Some(enum_name) = reference
+                            .enclosing_symbol
+                            .as_deref()
+                            .and_then(|s| s.rsplit("::").next())
+                        {
+                            let hit = (ext.file_path.clone(), reference.name.clone());
+                            let hits = self
+                                .rust_enum_variant_payloads
+                                .entry((enum_name.to_string(), variant_name.to_string()))
+                                .or_default();
+                            if !hits.contains(&hit) {
+                                hits.push(hit);
+                            }
+                        }
+                    }
+                }
+            }
             if !ext.rust_blanket_impl_params.is_empty() {
                 for sym in ext
                     .symbols
@@ -508,6 +550,70 @@ impl Resolver {
                     ext.file_path.clone(),
                     ext.rust_inline_modules.iter().cloned().collect(),
                 );
+            }
+            if family == LangFamily::Rust
+                && (ext.file_path.ends_with("/lib.rs")
+                    || ext.file_path == "lib.rs"
+                    || ext.file_path.ends_with("/main.rs")
+                    || ext.file_path == "main.rs")
+            {
+                for imp in &ext.imports {
+                    let base = imp.module_specifier.trim();
+                    if base.ends_with("::*") {
+                        continue;
+                    }
+                    if imp.imported_names.is_empty() {
+                        if base.is_empty() {
+                            continue;
+                        }
+                        let local = imp
+                            .alias
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| base.rsplit("::").next().unwrap_or(base));
+                        if local != "_" && local != "*" && !local.is_empty() {
+                            self.rust_crate_root_aliases.insert(
+                                (ext.file_path.clone(), local.to_string()),
+                                base.to_string(),
+                            );
+                        }
+                    } else {
+                        for (idx, name) in imp.imported_names.iter().enumerate() {
+                            let local = imp
+                                .local_names
+                                .get(idx)
+                                .map(String::as_str)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    (imp.imported_names.len() == 1)
+                                        .then_some(imp.alias.as_deref())
+                                        .flatten()
+                                })
+                                .unwrap_or(name.as_str());
+                            if local == "_"
+                                || local == "."
+                                || local == "*"
+                                || local.is_empty()
+                                || name.is_empty()
+                                || name == "*"
+                            {
+                                continue;
+                            }
+                            let target = if name == "self" {
+                                if base.is_empty() {
+                                    continue;
+                                }
+                                base.to_string()
+                            } else if base.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{base}::{name}")
+                            };
+                            self.rust_crate_root_aliases
+                                .insert((ext.file_path.clone(), local.to_string()), target);
+                        }
+                    }
+                }
             }
             if let Some(pkg) = ext.go_package.as_deref().filter(|pkg| !pkg.is_empty()) {
                 self.go_package_by_file
@@ -865,9 +971,15 @@ impl Resolver {
                     Self::normalize_rel(&dep_path.base, &dep_path.path)
                         .and_then(|target_dir| manifest_src_by_dir.get(&target_dir).cloned())
                 } else if let Some(pkg) = dep.package.as_deref() {
-                    rust_crate_roots.get(pkg).and_then(Clone::clone)
+                    rust_crate_roots
+                        .get(pkg)
+                        .or_else(|| rust_crate_roots.get(&pkg.replace('-', "_")))
+                        .and_then(Clone::clone)
                 } else {
-                    None
+                    rust_crate_roots
+                        .get(&dep.name)
+                        .or_else(|| rust_crate_roots.get(&dep.name.replace('-', "_")))
+                        .and_then(Clone::clone)
                 };
                 match resolved_root {
                     Some(src_root) => {

@@ -2026,6 +2026,91 @@
         }
       },
       "name": "scholarlm"
+    },
+    {
+      "corpus_commit": "f185418549016d613eb0a681389acf5e52263a92",
+      "languages": {
+        "rust": {
+          "confident_edge_precision": {
+            "correct": 2683,
+            "rate": 0.971749366171677,
+            "total": 2761
+          },
+          "date": "2026-12-14",
+          "dead_empty_tier": {
+            "below_by_reason": {
+              "an unresolved call site names this symbol — the resolver could not bind that site to anything, so \"nothing calls this\" is a statement about the resolver, not the code (matched by name across the whole corpus; the ledger records no target file)": 29,
+              "exported_unreferenced: exported, but its restricted `pub(…)` visibility confines it to its own crate, so nothing outside the corpus can call it, and nothing in the corpus reaches it — unconfirmed until this language's entry-point model is proven": 49,
+              "only_ambiguous_callers": 8
+            },
+            "why": "no rust dead row reached the 0.9 tier: 86 row(s) sit below it, by the reason that capped them"
+          },
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
+          "honest_miss": {
+            "absent": 697,
+            "rate": 0.9859594383775352,
+            "recorded": 632,
+            "silent": 9,
+            "wrongly_bound": 56
+          },
+          "labelled_rows": [],
+          "oracle_judged": {
+            "calls": {
+              "correct": 3050,
+              "rate": 0.8596392333709132,
+              "total": 3548
+            },
+            "heritage": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            },
+            "routes": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            }
+          },
+          "recall": {
+            "by_construct": {
+              "free_self": {
+                "correct": 2431,
+                "rate": 0.9673696776760844,
+                "total": 2513
+              },
+              "non_self": {
+                "correct": 2415,
+                "rate": 0.7970297029702971,
+                "total": 3030
+              }
+            },
+            "present": 4846,
+            "rate": 0.8742558181490168,
+            "total": 5543
+          },
+          "site_recall": null,
+          "unique_global_precision": {
+            "correct": 1,
+            "rate": 1.0,
+            "total": 1
+          },
+          "unsure": 0
+        }
+      },
+      "name": "GitPulse"
     }
   ],
   "fixtures": {
@@ -2036,7 +2121,7 @@
         "found": 3,
         "truly_dead": 3
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 7,
       "forbid_any_tier_rows": 1,
       "forbid_rows": 1,
@@ -2058,7 +2143,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 7,
       "forbid_any_tier_rows": 1,
       "forbid_rows": 1,
@@ -2080,7 +2165,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 5,
       "forbid_any_tier_rows": 1,
       "forbid_rows": 1,
@@ -2102,7 +2187,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 64,
       "forbid_any_tier_rows": 4,
       "forbid_rows": 10,
@@ -2124,7 +2209,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 7,
       "forbid_any_tier_rows": 1,
       "forbid_rows": 1,
@@ -2146,11 +2231,11 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
-      "expected_edge_rows": 7,
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
+      "expected_edge_rows": 10,
       "forbid_any_tier_rows": 1,
       "forbid_rows": 1,
-      "high_edges_correct": 5,
+      "high_edges_correct": 8,
       "high_edges_false": 0,
       "honest_miss": {
         "absent": 0,
@@ -2158,7 +2243,7 @@
         "recorded": 0
       },
       "precision_at_0.9": 1.0,
-      "present": 7,
+      "present": 10,
       "recall": 1.0
     },
     "kotlin": {
@@ -2168,7 +2253,7 @@
         "found": 1,
         "truly_dead": 1
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 70,
       "forbid_any_tier_rows": 5,
       "forbid_rows": 13,
@@ -2190,7 +2275,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 6,
       "forbid_any_tier_rows": 1,
       "forbid_rows": 1,
@@ -2212,7 +2297,7 @@
         "found": 102,
         "truly_dead": 102
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 79,
       "forbid_any_tier_rows": 30,
       "forbid_rows": 44,
@@ -2234,7 +2319,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 6,
       "forbid_any_tier_rows": 1,
       "forbid_rows": 1,
@@ -2256,11 +2341,11 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
-      "expected_edge_rows": 203,
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
+      "expected_edge_rows": 210,
       "forbid_any_tier_rows": 69,
       "forbid_rows": 82,
-      "high_edges_correct": 193,
+      "high_edges_correct": 199,
       "high_edges_false": 2,
       "honest_miss": {
         "absent": 1,
@@ -2268,7 +2353,7 @@
         "recorded": 1
       },
       "precision_at_0.9": 0.99,
-      "present": 202,
+      "present": 209,
       "recall": 0.995
     },
     "swift": {
@@ -2278,7 +2363,7 @@
         "found": 2,
         "truly_dead": 2
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 117,
       "forbid_any_tier_rows": 10,
       "forbid_rows": 17,
@@ -2300,7 +2385,7 @@
         "found": 4,
         "truly_dead": 4
       },
-      "devmap_commit": "b049bf73d2b3d6818fc34306f3eac7b1e56cad97",
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
       "expected_edge_rows": 111,
       "forbid_any_tier_rows": 31,
       "forbid_rows": 33,
@@ -2363,53 +2448,6 @@
         }
       },
       "name": "Lappi-decision"
-    },
-    {
-      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 41 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 12 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
-      "corpus_commit": "f185418549016d613eb0a681389acf5e52263a92",
-      "date": "2026-10-15",
-      "dead_rows_exempt": 11871,
-      "dead_rows_total": 12231,
-      "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
-      "includes_commits": [
-        "d0552ae16cc969a98d2055bd90efba473306c278",
-        "12dbea1b41fa77041e60015241593e0af85a86ce",
-        "c741fb54d97577a1e035daf70d82138cbbd24897",
-        "f302675b4aec6cc0ffa870a0126c15585681835a",
-        "c06a3ca813aa7e6c81fdc084c4947df418192312",
-        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
-        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
-        "5a990463dd61464d9721dffc973acaae9f95c8e4"
-      ],
-      "languages": {
-        "rust": {
-          "ambiguous_global_edges": 0,
-          "dead_rows_by_tier": {
-            "0.4": 102
-          },
-          "high_confidence_edges": 55526,
-          "net_resolution_permille": 369,
-          "unattributed_rows": 100569,
-          "unresolved_rows_by_class": {
-            "builtin": 39772,
-            "external": 48932,
-            "local_binding": 8473,
-            "module_path": 5024,
-            "no_namesake": 69706,
-            "uninferred_receiver": 86493,
-            "unresolved": 5603
-          },
-          "use_edges": 55589,
-          "use_edges_by_resolution": {
-            "Dispatch": 63,
-            "ImportScoped": 15185,
-            "ReceiverType": 8533,
-            "SameFile": 29635,
-            "UniqueGlobal": 2173
-          }
-        }
-      },
-      "name": "GitPulse"
     },
     {
       "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
@@ -2606,6 +2644,55 @@
       },
       "name": "scholarlm",
       "parse_failed_files": 8
+    },
+    {
+      "analysis_status": "Ok",
+      "corpus_commit": "f185418549016d613eb0a681389acf5e52263a92",
+      "date": "2026-12-14",
+      "dead_rows_exempt": 10294,
+      "dead_rows_total": 10669,
+      "devmap_commit": "1d82b1cf63bbdeef76866bcbe1dace41d69eba58",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "rust": {
+          "ambiguous_global_edges": 0,
+          "dead_rows_by_tier": {
+            "0.4": 86
+          },
+          "high_confidence_edges": 60278,
+          "net_resolution_permille": 383,
+          "unattributed_rows": 91422,
+          "unresolved_rows_by_class": {
+            "builtin": 44318,
+            "external": 55279,
+            "local_binding": 5670,
+            "module_path": 3254,
+            "no_namesake": 63811,
+            "uninferred_receiver": 78846,
+            "unresolved": 5043,
+            "unresolved_member": 1863
+          },
+          "use_edges": 61876,
+          "use_edges_by_resolution": {
+            "Dispatch": 1598,
+            "ImportScoped": 18921,
+            "ReceiverType": 10605,
+            "SameFile": 30650,
+            "UniqueGlobal": 102
+          }
+        }
+      },
+      "name": "GitPulse",
+      "parse_failed_files": 0
     }
   ],
   "open_gates": [
@@ -2614,14 +2701,6 @@
     "ChronosFlow: swift: recall 0.892 is below the card target 0.900",
     "DevType: swift: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
     "DevType: swift: UniqueGlobal precision 0.914 is below 0.950",
-    "GitPulse: rust: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "GitPulse: rust: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: recall[free_self] card target 0.950 is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: recall[free_self] is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: recall[non_self] card target 0.750 is unmeasured (no labels), so it cannot pass",
-    "GitPulse: rust: recall[non_self] is unmeasured (no labels), so it cannot pass",
     "Lappi-decision: python: UniqueGlobal precision 0.042 is below 0.950",
     "Lappi-decision: python: confident edge precision 0.858 does not meet the absolute floor 0.950"
   ],
@@ -5653,6 +5732,57 @@
       },
       "list": "corpora",
       "superseded_on": "2026-11-29"
+    },
+    {
+      "entry": {
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 41 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 12 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "corpus_commit": "f185418549016d613eb0a681389acf5e52263a92",
+        "date": "2026-10-15",
+        "dead_rows_exempt": 11871,
+        "dead_rows_total": 12231,
+        "devmap_commit": "bcba2d60c0f7a4839ff0ca0a8f1d3a6643bf5add",
+        "includes_commits": [
+          "d0552ae16cc969a98d2055bd90efba473306c278",
+          "12dbea1b41fa77041e60015241593e0af85a86ce",
+          "c741fb54d97577a1e035daf70d82138cbbd24897",
+          "f302675b4aec6cc0ffa870a0126c15585681835a",
+          "c06a3ca813aa7e6c81fdc084c4947df418192312",
+          "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+          "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+          "5a990463dd61464d9721dffc973acaae9f95c8e4"
+        ],
+        "languages": {
+          "rust": {
+            "ambiguous_global_edges": 0,
+            "dead_rows_by_tier": {
+              "0.4": 102
+            },
+            "high_confidence_edges": 55526,
+            "net_resolution_permille": 369,
+            "unattributed_rows": 100569,
+            "unresolved_rows_by_class": {
+              "builtin": 39772,
+              "external": 48932,
+              "local_binding": 8473,
+              "module_path": 5024,
+              "no_namesake": 69706,
+              "uninferred_receiver": 86493,
+              "unresolved": 5603
+            },
+            "use_edges": 55589,
+            "use_edges_by_resolution": {
+              "Dispatch": 63,
+              "ImportScoped": 15185,
+              "ReceiverType": 8533,
+              "SameFile": 29635,
+              "UniqueGlobal": 2173
+            }
+          }
+        },
+        "name": "GitPulse"
+      },
+      "list": "measurements",
+      "superseded_on": "2026-12-14"
     }
   ]
 }

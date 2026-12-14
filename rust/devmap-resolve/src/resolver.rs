@@ -981,6 +981,15 @@ pub struct Resolver {
     /// (`T.describe` for `impl<T: Display> Describe for T`), as `(file,
     /// identity)`. See `Extraction::rust_blanket_impl_params`.
     rust_blanket_methods: TrackedMap<String, Vec<(String, String)>>,
+    /// Rust trait associated-type name → `Vec<(trait_file, bound_trait)>` from
+    /// `type WindowDispatcher: WindowDispatch<...>;`.
+    rust_assoc_type_bounds: TrackedMap<String, Vec<(String, String)>>,
+    /// `(EnumName, VariantName)` → `Vec<(enum_file, payload_type)>` for
+    /// single-field Rust tuple enum variants (`enum MenuItemKind { Check(CheckMenuItem) }`).
+    rust_enum_variant_payloads: TrackedMap<(String, String), Vec<(String, String)>>,
+    /// `(crate_root_file, alias_name)` → target path (e.g. `("tauri/src/lib.rs", "runtime") → "tauri_runtime"`)
+    /// from crate-root `use tauri_runtime as runtime;` or `pub use foo::bar;`.
+    rust_crate_root_aliases: TrackedMap<(String, String), String>,
     /// Slash-separated components in the deepest path this resolver indexed.
     ///
     /// The module ladders in [`Self::resolve_import_path`] walk a specifier
@@ -1247,6 +1256,9 @@ impl Resolver {
             uppercase_local_names: TrackedSet::new(TableId::UppercaseLocalNames),
             rust_deref_targets: TrackedMap::new(TableId::RustDerefTargets),
             rust_blanket_methods: TrackedMap::new(TableId::RustBlanketMethods),
+            rust_assoc_type_bounds: TrackedMap::new(TableId::RustAssocTypeBounds),
+            rust_enum_variant_payloads: TrackedMap::new(TableId::RustEnumVariantPayloads),
+            rust_crate_root_aliases: TrackedMap::new(TableId::RustCrateRootAliases),
             max_indexed_path_depth: TrackedValue::new(TableId::MaxIndexedPathDepth, 0),
             unique_basename: TrackedMap::new(TableId::UniqueBasename),
             cpp_index: cpp_using::CppIndex::default(),
@@ -1396,6 +1408,9 @@ impl Resolver {
         self.uppercase_local_names.write_fingerprints(&mut out);
         self.rust_deref_targets.write_fingerprints(&mut out);
         self.rust_blanket_methods.write_fingerprints(&mut out);
+        self.rust_assoc_type_bounds.write_fingerprints(&mut out);
+        self.rust_enum_variant_payloads.write_fingerprints(&mut out);
+        self.rust_crate_root_aliases.write_fingerprints(&mut out);
         self.max_indexed_path_depth
             .write_debug_fingerprint(&mut out);
         self.unique_basename.write_fingerprints(&mut out);

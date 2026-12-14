@@ -253,7 +253,7 @@ type CorpusRates = BTreeMap<String, Vec<(String, u64, u64)>>;
 /// what lets a language publish at 0.9, and a record that cannot be read must
 /// not read as one with nothing wrong. A `dead_fp_by_tier` with no `"0.9"` key
 /// reads as 0 rows.
-fn corpus_record() -> CorpusRates {
+fn corpus_record() -> (CorpusRates, BTreeMap<String, Vec<String>>) {
     let path = accuracy_root().join("record.json");
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
@@ -263,7 +263,48 @@ fn corpus_record() -> CorpusRates {
     });
     let record: serde_json::Value = serde_json::from_str(&raw)
         .unwrap_or_else(|e| panic!("{} is not JSON: {e}", path.display()));
-    corpus_rates(&record, &path.display().to_string())
+    let origin = path.display().to_string();
+    (
+        corpus_rates(&record, &origin),
+        open_gates_by_language(&record, &origin),
+    )
+}
+
+/// Open accuracy gates in `record.json`'s `open_gates` list, grouped by
+/// language. Entries are formatted `"<corpus>: <language>: <detail>"`.
+/// Absent `open_gates` means none; a non-array or non-string entry fails
+/// loudly so a malformed record never reads as clean.
+fn open_gates_by_language(
+    record: &serde_json::Value,
+    origin: &str,
+) -> BTreeMap<String, Vec<String>> {
+    let mut by_language: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(gates) = record.get("open_gates") else {
+        return by_language;
+    };
+    if gates.is_null() {
+        return by_language;
+    }
+    let list = gates
+        .as_array()
+        .unwrap_or_else(|| panic!("{origin}: `open_gates` is not an array: {gates}"));
+    for entry in list {
+        let text = entry
+            .as_str()
+            .unwrap_or_else(|| panic!("{origin}: non-string entry in `open_gates`: {entry}"));
+        let mut parts = text.splitn(3, ": ");
+        let _corpus = parts.next();
+        let Some(language) = parts.next() else {
+            panic!(
+                "{origin}: malformed `open_gates` entry (expected '<corpus>: <lang>: ...'): {text}"
+            );
+        };
+        by_language
+            .entry(language.to_string())
+            .or_default()
+            .push(text.to_string());
+    }
+    by_language
 }
 
 /// [`corpus_record`] over an already-parsed record; `origin` names it in a
@@ -554,24 +595,32 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
         ));
     }
 
-    let record = corpus_record();
+    let (record, open_gates) = corpus_record();
     for (language, score) in &scores {
         let listed = CONFIDENT_TIER_ELIGIBLE.contains(language);
         let corpora = record.get(*language).map(Vec::as_slice).unwrap_or_default();
         let (corpus_rows, corpus_clean) = corpus_proof(corpora);
+        let language_open_gates = open_gates
+            .get(*language)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         // Measured, not merely unrefuted: zero labelled rows is a check that
         // never ran, and passing it would list a language on its fixture alone.
-        let proven = score.proven() && corpus_rows > 0 && corpus_clean;
+        // An open gate in `record.json` also disqualifies the language until
+        // the gate is cleared.
+        let proven =
+            score.proven() && corpus_rows > 0 && corpus_clean && language_open_gates.is_empty();
         if listed && !proven {
             violations.push(format!(
                 "{language} is in CONFIDENT_TIER_ELIGIBLE but its record is not clean: \
                  {} confident fixture row(s), false positives {:?}, truly-dead markers \
                  outside the confident branch {:?}, {corpus_rows} labelled corpus row(s) \
-                 over {} corpora, every corpus within 5%: {corpus_clean}",
+                 over {} corpora, every corpus within 5%: {corpus_clean}, open gates: {:?}",
                 score.confident_rows,
                 score.false_positives,
                 score.missed_markers,
-                corpora.len()
+                corpora.len(),
+                language_open_gates
             ));
         }
         if !listed && proven {
@@ -587,6 +636,12 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
             violations.push(format!(
                 "{language} is in CONFIDENT_TIER_ELIGIBLE but no fixture under \
                  testdata/accuracy produces a confident row in it — nothing proves it"
+            ));
+        }
+        if let Some(gates) = open_gates.get(*language).filter(|g| !g.is_empty()) {
+            violations.push(format!(
+                "{language} is in CONFIDENT_TIER_ELIGIBLE but still has open gates in \
+                 record.json: {gates:?}"
             ));
         }
     }
@@ -899,4 +954,21 @@ fn attack_a_null_unverifiable_stamp_is_not_a_stamp() {
         "attack",
     );
     assert_eq!(corpus_proof(&rates["lang"]).0, 40);
+}
+
+#[test]
+fn open_gates_for_a_language_are_indexed_and_block_eligibility() {
+    let record = serde_json::json!({
+        "open_gates": [
+            "GitPulse: rust: recall[non_self] 0.634 is below the card target 0.750",
+            "DevType: swift: UniqueGlobal precision 0.914 is below 0.950"
+        ]
+    });
+    let gates = open_gates_by_language(&record, "test record");
+    assert_eq!(gates.get("rust").map(Vec::len), Some(1));
+    assert_eq!(gates.get("swift").map(Vec::len), Some(1));
+    assert!(!gates.contains_key("go"));
+
+    let clean = serde_json::json!({ "open_gates": [] });
+    assert!(open_gates_by_language(&clean, "test record").is_empty());
 }

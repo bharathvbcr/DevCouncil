@@ -12,7 +12,7 @@ use super::*;
 /// 64 characters holds every receiver that is genuinely a path of names, which
 /// is what this field is for. Past it the value is cut and **marked** cut, so a
 /// truncated string can never be read as a whole expression.
-pub(super) const MAX_RECEIVER_CHARS: usize = 64;
+pub(super) const MAX_RECEIVER_CHARS: usize = 256;
 
 /// A receiver expression reduced to something a reader can group by.
 ///
@@ -704,6 +704,13 @@ pub(super) fn rust_result_error_type(function: Node, source: &str) -> Option<Str
         .collect();
     match types.as_slice() {
         [_, error] => rust_type_name(*error, source, 0),
+        [_] if matches!(
+            head.as_str(),
+            "Result" | "crate::Result" | "super::Result" | "self::Result"
+        ) =>
+        {
+            Some("Error".to_string())
+        }
         _ => None,
     }
 }

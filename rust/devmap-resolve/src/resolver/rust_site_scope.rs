@@ -2064,6 +2064,32 @@ impl Resolver {
         self.rust_item_origin(file, scope_id, name, &Self::rust_type_kind)
     }
 
+    /// True when `name` in `(file, scope_id)` resolves to multiple `#[cfg]`-twin
+    /// type origins or abstains specifically because of `#[cfg]`-gated imports.
+    pub(super) fn rust_type_origin_is_cfg_ambiguous(
+        &self,
+        file: &str,
+        scope_id: usize,
+        name: &str,
+    ) -> bool {
+        let mut walk = OriginWalk::default();
+        self.rust_origin_walk(file, scope_id, name, &Self::rust_type_kind, 0, &mut walk);
+        if walk.shadows {
+            return false;
+        }
+        if walk.found.len() >= 2 {
+            return true;
+        }
+        matches!(
+            walk.abstain,
+            Some(
+                "rust_cfg_gated_import_beside_glob"
+                    | "rust_cfg_variant_import"
+                    | "rust_cfg_gated_import_beside_ungated"
+            )
+        )
+    }
+
     /// Resolve a Rust type spelling — bare (`Client`) or qualified
     /// (`crate_a::Client`, `mod_a::sub::Client`, `self::Client`) — to its
     /// declaring `(file, symbol)` home using `file`'s `use` and module scope.
@@ -2115,9 +2141,34 @@ impl Resolver {
             .module_scope_for_path_str(module_path)
             .unwrap_or(0);
         let site_pos = site_scope.scopes.get(scope_id).map_or(0, |s| s.start);
-        let home = self
+        let home = match self
             .rust_resolve_type_path_origin(file, site_pos, scope_id, type_path)
-            .one()?;
+            .one()
+        {
+            Some(home) => home,
+            None if !type_path.contains("::")
+                && !self.names_a_non_local_import(file, type_path) =>
+            {
+                if hits.iter().any(|(f, _)| f == file) {
+                    (file.to_string(), type_path.to_string())
+                } else {
+                    let same_crate_files: BTreeSet<&str> = hits
+                        .iter()
+                        .filter(|(f, _)| self.rust_module_graph.shares_crate_or_unowned(file, f))
+                        .map(|(f, _)| f.as_str())
+                        .collect();
+                    if same_crate_files.len() == 1 {
+                        (
+                            same_crate_files.into_iter().next().unwrap().to_string(),
+                            type_path.to_string(),
+                        )
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            None => return None,
+        };
         match self.rust_pick_method(&home, hits, method, file, scope_id) {
             RustPick::One(picked) => Some(picked),
             RustPick::None | RustPick::Abstain(_) => None,
@@ -2509,6 +2560,18 @@ impl Resolver {
             }
             RustOriginOutcome::Unknown => {
                 (!qualified && RUST_PRELUDE_TRAITS.contains(&name))
+                    || (!qualified
+                        && site_file == impl_file
+                        && self.rust_site_scope.get(site_file).is_some_and(|s| {
+                            let mut cur = Some(site_scope_id);
+                            while let Some(id) = cur {
+                                if id == impl_scope_id {
+                                    return true;
+                                }
+                                cur = s.scopes.get(id).and_then(|sc| sc.parent);
+                            }
+                            false
+                        }))
                     || (self.rust_binds_externally(site_file, site_scope_id, name, 0) && {
                         let impl_module_path = if qualified {
                             trait_path.rsplit_once("::").map(|(m, _)| m)
@@ -2656,8 +2719,11 @@ impl Resolver {
             }
             return false;
         }
-        self.rust_type_origin(impl_file, impl_scope_id, &record.owner)
-            == RustOriginOutcome::One(home.clone())
+        match self.rust_type_origin(impl_file, impl_scope_id, &record.owner) {
+            RustOriginOutcome::One(found) => found == *home,
+            RustOriginOutcome::Unknown => impl_file == home.0 && record.owner == home.1,
+            RustOriginOutcome::Abstain(_) => false,
+        }
     }
 
     /// Which method `Type::callee(..)` means among the `hits` of `type_methods`
@@ -2997,10 +3063,43 @@ impl Resolver {
             computed
         };
 
+        let mut macro_fallback = false;
         let home = match origin {
             RustOriginOutcome::One(home) => home,
             RustOriginOutcome::Abstain(reason) => return unresolved(reason),
-            RustOriginOutcome::Unknown => return None,
+            RustOriginOutcome::Unknown => {
+                // Macro-generated types (e.g. `gen_wrappers!`, `unstable_struct!`,
+                // `glib::wrapper!`) have no `struct_item` in `rust_site_scope`, yet
+                // their `impl` blocks are indexed in `type_methods`. When the name
+                // is not an external import, resolve to the same file or the unique
+                // declaring file in the same crate.
+                if !is_self && self.names_a_non_local_import(file, &lookup_name) {
+                    return None;
+                }
+                let hits = self.type_methods.get(&(
+                    LangFamily::Rust,
+                    lookup_name.clone(),
+                    call.callee_name.clone(),
+                ))?;
+                macro_fallback = true;
+                if hits.iter().any(|(f, _)| f == file) {
+                    (file.to_string(), lookup_name.clone())
+                } else {
+                    let same_crate_files: BTreeSet<&str> = hits
+                        .iter()
+                        .filter(|(f, _)| self.rust_module_graph.shares_crate_or_unowned(file, f))
+                        .map(|(f, _)| f.as_str())
+                        .collect();
+                    if same_crate_files.len() == 1 {
+                        (
+                            same_crate_files.into_iter().next().unwrap().to_string(),
+                            lookup_name.clone(),
+                        )
+                    } else {
+                        return None;
+                    }
+                }
+            }
         };
         let tail = home.1.rsplit("::").next().unwrap_or(&home.1);
         let ((_, k_ty, k_callee), hits) = self.type_methods.get_key_value(&(
@@ -3018,14 +3117,25 @@ impl Resolver {
         );
         match picked {
             RustPick::One((target_file, target_symbol)) => {
-                if let RustVisResult::Hidden { reason } = self.rust_home_and_member_visible_at(
-                    file,
-                    Site::of(call.span.start_byte),
-                    &home.0,
-                    &home.1,
-                    &target_file,
-                    &target_symbol,
-                ) {
+                let vis = if macro_fallback {
+                    self.rust_item_visible_at(
+                        LangFamily::Rust,
+                        file,
+                        Site::of(call.span.start_byte),
+                        &target_file,
+                        &target_symbol,
+                    )
+                } else {
+                    self.rust_home_and_member_visible_at(
+                        file,
+                        Site::of(call.span.start_byte),
+                        &home.0,
+                        &home.1,
+                        &target_file,
+                        &target_symbol,
+                    )
+                };
+                if let RustVisResult::Hidden { reason } = vis {
                     return unresolved(&reason);
                 }
                 Some(Resolution::ReceiverType {
@@ -3066,9 +3176,25 @@ impl Resolver {
         let scope = self.rust_site_scope.get(file)?;
         let site_scope_id = scope.scope_at(site_pos);
         let module_scope_id = scope.module_of(site_scope_id);
-        let home = self
-            .rust_type_origin(file, module_scope_id, enclosing)
-            .one()?;
+        let home = match self.rust_type_origin(file, module_scope_id, enclosing) {
+            RustOriginOutcome::One(home) => home,
+            RustOriginOutcome::Unknown => {
+                let same_crate_files: BTreeSet<&str> = hits
+                    .iter()
+                    .filter(|(f, _)| self.rust_module_graph.shares_crate_or_unowned(file, f))
+                    .map(|(f, _)| f.as_str())
+                    .collect();
+                if same_crate_files.len() == 1 {
+                    (
+                        same_crate_files.into_iter().next().unwrap().to_string(),
+                        enclosing.to_string(),
+                    )
+                } else {
+                    return None;
+                }
+            }
+            RustOriginOutcome::Abstain(_) => return None,
+        };
         match self.rust_pick_method(&home, hits, method, file, site_scope_id) {
             RustPick::One((target_file, target_symbol)) => {
                 if matches!(

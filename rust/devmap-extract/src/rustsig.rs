@@ -79,6 +79,82 @@ pub fn parse_header(signature: &str) -> Option<Header<'_>> {
     })
 }
 
+const RUST_DEREF_GUARDS: &[&str] = &[
+    "MutexGuard",
+    "RwLockReadGuard",
+    "RwLockWriteGuard",
+    "Ref",
+    "RefMut",
+    "MappedMutexGuard",
+    "MappedRwLockReadGuard",
+    "MappedRwLockWriteGuard",
+];
+
+const RUST_NON_NOMINAL_GENERICS: &[&str] = &[
+    "Result",
+    "Option",
+    "Vec",
+    "VecDeque",
+    "HashMap",
+    "BTreeMap",
+    "HashSet",
+    "BTreeSet",
+    "LinkedList",
+    "BinaryHeap",
+    "Mutex",
+    "RwLock",
+    "RefCell",
+    "Cell",
+    "OnceCell",
+    "OnceLock",
+    "Lazy",
+    "LazyLock",
+    "Weak",
+    "Pin",
+    "PhantomData",
+    "ManuallyDrop",
+    "MaybeUninit",
+    "Poll",
+    "ControlFlow",
+    "Cow",
+    "Iter",
+    "IterMut",
+    "IntoIter",
+    "Drain",
+    "Future",
+    "BoxFuture",
+];
+
+fn strip_rust_ref(mut ty: &str) -> &str {
+    loop {
+        ty = ty.trim();
+        let Some(rest) = ty.strip_prefix('&') else {
+            return ty;
+        };
+        let rest = rest.trim_start();
+        let rest = if rest.starts_with('\'') {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\''))
+                .unwrap_or(rest.len());
+            rest[end..].trim_start()
+        } else {
+            rest
+        };
+        ty = rest
+            .strip_prefix("mut ")
+            .map(str::trim_start)
+            .unwrap_or(rest);
+    }
+}
+
+fn first_type_arg(args: &str) -> &str {
+    split_top(args, ',')
+        .into_iter()
+        .map(str::trim)
+        .find(|arg| !arg.is_empty() && !arg.starts_with('\''))
+        .unwrap_or("")
+}
+
 /// The type `T::f(..)` gives a binding, when the header says it is `T`.
 ///
 /// `Self` and `type_name` (the bare name, any path before it ignored) are `T`.
@@ -93,14 +169,20 @@ pub fn returns_type(header: &Header<'_>, type_name: &str, unwrapped: bool) -> bo
     let mut ty = returns.trim();
     let mut peeled_wrapper = false;
     for _ in 0..8 {
+        ty = strip_rust_ref(ty);
         if names_type(ty, type_name) {
             return !peeled_wrapper || unwrapped;
         }
         let Some((outer, args)) = generic_parts(ty) else {
             return false;
         };
-        let first = split_top(args, ',').into_iter().next().unwrap_or("").trim();
-        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+        if names_type(outer, type_name) {
+            return !peeled_wrapper || unwrapped;
+        }
+        let first = first_type_arg(args);
+        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer)
+            || RUST_DEREF_GUARDS.contains(&outer)
+        {
             ty = first;
         } else if !peeled_wrapper && (outer == "Result" || outer == "Option") {
             peeled_wrapper = true;
@@ -114,26 +196,30 @@ pub fn returns_type(header: &Header<'_>, type_name: &str, unwrapped: bool) -> bo
 
 /// The type a call's value has, read off the written return type `returns`.
 ///
-/// `Arc`/`Rc`/`Box` are seen through, because a method call sees through them.
-/// A `Result` or `Option` is peeled to its first type argument only when the
-/// caller `unwrapped` it (`?`, `.unwrap()`, `.expect(..)`): a `Result<T>` has
-/// its own methods and is not a `T`. Any other generic (`Vec<T>`, a user
-/// generic) answers `None` — it names no type a method can be dispatched on
-/// here. The answer is the type text as written; whether it names one indexed
-/// type is the resolver's decision.
+/// `Arc`/`Rc`/`Box` and standard lock/cell guards are seen through, because a
+/// method call sees through them. A `Result` or `Option` is peeled to its first
+/// type argument only when the caller `unwrapped` it (`?`, `.unwrap()`,
+/// `.expect(..)`): a `Result<T>` has its own methods and is not a `T`. Standard
+/// container generics (`Vec<T>`, etc.) answer `None`, while nominal user
+/// generics (`Window<R>`, `AppManager<R>`) answer their outer type name.
 pub fn value_type(returns: &str, unwrapped: bool) -> Option<&str> {
     let mut ty = returns.trim();
     let mut peeled_wrapper = false;
     for _ in 0..8 {
+        ty = strip_rust_ref(ty);
         let Some((outer, args)) = generic_parts(ty) else {
             return (!ty.is_empty()).then_some(ty);
         };
-        let first = split_top(args, ',').into_iter().next().unwrap_or("").trim();
-        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+        let first = first_type_arg(args);
+        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer)
+            || RUST_DEREF_GUARDS.contains(&outer)
+        {
             ty = first;
         } else if !peeled_wrapper && unwrapped && (outer == "Result" || outer == "Option") {
             peeled_wrapper = true;
             ty = first;
+        } else if !RUST_NON_NOMINAL_GENERICS.contains(&outer) && is_ident(outer) {
+            return Some(outer);
         } else {
             return None;
         }
@@ -310,7 +396,8 @@ pub fn generic_param<'a>(header: &Header<'a>, name: &str) -> GenericParam<'a> {
     let named: Vec<&str> = bounds.into_iter().filter(|b| names_a_trait(b)).collect();
     match named.as_slice() {
         [one] => {
-            let bare = one.rsplit("::").next().unwrap_or(one);
+            let head = one.split('<').next().unwrap_or(one).trim();
+            let bare = head.rsplit("::").next().unwrap_or(head);
             if is_ident(bare) {
                 GenericParam::OneTrait(bare)
             } else {

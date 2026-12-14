@@ -32,8 +32,8 @@
   "javascript": {
     "forbid_any_tier_rows": 1,
     "known_failing": 0,
-    "positive_rows": 7,
-    "present": 7
+    "positive_rows": 10,
+    "present": 10
   },
   "kotlin": {
     "forbid_any_tier_rows": 5,
@@ -62,8 +62,8 @@
   "rust": {
     "forbid_any_tier_rows": 69,
     "known_failing": 3,
-    "positive_rows": 203,
-    "present": 202
+    "positive_rows": 210,
+    "present": 209
   },
   "swift": {
     "forbid_any_tier_rows": 10,

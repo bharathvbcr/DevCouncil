@@ -755,6 +755,47 @@ impl Resolver {
                     // its answer, and a bare-name rung overwriting it is the
                     // false edge rung 0 exists to prevent.
                     if let Some(recv) = call.receiver_expr.as_ref().filter(|_| resolution.is_none()) {
+                        // Rust `Default::default()` inside `impl T { fn ...() -> Self { Default::default() } }`
+                        // binds to the same-file `T.default` when the enclosing function returns `Self` or `T`.
+                        if family == LangFamily::Rust
+                            && (recv == "Default" || recv == "std::default::Default" || recv == "core::default::Default")
+                            && call.callee_name == "default"
+                        {
+                            if let Some(caller) = call.caller_symbol.as_deref() {
+                                if let Some(own_type) = self.self_type_at(&ext.file_path, family, caller) {
+                                    let returns_self = self
+                                        .rust_signatures
+                                        .get(&(ext.file_path.clone(), caller.to_string()))
+                                        .and_then(|sig| devmap_extract::rustsig::parse_header(sig))
+                                        .and_then(|hdr| hdr.returns)
+                                        .is_some_and(|ret| {
+                                            let r = ret.split('<').next().unwrap_or(ret).trim();
+                                            r == "Self" || r == own_type
+                                        });
+                                    if returns_self {
+                                        if let Some(hits) = self.type_methods.get(&(
+                                            LangFamily::Rust,
+                                            own_type.clone(),
+                                            "default".to_string(),
+                                        )) {
+                                            let same_file: Vec<&(String, String)> = hits
+                                                .iter()
+                                                .filter(|(f, _)| f == &ext.file_path)
+                                                .collect();
+                                            if let [(target_f, target_symbol)] = same_file.as_slice() {
+                                                resolution = Some(Arc::new(Resolution::ReceiverType {
+                                                    target_symbol: target_symbol.clone(),
+                                                    target_file: target_f.clone(),
+                                                    receiver_type: own_type,
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(recv) = call.receiver_expr.as_ref().filter(|_| resolution.is_none()) {
                         // Prefer the binding scoped to the calling symbol; fall back
                         // to the file-wide map only when it is unambiguous. Poisoned
                         // keys are absent from both maps, so a collision falls
@@ -853,6 +894,52 @@ impl Resolver {
                                     receiver_type: found.declaring_type,
                                 }));
                             }
+                            if family == LangFamily::Rust && resolution.is_none() {
+                                if let Some((target_file, declared)) = self
+                                    .import_bindings
+                                    .get(&ext.file_path)
+                                    .and_then(|bindings| bindings.get(&class_type))
+                                {
+                                    if declared != &class_type {
+                                        if let Some(hits) = self.type_methods.get(&(
+                                            family,
+                                            declared.clone(),
+                                            call.callee_name.clone(),
+                                        )) {
+                                            let in_target: Vec<&(String, String)> = hits
+                                                .iter()
+                                                .filter(|(f, _)| {
+                                                    f == target_file
+                                                        || self
+                                                            .rust_module_graph
+                                                            .shares_crate_or_unowned(target_file, f)
+                                                })
+                                                .collect();
+                                            let exact: Vec<&(String, String)> = in_target
+                                                .iter()
+                                                .copied()
+                                                .filter(|(f, _)| f == target_file)
+                                                .collect();
+                                            let chosen = if exact.len() == 1 {
+                                                Some(exact[0])
+                                            } else if in_target.len() == 1 {
+                                                Some(in_target[0])
+                                            } else {
+                                                None
+                                            };
+                                            if let Some((hit_file, hit_sym)) = chosen {
+                                                resolution =
+                                                    Some(Arc::new(Resolution::ReceiverType {
+                                                        target_symbol: hit_sym.clone(),
+                                                        target_file: hit_file.clone(),
+                                                        receiver_type: declared.clone(),
+                                                    }));
+                                                class_is_known = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if family == LangFamily::Php && resolution.is_none() {
                                 match self.resolve_php_method_on_type(
                                     ext,
@@ -907,7 +994,13 @@ impl Resolver {
                                 && own.is_none()
                                 && inherited.is_none()
                                 && !self.type_methods.contains_key(&key))
-                            .then(|| self.rust_blanket_method(&call.callee_name))
+                            .then(|| {
+                                self.rust_blanket_method(
+                                    &ext.file_path,
+                                    &class_type,
+                                    &call.callee_name,
+                                )
+                            })
                             .flatten();
                             // The type is known and declares nothing by that
                             // name: a miss about the member, not the receiver.
@@ -926,6 +1019,28 @@ impl Resolver {
                                     target_file: target_f.clone(),
                                     family,
                                 }));
+                            } else if family == LangFamily::Rust
+                                && own.is_none()
+                                && inherited.is_none()
+                                && !class_is_known
+                            {
+                                if let Some(targets) = self.type_methods.get(&key).and_then(|hits| {
+                                    self.rust_cfg_twin_receiver_methods(
+                                        ext,
+                                        call.caller_symbol.as_deref(),
+                                        recv,
+                                        site_binding,
+                                        &class_type,
+                                        call.span.start_byte,
+                                        hits,
+                                    )
+                                }) {
+                                    resolution = Some(Arc::new(Resolution::Dispatch {
+                                        candidates: targets.into(),
+                                        via_file: ext.file_path.clone(),
+                                        via_symbol: format!("{class_type}.{}", call.callee_name),
+                                    }));
+                                }
                             }
                             if let Some(((target_f, target_symbol), receiver_type)) = own
                                 .map(|(target, receiver_type)| (target.clone(), receiver_type))
@@ -958,14 +1073,14 @@ impl Resolver {
                                     | LangFamily::Php => (!(family
                                         == LangFamily::Swift
                                         && Self::swift_call_chain_split(recv).is_some()))
-                                    .then(|| self.protocol_dispatch(family, &ext.file_path, &class_type, &call.callee_name))
+                                    .then(|| self.protocol_dispatch(family, &ext.file_path, &receiver_type, &call.callee_name))
                                     .flatten()
                                     .map(|(direct, targets)| {
                                             self.dispatch_through_interface(
                                                 ext,
                                                 call,
                                                 &mut edges,
-                                                &class_type,
+                                                &receiver_type,
                                                 direct,
                                                 targets,
                                             )
@@ -1098,9 +1213,11 @@ impl Resolver {
                                 // No impl for the primitive itself: a blanket
                                 // impl (`impl<T: Display> Describe for T`) is
                                 // the one that can supply it.
-                                if let Some((target_f, target_symbol)) =
-                                    self.rust_blanket_method(&call.callee_name)
-                                {
+                                if let Some((target_f, target_symbol)) = self.rust_blanket_method(
+                                    &ext.file_path,
+                                    Self::rust_literal_types(recv).first().copied().unwrap_or(""),
+                                    &call.callee_name,
+                                ) {
                                     resolution = Some(Arc::new(Resolution::UniqueGlobal {
                                         target_symbol: target_symbol.clone(),
                                         target_file: target_f.clone(),
@@ -2123,6 +2240,21 @@ impl Resolver {
                     if resolution.is_none() && family == LangFamily::Rust {
                         if let Some(recv) = call.receiver_expr.as_deref() {
                             let site = Site::of(call.span.start_byte);
+                            let is_explicit_cargo_dep = devmap_extract::gomod::owning_rust_crate(
+                                &self.rust_manifest_crates,
+                                &ext.file_path,
+                            )
+                            .and_then(|m| self.rust_crate_dep_roots.get(&m.dir))
+                            .and_then(|deps| deps.get(recv))
+                            .is_some_and(Option::is_some);
+                            let bare_root_declined = if is_explicit_cargo_dep {
+                                matches!(
+                                    self.rust_origin_at(&ext.file_path, recv, site),
+                                    Some(super::rust_site_scope::RustOrigin::Own)
+                                )
+                            } else {
+                                self.rust_import_rung_declines(family, &ext.file_path, recv, site)
+                            };
                             let bare_root_is_free = Self::is_plain_ident(recv)
                                 && !self.root_is_a_value(
                                     &ext.file_path,
@@ -2130,12 +2262,7 @@ impl Resolver {
                                     recv,
                                     ext.local_binding_at(call.span.start_byte, recv),
                                 )
-                                && !self.rust_import_rung_declines(
-                                    family,
-                                    &ext.file_path,
-                                    recv,
-                                    site,
-                                )
+                                && !bare_root_declined
                                 && self
                                     .import_binding_for_site(
                                         family,
@@ -2735,37 +2862,64 @@ impl Resolver {
                         continue;
                     };
                     let key = (family, error_type.to_string(), conversion.callee_name.clone());
-                    let Some((target_f, target_sym)) = self
-                        .type_methods
-                        .get(&key)
-                        .and_then(|hits| self.type_method_target(&ext.file_path, error_type, hits, Site::of(conversion.span.start_byte)))
-                    else {
+                    let Some(hits) = self.type_methods.get(&key) else {
                         continue;
+                    };
+                    let targets: Vec<(String, String)> = if let Some((target_f, target_sym)) =
+                        self.type_method_target(
+                            &ext.file_path,
+                            error_type,
+                            hits,
+                            Site::of(conversion.span.start_byte),
+                        ) {
+                        vec![(target_f.to_string(), target_sym.to_string())]
+                    } else {
+                        let mut same_crate: Vec<(String, String)> = hits
+                            .iter()
+                            .filter(|hit| {
+                                self.rust_module_graph
+                                    .shares_crate_or_unowned(&ext.file_path, &hit.0)
+                                    && self.rust_member_hit_is_visible_from(
+                                        &ext.file_path,
+                                        hit,
+                                        error_type,
+                                    )
+                            })
+                            .cloned()
+                            .collect();
+                        same_crate.sort();
+                        same_crate.dedup();
+                        if same_crate.is_empty() || same_crate.len() > 16 {
+                            continue;
+                        }
+                        same_crate
                     };
                     let caller_sym = conversion
                         .caller_symbol
                         .clone()
                         .unwrap_or_else(|| ext.file_path.clone());
-                    let target_qualified = self.qualified_for(target_f, target_sym);
-                    if (ext.file_path.as_str(), caller_sym.as_str())
-                        == (target_f, target_qualified.as_str())
-                    {
-                        continue;
+                    for (target_f, target_sym) in &targets {
+                        let target_qualified = self.qualified_for(target_f, target_sym);
+                        if (ext.file_path.as_str(), caller_sym.as_str())
+                            == (target_f.as_str(), target_qualified.as_str())
+                        {
+                            continue;
+                        }
+                        let resolution = Arc::new(Resolution::Dispatch {
+                            candidates: targets.clone().into(),
+                            via_file: target_f.clone(),
+                            via_symbol: "core::convert::From.from".to_string(),
+                        });
+                        edges.push(ResolvedEdge::resolved(
+                            ext.file_path.clone(),
+                            target_f.clone(),
+                            caller_sym.clone(),
+                            target_qualified,
+                            EdgeKind::Calls,
+                            resolution,
+                            Some("via From.from (`?`)".to_string()),
+                        ));
                     }
-                    let resolution = Arc::new(Resolution::Dispatch {
-                        candidates: vec![(target_f.to_string(), target_sym.to_string())].into(),
-                        via_file: target_f.to_string(),
-                        via_symbol: "core::convert::From.from".to_string(),
-                    });
-                    edges.push(ResolvedEdge::resolved(
-                        ext.file_path.clone(),
-                        target_f.to_string(),
-                        caller_sym,
-                        target_qualified,
-                        EdgeKind::Calls,
-                        resolution,
-                        Some("via From.from (`?`)".to_string()),
-                    ));
                 }
 
                 // Java field/param/local declarations emit both a declaration-span

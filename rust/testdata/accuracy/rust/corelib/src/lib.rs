@@ -11,8 +11,11 @@ pub mod ops;
 pub mod ffi;
 pub mod deadprobe;
 pub mod probes2;
+pub mod probes3;
 pub mod guards;
 pub mod visibility; // C52 restricted visibility
+
+use probes3::AliasTargetP3 as PrivateAliasP3;
 
 // C18 re-export chains
 pub use shapes::circle::reexported_c18; // plain pub use

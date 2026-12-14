@@ -579,12 +579,20 @@ impl Resolver {
         if traits.any(|path| path != trait_file) {
             return None;
         }
-        let named_here = trait_file == call_file
-            || self
-                .import_bindings
-                .get(call_file)
-                .and_then(|bindings| bindings.get(name))
-                .is_some_and(|(file, _)| file == trait_file);
+        let import_binding = self
+            .import_bindings
+            .get(call_file)
+            .and_then(|bindings| bindings.get(name));
+        let named_here = if let Some((file, declared)) = import_binding {
+            file == trait_file || self.declaring_site(file, declared).0 == trait_file
+        } else {
+            trait_file == call_file
+                || (self.rust_crate_can_reach(call_file, trait_file)
+                    && self
+                        .rust_assoc_type_bounds
+                        .iter()
+                        .any(|(_, entries)| entries.iter().any(|(_, b)| b == name)))
+        };
         named_here.then(|| trait_file.to_string())
     }
 
@@ -624,21 +632,30 @@ impl Resolver {
         } else {
             Some(self.rust_trait_named_by(family, call_file, protocol)?)
         };
-        let mut declared = self
-            .type_methods
-            .get(&(family, protocol.to_string(), method.to_string()))?
-            .clone();
-        if let Some(trait_file) = &named_trait_file {
-            declared.retain(|(file, _)| file == trait_file);
-        }
-        declared.sort();
-        declared.dedup();
-        let [direct] = declared.as_slice() else {
+        let (effective_protocol, direct) = if let Some(hits) =
+            self.type_methods
+                .get(&(family, protocol.to_string(), method.to_string()))
+        {
+            let mut declared = hits.clone();
+            if let Some(trait_file) = &named_trait_file {
+                declared.retain(|(file, _)| file == trait_file);
+            }
+            declared.sort();
+            declared.dedup();
+            let [direct] = declared.as_slice() else {
+                return None;
+            };
+            (protocol.to_string(), direct.clone())
+        } else if family == LangFamily::Rust {
+            let (super_file, super_sym, super_protocol) =
+                self.inherited_method(family, protocol, method)?;
+            (super_protocol, (super_file, super_sym))
+        } else {
             return None;
         };
         let mut candidates: BTreeSet<(String, String)> = BTreeSet::new();
         let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut frontier = vec![protocol.to_string()];
+        let mut frontier = vec![effective_protocol.clone()];
         for _ in 0..Self::HERITAGE_WALK_MAX_DEPTH {
             let mut next = Vec::new();
             for name in frontier.drain(..) {
@@ -671,8 +688,11 @@ impl Resolver {
                                             devmap_extract::model::RustImplKind::TraitImpl {
                                                 trait_path,
                                             } => {
-                                                trait_path.rsplit("::").next().unwrap_or(trait_path)
-                                                    == protocol
+                                                let bare = trait_path
+                                                    .rsplit("::")
+                                                    .next()
+                                                    .unwrap_or(trait_path);
+                                                bare == effective_protocol || bare == protocol
                                             }
                                             _ => false,
                                         });
@@ -697,13 +717,13 @@ impl Resolver {
             }
             frontier = next;
         }
-        candidates.remove(direct);
+        candidates.remove(&direct);
         let from_test = devmap_extract::wiring::is_test_path(call_file);
         let targets: Vec<(String, String)> = candidates
             .into_iter()
             .filter(|(file, _)| from_test || !devmap_extract::wiring::is_test_path(file))
             .collect();
-        Some((direct.clone(), targets))
+        Some((direct, targets))
     }
 
     /// Ruby: the module method `method` of `module`, and the declarations of
@@ -868,7 +888,7 @@ impl Resolver {
         let scope = binding.and_then(|b| b.scope.as_deref()).or(scope);
         if ext.language == "rust" {
             let written_path =
-                Self::rust_receiver_written_type_path(ext, scope, receiver, binding, class_type)?;
+                Self::rust_receiver_written_type_path(ext, scope, receiver, binding, class_type);
             if !self.rust_interim_files.contains_key(&ext.file_path) {
                 if let Some(site_scope) = self
                     .rust_site_scope
@@ -879,14 +899,49 @@ impl Resolver {
                     if site_scope.is_in_gated_twin_module(site_scope_id) {
                         return None;
                     }
-                    let home = self
+                    let lookup_path = written_path.as_deref().unwrap_or(class_type);
+                    let home = match self
                         .rust_resolve_type_path_origin(
                             &ext.file_path,
                             site_pos,
                             site_scope_id,
-                            &written_path,
+                            lookup_path,
                         )
-                        .one()?;
+                        .one()
+                    {
+                        Some(home) => home,
+                        None if !lookup_path.contains("::") => {
+                            // Macro-generated types (e.g. `glib::wrapper!`,
+                            // `gen_wrappers!`, `unstable_struct!`) have no
+                            // `struct_item` in `rust_site_scope`, yet their
+                            // `impl` blocks are indexed in this file or crate.
+                            if (Self::receiver_is_self(receiver)
+                                || receiver == "Self"
+                                || receiver == class_type)
+                                && hits.iter().any(|(f, _)| f == &ext.file_path)
+                            {
+                                (ext.file_path.clone(), class_type.to_string())
+                            } else {
+                                let same_crate_files: BTreeSet<&str> = hits
+                                    .iter()
+                                    .filter(|(f, _)| {
+                                        self.rust_module_graph
+                                            .shares_crate_or_unowned(&ext.file_path, f)
+                                    })
+                                    .map(|(f, _)| f.as_str())
+                                    .collect();
+                                if same_crate_files.len() == 1 {
+                                    (
+                                        same_crate_files.into_iter().next().unwrap().to_string(),
+                                        class_type.to_string(),
+                                    )
+                                } else {
+                                    return None;
+                                }
+                            }
+                        }
+                        None => return None,
+                    };
                     return match self.rust_pick_method(
                         &home,
                         hits,
@@ -914,6 +969,7 @@ impl Resolver {
                     };
                 }
             }
+            let written_path = written_path?;
             if written_path != class_type {
                 return None;
             }
@@ -924,6 +980,183 @@ impl Resolver {
             return None;
         }
         self.go_own_package_method(ext, class_type, hits)
+    }
+
+    /// Rust: when a receiver type resolves to multiple `#[cfg(...)]`
+    /// platform-gated twin declarations in the same crate (e.g.
+    /// `platform_impl::Window`, `PlatformMenuItem`, `PathResolver`), collect
+    /// the visible method targets across those twins for `Resolution::Dispatch`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rust_cfg_twin_receiver_methods(
+        &self,
+        ext: &Extraction,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        class_type: &str,
+        site_pos: usize,
+        hits: &[(String, String)],
+    ) -> Option<Vec<(String, String)>> {
+        if ext.language != "rust" || self.rust_interim_files.contains_key(&ext.file_path) {
+            return None;
+        }
+        if self.rust_receiver_is_external(ext, scope, receiver, binding, class_type) {
+            return None;
+        }
+        let site_scope = self
+            .rust_site_scope
+            .get(&ext.file_path)
+            .filter(|s| s.is_known())?;
+        let site_scope_id = site_scope.scope_at(site_pos);
+        if site_scope.is_in_gated_twin_module(site_scope_id) {
+            return None;
+        }
+        let scope = binding.and_then(|b| b.scope.as_deref()).or(scope);
+        let written_path =
+            Self::rust_receiver_written_type_path(ext, scope, receiver, binding, class_type);
+        let lookup_path = written_path.as_deref().unwrap_or(class_type);
+
+        let visible_same_crate: Vec<&(String, String)> = hits
+            .iter()
+            .filter(|hit| {
+                self.rust_module_graph
+                    .shares_crate_or_unowned(&ext.file_path, &hit.0)
+                    && self.rust_member_hit_is_visible_from(&ext.file_path, hit, class_type)
+            })
+            .collect();
+        if visible_same_crate.is_empty() {
+            return None;
+        }
+
+        let filter_by_mod_targets =
+            |mod_targets: &[(String, Vec<String>)]| -> Vec<(String, String)> {
+                let mod_prefixes: Vec<(&str, Option<&str>)> = mod_targets
+                    .iter()
+                    .map(|(f, _)| {
+                        let dir = f
+                            .strip_suffix("/mod.rs")
+                            .or_else(|| f.strip_suffix("/lib.rs"));
+                        (f.as_str(), dir)
+                    })
+                    .collect();
+                let mut matched: Vec<(String, String)> = visible_same_crate
+                    .iter()
+                    .filter(|(f, _)| {
+                        mod_prefixes.iter().any(|(mf, dir)| {
+                            f.as_str() == *mf
+                                || dir.is_some_and(|d| {
+                                    f.starts_with(d) && f.as_bytes().get(d.len()) == Some(&b'/')
+                                })
+                        })
+                    })
+                    .copied()
+                    .cloned()
+                    .collect();
+                matched.sort();
+                matched.dedup();
+                matched
+            };
+
+        if let Some((mod_path, tail)) = lookup_path.rsplit_once("::") {
+            let mut mod_targets =
+                self.rust_module_targets_from(&ext.file_path, Site::of(site_pos), mod_path);
+            if mod_targets.is_empty() {
+                let first_seg = mod_path.split("::").next().unwrap_or(mod_path);
+                for imp in &ext.imports {
+                    let matches_mod = imp.alias.as_deref() == Some(first_seg)
+                        || imp.imported_names.iter().any(|n| n == first_seg)
+                        || imp
+                            .module_specifier
+                            .rsplit("::")
+                            .next()
+                            .is_some_and(|last| last == first_seg);
+                    if !matches_mod {
+                        continue;
+                    }
+                    let full_mod = if let Some(rest) = mod_path.strip_prefix(first_seg) {
+                        if imp.module_specifier.ends_with(&format!("::{first_seg}"))
+                            || imp.module_specifier == first_seg
+                        {
+                            format!("{}{}", imp.module_specifier, rest)
+                        } else {
+                            format!("{}::{}{}", imp.module_specifier, first_seg, rest)
+                        }
+                    } else {
+                        imp.module_specifier.clone()
+                    };
+                    mod_targets.extend(self.rust_module_targets_from(
+                        &ext.file_path,
+                        Site::of(site_pos),
+                        &full_mod,
+                    ));
+                }
+            }
+            mod_targets.sort();
+            mod_targets.dedup();
+            if mod_targets.is_empty() {
+                return None;
+            }
+            let matched = filter_by_mod_targets(&mod_targets);
+            if matched.is_empty() || matched.len() > 8 {
+                return None;
+            }
+            if mod_targets.len() == 1 {
+                let distinct_files: BTreeSet<&str> =
+                    matched.iter().map(|(f, _)| f.as_str()).collect();
+                if distinct_files.len() < 2 {
+                    let (target_mod_file, inline_chain) = &mod_targets[0];
+                    let target_scope_id = self
+                        .rust_site_scope
+                        .get(target_mod_file)
+                        .and_then(|s| s.module_scope_for_chain(inline_chain))?;
+                    if !self.rust_type_origin_is_cfg_ambiguous(
+                        target_mod_file,
+                        target_scope_id,
+                        tail,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+            return Some(matched);
+        }
+
+        if self.rust_type_origin_is_cfg_ambiguous(&ext.file_path, site_scope_id, lookup_path) {
+            let mut matched: Vec<(String, String)> =
+                visible_same_crate.into_iter().cloned().collect();
+            matched.sort();
+            matched.dedup();
+            let distinct_files: BTreeSet<&str> = matched.iter().map(|(f, _)| f.as_str()).collect();
+            return (distinct_files.len() >= 2 && matched.len() <= 8).then_some(matched);
+        }
+
+        // Bare type imported from a crate module whose subtree holds multiple
+        // `#[cfg]` platform twins (e.g. `use crate::platform_impl::PlatformMenuItem`
+        // where `platform_impl/mod.rs` does `pub use platform::*;`).
+        for imp in &ext.imports {
+            let names_type = imp.imported_names.iter().any(|n| n == lookup_path)
+                || imp.alias.as_deref() == Some(lookup_path);
+            if !names_type {
+                continue;
+            }
+            let mod_path = imp
+                .module_specifier
+                .strip_suffix(&format!("::{lookup_path}"))
+                .unwrap_or(&imp.module_specifier);
+            let mut mod_targets =
+                self.rust_module_targets_from(&ext.file_path, Site::of(site_pos), mod_path);
+            mod_targets.sort();
+            mod_targets.dedup();
+            if mod_targets.is_empty() {
+                continue;
+            }
+            let matched = filter_by_mod_targets(&mod_targets);
+            let distinct_files: BTreeSet<&str> = matched.iter().map(|(f, _)| f.as_str()).collect();
+            if distinct_files.len() >= 2 && matched.len() <= 8 {
+                return Some(matched);
+            }
+        }
+        None
     }
 
     fn rust_qualified_root_for_type<'a>(raw: &'a str, class_type: &str) -> Option<&'a str> {
@@ -1088,10 +1321,24 @@ impl Resolver {
         // 1. Inspect the extractor's references for this binding first:
         //    `binding.declared_type` records `&other::Repo` as bare `Repo`,
         //    whereas `ext.references` carries the exact qualifier tokens
-        //    preceding `Repo`.
+        //    preceding `Repo`. For `self.<field>` inside `file::Owner.method`,
+        //    the field's type references live on `file::Owner` with
+        //    `assigned_to = Some("<field>")`.
+        let field_owner: Option<(&str, String)> = receiver
+            .strip_prefix("self.")
+            .filter(|field| !field.is_empty() && !field.contains('.'))
+            .and_then(|field| {
+                let method_scope = scope?;
+                let (owner, _) = method_scope.rsplit_once('.')?;
+                owner.contains("::").then(|| (field, owner.to_string()))
+            });
+        let (ref_assigned, ref_scope): (&str, Option<&str>) = match &field_owner {
+            Some((field, owner)) => (*field, Some(owner.as_str())),
+            None => (receiver, scope),
+        };
         for reference in ext.references.iter().filter(|reference| {
-            reference.assigned_to.as_deref() == Some(receiver)
-                && reference.enclosing_symbol.as_deref() == scope
+            reference.assigned_to.as_deref() == Some(ref_assigned)
+                && reference.enclosing_symbol.as_deref() == ref_scope
         }) {
             match reference.kind {
                 ReferenceKind::TypeQualifier => {
@@ -1100,8 +1347,8 @@ impl Resolver {
                 ReferenceKind::Type if reference.name == class_type => {
                     if let Some(qual) = ext.references.iter().find(|other| {
                         other.kind == ReferenceKind::TypeQualifier
-                            && other.assigned_to.as_deref() == Some(receiver)
-                            && other.enclosing_symbol.as_deref() == scope
+                            && other.assigned_to.as_deref() == Some(ref_assigned)
+                            && other.enclosing_symbol.as_deref() == ref_scope
                             && other.span.start_byte == reference.span.start_byte
                             && other.span.end_byte == reference.span.end_byte
                     }) {
@@ -1112,8 +1359,8 @@ impl Resolver {
                         let mut segments: Vec<&str> = vec![reference.name.as_str()];
                         let mut cursor_start = reference.span.start_byte;
                         while let Some(qual) = ext.references.iter().find(|other| {
-                            other.assigned_to.as_deref() == Some(receiver)
-                                && other.enclosing_symbol.as_deref() == scope
+                            other.assigned_to.as_deref() == Some(ref_assigned)
+                                && other.enclosing_symbol.as_deref() == ref_scope
                                 && other.span.end_byte + 2 == cursor_start
                         }) {
                             segments.push(qual.name.as_str());

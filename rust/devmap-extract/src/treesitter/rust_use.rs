@@ -493,6 +493,40 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             }
             "trait_item" => {
                 rust_collect_block_methods(node, source, &mut method_impls);
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut body_cursor = body.walk();
+                    for item in body.named_children(&mut body_cursor) {
+                        if item.kind() != "associated_type" {
+                            continue;
+                        }
+                        let Some(assoc_name) = get_child_text(item, "name", source) else {
+                            continue;
+                        };
+                        let Some(bounds_node) = item.child_by_field_name("bounds").or_else(|| {
+                            let mut c = item.walk();
+                            let found = item
+                                .named_children(&mut c)
+                                .find(|ch| ch.kind() == "trait_bounds");
+                            found
+                        }) else {
+                            continue;
+                        };
+                        let raw = get_node_text(bounds_node, source);
+                        let trimmed = raw.trim().trim_start_matches(':').trim();
+                        if let Some(bound) = crate::rustsig::single_trait_bound(trimmed) {
+                            let head = bound.split('<').next().unwrap_or(bound).trim();
+                            let bare = head.rsplit("::").next().unwrap_or(head).trim();
+                            if !bare.is_empty()
+                                && bare != assoc_name
+                                && bare
+                                    .chars()
+                                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                            {
+                                derefs.insert((assoc_name, bare.to_string()));
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1405,6 +1439,26 @@ pub(super) fn param_type_bindings(
                         None,
                     ));
                 }
+                if let (Some(name), Some(inner)) = (
+                    name.as_deref().filter(|name| is_rust_binding_ident(name)),
+                    ty_node.and_then(|ty| rust_inner_target(ty, source)),
+                ) {
+                    out.push((
+                        format!("{name}{}", crate::model::RUST_INNER_SLOT),
+                        inner,
+                        None,
+                    ));
+                }
+                if let (Some(name), Some(elem)) = (
+                    name.as_deref().filter(|name| is_rust_binding_ident(name)),
+                    ty_node.and_then(|ty| rust_elem_target(ty, source)),
+                ) {
+                    out.push((
+                        format!("{name}{}", crate::model::RUST_ELEM_SLOT),
+                        elem,
+                        None,
+                    ));
+                }
                 name.zip(ty).map(|(name, ty)| (name, ty, qualifier))
             }
             ("go", "parameter_declaration") => {
@@ -1520,6 +1574,104 @@ pub(crate) fn rust_weak_target(node: Node, source: &str) -> Option<String> {
                     return None;
                 }
                 ty = *only;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The wrapped nominal type `T` inside `RefCell<T>`, `Cell<T>`, `Mutex<T>`,
+/// `RwLock<T>`, `Option<T>`, `OnceCell<T>`, `OnceLock<T>`, `Lazy<T>`,
+/// `LazyLock<T>` (or `Result<T, E>`), peeling `&` / `*` / `Arc` / `Rc` / `Box`.
+pub(crate) fn rust_inner_target(node: Node, source: &str) -> Option<String> {
+    const INNER_WRAPPERS: &[&str] = &[
+        "RefCell", "Cell", "Mutex", "RwLock", "Option", "OnceCell", "OnceLock", "Lazy", "LazyLock",
+    ];
+    let mut ty = node;
+    for _ in 0..16 {
+        match ty.kind() {
+            "reference_type" | "pointer_type" => ty = ty.child_by_field_name("type")?,
+            "generic_type" => {
+                let head = get_node_text(ty.child_by_field_name("type")?, source);
+                let bare = head.rsplit("::").next().unwrap_or(&head).trim().to_string();
+                let args = ty.child_by_field_name("type_arguments")?;
+                let mut cursor = args.walk();
+                let types: Vec<Node> = args
+                    .named_children(&mut cursor)
+                    .filter(|arg| arg.kind() != "lifetime")
+                    .collect();
+                if bare == "Result" {
+                    let first = *types.first()?;
+                    return rust_type_name(first, source, 0);
+                }
+                let [only] = types.as_slice() else {
+                    return None;
+                };
+                if INNER_WRAPPERS.contains(&bare.as_str()) {
+                    return rust_type_name(*only, source, 0);
+                }
+                if crate::deref::RUST_DEREF_TRANSPARENT.contains(&bare.as_str()) {
+                    ty = *only;
+                    continue;
+                }
+                // User-defined single-parameter interior-mutability / cell wrappers
+                // (e.g. `StateCell<T>`, `AtomicRefCell<T>`): `RUST_INNER_SLOT` is
+                // only consulted on wrapper-method chains (`.borrow()`, `.lock()`,
+                // `.unwrap()`, etc.), so recording the single inner type here is
+                // safe and general.
+                return rust_type_name(*only, source, 0);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The element or map-value nominal type inside `Vec<T>`, `VecDeque<T>`,
+/// `HashSet<T>`, `BTreeSet<T>`, `[T]`, `[T; N]`, `HashMap<K, V>`,
+/// `BTreeMap<K, V>`, or `IndexMap<K, V>`, peeling `&` / `*` / `Arc` / `Rc` /
+/// `Box` / `RefCell` / `Cell` / `Mutex` / `RwLock` / `Option`.
+pub(crate) fn rust_elem_target(node: Node, source: &str) -> Option<String> {
+    const PEEL_WRAPPERS: &[&str] = &[
+        "RefCell", "Cell", "Mutex", "RwLock", "Option", "OnceCell", "OnceLock", "Lazy", "LazyLock",
+        "Arc", "Rc", "Box", "Pin", "Cow",
+    ];
+    let mut ty = node;
+    for _ in 0..16 {
+        match ty.kind() {
+            "reference_type" | "pointer_type" => ty = ty.child_by_field_name("type")?,
+            "array_type" => {
+                let elem = ty.child_by_field_name("element")?;
+                return rust_type_name(elem, source, 0);
+            }
+            "generic_type" => {
+                let head = get_node_text(ty.child_by_field_name("type")?, source);
+                let bare = head.rsplit("::").next().unwrap_or(&head).trim().to_string();
+                let args = ty.child_by_field_name("type_arguments")?;
+                let mut cursor = args.walk();
+                let types: Vec<Node> = args
+                    .named_children(&mut cursor)
+                    .filter(|arg| arg.kind() != "lifetime")
+                    .collect();
+                if matches!(bare.as_str(), "HashMap" | "BTreeMap" | "IndexMap") {
+                    let val = *types.get(1)?;
+                    return rust_type_name(val, source, 0);
+                }
+                if matches!(
+                    bare.as_str(),
+                    "Vec" | "VecDeque" | "HashSet" | "BTreeSet" | "LinkedList" | "BinaryHeap"
+                ) {
+                    let elem = *types.first()?;
+                    return rust_type_name(elem, source, 0);
+                }
+                if PEEL_WRAPPERS.contains(&bare.as_str()) {
+                    if let Some(&first) = types.first() {
+                        ty = first;
+                        continue;
+                    }
+                }
+                return None;
             }
             _ => return None,
         }

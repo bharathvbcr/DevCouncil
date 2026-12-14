@@ -350,6 +350,9 @@ pub(super) enum TableId {
     PhpFqnTypes = 141,
     PhpFqnFunctions = 142,
     PhpTypeMembers = 143,
+    RustAssocTypeBounds = 144,
+    RustEnumVariantPayloads = 145,
+    RustCrateRootAliases = 146,
 }
 
 #[inline]

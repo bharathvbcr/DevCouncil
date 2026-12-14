@@ -250,6 +250,34 @@ impl Resolver {
                 }
                 parts.pop();
             }
+            if let Some(first) = crate_tail.split("::").next() {
+                let rest = crate_tail
+                    .strip_prefix(first)
+                    .and_then(|s| s.strip_prefix("::"));
+                for root in self.rust_module_graph.crate_src_dirs_of(current_file) {
+                    for root_file in [
+                        Self::rel_join(&root, "lib.rs"),
+                        Self::rel_join(&root, "main.rs"),
+                    ] {
+                        if let Some(target) = self
+                            .rust_crate_root_aliases
+                            .get(&(root_file, first.to_string()))
+                        {
+                            if !target.starts_with("crate::") && target != "crate" {
+                                let rewritten = match rest {
+                                    Some(tail) if !tail.is_empty() => format!("{target}::{tail}"),
+                                    _ => target.clone(),
+                                };
+                                if let Some(resolved) =
+                                    self.resolve_import_path(current_file, lang, &rewritten)
+                                {
+                                    return Some(resolved);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let rust_uniform_path = lang == "rust"

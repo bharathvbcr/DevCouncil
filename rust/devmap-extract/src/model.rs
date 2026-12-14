@@ -1327,17 +1327,42 @@ pub const RUST_HELD_BY: &str = ".<held_by>";
 /// [`RUST_WEAK_UPGRADE`] is the call's own spelling in an initializer shape.
 pub const RUST_UPGRADE_SLOT: &str = ".<upgrade>";
 
+/// The key a `RefCell<T>`, `Mutex<T>`, `RwLock<T>`, `Cell<T>`, or `Option<T>`
+/// field or parameter files the wrapped `T` under, beside its own name:
+/// `platform.<inner>`. Read when a call chain borrows, locks, or unwraps it.
+pub const RUST_INNER_SLOT: &str = ".<inner>";
+
+/// The key a Rust trait `associated_type` files its primary trait bound under:
+/// `WindowDispatcher.<assoc_bound>` → `WindowDispatch`.
+pub const RUST_ASSOC_BOUND_SLOT: &str = ".<assoc_bound>";
+
+/// The key a single-field Rust tuple enum variant files its payload type under:
+/// `Check.<variant>` → `CheckMenuItem`. Also used as the suffix of binder hints
+/// for `Enum::Variant(x)` pattern bindings.
+pub const RUST_ENUM_VARIANT_SLOT: &str = ".<variant>";
+
+/// The key a Rust collection field/parameter (`Vec<T>`, `HashMap<K, V>`,
+/// `BTreeMap<K, V>`, `HashSet<T>`, `[T]`, even through `Rc`/`Arc`/`RefCell`/
+/// `Mutex`/`RwLock`/`Option`) files its element/value type under:
+/// `0.<elem>` → `WindowWrapper`, `webviews.<elem>` → `Webview`.
+pub const RUST_ELEM_SLOT: &str = ".<elem>";
+
 /// Whether a reference is one of the receiver-typing slots a field files
-/// beside its own type (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`) rather than a
-/// use of a type. Such a reference is a fact the resolver indexes for typing
-/// receivers: the field's own reference is the use, and a reader counting
-/// uses must skip the slot.
+/// beside its own type (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `RUST_INNER_SLOT`,
+/// `RUST_ASSOC_BOUND_SLOT`, `RUST_ENUM_VARIANT_SLOT`, `RUST_ELEM_SLOT`) rather
+/// than a use of a type. Such a reference is a fact the resolver indexes for
+/// typing receivers: the field's own reference is the use, and a reader
+/// counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
     reference.kind == ReferenceKind::Type
-        && reference
-            .assigned_to
-            .as_deref()
-            .is_some_and(|slot| slot.ends_with(RUST_HELD_BY) || slot.ends_with(RUST_UPGRADE_SLOT))
+        && reference.assigned_to.as_deref().is_some_and(|slot| {
+            slot.ends_with(RUST_HELD_BY)
+                || slot.ends_with(RUST_UPGRADE_SLOT)
+                || slot.ends_with(RUST_INNER_SLOT)
+                || slot.ends_with(RUST_ASSOC_BOUND_SLOT)
+                || slot.ends_with(RUST_ENUM_VARIANT_SLOT)
+                || slot.ends_with(RUST_ELEM_SLOT)
+        })
 }
 
 /// The binder hint for a Rust local bound to a clone of a plain path:
