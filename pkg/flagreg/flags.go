@@ -145,18 +145,80 @@ func WithEnvLookup(fn func(string) (string, bool)) Option {
 	}
 }
 
+// WithEnvList injects an environment enumerator (matching os.Environ) used by
+// LoadEnv when validating environment variables without mutating the process.
+func WithEnvList(fn func() []string) Option {
+	return func(r *Registry) {
+		if fn != nil {
+			r.envList = fn
+		}
+	}
+}
+
+// WithLegacyEnvPrefix configures a legacy environment variable prefix rejected
+// by ValidateEnv and LoadEnv, mapping each hit to its replacement under the
+// current prefix.
+func WithLegacyEnvPrefix(prefix string) Option {
+	return func(r *Registry) {
+		r.legacyEnvPrefix = prefix
+	}
+}
+
+// WithStrictEnv enables fail-closed validation of unknown environment variables
+// carrying the registry's configured prefix during ValidateEnv and LoadEnv.
+func WithStrictEnv() Option {
+	return func(r *Registry) {
+		r.strictEnv = true
+	}
+}
+
+// WithEnvValidator registers a custom environment check (for example, rejecting
+// retired variables) that runs during ValidateEnv and LoadEnv after legacy
+// prefix checks and before unknown-variable checks.
+func WithEnvValidator(fn func(environ []string) error) Option {
+	return func(r *Registry) {
+		r.envValidator = fn
+	}
+}
+
+// WithAllowedEnv registers a predicate naming non-flag environment variables
+// under the configured prefix that ValidateEnv should accept instead of
+// rejecting as unknown.
+func WithAllowedEnv(fn func(name string) bool) Option {
+	return func(r *Registry) {
+		r.allowedEnv = fn
+	}
+}
+
+// WithDeferredNamespaces registers config-key prefixes whose environment
+// variables are accepted while the registry defines no flag in that namespace.
+// Once the registry defines at least one flag with a given prefix, the
+// namespace closes and only defined flag variables in it are accepted.
+func WithDeferredNamespaces(prefixes ...string) Option {
+	return func(r *Registry) {
+		r.deferredNamespaces = append([]string(nil), prefixes...)
+	}
+}
+
 // Registry holds definitions and layered values.
 type Registry struct {
-	mu        sync.RWMutex
-	defs      map[string]Def
-	order     []string
-	config    map[string]string
-	env       map[string]string
-	overrides map[string]string
-	sealed    bool
-	envPrefix string
+	mu                 sync.RWMutex
+	defs               map[string]Def
+	order              []string
+	config             map[string]string
+	env                map[string]string
+	overrides          map[string]string
+	sealed             bool
+	envPrefix          string
+	legacyEnvPrefix    string
+	strictEnv          bool
+	envValidator       func([]string) error
+	allowedEnv         func(string) bool
+	deferredNamespaces []string
 	// envLookup is injected so tests do not mutate the process environment.
 	envLookup func(string) (string, bool)
+	// envList enumerates environment entries for stale/retired/unknown checks.
+	envList func() []string
 }
 
 // New returns an empty registry reading environment variables from the process.
@@ -167,6 +229,7 @@ func New(opts ...Option) *Registry {
 		env:       map[string]string{},
 		overrides: map[string]string{},
 		envLookup: os.LookupEnv,
+		envList:   os.Environ,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -391,11 +454,105 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 	return nil
 }
 
-// LoadEnv reads the environment for every defined flag. An environment
-// variable that fails validation is an error, not a silently ignored value.
+// ValidateEnv rejects legacy-prefixed variables, variables refused by an
+// injected envValidator, and (when strict env validation is enabled) unknown
+// variables carrying this registry's configured prefix.
+//
+// The checks run in that order and the first to find a violation is reported,
+// so an allowed runtime variable can never excuse a legacy or validator-refused
+// variable.
+func (r *Registry) ValidateEnv(environ []string) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.validateEnvLocked(environ)
+}
+
+func (r *Registry) validateEnvLocked(environ []string) error {
+	if r.legacyEnvPrefix != "" {
+		if stale := StaleEnvWithPrefix(environ, r.legacyEnvPrefix, r.envPrefix); len(stale) > 0 {
+			parts := make([]string, 0, len(stale))
+			for _, s := range stale {
+				parts = append(parts, fmt.Sprintf("%s (use %s)", s.Old, s.New))
+			}
+			return fmt.Errorf("flags: legacy %s environment variable(s) are no longer read: %s", r.legacyEnvPrefix, strings.Join(parts, ", "))
+		}
+	}
+	if r.envValidator != nil {
+		if err := r.envValidator(environ); err != nil {
+			return err
+		}
+	}
+	if !r.strictEnv || r.envPrefix == "" {
+		return nil
+	}
+	known := make(map[string]struct{}, len(r.defs))
+	for key := range r.defs {
+		known[EnvKeyWithPrefix(r.envPrefix, key)] = struct{}{}
+	}
+	var unknown []string
+	seenUnknown := map[string]struct{}{}
+	for _, kv := range environ {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(key, r.envPrefix) {
+			continue
+		}
+		if _, ok := known[key]; ok {
+			continue
+		}
+		if (r.allowedEnv != nil && r.allowedEnv(key)) || r.inOpenDeferredNamespaceLocked(key) {
+			continue
+		}
+		if _, dup := seenUnknown[key]; dup {
+			continue
+		}
+		seenUnknown[key] = struct{}{}
+		unknown = append(unknown, key)
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return fmt.Errorf("flags: unknown %s environment variable(s): %s", r.envPrefix, strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+// inOpenDeferredNamespaceLocked reports whether name is a variable under a
+// deferred flag namespace in which this registry defines no flag yet. The
+// caller holds r.mu.
+func (r *Registry) inOpenDeferredNamespaceLocked(name string) bool {
+	for _, ns := range r.deferredNamespaces {
+		prefix := EnvKeyWithPrefix(r.envPrefix, ns)
+		if !strings.HasPrefix(name, prefix) || len(name) == len(prefix) {
+			continue
+		}
+		open := true
+		for key := range r.defs {
+			if strings.HasPrefix(key, ns) {
+				open = false
+				break
+			}
+		}
+		if open {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadEnv reads the environment for every defined flag. When legacy prefix,
+// custom validator, or strict environment validation is configured, ValidateEnv
+// runs first so invalid or unknown variables are never silently ignored.
 func (r *Registry) LoadEnv() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.legacyEnvPrefix != "" || r.envValidator != nil || r.strictEnv {
+		listFn := r.envList
+		if listFn == nil {
+			listFn = os.Environ
+		}
+		if err := r.validateEnvLocked(listFn()); err != nil {
+			return err
+		}
+	}
 	for key, d := range r.defs {
 		envName := EnvKeyWithPrefix(r.envPrefix, key)
 		raw, ok := r.envLookup(envName)
@@ -694,6 +851,9 @@ func validate(d Def, raw string) error {
 			return fmt.Errorf("expected a duration of at least %s, got %q", d.MinDuration, raw)
 		}
 	case KindEnum:
+		if raw == "" && d.Default == "" {
+			return nil
+		}
 		for _, v := range d.Values {
 			if v == raw {
 				return nil

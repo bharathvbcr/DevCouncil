@@ -13,6 +13,10 @@ import (
 // when loading gate, policy, and grants settings.
 const EnvPrefix = "MANVI_"
 
+// LegacyEnvPrefix is the retired environment variable prefix that is refused
+// on startup so operators are told to migrate to EnvPrefix.
+const LegacyEnvPrefix = "DEVHARNESS_"
+
 // EnvKey returns the environment variable name for key under EnvPrefix.
 func EnvKey(key string) string {
 	return flagreg.EnvKeyWithPrefix(EnvPrefix, key)
@@ -180,10 +184,17 @@ func DefineGateFlags(r *flagreg.Registry) error {
 
 // NewGateRegistry returns a registry with DevCouncil's 12 gate, policy, and
 // grants flags defined, the repository config file loaded (if configPath is
-// non-empty), and the environment layer loaded using EnvPrefix.
+// non-empty), and the environment layer loaded using EnvPrefix with fail-closed
+// validation against legacy and unknown environment variables.
 func NewGateRegistry(configPath string, opts ...flagreg.Option) (*flagreg.Registry, error) {
-	allOpts := make([]flagreg.Option, 0, len(opts)+1)
-	allOpts = append(allOpts, flagreg.WithEnvPrefix(EnvPrefix))
+	allOpts := make([]flagreg.Option, 0, len(opts)+5)
+	allOpts = append(allOpts,
+		flagreg.WithEnvPrefix(EnvPrefix),
+		flagreg.WithLegacyEnvPrefix(LegacyEnvPrefix),
+		flagreg.WithStrictEnv(),
+		flagreg.WithAllowedEnv(IsRuntimeEnv),
+		flagreg.WithDeferredNamespaces(deferredFlagNamespaces...),
+	)
 	allOpts = append(allOpts, opts...)
 	r := flagreg.New(allOpts...)
 	if err := DefineGateFlags(r); err != nil {

@@ -1,6 +1,7 @@
 package flagreg
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -297,5 +298,121 @@ func TestBoundsAndDurationFloorRefused(t *testing.T) {
 	}
 	if err := r.LoadConfig(map[string]string{"gate.max_ttl": "0s"}); err == nil {
 		t.Fatal("duration below MinDuration must be refused")
+	}
+}
+
+func TestOptionalEmptyDefaultEnum(t *testing.T) {
+	r := New()
+	err := r.Define(Def{
+		Key:     "service.surface",
+		Kind:    KindEnum,
+		Default: "",
+		Values:  []string{"full", "dynamic", "minimal"},
+		Mutable: HumanOnly,
+	})
+	if err != nil {
+		t.Fatalf("Define optional enum failed: %v", err)
+	}
+	if got, _, err := r.String("service.surface"); err != nil || got != "" {
+		t.Fatalf("default = (%q, %v), want empty", got, err)
+	}
+	if err := r.Set(Human, "service.surface", "minimal"); err != nil {
+		t.Fatalf("Set valid value failed: %v", err)
+	}
+	if err := r.Set(Human, "service.surface", ""); err != nil {
+		t.Fatalf("Set empty value to clear optional enum failed: %v", err)
+	}
+	err = r.Set(Human, "service.surface", "bogus")
+	if err == nil {
+		t.Fatal("Set invalid value succeeded, want error")
+	}
+	for _, allowed := range []string{"full", "dynamic", "minimal"} {
+		if !strings.Contains(err.Error(), allowed) {
+			t.Errorf("error %q does not name allowed value %q", err.Error(), allowed)
+		}
+	}
+}
+
+func TestValidateEnvStrictLegacyValidatorAndDeferredNamespaces(t *testing.T) {
+	envSlice := func(kv ...string) (Option, Option) {
+		lookup := func(key string) (string, bool) {
+			for _, entry := range kv {
+				if k, v, ok := strings.Cut(entry, "="); ok && k == key {
+					return v, true
+				}
+			}
+			return "", false
+		}
+		return WithEnvList(func() []string { return kv }), WithEnvLookup(lookup)
+	}
+
+	build := func(t *testing.T, extra []Option, kv ...string) (*Registry, error) {
+		t.Helper()
+		listOpt, lookupOpt := envSlice(kv...)
+		opts := []Option{
+			WithEnvPrefix("APP_"),
+			WithLegacyEnvPrefix("OLDAPP_"),
+			WithStrictEnv(),
+			WithAllowedEnv(func(name string) bool { return name == "APP_STATE_DIR" }),
+			WithDeferredNamespaces("tier."),
+			listOpt,
+			lookupOpt,
+		}
+		opts = append(opts, extra...)
+		r := New(opts...)
+		if err := r.Define(Def{
+			Key:     "gate.mode",
+			Kind:    KindEnum,
+			Values:  []string{"strict", "warn", "off"},
+			Default: "warn",
+			Mutable: HumanOnly,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return r, r.LoadEnv()
+	}
+
+	if _, err := build(t, nil, "OLDAPP_GATE_MODE=strict"); err == nil ||
+		!strings.Contains(err.Error(), "OLDAPP_GATE_MODE") ||
+		!strings.Contains(err.Error(), "APP_GATE_MODE") {
+		t.Fatalf("legacy var err = %v, want OLDAPP_GATE_MODE -> APP_GATE_MODE", err)
+	}
+
+	retiredValidator := WithEnvValidator(func(environ []string) error {
+		for _, kv := range environ {
+			if k, _, ok := strings.Cut(kv, "="); ok && k == "APP_RETIRED_FLAG" {
+				return fmt.Errorf("flags: retired environment variable(s) are set: %s", k)
+			}
+		}
+		return nil
+	})
+	if _, err := build(t, []Option{retiredValidator}, "APP_RETIRED_FLAG=1"); err == nil ||
+		!strings.Contains(err.Error(), "APP_RETIRED_FLAG") {
+		t.Fatalf("validator err = %v, want APP_RETIRED_FLAG", err)
+	}
+
+	if _, err := build(t, nil, "APP_TYPO=1"); err == nil || !strings.Contains(err.Error(), "APP_TYPO") {
+		t.Fatalf("unknown var err = %v, want APP_TYPO", err)
+	}
+
+	// Defined flag, allowed runtime var, and open deferred namespace all pass.
+	reg, err := build(t, nil, "APP_GATE_MODE=strict", "APP_STATE_DIR=/tmp/s", "APP_TIER_MAIN=fast")
+	if err != nil {
+		t.Fatalf("valid env refused: %v", err)
+	}
+	if v, origin, err := reg.String("gate.mode"); err != nil || v != "strict" || origin != OriginEnv {
+		t.Fatalf("gate.mode = (%q, %q, %v), want (strict, env, nil)", v, origin, err)
+	}
+
+	// Once a flag is defined in the deferred namespace, typos in it are rejected.
+	reg2, err := build(t, nil, "APP_TIER_MIAN=fast")
+	if err != nil {
+		t.Fatalf("open deferred namespace should accept APP_TIER_MIAN before definition: %v", err)
+	}
+	if err := reg2.Define(Def{Key: "tier.main", Kind: KindString, Default: "", Mutable: HumanOnly}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg2.LoadEnv(); err == nil || !strings.Contains(err.Error(), "APP_TIER_MIAN") {
+		t.Fatalf("closed deferred namespace err = %v, want APP_TIER_MIAN rejected", err)
 	}
 }

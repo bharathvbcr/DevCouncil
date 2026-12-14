@@ -286,7 +286,8 @@ fn a_moved_repository_rebuilds_its_repo_local_store_in_place() {
     let payload: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     // Freshness is verified by scanning the generation's recorded root; it can
     // only come back `true` when that root is the new location.
-    assert_eq!(payload["source_freshness"], true, "{payload}");
+    assert_eq!(payload["source_freshness"]["fresh"], true, "{payload}");
+    assert_eq!(payload["source_freshness_verified"], true, "{payload}");
     let found = invoke(&b, &["search", "moved_owner", "--json"]);
     assert!(found.status.success(), "{}", found.stderr_trimmed());
     let found: serde_json::Value = serde_json::from_slice(&found.stdout).unwrap();
