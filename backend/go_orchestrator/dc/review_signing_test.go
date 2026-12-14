@@ -222,3 +222,41 @@ func TestDuplicateSignerIDIsRefused(t *testing.T) {
 		t.Error("a duplicate signer id was accepted")
 	}
 }
+
+func TestReviewRecordVerifyWithPublicKey(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := validRecord()
+	if err := rec.Sign("manvi-pr-review", priv); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	if err := rec.VerifyWithPublicKey(pubB64); err != nil {
+		t.Fatalf("VerifyWithPublicKey failed on valid signature: %v", err)
+	}
+
+	// Wrong public key must fail closed.
+	if err := rec.VerifyWithPublicKey(base64.StdEncoding.EncodeToString(otherPub)); err == nil {
+		t.Fatal("VerifyWithPublicKey accepted wrong public key")
+	}
+
+	// All-zero public key must fail closed.
+	zeroB64 := base64.StdEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize))
+	if err := rec.VerifyWithPublicKey(zeroB64); err == nil {
+		t.Fatal("VerifyWithPublicKey accepted all-zero public key")
+	}
+
+	// Tampered record must fail closed.
+	tampered := rec
+	tampered.TaskID = "tampered-task"
+	if err := tampered.VerifyWithPublicKey(pubB64); err == nil {
+		t.Fatal("VerifyWithPublicKey accepted tampered review record")
+	}
+}

@@ -31,24 +31,43 @@ const (
 )
 
 type fakeGitHub struct {
-	mu            sync.Mutex
-	tokenCalls    int
-	createCalls   []CheckRunRequest
-	updateCalls   []CheckRunRequest
-	tokenToReturn string
-	tokenErr      error
-	checkErr      error
+	mu                 sync.Mutex
+	tokenCalls         int
+	scopedTokenCalls   []TokenScope
+	createCalls        []CheckRunRequest
+	updateCalls        []CheckRunRequest
+	prToReturn         *PullRequestBody
+	prErr              error
+	existingComments   []IssueComment
+	createdComments    []string
+	updatedComments    map[int64]string
+	prReviews          []PullRequestReviewRequest
+	tokenToReturn      string
+	autoFixTokenReturn string
+	tokenErr           error
+	checkErr           error
 }
 
-func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
+func (f *fakeGitHub) CreateInstallationToken(ctx context.Context, id int64, repo string) (string, error) {
+	return f.CreateScopedInstallationToken(ctx, id, repo, TokenScopeReview)
+}
+
+func (f *fakeGitHub) CreateScopedInstallationToken(_ context.Context, _ int64, _ string, scope TokenScope) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.tokenCalls++
+	f.scopedTokenCalls = append(f.scopedTokenCalls, scope)
 	if f.tokenErr != nil {
 		return "", f.tokenErr
 	}
+	if scope == TokenScopeAutoFix && f.autoFixTokenReturn != "" {
+		return f.autoFixTokenReturn, nil
+	}
 	if f.tokenToReturn != "" {
 		return f.tokenToReturn, nil
+	}
+	if scope == TokenScopeAutoFix {
+		return "ghs_test_autofix_token", nil
 	}
 	return "ghs_test_installation_token", nil
 }
@@ -71,6 +90,57 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	}
 	f.updateCalls = append(f.updateCalls, req)
 	return &CheckRunResponse{ID: id}, nil
+}
+
+func (f *fakeGitHub) GetPullRequest(_ context.Context, _, _, _ string, prNum int) (*PullRequestBody, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prErr != nil {
+		return nil, f.prErr
+	}
+	if f.prToReturn != nil {
+		cp := *f.prToReturn
+		return &cp, nil
+	}
+	repo := &RepositoryBody{ID: 42, FullName: "acme/widget"}
+	return &PullRequestBody{
+		Number: prNum,
+		State:  "open",
+		Base:   GitCommitRef{Ref: "main", SHA: testBaseSHA, Repo: repo},
+		Head:   GitCommitRef{Ref: "feature/test", SHA: testHeadSHA, Repo: repo},
+	}, nil
+}
+
+func (f *fakeGitHub) ListIssueComments(_ context.Context, _, _, _ string, _ int) ([]IssueComment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]IssueComment, len(f.existingComments))
+	copy(out, f.existingComments)
+	return out, nil
+}
+
+func (f *fakeGitHub) CreateIssueComment(_ context.Context, _, _, _ string, _ int, body string) (*IssueComment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createdComments = append(f.createdComments, body)
+	return &IssueComment{ID: int64(500 + len(f.createdComments)), Body: body}, nil
+}
+
+func (f *fakeGitHub) UpdateIssueComment(_ context.Context, _, _, _ string, commentID int64, body string) (*IssueComment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.updatedComments == nil {
+		f.updatedComments = make(map[int64]string)
+	}
+	f.updatedComments[commentID] = body
+	return &IssueComment{ID: commentID, Body: body}, nil
+}
+
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.prReviews = append(f.prReviews, req)
+	return &PullRequestReviewResponse{ID: int64(900 + len(f.prReviews))}, nil
 }
 
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {

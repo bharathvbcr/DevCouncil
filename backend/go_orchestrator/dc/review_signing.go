@@ -153,6 +153,23 @@ func (r ReviewRecord) VerifySignature(trusted ReviewSigners) error {
 	return nil
 }
 
+// VerifyWithPublicKey validates the record structure and verifies its Ed25519
+// signature against a single base64-encoded 32-byte Ed25519 public key. Fails
+// closed on invalid record shape, empty/malformed/all-zero public key, or
+// signature mismatch.
+func (r ReviewRecord) VerifyWithPublicKey(pubKeyBase64 string) error {
+	if err := r.Validate(); err != nil {
+		return fmt.Errorf("invalid review record: %w", err)
+	}
+	pub, err := decodeEd25519Public(pubKeyBase64)
+	if err != nil {
+		return fmt.Errorf("invalid signing public key: %w", err)
+	}
+	return r.VerifySignature(ReviewSigners{
+		keys: map[string]ed25519.PublicKey{r.KeyID: pub},
+	})
+}
+
 // validSignatureShape checks that a signature is base64 of the right length,
 // before any key is consulted. The shape is part of a well-formed record;
 // whether it verifies is a question for VerifySignature with the trusted set.

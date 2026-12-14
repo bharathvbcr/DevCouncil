@@ -52,14 +52,143 @@ type PullRequestEvent struct {
 type PullRequestBody struct {
 	Number int          `json:"number"`
 	State  string       `json:"state"`
+	Title  string       `json:"title,omitempty"`
+	Body   string       `json:"body,omitempty"`
 	Base   GitCommitRef `json:"base"`
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// IsFork reports whether the pull request originates from a fork repository.
+// Fail-closed: if head or base repository metadata is absent, returns true so
+// auto-fix never commits to an unverified target repository.
+func (p PullRequestBody) IsFork() bool {
+	if p.Head.Repo == nil || p.Base.Repo == nil {
+		return true
+	}
+	if p.Head.Repo.ID > 0 && p.Base.Repo.ID > 0 {
+		return p.Head.Repo.ID != p.Base.Repo.ID
+	}
+	headFull := strings.ToLower(strings.TrimSpace(p.Head.Repo.FullName))
+	baseFull := strings.ToLower(strings.TrimSpace(p.Base.Repo.FullName))
+	if headFull == "" || baseFull == "" {
+		return true
+	}
+	return headFull != baseFull
+}
+
+// GitCommitRef identifies a commit SHA, branch ref, and its repository.
 type GitCommitRef struct {
+	Ref  string          `json:"ref,omitempty"`
 	SHA  string          `json:"sha"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// IssueCommentEvent is the subset of GitHub's `issue_comment` webhook payload
+// consumed for interactive PR slash commands.
+type IssueCommentEvent struct {
+	Action       string          `json:"action"`
+	Issue        IssueBody       `json:"issue"`
+	Comment      CommentBody     `json:"comment"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// IssueBody carries the issue/PR metadata from an `issue_comment` webhook.
+type IssueBody struct {
+	Number      int                  `json:"number"`
+	State       string               `json:"state"`
+	Title       string               `json:"title,omitempty"`
+	PullRequest *IssuePullRequestRef `json:"pull_request,omitempty"`
+}
+
+// IssuePullRequestRef is non-nil when an issue_comment targets a pull request.
+type IssuePullRequestRef struct {
+	URL     string `json:"url,omitempty"`
+	HTMLURL string `json:"html_url,omitempty"`
+}
+
+// CommentBody carries the comment content, author, and repo association.
+type CommentBody struct {
+	ID                int64         `json:"id"`
+	Body              string        `json:"body"`
+	AuthorAssociation string        `json:"author_association"`
+	User              CommentAuthor `json:"user"`
+}
+
+// CommentAuthor identifies the GitHub account that authored a comment.
+type CommentAuthor struct {
+	ID    int64  `json:"id"`
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+
+// SlashCommandKind identifies a supported PR comment command.
+type SlashCommandKind string
+
+const (
+	CommandReview   SlashCommandKind = "review"
+	CommandDescribe SlashCommandKind = "describe"
+	CommandAutofix  SlashCommandKind = "autofix"
+	CommandAsk      SlashCommandKind = "ask"
+)
+
+// SlashCommand is a parsed interactive PR comment command.
+type SlashCommand struct {
+	Kind SlashCommandKind
+	Arg  string
+}
+
+// ParseSlashCommand extracts the first supported slash command (`/review`,
+// `/describe`, `/autofix`, `/ask <question>`) from a PR comment body. Quoted
+// lines beginning with `>` are ignored to avoid triggering on quoted replies.
+func ParseSlashCommand(body string) (SlashCommand, bool) {
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, ">") {
+			continue
+		}
+		if !strings.HasPrefix(line, "/") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		cmd := strings.ToLower(fields[0])
+		arg := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+		switch cmd {
+		case "/review":
+			return SlashCommand{Kind: CommandReview, Arg: arg}, true
+		case "/describe":
+			return SlashCommand{Kind: CommandDescribe, Arg: arg}, true
+		case "/autofix":
+			return SlashCommand{Kind: CommandAutofix, Arg: arg}, true
+		case "/ask":
+			return SlashCommand{Kind: CommandAsk, Arg: arg}, true
+		}
+	}
+	return SlashCommand{}, false
+}
+
+// IsBotAuthor reports whether the comment author is a bot account, used to
+// prevent webhook feedback loops.
+func IsBotAuthor(user CommentAuthor) bool {
+	if strings.EqualFold(strings.TrimSpace(user.Type), "Bot") {
+		return true
+	}
+	login := strings.ToLower(strings.TrimSpace(user.Login))
+	return strings.HasSuffix(login, "[bot]")
+}
+
+// IsAuthorizedCommenter reports whether the commenter has write-level
+// repository association (`OWNER`, `MEMBER`, or `COLLABORATOR`).
+func IsAuthorizedCommenter(authorAssociation string) bool {
+	switch strings.ToUpper(strings.TrimSpace(authorAssociation)) {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+		return true
+	default:
+		return false
+	}
 }
 
 // RepositoryBody identifies the target repository and its visibility.

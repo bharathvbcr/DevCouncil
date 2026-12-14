@@ -34,6 +34,9 @@ type appConfig struct {
 	devmapBin          string
 	dcverifyBin        string
 	dcredactBin        string
+	manviBin           string
+	manviSocket        string
+	manviReviewTimeout time.Duration
 	buildIndex         bool
 	gateTimeout        time.Duration
 	workers            int
@@ -69,15 +72,18 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	}
 
 	var entChecker prgateapp.EntitlementChecker
+	var budgetChecker prgateapp.ReviewBudgetChecker
 	if strings.TrimSpace(cfg.relayURL) != "" {
 		relaySecret := strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
 		if relaySecret == "" {
 			relaySecret = strings.TrimSpace(os.Getenv("DEVCOUNCIL_RELAY_TOKEN"))
 		}
-		entChecker = &prgateapp.RelayEntitlementClient{
+		relayClient := &prgateapp.RelayEntitlementClient{
 			BaseURL:      strings.TrimSpace(cfg.relayURL),
 			ServiceToken: relaySecret,
 		}
+		entChecker = relayClient
+		budgetChecker = relayClient
 	}
 
 	var scrubber *redact.Scrubber
@@ -89,11 +95,29 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
 	}
 
+	var manviClient prgateapp.ManviReviewer
+	manviBin := strings.TrimSpace(cfg.manviBin)
+	manviSocket := strings.TrimSpace(cfg.manviSocket)
+	if manviBin != "" {
+		info, err := os.Stat(manviBin)
+		if err != nil || info.IsDir() {
+			return nil, fmt.Errorf("resolve --manvi-bin %q: executable not found", manviBin)
+		}
+	}
+	if manviBin != "" || manviSocket != "" {
+		manviClient = &prgateapp.ManviClient{
+			Binary:     manviBin,
+			SocketPath: manviSocket,
+			Timeout:    cfg.manviReviewTimeout,
+		}
+	}
+
 	runner := &prgateapp.CLIRunner{
 		DevCouncilBin: cfg.devcouncilBin,
 		DevMapBin:     cfg.devmapBin,
 		DCVerifyBin:   cfg.dcverifyBin,
 		DCRedactBin:   cfg.dcredactBin,
+		ManviBin:      manviBin,
 		BuildIndex:    cfg.buildIndex,
 		Timeout:       cfg.gateTimeout,
 	}
@@ -102,7 +126,9 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
+		ReviewBudget:       budgetChecker,
 		Runner:             runner,
+		Manvi:              manviClient,
 		Scrubber:           scrubber,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
@@ -123,6 +149,9 @@ func run(args []string) int {
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
 	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")
+	fs.StringVar(&cfg.manviBin, "manvi-bin", os.Getenv("MANVI_BIN"), "Optional path to pinned manvi binary for NDJSON work.review.pr")
+	fs.StringVar(&cfg.manviSocket, "manvi-socket", os.Getenv("MANVI_SOCKET"), "Optional Unix socket path for a running manvi serve --listen daemon")
+	fs.DurationVar(&cfg.manviReviewTimeout, "manvi-review-timeout", durationEnvOr("MANVI_REVIEW_TIMEOUT", prgateapp.DefaultManviReviewTimeout), "Per-PR timeout for metered manvi work.review.pr calls")
 	fs.BoolVar(&cfg.buildIndex, "build-index", true, "Run devmap build before blast")
 	fs.DurationVar(&cfg.gateTimeout, "timeout", 5*time.Minute, "Per-PR background verification timeout")
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
@@ -185,6 +214,15 @@ func run(args []string) int {
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func durationEnvOr(key string, fallback time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
 	}
 	return fallback
 }

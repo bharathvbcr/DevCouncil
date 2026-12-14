@@ -64,12 +64,63 @@ type CheckRunResponse struct {
 	HTMLURL string `json:"html_url,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange and Checks API publishing
-// so unit tests can inject a mock or `httptest` server.
+// TokenScope selects the least-privilege GitHub App installation token profile.
+type TokenScope string
+
+const (
+	// TokenScopeReview grants contents:read, checks:write, pull_requests:write
+	// for Check Runs, inline PR Review comments, and sticky PR comments.
+	TokenScopeReview TokenScope = "review"
+	// TokenScopeAutoFix grants contents:write, pull_requests:write and is minted
+	// on demand ONLY after work.review.pr returns AutoFix.Verified == true for an
+	// explicit /autofix command on a non-fork PR.
+	TokenScopeAutoFix TokenScope = "autofix"
+)
+
+// IssueComment represents one GitHub issue or pull request comment.
+type IssueComment struct {
+	ID      int64         `json:"id"`
+	Body    string        `json:"body"`
+	HTMLURL string        `json:"html_url,omitempty"`
+	User    CommentAuthor `json:"user"`
+}
+
+// PullRequestReviewComment is one inline comment submitted in a Pull Request Review.
+type PullRequestReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Side string `json:"side,omitempty"`
+	Body string `json:"body"`
+}
+
+// PullRequestReviewRequest is the payload sent to
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+// Event MUST be "COMMENT" — the GitHub App never approves PRs for auto-merge.
+type PullRequestReviewRequest struct {
+	CommitID string                     `json:"commit_id,omitempty"`
+	Body     string                     `json:"body,omitempty"`
+	Event    string                     `json:"event"`
+	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+}
+
+// PullRequestReviewResponse holds the GitHub Pull Request Review response fields.
+type PullRequestReviewResponse struct {
+	ID      int64  `json:"id"`
+	HTMLURL string `json:"html_url,omitempty"`
+}
+
+// GitHubClient abstracts GitHub App token exchange, Checks API, PR metadata,
+// issue/PR comments, and Pull Request Reviews so unit tests can inject mocks.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
+	CreateScopedInstallationToken(ctx context.Context, installationID int64, repoName string, scope TokenScope) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
+	GetPullRequest(ctx context.Context, token, owner, repo string, pullNumber int) (*PullRequestBody, error)
+	ListIssueComments(ctx context.Context, token, owner, repo string, issueNumber int) ([]IssueComment, error)
+	CreateIssueComment(ctx context.Context, token, owner, repo string, issueNumber int, body string) (*IssueComment, error)
+	UpdateIssueComment(ctx context.Context, token, owner, repo string, commentID int64, body string) (*IssueComment, error)
+	CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -160,20 +211,41 @@ func (c *HTTPGitHubClient) now() time.Time {
 }
 
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
-// installation access token (`contents: read`, `checks: write`).
+// review installation access token (`contents: read`, `checks: write`, `pull_requests: write`).
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	return c.CreateScopedInstallationToken(ctx, installationID, repoName, TokenScopeReview)
+}
+
+// CreateScopedInstallationToken exchanges an RS256 App JWT for a least-privilege
+// repository-scoped installation access token matching scope:
+//   - TokenScopeReview:  contents:read, checks:write, pull_requests:write
+//   - TokenScopeAutoFix: contents:write, pull_requests:write
+func (c *HTTPGitHubClient) CreateScopedInstallationToken(ctx context.Context, installationID int64, repoName string, scope TokenScope) (string, error) {
 	if installationID <= 0 {
 		return "", fmt.Errorf("invalid GitHub installation ID: %d", installationID)
+	}
+	var perms map[string]string
+	switch scope {
+	case "", TokenScopeReview:
+		perms = map[string]string{
+			"contents":      "read",
+			"checks":        "write",
+			"pull_requests": "write",
+		}
+	case TokenScopeAutoFix:
+		perms = map[string]string{
+			"contents":      "write",
+			"pull_requests": "write",
+		}
+	default:
+		return "", fmt.Errorf("unsupported GitHub token scope %q", scope)
 	}
 	jwtToken, err := MintAppJWT(c.AppID, c.PrivateKey, c.now())
 	if err != nil {
 		return "", err
 	}
 	reqBody := map[string]any{
-		"permissions": map[string]string{
-			"contents": "read",
-			"checks":   "write",
-		},
+		"permissions": perms,
 	}
 	if strings.TrimSpace(repoName) != "" {
 		reqBody["repositories"] = []string{strings.TrimSpace(repoName)}
@@ -272,4 +344,124 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 		return nil, fmt.Errorf("decode check run response: %w", err)
 	}
 	return &out, nil
+}
+
+// GetPullRequest fetches pull request metadata (head/base SHAs, refs, fork status).
+func (c *HTTPGitHubClient) GetPullRequest(ctx context.Context, token, owner, repo string, pullNumber int) (*PullRequestBody, error) {
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull_number: %d", pullNumber)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	var out PullRequestBody
+	if err := c.doJSONRequest(ctx, http.MethodGet, endpoint, token, owner, repo, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListIssueComments returns up to 100 comments on an issue or pull request.
+func (c *HTTPGitHubClient) ListIssueComments(ctx context.Context, token, owner, repo string, issueNumber int) ([]IssueComment, error) {
+	if issueNumber <= 0 {
+		return nil, fmt.Errorf("invalid issue_number: %d", issueNumber)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=100", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), issueNumber)
+	var out []IssueComment
+	if err := c.doJSONRequest(ctx, http.MethodGet, endpoint, token, owner, repo, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// CreateIssueComment posts a new comment on an issue or pull request.
+func (c *HTTPGitHubClient) CreateIssueComment(ctx context.Context, token, owner, repo string, issueNumber int, body string) (*IssueComment, error) {
+	if issueNumber <= 0 {
+		return nil, fmt.Errorf("invalid issue_number: %d", issueNumber)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), issueNumber)
+	var out IssueComment
+	if err := c.doJSONRequest(ctx, http.MethodPost, endpoint, token, owner, repo, map[string]string{"body": body}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateIssueComment updates an existing issue or pull request comment in place.
+func (c *HTTPGitHubClient) UpdateIssueComment(ctx context.Context, token, owner, repo string, commentID int64, body string) (*IssueComment, error) {
+	if commentID <= 0 {
+		return nil, fmt.Errorf("invalid comment_id: %d", commentID)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), commentID)
+	var out IssueComment
+	if err := c.doJSONRequest(ctx, http.MethodPatch, endpoint, token, owner, repo, map[string]string{"body": body}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CreatePullRequestReview publishes inline Pull Request Review comments.
+// Enforces the guardrail that Event is strictly "COMMENT" (never "APPROVE").
+func (c *HTTPGitHubClient) CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, review PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull_number: %d", pullNumber)
+	}
+	ev := strings.ToUpper(strings.TrimSpace(review.Event))
+	if ev == "" {
+		review.Event = "COMMENT"
+	} else if ev != "COMMENT" {
+		return nil, fmt.Errorf("refusing pull request review event %q: only COMMENT is permitted", review.Event)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	var out PullRequestReviewResponse
+	if err := c.doJSONRequest(ctx, http.MethodPost, endpoint, token, owner, repo, review, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *HTTPGitHubClient) doJSONRequest(ctx context.Context, method, endpoint, token, owner, repo string, reqPayload any, out any) error {
+	if strings.TrimSpace(token) == "" {
+		return errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return errors.New("owner and repo are required")
+	}
+	var bodyReader io.Reader
+	if reqPayload != nil {
+		payload, err := json.Marshal(reqPayload)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if reqPayload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("github %s %s: %w", method, endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return fmt.Errorf("read github response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("github %s failed (HTTP %d)", method, resp.StatusCode)
+	}
+	if out != nil && len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, out); err != nil {
+			return fmt.Errorf("decode github response: %w", err)
+		}
+	}
+	return nil
 }

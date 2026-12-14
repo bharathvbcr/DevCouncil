@@ -37,20 +37,42 @@ const (
 
 // RunRequest carries the validated PR parameters handed to a gate Runner.
 type RunRequest struct {
-	Owner        string
-	Repo         string
-	CloneURL     string
-	InstallToken string
-	BaseSHA      string
-	HeadSHA      string
-	PullNumber   int
-	Private      bool
+	Owner           string
+	Repo            string
+	CloneURL        string
+	InstallToken    string
+	BaseSHA         string
+	HeadSHA         string
+	LastReviewedSHA string
+	PullNumber      int
+	Private         bool
+}
+
+// AutoFixPushRequest carries the verified patch and on-demand auto-fix token
+// used to commit and push a non-fork `/autofix` patch to the PR head branch.
+type AutoFixPushRequest struct {
+	RepoDir       string
+	CloneURL      string
+	HeadSHA       string
+	HeadRef       string
+	AutoFixToken  string
+	PatchDiff     string
+	CommitMessage string
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
 // parsed `devcouncil.pr_gate/v1` report.
 type Runner interface {
 	Run(ctx context.Context, req RunRequest) (prgate.Report, error)
+}
+
+// WorkspaceRunner extends Runner so a single ephemeral shallow checkout (with
+// GitHub auth files already purged) can serve both static `devcouncil pr-gate`
+// and metered `work.review.pr`, plus optional verified `/autofix` pushes.
+type WorkspaceRunner interface {
+	Runner
+	RunWithWorkspace(ctx context.Context, req RunRequest, afterGate func(ctx context.Context, repoDir string, report prgate.Report) error) (prgate.Report, error)
+	ApplyAndPushAutoFix(ctx context.Context, req AutoFixPushRequest) (string, error)
 }
 
 // CLIRunner shallow-clones the PR head and base commits into an ephemeral
@@ -61,6 +83,7 @@ type CLIRunner struct {
 	DevMapBin         string
 	DCVerifyBin       string
 	DCRedactBin       string
+	ManviBin          string
 	BuildIndex        bool
 	Timeout           time.Duration
 	InitialFetchDepth int
@@ -74,6 +97,14 @@ type CLIRunner struct {
 // allowlisted subprocess environment, and credentials deleted immediately after
 // the fetch loop before `git checkout` or `devcouncil pr-gate` runs.
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
+	return r.RunWithWorkspace(ctx, req, nil)
+}
+
+// RunWithWorkspace prepares one ephemeral shallow checkout, purges all GitHub
+// auth files BEFORE `git checkout`, runs `devcouncil pr-gate`, and — if
+// `afterGate` is non-nil — invokes `afterGate` against the same token-free
+// checkout directory before cleaning up the workspace.
+func (r *CLIRunner) RunWithWorkspace(ctx context.Context, req RunRequest, afterGate func(ctx context.Context, repoDir string, report prgate.Report) error) (prgate.Report, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
 		return prgate.Report{}, errors.New("invalid base or head commit SHA")
 	}
@@ -146,28 +177,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	defer purgeAuthFiles()
 
 	gitRun := func(env []string, args ...string) (string, error) {
-		hardened := append([]string{
-			"-c", "core.hooksPath=/dev/null",
-			"-c", "core.fsmonitor=false",
-			"-c", "protocol.file.allow=never",
-			"-c", "submodule.recurse=false",
-		}, args...)
-		cmd := exec.CommandContext(runCtx, "git", hardened...)
-		proc.ConfigureGroup(cmd)
-		cmd.WaitDelay = subprocessWaitDelay
-		cmd.Dir = repoDir
-		cmd.Env = env
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		err, timedOut := proc.RunBounded(runCtx, cmd.Run)
-		if timedOut {
-			return "", fmt.Errorf("git %s did not finish within the run's deadline", args[0])
-		}
-		if err != nil {
-			return "", fmt.Errorf("git %s failed: %w", args[0], err)
-		}
-		return strings.TrimSpace(stdout.String()), nil
+		return runHardenedGit(runCtx, repoDir, env, nil, args...)
 	}
 
 	initialDepth := r.InitialFetchDepth
@@ -203,6 +213,12 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	// breaking private repositories after purgeAuthFiles() deletes the token.
 	if _, err := gitRun(fetchEnv, "fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", req.BaseSHA, req.HeadSHA); err != nil {
 		return prgate.Report{}, err
+	}
+	// Best-effort fetch of last_reviewed_sha so incremental re-push diffing in
+	// `work.review.pr` can resolve `<last_reviewed_sha>..<head_sha>` locally
+	// after credentials are purged.
+	if gitrev.IsSHA40(req.LastReviewedSHA) && req.LastReviewedSHA != req.HeadSHA && req.LastReviewedSHA != req.BaseSHA {
+		_, _ = gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.LastReviewedSHA)
 	}
 
 	shallowPath := filepath.Join(repoDir, ".git", "shallow")
@@ -247,7 +263,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
 	// askpass helper IMMEDIATELY after `git fetch` — before checking out
-	// untrusted tree data or invoking `devcouncil pr-gate`.
+	// untrusted tree data, invoking `devcouncil pr-gate`, or invoking `manvi serve`.
 	purgeAuthFiles()
 
 	if _, err := gitRun(noAuthGitEnv, "checkout", "--detach", "--force", req.HeadSHA); err != nil {
@@ -262,7 +278,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	}
 
 	// Ensure all pinned tool binaries live strictly outside the untrusted checkout.
-	for _, bin := range []string{r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin} {
+	for _, bin := range []string{r.DevCouncilBin, r.DevMapBin, r.DCVerifyBin, r.DCRedactBin, r.ManviBin} {
 		if bin == "" {
 			continue
 		}
@@ -293,6 +309,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		args = append(args, "--dcredact", r.DCRedactBin)
 	}
 
+	// #nosec G204 -- r.DevCouncilBin is a pinned binary validated to live outside repoDir.
 	cmd := exec.CommandContext(runCtx, r.DevCouncilBin, args...)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
@@ -321,7 +338,125 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	if err := json.Unmarshal(reportBytes, &report); err != nil {
 		return prgate.Report{}, fmt.Errorf("decode pr-gate report: %w", err)
 	}
+
+	if afterGate != nil {
+		_ = afterGate(runCtx, repoDir, report)
+	}
 	return report, nil
+}
+
+// ApplyAndPushAutoFix applies a `dcverify`-verified unified diff in `req.RepoDir`,
+// commits it, and pushes to `refs/heads/<HeadRef>` using an on-demand
+// `contents: write` installation token that is purged immediately after push.
+func (r *CLIRunner) ApplyAndPushAutoFix(ctx context.Context, req AutoFixPushRequest) (string, error) {
+	if strings.TrimSpace(req.RepoDir) == "" {
+		return "", errors.New("autofix repo directory is empty")
+	}
+	if !gitrev.IsSHA40(req.HeadSHA) {
+		return "", errors.New("invalid head SHA for autofix")
+	}
+	headRef := strings.TrimSpace(req.HeadRef)
+	if headRef == "" || strings.HasPrefix(headRef, "-") || strings.ContainsAny(headRef, " \t\r\n~^:?*[\\") || strings.Contains(headRef, "..") {
+		return "", fmt.Errorf("invalid head ref %q for autofix", req.HeadRef)
+	}
+	if strings.TrimSpace(req.PatchDiff) == "" {
+		return "", errors.New("autofix patch diff is empty")
+	}
+	if strings.TrimSpace(req.AutoFixToken) == "" {
+		return "", errors.New("autofix installation token is empty")
+	}
+
+	authDir, err := os.MkdirTemp("", "devcouncil-autofix-auth-*")
+	if err != nil {
+		return "", fmt.Errorf("create autofix auth dir: %w", err)
+	}
+	defer os.RemoveAll(authDir)
+
+	homeDir := filepath.Join(authDir, "home")
+	tmpDir := filepath.Join(authDir, "tmp")
+	for _, d := range []string{homeDir, tmpDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return "", err
+		}
+	}
+	baseEnv := allowlistedSubprocessEnv(homeDir, tmpDir)
+	noAuthEnv := append(append([]string(nil), baseEnv...),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	)
+
+	// Apply patch and create commit locally without any credentials present.
+	if _, err := runHardenedGit(ctx, req.RepoDir, noAuthEnv, []byte(req.PatchDiff), "apply", "--whitespace=nowarn", "-"); err != nil {
+		return "", fmt.Errorf("apply verified autofix patch: %w", err)
+	}
+	if _, err := runHardenedGit(ctx, req.RepoDir, noAuthEnv, nil, "add", "-u"); err != nil {
+		return "", fmt.Errorf("stage autofix patch: %w", err)
+	}
+	commitMsg := strings.TrimSpace(req.CommitMessage)
+	if commitMsg == "" {
+		commitMsg = "fix: apply verified DevCouncil PR review autofix"
+	}
+	if _, err := runHardenedGit(ctx, req.RepoDir, noAuthEnv, nil,
+		"-c", "user.name=devcouncil[bot]",
+		"-c", "user.email=devcouncil[bot]@users.noreply.github.com",
+		"-c", "commit.gpgsign=false",
+		"commit", "--quiet", "-m", commitMsg); err != nil {
+		return "", fmt.Errorf("commit autofix patch: %w", err)
+	}
+	newSHA, err := runHardenedGit(ctx, req.RepoDir, noAuthEnv, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("read autofix commit SHA: %w", err)
+	}
+
+	// Write short-lived askpass helper ONLY for the push, and purge immediately.
+	tokenPath := filepath.Join(authDir, "token")
+	askpassPath := filepath.Join(authDir, "askpass.sh")
+	if err := os.WriteFile(tokenPath, []byte(req.AutoFixToken), 0o600); err != nil {
+		return "", err
+	}
+	defer os.Remove(tokenPath)
+	script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n  *) cat %q ;;\nesac\n", tokenPath)
+	if err := os.WriteFile(askpassPath, []byte(script), 0o700); err != nil {
+		return "", err
+	}
+	defer os.Remove(askpassPath)
+
+	pushEnv := append(append([]string(nil), noAuthEnv...), "GIT_ASKPASS="+askpassPath)
+	refspec := fmt.Sprintf("HEAD:refs/heads/%s", headRef)
+	if _, err := runHardenedGit(ctx, req.RepoDir, pushEnv, nil, "push", "--quiet", "origin", refspec); err != nil {
+		return "", fmt.Errorf("push autofix commit to %s: %w", headRef, err)
+	}
+	return newSHA, nil
+}
+
+func runHardenedGit(ctx context.Context, repoDir string, env []string, stdin []byte, args ...string) (string, error) {
+	hardened := append([]string{
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.file.allow=never",
+		"-c", "submodule.recurse=false",
+	}, args...)
+	cmd := exec.CommandContext(ctx, "git", hardened...)
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Dir = repoDir
+	cmd.Env = env
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	stdout := &proc.CappedBuffer{Limit: 1 << 20}
+	stderr := &proc.CappedBuffer{Limit: 64 << 10}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
+	if timedOut {
+		return "", fmt.Errorf("git %s did not finish within the run's deadline", args[0])
+	}
+	if err != nil {
+		return "", fmt.Errorf("git %s failed: %w", args[0], err)
+	}
+	return strings.TrimSpace(string(stdout.Bytes())), nil
 }
 
 // allowlistedSubprocessEnv constructs a minimal, strict allowlist environment
