@@ -94,8 +94,8 @@ type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
-	ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error)
-	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error)
+	ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, bool, error)
+	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, bool, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -302,13 +302,15 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 }
 
 // ListOpenPullRequests returns up to `limit` open pull requests for `owner/repo`
-// targeting `baseBranch` (if non-empty), ordered by most recently updated.
-func (c *HTTPGitHubClient) ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error) {
+// targeting `baseBranch` (if non-empty), ordered by most recently updated, and
+// reports whether the response was truncated (either by a Link `rel="next"`
+// pagination header or by exceeding `limit`).
+func (c *HTTPGitHubClient) ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, bool, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, errors.New("installation token is empty")
+		return nil, false, errors.New("installation token is empty")
 	}
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
-		return nil, errors.New("owner and repo are required")
+		return nil, false, errors.New("owner and repo are required")
 	}
 	if limit <= 0 {
 		limit = MaxSiblingPRs
@@ -326,25 +328,30 @@ func (c *HTTPGitHubClient) ListOpenPullRequests(ctx context.Context, token, owne
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?%s", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), q.Encode())
 	var out []OpenPullRequest
-	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
-		return nil, fmt.Errorf("list open pull requests: %w", err)
+	hasNext, err := c.doGetJSON(ctx, endpoint, token, &out)
+	if err != nil {
+		return nil, false, fmt.Errorf("list open pull requests: %w", err)
 	}
+	truncated := hasNext
 	if len(out) > limit {
 		out = out[:limit]
+		truncated = true
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
-// ListPullRequestFiles returns up to `limit` changed files for `pullNumber` in `owner/repo`.
-func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error) {
+// ListPullRequestFiles returns up to `limit` changed files for `pullNumber` in
+// `owner/repo` and reports whether the response was truncated (either by a Link
+// `rel="next"` pagination header or by exceeding `limit`).
+func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, bool, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, errors.New("installation token is empty")
+		return nil, false, errors.New("installation token is empty")
 	}
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
-		return nil, errors.New("owner and repo are required")
+		return nil, false, errors.New("owner and repo are required")
 	}
 	if pullNumber <= 0 {
-		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+		return nil, false, fmt.Errorf("invalid pull request number: %d", pullNumber)
 	}
 	if limit <= 0 {
 		limit = MaxPRFilesPerPR
@@ -355,19 +362,22 @@ func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owne
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files?per_page=%d",
 		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber, limit)
 	var out []PullRequestFile
-	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
-		return nil, fmt.Errorf("list pull request #%d files: %w", pullNumber, err)
+	hasNext, err := c.doGetJSON(ctx, endpoint, token, &out)
+	if err != nil {
+		return nil, false, fmt.Errorf("list pull request #%d files: %w", pullNumber, err)
 	}
+	truncated := hasNext
 	if len(out) > limit {
 		out = out[:limit]
+		truncated = true
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
-func (c *HTTPGitHubClient) doGetJSON(ctx context.Context, endpoint, token string, dst any) error {
+func (c *HTTPGitHubClient) doGetJSON(ctx context.Context, endpoint, token string, dst any) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -376,21 +386,79 @@ func (c *HTTPGitHubClient) doGetJSON(ctx context.Context, endpoint, token string
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxGitHubListResponseBytes))
 	if err != nil {
-		return err
+		return false, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("github API failed (HTTP %d)", resp.StatusCode)
+		return false, fmt.Errorf("github API failed (HTTP %d)", resp.StatusCode)
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
-		return fmt.Errorf("decode github API response: %w", err)
+		return false, fmt.Errorf("decode github API response: %w", err)
 	}
-	return nil
+	return hasNextLink(resp.Header.Values("Link")), nil
+}
+
+// hasNextLink reports whether any RFC 8288 HTTP Link header value advertises
+// a `rel="next"` (or unquoted `rel=next`) pagination link.
+func hasNextLink(headers []string) bool {
+	for _, header := range headers {
+		// Split comma-separated link entries while ignoring commas inside <...>.
+		inAngle := false
+		start := 0
+		for i := 0; i <= len(header); i++ {
+			if i < len(header) {
+				switch header[i] {
+				case '<':
+					inAngle = true
+					continue
+				case '>':
+					inAngle = false
+					continue
+				case ',':
+					if inAngle {
+						continue
+					}
+				default:
+					continue
+				}
+			}
+			entry := strings.TrimSpace(header[start:i])
+			start = i + 1
+			if entry == "" {
+				continue
+			}
+			gt := strings.IndexByte(entry, '>')
+			if gt < 0 {
+				continue
+			}
+			for _, param := range strings.Split(entry[gt+1:], ";") {
+				param = strings.TrimSpace(param)
+				eq := strings.IndexByte(param, '=')
+				if eq < 0 {
+					continue
+				}
+				key := strings.TrimSpace(param[:eq])
+				if !strings.EqualFold(key, "rel") {
+					continue
+				}
+				val := strings.TrimSpace(param[eq+1:])
+				if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+					val = val[1 : len(val)-1]
+				}
+				for _, rel := range strings.Fields(val) {
+					if strings.EqualFold(rel, "next") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func normalizeBranchRef(ref string) string {

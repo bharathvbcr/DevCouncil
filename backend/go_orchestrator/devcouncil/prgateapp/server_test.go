@@ -31,46 +31,52 @@ const (
 )
 
 type fakeGitHub struct {
-	mu            sync.Mutex
-	tokenCalls    int
-	createCalls   []CheckRunRequest
-	updateCalls   []CheckRunRequest
-	tokenToReturn string
-	tokenErr      error
-	checkErr      error
-	openPRs       []OpenPullRequest
-	openPRsErr    error
-	prFiles       map[int][]PullRequestFile
-	prFilesErr    error
+	mu               sync.Mutex
+	tokenCalls       int
+	createCalls      []CheckRunRequest
+	updateCalls      []CheckRunRequest
+	tokenToReturn    string
+	tokenErr         error
+	checkErr         error
+	openPRs          []OpenPullRequest
+	openPRsTruncated bool
+	openPRsErr       error
+	prFiles          map[int][]PullRequestFile
+	prFilesTruncated map[int]bool
+	prFilesErr       error
 }
 
-func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, limit int) ([]OpenPullRequest, error) {
+func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, limit int) ([]OpenPullRequest, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.openPRsErr != nil {
-		return nil, f.openPRsErr
+		return nil, false, f.openPRsErr
 	}
 	out := make([]OpenPullRequest, len(f.openPRs))
 	copy(out, f.openPRs)
+	truncated := f.openPRsTruncated
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
+		truncated = true
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
-func (f *fakeGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, pullNumber int, limit int) ([]PullRequestFile, error) {
+func (f *fakeGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, pullNumber int, limit int) ([]PullRequestFile, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.prFilesErr != nil {
-		return nil, f.prFilesErr
+		return nil, false, f.prFilesErr
 	}
 	files := f.prFiles[pullNumber]
 	out := make([]PullRequestFile, len(files))
 	copy(out, files)
+	truncated := f.prFilesTruncated[pullNumber]
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
+		truncated = true
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {

@@ -257,25 +257,8 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 		return nil, err
 	}
 
-	// Fetch a bounded set of overlapping sibling PR head SHAs while fetchEnv
-	// still holds credentials; purge immediately afterward.
-	dedupDegraded := append([]string(nil), req.DedupDegraded...)
-	var fetchedSiblings []SiblingPR
-	for _, sib := range req.Siblings {
-		if len(fetchedSiblings) >= MaxSiblingFetches {
-			break
-		}
-		if !gitrev.IsSHA40(sib.HeadSHA) {
-			dedupDegraded = append(dedupDegraded, fmt.Sprintf("invalid_sibling_sha_pr_%d", sib.Number))
-			continue
-		}
-		if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", sib.HeadSHA); err != nil {
-			dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_fetch_failed_pr_%d", sib.Number))
-			continue
-		}
-		fetchedSiblings = append(fetchedSiblings, sib)
-	}
-
+	// Deepen target base/head first so merge-base resolves before fetching and
+	// deepening siblings.
 	shallowPath := filepath.Join(repoDir, ".git", "shallow")
 	fetchedDepth := initialDepth
 	deepenStep := initialDepth
@@ -314,6 +297,73 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 		}
 		fetchedDepth += step
 		deepenStep *= 2
+	}
+
+	// Fetch and boundedly deepen overlapping sibling PR head/base SHAs while
+	// fetchEnv still holds credentials; purge immediately afterward.
+	dedupDegraded := append([]string(nil), req.DedupDegraded...)
+	var fetchedSiblings []SiblingPR
+	for _, sib := range req.Siblings {
+		if len(fetchedSiblings) >= MaxSiblingFetches {
+			dedupDegraded = appendUnique(dedupDegraded, "sibling_fetches_truncated")
+			break
+		}
+		if !gitrev.IsSHA40(sib.HeadSHA) {
+			dedupDegraded = appendUnique(dedupDegraded, fmt.Sprintf("invalid_sibling_sha_pr_%d", sib.Number))
+			continue
+		}
+		fetchArgs := []string{"fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", sib.HeadSHA}
+		hasValidSibBase := gitrev.IsSHA40(sib.BaseSHA)
+		if hasValidSibBase && sib.BaseSHA != sib.HeadSHA {
+			fetchArgs = append(fetchArgs, sib.BaseSHA)
+		}
+		if _, err := gitRun(fetchEnv, fetchArgs...); err != nil {
+			dedupDegraded = appendUnique(dedupDegraded, fmt.Sprintf("sibling_fetch_failed_pr_%d", sib.Number))
+			continue
+		}
+
+		sibBaseInput := req.BaseSHA
+		if hasValidSibBase {
+			sibBaseInput = sib.BaseSHA
+		}
+		sibResolved := false
+		sibFetchedDepth := initialDepth
+		sibDeepenStep := initialDepth
+		for attempt := 0; ; attempt++ {
+			mbSib, errSib := gitRun(noAuthGitEnv, "merge-base", sibBaseInput, sib.HeadSHA)
+			mbCommon, errCommon := gitRun(noAuthGitEnv, "merge-base", req.HeadSHA, sib.HeadSHA)
+			if errSib == nil && gitrev.IsSHA40(mbSib) && errCommon == nil && gitrev.IsSHA40(mbCommon) {
+				sibResolved = true
+				break
+			}
+			if runCtx.Err() != nil {
+				break
+			}
+			if _, statErr := os.Stat(shallowPath); statErr != nil {
+				break
+			}
+			if attempt >= maxDeepenAttempts || sibFetchedDepth >= maxDepth {
+				break
+			}
+			step := sibDeepenStep
+			if remaining := maxDepth - sibFetchedDepth; step > remaining {
+				step = remaining
+			}
+			deepenArgs := []string{"fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin", req.HeadSHA, sib.HeadSHA}
+			if hasValidSibBase && sib.BaseSHA != sib.HeadSHA && sib.BaseSHA != req.HeadSHA {
+				deepenArgs = append(deepenArgs, sib.BaseSHA)
+			}
+			if _, err := gitRun(fetchEnv, deepenArgs...); err != nil {
+				break
+			}
+			sibFetchedDepth += step
+			sibDeepenStep *= 2
+		}
+		if !sibResolved {
+			dedupDegraded = appendUnique(dedupDegraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
+			continue
+		}
+		fetchedSiblings = append(fetchedSiblings, sib)
 	}
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
@@ -391,6 +441,17 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	}
 
 	// Stage 1: Local pre-CI PR deduplication & 3-way merge-tree collision check.
+	dedupSiblings := checkout.fetchedSiblings
+	if req.EventType == "merge_group" && len(dedupSiblings) > 0 {
+		dedupSiblings = excludeMergeGroupQueuedSiblings(
+			runCtx,
+			checkout.repoDir,
+			checkout.noAuthGitEnv,
+			req.BaseSHA,
+			req.HeadSHA,
+			dedupSiblings,
+		)
+	}
 	inspectedCount := req.InspectedSiblings
 	if inspectedCount < len(req.Siblings) {
 		inspectedCount = len(req.Siblings)
@@ -402,7 +463,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		req.BaseSHA,
 		req.HeadSHA,
 		req.BaseRef,
-		checkout.fetchedSiblings,
+		dedupSiblings,
 		inspectedCount,
 		checkout.dedupDegraded,
 	)

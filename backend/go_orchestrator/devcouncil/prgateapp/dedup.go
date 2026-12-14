@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
@@ -89,24 +90,30 @@ func runLocalDedup(
 		InspectedSiblings: inspectedCount,
 		FetchedSiblings:   len(fetchedSiblings),
 	}
-	if len(initialDegraded) > 0 {
-		report.Degraded = append(report.Degraded, initialDegraded...)
+	for _, code := range initialDegraded {
+		report.Degraded = appendUnique(report.Degraded, code)
 	}
 
 	if len(fetchedSiblings) == 0 {
+		sort.Strings(report.Degraded)
 		return report
 	}
 
-	targetPatchID, err := computeGitPatchID(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA)
+	targetBase := baseSHA
+	if mb, err := gitMergeBase(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA); err == nil {
+		targetBase = mb
+	}
+
+	targetPatchID, err := computeGitPatchID(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
 	if err != nil {
-		report.Degraded = append(report.Degraded, "target_patch_id_failed")
+		report.Degraded = appendUnique(report.Degraded, "target_patch_id_failed")
 	} else {
 		report.TargetPatchID = targetPatchID
 	}
 
-	targetFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA)
+	targetFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
 	if err != nil {
-		report.Degraded = append(report.Degraded, "target_diff_paths_failed")
+		report.Degraded = appendUnique(report.Degraded, "target_diff_paths_failed")
 	}
 	targetFileSet := make(map[string]struct{}, len(targetFiles))
 	for _, p := range targetFiles {
@@ -126,6 +133,19 @@ func runLocalDedup(
 			HeadSHA: sib.HeadSHA,
 		}
 
+		// Resolve this sibling's own merge-base from sib.BaseSHA (or target
+		// baseSHA fallback when BaseSHA is absent) and sib.HeadSHA so stale
+		// branches are never diffed against unrelated commits on main.
+		sibBaseInput := baseSHA
+		if gitrev.IsSHA40(sib.BaseSHA) {
+			sibBaseInput = sib.BaseSHA
+		}
+		sibBase, sibBaseErr := gitMergeBase(ctx, repoDir, noAuthGitEnv, sibBaseInput, sib.HeadSHA)
+		if sibBaseErr != nil {
+			report.Degraded = appendUnique(report.Degraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
+			continue
+		}
+
 		// Merge API-detected overlapping paths with local git diff overlap.
 		overlapSet := make(map[string]struct{}, len(sib.OverlappingPaths))
 		for _, p := range sib.OverlappingPaths {
@@ -133,7 +153,7 @@ func runLocalDedup(
 				overlapSet[p] = struct{}{}
 			}
 		}
-		if sibFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, baseSHA, sib.HeadSHA); err == nil {
+		if sibFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, sibBase, sib.HeadSHA); err == nil {
 			for _, p := range sibFiles {
 				if _, ok := targetFileSet[p]; ok && gitrev.CheckRepoPath(p) == nil {
 					overlapSet[p] = struct{}{}
@@ -148,10 +168,10 @@ func runLocalDedup(
 			sort.Strings(ov.OverlappingPaths)
 		}
 
-		// Compute canonical patch-id for the sibling relative to baseSHA.
-		sibPatchID, patchErr := computeGitPatchID(ctx, repoDir, noAuthGitEnv, baseSHA, sib.HeadSHA)
+		// Compute canonical patch-id for the sibling relative to its own sibBase.
+		sibPatchID, patchErr := computeGitPatchID(ctx, repoDir, noAuthGitEnv, sibBase, sib.HeadSHA)
 		if patchErr != nil {
-			report.Degraded = append(report.Degraded, fmt.Sprintf("sibling_patch_id_failed_pr_%d", sib.Number))
+			report.Degraded = appendUnique(report.Degraded, fmt.Sprintf("sibling_patch_id_failed_pr_%d", sib.Number))
 		} else {
 			ov.PatchID = sibPatchID
 			if targetPatchID != "" && sibPatchID != "" && targetPatchID == sibPatchID {
@@ -159,13 +179,19 @@ func runLocalDedup(
 			}
 		}
 
-		// Quarantined 3-way merge-tree check (no index or working tree mutation).
-		hasConflict, conflictPaths, mergeErr := gitMergeTreeCheck(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA, sib.HeadSHA)
-		if mergeErr != nil {
-			report.Degraded = append(report.Degraded, fmt.Sprintf("merge_tree_failed_pr_%d", sib.Number))
-		} else if hasConflict {
-			ov.HasConflict = true
-			ov.ConflictPaths = conflictPaths
+		// Quarantined 3-way merge-tree check using the true common merge-base
+		// between headSHA and sib.HeadSHA (no index or working tree mutation).
+		commonBase, commonErr := gitMergeBase(ctx, repoDir, noAuthGitEnv, headSHA, sib.HeadSHA)
+		if commonErr != nil {
+			report.Degraded = appendUnique(report.Degraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
+		} else {
+			hasConflict, conflictPaths, mergeErr := gitMergeTreeCheck(ctx, repoDir, noAuthGitEnv, commonBase, headSHA, sib.HeadSHA)
+			if mergeErr != nil {
+				report.Degraded = appendUnique(report.Degraded, fmt.Sprintf("merge_tree_failed_pr_%d", sib.Number))
+			} else if hasConflict {
+				ov.HasConflict = true
+				ov.ConflictPaths = conflictPaths
+			}
 		}
 
 		if ov.DuplicatePatch || ov.HasConflict || len(ov.OverlappingPaths) > 0 {
@@ -175,6 +201,113 @@ func runLocalDedup(
 
 	sort.Strings(report.Degraded)
 	return report
+}
+
+func appendUnique(items []string, item string) []string {
+	for _, existing := range items {
+		if existing == item {
+			return items
+		}
+	}
+	return append(items, item)
+}
+
+func gitMergeBase(ctx context.Context, repoDir string, env []string, revA, revB string) (string, error) {
+	out, err := runHardenedGitBytes(ctx, repoDir, env, nil, "merge-base", revA, revB)
+	if err != nil {
+		return "", err
+	}
+	mb := strings.TrimSpace(string(out))
+	if !gitrev.IsSHA40(mb) {
+		return "", fmt.Errorf("git merge-base returned invalid commit SHA %q", mb)
+	}
+	return mb, nil
+}
+
+// gitIsAncestor reports whether maybeAncestor is an ancestor of descendant.
+func gitIsAncestor(ctx context.Context, repoDir string, env []string, maybeAncestor, descendant string) bool {
+	if !gitrev.IsSHA40(maybeAncestor) || !gitrev.IsSHA40(descendant) {
+		return false
+	}
+	_, err := runHardenedGitBytes(ctx, repoDir, env, nil, "merge-base", "--is-ancestor", maybeAncestor, descendant)
+	return err == nil
+}
+
+// excludeMergeGroupQueuedSiblings filters out sibling pull requests that are
+// already part of a batched GitHub Merge Queue commit range (baseSHA..headSHA),
+// either because sib.HeadSHA is an ancestor of headSHA or because sib.Number
+// appears in the merge-group commit history between baseSHA and headSHA.
+func excludeMergeGroupQueuedSiblings(
+	ctx context.Context,
+	repoDir string,
+	env []string,
+	baseSHA, headSHA string,
+	siblings []SiblingPR,
+) []SiblingPR {
+	if len(siblings) == 0 {
+		return nil
+	}
+	historyPRs := extractCommitHistoryPRNumbers(ctx, repoDir, env, baseSHA, headSHA)
+	out := make([]SiblingPR, 0, len(siblings))
+	for _, sib := range siblings {
+		if sib.Number > 0 {
+			if _, inHistory := historyPRs[sib.Number]; inHistory {
+				continue
+			}
+		}
+		if gitIsAncestor(ctx, repoDir, env, sib.HeadSHA, headSHA) {
+			continue
+		}
+		out = append(out, sib)
+	}
+	return out
+}
+
+func extractCommitHistoryPRNumbers(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) map[int]struct{} {
+	if !gitrev.IsSHA40(baseSHA) || !gitrev.IsSHA40(headSHA) || baseSHA == headSHA {
+		return nil
+	}
+	out, err := runHardenedGitBytes(ctx, repoDir, env, nil, "log", "--format=%B", baseSHA+".."+headSHA)
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	return parsePRNumbersFromText(string(out))
+}
+
+// parsePRNumbersFromText extracts positive `#<N>` pull request references from
+// merge-group commit messages (e.g. `Merge pull request #42 from ...` or
+// `feat: title (#42)`).
+func parsePRNumbersFromText(text string) map[int]struct{} {
+	var found map[int]struct{}
+	for i := 0; i < len(text); i++ {
+		if text[i] != '#' {
+			continue
+		}
+		if i > 0 {
+			prev := text[i-1]
+			if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				continue
+			}
+		}
+		start := i + 1
+		end := start
+		for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+			end++
+		}
+		if end == start {
+			continue
+		}
+		n, err := strconv.Atoi(text[start:end])
+		if err != nil || n <= 0 {
+			continue
+		}
+		if found == nil {
+			found = make(map[int]struct{})
+		}
+		found[n] = struct{}{}
+		i = end - 1
+	}
+	return found
 }
 
 func computeGitPatchID(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) (string, error) {
