@@ -57,10 +57,26 @@ func TestCaptureCommandAttestationDoesNotPassAllSkippedPytestFile(t *testing.T) 
 			wantB:  "",
 		},
 		{
-			name:   "quiet_multi_file_summary_all_passed_unchanged",
+			// Nor from a pass-only summary: one file may have run no test
+			// while the other's passes made pytest exit 0.
+			name:   "quiet_multi_file_summary_all_passed",
 			cmd:    "pytest tests/test_a.py tests/test_b.py",
 			stdout: "..\n==== 2 passed in 0.01s ====\n",
-			wantA:  TestTargetPassed,
+			wantA:  "",
+			wantB:  "",
+		},
+		{
+			name:   "quiet_multi_file_one_file_ran_nothing",
+			cmd:    "pytest -q tests/test_a.py tests/test_b.py",
+			stdout: ".\n1 passed in 0.01s\n",
+			wantA:  "",
+			wantB:  "",
+		},
+		{
+			name:   "quiet_single_file_summary_all_passed_unchanged",
+			cmd:    "pytest -q tests/test_b.py",
+			stdout: ".\n1 passed in 0.01s\n",
+			wantA:  "",
 			wantB:  TestTargetPassed,
 		},
 	}
@@ -70,6 +86,9 @@ func TestCaptureCommandAttestationDoesNotPassAllSkippedPytestFile(t *testing.T) 
 				Command: tc.cmd,
 				Outcome: CommandOutcome{ExitCode: 0, Stdout: tc.stdout},
 			}})
+			if got, ok := att.TargetStatus(tc.cmd); !ok || got.Status != TestTargetPassed {
+				t.Fatalf("command entry = %+v (ok=%v), want passed", got, ok)
+			}
 			for target, want := range map[string]TestTargetStatus{"tests/test_a.py": tc.wantA, "tests/test_b.py": tc.wantB} {
 				got, ok := att.TargetStatus(target)
 				if want == "" {
