@@ -977,6 +977,7 @@ pub(super) fn extract_node(
                                 assigned_to: Some(param.clone()),
                                 // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                                 receiver_expr: None,
+                                access_mode: None,
                             });
                         }
                         references.push(ExtractedReference {
@@ -987,6 +988,7 @@ pub(super) fn extract_node(
                             assigned_to: Some(param),
                             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                             receiver_expr: None,
+                            access_mode: None,
                         });
                     }
                     if let Some(ret_ty) = node.child_by_field_name("return_type") {
@@ -1067,6 +1069,7 @@ pub(super) fn extract_node(
                         enclosing_symbol: caller.clone(),
                         assigned_to: None,
                         receiver_expr,
+                        access_mode: None,
                     });
                 }
                 for (callee_name, receiver_expr) in rust_macro_calls(node, source, file_symbol_name)
@@ -1423,6 +1426,7 @@ pub(super) fn extract_node(
                                 assigned_to: Some(param.clone()),
                                 // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                                 receiver_expr: None,
+                                access_mode: None,
                             });
                         }
                         references.push(ExtractedReference {
@@ -1433,6 +1437,7 @@ pub(super) fn extract_node(
                             assigned_to: Some(param),
                             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                             receiver_expr: None,
+                            access_mode: None,
                         });
                     }
                     if let Some((recv_name, type_name)) = &receiver {
@@ -1468,6 +1473,7 @@ pub(super) fn extract_node(
                                 assigned_to: Some(recv_name.clone()),
                                 // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                                 receiver_expr: None,
+                                access_mode: None,
                             });
                         }
                     }
@@ -1882,6 +1888,7 @@ pub(super) fn extract_node(
                                 enclosing_symbol: scope.clone(),
                                 assigned_to: Some(param.clone()),
                                 receiver_expr: None,
+                                access_mode: None,
                             });
                         }
                         references.push(ExtractedReference {
@@ -1891,6 +1898,7 @@ pub(super) fn extract_node(
                             enclosing_symbol: scope,
                             assigned_to: Some(param),
                             receiver_expr: None,
+                            access_mode: None,
                         });
                     }
                 }
