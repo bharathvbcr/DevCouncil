@@ -47,6 +47,22 @@ func TestCaptureCommandAttestationDoesNotPassAllSkippedPytestFile(t *testing.T) 
 			wantA:  "",
 			wantB:  TestTargetPassed,
 		},
+		{
+			// A quiet run over several files cannot say which file the skips
+			// came from, so no file is attested from its summary.
+			name:   "quiet_multi_file_summary_with_skips",
+			cmd:    "pytest tests/test_a.py tests/test_b.py",
+			stdout: ".s\n==== 1 passed, 1 skipped in 0.01s ====\n",
+			wantA:  "",
+			wantB:  "",
+		},
+		{
+			name:   "quiet_multi_file_summary_all_passed_unchanged",
+			cmd:    "pytest tests/test_a.py tests/test_b.py",
+			stdout: "..\n==== 2 passed in 0.01s ====\n",
+			wantA:  TestTargetPassed,
+			wantB:  TestTargetPassed,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

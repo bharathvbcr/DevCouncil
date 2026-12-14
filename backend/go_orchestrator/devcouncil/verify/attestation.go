@@ -281,7 +281,7 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 				// A pytest run exits 0 when every selected test was skipped;
 				// the exit status alone does not show this path's tests passed.
 				var ok bool
-				if status, ok = pytestCommandPathStatus(tok, r.Outcome.Stdout); !ok {
+				if status, ok = pytestCommandPathStatus(tok, r.Outcome.Stdout, len(pytestTargets)); !ok {
 					continue
 				}
 			}
@@ -549,8 +549,11 @@ func pytestStagePathTargets(cmd string) map[string]bool {
 // if at least one of its nodes passed; if every node seen for it was skipped
 // it is skipped, and with no node seen it is not attested (ok is false).
 // Without per-node output, a session summary that reports skips and no passes
-// marks the path skipped; otherwise the exit status stands.
-func pytestCommandPathStatus(tok, stdout string) (TestTargetStatus, bool) {
+// marks the path skipped. A summary that reports skips beside passes proves
+// the path passed only when it is the run's sole pytest path target
+// (pathTargets); with several, the skips cannot be placed and the path is not
+// attested. Otherwise the exit status stands.
+func pytestCommandPathStatus(tok, stdout string, pathTargets int) (TestTargetStatus, bool) {
 	prefix := strings.TrimSuffix(normalizeTestTarget(tok), "/")
 	sawNodes, sawPassed, sawSkipped := false, false, false
 	for _, p := range extractOutputTestTargets(stdout) {
@@ -580,8 +583,13 @@ func pytestCommandPathStatus(tok, stdout string) (TestTargetStatus, bool) {
 	}
 	for _, line := range strings.Split(stripANSI(stdout), "\n") {
 		t := strings.TrimSpace(line)
-		if hasPytestDurationSuffix(t) && positiveCountBeforeWord(t, "skipped") > 0 && positiveCountBeforeWord(t, "passed") <= 0 {
-			return TestTargetSkipped, true
+		if hasPytestDurationSuffix(t) && positiveCountBeforeWord(t, "skipped") > 0 {
+			if positiveCountBeforeWord(t, "passed") <= 0 {
+				return TestTargetSkipped, true
+			}
+			if pathTargets != 1 {
+				return "", false
+			}
 		}
 	}
 	return TestTargetPassed, true
