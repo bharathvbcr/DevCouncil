@@ -254,48 +254,48 @@ fn the_minimum_charge_keeps_the_ladder_it_was_added_to_protect() {
 // A file that is itself blind
 // ---------------------------------------------------------------------------
 
-/// A clean parse in a language this build extracts no calls for, with symbols
-/// that are **not** all exported.
+/// A clean parse in a language this build extracts no calls for, with a symbol
+/// that is **not** exported.
 ///
-/// Synthesised, and it has to be. The two call-blind grammars that are actually
-/// linked cannot express this state: `hcl` marks every symbol `is_exported`
-/// (`treesitter.rs`), so every HCL symbol is exempt before the ceiling is
-/// reached, and `cfml` produces no declarations at all. `cobol` and `vb` are
-/// unlinked. So the defect is real and latent — it becomes live the day a
-/// call-blind grammar starts declaring an unexported symbol, which is a change
-/// nobody would think to connect to a confidence ceiling in another crate.
+/// Synthesised, and it has to be. `cfml` is the remaining linked call-blind
+/// grammar, and it currently produces no declarations at all (`hcl` now has a
+/// call extractor; `cobol` and `vb` are unlinked). So the defect is real and
+/// latent — it becomes live the day a call-blind grammar starts declaring an
+/// unexported symbol, which is a change nobody would think to connect to a
+/// confidence ceiling in another crate.
 ///
-/// So the fixture is a **real** Terraform parse — `language: "hcl"`,
+/// So the fixture is a **real** CFML parse — `language: "cfml"`,
 /// `ExtractionEngine::TreeSitter`, `ParseOutcome::Clean`, no calls, which is
-/// what `extract_file` genuinely produces — with one field flipped: its
-/// declarations stop claiming to be exported. That is the smallest mutation
-/// that reaches the state, and it names the cross-crate dependency exactly:
-/// `treesitter.rs`'s `is_exported: true` for HCL is currently the only thing
-/// standing between a call-blind symbol and this ceiling.
+/// what `extract_file` genuinely produces — with one unexported function symbol
+/// added so the ceiling assertion is non-vacuous.
 fn call_blind_file(path: &str) -> Extraction {
     let mut ext = extract_file(
         path,
-        "module \"unreferenced\" {\n  source = \"./x\"\n}\n\n\
-         module \"also_unreferenced\" {\n  source = \"./y\"\n}\n",
+        "<cfcomponent>\n  <cffunction name=\"unreferenced\">\n  </cffunction>\n</cfcomponent>\n",
     );
     assert_eq!(
-        ext.language, "hcl",
-        "fixture assumption: {path} parses as HCL"
+        ext.language, "cfml",
+        "fixture assumption: {path} parses as CFML"
     );
     assert!(
         matches!(ext.parse_outcome, ParseOutcome::Clean),
-        "fixture assumption: HCL parses cleanly — {:?}",
+        "fixture assumption: CFML parses cleanly — {:?}",
         ext.parse_outcome
     );
     assert!(
         ext.calls.is_empty(),
-        "fixture assumption: this build extracts no HCL calls"
+        "fixture assumption: this build extracts no CFML calls"
     );
-    for symbol in ext.symbols.iter_mut() {
-        if symbol.kind != SymbolKind::File {
-            symbol.is_exported = false;
-        }
-    }
+    assert!(
+        ext.is_call_blind(),
+        "fixture assumption: CFML is still call-blind"
+    );
+    let mut unreferenced = ext.symbols[0].clone();
+    unreferenced.name = "unreferenced".to_string();
+    unreferenced.qualified_name = format!("{path}::unreferenced");
+    unreferenced.kind = SymbolKind::Function;
+    unreferenced.is_exported = false;
+    ext.symbols.push(unreferenced);
     assert!(
         ext.symbols
             .iter()
@@ -314,7 +314,7 @@ fn call_blind_file(path: &str) -> Extraction {
 /// The correct local blind share for that file is 1.0.
 #[test]
 fn a_symbol_in_a_call_blind_file_is_capped_by_its_own_file_not_the_corpus() {
-    let mut extractions = vec![call_blind_file("infra/main.tf")];
+    let mut extractions = vec![call_blind_file("views/Widget.cfm")];
     extractions.extend(filler(99));
 
     let (reports, coverage) = liveness(&extractions, DiscoveryCoverage::none());
@@ -324,7 +324,7 @@ fn a_symbol_in_a_call_blind_file_is_capped_by_its_own_file_not_the_corpus() {
     );
     assert_eq!(coverage.files_with_call_extraction, 99);
 
-    let blind = finding(&reports, "infra/main.tf", "module.unreferenced");
+    let blind = finding(&reports, "views/Widget.cfm", "unreferenced");
     assert!(!blind.is_exempt, "the finding stays visible: {blind:?}");
     assert!(
         close(blind.confidence, COVERAGE_LOSS_CONFIDENCE_CAP),
@@ -342,7 +342,7 @@ fn a_symbol_in_a_call_blind_file_is_capped_by_its_own_file_not_the_corpus() {
 
 /// Force a Python extraction into the pattern-recovered hole state.
 ///
-/// Language-scoped capping only demotes findings a hole can reach. An HCL
+/// Language-scoped capping only demotes findings a hole can reach. A CFML
 /// call-blind file cannot reference Python, so repository-scale graded-ceiling
 /// fixtures use a same-language recovery instead of `call_blind_file`.
 fn python_pattern_hole(path: &str) -> Extraction {
@@ -364,9 +364,9 @@ fn python_pattern_hole(path: &str) -> Extraction {
 #[test]
 fn one_corpus_prices_a_readable_file_and_a_blind_file_differently() {
     let mut extractions = q1_pair();
-    extractions.push(call_blind_file("infra/main.tf"));
+    extractions.push(call_blind_file("views/Widget.cfm"));
     // Same-language hole so the Python readable finding is corpus-capped; the
-    // HCL file still takes the call-blind floor for its own symbols.
+    // CFML file still takes the call-blind floor for its own symbols.
     extractions.push(python_pattern_hole("lost.py"));
     extractions.extend(filler(96));
     // `helper` keeps its caller here, so the readable-file finding under test is
@@ -378,7 +378,7 @@ fn one_corpus_prices_a_readable_file_and_a_blind_file_differently() {
     assert!(!coverage.is_complete_for("python"));
 
     let readable = finding(&reports, "lib.py", "dangling").confidence;
-    let blind = finding(&reports, "infra/main.tf", "module.unreferenced").confidence;
+    let blind = finding(&reports, "views/Widget.cfm", "unreferenced").confidence;
 
     assert!(
         close(readable, GRADED_CEILING),
