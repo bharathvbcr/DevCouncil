@@ -186,5 +186,143 @@ fn a_corrupt_span_is_refused_rather_than_published_as_zero() {
         store.latest_symbols_for_file("src/lib.py").is_err(),
         "a corrupt span must fail the read"
     );
+    assert!(
+        store.latest_symbols_for_files(&["src/lib.py"]).is_err(),
+        "a corrupt span must fail the batched read too"
+    );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn latest_symbols_for_files_matches_single_file_for_empty_missing_and_duplicate_inputs() {
+    let empty_store = Store::open_in_memory().unwrap();
+    let empty_slice: &[&str] = &[];
+    assert!(
+        empty_store
+            .latest_symbols_for_files(empty_slice)
+            .unwrap()
+            .is_none(),
+        "empty store with empty input must return None"
+    );
+    assert!(
+        empty_store
+            .latest_symbols_for_files(&["src/lib.py"])
+            .unwrap()
+            .is_none(),
+        "empty store with non-empty input must return None"
+    );
+
+    let store = Store::open_in_memory().unwrap();
+    let generation = save(
+        &store,
+        &corpus("def second():\n    return 2\n\ndef first():\n    return 1\n"),
+        "abc123",
+    );
+
+    // Empty input slice on populated store -> Some with empty map.
+    let empty_page = store
+        .latest_symbols_for_files(empty_slice)
+        .unwrap()
+        .expect("generation exists");
+    assert_eq!(empty_page.generation, generation);
+    assert_eq!(empty_page.head_sha, "abc123");
+    assert!(empty_page.rows_by_path.is_empty());
+
+    // Missing path only -> Some with empty map.
+    let missing_page = store
+        .latest_symbols_for_files(&["src/never_indexed.py"])
+        .unwrap()
+        .expect("generation exists");
+    assert_eq!(missing_page.generation, generation);
+    assert_eq!(missing_page.head_sha, "abc123");
+    assert!(missing_page.rows_by_path.is_empty());
+
+    // Duplicate + mixed existing and missing paths -> exact parity with latest_symbols_for_file.
+    let requested = [
+        "src/lib.py",
+        "src/never_indexed.py",
+        "src/other.py",
+        "src/lib.py",
+        "src/other.py",
+    ];
+    let batched = store
+        .latest_symbols_for_files(&requested)
+        .unwrap()
+        .expect("generation exists");
+    assert_eq!(batched.generation, generation);
+    assert_eq!(batched.head_sha, "abc123");
+
+    for path in ["src/lib.py", "src/other.py", "src/never_indexed.py"] {
+        let single = store
+            .latest_symbols_for_file(path)
+            .unwrap()
+            .expect("generation exists");
+        assert_eq!(batched.generation, single.generation);
+        assert_eq!(batched.head_sha, single.head_sha);
+        let got = batched
+            .rows_by_path
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        assert_eq!(
+            got,
+            single.rows.as_slice(),
+            "batched rows must match single-file rows for {path}"
+        );
+    }
+}
+
+#[test]
+fn latest_symbols_for_files_chunks_above_512_paths_with_exact_parity() {
+    let store = Store::open_in_memory().unwrap();
+    let count = 1_100usize;
+    let mut extractions = Vec::with_capacity(count);
+    let mut paths = Vec::with_capacity(count + 20);
+    for i in 0..count {
+        let path = format!("src/mod_{i:04}.py");
+        let src =
+            format!("def sym_b_{i}():\n    return {i}\n\ndef sym_a_{i}():\n    return {i} + 1\n");
+        extractions.push(extract_file(&path, &src));
+        paths.push(path);
+    }
+    // Include duplicates and unindexed paths to exercise deduplication across chunks.
+    for i in 0..10 {
+        paths.push(format!("src/mod_{i:04}.py"));
+        paths.push(format!("src/missing_{i:04}.py"));
+    }
+
+    let generation = save(&store, &extractions, "chunksha1100");
+    let (res, stmt_count) =
+        devmap_store::db::count_sql_statements(|| store.latest_symbols_for_files(&paths));
+    let batched = res.unwrap().expect("generation exists");
+    assert_eq!(batched.generation, generation);
+    assert_eq!(batched.head_sha, "chunksha1100");
+    assert_eq!(batched.rows_by_path.len(), count);
+
+    // 1,110 unique paths = 3 chunks of <= 512.
+    // Statements: BEGIN + latest_generation + head_sha + 3 chunk SELECTs + ROLLBACK = 7.
+    assert!(
+        stmt_count <= 10,
+        "expected chunked SQLite statement count (<= 10 for 3 chunks), got {stmt_count}"
+    );
+
+    // Spot-check across all 3 chunk boundaries (start, 511/512, 1023/1024, end, missing).
+    for idx in [0, 1, 511, 512, 513, 1023, 1024, 1099] {
+        let path = format!("src/mod_{idx:04}.py");
+        let single = store
+            .latest_symbols_for_file(&path)
+            .unwrap()
+            .expect("generation exists");
+        let got = batched
+            .rows_by_path
+            .get(&path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        assert_eq!(
+            got,
+            single.rows.as_slice(),
+            "chunked parity mismatch for {path}"
+        );
+    }
+    assert!(!batched.rows_by_path.contains_key("src/missing_0000.py"));
 }

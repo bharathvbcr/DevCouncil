@@ -1,0 +1,8 @@
+# Normalized expected edges for C# accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+cs.CS01	CS01	src/Service/AppService.cs::AppService.LoadItem	src/Util/MathUtil.cs::MathUtil.Add	edge	must		cross-file static method call
+cs.CS02	CS02	src/Util/MathUtil.cs::MathUtil.Add	src/Util/MathUtil.cs::MathUtil.Scale	edge	must		same-class private static helper call
+cs.CS03	CS03	src/Service/AppService.cs::AppService.LoadItem	src/Store/DataStore.cs::DataStore.Fetch	edge	must		field-typed receiver method call
+cs.CS03.other	CS03	src/Service/AppService.cs::AppService.LoadItem	src/Other/OtherStore.cs::OtherStore.Fetch	forbid_any_tier	must		must not bind to namesake OtherStore.Fetch
+cs.CS04	CS04	src/Store/DataStore.cs::DataStore.Fetch	src/Store/DataStore.cs::DataStore.Normalize	edge	must		same-class private method call
+cs.CS05	CS05	src/Service/AppService.cs::AppService.Main	src/Service/AppService.cs::AppService.LoadItem	edge	must		local-typed receiver method call

@@ -81,13 +81,16 @@ fn entitled_confidence(resolution: &Resolution) -> Confidence {
 #[test]
 fn a_unique_global_reference_is_not_deterministic() {
     let result = resolve(&[
-        ("u.rs", "pub fn take(s: Shape) -> Shape { s }\n"),
-        ("t.rs", "pub struct Shape;\n"),
+        (
+            "u.ts",
+            "export function take(s: Shape): Shape { return s; }\n",
+        ),
+        ("t.ts", "export class Shape {}\n"),
     ]);
     let edge = result
         .edges
         .iter()
-        .find(|edge| edge.edge_kind == EdgeKind::References && edge.target_file == "t.rs")
+        .find(|edge| edge.edge_kind == EdgeKind::References && edge.target_file == "t.ts")
         .expect("the reference must still resolve — this is about its confidence, not its target");
     assert!(
         matches!(
@@ -409,12 +412,13 @@ fn a_bare_call_does_not_reach_an_instance_method_in_another_file_either() {
         calls(&result)
     );
 
-    // Positive control: a top-level function in another file still resolves.
+    // Positive control: a top-level function in another file still resolves
+    // when imported in Python or via global scope in a classic JS script.
     let reachable = resolve(&[
-        ("caller.py", "def invoke():\n    return handle()\n"),
-        ("owner.py", "def handle():\n    return 1\n"),
+        ("caller.js", "function invoke() { return handle(); }\n"),
+        ("owner.js", "function handle() { return 1; }\n"),
     ]);
-    assert_eq!(calls(&reachable), ["caller.py::invoke->owner.py::handle"]);
+    assert_eq!(calls(&reachable), ["caller.js::invoke->owner.js::handle"]);
 }
 
 /// R-4: a route whose handler did not bind must say so.
@@ -450,7 +454,7 @@ fn a_route_whose_handler_did_not_bind_is_recorded() {
         "the record must name the route it came from, got {:?}",
         record.source_symbol
     );
-    let Resolution::Unresolved { reason } = &record.resolution else {
+    let Resolution::Unresolved { reason } = record.resolution.as_ref() else {
         panic!("a route record carries an Unresolved resolution");
     };
     assert!(
@@ -670,7 +674,7 @@ fn an_ambiguous_site_is_ledger_only_and_says_so() {
         .iter()
         .find(|u| u.callee_name == "spread" && u.source_symbol == "caller.py::go")
         .expect("the site must still be in the ledger");
-    let Resolution::AmbiguousGlobal { candidates, .. } = &entry.resolution else {
+    let Resolution::AmbiguousGlobal { candidates, .. } = entry.resolution.as_ref() else {
         panic!(
             "ledger row must keep AmbiguousGlobal, got {:?}",
             entry.resolution
@@ -700,8 +704,7 @@ fn an_ambiguous_site_is_ledger_only_and_says_so() {
         .iter()
         .find(|u| u.callee_name == "few")
         .expect("the narrow site is in the ledger");
-    assert!(matches!(
-        &row.resolution,
+    assert!(matches!(row.resolution.as_ref(),
         Resolution::AmbiguousGlobal { candidates, .. } if candidates.len() == 2
     ));
 }
@@ -727,7 +730,7 @@ fn ambiguous_candidates_do_not_depend_on_input_order() {
             .unwrap()
             .unresolved
             .iter()
-            .filter_map(|row| match &row.resolution {
+            .filter_map(|row| match row.resolution.as_ref() {
                 Resolution::AmbiguousGlobal { candidates, .. } => Some(candidates.to_vec()),
                 _ => None,
             })
