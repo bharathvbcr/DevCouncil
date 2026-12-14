@@ -884,6 +884,12 @@ func TestPRGateE2EAccessProvenanceAndOlderBinaryFallback(t *testing.T) {
 	head := git("rev-parse", "HEAD")
 
 	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+	// The fakes' blast names app_test.go; since #286 enforce mode passes only
+	// with a passing attestation for every affected test.
+	logSHA, _, _ := verify.HashTestLogs("PASS", "")
+	attPath := writeTestAttestationForPRGate(t, t.TempDir(), head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
 
 	// 1. Older devmap binary without `access` subcommand: exit 0 + unavailable notice.
 	oldDevmap := makeFakeDevmapForPRGate(t, base, head)
@@ -897,6 +903,7 @@ func TestPRGateE2EAccessProvenanceAndOlderBinaryFallback(t *testing.T) {
 		"--mode", "enforce",
 		"--devmap", oldDevmap,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--format", "json",
 	})
 	restoreErrOld()
@@ -956,6 +963,7 @@ esac
 		"--mode", "enforce",
 		"--devmap", newDevmap,
 		"--dcverify", dcverifyBin,
+		"--test-attestation", attPath,
 		"--format", "json",
 	})
 	restoreErrNew()
