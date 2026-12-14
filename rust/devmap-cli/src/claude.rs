@@ -2594,9 +2594,16 @@ pub struct ClaudeProfile {
 /// sibling `~/.claude-*` directory holding `.claude.json`, `settings.json`, or
 /// `plugins/`.
 pub fn claude_profiles(home: &Path) -> Vec<ClaudeProfile> {
+    claude_profiles_from(home, std::env::var_os("CLAUDE_CONFIG_DIR"))
+}
+
+/// [`claude_profiles`] with `CLAUDE_CONFIG_DIR` passed in rather than read
+/// from the process environment, so a caller (a test above all) that names
+/// `home` reaches only profiles under it.
+fn claude_profiles_from(home: &Path, config_env: Option<std::ffi::OsString>) -> Vec<ClaudeProfile> {
     let canonical_key = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let active_dir = claude_config_dir(home);
-    let active_global = claude_global_config(home);
+    let active_dir = config_dir_from(home, config_env.clone());
+    let active_global = global_config_from(home, config_env);
     let mut seen = vec![canonical_key(&active_dir)];
     let mut profiles = vec![ClaudeProfile {
         host_label: "claude-code".to_string(),
@@ -2911,6 +2918,25 @@ pub fn refresh_claude_plugins(
     subcommands: &[String],
     dry_run: bool,
 ) -> PluginRefreshReport {
+    refresh_claude_plugins_for(
+        claude_profiles(home),
+        executable,
+        db,
+        version,
+        subcommands,
+        dry_run,
+    )
+}
+
+/// [`refresh_claude_plugins`] over an explicit profile list.
+fn refresh_claude_plugins_for(
+    profiles: Vec<ClaudeProfile>,
+    executable: &Path,
+    db: &Path,
+    version: Option<&str>,
+    subcommands: &[String],
+    dry_run: bool,
+) -> PluginRefreshReport {
     let mut refreshed = Vec::new();
     let mut notes = Vec::new();
     let mut errors = Vec::new();
@@ -2918,7 +2944,7 @@ pub fn refresh_claude_plugins(
     let mut seen_cached = std::collections::BTreeSet::new();
     let binary_version = version.unwrap_or(env!("CARGO_PKG_VERSION"));
 
-    for profile in claude_profiles(home) {
+    for profile in profiles {
         let prefix = if profile.is_active {
             String::new()
         } else {
@@ -4625,7 +4651,16 @@ mod tests {
         let installed_raw = serde_json::to_string_pretty(&installed_json).unwrap();
         std::fs::write(&installed_path, &installed_raw).unwrap();
 
-        let report = refresh_claude_plugins(&home, &exe, &db, Some("9.9.9"), &subcommands, false);
+        // CLAUDE_CONFIG_DIR is not read here: an inherited value would add
+        // the real active profile and rewrite its marketplace in place.
+        let report = refresh_claude_plugins_for(
+            claude_profiles_from(&home, None),
+            &exe,
+            &db,
+            Some("9.9.9"),
+            &subcommands,
+            false,
+        );
         assert!(report.check_ok, "errors: {:?}", report.errors);
         assert_eq!(report.refreshed.len(), 1);
         assert_eq!(report.refreshed[0], marketplace);
