@@ -891,6 +891,23 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
     if parent.kind() == "prefix_expression" && swift_leading_dot_member(node, source) {
         return swift_leading_dot_context(node, source);
     }
+    // Java's `method_reference` (`Type::m`, `pkg.Type::m`, `obj::m`, `Type::<T>m`)
+    // has no fields: the target is its first named child and the method name is
+    // its last named child (when not ending in anonymous `new`). Recording the
+    // receiver on the member keeps the target itself receiver-less so
+    // `java_static_receiver_resolution` can bind cross-file static receivers.
+    if parent.kind() == "method_reference" {
+        let mut cursor = parent.walk();
+        let named: Vec<Node> = parent.named_children(&mut cursor).collect();
+        if named.len() >= 2 {
+            let member = named[named.len() - 1];
+            if member.id() == node.id() && member.kind() == "identifier" {
+                let text = receiver_identity(named[0], source, 0);
+                return (!text.is_empty()).then_some(text);
+            }
+        }
+        return None;
+    }
     // Kotlin's `callable_reference` has no fields either: `Type::m` names the
     // receiver type in its first named child and the member in its last.
     // Without the receiver the member arrived as a bare name, which never
