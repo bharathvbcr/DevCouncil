@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use devmap_query::{
-    federate_clones_with_opts, federate_dead_with_opts, federate_impact_with_opts,
-    federate_status_with_opts, parse_clone_kind, workspace::workspace_path, FederateOptions,
+    federate_clones_with_opts, federate_dead_with_opts, federate_impact_in, federate_status_in,
+    parse_clone_kind, workspace::workspace_path, FederateOptions, Freshness, OpenedWorkspace,
     DEFAULT_FEDERATE_LIMIT,
 };
 
@@ -30,6 +30,9 @@ pub(crate) enum FederateAction {
         /// Not needed for this repository's own registry while Git does not track it.
         #[arg(long, default_value_t = false)]
         allow_external_roots: bool,
+        /// Walk each repository's working tree to verify freshness and counts.
+        #[arg(long, default_value_t = false)]
+        check_freshness: bool,
     },
     /// Find cross-repo references, imports, and namesakes for an exported symbol across sibling repos.
     Impact {
@@ -48,6 +51,9 @@ pub(crate) enum FederateAction {
         /// Not needed for this repository's own registry while Git does not track it.
         #[arg(long, default_value_t = false)]
         allow_external_roots: bool,
+        /// Walk each repository's working tree to verify freshness before querying.
+        #[arg(long, default_value_t = false)]
+        check_freshness: bool,
     },
     /// Detect exact and structural duplicate code across sibling repositories in a workspace.
     Clones {
@@ -111,13 +117,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         FederateAction::Status {
             workspace,
             allow_external_roots,
+            check_freshness,
         } => {
             let (ws_path, registry_owner) = resolve_workspace_path(cli, workspace.as_ref());
             let opts = FederateOptions {
                 allow_external_roots: *allow_external_roots,
                 registry_owner,
             };
-            let report = federate_status_with_opts(&ws_path, opts)?;
+            let freshness = if *check_freshness {
+                Freshness::WalkTree
+            } else {
+                Freshness::GenerationOnly
+            };
+            let opened = OpenedWorkspace::from_manifest(&ws_path, &opts, freshness)?;
+            let report = federate_status_in(&opened);
             if cli.json {
                 emit_json(cli, &serde_json::to_value(&report)?)?;
             } else {
@@ -140,14 +153,22 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 );
                 for repo in &report.repos {
                     if repo.healthy {
-                        outln!(
-                            "  ok       {:<20} schema={} gen={} symbols={} edges={}",
-                            repo.repo,
-                            repo.schema_version.unwrap_or(0),
-                            repo.generation.unwrap_or(0),
-                            repo.symbols.unwrap_or(0),
-                            repo.edges.unwrap_or(0),
-                        );
+                        match (repo.symbols, repo.edges) {
+                            (Some(symbols), Some(edges)) => outln!(
+                                "  ok       {:<20} schema={} gen={} symbols={} edges={}",
+                                repo.repo,
+                                repo.schema_version.unwrap_or(0),
+                                repo.generation.unwrap_or(0),
+                                symbols,
+                                edges,
+                            ),
+                            _ => outln!(
+                                "  ok       {:<20} schema={} gen={}",
+                                repo.repo,
+                                repo.schema_version.unwrap_or(0),
+                                repo.generation.unwrap_or(0),
+                            ),
+                        }
                     } else {
                         outln!(
                             "  degraded {:<20} {}",
@@ -164,14 +185,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             source_repo,
             limit,
             allow_external_roots,
+            check_freshness,
         } => {
             let (ws_path, registry_owner) = resolve_workspace_path(cli, workspace.as_ref());
             let opts = FederateOptions {
                 allow_external_roots: *allow_external_roots,
                 registry_owner,
             };
-            let report =
-                federate_impact_with_opts(&ws_path, symbol, source_repo.as_deref(), *limit, opts)?;
+            let freshness = if *check_freshness {
+                Freshness::WalkTree
+            } else {
+                Freshness::GenerationOnly
+            };
+            let opened = OpenedWorkspace::from_manifest(&ws_path, &opts, freshness)?;
+            let report = federate_impact_in(&opened, symbol, source_repo.as_deref(), *limit)?;
             if cli.json {
                 emit_json(cli, &serde_json::to_value(&report)?)?;
             } else {
