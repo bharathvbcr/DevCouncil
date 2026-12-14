@@ -53,6 +53,10 @@ impl<'a> QueryEngine<'a> {
                 dead_clusters: None,
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: None,
+                unreachable_files: None,
+                unwired_candidates: None,
+                unwired_excluded: None,
+                unwired_incomplete: None,
                 excluded: None,
                 unresolved_namesakes: None,
                 note: None,
@@ -192,7 +196,10 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let query = &req.query;
+        // Read through the store engine's normalizer (#271), so `./lib.py` and
+        // `lib.py` name one file in both engines and a blank query is blank.
+        let normalized = crate::path_norm::normalize_query_target(&req.query, None);
+        let query = &normalized;
         let extraction = self
             .extractions
             .iter()

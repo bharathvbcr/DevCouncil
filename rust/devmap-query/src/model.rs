@@ -20,6 +20,9 @@ impl Budget {
     /// `affected` returns one row per test file plus its blast radius; the rows
     /// are small, so the single-answer default is the right size.
     pub const AFFECTED: u32 = 2000;
+    /// `diagnostics` combines dead symbols, dead clusters, unwired candidates,
+    /// clones, and graph intelligence in one diff-scoped envelope.
+    pub const DIAGNOSTICS: u32 = 4000;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +317,28 @@ pub struct Response<T> {
     /// them would report a complete dead-symbol list as partial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead_clusters_incomplete: Option<String>,
+    /// Files whose every declared symbol sits in an abandoned cycle.
+    ///
+    /// Populated by `dead_symbols` alongside `dead_clusters` when the component
+    /// pass ran. `None` when the pass did not run, refused an oversized graph,
+    /// or was dropped by a dirty stacked worktree — never `Some([])` in those
+    /// cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_files: Option<Vec<String>>,
+    /// Production code files with no inbound production wiring evidence.
+    ///
+    /// Populated by `dead_symbols` from the persisted `UnwiredScan`. `None`
+    /// means not measured or dropped by a dirty stacked worktree, never empty;
+    /// see [`Self::unwired_incomplete`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_candidates: Option<Vec<String>>,
+    /// Coverage / exclusion counts for [`Self::unwired_candidates`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_excluded: Option<devmap_analyze::UnwiredExcluded>,
+    /// Why [`Self::unwired_candidates`] is absent (not recorded for an older
+    /// generation, or dropped by a dirty stacked worktree).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_incomplete: Option<String>,
     /// The symbols a dead-code answer never examined. Set by `dead_symbols`
     /// alone, as `dead_clusters` is.
     ///
@@ -660,6 +685,100 @@ pub struct CloneReport {
     /// Symbols with none: below the size floor, a kind with no comparable body,
     /// or a file no grammar parsed.
     pub unsigned_symbols: usize,
+}
+
+/// A bloat-diagnostics report (oversized symbols and god files) with explicit
+/// measurement denominators so unmeasured files never read as clean.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloatReport {
+    pub oversized_symbols: Response<devmap_analyze::OversizedSymbol>,
+    pub god_files: Response<devmap_analyze::GodFile>,
+    pub total_symbols: usize,
+    pub measured_symbols: usize,
+    pub unmeasured_symbols: usize,
+    pub total_files: usize,
+    pub unmeasured_files: usize,
+}
+
+/// Which section of [`GraphIntelReport`] a caller asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphIntelKind {
+    GodNodes,
+    CircularImports,
+    Hotspots,
+}
+
+/// Interactive graph-intelligence report: god nodes, circular imports, and
+/// churn hotspots, each in a budgeted envelope with explicit provenance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphIntelReport {
+    pub god_nodes: Response<devmap_analyze::GodNode>,
+    pub circular_imports: Response<devmap_analyze::ImportCycle>,
+    pub hotspots: Response<devmap_analyze::Hotspot>,
+    pub hotspots_computed: bool,
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+}
+
+/// Version of the unified `devmap diagnostics` JSON envelope.
+pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
+
+/// Unwired-file candidates with exclusion and completeness metadata.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnwiredReport {
+    pub paths: Vec<String>,
+    /// Total unwired candidates in the generation before any path scope filter.
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_coverage_loss: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_import_blind: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_not_code: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_exempt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Graph intelligence (`god_nodes`, `hotspots`, `circular_imports`) inside
+/// [`DiagnosticsReport`], with explicit truncation and availability flags.
+/// Distinct from [`GraphIntelReport`], the budgeted `devmap intel` answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnosticsGraphIntel {
+    pub god_nodes: Vec<devmap_analyze::GodNode>,
+    pub god_nodes_total: usize,
+    pub god_nodes_truncated: bool,
+    pub circular_imports: Vec<devmap_analyze::ImportCycle>,
+    pub circular_imports_total: usize,
+    pub circular_imports_truncated: bool,
+    pub hotspots: Vec<devmap_analyze::Hotspot>,
+    pub hotspots_total: usize,
+    pub hotspots_truncated: bool,
+    pub hotspots_computed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Unified, diff-scoped structural diagnostics envelope over a single index
+/// generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+    pub source_freshness: SourceFreshness,
+    pub resolution: ResolutionAvailability,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped_paths: Vec<String>,
+    pub dead: Response<devmap_analyze::DeadSymbolReport>,
+    pub unwired: UnwiredReport,
+    pub clones: CloneReport,
+    pub graph_intel: DiagnosticsGraphIntel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

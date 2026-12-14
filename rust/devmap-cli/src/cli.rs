@@ -265,6 +265,7 @@ impl Cli {
             | Commands::Routes(commands::routes::Args { path, .. })
             | Commands::ShapeCheck(commands::shape_check::Args { path, .. })
             | Commands::ApiImpact(commands::api_impact::Args { path, .. })
+            | Commands::BreakingCheck(commands::breaking_check::Args { path, .. })
             | Commands::Paths(commands::paths::Args { path }) => path.clone(),
             // The positional is optional here so `run` can tell a spelled path
             // from the default and refuse one that names another repository
@@ -586,6 +587,8 @@ pub(crate) enum Commands {
     /// break. This command needs a committed post-image so the basis is a real
     /// blob rather than a worktree read that nothing can be compared against.
     Blast(commands::blast::Args),
+    /// Range-level breaking-change check over `<since>..HEAD` in one store session.
+    DiffCheck(commands::diff_check::Args),
     /// Definitions matching a query, with source, callers, callees and a
     /// layered blast radius — the whole neighbourhood in one invocation.
     ///
@@ -648,6 +651,21 @@ pub(crate) enum Commands {
     /// `structural` groups are the same shape under renaming, and are limited
     /// to callables.
     Clones(commands::clones::Args),
+    /// Query architectural layers, subsystem boundaries, entry points, and
+    /// cross-subsystem edges from normalized store tables (merged with live
+    /// worktree delta overlays).
+    Architecture(commands::architecture::Args),
+
+    /// Oversized symbols and god files measured from persisted symbol spans and `body_nodes`.
+    Bloat(commands::bloat::Args),
+
+    /// Structural graph intelligence: god nodes, circular imports, and churn hotspots.
+    Intel(commands::intel::Args),
+    /// Unified, diff-scoped structural diagnostics over a single index
+    /// generation: dead symbols (with clusters and exclusions), unwired
+    /// candidates, clones, and graph intelligence (`god_nodes`, `hotspots`,
+    /// `circular_imports`).
+    Diagnostics(commands::diagnostics::Args),
     /// Write the consumer artifacts: `repo_map.json` and its symbol-level
     /// companion `code_graph.json`.
     ///
@@ -803,6 +821,10 @@ pub(crate) enum Commands {
     #[command(name = "api-impact")]
     ApiImpact(commands::api_impact::Args),
 
+    /// Evaluate breaking changes (symbol deltas, transitive callers, route contracts) over a git range.
+    #[command(name = "breaking-check")]
+    BreakingCheck(commands::breaking_check::Args),
+
     /// Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes.
     #[command(name = "lean-tcb")]
     LeanTcb(commands::lean_tcb::Args),
@@ -951,7 +973,14 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
-        Commands::Dead(commands::dead::Args { budget }) => check_budget(*budget),
+        Commands::Dead(commands::dead::Args {
+            budget,
+            min_confidence,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            check_confidence(*min_confidence)
+        }
         Commands::Skeleton(commands::skeleton::Args { budget, .. }) => check_budget(*budget),
         Commands::Suspects(commands::suspects::Args { since, depth, .. }) => {
             // A blank revision would make the window `..HEAD`, which git reads
@@ -965,6 +994,25 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
                 );
             }
             check_depth(*depth as usize)
+        }
+        Commands::DiffCheck(commands::diff_check::Args {
+            since,
+            head: _,
+            min_confidence,
+            max_files: _,
+            max_file_bytes: _,
+        }) => {
+            if since.trim().is_empty() {
+                return Err(
+                    "--since must name a revision: an empty one asks about the whole \
+                     history rather than a change"
+                        .to_string(),
+                );
+            }
+            if !min_confidence.is_finite() || *min_confidence < 0.0 || *min_confidence > 1.0 {
+                return Err("--min-confidence must be a finite number in [0.0, 1.0]".to_string());
+            }
+            Ok(())
         }
         Commands::Blast(commands::blast::Args {
             since,
@@ -1104,6 +1152,32 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_confidence(*min_confidence)
         }
         Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
+        Commands::Architecture(commands::architecture::Args { budget, depth, .. }) => {
+            check_budget(*budget)?;
+            if let Some(d) = depth {
+                if *d as usize > MAX_TRAVERSAL_DEPTH {
+                    return Err(format!("--depth must be at most {MAX_TRAVERSAL_DEPTH}"));
+                }
+            }
+            Ok(())
+        }
+        Commands::Bloat(commands::bloat::Args {
+            budget,
+            min_nodes,
+            min_bytes,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            if *min_nodes == Some(0) {
+                return Err("--min-nodes must be at least 1".to_string());
+            }
+            if *min_bytes == Some(0) {
+                return Err("--min-bytes must be at least 1".to_string());
+            }
+            Ok(())
+        }
+        Commands::Intel(commands::intel::Args { budget, .. }) => check_budget(*budget),
+        Commands::Diagnostics(commands::diagnostics::Args { budget, .. }) => check_budget(*budget),
         Commands::History(commands::history::Args { last }) => {
             if *last == 0 {
                 return Err("--last must be at least 1".to_string());
@@ -1145,6 +1219,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Routes(_)
         | Commands::ShapeCheck(_)
         | Commands::ApiImpact(_)
+        | Commands::BreakingCheck(_)
         | Commands::Claude(_)
         | Commands::Skills(_)
         | Commands::Agents(_)
@@ -1199,12 +1274,17 @@ impl Commands {
             Commands::Skeleton(_) => "skeleton",
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
+            Commands::DiffCheck(_) => "diff_check",
             Commands::Explore(_) => "explore",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc_drift",
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
             Commands::Clones(_) => "clones",
+            Commands::Architecture(_) => "architecture",
+            Commands::Bloat(_) => "bloat",
+            Commands::Intel(_) => "intel",
+            Commands::Diagnostics(_) => "diagnostics",
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
@@ -1325,6 +1405,13 @@ mod tests {
                 "devmap_preview",
             ),
             (&["devmap", "clones"], "clones", "devmap_clones"),
+            (&["devmap", "bloat"], "bloat", "devmap_bloat"),
+            (&["devmap", "intel"], "intel", "devmap_intel"),
+            (
+                &["devmap", "architecture"],
+                "architecture",
+                "devmap_architecture",
+            ),
             (
                 &["devmap", "cypher", "MATCH (a)-[r]->(b) RETURN a, b LIMIT 1"],
                 "cypher",

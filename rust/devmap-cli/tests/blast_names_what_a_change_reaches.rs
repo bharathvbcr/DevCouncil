@@ -492,3 +492,91 @@ fn an_unreadable_change_is_not_rendered_as_a_change_that_touched_nothing() {
          a hurried reader keeps: {text}"
     );
 }
+
+#[test]
+fn stacked_worktree_blast_suspects_and_route_commands_answer_from_the_lane() {
+    let (donor, base) = setup("stacked-cli", CHANGED);
+    let lane = temp_root("stacked-cli-lane");
+    let _ = std::fs::remove_dir_all(&lane);
+    git(
+        &donor,
+        &["worktree", "add", "-b", "lane-cli", lane.to_str().unwrap()],
+    );
+
+    let (ok, out, err) = devmap(
+        &lane,
+        &["seed", "--stacked", "--from", donor.to_str().unwrap()],
+    );
+    assert!(ok, "seed --stacked failed: {out}{err}");
+
+    // Add a new caller in the stacked worktree, commit it, and sync the delta.
+    std::fs::write(
+        lane.join("src/lane_caller.rs"),
+        "pub fn lane_caller(x: i32) -> i32 {\n    crate::helper(x)\n}\n",
+    )
+    .unwrap();
+    git(&lane, &["add", "src/lane_caller.rs"]);
+    git(&lane, &["commit", "-m", "add lane caller", "--no-gpg-sign"]);
+
+    let (ok, out, err) = devmap(&lane, &["seed", "--sync-delta"]);
+    assert!(ok, "seed --sync-delta failed: {out}{err}");
+
+    // CLI blast succeeds on stacked worktree and includes the delta caller.
+    let blast = blast_json(&lane, &["--since", &base]);
+    let impacted = names(&blast, "impacted", "qualified_name");
+    assert!(
+        impacted.iter().any(|s| s.ends_with("::lane_caller")),
+        "stacked CLI blast must include delta caller: {impacted:?}\n{blast:#}"
+    );
+
+    // CLI suspects succeeds on stacked worktree for the delta caller.
+    let (ok, out, err) = devmap(
+        &lane,
+        &["--json", "suspects", "lane_caller", "--since", &base],
+    );
+    assert!(ok, "stacked CLI suspects failed: {out}{err}");
+    let suspects: serde_json::Value = serde_json::from_str(&out).expect("suspects json");
+    assert!(
+        !suspects["suspects"].as_array().unwrap().is_empty(),
+        "stacked CLI suspects must find commit touching helper: {suspects:#}"
+    );
+
+    // Unsynced edit triggers walk_incomplete in JSON and warning in human output.
+    std::fs::write(
+        lane.join("src/unsynced.rs"),
+        "pub fn unsynced() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let blast_unsynced = blast_json(&lane, &["--since", &base]);
+    assert!(
+        blast_unsynced.get("walk_incomplete").is_some(),
+        "unsynced stacked CLI blast JSON must carry walk_incomplete: {blast_unsynced:#}"
+    );
+    let (ok, text, err) = devmap(&lane, &["blast", "--since", &base]);
+    assert!(ok, "stacked CLI blast text failed: {text}{err}");
+    assert!(
+        text.contains("warning:"),
+        "unsynced stacked CLI blast text must print warning: {text}"
+    );
+
+    // Route commands answer from the stacked lane (base merged with the synced
+    // delta) rather than refusing: stacked graph_core construction exists, so
+    // a stacked worktree no longer needs its own standalone store for them.
+    for cmd in [
+        vec!["--json", "routes"],
+        vec!["--json", "api-impact", "/api/items"],
+        vec!["--json", "shape-check"],
+    ] {
+        let (ok, out, err) = devmap(&lane, &cmd);
+        assert!(
+            ok,
+            "CLI `{cmd:?}` must answer on a stacked worktree; stdout={out} stderr={err}"
+        );
+        let answer: serde_json::Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("CLI `{cmd:?}` must emit JSON ({e}): {out}"));
+        assert!(
+            answer.is_object(),
+            "CLI `{cmd:?}` must answer with a JSON object: {answer:#}"
+        );
+    }
+}
