@@ -40,6 +40,11 @@ func TestRunnerAttestationHandlesRedirectsPipesPytestQQAndJSRunners(t *testing.T
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "..\n", OutputCaptured: true},
 		},
 		{
+			name: "pytest piped to tee with valid summary fails closed",
+			cmd:  "pytest tests/test_ok.py 2>&1 | tee /tmp/out.log",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "2 passed in 0.04s\n", OutputCaptured: true},
+		},
+		{
 			name: "pytest stdout redirected to /dev/null fails closed",
 			cmd:  "pytest tests/test_ok.py > /dev/null",
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "=== 1 passed in 0.01s ===\n", OutputCaptured: true},
@@ -111,11 +116,6 @@ func TestRunnerAttestationHandlesRedirectsPipesPytestQQAndJSRunners(t *testing.T
 			name: "pytest with 2>&1 and valid summary",
 			cmd:  "pytest tests/test_ok.py 2>&1",
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "=== 2 passed in 0.04s ===\n", OutputCaptured: true},
-		},
-		{
-			name: "pytest piped to tee with valid summary",
-			cmd:  "pytest tests/test_ok.py 2>&1 | tee /tmp/out.log",
-			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "2 passed in 0.04s\n", OutputCaptured: true},
 		},
 		{
 			name: "pytest -qq with explicit summary footer",

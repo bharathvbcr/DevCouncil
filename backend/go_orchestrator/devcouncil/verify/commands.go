@@ -375,17 +375,27 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 		if st.stdoutRedirected {
 			return fmt.Sprintf("%s redirects stdout to a file or /dev/null, hiding test execution output", kind), true
 		}
+		if st.pipedDownstream {
+			return fmt.Sprintf("%s pipes output to a downstream command, which can mask a failing exit code; remove the pipe because the runner already captures command output", kind), true
+		}
 		switch kind {
 		case "pytest":
 			if trimmed == "" {
 				return "pytest exited 0 with empty output (possible os._exit(0) before session summary)", true
 			}
-			if !hasPytestSummaryFooter(cleanText) {
+			passed, failMarker := hasPytestSummaryFooter(cleanText)
+			if failMarker != "" {
+				return fmt.Sprintf("pytest exited 0 but summary reports `%s` tests", failMarker), true
+			}
+			if !passed {
 				return "pytest exited 0 without reporting a `<N> passed ... in <dur>s` session summary", true
 			}
 		case "unittest":
 			if trimmed == "" {
 				return "unittest exited 0 with empty output", true
+			}
+			if hasUnittestFailureFooter(cleanText) {
+				return "unittest exited 0 but output contains `FAILED (` failure footer", true
 			}
 			ran := countAfterPrefix(cleanText, "Ran ")
 			if ran <= 0 {
@@ -398,7 +408,13 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 			if trimmed == "" {
 				return "cargo test exited 0 with empty output", true
 			}
-			running, okLines, passed := parseCargoTestSummary(cleanText)
+			running, okLines, passed, failedResults, failed := parseCargoTestSummary(cleanText)
+			if failedResults > 0 {
+				return "cargo test exited 0 but output contains `test result: FAILED.` summary", true
+			}
+			if failed > 0 {
+				return fmt.Sprintf("cargo test exited 0 but summary reports %d failed tests", failed), true
+			}
 			if okLines == 0 {
 				return "cargo test exited 0 without any `test result: ok.` summary (possible process::exit(0))", true
 			}
@@ -413,16 +429,26 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 				return "go test exited 0 with empty output", true
 			}
 			if hasFlagToken(tokens, "-json") {
-				if !goTestJSONHasPassingTest(cleanText) {
+				hasPass, hasFail := goTestJSONHasPassingTest(cleanText)
+				if hasFail {
+					return "go test -json exited 0 but output contains `\"Action\":\"fail\"` failure event", true
+				}
+				if !hasPass {
 					return "go test -json exited 0 with zero individual `Test` pass events (possible TestMain os.Exit(0) or empty suite)", true
 				}
 				continue
 			}
 			if hasFlagToken(tokens, "-v") {
+				if marker, failed := goTestFailureMarker(cleanText); failed {
+					return fmt.Sprintf("go test -v exited 0 but output contains `%s` failure marker", marker), true
+				}
 				if !strings.Contains(cleanText, "--- PASS:") {
 					return "go test -v exited 0 with zero `--- PASS:` test lines (possible TestMain os.Exit(0) or empty suite)", true
 				}
 				continue
+			}
+			if marker, failed := goTestFailureMarker(cleanText); failed {
+				return fmt.Sprintf("go test exited 0 but output contains `%s` failure marker", marker), true
 			}
 			if !goTestPlainHasAttestedPackage(cleanText) {
 				return "go test exited 0 with zero attested packages (`[no test files]` or `[no tests to run]`)", true
@@ -438,28 +464,44 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 			if trimmed == "" {
 				return "vitest exited 0 with empty output", true
 			}
-			if !hasVitestOrJestPassSummary(cleanText) {
+			passed, failMarker := hasVitestOrJestPassSummary(cleanText)
+			if failMarker != "" {
+				return fmt.Sprintf("vitest exited 0 but summary reports `%s` tests", failMarker), true
+			}
+			if !passed {
 				return "vitest exited 0 without reporting any passed tests", true
 			}
 		case "jest":
 			if trimmed == "" {
 				return "jest exited 0 with empty output", true
 			}
-			if !hasVitestOrJestPassSummary(cleanText) {
+			passed, failMarker := hasVitestOrJestPassSummary(cleanText)
+			if failMarker != "" {
+				return fmt.Sprintf("jest exited 0 but summary reports `%s` tests", failMarker), true
+			}
+			if !passed {
 				return "jest exited 0 without reporting any passed tests", true
 			}
 		case "bun_test":
 			if trimmed == "" {
 				return "bun test exited 0 with empty output", true
 			}
-			if !hasBunTestPassSummary(cleanText) {
+			passed, failMarker := hasBunTestPassSummary(cleanText)
+			if failMarker != "" {
+				return fmt.Sprintf("bun test exited 0 but output contains `%s` failure marker", failMarker), true
+			}
+			if !passed {
 				return "bun test exited 0 without reporting any passed tests", true
 			}
 		case "npm_test", "pnpm_test", "yarn_test":
 			if trimmed == "" {
 				return fmt.Sprintf("%s exited 0 with empty output", strings.ReplaceAll(kind, "_", " ")), true
 			}
-			if !hasGenericJSTestPassSummary(cleanText) {
+			passed, failMarker := hasGenericJSTestPassSummary(cleanText)
+			if failMarker != "" {
+				return fmt.Sprintf("%s exited 0 but summary reports `%s` tests", strings.ReplaceAll(kind, "_", " "), failMarker), true
+			}
+			if !passed {
 				return fmt.Sprintf("%s exited 0 without reporting any passed tests", strings.ReplaceAll(kind, "_", " ")), true
 			}
 		}
@@ -471,12 +513,14 @@ type runnerStage struct {
 	kind             string
 	tokens           []string
 	stdoutRedirected bool
+	pipedDownstream  bool
 }
 
 func classifyTestRunnerStages(command string) []runnerStage {
 	var out []runnerStage
 	for _, rawStage := range splitUnquotedShellStages(command) {
-		for _, rawPipe := range splitUnquotedPipeline(rawStage) {
+		pipeParts := splitUnquotedPipeline(rawStage)
+		for idx, rawPipe := range pipeParts {
 			stage := trimOuterSubshellParens(rawPipe)
 			if stage == "" {
 				continue
@@ -491,6 +535,7 @@ func classifyTestRunnerStages(command string) []runnerStage {
 					kind:             kind,
 					tokens:           tokens,
 					stdoutRedirected: stdoutRedirected,
+					pipedDownstream:  idx < len(pipeParts)-1,
 				})
 			}
 		}
@@ -746,11 +791,6 @@ func consumeShellWord(s string, i int) int {
 	return i
 }
 
-func hasUnquotedRedirectOrPipe(stage string) bool {
-	_, redirected := stripUnquotedRedirects(stage)
-	return redirected || len(splitUnquotedPipeline(stage)) > 1
-}
-
 func classifySingleRunnerStage(command string) (string, []string) {
 	fields := strings.Fields(command)
 	for len(fields) > 0 && isEnvAssignment(fields[0]) {
@@ -964,17 +1004,23 @@ func parseNonNegInt(s string) (int, bool) {
 	return n, true
 }
 
-func hasPytestSummaryFooter(text string) bool {
+func hasPytestSummaryFooter(text string) (hasPass bool, failMarker string) {
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
-		if positiveCountBeforeWord(t, "passed") <= 0 {
+		if !hasPytestDurationSuffix(t) {
 			continue
 		}
-		if hasPytestDurationSuffix(t) {
-			return true
+		if positiveCountBeforeWord(t, "failed") > 0 {
+			return false, "failed"
+		}
+		if positiveCountBeforeWord(t, "error") > 0 || positiveCountBeforeWord(t, "errors") > 0 {
+			return false, "error"
+		}
+		if positiveCountBeforeWord(t, "passed") > 0 {
+			hasPass = true
 		}
 	}
-	return false
+	return hasPass, ""
 }
 
 func hasPytestDurationSuffix(line string) bool {
@@ -1031,7 +1077,17 @@ func hasUnittestOKFooter(text string) bool {
 	return false
 }
 
-func parseCargoTestSummary(text string) (runningBinaries, okResults, passed int) {
+func hasUnittestFailureFooter(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "FAILED" || strings.HasPrefix(t, "FAILED (") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseCargoTestSummary(text string) (runningBinaries, okResults, passed, failedResults, failed int) {
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "Running ") || strings.HasPrefix(t, "Doc-tests ") {
@@ -1040,25 +1096,48 @@ func parseCargoTestSummary(text string) (runningBinaries, okResults, passed int)
 		if strings.HasPrefix(t, "test result: ok.") {
 			okResults++
 			passed += positiveCountBeforeWord(t, "passed")
+			failed += positiveCountBeforeWord(t, "failed")
+		} else if strings.HasPrefix(t, "test result: FAILED.") {
+			failedResults++
+			failed += positiveCountBeforeWord(t, "failed")
 		}
 	}
-	return runningBinaries, okResults, passed
+	return runningBinaries, okResults, passed, failedResults, failed
 }
 
-func goTestJSONHasPassingTest(text string) bool {
+func goTestJSONHasPassingTest(text string) (hasPass, hasFail bool) {
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
 		if !strings.HasPrefix(t, "{") {
 			continue
 		}
+		if strings.Contains(t, `"Action":"fail"`) {
+			hasFail = true
+		}
 		if strings.Contains(t, `"Action":"pass"`) && strings.Contains(t, `"Test":"`) {
-			return true
+			hasPass = true
 		}
 	}
-	return false
+	return hasPass, hasFail
+}
+
+func goTestFailureMarker(text string) (string, bool) {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "--- FAIL:") {
+			return "--- FAIL:", true
+		}
+		if t == "FAIL" || strings.HasPrefix(t, "FAIL\t") || strings.HasPrefix(t, "FAIL ") {
+			return "FAIL", true
+		}
+	}
+	return "", false
 }
 
 func goTestPlainHasAttestedPackage(text string) bool {
+	if _, failed := goTestFailureMarker(text); failed {
+		return false
+	}
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "ok ") || strings.HasPrefix(t, "ok\t") {
@@ -1089,42 +1168,87 @@ func stripANSI(s string) string {
 	return b.String()
 }
 
-func hasVitestOrJestPassSummary(text string) bool {
+func hasVitestOrJestPassSummary(text string) (hasPass bool, failMarker string) {
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "Tests:") || strings.HasPrefix(t, "Tests ") || strings.HasPrefix(t, "Tests\t") {
-			if positiveCountBeforeWord(t, "passed") > 0 {
-				return true
+		isTestsLine := strings.HasPrefix(t, "Tests:") || strings.HasPrefix(t, "Tests ") || strings.HasPrefix(t, "Tests\t")
+		isSuiteLine := strings.HasPrefix(t, "Test Files:") || strings.HasPrefix(t, "Test Files ") || strings.HasPrefix(t, "Test Files\t") ||
+			strings.HasPrefix(t, "Test Suites:") || strings.HasPrefix(t, "Test Suites ") || strings.HasPrefix(t, "Test Suites\t")
+		if !isTestsLine && !isSuiteLine {
+			continue
+		}
+		if positiveCountBeforeWord(t, "failed") > 0 {
+			return false, "failed"
+		}
+		if positiveCountBeforeWord(t, "fail") > 0 {
+			return false, "fail"
+		}
+		if isTestsLine && positiveCountBeforeWord(t, "passed") > 0 {
+			hasPass = true
+		}
+	}
+	return hasPass, ""
+}
+
+func hasBunTestPassSummary(text string) (hasPass bool, failMarker string) {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "(fail) ") {
+			return false, "(fail)"
+		}
+		if !strings.HasPrefix(t, "(pass) ") && !strings.HasPrefix(t, "✓ ") && !strings.HasPrefix(t, "✔ ") {
+			if positiveCountBeforeWord(t, "fail") > 0 {
+				return false, "fail"
+			}
+			if positiveCountBeforeWord(t, "failed") > 0 {
+				return false, "failed"
 			}
 		}
-	}
-	return false
-}
-
-func hasBunTestPassSummary(text string) bool {
-	for _, line := range strings.Split(text, "\n") {
-		t := strings.TrimSpace(line)
 		if positiveCountBeforeWord(t, "pass") > 0 {
-			return true
+			hasPass = true
 		}
 	}
-	return false
+	return hasPass, ""
 }
 
-func hasGenericJSTestPassSummary(text string) bool {
-	if hasVitestOrJestPassSummary(text) || hasBunTestPassSummary(text) {
-		return true
+func hasGenericJSTestPassSummary(text string) (hasPass bool, failMarker string) {
+	if vjPass, vjFail := hasVitestOrJestPassSummary(text); vjFail != "" {
+		return false, vjFail
+	} else if vjPass {
+		hasPass = true
+	}
+	if bunPass, bunFail := hasBunTestPassSummary(text); bunFail != "" {
+		return false, bunFail
+	} else if bunPass {
+		hasPass = true
 	}
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
+		isPassingTestLine := strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "✔ ") ||
+			strings.HasPrefix(t, "(pass) ") || strings.HasPrefix(t, "PASS ") || strings.HasPrefix(t, "ok ")
+		if !isPassingTestLine {
+			if positiveCountBeforeWord(t, "failed") > 0 {
+				return false, "failed"
+			}
+			if positiveCountBeforeWord(t, "fail") > 0 {
+				return false, "fail"
+			}
+			if positiveCountBeforeWord(t, "failing") > 0 {
+				return false, "failing"
+			}
+			if (strings.HasPrefix(t, "ℹ fail ") || strings.HasPrefix(t, "# fail ") || strings.HasPrefix(t, "fail ")) &&
+				countAfterPrefix(t, "fail ") > 0 {
+				return false, "fail"
+			}
+		}
 		if positiveCountBeforeWord(t, "passed") > 0 || positiveCountBeforeWord(t, "passing") > 0 {
-			return true
+			hasPass = true
 		}
 		if countAfterPrefix(t, "pass ") > 0 {
-			return true
+			hasPass = true
 		}
 	}
-	return false
+	return hasPass, ""
 }
 
 // verifyShell names the shell a verification command runs under on goos, and

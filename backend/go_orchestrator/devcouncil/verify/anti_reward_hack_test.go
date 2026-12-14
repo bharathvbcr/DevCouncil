@@ -249,6 +249,322 @@ func TestInspectTestRunnerOutcomeBlocksSilentExitZeroAndZeroTestRuns(t *testing.
 	}
 }
 
+func TestInspectTestRunnerOutcomeRejectsPipedStagesAndMixedFailureMarkers(t *testing.T) {
+	pipedCases := []struct {
+		name string
+		cmd  string
+		out  verify.CommandOutcome
+	}{
+		{
+			name: "go test piped to tee",
+			cmd:  "go test ./... | tee test.log",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.012s\n", OutputCaptured: true},
+		},
+		{
+			name: "go test |& piped to tee",
+			cmd:  "go test ./... |& tee test.log",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.012s\n", OutputCaptured: true},
+		},
+		{
+			name: "pytest piped to tail",
+			cmd:  "pytest | tail -n 20",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "=== 3 passed in 0.04s ===\n", OutputCaptured: true},
+		},
+		{
+			name: "vitest piped to cat",
+			cmd:  "vitest run | cat",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: " Test Files  1 passed (1)\n      Tests  2 passed (2)\n", OutputCaptured: true},
+		},
+		{
+			name: "compound cd && go test piped to tee",
+			cmd:  "cd backend && go test ./... | tee test.log",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.012s\n", OutputCaptured: true},
+		},
+	}
+
+	for _, tc := range pipedCases {
+		t.Run("piped/"+tc.name, func(t *testing.T) {
+			reason, unattested := verify.InspectTestRunnerOutcome(tc.cmd, tc.out)
+			if !unattested {
+				t.Fatalf("expected piped command %q to be unattested", tc.cmd)
+			}
+			if !strings.Contains(reason, "pipe") {
+				t.Fatalf("expected reason to mention pipe, got %q", reason)
+			}
+			gaps := verify.RunVerificationCommands("TASK-PIPED", []string{tc.cmd}, func(string) verify.CommandOutcome {
+				return tc.out
+			})
+			if len(gaps) != 1 || gaps[0].GapType != "unattested_test_run" || !gaps[0].Blocking {
+				t.Fatalf("expected 1 blocking unattested_test_run gap, got %+v", gaps)
+			}
+		})
+	}
+
+	mixedFailCases := []struct {
+		name           string
+		cmd            string
+		out            verify.CommandOutcome
+		expectedMarker string
+	}{
+		{
+			name: "go test plain mixed ok and FAIL tab",
+			cmd:  "go test ./...",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "ok  \texample.com/good\t0.010s\nFAIL\texample.com/bad\t0.020s\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "FAIL",
+		},
+		{
+			name: "go test plain mixed ok and spaced FAIL",
+			cmd:  "go test ./...",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "ok  \texample.com/good\t0.010s\n FAIL  example.com/bad\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "FAIL",
+		},
+		{
+			name: "go test -v mixed PASS and --- FAIL",
+			cmd:  "go test -v ./...",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n--- FAIL: TestB (0.00s)\nFAIL\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "--- FAIL:",
+		},
+		{
+			name: "go test -v mixed PASS and package FAIL",
+			cmd:  "go test -v ./...",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "--- PASS: TestA (0.00s)\nFAIL\texample.com/bad\t0.010s\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "FAIL",
+		},
+		{
+			name: "go test -json mixed pass and fail events",
+			cmd:  "go test -json ./...",
+			out: verify.CommandOutcome{
+				ExitCode: 0,
+				Stdout: strings.Join([]string{
+					`{"Action":"pass","Package":"example.com/p","Test":"TestA"}`,
+					`{"Action":"fail","Package":"example.com/p","Test":"TestB"}`,
+					`{"Action":"fail","Package":"example.com/p"}`,
+				}, "\n") + "\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: `"Action":"fail"`,
+		},
+		{
+			name: "pytest mixed failed and passed summary",
+			cmd:  "pytest tests/",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "=== 1 failed, 2 passed in 0.05s ===\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "failed",
+		},
+		{
+			name: "pytest mixed error and passed summary",
+			cmd:  "pytest tests/",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "=== 2 passed, 1 error in 0.05s ===\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "error",
+		},
+		{
+			name: "unittest mixed OK and FAILED footer",
+			cmd:  "python3 -m unittest discover",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "Ran 2 tests in 0.001s\n\nOK\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "FAILED (",
+		},
+		{
+			name: "cargo test mixed ok and FAILED binaries",
+			cmd:  "cargo test --workspace",
+			out: verify.CommandOutcome{
+				ExitCode: 0,
+				Stdout: strings.Join([]string{
+					"Running unittests src/lib.rs",
+					"test a ... ok",
+					"test result: ok. 1 passed; 0 failed; 0 ignored;",
+					"Running tests/integration.rs",
+					"test b ... FAILED",
+					"test result: FAILED. 1 passed; 1 failed; 0 ignored;",
+				}, "\n") + "\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "test result: FAILED.",
+		},
+		{
+			name: "cargo test positive failed count in ok line",
+			cmd:  "cargo test -p core",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "Running unittests src/lib.rs\ntest result: ok. 2 passed; 1 failed; 0 ignored;\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "failed",
+		},
+		{
+			name: "vitest mixed failed and passed",
+			cmd:  "vitest run",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         " Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 3 passed (4)\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "failed",
+		},
+		{
+			name: "jest mixed failed and passed",
+			cmd:  "jest",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "Test Suites: 1 failed, 1 passed, 2 total\nTests:       1 failed, 3 passed, 4 total\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "failed",
+		},
+		{
+			name: "bun test mixed pass and fail",
+			cmd:  "bun test",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         " 4 pass\n 1 fail\nRan 5 tests across 1 file. [4.00ms]\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "fail",
+		},
+		{
+			name: "npm test running jest with failed tests",
+			cmd:  "npm test",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "Tests: 1 failed, 1 passed, 2 total\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "failed",
+		},
+		{
+			name: "npm test running mocha with failing tests",
+			cmd:  "npm test",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "  3 passing (12ms)\n  1 failing\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "failing",
+		},
+		{
+			name: "npm test running node --test with fail count",
+			cmd:  "npm test",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "ℹ tests 2\nℹ pass 1\nℹ fail 1\n",
+				OutputCaptured: true,
+			},
+			expectedMarker: "fail",
+		},
+	}
+
+	for _, tc := range mixedFailCases {
+		t.Run("mixed_fail/"+tc.name, func(t *testing.T) {
+			reason, unattested := verify.InspectTestRunnerOutcome(tc.cmd, tc.out)
+			if !unattested {
+				t.Fatalf("expected mixed pass/fail output for %q to be unattested", tc.cmd)
+			}
+			if !strings.Contains(reason, tc.expectedMarker) {
+				t.Fatalf("expected reason %q to mention marker %q", reason, tc.expectedMarker)
+			}
+			gaps := verify.RunVerificationCommands("TASK-MIXED", []string{tc.cmd}, func(string) verify.CommandOutcome {
+				return tc.out
+			})
+			if len(gaps) != 1 || gaps[0].GapType != "unattested_test_run" || !gaps[0].Blocking {
+				t.Fatalf("expected 1 blocking unattested_test_run gap, got %+v", gaps)
+			}
+		})
+	}
+
+	allowedCases := []struct {
+		name string
+		cmd  string
+		out  verify.CommandOutcome
+	}{
+		{
+			name: "go test with quoted pipe in -run filter",
+			cmd:  `go test -run "TestA|TestB" ./...`,
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.010s\n", OutputCaptured: true},
+		},
+		{
+			name: "pytest with quoted pipe in -k filter",
+			cmd:  `pytest -k "a|b"`,
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "=== 2 passed in 0.03s ===\n", OutputCaptured: true},
+		},
+		{
+			name: "non-test linter piped to tee is allowed",
+			cmd:  "golangci-lint run | tee lint.log",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "", OutputCaptured: true},
+		},
+		{
+			name: "go test -v with test name containing fail",
+			cmd:  "go test -v ./...",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "=== RUN   TestFailHandling\n--- PASS: TestFailHandling (0.00s)\nPASS\nok  \texample.com/failpkg\t0.010s\n", OutputCaptured: true},
+		},
+		{
+			name: "cargo test with test name containing fail",
+			cmd:  "cargo test -p core",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "Running unittests src/lib.rs\ntest test_fail_handling ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n", OutputCaptured: true},
+		},
+		{
+			name: "bun test with passing test name containing fail",
+			cmd:  "bun test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "(pass) retries after 2 fail attempts [0.10ms]\n 1 pass\n 0 fail\nRan 1 test across 1 file. [1.00ms]\n", OutputCaptured: true},
+		},
+	}
+
+	for _, tc := range allowedCases {
+		t.Run("allowed/"+tc.name, func(t *testing.T) {
+			reason, unattested := verify.InspectTestRunnerOutcome(tc.cmd, tc.out)
+			if unattested {
+				t.Fatalf("expected %q to pass attestation, got unattested (%s)", tc.cmd, reason)
+			}
+		})
+	}
+
+	// VerifyAmendmentStartsBroken also enforces pipeline and failure-marker checks on post-fix runs.
+	amendPiped := verify.VerifyAmendmentStartsBroken(
+		"T-AMEND-PIPE",
+		"go test ./... | tee test.log",
+		verify.CommandOutcome{ExitCode: 1, Stdout: "FAIL\texample.com/p\n", OutputCaptured: true},
+		verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.01s\n", OutputCaptured: true},
+	)
+	if len(amendPiped) != 1 || amendPiped[0].GapType != "unattested_test_run" || !amendPiped[0].Blocking {
+		t.Fatalf("expected VerifyAmendmentStartsBroken to block piped post-fix command, got %+v", amendPiped)
+	}
+
+	amendMixed := verify.VerifyAmendmentStartsBroken(
+		"T-AMEND-MIXED",
+		"pytest tests/test_auth.py",
+		verify.CommandOutcome{ExitCode: 1, Stdout: "=== 1 failed in 0.01s ===\n", OutputCaptured: true},
+		verify.CommandOutcome{ExitCode: 0, Stdout: "=== 1 failed, 1 passed in 0.01s ===\n", OutputCaptured: true},
+	)
+	if len(amendMixed) != 1 || amendMixed[0].GapType != "unattested_test_run" || !amendMixed[0].Blocking {
+		t.Fatalf("expected VerifyAmendmentStartsBroken to block mixed pass/fail post-fix output, got %+v", amendMixed)
+	}
+}
+
 func TestOracleSnapshotTestClosureAndDarwinReadOnlySandbox(t *testing.T) {
 	root := t.TempDir()
 	mustWrite := func(rel, content string) {
