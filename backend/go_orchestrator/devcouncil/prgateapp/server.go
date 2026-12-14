@@ -571,7 +571,10 @@ func (s *Server) processJob(job prGateJob) {
 		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
 		notifyCancel()
 	}
-	if postErr == nil && nonDegraded && !job.isSuperseded() && s.stateStore != nil && job.prKey.valid() {
+	// Advance the incremental baseline only on an accepted (success) verdict.
+	// A blocking but non-degraded failure must stay inside the next run's
+	// range, or its unresolved findings would drop out of enforcement.
+	if postErr == nil && nonDegraded && checkReq.Conclusion == "success" && !job.isSuperseded() && s.stateStore != nil && job.prKey.valid() {
 		mergeBase := report.MergeBaseSHA
 		if !gitrev.IsSHA40(mergeBase) {
 			mergeBase = ""
