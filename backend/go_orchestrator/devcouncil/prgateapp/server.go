@@ -31,6 +31,7 @@ type ServerConfig struct {
 	WebhookSecret      string
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
+	IntentPublisher    IntentPublisher
 	Runner             Runner
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
@@ -391,6 +392,14 @@ func (s *Server) processJob(job prGateJob) {
 			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 		} else {
 			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+			// Publish structured, scrubbed autofix intent to the unified relay
+			// queue on failing non-degraded runs. Failures degrade gracefully
+			// so the GitHub Check Run is never blocked or failed.
+			if s.cfg.IntentPublisher != nil && checkReq.Conclusion == "failure" && !isReportDegraded(report) {
+				if intent, intentErr := BuildScrubbedAutoFixIntent(ctx, ev, job.owner, job.repoName, prNum, report, s.cfg.Scrubber, time.Now()); intentErr == nil {
+					_ = s.cfg.IntentPublisher.PublishIntent(ctx, intent)
+				}
+			}
 		}
 	}
 
@@ -458,12 +467,16 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 	return &req
 }
 
-func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {
-	isDegraded := len(report.Degraded) > 0 ||
+func isReportDegraded(report prgate.Report) bool {
+	return len(report.Degraded) > 0 ||
 		report.Summary.Degraded > 0 ||
 		len(report.Blast.Degraded) > 0 ||
 		report.Blast.Error ||
 		report.Outcome == prgate.OutcomeError
+}
+
+func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {
+	isDegraded := isReportDegraded(report)
 
 	// CRITICAL INVARIANT: Degraded NEVER maps to `neutral` or `success`.
 	conclusion := "failure"
