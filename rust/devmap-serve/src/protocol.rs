@@ -1577,6 +1577,20 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                     ));
                 }
             }
+            // These values reach git as revision arguments; one shaped like an
+            // option (`--output=<path>`) would be parsed as one. No git ref
+            // can start with `-`.
+            for (field, value) in [
+                ("target_a", Some(target_a.as_str())),
+                ("target_b", Some(target_b.as_str())),
+                ("base_ref", base_ref.as_deref()),
+            ] {
+                if value.is_some_and(|v| v.trim_start().starts_with('-')) {
+                    return Err(format!(
+                        "semantic_conflicts {field} must not start with '-'"
+                    ));
+                }
+            }
             if *limit == 0 {
                 return Err("semantic_conflicts limit must be at least 1".to_string());
             }
@@ -3863,6 +3877,38 @@ mod tests {
         );
         assert!(validate_request(&deps(f32::INFINITY)).is_err());
         assert!(validate_request(&deps(f32::NEG_INFINITY)).is_err());
+    }
+
+    /// Semantic-conflict revisions reach git as arguments, so a value shaped
+    /// like an option (`--output=<path>` makes `git diff` write a file) is
+    /// refused before dispatch.
+    #[test]
+    fn semantic_conflicts_refuses_option_shaped_revisions() {
+        let request = |target_a: &str, target_b: &str, base_ref: Option<&str>| IpcRequest {
+            version: 1,
+            command: IpcCommand::SemanticConflicts {
+                target_a: target_a.to_string(),
+                target_b: target_b.to_string(),
+                base_ref: base_ref.map(str::to_string),
+                limit: 16,
+            },
+        };
+        assert!(validate_request(&request("branch-a", "branch-b", Some("main"))).is_ok());
+        assert!(validate_request(&request("branch-a", "branch-b", None)).is_ok());
+        for bad in ["--output=/tmp/pwn", " -o", "-"] {
+            assert!(
+                validate_request(&request("branch-a", "branch-b", Some(bad))).is_err(),
+                "base_ref {bad:?} must be refused"
+            );
+            assert!(
+                validate_request(&request(bad, "branch-b", None)).is_err(),
+                "target_a {bad:?} must be refused"
+            );
+            assert!(
+                validate_request(&request("branch-a", bad, None)).is_err(),
+                "target_b {bad:?} must be refused"
+            );
+        }
     }
 
     /// The declared limits are a contract, not just relative bounds.

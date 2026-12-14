@@ -6165,6 +6165,23 @@ fn run_git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     run_git_checked(dir, args)
 }
 
+/// Resolves a caller-supplied revision to a commit id. `--end-of-options`
+/// keeps a value shaped like an option (`--output=<path>`) from being parsed
+/// as one, and every later git argument is then the returned id, never the
+/// caller's text.
+fn resolve_commit_sha(dir: &Path, rev: &str) -> Result<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = run_git_bytes(dir, &["rev-parse", "--verify", "--end-of-options", &spec])?;
+    let sha = String::from_utf8(out)
+        .context("git rev-parse printed a non-UTF-8 commit id")?
+        .trim()
+        .to_string();
+    if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("git rev-parse did not print a commit id for {rev}");
+    }
+    Ok(sha)
+}
+
 fn parse_nul_name_status(stdout: &[u8]) -> Vec<(String, ConflictDeltaKind)> {
     let mut out = Vec::new();
     let mut iter = stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
@@ -6272,6 +6289,7 @@ fn collect_target_dirty_nodes(
     let target_path = Path::new(target);
     let is_worktree = target_path.is_dir();
     let git_dir = if is_worktree { target_path } else { repo_root };
+    let mut target_sha = String::new();
 
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
     cancel.check()?;
@@ -6291,13 +6309,12 @@ fn collect_target_dirty_nodes(
             }
         }
     } else {
-        // Verify branch/rev exists before diffing.
-        let verify_spec = format!("{target}^{{commit}}");
-        run_git_bytes(repo_root, &["rev-parse", "--verify", &verify_spec])
+        // Every later diff names the commit id, never the caller's text.
+        target_sha = resolve_commit_sha(repo_root, target)
             .with_context(|| format!("target revision or worktree not found: {target}"))?;
         let diff_out = run_git_bytes(
             repo_root,
-            &["diff", "--name-status", "-z", base_ref, target, "--"],
+            &["diff", "--name-status", "-z", base_ref, &target_sha, "--"],
         )?;
         for (p, k) in parse_nul_name_status(&diff_out) {
             delta_map.insert(p, k);
@@ -6377,7 +6394,7 @@ fn collect_target_dirty_nodes(
                     "--unified=0",
                     "--no-color",
                     base_ref,
-                    target,
+                    &target_sha,
                     "--",
                     &rel_path,
                 ],
@@ -6480,6 +6497,9 @@ pub fn query_semantic_conflicts(
             "base revision could not be resolved for semantic conflict comparison",
         ));
     };
+    // Resolved once: every diff and `show` below names this commit id.
+    let base_sha = resolve_commit_sha(repo_root, &base_sha)
+        .with_context(|| format!("base revision not found: {base_sha}"))?;
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
     let indexed_hashes = store.latest_file_hashes()?;
@@ -13624,6 +13644,80 @@ pub fn beta() -> i32 {
         );
         assert!(report.direct_symbols.is_empty());
         assert!(report.caller_callee_links.is_empty());
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A revision shaped like an option must never reach git as one:
+    /// `git diff --output=<path>` writes a file wherever the server can.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_option_shaped_revisions_never_reach_git_as_options() {
+        let root = temp_repo_dir("sem-option-rev");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "pub fn alpha() -> i32 {\n    1\n}\n";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("1\n}", "2\n}"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        let lane = add_lane(&anchor, &root, "lane-a");
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let planted = root.join("planted-output");
+        let option = format!("--output={}", planted.display());
+        let lane_target = lane.to_str().unwrap();
+        for (target_a, target_b, base) in [
+            ("branch-a", "main", Some(option.as_str())),
+            (lane_target, "main", Some(option.as_str())),
+            (option.as_str(), "main", Some("main")),
+            ("branch-a", option.as_str(), Some("main")),
+        ] {
+            let result = query_semantic_conflicts(
+                &anchor,
+                &store,
+                target_a,
+                target_b,
+                base,
+                16,
+                &crate::Cancel::new(),
+            );
+            assert!(
+                result.is_err(),
+                "an option-shaped revision must be refused \
+                 (target_a={target_a:?}, target_b={target_b:?}, base={base:?}): {result:?}"
+            );
+            assert!(
+                !planted.exists(),
+                "git parsed a revision as an option and wrote {}",
+                planted.display()
+            );
+        }
+
+        let report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "branch-a",
+            "main",
+            Some("main"),
+            16,
+            &crate::Cancel::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.base_head_sha.as_deref(),
+            Some(git_head(&anchor).as_str()),
+            "the base is reported as the commit id every diff used"
+        );
 
         let _ = remove_readonly_tree(&root);
     }
