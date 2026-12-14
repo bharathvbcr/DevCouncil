@@ -13,7 +13,10 @@ import (
 
 // supersedeOnFinalGitHub holds the final verdict update for one head SHA
 // until the job context is cancelled, then fails it with the context error:
-// the job is superseded while its last publish is in flight.
+// the job is superseded while its last publish is in flight. Like a real
+// client, it fails any other update whose context is already cancelled, so
+// the cancelled completion only lands when the cleanup uses a context of its
+// own rather than the cancelled job context.
 type supersedeOnFinalGitHub struct {
 	*fakeGitHub
 	sha          string
@@ -30,6 +33,9 @@ func (g *supersedeOnFinalGitHub) UpdateCheckRun(ctx context.Context, token, owne
 		case <-time.After(5 * time.Second):
 			return nil, context.DeadlineExceeded
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return g.fakeGitHub.UpdateCheckRun(ctx, token, owner, repo, id, req)
 }
