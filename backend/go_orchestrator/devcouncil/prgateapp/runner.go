@@ -257,25 +257,6 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 		return nil, err
 	}
 
-	// Fetch a bounded set of overlapping sibling PR head SHAs while fetchEnv
-	// still holds credentials; purge immediately afterward.
-	dedupDegraded := append([]string(nil), req.DedupDegraded...)
-	var fetchedSiblings []SiblingPR
-	for _, sib := range req.Siblings {
-		if len(fetchedSiblings) >= MaxSiblingFetches {
-			break
-		}
-		if !gitrev.IsSHA40(sib.HeadSHA) {
-			dedupDegraded = append(dedupDegraded, fmt.Sprintf("invalid_sibling_sha_pr_%d", sib.Number))
-			continue
-		}
-		if _, err := gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", sib.HeadSHA); err != nil {
-			dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_fetch_failed_pr_%d", sib.Number))
-			continue
-		}
-		fetchedSiblings = append(fetchedSiblings, sib)
-	}
-
 	shallowPath := filepath.Join(repoDir, ".git", "shallow")
 	fetchedDepth := initialDepth
 	deepenStep := initialDepth
@@ -315,6 +296,90 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 		fetchedDepth += step
 		deepenStep *= 2
 	}
+
+	// Fetch a bounded set of overlapping sibling PR base/head SHAs with bounded
+	// deepening while fetchEnv still holds credentials; purge immediately afterward.
+	dedupDegraded := append([]string(nil), req.DedupDegraded...)
+	var fetchedSiblings []SiblingPR
+	for _, sib := range req.Siblings {
+		if len(fetchedSiblings) >= MaxSiblingFetches {
+			dedupDegraded = append(dedupDegraded, "sibling_fetches_truncated")
+			break
+		}
+		if !gitrev.IsSHA40(sib.HeadSHA) {
+			dedupDegraded = append(dedupDegraded, fmt.Sprintf("invalid_sibling_sha_pr_%d", sib.Number))
+			continue
+		}
+		sibBaseRef := req.BaseSHA
+		if sib.BaseSHA != "" {
+			if !gitrev.IsSHA40(sib.BaseSHA) {
+				dedupDegraded = append(dedupDegraded, fmt.Sprintf("invalid_sibling_base_sha_pr_%d", sib.Number))
+				continue
+			}
+			sibBaseRef = sib.BaseSHA
+		}
+
+		fetchArgs := []string{"fetch", "--no-tags", fmt.Sprintf("--depth=%d", initialDepth), "origin", sib.HeadSHA}
+		if sibBaseRef != sib.HeadSHA && sibBaseRef != req.BaseSHA && sibBaseRef != req.HeadSHA {
+			fetchArgs = append(fetchArgs, sibBaseRef)
+		}
+		if _, err := gitRun(fetchEnv, fetchArgs...); err != nil {
+			dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_fetch_failed_pr_%d", sib.Number))
+			continue
+		}
+
+		sibFetchedDepth := initialDepth
+		sibDeepenStep := initialDepth
+		sibResolved := false
+		for attempt := 0; ; attempt++ {
+			sibMB, sibMBErr := gitRun(noAuthGitEnv, "merge-base", sibBaseRef, sib.HeadSHA)
+			commonMB, commonMBErr := gitRun(noAuthGitEnv, "merge-base", req.HeadSHA, sib.HeadSHA)
+			sibOK := sibMBErr == nil && gitrev.IsSHA40(sibMB)
+			commonOK := commonMBErr == nil && gitrev.IsSHA40(commonMB)
+			if sibOK && commonOK {
+				sibResolved = true
+				break
+			}
+			if runCtx.Err() != nil {
+				dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
+				break
+			}
+			if _, statErr := os.Stat(shallowPath); statErr != nil {
+				dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
+				break
+			}
+			if attempt >= maxDeepenAttempts || sibFetchedDepth >= maxDepth {
+				dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
+				break
+			}
+			step := sibDeepenStep
+			if remaining := maxDepth - sibFetchedDepth; step > remaining {
+				step = remaining
+			}
+			deepenRefs := uniqueRefs(sib.HeadSHA, func() string {
+				if !sibOK {
+					return sibBaseRef
+				}
+				return ""
+			}(), func() string {
+				if !commonOK {
+					return req.HeadSHA
+				}
+				return ""
+			}())
+			deepenArgs := append([]string{"fetch", "--no-tags", fmt.Sprintf("--deepen=%d", step), "origin"}, deepenRefs...)
+			if _, err := gitRun(fetchEnv, deepenArgs...); err != nil {
+				dedupDegraded = append(dedupDegraded, fmt.Sprintf("sibling_fetch_failed_pr_%d", sib.Number))
+				break
+			}
+			sibFetchedDepth += step
+			sibDeepenStep *= 2
+		}
+		if sibResolved {
+			fetchedSiblings = append(fetchedSiblings, sib)
+		}
+	}
+	dedupDegraded = dedupAndSortStrings(dedupDegraded)
 
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
 	// askpass helper IMMEDIATELY after `git fetch` — before checking out
@@ -568,4 +633,19 @@ func ensurePathOutside(root, candidate string) error {
 		return fmt.Errorf("refusing binary %q inside untrusted repository checkout", candidate)
 	}
 	return nil
+}
+
+func uniqueRefs(refs ...string) []string {
+	seen := make(map[string]struct{}, len(refs))
+	out := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if ref == "" {
+			continue
+		}
+		if _, ok := seen[ref]; !ok {
+			seen[ref] = struct{}{}
+			out = append(out, ref)
+		}
+	}
+	return out
 }
