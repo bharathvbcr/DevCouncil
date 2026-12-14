@@ -463,6 +463,10 @@ fn run_hook_inner(
                 let stem = session_log::session_file_stem(&session);
                 let _ = claim_once(&marker_dir(root), &format!("{MARKER_PREFIX}start.{stem}"));
             }
+            record_session_start_attribution_capability(
+                &selection.roots,
+                session_log::host_session_id_from_env().is_some(),
+            );
             let stdout = session_start_sync(executable, &selection)?;
             Ok(HookOutcome {
                 exit_code: 0,
@@ -1516,6 +1520,18 @@ fn session_started_at(dir: &Path, stem: &str) -> Option<SystemTime> {
                 .ok()
         })
         .min()
+}
+
+/// Record attribution capability beside each resolved root's store when
+/// `SessionStart` inherits a recognized host session environment variable.
+fn record_session_start_attribution_capability(roots: &[PathBuf], host_session_present: bool) {
+    if !host_session_present {
+        return;
+    }
+    for root in roots {
+        let db = state_dir(root).join("codeintel").join("devmap.sqlite");
+        let _ = session_log::record_attribution_capability(&db);
+    }
 }
 
 /// Remind a session that has made no DevMap query, on the human's turn.
@@ -10668,6 +10684,36 @@ mod tests {
         store_bearing(&root);
         session_log::append_query(&store_db(&root), None, "devmap_search", None, None, None, 1);
         assert!(prompt(&root, "s-1").stdout.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_repo_emits_prompt_nudge_after_startup_attribution_capability() {
+        let root = scratch("prompt-fresh-bootstrap");
+        store_bearing(&root);
+        let db = store_db(&root);
+        assert!(!session_log::attribution_seen(&db));
+        assert!(prompt(&root, "fresh-1").stdout.is_none());
+
+        // SessionStart without a recognized host session env var stays silent.
+        record_session_start_attribution_capability(std::slice::from_ref(&root), false);
+        assert!(!session_log::attribution_seen(&db));
+        assert!(prompt(&root, "fresh-1").stdout.is_none());
+
+        // SessionStart (or MCP initialize) with a recognized host session env
+        // var records capability without recording a fake query.
+        record_session_start_attribution_capability(std::slice::from_ref(&root), true);
+        assert!(session_log::attribution_seen(&db));
+        assert!(!session_log::session_has_queried(&db, "fresh-1"));
+
+        let first = prompt(&root, "fresh-1");
+        assert_eq!(first.exit_code, 0);
+        let text = nudge_text(&first).expect("fresh repo must nudge after startup capability");
+        assert!(text.contains("devmap_search"), "{text}");
+
+        // Once the session queries DevMap, subsequent prompts go silent.
+        session_log::append_query(&db, Some("fresh-1"), "devmap_search", None, None, None, 1);
+        assert!(prompt(&root, "fresh-1").stdout.is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -767,10 +767,16 @@ pub(crate) fn zero_query_sessions_warning(db: &Path) -> Option<String> {
         }
     }
     (zero_query > 0).then(|| {
+        let attribution_note = if !session_log::attribution_seen(db) {
+            "; session attribution has not been seen on this store (`attribution_seen` is false, \
+             so `UserPromptSubmit` nudges are suppressed — check `session_attribution_warning`)"
+        } else {
+            ""
+        };
         format!(
             "{zero_query} of the {inspected} most recent DevMap session report(s) recorded zero \
              DevMap queries; verify Claude hooks (`profile_hooks_warning`) and ensure agents use \
-             `devmap_*` MCP tools or `devmap` CLI queries"
+             `devmap_*` MCP tools or `devmap` CLI queries{attribution_note}"
         )
     })
 }
@@ -1393,6 +1399,20 @@ mod tests {
         let warning = zero_query_sessions_warning(&db).expect("expected telemetry warning");
         assert!(warning.contains("1 of the 2"), "{warning}");
         assert!(warning.contains("zero DevMap queries"), "{warning}");
+        assert!(
+            warning.contains("attribution_seen"),
+            "expected attribution gap note when attribution_seen is false: {warning}"
+        );
+
+        // Once attribution capability is recorded, the attribution gap note disappears.
+        fs::write(&db, b"").unwrap();
+        assert!(session_log::record_attribution_capability(&db).unwrap());
+        let after_cap = zero_query_sessions_warning(&db).expect("expected telemetry warning");
+        assert!(after_cap.contains("1 of the 2"), "{after_cap}");
+        assert!(
+            !after_cap.contains("attribution_seen"),
+            "unexpected attribution gap note after attribution_seen became true: {after_cap}"
+        );
         let _ = fs::remove_dir_all(db.parent().unwrap());
     }
 }
