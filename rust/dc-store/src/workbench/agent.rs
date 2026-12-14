@@ -6,7 +6,9 @@
 //! every DevCouncil host shares one authoritative implementation with zero
 //! client-side pagination or process-wide repository locks.
 
-use super::{Affected, Entity, Error, Input, MAX_INTEGER, Result, record_change, replace_links};
+use super::{
+    Affected, CapExceeded, Entity, Error, Input, MAX_INTEGER, Result, record_change, replace_links,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 
@@ -57,12 +59,17 @@ impl Default for AgentCaps {
     }
 }
 
-fn cap_error(name: &str, limit: usize, got: usize) -> Error {
+fn cap_error(name: &'static str, limit: usize, got: usize) -> Error {
     Error {
         code: "cap_exceeded",
         message: format!(
             "cap {name} exceeded: limit {limit}, {got} requested; nothing was written and nothing was truncated"
         ),
+        cap: Some(CapExceeded {
+            cap: name,
+            limit: i64::try_from(limit).unwrap_or(i64::MAX),
+            current: i64::try_from(got).unwrap_or(i64::MAX),
+        }),
     }
 }
 
@@ -225,6 +232,7 @@ fn find_log_region(logs: &str) -> Result<LogRegion> {
         Error {
         code: "log_region_damaged",
         message: "the agent log block in this task's logs is damaged (an unpaired or repeated marker); a person must repair or delete it before an agent can append".into(),
+        cap: None,
     }
     };
     let Some(begin) = logs.find(AGENT_LOG_BEGIN) else {
@@ -420,6 +428,7 @@ fn require_repository(conn: &Connection, repo: &str) -> Result<()> {
         return Err(Error {
             code: "repository_unmapped",
             message: format!("repository {repo} is not registered"),
+            cap: None,
         });
     }
     Ok(())
@@ -592,6 +601,11 @@ pub(super) fn propose_item(input: &Input<'_>, now: i64) -> Result<String> {
                 "cap open_proposed_per_repository exceeded: limit {}, {} open agent-proposed backlog tasks; nothing was written and nothing was truncated",
                 caps.open_proposed, got
             ),
+            cap: Some(CapExceeded {
+                cap: "open_proposed_per_repository",
+                limit: i64::try_from(caps.open_proposed).unwrap_or(i64::MAX),
+                current: i64::try_from(got).unwrap_or(i64::MAX),
+            }),
         });
     }
 
@@ -627,6 +641,7 @@ pub(super) fn propose_item(input: &Input<'_>, now: i64) -> Result<String> {
             message:
                 "a task already exists under the host-minted id; this is a replay, not a new write"
                     .into(),
+            cap: None,
         });
     }
 
@@ -641,6 +656,7 @@ pub(super) fn propose_item(input: &Input<'_>, now: i64) -> Result<String> {
                 message: format!(
                     "this request id ({reserve_req}) is already recorded in the task's agent log; it is not applied again"
                 ),
+                cap: None,
             });
         }
         let entry = format!(
@@ -712,6 +728,7 @@ pub(super) fn propose_item(input: &Input<'_>, now: i64) -> Result<String> {
             'priority', 2,
             'severity', NULL,
             'owner', NULL,
+            'owner_account_id', NULL,
             'position', 0,
             'primary_repository_id', ?4,
             'home_workspace_id', NULL,
@@ -843,6 +860,7 @@ pub(super) fn update_item(input: &Input<'_>, now: i64) -> Result<String> {
         return Err(Error {
             code: "status_refused",
             message: "an agent may move its own task to in_progress or review only; done is a person's acceptance and is never an agent's move".into(),
+            cap: None,
         });
     }
     if req_log.len() > caps.log_append_bytes {
@@ -862,6 +880,7 @@ pub(super) fn update_item(input: &Input<'_>, now: i64) -> Result<String> {
             message: format!(
                 "the task this session holds ({id}) is not a live board item linked to exactly this session's repository, so there is no own task to write; proposing backlog tasks still works"
             ),
+            cap: None,
         });
     }
 
@@ -874,12 +893,14 @@ pub(super) fn update_item(input: &Input<'_>, now: i64) -> Result<String> {
         return Err(Error {
             code: "revision_conflict",
             message: format!("expected revision {expected}; current revision is {current_rev}"),
+            cap: None,
         });
     }
     if current_status == "done" {
         return Err(Error {
             code: "status_refused",
             message: "the task is done; an agent does not reopen a task a person accepted".into(),
+            cap: None,
         });
     }
 
@@ -987,6 +1008,7 @@ pub(super) fn update_item(input: &Input<'_>, now: i64) -> Result<String> {
             message: format!(
                 "this request id ({request_id}) is already recorded in the task's agent log; it is not applied again"
             ),
+            cap: None,
         });
     }
     if summary.is_empty() {

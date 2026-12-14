@@ -88,6 +88,10 @@ const FEATURE_OFF_SAFE: &[(&str, &[&str])] = &[
         &[
             "against_a_real_repository",
             "blob_reads_and_budget",
+            // Budgeted scans and merge summaries over a fake graph and real
+            // git; no grammar. Verified with `cargo check -p dc-regress
+            // --no-default-features --all-targets`.
+            "budgeted_partial_coverage",
             // Diff-prefix and odd-path parsing against real git; no grammar.
             // Verified with `cargo check -p dc-regress --no-default-features
             // --all-targets`.
