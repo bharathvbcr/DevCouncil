@@ -326,3 +326,90 @@ fn latest_symbols_for_files_chunks_above_512_paths_with_exact_parity() {
     }
     assert!(!batched.rows_by_path.contains_key("src/missing_0000.py"));
 }
+
+#[test]
+fn latest_symbols_for_files_matches_single_file_loop_across_edge_cases_and_large_batches() {
+    // 1. Empty store -> None even for empty or non-empty path slices.
+    let empty_store = Store::open_in_memory().unwrap();
+    assert!(empty_store
+        .latest_symbols_for_files(&[] as &[&str])
+        .unwrap()
+        .is_none());
+    assert!(empty_store
+        .latest_symbols_for_files(&["src/lib.py"])
+        .unwrap()
+        .is_none());
+
+    // 2. Populated store with >512 indexed files to exercise multi-chunk IN (...) batching.
+    let store = Store::open_in_memory().unwrap();
+    let total_indexed = Store::MAX_CALLER_BATCH + 75;
+    let mut extractions = Vec::with_capacity(total_indexed);
+    let mut indexed_paths = Vec::with_capacity(total_indexed);
+    for i in 0..total_indexed {
+        let rel = format!("src/mod_{i:04}.py");
+        let src = format!("def fn_b_{i}():\n    return {i}\n\ndef fn_a_{i}():\n    return 0\n");
+        extractions.push(extract_file(&rel, &src));
+        indexed_paths.push(rel);
+    }
+    let generation = save(&store, &extractions, "batch_sha_1");
+
+    // Empty slice on populated store returns Some with generation/head_sha and empty map.
+    let empty_page = store
+        .latest_symbols_for_files(&[] as &[&str])
+        .unwrap()
+        .expect("generation exists");
+    assert_eq!(empty_page.generation, generation);
+    assert_eq!(empty_page.head_sha, "batch_sha_1");
+    assert!(empty_page.rows_by_path.is_empty());
+
+    // Build a query slice containing all >512 indexed paths, missing paths, and duplicates
+    // (including duplicates that would straddle the 512-path chunk boundary).
+    let mut query_owned: Vec<String> = Vec::with_capacity(total_indexed + 10);
+    query_owned.push(indexed_paths[0].clone());
+    query_owned.push("src/missing_before.py".to_string());
+    query_owned.extend(indexed_paths.iter().cloned());
+    query_owned.push(indexed_paths[0].clone());
+    query_owned.push(indexed_paths[Store::MAX_CALLER_BATCH - 1].clone());
+    query_owned.push(indexed_paths[Store::MAX_CALLER_BATCH].clone());
+    query_owned.push("src/missing_after.py".to_string());
+
+    let query_refs: Vec<&str> = query_owned.iter().map(String::as_str).collect();
+    let batch_page = store
+        .latest_symbols_for_files(&query_refs)
+        .unwrap()
+        .expect("generation exists");
+    assert_eq!(batch_page.generation, generation);
+    assert_eq!(batch_page.head_sha, "batch_sha_1");
+
+    // Verify exact symbol-for-symbol parity (including order) with latest_symbols_for_file
+    // for every indexed path and every missing path.
+    for path in indexed_paths
+        .iter()
+        .map(String::as_str)
+        .chain(["src/missing_before.py", "src/missing_after.py"])
+    {
+        let single = store
+            .latest_symbols_for_file(path)
+            .unwrap()
+            .expect("generation exists");
+        assert_eq!(single.generation, batch_page.generation);
+        assert_eq!(single.head_sha, batch_page.head_sha);
+        let batched = batch_page
+            .rows_by_path
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        assert_eq!(
+            batched,
+            single.rows.as_slice(),
+            "batched symbols differed from single-file symbols for {path}"
+        );
+    }
+    assert!(
+        !batch_page
+            .rows_by_path
+            .contains_key("src/missing_before.py")
+            && !batch_page.rows_by_path.contains_key("src/missing_after.py"),
+        "missing paths should not appear as keys in rows_by_path"
+    );
+}
