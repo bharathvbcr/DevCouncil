@@ -14,7 +14,8 @@
         "devcouncil_verify_task",
         "devcouncil_get_gaps",
         "devcouncil_get_diff",
-        "devcouncil_policy_check_write"
+        "devcouncil_policy_check_write",
+        "devcouncil_policy_check_command"
       ],
       "description": "DevCouncil task leasing, spec enforcement, and deterministic verification gates"
     },
