@@ -3352,14 +3352,13 @@ impl<'a> StoreQueryEngine<'a> {
                 );
             }
             // A dirty lane's page carries the unwired scan recomputed over the
-            // merged graph (`StackedStore::dead_page_filtered`). Only when a
-            // dirty lane's page carries none is the base's list withheld, with
-            // the reason naming the delta it cannot see.
+            // merged graph (`StackedStore::dead_page_filtered`), the same
+            // `devmap_analyze::unwired_candidates` pass a cold build persists, so
+            // the base's list is never passed through over a delta. A page with
+            // no scan is a generation that never recorded one.
             if let Some(scan) = page.unwired {
                 response.unwired_excluded = Some(scan.excluded());
                 response.unwired_candidates = Some(scan.paths);
-            } else if let Some(reason) = self.stacked.and_then(|s| s.unwired_dropped_reason()) {
-                response.unwired_incomplete = Some(reason);
             } else {
                 response.unwired_incomplete = Some(
                     "unwired scan was not recorded for this generation; run `devmap build` to compute it"

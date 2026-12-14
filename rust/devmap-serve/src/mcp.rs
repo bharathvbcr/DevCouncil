@@ -2175,7 +2175,8 @@ measured, and `dead_clusters_incomplete` says why when the pass refused. \
 files wholly inside abandoned cycles (present alongside `dead_clusters`, absent when refused or \
 not measured). `unwired_candidates` lists production code files with no inbound production wiring, \
 with `unwired_excluded` reporting how many files each gate excluded and `unwired_incomplete` \
-explaining when the unwired scan is absent or dropped on a dirty stacked worktree. Pass `path`, \
+explaining when the unwired scan is absent; a dirty stacked worktree recomputes both scans over \
+the merged graph. Pass `path`, \
 `language`, `kind` (or `paths`, `languages`, `kinds`) and `min_confidence` to filter results.",
             json!({
                 "type": "object",

@@ -1972,9 +1972,13 @@ impl World {
             ));
         }
         // File-level liveness. Unreachable files come from the same component
-        // scan as the clusters, so they reach parity on a dirty lane too. The
-        // unwired scan is not recomputed over the merged graph: a clean lane
-        // must match the cold store, and a dirty lane must drop it and say why.
+        // scan as the clusters, so they reach parity on a dirty lane too. A
+        // clean lane answers the unwired scan from the base and must match the
+        // cold store. A dirty lane recomputes it over the merged graph (#298,
+        // #303): it must carry the recomputed list and its exclusion counts,
+        // and an incompleteness signal the cold build raises (`walk_incomplete`
+        // from analysis coverage, `unwired_incomplete`) must survive on the
+        // lane rather than be dropped with the base's list.
         let sorted_files = |files: &Option<Vec<String>>| -> Option<BTreeSet<String>> {
             files.as_ref().map(|f| f.iter().cloned().collect())
         };
@@ -2005,18 +2009,37 @@ impl World {
                     ),
                 ));
             }
-        } else if s_dead.unwired_candidates.is_some()
-            || s_dead.unwired_excluded.is_some()
-            || s_dead.unwired_incomplete.is_none()
+        } else if s_dead.unwired_candidates.is_none()
+            || s_dead.unwired_excluded.is_none()
+            || s_dead.unwired_candidates != c_dead.unwired_candidates
+            || s_dead.unwired_incomplete != c_dead.unwired_incomplete
+            || s_dead.walk_incomplete.is_some() != c_dead.walk_incomplete.is_some()
         {
             return StepOutcome::CheckFailed(CheckFailure::new(
-                "dead_dirty_unwired_not_dropped",
+                "dead_dirty_unwired_recomputed",
                 ACT_QUERY_PARITY,
                 format!(
-                    "dirty stacked dead_symbols must drop unwired_candidates/unwired_excluded and explain why: unwired={:?}, excluded={:?}, incomplete={:?}",
-                    s_dead.unwired_candidates.is_some(),
+                    "dirty stacked dead_symbols must carry the unwired scan recomputed over the merged graph with the cold build's incompleteness signals: \
+                     unwired={:?}, excluded={:?}, incomplete={:?}, walk_incomplete={:?}\ncold: unwired={:?}, incomplete={:?}, walk_incomplete={:?}",
+                    s_dead.unwired_candidates,
                     s_dead.unwired_excluded.is_some(),
-                    s_dead.unwired_incomplete
+                    s_dead.unwired_incomplete,
+                    s_dead.walk_incomplete,
+                    c_dead.unwired_candidates,
+                    c_dead.unwired_incomplete,
+                    c_dead.walk_incomplete
+                ),
+            ));
+        } else if !matches!(stacked.incompleteness_reason(), Ok(Some(_))) {
+            // The lane-level reason the MCP server and CLI attach to every
+            // dirty-lane answer (delta size, unsynced edits) still applies to
+            // the recomputed scan: it covers only what the delta holds.
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_dirty_lane_incompleteness_reason",
+                ACT_QUERY_PARITY,
+                format!(
+                    "dirty stacked lane must state its incompleteness reason: {:?}",
+                    stacked.incompleteness_reason()
                 ),
             ));
         }

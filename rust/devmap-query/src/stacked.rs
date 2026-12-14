@@ -2015,58 +2015,6 @@ impl StackedStore {
         ))
     }
 
-    /// Why the base's unwired-file scan is not reported over this lane, or
-    /// `None` when the delta changes nothing. The scan is a whole-graph pass
-    /// over the base; a delta that adds or removes imports or files makes the
-    /// base's unwired list stale, so it is dropped rather than passed through.
-    pub fn unwired_dropped_reason(&self) -> Option<String> {
-        let delta = self.delta_files_summary()?;
-        Some(format!(
-            "unwired candidates are not reported over this lane: the base's unwired scan cannot see the stacked delta, which {delta}; run `devmap build` for the unwired-file list"
-        ))
-    }
-
-    /// "edits or adds N file(s) (..) and deletes M (..)" for the delta, or
-    /// `None` when it changes nothing.
-    fn delta_files_summary(&self) -> Option<String> {
-        if !self.has_delta_changes() {
-            return None;
-        }
-        let mut edited: Vec<String> = self
-            .overlay
-            .modified_files
-            .keys()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let mut deleted: Vec<String> = self
-            .overlay
-            .tombstoned_files
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        edited.sort();
-        deleted.sort();
-        let name = |files: &[String]| {
-            let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
-            format!(
-                "{}{}",
-                shown.join(", "),
-                if files.len() > shown.len() {
-                    ", ..."
-                } else {
-                    ""
-                }
-            )
-        };
-        Some(format!(
-            "edits or adds {} file(s) ({}) and deletes {} ({})",
-            edited.len(),
-            name(&edited),
-            deleted.len(),
-            name(&deleted)
-        ))
-    }
-
     /// What a lane answer may be missing, or `None` when it is complete.
     ///
     /// A lane answers from an immutable base plus a delta that a detached hook

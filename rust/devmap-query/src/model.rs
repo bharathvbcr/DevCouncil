@@ -320,23 +320,23 @@ pub struct Response<T> {
     /// Files whose every declared symbol sits in an abandoned cycle.
     ///
     /// Populated by `dead_symbols` alongside `dead_clusters` when the component
-    /// pass ran. `None` when the pass did not run, refused an oversized graph,
-    /// or was dropped by a dirty stacked worktree — never `Some([])` in those
-    /// cases.
+    /// pass ran. `None` when the pass did not run or refused an oversized
+    /// graph — never `Some([])` in those cases. A dirty stacked worktree
+    /// recomputes it over the merged graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_files: Option<Vec<String>>,
     /// Production code files with no inbound production wiring evidence.
     ///
-    /// Populated by `dead_symbols` from the persisted `UnwiredScan`. `None`
-    /// means not measured or dropped by a dirty stacked worktree, never empty;
-    /// see [`Self::unwired_incomplete`].
+    /// Populated by `dead_symbols` from the persisted `UnwiredScan`, or on a
+    /// dirty stacked worktree from the scan recomputed over the merged graph.
+    /// `None` means not measured, never empty; see [`Self::unwired_incomplete`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwired_candidates: Option<Vec<String>>,
     /// Coverage / exclusion counts for [`Self::unwired_candidates`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwired_excluded: Option<devmap_analyze::UnwiredExcluded>,
     /// Why [`Self::unwired_candidates`] is absent (not recorded for an older
-    /// generation, or dropped by a dirty stacked worktree).
+    /// generation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwired_incomplete: Option<String>,
     /// The symbols a dead-code answer never examined. Set by `dead_symbols`
