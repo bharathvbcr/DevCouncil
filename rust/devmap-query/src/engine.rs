@@ -21,7 +21,7 @@ mod in_memory;
 mod trace;
 pub(crate) mod traversal;
 mod verdict;
-mod workspace;
+pub(crate) mod workspace;
 
 use self::budget::{
     affected_test_tokens, atomic_budget_take, blast_layer_tokens, budget_page_size,

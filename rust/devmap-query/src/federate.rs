@@ -1763,18 +1763,32 @@ pub fn federate_impact_in(
     // Which repository an import reaches is answered once, by the owner
     // `devmap workspace links` asks too. What it could not read is part of
     // this answer's incompleteness, never silently nothing.
-    let providers = crate::engine::ImportProviders::collect(queried.iter().map(|q| match q {
-        QueriedRepo::Live {
-            entry,
-            resolved_root,
-            ..
+    let mut cached_provided: BTreeMap<&str, crate::engine::workspace::Provided> = BTreeMap::new();
+    if let Some(reader) = &cache_reader {
+        for q in &queried {
+            if let QueriedRepo::Cached { entry, .. } = q {
+                let repo_name = entry.spec.name.as_str();
+                if let Some(provided) = reader.repo_provided(repo_name) {
+                    cached_provided.insert(repo_name, provided);
+                }
+            }
         }
-        | QueriedRepo::Cached {
-            entry,
-            resolved_root,
-            ..
-        } => (entry.spec.name.as_str(), resolved_root.as_path()),
-    }));
+    }
+    let providers = crate::engine::ImportProviders::collect_with_cache(
+        queried.iter().map(|q| match q {
+            QueriedRepo::Live {
+                entry,
+                resolved_root,
+                ..
+            }
+            | QueriedRepo::Cached {
+                entry,
+                resolved_root,
+                ..
+            } => (entry.spec.name.as_str(), resolved_root.as_path()),
+        }),
+        &cached_provided,
+    );
     // The files that hold a definition, per defining repository: an import
     // proves a call only when it reaches one of them.
     let mut defining_files: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
