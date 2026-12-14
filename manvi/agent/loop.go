@@ -974,6 +974,7 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 	into.ReasoningReclassified = into.ReasoningReclassified || from.ReasoningReclassified
 	into.PrefillDisproved = into.PrefillDisproved || from.PrefillDisproved
 	into.ArgumentsRepaired = into.ArgumentsRepaired || from.ArgumentsRepaired
+	into.DuplicateIDsRefused = into.DuplicateIDsRefused || from.DuplicateIDsRefused
 	return into
 }
 
@@ -1938,6 +1939,7 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 			ReasoningReclassified: response.Decoding.ReasoningReclassified,
 			PrefillDisproved:      response.Decoding.PrefillDisproved,
 			ArgumentsRepaired:     response.Decoding.ArgumentsRepaired,
+			DuplicateIDsRefused:   response.Decoding.DuplicateIDsRefused,
 		}); err != nil {
 			return err
 		}
@@ -2759,7 +2761,7 @@ func (l *Loop) assembleRequest(ctx context.Context, messages []llm.Message) (llm
 // newRequest is the one place a request's fields are assembled from the
 // loop's configuration.
 func (l *Loop) newRequest(messages []llm.Message, schemas []llm.ToolSchema, effort string) llm.Request {
-	return llm.Request{
+	req := llm.Request{
 		Model:     l.cfg.Model,
 		System:    l.cfg.SystemPrompt,
 		Messages:  messages,
@@ -2767,6 +2769,14 @@ func (l *Loop) newRequest(messages []llm.Message, schemas []llm.ToolSchema, effo
 		MaxTokens: l.cfg.MaxTokens,
 		Effort:    effort,
 	}
+	if l.sessionID != "" {
+		if l.log != nil {
+			req.CallIDPrefix = fmt.Sprintf("%s_t%d_s%d", l.sessionID, l.log.Turn(), l.log.Step())
+		} else {
+			req.CallIDPrefix = l.sessionID
+		}
+	}
+	return req
 }
 
 // openingEffort is the tier a turn's first request carries: the configured one.

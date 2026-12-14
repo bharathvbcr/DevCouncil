@@ -342,7 +342,9 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).bindContext(ctx), nil
+	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).
+		withCallIDPrefix(req.CallIDPrefix).
+		bindContext(ctx), nil
 }
 
 func (a *Adapter) resolveToolMode(ctx context.Context, req llm.Request) ToolMode {
