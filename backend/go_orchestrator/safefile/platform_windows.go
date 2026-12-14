@@ -6,13 +6,108 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
+	"unsafe"
+)
+
+var (
+	modKernel32                   = syscall.NewLazyDLL("kernel32.dll")
+	procGetFinalPathNameByHandleW = modKernel32.NewProc("GetFinalPathNameByHandleW")
 )
 
 // Go 1.26 forwards FILE_FLAG_OPEN_REPARSE_POINT in both os.OpenFile and
 // os.Root.OpenFile. It opens the link itself instead of its target. Inspect
 // that pinned handle before permitting content reads or writes.
 const noFollowFlags = syscall.FILE_FLAG_OPEN_REPARSE_POINT | syscall.O_CLOEXEC
+
+// ResolvePath resolves symbolic links, directory junctions, and other NTFS
+// reparse points in path using GetFinalPathNameByHandleW. Go 1.23+ leaves
+// Windows directory junctions unresolved in filepath.EvalSymlinks, so callers
+// performing containment or canonicalization checks must use ResolvePath.
+func ResolvePath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	name, err := syscall.UTF16PtrFromString(resolved)
+	if err != nil {
+		return "", err
+	}
+	handle, err := syscall.CreateFile(
+		name,
+		0,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil,
+		syscall.OPEN_EXISTING,
+		syscall.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer syscall.CloseHandle(handle)
+
+	buf := make([]uint16, 260)
+	for {
+		r1, _, callErr := procGetFinalPathNameByHandleW.Call(
+			uintptr(handle),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			0, // VOLUME_NAME_DOS
+		)
+		if r1 == 0 {
+			if callErr != nil && callErr != syscall.Errno(0) {
+				return "", callErr
+			}
+			return "", errors.New("GetFinalPathNameByHandleW failed")
+		}
+		if int(r1) < len(buf) {
+			final := syscall.UTF16ToString(buf[:r1])
+			final = stripWindowsExtendedPrefix(final)
+			return filepath.Clean(final), nil
+		}
+		// r1 is the required buffer length including the terminating NUL.
+		buf = make([]uint16, r1+1)
+	}
+}
+
+func stripWindowsExtendedPrefix(p string) string {
+	if rest, ok := strings.CutPrefix(p, `\\?\UNC\`); ok {
+		return `\\` + rest
+	}
+	return strings.TrimPrefix(p, `\\?\`)
+}
+
+// IsReparsePoint reports whether fi describes a symbolic link or any NTFS
+// reparse point (including directory junctions and mount points).
+func IsReparsePoint(fi fs.FileInfo) bool {
+	if fi == nil {
+		return false
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return true
+	}
+	if fad, ok := fi.Sys().(*syscall.Win32FileAttributeData); ok {
+		return fad.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	}
+	return false
+}
+
+// IsReparseDirEntry reports whether d describes a symbolic link or any NTFS
+// reparse point (including directory junctions and mount points).
+func IsReparseDirEntry(d fs.DirEntry) bool {
+	if d == nil {
+		return false
+	}
+	if d.Type()&fs.ModeSymlink != 0 {
+		return true
+	}
+	if info, err := d.Info(); err == nil {
+		return IsReparsePoint(info)
+	}
+	return d.Type()&fs.ModeIrregular != 0
+}
 
 // Root.Stat captures identity from a handle immediately. Ordinary Windows
 // os.Stat can defer identity retrieval to a later exclusive-share CreateFile,
