@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -404,56 +402,12 @@ func TestCLIRunnerPassesLastReviewedSHAAndPurgesAuthBeforeCLI(t *testing.T) {
 	}
 
 	// Create a bare git repository with 3 commits (base -> reviewed -> head)
-	// and serve it over loopback HTTP using git-http-backend or dumb HTTP.
-	bareDir := t.TempDir()
-	workDir := t.TempDir()
-	runGit := func(dir string, args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-
-	runGit(bareDir, "init", "--bare", "-b", "main")
-	runGit(workDir, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(workDir, "a.go"), []byte("package a\nfunc A() int { return 1 }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit(workDir, "add", ".")
-	runGit(workDir, "commit", "-m", "base")
-	baseSHA := runGit(workDir, "rev-parse", "HEAD")
-
-	if err := os.WriteFile(filepath.Join(workDir, "a.go"), []byte("package a\nfunc A() int { return 2 }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit(workDir, "add", ".")
-	runGit(workDir, "commit", "-m", "reviewed")
-	reviewedSHA := runGit(workDir, "rev-parse", "HEAD")
-
-	if err := os.WriteFile(filepath.Join(workDir, "b.go"), []byte("package a\nfunc B() int { return 3 }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit(workDir, "add", ".")
-	runGit(workDir, "commit", "-m", "head")
-	headSHA := runGit(workDir, "rev-parse", "HEAD")
-
-	runGit(workDir, "remote", "add", "origin", bareDir)
-	runGit(workDir, "push", "origin", "main")
-	runGit(bareDir, "update-server-info")
-
-	// Serve bareDir over loopback HTTP (dumb HTTP protocol).
-	gitSrv := httptest.NewServer(http.FileServer(http.Dir(bareDir)))
-	defer gitSrv.Close()
+	// and serve it over loopback smart HTTP (supporting shallow fetch).
+	fx := newGitHTTPFixture(t, "ghs_ephemeral_secret_token")
+	baseSHA := fx.commitFile("a.go", "package a\nfunc A() int { return 1 }\n", "base")
+	reviewedSHA := fx.commitFile("a.go", "package a\nfunc A() int { return 2 }\n", "reviewed")
+	headSHA := fx.commitFile("b.go", "package a\nfunc B() int { return 3 }\n", "head")
+	fx.pushAll()
 
 	// Create a fake `devcouncil` binary outside repo that records its args,
 	// checks that token/askpass files were purged (C3), and writes a valid JSON report.
@@ -489,7 +443,7 @@ printf '{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mod
 	rep, err := runner.Run(context.Background(), RunRequest{
 		Owner:           "acme",
 		Repo:            "widget",
-		CloneURL:        gitSrv.URL,
+		CloneURL:        fx.cloneURL,
 		InstallToken:    "ghs_ephemeral_secret_token",
 		BaseSHA:         baseSHA,
 		HeadSHA:         headSHA,
@@ -499,6 +453,9 @@ printf '{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mod
 	})
 	if err != nil {
 		t.Fatalf("CLIRunner.Run failed: %v", err)
+	}
+	if !fx.authVerified.Load() {
+		t.Fatal("expected smart HTTP git fetch to authenticate with InstallToken")
 	}
 	if rep.Outcome != prgate.OutcomeSuccess || rep.LastReviewedSHA != reviewedSHA {
 		t.Fatalf("unexpected report: %+v", rep)
