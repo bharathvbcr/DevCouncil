@@ -346,6 +346,23 @@ func TestMappedFileTargetNotProvedByFilteredRun(t *testing.T) {
 	}
 }
 
+// A criterion mapped to a test file is not proved by a run in which every
+// test of that file was skipped.
+func TestMappedFileTargetNotProvedByAllSkippedFile(t *testing.T) {
+	in := criterionInputWithTargets(dc.VerifyUnitTest, true, []string{"tests/test_b.py"}, 0, "pytest -v tests/test_a.py tests/test_b.py")
+	in.RunCommand = func(string) verify.CommandOutcome {
+		return verify.CommandOutcome{
+			ExitCode:       0,
+			Stdout:         "tests/test_a.py::test_one PASSED\ntests/test_b.py::test_two SKIPPED\n==== 1 passed, 1 skipped in 0.01s ====\n",
+			OutputCaptured: true,
+		}
+	}
+	gaps, _ := verify.Run(context.Background(), in)
+	if unproven := gapsOfType(gaps, "acceptance_criteria_unproven"); len(unproven) != 1 || !unproven[0].Blocking {
+		t.Fatalf("an all-skipped file proved its mapped criterion: %+v", gaps)
+	}
+}
+
 // An attestation captured from this run's commands binds mapped test targets
 // to the content those commands saw. When the content is named again after
 // the commands and differs, could not be named, or was never named before

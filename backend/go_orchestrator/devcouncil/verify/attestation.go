@@ -269,14 +269,25 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 			}
 		}
 
+		pytestTargets := pytestStagePathTargets(trimmedCmd)
+
 		// Record explicit file or package path targets named on the command line.
 		for _, tok := range cmdTargets {
 			if flagFiltered || (nodeSelected && !strings.Contains(tok, "::")) {
 				continue
 			}
+			status := cmdStatus
+			if status == TestTargetPassed && pytestTargets[normalizeTestTarget(tok)] {
+				// A pytest run exits 0 when every selected test was skipped;
+				// the exit status alone does not show this path's tests passed.
+				var ok bool
+				if status, ok = pytestCommandPathStatus(tok, r.Outcome.Stdout); !ok {
+					continue
+				}
+			}
 			record(TestTargetAttestation{
 				Target:       tok,
-				Status:       cmdStatus,
+				Status:       status,
 				Command:      trimmedCmd,
 				ExitCode:     r.Outcome.ExitCode,
 				LogSHA256:    logSHA,
@@ -513,6 +524,67 @@ func extractOutputTestTargets(stdout string) []parsedTestTarget {
 		}
 	}
 	return out
+}
+
+// pytestStagePathTargets returns the normalized path targets named in the
+// pytest stages of cmd.
+func pytestStagePathTargets(cmd string) map[string]bool {
+	var out map[string]bool
+	for _, st := range classifyTestRunnerStages(cmd) {
+		if st.kind != "pytest" {
+			continue
+		}
+		for _, tok := range extractCommandPathTargets("pytest " + strings.Join(st.tokens, " ")) {
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[normalizeTestTarget(tok)] = true
+		}
+	}
+	return out
+}
+
+// pytestCommandPathStatus decides what a pytest run that exited 0 proves about
+// a path named on its command line. With per-node output, the path passed only
+// if at least one of its nodes passed; if every node seen for it was skipped
+// it is skipped, and with no node seen it is not attested (ok is false).
+// Without per-node output, a session summary that reports skips and no passes
+// marks the path skipped; otherwise the exit status stands.
+func pytestCommandPathStatus(tok, stdout string) (TestTargetStatus, bool) {
+	prefix := strings.TrimSuffix(normalizeTestTarget(tok), "/")
+	sawNodes, sawPassed, sawSkipped := false, false, false
+	for _, p := range extractOutputTestTargets(stdout) {
+		if p.wholeFile || !strings.Contains(p.target, "::") {
+			continue
+		}
+		sawNodes = true
+		node := normalizeTestTarget(p.target)
+		if node != prefix && !strings.HasPrefix(node, prefix+"::") &&
+			!strings.HasPrefix(node, prefix+"[") && !strings.HasPrefix(node, prefix+"/") {
+			continue
+		}
+		switch p.status {
+		case TestTargetPassed:
+			sawPassed = true
+		case TestTargetSkipped:
+			sawSkipped = true
+		}
+	}
+	switch {
+	case sawPassed:
+		return TestTargetPassed, true
+	case sawSkipped:
+		return TestTargetSkipped, true
+	case sawNodes:
+		return "", false
+	}
+	for _, line := range strings.Split(stripANSI(stdout), "\n") {
+		t := strings.TrimSpace(line)
+		if hasPytestDurationSuffix(t) && positiveCountBeforeWord(t, "skipped") > 0 && positiveCountBeforeWord(t, "passed") <= 0 {
+			return TestTargetSkipped, true
+		}
+	}
+	return TestTargetPassed, true
 }
 
 func goTestActionStatus(action string) (TestTargetStatus, bool) {
