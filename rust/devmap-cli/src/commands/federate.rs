@@ -9,7 +9,7 @@ use devmap_query::{
 };
 
 use crate::cli::{root_parser, Cli};
-use crate::output::emit_json;
+use crate::output::{emit_honesty_summary, emit_json};
 
 #[derive(clap::Args)]
 #[group(id = "Federate")]
@@ -164,13 +164,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 emit_json(cli, &serde_json::to_value(&report)?)?;
             } else {
                 outln!(
-                    "target={} repos_queried={} degraded={} shown={}/{} truncated={} walk_incomplete={}",
+                    "target={} repos_queried={} degraded={} shown={}/{} truncated={} complete={} all_repos_examined={} walk_incomplete={}",
                     report.target,
                     report.repos_queried,
                     report.repos_degraded.len(),
                     report.shown,
                     report.total,
                     report.truncated,
+                    report.complete,
+                    report.all_repos_examined,
                     report.walk_incomplete
                 );
                 for def in &report.defining_repos {
@@ -195,6 +197,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 for deg in &report.repos_degraded {
                     outln!("  degraded [{}] {}", deg.repo, deg.degraded_reason);
                 }
+                emit_honesty_summary(&report.honesty, cli.verbose);
             }
         }
     }

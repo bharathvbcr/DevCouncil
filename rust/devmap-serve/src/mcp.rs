@@ -2299,7 +2299,7 @@ writes nothing.",
             }),
         ),
         "federate_impact" => (
-            "Where the repositories in this repository's own workspace registry use a symbol: which declare it, and the imports, calls and references to it elsewhere, each with a confidence and the evidence for it. A call is proven (0.85-0.90) only when its file imports the package or module that holds a definition; an import of the defining repository that misses the defining module is the lower `defining_repo_*` tier (0.6), and a bare name match is a namesake (0.45-0.5) — `evidence_tiers` spells them out. Every hit carries `repository.root`. Read `unavailable` and `walk_incomplete_reasons` before treating an empty `hits` as unused.",
+            "Where the repositories in this repository's own workspace registry use a symbol: which declare it, and the imports, calls and references to it elsewhere, each with a confidence and the evidence for it. A call is proven (0.85-0.90) only when its file imports the package or module that holds a definition; an import of the defining repository that misses the defining module is the lower `defining_repo_*` tier (0.6), and a bare name match is a namesake (0.45-0.5) — `evidence_tiers` spells them out. Every hit carries `repository.root`. Check `complete`, `all_repos_examined`, and `honesty.caveats` (along with `unavailable` and `walk_incomplete_reasons`) before treating an empty `hits` as unused.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2854,8 +2854,16 @@ Candidate list to verify, not a delete list.",
                 "unavailable": {"type": "array",
                     "description": "`{repo, root, reason}` for each repository not examined. \
         Non-empty means every list here is a lower bound."},
+                "all_repos_examined": {"type": "boolean",
+                    "description": "True only when every declared repository was examined (`unavailable` is empty)."},
                 "complete": {"type": "boolean",
-                    "description": "True only when every declared repository was examined."},
+                    "description": "Fail-closed completeness: true only when every declared repository was examined, no store was stale, results were not truncated, and `honesty` has no warnings."},
+                "honesty": {"type": "object",
+                    "description": "Typed honesty caveats backing incompleteness warnings; omitted when there are no caveats.",
+                    "properties": {
+                        "caveats": {"type": "array",
+                            "description": "Structured caveat entries with `kind`, `category`, optional `count`, and `message`."}
+                    }},
                 "source_freshness": {"type": "object",
                     "description": "`fresh` is null: no working tree was walked, so an edit \
         since a repository's last build with no watcher running is not seen. `reason` says so."},
@@ -2864,7 +2872,7 @@ Candidate list to verify, not a delete list.",
         server (one runs at a time). It comes out of the call's time budget."}
             },
             "required": ["items", "shown", "total", "truncated", "registry_root",
-                         "root_confinement", "unavailable", "complete"],
+                         "root_confinement", "unavailable", "all_repos_examined", "complete"],
             "additionalProperties": true
         }),
         "workspace_links" => json!({
@@ -2891,8 +2899,16 @@ Candidate list to verify, not a delete list.",
                 "unavailable": {"type": "array",
                     "description": "`{repo, root, reason}` for each repository not examined. \
         Non-empty means every list here is a lower bound."},
+                "all_repos_examined": {"type": "boolean",
+                    "description": "True only when every declared repository was examined (`unavailable` is empty)."},
                 "complete": {"type": "boolean",
-                    "description": "True only when every declared repository was examined."},
+                    "description": "Fail-closed completeness: true only when every declared repository was examined, no store was stale, results were not truncated, and `honesty` has no warnings."},
+                "honesty": {"type": "object",
+                    "description": "Typed honesty caveats backing incompleteness warnings; omitted when there are no caveats.",
+                    "properties": {
+                        "caveats": {"type": "array",
+                            "description": "Structured caveat entries with `kind`, `category`, optional `count`, and `message`."}
+                    }},
                 "source_freshness": {"type": "object",
                     "description": "`fresh` is null: no working tree was walked, so an edit \
         since a repository's last build with no watcher running is not seen. `reason` says so."},
@@ -2901,7 +2917,7 @@ Candidate list to verify, not a delete list.",
         server (one runs at a time). It comes out of the call's time budget."}
             },
             "required": ["links", "shown", "total", "truncated", "registry_root",
-                         "root_confinement", "unavailable", "complete"],
+                         "root_confinement", "unavailable", "all_repos_examined", "complete"],
             "additionalProperties": true
         }),
         "federate_impact" => json!({
@@ -2916,8 +2932,15 @@ Candidate list to verify, not a delete list.",
                 "repos_degraded": {"type": "array",
                     "description": "Repositories not examined, or examined from a stale index."},
                 "walk_incomplete": {"type": ["string", "null"],
-                    "description": "Present only when one or more workspace repositories could not be examined or a cap stopped the walk; omitted when complete."},
-                "walk_incomplete_reasons": {"type": "array"},
+                    "description": "Legacy semicolon-joined incompleteness summary derived from `honesty`; omitted when complete."},
+                "walk_incomplete_reasons": {"type": "array",
+                    "description": "Legacy list of incompleteness reasons derived from `honesty.caveats`."},
+                "honesty": {"type": "object",
+                    "description": "Typed honesty caveats backing `walk_incomplete` and `walk_incomplete_reasons`; omitted when there are no caveats.",
+                    "properties": {
+                        "caveats": {"type": "array",
+                            "description": "Structured caveat entries with `kind`, `category`, optional `count`, and `message`."}
+                    }},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
                 "truncated": {"type": "boolean"},
@@ -2933,8 +2956,10 @@ Candidate list to verify, not a delete list.",
                 "unavailable": {"type": "array",
                     "description": "`{repo, root, reason}` for each repository not examined. \
         Non-empty means every list here is a lower bound."},
+                "all_repos_examined": {"type": "boolean",
+                    "description": "True only when every declared repository was examined (`unavailable` is empty)."},
                 "complete": {"type": "boolean",
-                    "description": "True only when every declared repository was examined."},
+                    "description": "Fail-closed completeness: true only when every declared repository was examined, no store was stale, results were not truncated, and `honesty` has no warnings."},
                 "source_freshness": {"type": "object",
                     "description": "`fresh` is null: no working tree was walked, so an edit \
         since a repository's last build with no watcher running is not seen. `reason` says so."},
@@ -2943,7 +2968,8 @@ Candidate list to verify, not a delete list.",
         server (one runs at a time). It comes out of the call's time budget."}
             },
             "required": ["hits", "shown", "total", "truncated",
-                         "registry_root", "root_confinement", "unavailable", "complete"],
+                         "registry_root", "root_confinement", "unavailable",
+                         "all_repos_examined", "complete"],
             "additionalProperties": true
         }),
         "literals" => json!({

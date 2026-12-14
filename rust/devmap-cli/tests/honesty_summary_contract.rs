@@ -271,3 +271,184 @@ fn depth_stop_alone_is_note_but_depth_plus_coverage_warning_stays_warning() {
     let _ = std::fs::remove_dir_all(&clean);
     let _ = std::fs::remove_dir_all(&mixed);
 }
+
+#[test]
+fn federate_impact_cli_emits_typed_honesty_complete_and_all_repos_examined() {
+    let base = temp_repo("federate-impact");
+    let app = base.join("app");
+    let lib = base.join("lib");
+    std::fs::create_dir_all(lib.join("pkg")).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        lib.join("pkg/__init__.py"),
+        "def shared_helper(rows):\n    return sum(rows)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("main.py"),
+        "from pkg import shared_helper\n\ndef run(rows):\n    return shared_helper(rows)\n",
+    )
+    .unwrap();
+
+    for repo in [&lib, &app] {
+        let (_, stderr, ok) = run(repo, &[arg("build"), repo.clone().into_os_string()]);
+        assert!(ok, "build failed for {}: {stderr}", repo.display());
+    }
+
+    let manifest = base.join("workspace.json");
+    std::fs::write(
+        &manifest,
+        serde_json::json!({
+            "version": 1,
+            "repos": [
+                {"name": "app", "root": app.display().to_string()},
+                {"name": "lib", "root": lib.display().to_string()}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Clean federated impact walk.
+    let clean_json = json(
+        &base,
+        &[
+            arg("--json"),
+            arg("federate"),
+            arg("impact"),
+            arg("shared_helper"),
+            arg("--workspace"),
+            manifest.clone().into_os_string(),
+        ],
+    );
+    assert_eq!(
+        clean_json["complete"],
+        serde_json::json!(true),
+        "{clean_json}"
+    );
+    assert_eq!(
+        clean_json["all_repos_examined"],
+        serde_json::json!(true),
+        "{clean_json}"
+    );
+    assert_eq!(
+        clean_json["walk_incomplete"],
+        serde_json::json!(false),
+        "{clean_json}"
+    );
+    assert!(clean_json.get("honesty").is_none(), "{clean_json}");
+
+    // 2. Truncated walk (`--limit 1`): complete=false, all_repos_examined=true, honesty has node_limit.
+    let trunc_json = json(
+        &base,
+        &[
+            arg("--json"),
+            arg("federate"),
+            arg("impact"),
+            arg("shared_helper"),
+            arg("--workspace"),
+            manifest.clone().into_os_string(),
+            arg("--limit"),
+            arg("1"),
+        ],
+    );
+    assert_eq!(
+        trunc_json["truncated"],
+        serde_json::json!(true),
+        "{trunc_json}"
+    );
+    assert_eq!(
+        trunc_json["all_repos_examined"],
+        serde_json::json!(true),
+        "{trunc_json}"
+    );
+    assert_eq!(
+        trunc_json["complete"],
+        serde_json::json!(false),
+        "{trunc_json}"
+    );
+    assert_eq!(
+        trunc_json["walk_incomplete"],
+        serde_json::json!(true),
+        "{trunc_json}"
+    );
+    let caveats = trunc_json["honesty"]["caveats"]
+        .as_array()
+        .expect("expected honesty.caveats on truncated federate impact");
+    assert!(
+        caveats.iter().any(|c| c["category"] == "node_limit"),
+        "expected node_limit caveat: {trunc_json}"
+    );
+    assert_eq!(
+        caveats.len(),
+        trunc_json["walk_incomplete_reasons"]
+            .as_array()
+            .expect("reasons")
+            .len()
+    );
+
+    let (stdout, stderr, ok) = run(
+        &base,
+        &[
+            arg("federate"),
+            arg("impact"),
+            arg("shared_helper"),
+            arg("--workspace"),
+            manifest.clone().into_os_string(),
+            arg("--limit"),
+            arg("1"),
+        ],
+    );
+    assert!(ok, "text federate impact failed: {stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("complete=false all_repos_examined=true"),
+        "expected complete/all_repos_examined in text header: {combined}"
+    );
+    assert!(
+        combined.contains("warning:"),
+        "expected warning line from honesty summary in text output: {combined}"
+    );
+
+    // 3. Stale sibling store with `--check-freshness`: complete=false, all_repos_examined=true, stale_store caveat.
+    std::fs::write(
+        lib.join("pkg/__init__.py"),
+        "def shared_helper(rows):\n    return sum(rows) + 1\n",
+    )
+    .unwrap();
+    let stale_json = json(
+        &base,
+        &[
+            arg("--json"),
+            arg("federate"),
+            arg("impact"),
+            arg("shared_helper"),
+            arg("--workspace"),
+            manifest.clone().into_os_string(),
+            arg("--check-freshness"),
+        ],
+    );
+    assert_eq!(
+        stale_json["all_repos_examined"],
+        serde_json::json!(true),
+        "{stale_json}"
+    );
+    assert_eq!(
+        stale_json["complete"],
+        serde_json::json!(false),
+        "{stale_json}"
+    );
+    assert_eq!(
+        stale_json["walk_incomplete"],
+        serde_json::json!(true),
+        "{stale_json}"
+    );
+    assert!(
+        stale_json["honesty"]["caveats"]
+            .as_array()
+            .is_some_and(|cs| cs.iter().any(|c| c["category"] == "stale_store")),
+        "expected stale_store caveat: {stale_json}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
