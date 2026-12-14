@@ -62,7 +62,7 @@ fn reasons_of(result: &ResolutionResult, caller: &str) -> Vec<String> {
         .unresolved
         .iter()
         .filter(|row| row.source_symbol.ends_with(caller))
-        .filter_map(|row| match &row.resolution {
+        .filter_map(|row| match row.resolution.as_ref() {
             Resolution::Unresolved { reason } => Some(reason.clone()),
             _ => None,
         })

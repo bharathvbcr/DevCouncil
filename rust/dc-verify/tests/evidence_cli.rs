@@ -74,7 +74,7 @@ fn evidence_capability_is_additive_to_legacy_health() {
         .unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("\"schema_version\":1"), "{stdout}");
+    assert!(stdout.contains("\"schema_version\":2"), "{stdout}");
     assert!(
         stdout.contains("\"evidence_schema_versions\":[1]"),
         "{stdout}"

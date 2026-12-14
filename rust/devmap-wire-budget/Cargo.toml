@@ -1,0 +1,15 @@
+[package]
+name = "devmap-wire-budget"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared wire-size response budgeter and tool capability registry for DevMap CLI and MCP servers"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
