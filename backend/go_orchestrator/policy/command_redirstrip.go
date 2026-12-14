@@ -284,6 +284,9 @@ func skipHeredocBodies(runes []rune, i int, delimiters []heredocDelimiter) int {
 // line with its redirections removed as sh and as bash read it, and each of
 // those with its substitutions cut to `$_` (withoutSubstitutions), so the
 // words inside `-R $(echo o/r)` are not read as the subcommand after it.
+// The redirections are also removed from the line with its continuations
+// joined (withoutLineContinuations), so `git 2>&1 \<newline>push` and
+// `gh \<newline>2>&1 pr merge` are read as the commands the shell runs.
 // Duplicates are dropped.
 func redirectionReadings(text string) []string {
 	readings := []string{text}
@@ -297,6 +300,10 @@ func redirectionReadings(text string) []string {
 	}
 	add(withoutRedirections(text, false))
 	add(withoutRedirections(text, true))
+	if joined := withoutLineContinuations(text); joined != text {
+		add(withoutRedirections(joined, false))
+		add(withoutRedirections(joined, true))
+	}
 	for _, r := range append([]string(nil), readings...) {
 		if cut, ok := withoutSubstitutions(r); ok {
 			add(cut)
@@ -401,4 +408,35 @@ func (g CommandGate) wholeLineRefusal(command, taskID string) (Decision, bool) {
 		return g.noteHardRules(deny(RuleCommandRemotePrMutation, reason, line, taskID)), true
 	}
 	return Decision{}, false
+}
+
+// withoutLineContinuations returns text with its line continuations removed,
+// as the shell removes them before it splits words: a backslash before a
+// newline, unquoted or inside double quotes, and both characters vanish. A
+// line the gate has collapsed (collapseSpaces) holds a continuation as a
+// backslash before a space, which is removed too; read literally that is an
+// escaped space, so this is an extra reading that can only add a refusal.
+// Inside single quotes and $'…' a backslash is not a continuation.
+func withoutLineContinuations(text string) string {
+	runes := []rune(text)
+	n := len(runes)
+	out := make([]rune, 0, n)
+	quote := rune(0)
+	for i := 0; i < n; {
+		r := runes[i]
+		if (quote == 0 || quote == '"') && r == '\\' && i+1 < n &&
+			(runes[i+1] == '\n' || runes[i+1] == ' ' || runes[i+1] == '\t') {
+			i += 2
+			continue
+		}
+		if next, nq, handled := shellQuoteStep(runes, i, quote); handled {
+			out = append(out, runes[i:next]...)
+			quote = nq
+			i = next
+			continue
+		}
+		out = append(out, r)
+		i++
+	}
+	return string(out)
 }

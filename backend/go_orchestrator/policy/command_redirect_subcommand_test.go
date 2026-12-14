@@ -329,3 +329,54 @@ func TestWithoutRedirections(t *testing.T) {
 		}
 	}
 }
+
+// A backslash before a newline is a line continuation: the shell removes
+// both characters before it splits words, so a continuation next to a
+// redirection does not move the subcommand. Every row was allowed at
+// 4b9c5dc94, under both allowlists.
+func TestSubcommandIsReadPastLineContinuations(t *testing.T) {
+	for _, mk := range []func() (CommandGate, *dc.Task){redirectSubcommandGate, specificRedirectSubcommandGate} {
+		gate, task := mk()
+		for _, tc := range []struct {
+			cmd  string
+			rule RuleID
+		}{
+			{"git 2>&1 \\\npush origin feat", RuleCommandRemotePush},
+			{"git \\\n2>&1 push origin feat", RuleCommandRemotePush},
+			{"git >/dev/null \\\n  push origin feat", RuleCommandRemotePush},
+			{"gh \\\n2>&1 pr merge 5", RuleCommandRemotePrMutation},
+			{"gh 2>&1 \\\npr merge 5", RuleCommandRemotePrMutation},
+		} {
+			d := gate.EvaluateCommand(tc.cmd, task)
+			if !d.Blocked() || d.Rule != tc.rule {
+				t.Errorf("%v: %q must be denied under %s, got %s (%s)", task.AllowedCommands, tc.cmd, tc.rule, d.Action, d.Rule)
+			}
+		}
+		for _, cmd := range []string{
+			"git 2>&1 \\\nstatus",
+			"gh \\\n2>&1 pr view 5",
+			"echo 'git 2>&1 \\\npush origin feat'",
+		} {
+			if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
+				t.Errorf("%v: %q must stay allowed, got %s (%s): %s", task.AllowedCommands, cmd, d.Action, d.Rule, d.Reason)
+			}
+		}
+	}
+}
+
+func TestWithoutLineContinuations(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"git \\\npush", "git push"},
+		{"git 2>&1 \\\npush", "git 2>&1 push"},
+		// collapseSpaces leaves a continuation as a backslash and a space.
+		{"git 2>&1 \\ push", "git 2>&1 push"},
+		{`echo "a \` + "\n" + `b"`, `echo "a b"`},
+		{"echo 'a \\\nb'", "echo 'a \\\nb'"},
+		{`echo \\ x`, `echo \\ x`},
+		{`a\b`, `a\b`},
+	} {
+		if got := withoutLineContinuations(tc.in); got != tc.want {
+			t.Errorf("withoutLineContinuations(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
