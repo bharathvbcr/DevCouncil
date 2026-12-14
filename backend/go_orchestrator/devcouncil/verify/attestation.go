@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -256,8 +257,23 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 			})
 		}
 
+		// A run that selected a subset of tests (a filter flag, a node id on
+		// the command line, or tests the runner reports as deselected) proves
+		// only the tests it ran, never a whole file or package.
+		flagFiltered := commandFiltersTests(trimmedCmd) || outputReportsDeselected(r.Outcome.Stdout)
+		nodeSelected := false
+		cmdTargets := extractCommandPathTargets(trimmedCmd)
+		for _, tok := range cmdTargets {
+			if strings.Contains(tok, "::") {
+				nodeSelected = true
+			}
+		}
+
 		// Record explicit file or package path targets named on the command line.
-		for _, tok := range extractCommandPathTargets(trimmedCmd) {
+		for _, tok := range cmdTargets {
+			if flagFiltered || (nodeSelected && !strings.Contains(tok, "::")) {
+				continue
+			}
 			record(TestTargetAttestation{
 				Target:       tok,
 				Status:       cmdStatus,
@@ -276,6 +292,9 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 		if !r.Outcome.Skipped && !r.Unattested && isPureTestRunnerCommand(trimmedCmd) {
 			for _, parsed := range extractOutputTestTargets(r.Outcome.Stdout) {
 				status := parsed.status
+				if parsed.wholeFile && status == TestTargetPassed && (flagFiltered || nodeSelected) {
+					continue
+				}
 				exitCode := 0
 				if status == TestTargetFailed {
 					exitCode = r.Outcome.ExitCode
@@ -378,6 +397,44 @@ func targetStatusRank(s TestTargetStatus) int {
 type parsedTestTarget struct {
 	target string
 	status TestTargetStatus
+	// wholeFile marks a file-level status derived from one of its nodes.
+	wholeFile bool
+}
+
+// commandFiltersTests reports whether a test-runner stage of cmd carries a
+// flag that selects a subset of the tests it would otherwise run.
+func commandFiltersTests(cmd string) bool {
+	for _, st := range classifyTestRunnerStages(cmd) {
+		for _, raw := range st.tokens {
+			tok := strings.Trim(raw, `"'`)
+			if !strings.HasPrefix(tok, "-") {
+				continue
+			}
+			name := tok
+			if i := strings.IndexByte(tok, '='); i > 0 {
+				name = tok[:i]
+			}
+			switch name {
+			case "-k", "-m", "--deselect", "--lf", "--last-failed", "--sw", "--stepwise",
+				"-run", "--run", "-skip", "--skip",
+				"-t", "--testNamePattern", "--test-name-pattern", "--filter", "--exact":
+				return true
+			}
+			// pytest also takes -k/-m with the value attached (-ksmoke).
+			if st.kind == "pytest" && len(tok) > 2 && tok[1] != '-' && (tok[1] == 'k' || tok[1] == 'm') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var pytestDeselectedRe = regexp.MustCompile(`\b[1-9][0-9]* deselected\b`)
+
+// outputReportsDeselected reports whether pytest's output says some collected
+// tests were deselected (for example by -k or -m in its configured addopts).
+func outputReportsDeselected(stdout string) bool {
+	return pytestDeselectedRe.MatchString(stripANSI(stdout))
 }
 
 // extractOutputTestTargets parses deterministic per-test pass/fail/skip events
@@ -436,12 +493,12 @@ func extractOutputTestTargets(stdout string) []parsedTestTarget {
 				case "PASSED":
 					out = append(out, parsedTestTarget{target: nodeID, status: TestTargetPassed})
 					if file, _, ok := strings.Cut(nodeID, "::"); ok && file != "" {
-						out = append(out, parsedTestTarget{target: file, status: TestTargetPassed})
+						out = append(out, parsedTestTarget{target: file, status: TestTargetPassed, wholeFile: true})
 					}
 				case "FAILED", "ERROR":
 					out = append(out, parsedTestTarget{target: nodeID, status: TestTargetFailed})
 					if file, _, ok := strings.Cut(nodeID, "::"); ok && file != "" {
-						out = append(out, parsedTestTarget{target: file, status: TestTargetFailed})
+						out = append(out, parsedTestTarget{target: file, status: TestTargetFailed, wholeFile: true})
 					}
 				case "SKIPPED":
 					out = append(out, parsedTestTarget{target: nodeID, status: TestTargetSkipped})

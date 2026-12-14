@@ -325,3 +325,23 @@ func TestMappedTestCriterionRequiresTestRunnerEvidence(t *testing.T) {
 		}
 	})
 }
+
+// A criterion mapped to a test file is not proved by a run that selected only
+// some of that file's tests.
+func TestMappedFileTargetNotProvedByFilteredRun(t *testing.T) {
+	run := func(command, stdout string) []verify.Gap {
+		in := criterionInputWithTargets(dc.VerifyUnitTest, true, []string{"tests/test_a.py"}, 0, command)
+		in.RunCommand = func(string) verify.CommandOutcome {
+			return verify.CommandOutcome{ExitCode: 0, Stdout: stdout, OutputCaptured: true}
+		}
+		gaps, _ := verify.Run(context.Background(), in)
+		return gapsOfType(gaps, "acceptance_criteria_unproven")
+	}
+	if unproven := run("pytest -v tests/test_a.py", "tests/test_a.py::test_smoke PASSED\n==== 1 passed in 0.01s ====\n"); len(unproven) != 0 {
+		t.Fatalf("an unfiltered passing run must prove the file: %+v", unproven)
+	}
+	unproven := run("pytest -v tests/test_a.py -k smoke", "tests/test_a.py::test_smoke PASSED\n==== 1 passed, 1 deselected in 0.01s ====\n")
+	if len(unproven) != 1 || !unproven[0].Blocking {
+		t.Fatalf("a -k filtered run proved the whole file: %+v", unproven)
+	}
+}
