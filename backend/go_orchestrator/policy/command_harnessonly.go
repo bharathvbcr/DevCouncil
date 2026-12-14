@@ -351,7 +351,7 @@ func harnessOnlyViolation(clause string) string {
 }
 
 func harnessOnlyIn(text string, depth int) string {
-	for _, segment := range commandSegments(text) {
+	for _, segment := range commandSegmentReadings(text) {
 		if reason := harnessOnlyInCommand(shellWords(segment), depth); reason != "" {
 			return reason
 		}

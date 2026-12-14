@@ -265,12 +265,15 @@ func (g CommandGate) evaluate(command string, task *dc.Task, depth int) Decision
 				break
 			}
 		}
-		if d, refused := mostImportant(decisions); refused {
-			return d
-		}
 		taskID := ""
 		if task != nil {
 			taskID = task.ID
+		}
+		if d, refused := g.wholeLineRefusal(command, taskID); refused {
+			decisions = append(decisions, d)
+		}
+		if d, refused := mostImportant(decisions); refused {
+			return d
 		}
 		return g.noteHardRules(allow("Compound command allowed.", command, taskID))
 	}
@@ -968,6 +971,14 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 	}
 	if dq := shellDequote(normalized); dq != normalized {
 		add(dq)
+	}
+	// The line is also read without its redirections, as sh and as bash
+	// split it (redirectionReadings). A redirection may stand between `git`
+	// and its subcommand and is not a word git is handed: `git 2>&1 push`.
+	// Only the line as written is dequoted; a quoted `'>'` is a literal
+	// argument, not an operator to remove.
+	for _, v := range redirectionReadings(normalized)[1:] {
+		add(v)
 	}
 	// Each variant is also read with git's global options removed. The rules
 	// below are written against `git <subcommand> …` and matched by adjacency,

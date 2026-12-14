@@ -1,0 +1,345 @@
+package policy
+
+import "strings"
+
+// withoutRedirections returns text with every redirection the shell would
+// perform removed, as the shell reads the words of a simple command: a
+// redirection — optional descriptor digits or a bash `{name}`, an operator
+// among < > >> >| <> <& >& << <<- <<< and, in bash, &> &>>, then its target
+// word, attached or separate — may stand anywhere in a command, before the
+// command name or between any two words, and is not one of its words. The
+// rules that find a command's name and subcommand by position read this text
+// beside the line, so `git 2>&1 push`, `gh >/dev/null pr merge 5` and
+// `</dev/null devcouncil review record` are read as the commands they run.
+//
+// Quoting is honoured through shellQuoteStep: `'>'`, `">"` and `\>` are
+// literal characters, not operators. `<(` and `>(` are process
+// substitutions, not redirections, and are left in place. A heredoc body is
+// data, not words: after a `<<` operator the lines up to its delimiter are
+// dropped. bash selects bash's reading of `&>`; otherwise `&` ends the command
+// as sh reads it and the `>` after it starts a redirection of the next one.
+//
+// The result is an extra reading for rules that only refuse. It is never a
+// replacement for the line: a target the scan misjudges can only drop words
+// from this reading, never from the line as written.
+func withoutRedirections(text string, bash bool) string {
+	runes := []rune(text)
+	n := len(runes)
+	out := make([]rune, 0, n)
+	quote := rune(0)
+	inWord := false
+	wordStart := 0
+	var heredocs []heredocDelimiter
+	for i := 0; i < n; {
+		if next, nq, handled := shellQuoteStep(runes, i, quote); handled {
+			if !inWord {
+				inWord, wordStart = true, len(out)
+			}
+			out = append(out, runes[i:next]...)
+			quote = nq
+			i = next
+			continue
+		}
+		r := runes[i]
+		if quote != 0 {
+			out = append(out, r)
+			i++
+			continue
+		}
+		switch {
+		case r == '\n':
+			out = append(out, r)
+			inWord = false
+			i++
+			if len(heredocs) > 0 {
+				i = skipHeredocBodies(runes, i, heredocs)
+				heredocs = nil
+			}
+			continue
+		case r == ' ' || r == '\t' || r == '\r' || r == ';' || r == '|' || r == '(' || r == ')':
+			out = append(out, r)
+			inWord = false
+			i++
+			continue
+		case r == '&' && i+1 < n && runes[i+1] == '&':
+			// `&&` is one operator: its second `&` does not start `&>`.
+			out = append(out, r, r)
+			inWord = false
+			i += 2
+			continue
+		case r == '&' && !(bash && i+1 < n && runes[i+1] == '>'):
+			out = append(out, r)
+			inWord = false
+			i++
+			continue
+		case (r == '<' || r == '>') && i+1 < n && runes[i+1] == '(':
+			// Process substitution: a word, not a redirection.
+			if !inWord {
+				inWord, wordStart = true, len(out)
+			}
+			out = append(out, r)
+			i++
+			continue
+		case r == '<' || r == '>' || r == '&':
+			if inWord && redirectionDescriptorWord(out[wordStart:]) {
+				out = out[:wordStart]
+			}
+			opEnd, heredoc, stripTabs := redirectionOperatorEnd(runes, i)
+			j := opEnd
+			for j < n && (runes[j] == ' ' || runes[j] == '\t') {
+				j++
+			}
+			targetEnd := redirectionTargetEnd(runes, j)
+			if heredoc && targetEnd > j {
+				heredocs = append(heredocs, heredocDelimiter{
+					word:      shellDequote(string(runes[j:targetEnd])),
+					stripTabs: stripTabs,
+				})
+			}
+			if targetEnd == j {
+				// No target in this command (`>` before `;` or the end): only
+				// the operator goes.
+				targetEnd = opEnd
+			}
+			out = append(out, ' ')
+			inWord = false
+			i = targetEnd
+			continue
+		}
+		if !inWord {
+			inWord, wordStart = true, len(out)
+		}
+		out = append(out, r)
+		i++
+	}
+	return string(out)
+}
+
+type heredocDelimiter struct {
+	word      string
+	stripTabs bool
+}
+
+// redirectionDescriptorWord reports whether the unquoted text right before a
+// redirection operator is its descriptor: digits (`2>`) or a bash `{name}`.
+// Anything else (`git>x`) is a word of its own that the operator ends.
+func redirectionDescriptorWord(word []rune) bool {
+	if len(word) == 0 {
+		return false
+	}
+	digits := true
+	for _, r := range word {
+		if r < '0' || r > '9' {
+			digits = false
+			break
+		}
+	}
+	if digits {
+		return true
+	}
+	if len(word) < 3 || word[0] != '{' || word[len(word)-1] != '}' {
+		return false
+	}
+	for k, r := range word[1 : len(word)-1] {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || k > 0 && r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// redirectionOperatorEnd returns the index after the redirection operator at
+// runes[i], and whether it introduces a heredoc (with `<<-`, whether leading
+// tabs are stripped from its lines).
+func redirectionOperatorEnd(runes []rune, i int) (end int, heredoc, stripTabs bool) {
+	n := len(runes)
+	at := func(k int, r rune) bool { return k < n && runes[k] == r }
+	switch runes[i] {
+	case '&': // bash &> and &>>
+		end = i + 2
+		if at(end, '>') {
+			end++
+		}
+		return end, false, false
+	case '<':
+		switch {
+		case at(i+1, '<') && at(i+2, '<'):
+			return i + 3, false, false
+		case at(i+1, '<') && at(i+2, '-'):
+			return i + 3, true, true
+		case at(i+1, '<'):
+			return i + 2, true, false
+		case at(i+1, '>') || at(i+1, '&'):
+			return i + 2, false, false
+		}
+		return i + 1, false, false
+	default: // '>'
+		if at(i+1, '>') || at(i+1, '&') || at(i+1, '|') {
+			return i + 2, false, false
+		}
+		return i + 1, false, false
+	}
+}
+
+// redirectionTargetEnd returns the index after the target word starting at
+// runes[i]: quoted spans, backslash escapes and $( … ), ${ … } and backtick
+// spans are part of it, and it ends at unquoted whitespace or an operator
+// character. It returns i when no word starts there.
+func redirectionTargetEnd(runes []rune, i int) int {
+	n := len(runes)
+	quote := rune(0)
+	j := i
+	for j < n {
+		if next, nq, handled := shellQuoteStep(runes, j, quote); handled {
+			quote = nq
+			j = next
+			continue
+		}
+		r := runes[j]
+		if quote == 0 && strings.ContainsRune(" \t\r\n;&|()<>", r) {
+			break
+		}
+		if (r == '$' && j+1 < n && (runes[j+1] == '(' || runes[j+1] == '{')) || r == '`' {
+			j = skipBalancedExpansion(runes, j)
+			continue
+		}
+		j++
+	}
+	return j
+}
+
+// skipBalancedExpansion returns the index after the $( … ), ${ … } or
+// backtick span at runes[i], or len(runes) when it is not closed.
+func skipBalancedExpansion(runes []rune, i int) int {
+	n := len(runes)
+	if runes[i] == '`' {
+		for j := i + 1; j < n; j++ {
+			if runes[j] == '\\' {
+				j++
+				continue
+			}
+			if runes[j] == '`' {
+				return j + 1
+			}
+		}
+		return n
+	}
+	open, closer := runes[i+1], ')'
+	if open == '{' {
+		closer = '}'
+	}
+	depth := 0
+	quote := rune(0)
+	for j := i + 1; j < n; {
+		if next, nq, handled := shellQuoteStep(runes, j, quote); handled {
+			quote = nq
+			j = next
+			continue
+		}
+		if quote == 0 {
+			switch runes[j] {
+			case open:
+				depth++
+			case closer:
+				depth--
+				if depth == 0 {
+					return j + 1
+				}
+			}
+		}
+		j++
+	}
+	return n
+}
+
+// skipHeredocBodies returns the index after the bodies of the heredocs whose
+// lines start at runes[i], one body per delimiter in order. A body with no
+// closing line runs to the end of the text.
+func skipHeredocBodies(runes []rune, i int, delimiters []heredocDelimiter) int {
+	n := len(runes)
+	for _, d := range delimiters {
+		for i < n {
+			end := i
+			for end < n && runes[end] != '\n' {
+				end++
+			}
+			line := string(runes[i:end])
+			if d.stripTabs {
+				line = strings.TrimLeft(line, "\t")
+			}
+			i = end
+			if i < n {
+				i++
+			}
+			if line == d.word {
+				break
+			}
+		}
+	}
+	return i
+}
+
+// redirectionReadings returns the readings of one command line that the
+// rules finding a command by its position read: the line as written and the
+// line with its redirections removed as sh and as bash read it. Duplicates
+// are dropped.
+func redirectionReadings(text string) []string {
+	readings := []string{text}
+	add := func(v string) {
+		for _, have := range readings {
+			if have == v {
+				return
+			}
+		}
+		readings = append(readings, v)
+	}
+	add(withoutRedirections(text, false))
+	add(withoutRedirections(text, true))
+	return readings
+}
+
+// commandSegmentReadings returns the commands of a line for the rules that
+// find a guarded binary and its subcommand by position: every command as sh
+// and as bash split the line, each in every redirectionReadings reading, so a
+// redirection before the command name or between two of its words does not
+// move the name or the subcommand. Duplicates are dropped.
+func commandSegmentReadings(text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, segments := range [][]string{commandSegments(text), bashCommandSegments(text)} {
+		for _, segment := range segments {
+			for _, reading := range redirectionReadings(segment) {
+				if !seen[reading] {
+					seen[reading] = true
+					out = append(out, reading)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// wholeLineRefusal reads a line SplitCommandChain cut into several clauses
+// once more as one line, with the rules that find a guarded command by
+// position: git safety's refusals, the harness-only rule and the remote
+// pull-request mutation rule. SplitCommandChain cuts at the `|` of `>|` and
+// the `&` of `<&`, which are parts of a redirection, so `git >|log push`
+// reached those rules as `git >` and `log push`. The segmenters these rules
+// use know both operators. It only adds a refusal; the clauses are still
+// judged one by one and the most important refusal wins.
+func (g CommandGate) wholeLineRefusal(command, taskID string) (Decision, bool) {
+	if !g.HardRules {
+		return Decision{}, false
+	}
+	line := collapseSpaces(command)
+	if d, fired := gitSafety(line, taskID); fired && d.Action == Deny {
+		return g.noteHardRules(d), true
+	}
+	if reason := harnessOnlyViolation(command); reason != "" {
+		return g.noteHardRules(deny(RuleCommandHarnessOnly, reason, line, taskID)), true
+	}
+	if reason := remotePrMutationViolation(command); reason != "" {
+		return g.noteHardRules(deny(RuleCommandRemotePrMutation, reason, line, taskID)), true
+	}
+	return Decision{}, false
+}

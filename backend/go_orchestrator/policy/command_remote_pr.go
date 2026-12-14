@@ -58,7 +58,7 @@ func remotePrMutationViolation(clause string) string {
 }
 
 func remotePrMutationIn(text string, depth int) (RemotePrMutation, bool) {
-	for _, segment := range commandSegments(text) {
+	for _, segment := range commandSegmentReadings(text) {
 		if m, ok := remotePrMutationInCommand(shellWords(segment), depth); ok {
 			return m, true
 		}

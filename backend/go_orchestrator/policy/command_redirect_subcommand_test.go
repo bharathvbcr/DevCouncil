@@ -1,0 +1,220 @@
+package policy
+
+import (
+	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+)
+
+// A redirection may stand anywhere in a simple command — before the command
+// name and between any two of its words — and is not one of its words. The
+// rules that find git's, gh's and the host's subcommand by position read the
+// command the way the shell does. Every refused row below was allowed at
+// aa892335f.
+
+func redirectSubcommandGate() (CommandGate, *dc.Task) {
+	return CommandGate{HardRules: true}, &dc.Task{ID: "TASK-001", AllowedCommands: []string{
+		"git *", "gh *", "echo *", "devcouncil *", "dev *", "dcstore *", "sh *", "*",
+	}}
+}
+
+func TestRemotePushIsReadPastRedirections(t *testing.T) {
+	gate, task := redirectSubcommandGate()
+	for _, cmd := range []string{
+		// Reported (P1).
+		"git >/dev/null push origin feat",
+		"git 2>&1 push origin feat",
+		"git 2>&1 push -n origin feat --no-dry-run",
+		"git &>/dev/null push -n origin feat --no-dry-run",
+		// Further spellings.
+		"git 1>/dev/null push origin feat",
+		"git 2>/dev/null push origin feat",
+		"git > /dev/null push origin feat",
+		"git 2> /dev/null push origin feat",
+		"git >>log push origin feat",
+		"git >> log push origin feat",
+		"git >|log push origin feat",
+		"git <>f push origin feat",
+		"git </dev/null push origin feat",
+		"git < /dev/null push origin feat",
+		"git 0<&- push origin feat",
+		"git >&2 push origin feat",
+		"git 2>&1 >/dev/null push origin feat",
+		"git 2>&1 1>&2 >log push origin feat",
+		"git &>>log push origin feat",
+		"git &> log push origin feat",
+		"git>/dev/null push origin feat",
+		`git 2>"a b" push origin feat`,
+		"git 2>$(echo log) push origin feat",
+		"git {fd}>log push origin feat",
+		"git --no-pager >/dev/null push origin feat",
+		"git -c core.pager=cat 2>&1 push origin feat",
+		"git 2>&1 -c core.pager=cat push origin feat",
+		"git 2>&1 push -n origin feat 2>&1 --no-dry-run",
+		"/usr/bin/git 2>&1 push origin feat",
+		"true; git 2>&1 push origin feat",
+		"echo x | git 2>&1 push origin feat",
+		"(git 2>&1 push origin feat)",
+	} {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePush {
+			t.Errorf("%q may push and must be denied under %s, got %s (%s)", cmd, RuleCommandRemotePush, d.Action, d.Rule)
+		}
+	}
+}
+
+func TestRemotePrMutationIsReadPastRedirections(t *testing.T) {
+	gate, task := redirectSubcommandGate()
+	for _, cmd := range []string{
+		// Reported (P1, P3).
+		"gh 2>&1 pr merge 5",
+		"gh api 2>&1 -X PUT repos/o/r/pulls/5/merge",
+		"echo x &>/dev/null gh pr merge 5",
+		">/dev/null gh pr merge 5",
+		// Further spellings.
+		"gh >/dev/null pr merge 5",
+		"gh 2>/dev/null pr close 5",
+		"gh 1>&2 pr reopen 5",
+		"gh 2>&1 >/dev/null pr merge 5",
+		"gh -R o/r 2>&1 pr merge 5",
+		"gh 2>&1 -R o/r pr merge 5",
+		"gh>/dev/null pr merge 5",
+		"gh pr>/dev/null merge 5",
+		"gh &>/dev/null pr merge 5",
+		"gh &>>log pr merge 5",
+		"2>&1 gh pr merge 5",
+		"</dev/null gh pr merge 5",
+		"gh 2> err pr merge 5",
+		"gh 3>&- pr merge 5",
+		"gh >|log pr merge 5",
+		"gh 0<&- pr merge 5",
+		"gh api 2>&1 repos/o/r/pulls/5 -f state=closed",
+		"gh api >/dev/null --method PATCH repos/o/r/pulls/5 -f state=closed",
+		"true && gh 2>&1 pr merge 5",
+		"sh -c 'gh 2>&1 pr merge 5'",
+	} {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePrMutation {
+			t.Errorf("%q may mutate a pull request and must be denied under %s, got %s (%s)", cmd, RuleCommandRemotePrMutation, d.Action, d.Rule)
+		}
+	}
+}
+
+func TestHarnessOnlyIsReadPastRedirections(t *testing.T) {
+	gate, task := redirectSubcommandGate()
+	for _, cmd := range []string{
+		// Reported (P1, P3).
+		"devcouncil 2>&1 review record x",
+		"</dev/null devcouncil review record x",
+		// Further spellings.
+		"devcouncil >/dev/null review record x",
+		"devcouncil>/dev/null review record x",
+		"devcouncil review>/dev/null record x",
+		"devcouncil &>/dev/null review record x",
+		"echo x &>/dev/null devcouncil review record x",
+		"2>&1 devcouncil review record x",
+		">log devcouncil review record x",
+		"dev 2>&1 review record x",
+		"devcouncil 2>&1 1>&2 review record x",
+		"devcouncil 2> err review record x",
+		"devcouncil >|log review record x",
+		"devcouncil 0<&- review record x",
+		"</dev/null dcstore review-append --task T",
+		">/dev/null dcstore serve",
+		"sh -c 'devcouncil 2>&1 review record x'",
+	} {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandHarnessOnly {
+			t.Errorf("%q records a review and must be denied under %s, got %s (%s)", cmd, RuleCommandHarnessOnly, d.Action, d.Rule)
+		}
+	}
+}
+
+// Spellings another rung already refused at aa892335f (a here-string, a -C
+// directory change, a redirection after `pr` or `review`, ANSI-C quoting, a
+// computed gh subcommand). Pinned so they stay refused.
+func TestRedirectedSubcommandsAlreadyRefusedStayRefused(t *testing.T) {
+	gate, task := redirectSubcommandGate()
+	for _, cmd := range []string{
+		"git <<<x push origin feat",
+		"git <<< 'a b' push origin feat",
+		"git -C . 2>&1 push origin feat",
+		"git $'push' origin feat",
+		"gh pr 2>&1 merge 5",
+		"gh pr >/dev/null merge 5",
+		"gh <<<x pr merge 5",
+		"gh ${c:-pr} merge 5",
+		"devcouncil review 2>&1 record x",
+		"devcouncil review >/dev/null record x",
+		"devcouncil <<<x review record x",
+		"devcouncil review --progress never record x",
+		"devcouncil review --progress never list",
+	} {
+		if d := gate.EvaluateCommand(cmd, task); !d.Blocked() {
+			t.Errorf("%q must stay denied, got %s (%s)", cmd, d.Action, d.Rule)
+		}
+	}
+}
+
+// What the shell reads as data stays data, and a redirection around a
+// harmless command does not make it refused.
+func TestRedirectionsAroundHarmlessCommandsStayAllowed(t *testing.T) {
+	gate, task := redirectSubcommandGate()
+	for _, cmd := range []string{
+		"git status 2>&1",
+		"git log >/dev/null",
+		"git 2>/dev/null status",
+		"git 2>/dev/null log --oneline",
+		"gh pr view 5 2>&1",
+		"gh 2>&1 pr view 5",
+		"gh pr list >/dev/null",
+		"gh >/dev/null pr list",
+		"git push -n origin feat",
+		"git push --dry-run origin feat 2>&1",
+		"git push -n origin feat 2>&1",
+		"git 2>&1 push -n origin feat",
+		"git 2>&1 push --dry-run origin feat",
+		"git >/dev/null push --dry-run origin feat",
+		"devcouncil review list 2>&1",
+		"devcouncil 2>&1 review list",
+		"devcouncil --progress never review list",
+		// Quoted operators are literal words, not redirections: git is asked
+		// for a subcommand named `>`, which it does not have.
+		"git '>' push origin feat",
+		`git \> push origin feat`,
+		`git ">" push origin feat`,
+		// Text that mentions the commands is not a run of them.
+		`echo "git 2>&1 push origin feat"`,
+		`echo 'gh 2>&1 pr merge 5'`,
+		"grep -r git $dir",
+	} {
+		if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
+			t.Errorf("%q must stay allowed, got %s (%s): %s", cmd, d.Action, d.Rule, d.Reason)
+		}
+	}
+}
+
+func TestWithoutRedirections(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		bash bool
+		want string
+	}{
+		{"git 2>&1 push origin feat", false, "git   push origin feat"},
+		{"git>/dev/null push", false, "git  push"},
+		{"git '>' push", false, "git '>' push"},
+		{`git \> push`, false, `git \> push`},
+		{"a &>f b", false, "a &  b"},
+		{"a &>f b", true, "a   b"},
+		{"a &&>f b", true, "a &&  b"},
+		{"diff <(ls) >(cat)", false, "diff <(ls) >(cat)"},
+		{"a2>x b", false, "a2  b"},
+		{"cat <<EOF\ngit push\nEOF\ngh pr view", false, "cat  \ngh pr view"},
+		{"cat <<-'E'\n\tgit push\n\tE\nls", false, "cat  \nls"},
+		{"git 2>$(echo a b) push", false, "git   push"},
+	} {
+		if got := withoutRedirections(tc.in, tc.bash); got != tc.want {
+			t.Errorf("withoutRedirections(%q, %v) = %q, want %q", tc.in, tc.bash, got, tc.want)
+		}
+	}
+}
