@@ -11,11 +11,114 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::ast_arena::AstNodeRef as Node;
+use crate::ast_arena::{AstNodeRef as Node, LangTable};
 
 use crate::model::{ExtractedLiteral, ExtractedSymbol, SymbolKind};
+
+/// Precomputed `kind_id` values for string literal decoding and Rust const
+/// propagation. Zero means the grammar has no such named node kind.
+struct LiteralKinds {
+    lang: LiteralLang,
+    primary_string: u16,
+    secondary_string: u16,
+    interpolation: u16,
+    const_item: u16,
+    static_item: u16,
+    identifier: u16,
+    module_level_stops: [u16; 7],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiteralLang {
+    Rust,
+    Go,
+    Python,
+    Js,
+}
+
+impl LiteralKinds {
+    fn build(lang: LiteralLang, table: &LangTable) -> Self {
+        let id = |kind: &str| table.id_for_named_node_kind(kind);
+        match lang {
+            LiteralLang::Rust => Self {
+                lang,
+                primary_string: id("string_literal"),
+                secondary_string: id("raw_string_literal"),
+                interpolation: 0,
+                const_item: id("const_item"),
+                static_item: id("static_item"),
+                identifier: id("identifier"),
+                module_level_stops: [
+                    id("function_item"),
+                    id("impl_item"),
+                    id("closure_expression"),
+                    id("trait_item"),
+                    id("function_signature_item"),
+                    id("macro_invocation"),
+                    id("block"),
+                ],
+            },
+            LiteralLang::Go => Self {
+                lang,
+                primary_string: id("interpreted_string_literal"),
+                secondary_string: id("raw_string_literal"),
+                interpolation: 0,
+                const_item: 0,
+                static_item: 0,
+                identifier: 0,
+                module_level_stops: [0; 7],
+            },
+            LiteralLang::Python => Self {
+                lang,
+                primary_string: id("string"),
+                secondary_string: 0,
+                interpolation: id("interpolation"),
+                const_item: 0,
+                static_item: 0,
+                identifier: 0,
+                module_level_stops: [0; 7],
+            },
+            LiteralLang::Js => Self {
+                lang,
+                primary_string: id("string"),
+                secondary_string: 0,
+                interpolation: 0,
+                const_item: 0,
+                static_item: 0,
+                identifier: 0,
+                module_level_stops: [0; 7],
+            },
+        }
+    }
+
+    #[inline]
+    fn is_module_level_stop(&self, kind_id: u16) -> bool {
+        kind_id != 0 && self.module_level_stops.contains(&kind_id)
+    }
+}
+
+fn literal_kinds_for(lang: &str, table: &LangTable) -> Option<&'static LiteralKinds> {
+    static RUST: OnceLock<LiteralKinds> = OnceLock::new();
+    static GO: OnceLock<LiteralKinds> = OnceLock::new();
+    static PYTHON: OnceLock<LiteralKinds> = OnceLock::new();
+    static JS: OnceLock<LiteralKinds> = OnceLock::new();
+    static TS: OnceLock<LiteralKinds> = OnceLock::new();
+    static TSX: OnceLock<LiteralKinds> = OnceLock::new();
+
+    let (cell, kind) = match lang {
+        "rust" => (&RUST, LiteralLang::Rust),
+        "go" => (&GO, LiteralLang::Go),
+        "python" => (&PYTHON, LiteralLang::Python),
+        "javascript" => (&JS, LiteralLang::Js),
+        "typescript" => (&TS, LiteralLang::Js),
+        "tsx" => (&TSX, LiteralLang::Js),
+        _ => return None,
+    };
+    Some(cell.get_or_init(|| LiteralKinds::build(kind, table)))
+}
 
 /// Most literals one file publishes. A file past this keeps the first ones and
 /// says the list is a prefix.
@@ -45,15 +148,23 @@ pub fn index_literals(
     if Instant::now() >= deadline {
         return exhausted();
     }
+    let Some(kinds) = literal_kinds_for(lang, root.arena().lang_table()) else {
+        return (Vec::new(), Vec::new());
+    };
     let lines = LineStarts::new(source);
     let mut sites = Vec::new();
     let mut notes = Vec::new();
     let mut capped = false;
+    let mut steps = 0u32;
     for node in root.arena().iter() {
-        if Instant::now() >= deadline {
-            return exhausted();
+        steps += 1;
+        if steps >= 4_096 {
+            steps = 0;
+            if Instant::now() >= deadline {
+                return exhausted();
+            }
         }
-        if let Some(value) = decode_string(lang, node, source) {
+        if let Some(value) = decode_string(kinds, node, source) {
             if accept_value(&value) {
                 if sites.len() >= MAX_LITERALS_PER_FILE {
                     capped = true;
@@ -63,8 +174,8 @@ pub fn index_literals(
             }
         }
     }
-    if lang == "rust" && !capped {
-        match propagate_rust_consts(root, source, &lines, symbols, deadline, &mut sites) {
+    if kinds.lang == LiteralLang::Rust && !capped {
+        match propagate_rust_consts(root, source, kinds, &lines, symbols, deadline, &mut sites) {
             Err(note) if note == "exhausted" => return exhausted(),
             Err(note) => notes.push(note),
             Ok(()) => {}
@@ -187,20 +298,30 @@ struct ConstBinding {
     name_start: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn propagate_rust_consts(
     root: Node,
     source: &str,
+    kinds: &LiteralKinds,
     lines: &LineStarts<'_>,
     symbols: &[ExtractedSymbol],
     deadline: Instant,
     sites: &mut Vec<ExtractedLiteral>,
 ) -> Result<(), String> {
     let mut bindings: BTreeMap<String, ConstBinding> = BTreeMap::new();
+    let mut steps = 0u32;
     for node in root.arena().iter() {
-        if Instant::now() >= deadline {
-            return Err("exhausted".to_string());
+        steps += 1;
+        if steps >= 4_096 {
+            steps = 0;
+            if Instant::now() >= deadline {
+                return Err("exhausted".to_string());
+            }
         }
-        if matches!(node.kind(), "const_item" | "static_item") && module_level(node) {
+        let kind_id = node.kind_id();
+        if (kind_id == kinds.const_item || kind_id == kinds.static_item)
+            && module_level(node, kinds)
+        {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = name_node
                     .utf8_text(source.as_bytes())
@@ -210,7 +331,7 @@ fn propagate_rust_consts(
                     let mut direct = Vec::new();
                     let mut aliases = Vec::new();
                     if let Some(value) = node.child_by_field_name("value") {
-                        collect_value(value, source, &mut direct, &mut aliases);
+                        collect_value(value, source, kinds, &mut direct, &mut aliases);
                     }
                     bindings.insert(
                         name,
@@ -228,11 +349,16 @@ fn propagate_rust_consts(
         return Ok(());
     }
     let mut seen_idents = 0usize;
+    steps = 0;
     for node in root.arena().iter() {
-        if Instant::now() >= deadline {
-            return Err("exhausted".to_string());
+        steps += 1;
+        if steps >= 4_096 {
+            steps = 0;
+            if Instant::now() >= deadline {
+                return Err("exhausted".to_string());
+            }
         }
-        if node.kind() == "identifier" {
+        if node.kind_id() == kinds.identifier {
             seen_idents += 1;
             if seen_idents > MAX_IDENTIFIERS {
                 return Err(format!(
@@ -261,25 +387,25 @@ fn propagate_rust_consts(
     Ok(())
 }
 
-fn module_level(node: Node) -> bool {
+fn module_level(node: Node, kinds: &LiteralKinds) -> bool {
     let mut current = node.parent();
     while let Some(ancestor) = current {
-        match ancestor.kind() {
-            "function_item"
-            | "impl_item"
-            | "closure_expression"
-            | "trait_item"
-            | "function_signature_item"
-            | "macro_invocation"
-            | "block" => return false,
-            _ => current = ancestor.parent(),
+        if kinds.is_module_level_stop(ancestor.kind_id()) {
+            return false;
         }
+        current = ancestor.parent();
     }
     true
 }
 
-fn collect_value(value: Node, source: &str, direct: &mut Vec<String>, aliases: &mut Vec<String>) {
-    if let Some(text) = decode_rust_node(value, source) {
+fn collect_value(
+    value: Node,
+    source: &str,
+    kinds: &LiteralKinds,
+    direct: &mut Vec<String>,
+    aliases: &mut Vec<String>,
+) {
+    if let Some(text) = decode_rust_node(value, source, kinds) {
         if accept_value(&text) && !direct.contains(&text) {
             direct.push(text);
         }
@@ -288,11 +414,11 @@ fn collect_value(value: Node, source: &str, direct: &mut Vec<String>, aliases: &
     let mut stack: Vec<Node<'_>> = value.children().collect();
     stack.reverse();
     while let Some(node) = stack.pop() {
-        if let Some(text) = decode_rust_node(node, source) {
+        if let Some(text) = decode_rust_node(node, source, kinds) {
             if accept_value(&text) && !direct.contains(&text) {
                 direct.push(text);
             }
-        } else if node.kind() == "identifier" {
+        } else if node.kind_id() == kinds.identifier {
             if let Ok(name) = node.utf8_text(source.as_bytes()) {
                 if !name.is_empty() && !aliases.iter().any(|have| have == name) {
                     aliases.push(name.to_string());
@@ -349,42 +475,50 @@ pub(crate) fn dedup_sort(sites: &mut Vec<ExtractedLiteral>) {
     });
 }
 
-fn decode_string(lang: &str, node: Node, source: &str) -> Option<String> {
-    match lang {
-        "rust" => decode_rust_node(node, source),
-        "go" => decode_go_node(node, source),
-        "python" => decode_python_node(node, source),
-        "javascript" | "typescript" | "tsx" => decode_js_node(node, source),
-        _ => None,
+fn decode_string(kinds: &LiteralKinds, node: Node, source: &str) -> Option<String> {
+    match kinds.lang {
+        LiteralLang::Rust => decode_rust_node(node, source, kinds),
+        LiteralLang::Go => decode_go_node(node, source, kinds),
+        LiteralLang::Python => decode_python_node(node, source, kinds),
+        LiteralLang::Js => decode_js_node(node, source, kinds),
     }
 }
 
-fn decode_rust_node(node: Node, source: &str) -> Option<String> {
-    let text = node.utf8_text(source.as_bytes()).ok()?;
-    match node.kind() {
-        "raw_string_literal" => decode_rust_raw(text),
-        "string_literal" => decode_quoted(text, '"', Escape::Rust),
-        _ => None,
+fn decode_rust_node(node: Node, source: &str, kinds: &LiteralKinds) -> Option<String> {
+    let kind_id = node.kind_id();
+    if kind_id == kinds.secondary_string {
+        let text = node.utf8_text(source.as_bytes()).ok()?;
+        decode_rust_raw(text)
+    } else if kind_id == kinds.primary_string {
+        let text = node.utf8_text(source.as_bytes()).ok()?;
+        decode_quoted(text, '"', Escape::Rust)
+    } else {
+        None
     }
 }
 
-fn decode_go_node(node: Node, source: &str) -> Option<String> {
-    let text = node.utf8_text(source.as_bytes()).ok()?;
-    match node.kind() {
-        "raw_string_literal" => {
-            let inner = text.strip_prefix('`')?.strip_suffix('`')?;
-            Some(inner.to_string())
-        }
-        "interpreted_string_literal" => decode_quoted(text, '"', Escape::Go),
-        _ => None,
+fn decode_go_node(node: Node, source: &str, kinds: &LiteralKinds) -> Option<String> {
+    let kind_id = node.kind_id();
+    if kind_id == kinds.secondary_string {
+        let text = node.utf8_text(source.as_bytes()).ok()?;
+        let inner = text.strip_prefix('`')?.strip_suffix('`')?;
+        Some(inner.to_string())
+    } else if kind_id == kinds.primary_string {
+        let text = node.utf8_text(source.as_bytes()).ok()?;
+        decode_quoted(text, '"', Escape::Go)
+    } else {
+        None
     }
 }
 
-fn decode_python_node(node: Node, source: &str) -> Option<String> {
-    if node.kind() != "string" {
+fn decode_python_node(node: Node, source: &str, kinds: &LiteralKinds) -> Option<String> {
+    if node.kind_id() != kinds.primary_string {
         return None;
     }
-    if node.children().any(|child| child.kind() == "interpolation") {
+    if node
+        .children()
+        .any(|child| child.kind_id() == kinds.interpolation)
+    {
         return None;
     }
     let text = node.utf8_text(source.as_bytes()).ok()?;
@@ -400,8 +534,8 @@ fn decode_python_node(node: Node, source: &str) -> Option<String> {
     decode_escapes(inner, Escape::Python)
 }
 
-fn decode_js_node(node: Node, source: &str) -> Option<String> {
-    if node.kind() != "string" {
+fn decode_js_node(node: Node, source: &str, kinds: &LiteralKinds) -> Option<String> {
+    if node.kind_id() != kinds.primary_string {
         return None;
     }
     let text = node.utf8_text(source.as_bytes()).ok()?;

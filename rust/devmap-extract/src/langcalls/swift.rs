@@ -89,6 +89,7 @@ pub fn extract_swift_call(
         caller_symbol: enclosing,
         callee_name: call.callee_name,
         receiver_expr: call.receiver_expr,
+        receiver_chain: None,
         span: node_span(node),
     });
 }
@@ -648,7 +649,7 @@ fn starts_capitalised(name: &str) -> bool {
 /// helper knows neither Swift binding node, so it returns `None` for every Swift
 /// call; the walk here is bounded and stops at argument and closure boundaries
 /// so an argument's own call (`outer(Inner())`) cannot claim the outer binding.
-fn swift_assignment_binding(node: Node, source: &str) -> Option<String> {
+pub(crate) fn swift_assignment_binding(node: Node, source: &str) -> Option<String> {
     let mut current = node;
     for _ in 0..4 {
         let parent = crate::treesitter::bounded_parent(current)?;

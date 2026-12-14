@@ -964,6 +964,7 @@ fn take_expression(
             caller_symbol: Some(file_path.to_string()),
             callee_name: name.clone(),
             receiver_expr: None,
+            receiver_chain: None,
             span: span.clone(),
         });
         extraction.references.push(ExtractedReference {
@@ -1059,6 +1060,7 @@ fn declare_snippet(
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     });
     if let Some(component) = component_parent(node, source) {
         extraction.wiring.push(crate::model::WiringAnnotation {
@@ -1331,6 +1333,8 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
             declared_type: None,
             initializer: None,
             held_by: None,
+            element_of: None,
+            lambda_param_of: None,
         }));
 }
 

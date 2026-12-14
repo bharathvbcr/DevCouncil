@@ -20,6 +20,35 @@ use crate::treesitter::{DEADLINE_CHECK_STRIDE, MAX_WALK_NODES};
 /// Sentinel index meaning "no node" (root's parent, leaf's first child, etc.).
 pub const NONE_NODE: u32 = u32::MAX;
 
+/// Fast non-cryptographic hasher for `usize` node IDs and byte spans.
+#[derive(Default)]
+pub(crate) struct NodeIdHasher(u64);
+
+impl Hasher for NodeIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517cc1b727220a95).wrapping_add(b as u64);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        let mut h = (self.0 ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+        h ^= h >> 32;
+        self.0 = h;
+    }
+}
+
+pub(crate) type NodeIdBuildHasher = BuildHasherDefault<NodeIdHasher>;
+
 /// Bit flags packed into [`AstNode::flags`].
 const FLAG_IS_NAMED: u8 = 1 << 0;
 const FLAG_IS_ERROR: u8 = 1 << 1;
@@ -164,6 +193,7 @@ pub struct FieldIds {
 /// `ts_node_type` FFI call and `core::str::converts::from_utf8` decode.
 pub struct LangTable {
     kind_names: Box<[&'static str]>,
+    named_kind_id_by_name: HashMap<&'static str, u16>,
     field_names: Box<[&'static str]>,
     field_id_by_name: HashMap<&'static str, u16>,
     pub fields: FieldIds,
@@ -177,11 +207,18 @@ impl LangTable {
     fn from_language(language: &tree_sitter::Language) -> Self {
         let kind_count = language.node_kind_count();
         let mut kind_names = Vec::with_capacity(kind_count);
+        let mut named_kind_id_by_name = HashMap::with_capacity(kind_count);
         let mut has_cpp_using_nodes = false;
         for id in 0..kind_count {
             let name = language.node_kind_for_id(id as u16).unwrap_or("");
             if matches!(name, "using_declaration" | "namespace_alias_definition") {
                 has_cpp_using_nodes = true;
+            }
+            if !name.is_empty() && language.node_kind_is_named(id as u16) {
+                let canonical = language.id_for_node_kind(name, true);
+                if canonical != 0 {
+                    named_kind_id_by_name.insert(name, canonical);
+                }
             }
             kind_names.push(name);
         }
@@ -254,11 +291,22 @@ impl LangTable {
 
         Self {
             kind_names: kind_names.into_boxed_slice(),
+            named_kind_id_by_name,
             field_names: field_names.into_boxed_slice(),
             field_id_by_name,
             fields,
             has_cpp_using_nodes,
         }
+    }
+
+    #[inline]
+    pub fn node_kind_count(&self) -> usize {
+        self.kind_names.len()
+    }
+
+    #[inline]
+    pub fn id_for_named_node_kind(&self, kind: &str) -> u16 {
+        self.named_kind_id_by_name.get(kind).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -767,9 +815,9 @@ impl<'a> AstNodeRef<'a> {
     }
 
     #[inline]
-    pub fn child(self, index: usize) -> Option<AstNodeRef<'a>> {
+    pub fn child(self, index: u32) -> Option<AstNodeRef<'a>> {
         let mut cur = self.raw().first_child;
-        let mut i = 0;
+        let mut i = 0u32;
         while cur != NONE_NODE {
             if i == index {
                 return Some(self.arena.node(NodeId(cur)));
@@ -781,9 +829,9 @@ impl<'a> AstNodeRef<'a> {
     }
 
     #[inline]
-    pub fn named_child(self, index: usize) -> Option<AstNodeRef<'a>> {
+    pub fn named_child(self, index: u32) -> Option<AstNodeRef<'a>> {
         let mut cur = self.raw().first_child;
-        let mut i = 0;
+        let mut i = 0u32;
         while cur != NONE_NODE {
             let node = &self.arena.nodes[cur as usize];
             if node.is_named() {
@@ -883,7 +931,7 @@ impl<'a> AstNodeRef<'a> {
 
     #[inline]
     pub fn field_name_for_child(self, index: u32) -> Option<&'static str> {
-        self.child(index as usize).and_then(AstNodeRef::field_name)
+        self.child(index).and_then(AstNodeRef::field_name)
     }
 
     /// Smallest descendant of `self` whose byte range contains `[start, end]`,

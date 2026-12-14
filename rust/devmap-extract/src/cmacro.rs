@@ -198,6 +198,7 @@ pub(crate) fn stamp_macro_instantiations(
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         });
     }
 }
@@ -251,6 +252,7 @@ fn attribute_invocation(
             caller_symbol: Some(qualified.to_string()),
             callee_name: stamp.macro_name.clone(),
             receiver_expr: None,
+            receiver_chain: None,
             span: stamp.span.clone(),
         });
     }

@@ -146,7 +146,9 @@ pub(crate) fn grammar_for(lang: &str) -> Option<(&'static str, Language)> {
         "rust" => Some(("rust", tree_sitter_rust::LANGUAGE.into())),
         "go" => Some(("go", tree_sitter_go::LANGUAGE.into())),
         "hcl" => Some(("hcl", tree_sitter_hcl::LANGUAGE.into())),
+        #[cfg(devmap_has_vendored_grammars)]
         "vue" => Some(("vue", vendored::vue())),
+        #[cfg(devmap_has_vendored_grammars)]
         "liquid" => Some(("liquid", vendored::liquid())),
         "astro" => Some(("astro", tree_sitter_astro_next::LANGUAGE.into())),
         "kotlin" => Some(("kotlin", tree_sitter_kotlin_ng::LANGUAGE.into())),
@@ -291,12 +293,12 @@ pub(crate) fn parse_until(
 ) -> (Option<tree_sitter::Tree>, bool) {
     let mut cancelled = false;
     let tree = {
-        let mut cancel = |_: &tree_sitter::ParseState| -> bool {
+        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
             if std::time::Instant::now() >= deadline {
                 cancelled = true;
-                return true;
+                return std::ops::ControlFlow::Break(());
             }
-            false
+            std::ops::ControlFlow::Continue(())
         };
         let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
         let bytes = source.as_bytes();
@@ -984,6 +986,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 body_signature: None,
                 declaration_hash: None,
                 return_type: None,
+                php_namespace: None,
             });
 
             // File-level wiring first, so a file-scoped exemption always
@@ -1001,7 +1004,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 &mut exports,
                 &mut references,
                 &mut wiring,
-                &mut site_nodes,
+                Some(&mut site_nodes),
                 deadline,
             );
             if !walk_completed {
@@ -1052,6 +1055,11 @@ pub(super) fn extract_treesitter_before_deadline(
                     crate::langimports::csharp::CSharpUsingExtraction::default(),
                     false,
                 )
+            };
+            let php_using_extraction = if effective_lang == "php" {
+                crate::langimports::php::collect_php_uses_and_namespaces(root, source)
+            } else {
+                crate::langimports::php::PhpUsingExtraction::default()
             };
             if effective_lang == "objc" {
                 recover_objcpp_cpp_fragments(
@@ -1192,10 +1200,13 @@ pub(super) fn extract_treesitter_before_deadline(
             }
 
             if lang == "python" {
-                let declared = python_all_exports(source);
+                let declared = python_all_exports(root, source);
                 if !declared.is_empty() {
                     for symbol in symbols.iter_mut() {
-                        if symbol.kind != SymbolKind::File && declared.contains(&symbol.name) {
+                        if symbol.kind != SymbolKind::File
+                            && symbol.parent_symbol.as_deref() == Some(file_symbol_name.as_str())
+                            && declared.contains(&symbol.name)
+                        {
                             symbol.is_exported = true;
                         }
                     }
@@ -1426,6 +1437,17 @@ pub(super) fn extract_treesitter_before_deadline(
             let jvm_facts =
                 crate::jvmfacts::collect(root, source, lang, &symbols, &parse_outcome, deadline);
             let py_facts = crate::pyfacts::collect(root, source, lang, &symbols, deadline);
+            diagnostics.extend(py_facts.diagnostics);
+            let (scope_receivers, kotlin_lambda_spans) = if lang == "kotlin" {
+                crate::langcalls::kotlin::scope_receivers_and_lambdas(root, source)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let kotlin_fn_facts = if lang == "kotlin" {
+                crate::langcalls::kotlin::fn_facts(&symbols, root, source)
+            } else {
+                Vec::new()
+            };
             // Bound rather than returned: the embedded-script merge below
             // still has to run, and it mutates this value in place.
             let mut extraction = Extraction {
@@ -1451,8 +1473,11 @@ pub(super) fn extract_treesitter_before_deadline(
                 jvm_package: matches!(lang, "kotlin" | "java")
                     .then(|| jvm_package_name(root, source))
                     .flatten(),
-                scope_receivers: if lang == "kotlin" {
-                    crate::langcalls::kotlin::scope_receivers(root, source)
+                scope_receivers,
+                kotlin_lambda_spans,
+                kotlin_fn_facts,
+                kotlin_call_type_args: if lang == "kotlin" {
+                    crate::langcalls::kotlin::call_type_args(root, source)
                 } else {
                     Vec::new()
                 },
@@ -1503,7 +1528,36 @@ pub(super) fn extract_treesitter_before_deadline(
                 csharp_usings: csharp_using_extraction.usings,
                 csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
                 csharp_using_extracted,
+                py_facts: py_facts.py_facts,
+                csharp_project_root: None,
+                php_uses: php_using_extraction.usings,
+                php_namespace_scopes: php_using_extraction.namespace_scopes,
             };
+            if !php_using_extraction.diagnostics.is_empty() {
+                extraction
+                    .diagnostics
+                    .extend(php_using_extraction.diagnostics);
+            }
+            if lang == "php" && !extraction.php_namespace_scopes.is_empty() {
+                let scopes = extraction.php_namespace_scopes.clone();
+                for sym in &mut extraction.symbols {
+                    if sym.kind == SymbolKind::File {
+                        continue;
+                    }
+                    if let Some(scope) = scopes
+                        .iter()
+                        .filter(|s| {
+                            s.span.start_byte <= sym.span.start_byte
+                                && sym.span.start_byte <= s.span.end_byte
+                        })
+                        .min_by_key(|s| s.span.end_byte - s.span.start_byte)
+                    {
+                        if !scope.path.is_empty() {
+                            sym.php_namespace = Some(scope.path.clone());
+                        }
+                    }
+                }
+            }
             if lang == "java" {
                 extraction.java_facts = Some(collect_java_facts(root, source, &extraction.symbols));
             }

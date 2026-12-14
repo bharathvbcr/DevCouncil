@@ -112,7 +112,9 @@ pub(super) fn js_unwrap_value(mut node: Node) -> Node {
             | "type_assertion"
     ) {
         let inner = if node.kind() == "type_assertion" {
-            node.named_child(node.named_child_count().saturating_sub(1))
+            u32::try_from(node.named_child_count().saturating_sub(1))
+                .ok()
+                .and_then(|idx| node.named_child(idx))
         } else {
             node.named_child(0)
         };
@@ -907,7 +909,7 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
     // Kotlin's `navigation_expression` has no fields: the object is the first
     // named child and the member the last (`task.label`, `a.b.c`).
     if parent.kind() == "navigation_expression" {
-        let count = parent.named_child_count();
+        let count = u32::try_from(parent.named_child_count()).ok()?;
         if count < 2
             || parent
                 .named_child(count - 1)
@@ -1835,13 +1837,19 @@ pub(super) fn rust_crate_private_scopes(
         if walk_deadline_passed() {
             break;
         }
-        if node.children().any(|child| {
-            child.kind() == "visibility_modifier"
+        let mut is_restricted = false;
+        for child in node.children() {
+            if !is_restricted
+                && child.kind() == "visibility_modifier"
                 && get_node_text(child, source).starts_with("pub(")
-        }) {
+            {
+                is_restricted = true;
+            }
+            stack.push(child);
+        }
+        if is_restricted {
             restricted.insert(node.start_byte());
         }
-        push_children(node, &mut stack);
     }
     if restricted.is_empty() {
         return;
@@ -1929,7 +1937,7 @@ pub(super) fn hcl_block_address(node: Node, source: &str) -> Option<String> {
     }
     let mut parts = vec![get_node_text(block_type, source)];
     for index in 1..node.named_child_count() {
-        let child = node.named_child(index)?;
+        let child = node.named_child(u32::try_from(index).ok()?)?;
         if child.kind() != "string_lit" {
             break;
         }
@@ -2272,7 +2280,7 @@ fn previous_leaf(node: Node) -> Option<Node> {
             for _ in 0..MAX_SPECIFIER_LEAVES {
                 match leaf.child_count() {
                     0 => return Some(leaf),
-                    count => leaf = leaf.child(count - 1)?,
+                    count => leaf = leaf.child(u32::try_from(count - 1).ok()?)?,
                 }
             }
             return None;

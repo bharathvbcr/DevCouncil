@@ -30,7 +30,7 @@
 
 use super::scope::{enclosing_emitted_symbol, receiver_from};
 use crate::ast_arena::AstNodeRef as Node;
-use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
+use crate::model::{ExtractedCall, ExtractedReference, ReceiverChain, ReferenceKind};
 use crate::treesitter::{get_node_text, node_span, split_call_target};
 
 /// The single local name this expression's value is bound to, when the grammar
@@ -149,6 +149,7 @@ pub(super) struct CallSite<'tree> {
     /// `split_call_target`, which is the one place a callee name is built.
     pub name: Node<'tree>,
     pub receiver: Option<String>,
+    pub receiver_chain: Option<ReceiverChain>,
     pub kind: ReferenceKind,
 }
 
@@ -184,6 +185,7 @@ pub(super) fn record(
         caller_symbol,
         callee_name,
         receiver_expr,
+        receiver_chain: site.receiver_chain,
         span: node_span(site.call),
     });
 }

@@ -1818,6 +1818,7 @@ pub(super) fn extract_c_family_call(
         caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
         callee_name,
         receiver_expr,
+        receiver_chain: None,
         span,
     });
 }
@@ -1947,6 +1948,7 @@ pub(super) fn extract_c_macro_body_calls(
             caller_symbol: Some(caller.clone()),
             callee_name: callee,
             receiver_expr: receiver,
+            receiver_chain: None,
             span: span.clone(),
         });
     }
@@ -2214,7 +2216,6 @@ pub(super) fn recover_objcpp_cpp_fragments(
         let mut sub_statics = Vec::new();
         let mut sub_cpp_facts = CppUsingExtraction::default();
 
-        let mut sub_site_nodes = SiteNodes::default();
         let cpp_root = cpp_tree.root();
         let ok = {
             let completed = walk_tree(
@@ -2228,7 +2229,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
                 &mut sub_exports,
                 &mut sub_references,
                 &mut sub_wiring,
-                &mut sub_site_nodes,
+                None,
                 deadline,
             );
             if completed {
