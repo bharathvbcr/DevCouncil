@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -128,9 +129,10 @@ type doctorReport struct {
 	Problems                 []string `json:"problems,omitempty"`
 	// HostConfig and HostWarnings carry host-configuration diagnostics
 	// delegated to `devmap --root <root> doctor --json`.
-	HostConfig   *hostConfigReport `json:"host_config,omitempty"`
-	HostWarnings []string          `json:"host_warnings,omitempty"`
-	Warnings     []string          `json:"warnings,omitempty"`
+	HostConfig        *hostConfigReport  `json:"host_config,omitempty"`
+	HostWarnings      []string           `json:"host_warnings,omitempty"`
+	DevmapDiagnostics []devmapDiagnostic `json:"devmap_diagnostics,omitempty"`
+	Warnings          []string           `json:"warnings,omitempty"`
 	// MCP is present only under --mcp.
 	MCP []mcpProbe `json:"mcp,omitempty"`
 	// storeAbsent is true when --mcp tolerated an absent default task store.
@@ -172,29 +174,23 @@ func runDoctor(args []string) int {
 		console.Errorf("doctor: %v\n", err)
 		return 2
 	}
-	report := inspectStore(root, probeMCP)
-	hostCfg, hostWarnings, hostErr := inspectHostConfig(console.Context(), root, devmapDoctorBudget)
-	if hostErr != nil {
-		report.Problems = append(report.Problems, "host config: "+hostErr.Error())
-		report.OK = false
+	ctx := console.Context()
+	report := inspectLocalStore(ctx, root, probeMCP)
+	checkDevmapStorePath(root, &report)
+	env, devmapErr := runDevmapDoctor(ctx, root, devmapDoctorBudget)
+	if devmapErr != nil {
+		report.Problems = append(report.Problems, "host config: "+devmapErr.Error())
 	} else {
-		report.HostConfig = hostCfg
-		report.HostWarnings = hostWarnings
-		// Duplicate Claude MCP registrations and duplicate project skill copies
-		// beside an enabled plugin fail doctor, matching `devmap integrate
-		// claude --check`; `--retire-duplicates` is the remedy devmap names.
-		if hostCfg.DuplicateMCPRegistrationWarning != "" {
-			report.Problems = append(report.Problems, "duplicate mcp: "+hostCfg.DuplicateMCPRegistrationWarning)
-			report.OK = false
-		}
-		if hostCfg.DuplicateSkillsWarning != "" {
-			report.Problems = append(report.Problems, "duplicate skills: "+hostCfg.DuplicateSkillsWarning)
-			report.OK = false
-		}
+		applyDevmapDoctorEnvelope(env, &report)
 	}
+	report.OK = len(report.Problems) == 0
 	attachInstallDiagnostics(&report, root, components.DefaultPrefix(), os.Getenv("PATH"))
 	if probeMCP {
-		report.MCP = probeMCPServers(console.Context(), root)
+		var inv *devmapDoctorInventory
+		if env != nil {
+			inv = env.mcpInventory()
+		}
+		report.MCP = probeMCPServers(ctx, root, inv)
 		for _, p := range report.MCP {
 			if p.Status != "ok" {
 				report.Problems = append(report.Problems, fmt.Sprintf("mcp %s: %s: %s", p.Server, p.Status, p.Reason))
@@ -215,13 +211,107 @@ func runDoctor(args []string) int {
 	return 0
 }
 
-// inspectHostConfig runs the resolved `devmap` binary in read-only mode
-// (`devmap --root <root> doctor --json`) under a bounded timeout and extracts
-// host configuration warnings without duplicating config parsers in Go.
-func inspectHostConfig(parent context.Context, root string, budget time.Duration) (*hostConfigReport, []string, error) {
+// devmapDiagnostic mirrors the canonical typed diagnostic entry emitted under
+// `diagnostics` by `devmap doctor --json`.
+type devmapDiagnostic struct {
+	Code     string `json:"code"`
+	Severity string `json:"severity"`
+	Category string `json:"category"`
+	Message  string `json:"message"`
+	Remedy   string `json:"remedy,omitempty"`
+}
+
+// devmapDoctorEnvelope is the full typed contract unmarshaled from a single
+// `devmap --root <root> doctor --json` invocation.
+type devmapDoctorEnvelope struct {
+	SearchIndexDamaged *bool    `json:"search_index_damaged"`
+	SearchIndexWarning *string  `json:"search_index_warning"`
+	MissingIndexes     []string `json:"missing_indexes"`
+	StoreIndexWarning  *string  `json:"store_index_warning"`
+
+	MissingBinaryWarning            *string `json:"missing_binary_warning"`
+	BinarySkewWarning               *string `json:"binary_skew_warning"`
+	HostCommandDefectWarning        *string `json:"host_command_defect_warning"`
+	DuplicateMCPRegistrationWarning *string `json:"duplicate_mcp_registration_warning"`
+	DuplicateSkillsWarning          *string `json:"duplicate_skills_warning"`
+	SkillsReceiptWarning            *string `json:"skills_receipt_warning"`
+	PluginWarning                   *string `json:"plugin_warning"`
+
+	Diagnostics    []devmapDiagnostic `json:"diagnostics"`
+	hasDiagnostics bool
+
+	Git *struct {
+		Warning *string `json:"warning"`
+		Error   *string `json:"error"`
+	} `json:"git"`
+	Freshness *struct {
+		RepoMap *struct {
+			Stale  *bool   `json:"stale"`
+			Reason *string `json:"reason"`
+		} `json:"repo_map"`
+		StackedLane *struct {
+			Error *string `json:"error"`
+		} `json:"stacked_lane"`
+	} `json:"freshness"`
+
+	Build struct {
+		ID string `json:"id"`
+	} `json:"build"`
+	HostMCPBinaries struct {
+		Devmap     []hostInventoryEntry `json:"devmap"`
+		Devcouncil []hostInventoryEntry `json:"devcouncil"`
+	} `json:"host_mcp_binaries"`
+	Binaries []hostInventoryEntry `json:"binaries"`
+
+	raw map[string]jsontext.Value
+}
+
+func (e *devmapDoctorEnvelope) mcpInventory() *devmapDoctorInventory {
+	if e == nil {
+		return nil
+	}
+	inv := &devmapDoctorInventory{
+		Binaries: e.Binaries,
+	}
+	inv.Build.ID = e.Build.ID
+	inv.HostMCPBinaries.Devmap = e.HostMCPBinaries.Devmap
+	inv.HostMCPBinaries.Devcouncil = e.HostMCPBinaries.Devcouncil
+	return inv
+}
+
+func trimPtr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return strings.TrimSpace(*s)
+}
+
+func parseDevmapDoctorJSON(data []byte) (*devmapDoctorEnvelope, error) {
+	var raw map[string]jsontext.Value
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("devmap doctor returned invalid JSON: %w", err)
+	}
+	if raw == nil {
+		return nil, fmt.Errorf("devmap doctor returned invalid JSON: expected object, got null")
+	}
+	var env devmapDoctorEnvelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return nil, fmt.Errorf("devmap doctor returned invalid JSON: %w", err)
+	}
+	env.raw = raw
+	if diagVal, ok := raw["diagnostics"]; ok && strings.TrimSpace(string(diagVal)) != "null" {
+		env.hasDiagnostics = true
+	}
+	return &env, nil
+}
+
+// runDevmapDoctor executes `devmap --root <root> doctor --json` once in
+// strictly read-only mode with DEVMAP_AUTOSPAWN=0, bounded stdout, and a
+// bounded timeout, returning the full typed envelope.
+func runDevmapDoctor(parent context.Context, root string, budget time.Duration) (*devmapDoctorEnvelope, error) {
 	bin, err := resolveDevmap(root)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
@@ -230,6 +320,7 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, bin, "--root", root, "doctor", "--json")
 	proc.ConfigureGroup(cmd)
+	cmd.Env = append(os.Environ(), "DEVMAP_AUTOSPAWN=0")
 	cmd.WaitDelay = 2 * time.Second
 	stdout := &proc.CappedBuffer{Limit: devmapDoctorMaxStdout}
 	stderr := &tailBuffer{max: 2048}
@@ -237,64 +328,267 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 	cmd.Stderr = stderr
 	runErr, timedOut := proc.RunBoundedWithCleanup(ctx, cmd.Run)
 	if timedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return nil, nil, fmt.Errorf("devmap doctor timed out after %s", budget)
+		return nil, fmt.Errorf("devmap doctor timed out after %s", budget)
 	}
 	if runErr != nil {
 		tail := strings.TrimSpace(stderr.String())
 		if tail != "" {
-			return nil, nil, fmt.Errorf("devmap doctor failed: %v (%s)", runErr, tail)
+			return nil, fmt.Errorf("devmap doctor failed: %v (%s)", runErr, tail)
 		}
-		return nil, nil, fmt.Errorf("devmap doctor failed: %v", runErr)
+		return nil, fmt.Errorf("devmap doctor failed: %v", runErr)
 	}
 	if stdout.Overflowed() {
-		return nil, nil, fmt.Errorf("devmap doctor output exceeded %d bytes", devmapDoctorMaxStdout)
+		return nil, fmt.Errorf("devmap doctor output exceeded %d bytes", devmapDoctorMaxStdout)
 	}
-	var payload *struct {
-		MissingBinaryWarning            *string `json:"missing_binary_warning"`
-		BinarySkewWarning               *string `json:"binary_skew_warning"`
-		HostCommandDefectWarning        *string `json:"host_command_defect_warning"`
-		DuplicateMCPRegistrationWarning *string `json:"duplicate_mcp_registration_warning"`
-		DuplicateSkillsWarning          *string `json:"duplicate_skills_warning"`
-		SkillsReceiptWarning            *string `json:"skills_receipt_warning"`
-		PluginWarning                   *string `json:"plugin_warning"`
+	return parseDevmapDoctorJSON(stdout.Bytes())
+}
+
+// inspectHostConfig runs the resolved `devmap` binary in read-only mode
+// (`devmap --root <root> doctor --json`) under a bounded timeout and extracts
+// host configuration warnings without duplicating config parsers in Go.
+func inspectHostConfig(parent context.Context, root string, budget time.Duration) (*hostConfigReport, []string, error) {
+	env, err := runDevmapDoctor(parent, root, budget)
+	if err != nil {
+		return nil, nil, err
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
-		return nil, nil, fmt.Errorf("devmap doctor returned invalid JSON: %w", err)
-	}
-	if payload == nil {
-		return nil, nil, fmt.Errorf("devmap doctor returned invalid JSON: expected object, got null")
-	}
+	cfg, warnings := extractHostConfig(env)
+	return cfg, warnings, nil
+}
+
+func extractHostConfig(env *devmapDoctorEnvelope) (*hostConfigReport, []string) {
 	cfg := &hostConfigReport{}
 	var warnings []string
-	if payload.MissingBinaryWarning != nil && *payload.MissingBinaryWarning != "" {
-		cfg.MissingBinaryWarning = *payload.MissingBinaryWarning
-		warnings = append(warnings, "missing binary: "+cfg.MissingBinaryWarning)
+	if env == nil {
+		return cfg, warnings
 	}
-	if payload.BinarySkewWarning != nil && *payload.BinarySkewWarning != "" {
-		cfg.BinarySkewWarning = *payload.BinarySkewWarning
-		warnings = append(warnings, "binary skew: "+cfg.BinarySkewWarning)
+	if msg := trimPtr(env.MissingBinaryWarning); msg != "" {
+		cfg.MissingBinaryWarning = msg
+		warnings = append(warnings, "missing binary: "+msg)
 	}
-	if payload.HostCommandDefectWarning != nil && *payload.HostCommandDefectWarning != "" {
-		cfg.HostCommandDefectWarning = *payload.HostCommandDefectWarning
-		warnings = append(warnings, "host command defect: "+cfg.HostCommandDefectWarning)
+	if msg := trimPtr(env.BinarySkewWarning); msg != "" {
+		cfg.BinarySkewWarning = msg
+		warnings = append(warnings, "binary skew: "+msg)
 	}
-	if payload.DuplicateMCPRegistrationWarning != nil && *payload.DuplicateMCPRegistrationWarning != "" {
-		cfg.DuplicateMCPRegistrationWarning = *payload.DuplicateMCPRegistrationWarning
-		warnings = append(warnings, "duplicate MCP registration: "+cfg.DuplicateMCPRegistrationWarning)
+	if msg := trimPtr(env.HostCommandDefectWarning); msg != "" {
+		cfg.HostCommandDefectWarning = msg
+		warnings = append(warnings, "host command defect: "+msg)
 	}
-	if payload.DuplicateSkillsWarning != nil && *payload.DuplicateSkillsWarning != "" {
-		cfg.DuplicateSkillsWarning = *payload.DuplicateSkillsWarning
-		warnings = append(warnings, "duplicate skills: "+cfg.DuplicateSkillsWarning)
+	if msg := trimPtr(env.DuplicateMCPRegistrationWarning); msg != "" {
+		cfg.DuplicateMCPRegistrationWarning = msg
+		warnings = append(warnings, "duplicate MCP registration: "+msg)
 	}
-	if payload.SkillsReceiptWarning != nil && *payload.SkillsReceiptWarning != "" {
-		cfg.SkillsReceiptWarning = *payload.SkillsReceiptWarning
-		warnings = append(warnings, "skills receipt: "+cfg.SkillsReceiptWarning)
+	if msg := trimPtr(env.DuplicateSkillsWarning); msg != "" {
+		cfg.DuplicateSkillsWarning = msg
+		warnings = append(warnings, "duplicate skills: "+msg)
 	}
-	if payload.PluginWarning != nil && *payload.PluginWarning != "" {
-		cfg.PluginWarning = *payload.PluginWarning
-		warnings = append(warnings, "plugin: "+cfg.PluginWarning)
+	if msg := trimPtr(env.SkillsReceiptWarning); msg != "" {
+		cfg.SkillsReceiptWarning = msg
+		warnings = append(warnings, "skills receipt: "+msg)
 	}
-	return cfg, warnings, nil
+	if msg := trimPtr(env.PluginWarning); msg != "" {
+		cfg.PluginWarning = msg
+		warnings = append(warnings, "plugin: "+msg)
+	}
+	return cfg, warnings
+}
+
+func hostConfigDiagnosticCode(code string) (string, bool) {
+	switch code {
+	case "missing_binary":
+		return "missing binary", true
+	case "binary_skew":
+		return "binary skew", true
+	case "host_command_defect":
+		return "host command defect", true
+	case "duplicate_mcp_registration":
+		return "duplicate MCP registration", true
+	case "duplicate_skills":
+		return "duplicate skills", true
+	case "skills_receipt":
+		return "skills receipt", true
+	case "plugin":
+		return "plugin", true
+	default:
+		return "", false
+	}
+}
+
+func diagnosticDisplayLabel(code string) string {
+	switch code {
+	case "git_version":
+		return "git"
+	case "repo_map_stale":
+		return "repo map freshness"
+	case "stacked_lane_error":
+		return "stacked lane freshness"
+	default:
+		return strings.ReplaceAll(code, "_", " ")
+	}
+}
+
+func collectEnvelopeDiagnostics(env *devmapDoctorEnvelope) []devmapDiagnostic {
+	if env == nil {
+		return nil
+	}
+	storeIndexMsg := trimPtr(env.StoreIndexWarning)
+	searchDamaged := env.SearchIndexDamaged != nil && *env.SearchIndexDamaged
+	suppressMissingIndexSearchWarning := storeIndexMsg != "" && len(env.MissingIndexes) > 0 && !searchDamaged
+
+	var out []devmapDiagnostic
+	seenCodes := map[string]bool{}
+
+	if env.hasDiagnostics {
+		for _, d := range env.Diagnostics {
+			d.Message = strings.TrimSpace(d.Message)
+			d.Remedy = strings.TrimSpace(d.Remedy)
+			if d.Message == "" {
+				continue
+			}
+			if d.Code == "search_index" && suppressMissingIndexSearchWarning {
+				continue
+			}
+			out = append(out, d)
+			if d.Code != "" {
+				seenCodes[d.Code] = true
+			}
+		}
+	}
+
+	// Fallback / forward-compatibility scan: surface any top-level `*_warning`
+	// keys not already covered by `diagnostics` (supports older devmap binaries
+	// that omit `diagnostics` as well as newly added `*_warning` fields).
+	var warningKeys []string
+	for key := range env.raw {
+		if strings.HasSuffix(key, "_warning") {
+			warningKeys = append(warningKeys, key)
+		}
+	}
+	slices.Sort(warningKeys)
+	for _, key := range warningKeys {
+		code := strings.TrimSuffix(key, "_warning")
+		if seenCodes[code] {
+			continue
+		}
+		if code == "search_index" && suppressMissingIndexSearchWarning {
+			continue
+		}
+		var val *string
+		if err := json.Unmarshal(env.raw[key], &val); err != nil {
+			continue
+		}
+		msg := trimPtr(val)
+		if msg == "" {
+			continue
+		}
+		severity := "warning"
+		category := "general"
+		switch code {
+		case "store_index", "search_index":
+			severity = "error"
+			category = "store"
+		case "duplicate_mcp_registration":
+			severity = "error"
+			category = "host"
+		case "duplicate_skills":
+			severity = "error"
+			category = "skills"
+		}
+		out = append(out, devmapDiagnostic{
+			Code:     code,
+			Severity: severity,
+			Category: category,
+			Message:  msg,
+		})
+		seenCodes[code] = true
+	}
+
+	if env.Git != nil {
+		if msg := trimPtr(env.Git.Warning); msg != "" && !seenCodes["git_version"] {
+			out = append(out, devmapDiagnostic{
+				Code:     "git_version",
+				Severity: "warning",
+				Category: "git",
+				Message:  msg,
+			})
+			seenCodes["git_version"] = true
+		}
+	}
+
+	if env.Freshness != nil {
+		if env.Freshness.RepoMap != nil && env.Freshness.RepoMap.Stale != nil && *env.Freshness.RepoMap.Stale && !seenCodes["repo_map_stale"] {
+			msg := trimPtr(env.Freshness.RepoMap.Reason)
+			if msg == "" {
+				msg = "repo_map.json is stale"
+			}
+			out = append(out, devmapDiagnostic{
+				Code:     "repo_map_stale",
+				Severity: "warning",
+				Category: "freshness",
+				Message:  msg,
+				Remedy:   "devmap build",
+			})
+			seenCodes["repo_map_stale"] = true
+		}
+		if env.Freshness.StackedLane != nil {
+			if msg := trimPtr(env.Freshness.StackedLane.Error); msg != "" && !seenCodes["stacked_lane_error"] {
+				out = append(out, devmapDiagnostic{
+					Code:     "stacked_lane_error",
+					Severity: "warning",
+					Category: "freshness",
+					Message:  msg,
+					Remedy:   "devmap build",
+				})
+				seenCodes["stacked_lane_error"] = true
+			}
+		}
+	}
+
+	return out
+}
+
+func applyDevmapDoctorEnvelope(env *devmapDoctorEnvelope, report *doctorReport) {
+	if env == nil {
+		return
+	}
+	hostCfg, hostWarnings := extractHostConfig(env)
+	report.HostConfig = hostCfg
+	report.HostWarnings = hostWarnings
+
+	// Duplicate Claude MCP registrations and duplicate project skill copies
+	// beside an enabled plugin fail doctor, matching `devmap integrate
+	// claude --check`; `--retire-duplicates` is the remedy devmap names.
+	if hostCfg.DuplicateMCPRegistrationWarning != "" {
+		report.Problems = append(report.Problems, "duplicate mcp: "+hostCfg.DuplicateMCPRegistrationWarning)
+	}
+	if hostCfg.DuplicateSkillsWarning != "" {
+		report.Problems = append(report.Problems, "duplicate skills: "+hostCfg.DuplicateSkillsWarning)
+	}
+
+	applyDevmapStoreFindings(env, report)
+
+	diagnostics := collectEnvelopeDiagnostics(env)
+	if len(diagnostics) > 0 {
+		report.DevmapDiagnostics = diagnostics
+	}
+	for _, d := range diagnostics {
+		if d.Code == "store_index" || d.Code == "search_index" {
+			continue
+		}
+		if label, isHost := hostConfigDiagnosticCode(d.Code); isHost {
+			// Already surfaced in HostWarnings if present in top-level fields;
+			// ensure diagnostics-only payloads also populate HostWarnings.
+			entry := label + ": " + d.Message
+			if !slices.Contains(report.HostWarnings, entry) {
+				report.HostWarnings = append(report.HostWarnings, entry)
+			}
+			continue
+		}
+		line := diagnosticDisplayLabel(d.Code) + ": " + d.Message
+		if d.Remedy != "" && !strings.Contains(d.Message, d.Remedy) {
+			line += fmt.Sprintf(" (remedy: %s)", d.Remedy)
+		}
+		report.Warnings = append(report.Warnings, line)
+	}
 }
 
 func attachInstallDiagnostics(report *doctorReport, root, prefix, pathEnv string) {
@@ -641,12 +935,9 @@ func inspectAgentsDrift(root string) *assetDriftReport {
 	return out
 }
 
-// inspectStore asks the store the questions next_task depends on, and inspects
-// the workspace devmap store when present. Every question that cannot be
-// answered is a problem, never a zero. When allowAbsentDefaultStore is true
-// (under --mcp), a missing default store path is noted without failing the
-// run; an explicit workbench.db that is missing or unreadable still fails.
-func inspectStore(root string, allowAbsentDefaultStore bool) doctorReport {
+// inspectLocalStore inspects the local workbench store and session telemetry
+// without spawning `devmap`.
+func inspectLocalStore(ctx context.Context, root string, allowAbsentDefaultStore bool) doctorReport {
 	snap := gatescfg.Resolve(root)
 	report := doctorReport{
 		Root: root, WorkbenchDB: gatescfg.DefaultWorkbenchDB(root), DBOrigin: gatescfg.OriginDefault,
@@ -655,8 +946,19 @@ func inspectStore(root string, allowAbsentDefaultStore bool) doctorReport {
 	if w := devmapSessionTelemetryWarning(root); w != "" {
 		report.Warnings = append(report.Warnings, w)
 	}
-	ctx := console.Context()
 	inspectWorkbenchStore(ctx, root, snap, allowAbsentDefaultStore, &report)
+	report.OK = len(report.Problems) == 0
+	return report
+}
+
+// inspectStore asks the store the questions next_task depends on, and inspects
+// the workspace devmap store when present. Every question that cannot be
+// answered is a problem, never a zero. When allowAbsentDefaultStore is true
+// (under --mcp), a missing default store path is noted without failing the
+// run; an explicit workbench.db that is missing or unreadable still fails.
+func inspectStore(root string, allowAbsentDefaultStore bool) doctorReport {
+	ctx := console.Context()
+	report := inspectLocalStore(ctx, root, allowAbsentDefaultStore)
 	inspectDevmapStore(ctx, root, &report)
 	report.OK = len(report.Problems) == 0
 	return report
@@ -717,79 +1019,98 @@ func inspectWorkbenchStore(ctx context.Context, root string, snap gatescfg.Snaps
 	}
 }
 
-type devmapDoctorPayload struct {
-	SearchIndexDamaged *bool  `json:"search_index_damaged"`
-	SearchIndexWarning string `json:"search_index_warning"`
+// devmapStorePath returns the active DevMap SQLite store path resolved through
+// repomap.StateDir(root) ($DEVMAP_HOME > .devmap > .devcouncil).
+func devmapStorePath(root string) string {
+	return filepath.Join(repomap.StateDir(root), "codeintel", "devmap.sqlite")
 }
 
-// inspectDevmapStore runs a strictly read-only `devmap doctor` probe when a
-// workspace devmap store exists at `.devcouncil/codeintel/devmap.sqlite`.
-// It never creates a store or migrates schemas.
-func inspectDevmapStore(parent context.Context, root string, report *doctorReport) {
-	dbPath := filepath.Join(root, ".devcouncil", "codeintel", "devmap.sqlite")
+// checkDevmapStorePath verifies whether the resolved DevMap store file exists
+// on disk without creating it or migrating schemas. Returns true when a
+// regular store file is present.
+func checkDevmapStorePath(root string, report *doctorReport) bool {
+	dbPath := devmapStorePath(root)
 	info, err := os.Stat(dbPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return
+			return false
 		}
 		report.DevmapDB = dbPath
 		report.Problems = append(report.Problems, fmt.Sprintf("devmap store %s: %v", dbPath, err))
-		return
+		return false
 	}
 	if info.IsDir() {
 		report.DevmapDB = dbPath
 		report.Problems = append(report.Problems, fmt.Sprintf("devmap store %s is a directory, not a file", dbPath))
-		return
+		return false
 	}
 	report.DevmapDB = dbPath
-	bin, err := resolveDevmap(root)
-	if err != nil {
-		report.Problems = append(report.Problems, "devmap store: "+err.Error())
+	return true
+}
+
+func applyDevmapStoreFindings(env *devmapDoctorEnvelope, report *doctorReport) {
+	if env == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, devmapStoreDoctorBudget)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--json", "--root", root, "--db", dbPath, "doctor")
-	proc.ConfigureGroup(cmd)
-	cmd.Env = append(os.Environ(), "DEVMAP_AUTOSPAWN=0")
-	cmd.WaitDelay = 2 * time.Second
-	stdout := &proc.CappedBuffer{Limit: devmapDoctorMaxStdout}
-	stderr := &tailBuffer{max: 2048}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	runErr, timedOut := proc.RunBoundedWithCleanup(ctx, cmd.Run)
-	if timedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		report.Problems = append(report.Problems, fmt.Sprintf("devmap store (%s): devmap doctor timed out after %s", dbPath, devmapStoreDoctorBudget))
-		return
-	}
-	if runErr != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = runErr.Error()
+	storeIndexWarning := trimPtr(env.StoreIndexWarning)
+	if storeIndexWarning == "" && env.hasDiagnostics {
+		for _, d := range env.Diagnostics {
+			if d.Code == "store_index" && strings.TrimSpace(d.Message) != "" {
+				storeIndexWarning = strings.TrimSpace(d.Message)
+				break
+			}
 		}
-		report.Problems = append(report.Problems, fmt.Sprintf("devmap store (%s): %s", dbPath, detail))
-		return
 	}
-	if stdout.Overflowed() {
-		report.Problems = append(report.Problems, fmt.Sprintf("devmap store (%s): devmap doctor output exceeded %d bytes", dbPath, devmapDoctorMaxStdout))
-		return
+	hasMissingDeclaredIndexes := storeIndexWarning != "" || len(env.MissingIndexes) > 0
+	if hasMissingDeclaredIndexes {
+		if storeIndexWarning == "" {
+			storeIndexWarning = fmt.Sprintf(
+				"missing declared store index(es): %s; rebuild with `devmap build`",
+				strings.Join(env.MissingIndexes, ", "),
+			)
+		}
+		report.Problems = append(report.Problems, "devmap store index: "+storeIndexWarning)
 	}
-	var payload devmapDoctorPayload
-	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
-		report.Problems = append(report.Problems, fmt.Sprintf("devmap doctor output unreadable: %v", err))
-		return
-	}
-	damaged := payload.SearchIndexDamaged != nil && *payload.SearchIndexDamaged
+
+	damaged := env.SearchIndexDamaged != nil && *env.SearchIndexDamaged
 	if damaged {
 		report.DevmapSearchIndexDamaged = true
 	}
-	warning := strings.TrimSpace(payload.SearchIndexWarning)
-	if damaged || warning != "" {
-		if warning == "" {
-			warning = "the full-text index (`nodes_fts`) is damaged; rebuild it with `devmap repair --fts`"
+	searchWarning := trimPtr(env.SearchIndexWarning)
+	if searchWarning == "" && env.hasDiagnostics {
+		for _, d := range env.Diagnostics {
+			if d.Code == "search_index" && strings.TrimSpace(d.Message) != "" {
+				searchWarning = strings.TrimSpace(d.Message)
+				break
+			}
 		}
-		report.Problems = append(report.Problems, "devmap search index: "+warning)
 	}
+	// Guard against older devmap binaries that copied missing declared index
+	// errors into search_index_warning: report those only under store index.
+	if hasMissingDeclaredIndexes && !damaged {
+		return
+	}
+	if damaged || searchWarning != "" {
+		if searchWarning == "" {
+			searchWarning = "the full-text index (`nodes_fts`) is damaged; rebuild it with `devmap repair --fts`"
+		}
+		report.Problems = append(report.Problems, "devmap search index: "+searchWarning)
+	}
+}
+
+// inspectDevmapStore runs a strictly read-only `devmap doctor` probe when a
+// workspace devmap store exists under repomap.StateDir(root).
+// It never creates a store or migrates schemas.
+func inspectDevmapStore(parent context.Context, root string, report *doctorReport) {
+	if !checkDevmapStorePath(root, report) {
+		return
+	}
+	env, err := runDevmapDoctor(parent, root, devmapStoreDoctorBudget)
+	if err != nil {
+		report.Problems = append(report.Problems, fmt.Sprintf("devmap store (%s): %v", report.DevmapDB, err))
+		return
+	}
+	applyDevmapStoreFindings(env, report)
 }
 
 func printDoctor(r doctorReport) {
