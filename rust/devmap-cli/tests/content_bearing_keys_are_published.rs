@@ -384,12 +384,12 @@ fn file_text_appears_only_under_published_content_keys() {
             "ordinary preview symbol unexpectedly marked withheld: {sym}"
         );
     }
-    let secret_preview = by("preview secret");
-    let secret_symbols = secret_preview["symbols"].as_array().unwrap();
+    let vault_preview = by("preview secret");
+    let secret_symbols = vault_preview["symbols"].as_array().unwrap();
     let open_vault = secret_symbols
         .iter()
         .find(|sym| sym["symbol_name"] == "OpenVault")
-        .unwrap_or_else(|| panic!("no OpenVault symbol in secret preview: {secret_preview}"));
+        .unwrap_or_else(|| panic!("no OpenVault symbol in secret preview: {vault_preview}"));
     assert!(
         open_vault.get("was").is_none(),
         "secret preview must withhold on-disk `was`: {open_vault}"
@@ -399,8 +399,8 @@ fn file_text_appears_only_under_published_content_keys() {
         "secret preview must mark withheld=secret_path: {open_vault}"
     );
     assert!(
-        !secret_preview.to_string().contains(SECRET_TOKEN),
-        "secret text reached preview answer: {secret_preview}"
+        !vault_preview.to_string().contains(SECRET_TOKEN),
+        "secret text reached preview answer: {vault_preview}"
     );
     // A receiver is file text and is published as such.
     assert_eq!(
@@ -550,15 +550,15 @@ fn the_host_integration_doc_lists_every_content_bearing_key() {
 fn a_secret_path_preview_withholds_was_and_an_ordinary_one_does_not() {
     let root = fixture();
 
-    let secret_preview = json_with_stdin(
+    let vault_preview = json_with_stdin(
         &root,
         &["preview", "--file", "secrets/vault.go", "--content", "-"],
         "package secrets\n\nfunc OpenVault(newArg int) string {\n\treturn \"ok\"\n}\n",
     );
-    let symbols = secret_preview["symbols"].as_array().unwrap();
+    let symbols = vault_preview["symbols"].as_array().unwrap();
     assert!(
         !symbols.is_empty(),
-        "expected symbol delta: {secret_preview}"
+        "expected symbol delta: {vault_preview}"
     );
     let sym = &symbols[0];
     assert_eq!(sym["file_path"], "secrets/vault.go", "{sym}");
@@ -568,8 +568,8 @@ fn a_secret_path_preview_withholds_was_and_an_ordinary_one_does_not() {
     );
     assert_eq!(sym["withheld"], "secret_path", "{sym}");
     assert!(
-        !secret_preview.to_string().contains(SECRET_TOKEN),
-        "secret text reached preview answer: {secret_preview}"
+        !vault_preview.to_string().contains(SECRET_TOKEN),
+        "secret text reached preview answer: {vault_preview}"
     );
 
     let plain_preview = json_with_stdin(
