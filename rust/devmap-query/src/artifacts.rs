@@ -2266,3 +2266,91 @@ fn is_inventory_capped(inputs: &BTreeMap<String, serde_json::Value>) -> bool {
         .get("inventory_capped_from")
         .is_some_and(|value| !value.is_null())
 }
+
+#[cfg(test)]
+#[cfg(feature = "parse")]
+mod existing_guide_tests {
+    use super::*;
+
+    /// The background refresh (`GuideRefreshMode::ExistingOnly`) must still
+    /// publish the map when an existing guide cannot be read; the guide is
+    /// reported as refused instead of failing the whole refresh.
+    #[test]
+    fn an_unreadable_existing_guide_does_not_block_the_background_map_refresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-existing-guide-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let source = "def helper(x):\n    return x + 1\n";
+        fs::write(dir.join("lib.py"), source).unwrap();
+        // Not UTF-8: the guide reader refuses it.
+        let agents = dir.join("AGENTS.md");
+        fs::write(&agents, [0xff, 0xfe, b'#', b'\n']).unwrap();
+
+        let db = dir.join("devmap-test.sqlite");
+        let store = devmap_store::Store::open(&db).unwrap();
+        let extractions = vec![devmap_extract::extract_file("lib.py", source)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolved);
+        store
+            .save_generation_with_metadata(
+                &extractions,
+                &resolved,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                "unavailable",
+            )
+            .unwrap();
+
+        let output = dir.join("out/repo_map.json");
+        let graph_output = dir.join("out/code_graph.json");
+        let outcome = write_consumer_artifacts_default(
+            &store,
+            ConsumerArtifactRequest {
+                path: &dir,
+                db: &db,
+                output: &output,
+                graph_output: &graph_output,
+                compact_graph_output: None,
+                include_code_graph: false,
+                force: false,
+                supplied_stamps: None,
+                inventory: crate::freshness::InventoryLimits::default(),
+                guides: GuideRefreshMode::ExistingOnly,
+                cancel: None,
+                build_cancel: None,
+            },
+        )
+        .expect("an unreadable guide must not fail the map refresh");
+
+        assert!(output.is_file(), "repo_map.json was not written");
+        let agents_outcome = outcome
+            .guides
+            .iter()
+            .find(|o| o.path == agents)
+            .expect("AGENTS.md outcome");
+        assert!(
+            matches!(
+                agents_outcome.disposition,
+                crate::guides::GuideDisposition::Refused(_)
+            ),
+            "{:?}",
+            agents_outcome.disposition
+        );
+        assert_eq!(fs::read(&agents).unwrap(), vec![0xff, 0xfe, b'#', b'\n']);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

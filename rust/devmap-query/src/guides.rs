@@ -1029,6 +1029,28 @@ fn prepare_destination(
     }
 }
 
+/// [`prepare_destination`] for the background refresh of guides that already
+/// exist: a destination it cannot read is [`GuideDisposition::Refused`] on a
+/// write pass too, so one unreadable guide (not UTF-8, a symlink, over the
+/// read limit, owned by someone else) is reported rather than blocking the map
+/// refresh it rides along with. An explicit guide write still fails on it.
+fn prepare_existing_destination(
+    path: PathBuf,
+    pass: GuidePass,
+    create: &str,
+    decide: impl FnOnce(&str) -> Decision,
+) -> Prepared {
+    match inspect_destination(path.clone(), pass, create, decide) {
+        Ok(prepared) => prepared,
+        Err(error) => Prepared {
+            path,
+            disposition: GuideDisposition::Refused(error.to_string()),
+            block: false,
+            step: Step::Leave,
+        },
+    }
+}
+
 fn inspect_destination(
     path: PathBuf,
     pass: GuidePass,
@@ -1204,6 +1226,10 @@ pub fn has_existing_guides(repo_root: &Path, map_rel: &str) -> bool {
 /// Refresh only guide / reference files that already exist on disk and carry a
 /// DevMap marker. Never creates new `AGENTS.md`, `CLAUDE.md`, Cursor rule, or
 /// `agent_reference.md` files.
+///
+/// A file it cannot read is reported as [`GuideDisposition::Refused`] and
+/// left alone, on a write pass too, so one bad guide does not stop the others
+/// or the map refresh that calls this.
 pub fn refresh_existing_agent_guides(
     repo_root: &Path,
     map: &Value,
@@ -1232,24 +1258,27 @@ pub fn refresh_existing_agent_guides(
             });
             continue;
         }
-        prepared.push(prepare_destination(path, pass, &whole, |existing| {
-            decide_guide(existing, &whole, &body, HandWrittenGuides::Preserve)
-        })?);
+        prepared.push(prepare_existing_destination(
+            path,
+            pass,
+            &whole,
+            |existing| decide_guide(existing, &whole, &body, HandWrittenGuides::Preserve),
+        ));
     }
 
     let cursor_path = repo_root.join(CURSOR_RULE_REL);
     if std::fs::symlink_metadata(&cursor_path).is_ok() {
-        prepared.push(prepare_destination(
+        prepared.push(prepare_existing_destination(
             cursor_path,
             pass,
             &rule_text,
             |existing| Decision::compare(existing, rule_text.clone(), false),
-        )?);
+        ));
     }
 
     let reference_path = repo_root.join(agent_reference_rel(map_rel));
     if std::fs::symlink_metadata(&reference_path).is_ok() {
-        prepared.push(prepare_destination(
+        prepared.push(prepare_existing_destination(
             reference_path,
             pass,
             &reference_text,
@@ -1263,7 +1292,7 @@ pub fn refresh_existing_agent_guides(
                     Decision::leave(GuideDisposition::NotOurs, false)
                 }
             },
-        )?);
+        ));
     }
 
     prepared.into_iter().map(|plan| plan.apply(pass)).collect()
