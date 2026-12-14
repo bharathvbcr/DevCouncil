@@ -45,7 +45,31 @@ const (
 	MaxStatusDescription = 140   // GitHub commit status description limit
 	MaxEvidenceBytes     = 256
 	MaxMarkdownRows      = 100
+	DefaultMaxPeers      = 20
+
+	GapTypeSymbolCollision           = "symbol_collision"
+	DegradedCollisionCheckIncomplete = "collision_check_incomplete"
+	NoticePeerFileOverlap            = "peer_file_overlap"
 )
+
+// LineRange is an inclusive 1-based line interval [Start, End] in a file.
+type LineRange struct {
+	Start int `json:"start"`
+	End   int `json:"end"`
+}
+
+// PeerBranch holds pre-collected changed files, DevMap blast seeds, and/or
+// diff line ranges for one concurrent open pull request or peer branch.
+// Ref is kept only for caller diagnostics and is NEVER emitted in PR comments,
+// SARIF text, annotations, or JSON findings.
+type PeerBranch struct {
+	Ref          string                 `json:"ref,omitempty"`
+	ChangedFiles []string               `json:"changed_files,omitempty"`
+	Seeds        []devmap.BlastSeed     `json:"seeds,omitempty"`
+	LineRanges   map[string][]LineRange `json:"line_ranges,omitempty"`
+	Incomplete   bool                   `json:"incomplete,omitempty"`
+	Err          error                  `json:"-"`
+}
 
 // EvalInput holds the pre-collected verification and blast inputs for Evaluate.
 type EvalInput struct {
@@ -58,6 +82,13 @@ type EvalInput struct {
 	BlastErr     error
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
+	// Peers holds optional concurrent open PRs/branches to compare for
+	// cross-PR file and symbol collisions.
+	Peers []PeerBranch
+	// PeerCollisionErr is set when peer collection or manifest loading failed.
+	PeerCollisionErr error
+	// PeerCollisionIncomplete is true when peer comparison was capped or partial.
+	PeerCollisionIncomplete bool
 }
 
 // BlastQualification is the qualified blast summary and its completeness signals.
@@ -128,6 +159,7 @@ type SummaryCounts struct {
 	SensitivePaths   int `json:"sensitive_paths"`
 	DependencyPaths  int `json:"dependency_paths"`
 	AffectedTests    int `json:"affected_tests"`
+	SymbolCollisions int `json:"symbol_collisions,omitempty"`
 }
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.

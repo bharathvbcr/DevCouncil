@@ -37,6 +37,8 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case GapTypeSymbolCollision:
+		return "Changed symbol overlaps with one or more concurrent open pull requests."
 	default:
 		return "Verification finding detected."
 	}
@@ -58,6 +60,8 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case DegradedCollisionCheckIncomplete:
+		return "Cross-PR symbol collision check could not complete for all peer branches."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -192,12 +196,31 @@ func Evaluate(in EvalInput) Report {
 			Message: "AST stub/test rigor checks are not applicable to the changed file types.",
 		})
 	}
-	notices = sortNoticeItems(notices)
 
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
 	if gatesRun == nil {
 		gatesRun = []string{}
 	}
+
+	// Cross-PR symbol and file collision evaluation when peers or peer errors are supplied.
+	symbolCollisionCount := 0
+	if len(in.Peers) > 0 || in.PeerCollisionErr != nil || in.PeerCollisionIncomplete {
+		gatesRun = append(gatesRun, GapTypeSymbolCollision)
+		symFindings, peerNotices, peerDegraded := evaluatePeerCollisions(mode, in.Range.ChangedFiles, in.Blast, blastQ.Error, in.Peers, in.PeerCollisionErr, in.PeerCollisionIncomplete)
+		for _, f := range symFindings {
+			findings = append(findings, f)
+			symbolCollisionCount++
+			if f.Blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
+		notices = append(notices, peerNotices...)
+		degraded = append(degraded, peerDegraded...)
+		degraded = sortDegradedItems(degraded)
+	}
+	notices = sortNoticeItems(notices)
 	sort.Strings(gatesRun)
 
 	sensitive := redactPaths(in.Range.SensitiveFiles)
@@ -238,6 +261,7 @@ func Evaluate(in EvalInput) Report {
 			SensitivePaths:   len(sensitive),
 			DependencyPaths:  len(deps),
 			AffectedTests:    len(blastQ.AffectedTests),
+			SymbolCollisions: symbolCollisionCount,
 		},
 	}
 
@@ -454,4 +478,193 @@ func sortNoticeItems(in []NoticeItem) []NoticeItem {
 		return out[i].Message < out[j].Message
 	})
 	return out
+}
+
+type symCollisionKey struct {
+	path string
+	line int
+}
+
+// evaluatePeerCollisions compares the current PR's changed files and DevMap
+// blast seeds against concurrent peer branches/PRs. All emitted findings,
+// notices, and degraded items obey the strict privacy invariant: never emit
+// raw symbol names, peer refs/branch names, or author emails.
+func evaluatePeerCollisions(
+	mode string,
+	rangeChanged []string,
+	blast *devmap.Blast,
+	blastErr bool,
+	peers []PeerBranch,
+	peerErr error,
+	peerIncomplete bool,
+) ([]FindingItem, []NoticeItem, []DegradedItem) {
+	var degraded []DegradedItem
+	incomplete := peerErr != nil || peerIncomplete
+	for _, p := range peers {
+		if p.Err != nil || p.Incomplete {
+			incomplete = true
+			break
+		}
+	}
+	if incomplete {
+		degraded = append(degraded, DegradedItem{
+			Code:    DegradedCollisionCheckIncomplete,
+			Message: FixedDegradedMessage(DegradedCollisionCheckIncomplete),
+		})
+	}
+
+	prFiles := make(map[string]struct{}, len(rangeChanged))
+	for _, p := range rangeChanged {
+		if p != "" {
+			prFiles[p] = struct{}{}
+		}
+	}
+	if blast != nil && !blastErr {
+		for _, f := range blast.ChangedFiles {
+			if f.Path != "" {
+				prFiles[f.Path] = struct{}{}
+			}
+		}
+	}
+
+	type peerFileInfo struct {
+		seedsByName map[string]struct{}
+		ranges      []LineRange
+	}
+	peerFiles := make(map[string]*peerFileInfo)
+	ensurePeerFile := func(p string) *peerFileInfo {
+		info, ok := peerFiles[p]
+		if !ok {
+			info = &peerFileInfo{seedsByName: make(map[string]struct{})}
+			peerFiles[p] = info
+		}
+		return info
+	}
+
+	for _, peer := range peers {
+		for _, p := range peer.ChangedFiles {
+			if p != "" {
+				ensurePeerFile(p)
+			}
+		}
+		for _, s := range peer.Seeds {
+			if s.FilePath == "" {
+				continue
+			}
+			info := ensurePeerFile(s.FilePath)
+			if s.QualifiedName != "" {
+				info.seedsByName[s.QualifiedName] = struct{}{}
+			}
+			if s.StartLine > 0 {
+				end := s.EndLine
+				if end < s.StartLine {
+					end = s.StartLine
+				}
+				info.ranges = append(info.ranges, LineRange{Start: s.StartLine, End: end})
+			}
+		}
+		for p, ranges := range peer.LineRanges {
+			if p == "" {
+				continue
+			}
+			info := ensurePeerFile(p)
+			for _, r := range ranges {
+				if r.Start > 0 {
+					end := r.End
+					if end < r.Start {
+						end = r.Start
+					}
+					info.ranges = append(info.ranges, LineRange{Start: r.Start, End: end})
+				}
+			}
+		}
+	}
+
+	seenCollision := make(map[symCollisionKey]struct{})
+	collidingFiles := make(map[string]struct{})
+	var collisionKeys []symCollisionKey
+
+	if blast != nil && !blastErr {
+		for _, seed := range blast.Seeds {
+			info, ok := peerFiles[seed.FilePath]
+			if !ok {
+				continue
+			}
+			matched := false
+			if seed.QualifiedName != "" {
+				if _, ok := info.seedsByName[seed.QualifiedName]; ok {
+					matched = true
+				}
+			}
+			if !matched && seed.StartLine > 0 {
+				seedEnd := seed.EndLine
+				if seedEnd < seed.StartLine {
+					seedEnd = seed.StartLine
+				}
+				for _, r := range info.ranges {
+					if rangesOverlap(seed.StartLine, seedEnd, r.Start, r.End) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				collidingFiles[seed.FilePath] = struct{}{}
+				redacted := redactSecretPath(seed.FilePath)
+				key := symCollisionKey{path: redacted, line: seed.StartLine}
+				if _, dup := seenCollision[key]; !dup {
+					seenCollision[key] = struct{}{}
+					collisionKeys = append(collisionKeys, key)
+				}
+			}
+		}
+	}
+
+	sort.Slice(collisionKeys, func(i, j int) bool {
+		if collisionKeys[i].path != collisionKeys[j].path {
+			return collisionKeys[i].path < collisionKeys[j].path
+		}
+		return collisionKeys[i].line < collisionKeys[j].line
+	})
+
+	blocking := mode == "enforce"
+	findings := make([]FindingItem, 0, len(collisionKeys))
+	for i, k := range collisionKeys {
+		findings = append(findings, FindingItem{
+			ID:       fmt.Sprintf("SYM-COLLISION-%d", i+1),
+			GapType:  GapTypeSymbolCollision,
+			Severity: "high",
+			Blocking: blocking,
+			Path:     k.path,
+			Line:     k.line,
+			Message:  FixedGapMessage(GapTypeSymbolCollision),
+		})
+	}
+
+	var notices []NoticeItem
+	seenNoticePath := make(map[string]struct{})
+	for p := range prFiles {
+		if _, ok := peerFiles[p]; !ok {
+			continue
+		}
+		if _, hasSym := collidingFiles[p]; hasSym {
+			continue
+		}
+		redacted := redactSecretPath(p)
+		if _, dup := seenNoticePath[redacted]; dup {
+			continue
+		}
+		seenNoticePath[redacted] = struct{}{}
+		notices = append(notices, NoticeItem{
+			Code:    NoticePeerFileOverlap,
+			Path:    redacted,
+			Message: "Changed file also modified by a concurrent open pull request.",
+		})
+	}
+
+	return findings, notices, degraded
+}
+
+func rangesOverlap(aStart, aEnd, bStart, bEnd int) bool {
+	return aStart <= bEnd && bStart <= aEnd
 }

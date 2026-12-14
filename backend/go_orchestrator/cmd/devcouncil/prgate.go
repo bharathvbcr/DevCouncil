@@ -36,6 +36,8 @@ func runPRGate(args []string) int {
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
                      [--coverage PATH] [--timeout 5m]
+                     [--peer-refs REF1,REF2,...] [--peer-seeds PATH]
+                     [--max-peers 20]
 
 Exit codes:
   0   passed (or mode=off skipped)
@@ -62,6 +64,9 @@ Exit codes:
 		buildIndex      bool
 		coveragePath    string
 		timeout         time.Duration
+		peerRefsFlag    string
+		peerSeedsFlag   string
+		maxPeersFlag    int
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -79,6 +84,9 @@ Exit codes:
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
+	fs.StringVar(&peerRefsFlag, "peer-refs", "", "optional comma-separated peer branch refs or SHAs for cross-PR symbol collision checks")
+	fs.StringVar(&peerSeedsFlag, "peer-seeds", "", "optional path to JSON manifest of peer PR seeds and changed files")
+	fs.IntVar(&maxPeersFlag, "max-peers", prgate.DefaultMaxPeers, "maximum number of peer branches/PRs to compare")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -88,6 +96,10 @@ Exit codes:
 	}
 	if fs.NArg() > 0 {
 		console.Errorf("pr-gate: unexpected positional argument(s): %s\n", strings.Join(fs.Args(), " "))
+		return prgate.ExitUsage
+	}
+	if maxPeersFlag <= 0 {
+		console.Errorf("pr-gate: --max-peers must be > 0 (got %d)\n", maxPeersFlag)
 		return prgate.ExitUsage
 	}
 
@@ -286,14 +298,29 @@ Exit codes:
 		}
 	}
 
+	// Collect optional peer branch/PR collision data within the configured timeout.
+	var (
+		peers          []prgate.PeerBranch
+		peerErr        error
+		peerIncomplete bool
+	)
+	if strings.TrimSpace(peerRefsFlag) != "" || strings.TrimSpace(peerSeedsFlag) != "" {
+		peerCtx, cancelPeer := context.WithTimeout(ctx, timeout)
+		defer cancelPeer()
+		peers, peerIncomplete, peerErr = collectPRGatePeers(peerCtx, git, baseFlag, headSHA, rangeRes.ChangedFiles, peerRefsFlag, peerSeedsFlag, maxPeersFlag)
+	}
+
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:         mode,
-		BaseSHA:      baseFlag,
-		HeadSHA:      headSHA,
-		MergeBaseSHA: mergeBaseSHA,
-		Range:        rangeRes,
-		Blast:        blast,
-		BlastErr:     blastErr,
+		Mode:                    mode,
+		BaseSHA:                 baseFlag,
+		HeadSHA:                 headSHA,
+		MergeBaseSHA:            mergeBaseSHA,
+		Range:                   rangeRes,
+		Blast:                   blast,
+		BlastErr:                blastErr,
+		Peers:                   peers,
+		PeerCollisionErr:        peerErr,
+		PeerCollisionIncomplete: peerIncomplete,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
@@ -462,4 +489,121 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+const maxPeerGitBytes = 4 * 1024 * 1024 // 4 MiB cap per git diff output
+
+func collectPRGatePeers(
+	ctx context.Context,
+	git *proc.GitSession,
+	baseSHA, headSHA string,
+	prChangedFiles []string,
+	peerRefsFlag, peerSeedsFlag string,
+	maxPeers int,
+) ([]prgate.PeerBranch, bool, error) {
+	var peers []prgate.PeerBranch
+	incomplete := false
+
+	if strings.TrimSpace(peerSeedsFlag) != "" {
+		manifestPeers, trunc, err := prgate.LoadPeerSeedsManifest(peerSeedsFlag, maxPeers)
+		if err != nil {
+			return nil, true, err
+		}
+		peers = append(peers, manifestPeers...)
+		if trunc {
+			incomplete = true
+		}
+	}
+
+	rawRefs := prgate.ParseCSVRefs(peerRefsFlag)
+	if len(rawRefs) > 0 {
+		remaining := maxPeers - len(peers)
+		if remaining <= 0 {
+			incomplete = true
+			return peers, incomplete, nil
+		}
+		if len(rawRefs) > remaining {
+			rawRefs = rawRefs[:remaining]
+			incomplete = true
+		}
+
+		prFileSet := make(map[string]struct{}, len(prChangedFiles))
+		for _, p := range prChangedFiles {
+			if p != "" {
+				prFileSet[p] = struct{}{}
+			}
+		}
+
+		for _, ref := range rawRefs {
+			if ctx.Err() != nil {
+				incomplete = true
+				break
+			}
+			peer, skip := inspectPeerRef(ctx, git, baseSHA, headSHA, ref, prFileSet)
+			if skip {
+				continue
+			}
+			if peer.Err != nil || peer.Incomplete {
+				incomplete = true
+			}
+			peers = append(peers, peer)
+		}
+	}
+
+	return peers, incomplete, nil
+}
+
+func inspectPeerRef(
+	ctx context.Context,
+	git *proc.GitSession,
+	baseSHA, headSHA, ref string,
+	prFileSet map[string]struct{},
+) (prgate.PeerBranch, bool) {
+	if strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\x00\r\n") {
+		return prgate.PeerBranch{Ref: ref, Incomplete: true, Err: fmt.Errorf("invalid peer ref %q", ref)}, false
+	}
+	peerSHA, err := gitrev.ResolveRevSession(ctx, git, ref)
+	if err != nil {
+		return prgate.PeerBranch{Ref: ref, Incomplete: true, Err: err}, false
+	}
+	if peerSHA == headSHA || peerSHA == baseSHA {
+		return prgate.PeerBranch{}, true
+	}
+	mb, err := gitrev.MergeBaseSession(ctx, git, baseSHA, peerSHA)
+	if err != nil {
+		return prgate.PeerBranch{Ref: ref, Incomplete: true, Err: err}, false
+	}
+	nameRes, err := git.Run(ctx, maxPeerGitBytes, "diff", "--name-only", mb+".."+peerSHA)
+	if err != nil {
+		return prgate.PeerBranch{Ref: ref, Incomplete: true, Err: err}, false
+	}
+	var changed []string
+	var overlapping []string
+	for _, line := range strings.Split(string(nameRes.Stdout), "\n") {
+		p := strings.TrimSpace(line)
+		if p == "" {
+			continue
+		}
+		changed = append(changed, p)
+		if _, ok := prFileSet[p]; ok {
+			overlapping = append(overlapping, p)
+		}
+	}
+	peer := prgate.PeerBranch{
+		Ref:          ref,
+		ChangedFiles: changed,
+		LineRanges:   make(map[string][]prgate.LineRange),
+	}
+	if len(overlapping) == 0 {
+		return peer, false
+	}
+	diffArgs := append([]string{"diff", "--unified=0", "--no-color", mb + ".." + peerSHA, "--"}, overlapping...)
+	diffRes, err := git.Run(ctx, maxPeerGitBytes, diffArgs...)
+	if err != nil {
+		peer.Incomplete = true
+		peer.Err = err
+		return peer, false
+	}
+	peer.LineRanges = prgate.ParseUnifiedZeroHunks(string(diffRes.Stdout))
+	return peer, false
 }

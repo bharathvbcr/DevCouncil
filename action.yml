@@ -51,6 +51,18 @@ inputs:
     description: "Timeout for DevMap build and blast (Go duration, e.g. 5m)"
     required: false
     default: "5m"
+  peer-refs:
+    description: "Optional comma-separated peer branch refs or commit SHAs to compare for cross-PR symbol collisions"
+    required: false
+    default: ""
+  peer-seeds:
+    description: "Optional path to a JSON manifest of peer PR DevMap blast seeds and changed files"
+    required: false
+    default: ""
+  max-peers:
+    description: "Maximum number of peer branches/PRs to compare for cross-PR symbol collisions"
+    required: false
+    default: "20"
   post-comment:
     description: "Post or update sticky PR comment on same-repo PRs (forks always skip write API calls; use workflow_run poster for forks)"
     required: false
@@ -398,6 +410,9 @@ runs:
         HEAD_SHA: ${{ inputs.head-sha }}
         BUILD_INDEX: ${{ inputs.build-index }}
         TIMEOUT: ${{ inputs.timeout }}
+        PEER_REFS: ${{ inputs.peer-refs }}
+        PEER_SEEDS: ${{ inputs.peer-seeds }}
+        MAX_PEERS: ${{ inputs.max-peers }}
         GOTOOLCHAIN: local
       run: |
         set -uo pipefail
@@ -428,6 +443,15 @@ runs:
         fi
         if [ -n "$COVERAGE_PATH" ]; then
           ARGS+=(--coverage "$COVERAGE_PATH")
+        fi
+        if [ -n "$PEER_REFS" ]; then
+          ARGS+=(--peer-refs "$PEER_REFS")
+        fi
+        if [ -n "$PEER_SEEDS" ]; then
+          ARGS+=(--peer-seeds "$PEER_SEEDS")
+        fi
+        if [ -n "$MAX_PEERS" ]; then
+          ARGS+=(--max-peers "$MAX_PEERS")
         fi
 
         "$BIN_DIR/devcouncil" "${ARGS[@]}"

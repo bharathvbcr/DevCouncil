@@ -535,3 +535,128 @@ func TestEvaluateBudgetedPartialScanExitCodes(t *testing.T) {
 			repErr.Outcome, repErr.ExitCode, repErr.StatusState)
 	}
 }
+
+func TestEvaluatePeerSymbolCollisionsAndPrivacy(t *testing.T) {
+	// 1. Overlapping symbol in enforce mode -> ExitFail (1), OutcomeFailure, blocking symbol_collision.
+	peer := PeerBranch{
+		Ref:          "refs/pull/42/head-PRIVATE_BRANCH_NAME",
+		ChangedFiles: []string{"pkg/a.go"},
+		Seeds: []devmap.BlastSeed{{
+			FilePath:      "pkg/a.go",
+			QualifiedName: "SECRET_SYMBOL_NAME_DO_NOT_LEAK",
+			StartLine:     1,
+			EndLine:       5,
+		}},
+	}
+	repEnforce := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(),
+		Peers: []PeerBranch{peer},
+	})
+	if repEnforce.Outcome != OutcomeFailure || repEnforce.ExitCode != ExitFail || repEnforce.StatusState != "failure" {
+		t.Fatalf("enforce symbol collision: outcome=%q exit=%d state=%q", repEnforce.Outcome, repEnforce.ExitCode, repEnforce.StatusState)
+	}
+	if repEnforce.Summary.SymbolCollisions != 1 || repEnforce.Summary.BlockingFindings != 1 {
+		t.Fatalf("enforce summary = %+v, want 1 symbol collision / 1 blocking", repEnforce.Summary)
+	}
+	if len(repEnforce.Findings) != 1 || repEnforce.Findings[0].GapType != GapTypeSymbolCollision || !repEnforce.Findings[0].Blocking {
+		t.Fatalf("enforce findings = %+v", repEnforce.Findings)
+	}
+
+	// Verify strict privacy invariant across all rendered surfaces.
+	md := RenderMarkdown(repEnforce)
+	sarifBytes, err := RenderSARIF(repEnforce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sarif := string(sarifBytes)
+	ann := strings.Join(RenderAnnotations(repEnforce), "\n")
+	jsonBytes, err := RenderJSON(repEnforce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(jsonBytes)
+	for _, sentinel := range []string{"SECRET_SYMBOL_NAME_DO_NOT_LEAK", "PRIVATE_BRANCH_NAME"} {
+		for name, out := range map[string]string{"md": md, "sarif": sarif, "ann": ann, "json": js} {
+			if strings.Contains(out, sentinel) {
+				t.Errorf("%s leaked %q:\n%s", name, sentinel, out)
+			}
+		}
+	}
+
+	// 2. Overlapping symbol in advisory mode -> ExitPass (0), non-blocking advisory finding.
+	repAdvisory := Evaluate(EvalInput{
+		Mode: "advisory", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(),
+		Peers: []PeerBranch{peer},
+	})
+	if repAdvisory.Outcome != OutcomeSuccess || repAdvisory.ExitCode != ExitPass {
+		t.Fatalf("advisory symbol collision: outcome=%q exit=%d", repAdvisory.Outcome, repAdvisory.ExitCode)
+	}
+	if repAdvisory.Summary.SymbolCollisions != 1 || repAdvisory.Summary.AdvisoryFindings != 1 || repAdvisory.Summary.BlockingFindings != 0 {
+		t.Fatalf("advisory summary = %+v", repAdvisory.Summary)
+	}
+
+	// 3. Overlapping line range via peer LineRanges (git diff hunks) -> symbol_collision.
+	peerRange := PeerBranch{
+		Ref:          "refs/pull/43/head",
+		ChangedFiles: []string{"pkg/a.go"},
+		LineRanges:   map[string][]LineRange{"pkg/a.go": {{Start: 3, End: 4}}},
+	}
+	repRange := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(),
+		Peers: []PeerBranch{peerRange},
+	})
+	if repRange.Outcome != OutcomeFailure || repRange.ExitCode != ExitFail || repRange.Summary.SymbolCollisions != 1 {
+		t.Fatalf("line-range symbol collision: outcome=%q exit=%d summary=%+v", repRange.Outcome, repRange.ExitCode, repRange.Summary)
+	}
+
+	// 4. Overlapping file with disjoint lines/symbols -> notice only, ExitPass (0).
+	peerDisjoint := PeerBranch{
+		Ref:          "refs/pull/44/head",
+		ChangedFiles: []string{"pkg/a.go"},
+		Seeds: []devmap.BlastSeed{{
+			FilePath:      "pkg/a.go",
+			QualifiedName: "OTHER_DISJOINT_SYMBOL",
+			StartLine:     100,
+			EndLine:       120,
+		}},
+	}
+	repDisjoint := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(),
+		Peers: []PeerBranch{peerDisjoint},
+	})
+	if repDisjoint.Outcome != OutcomeSuccess || repDisjoint.ExitCode != ExitPass || repDisjoint.Summary.SymbolCollisions != 0 {
+		t.Fatalf("disjoint symbol: outcome=%q exit=%d summary=%+v", repDisjoint.Outcome, repDisjoint.ExitCode, repDisjoint.Summary)
+	}
+	foundNotice := false
+	for _, n := range repDisjoint.Notices {
+		if n.Code == NoticePeerFileOverlap && n.Path == "pkg/a.go" {
+			foundNotice = true
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("expected peer_file_overlap notice, got %+v", repDisjoint.Notices)
+	}
+
+	// 5. Incomplete peer scan -> degraded with collision_check_incomplete, ExitError (2).
+	repIncomplete := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: cleanRange(), Blast: cleanBlast(),
+		PeerCollisionIncomplete: true,
+	})
+	if repIncomplete.Outcome != OutcomeError || repIncomplete.ExitCode != ExitError {
+		t.Fatalf("incomplete peer scan: outcome=%q exit=%d", repIncomplete.Outcome, repIncomplete.ExitCode)
+	}
+	foundDeg := false
+	for _, d := range repIncomplete.Degraded {
+		if d.Code == DegradedCollisionCheckIncomplete {
+			foundDeg = true
+		}
+	}
+	if !foundDeg {
+		t.Fatalf("expected %s degraded item, got %+v", DegradedCollisionCheckIncomplete, repIncomplete.Degraded)
+	}
+}
