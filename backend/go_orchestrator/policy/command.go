@@ -359,11 +359,18 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		return g.judgeCmdString(&f, cs, normalized, task, taskID, depth)
 	}
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
-	if d, found := f.verdict(); found {
-		return d
+	// What the gate could not read outranks the held soft git-safety refusal;
+	// that refusal outranks what was noted from inside a substitution. A
+	// warning from a span reported first would let this clause's own push
+	// run without a grant, since only Deny blocks.
+	if f.unreadable != nil {
+		return *f.unreadable
 	}
 	if softGitSafety != nil {
 		return *softGitSafety
+	}
+	if d, found := f.verdict(); found {
+		return d
 	}
 
 	return g.matchAllowlists(command, raw, normalized, task, taskID)

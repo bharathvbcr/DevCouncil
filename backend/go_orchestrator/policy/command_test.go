@@ -303,6 +303,32 @@ func TestRemotePushDryRunIsReadFromThePushArguments(t *testing.T) {
 	}
 }
 
+// TestHeldRemotePushDenialOutranksASubstitutionWarning pins that the held
+// soft command.remote_push refusal for the clause's own push is returned ahead
+// of a warning noted from inside a substitution. Only Deny blocks, so a
+// warning reported first let the outer push run without a grant. What the
+// gate could not read still outranks the held refusal.
+func TestHeldRemotePushDenialOutranksASubstitutionWarning(t *testing.T) {
+	permissive := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"git *"}}
+	gate := CommandGate{HardRules: true}
+
+	for _, pushCmd := range []string{
+		"git push origin feat $(git push origin main --dry-run)",
+		"git push origin feat $(git push origin main -n)",
+		"git push origin feat `git push origin main --dry-run`",
+		`git push origin feat "$(git push origin main --dry-run)"`,
+	} {
+		d := gate.EvaluateCommand(pushCmd, permissive)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePush || d.Severity != Soft {
+			t.Errorf("%q pushes for real and must be soft-denied under %s, got %s (%s/%s)", pushCmd, RuleCommandRemotePush, d.Action, d.Rule, d.Severity)
+		}
+	}
+
+	if d := gate.EvaluateCommand("git push origin feat $(git push origin main --dry-run) <<EOF", permissive); !d.Blocked() || d.Rule != RuleCommandHeredoc {
+		t.Errorf("an unreadable construct must still outrank the held remote-push denial, got %s (%s)", d.Action, d.Rule)
+	}
+}
+
 // TestRemotePushDryRunIsNotReadFromASubstitution pins that a --dry-run or -n
 // written inside a command substitution is an argument of the command in the
 // span, not of the git push around it. The span is judged by its own gate
