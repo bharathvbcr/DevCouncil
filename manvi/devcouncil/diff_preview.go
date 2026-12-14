@@ -80,22 +80,70 @@ func applyPatchContent(content, path, target, replacement string, startLine, end
 	return strings.Replace(content, target, replacement, 1), nil
 }
 
+// Notices a preview carries when it cannot show the whole change. Each one says
+// what is missing, so a preview that is partial never reads as a complete one:
+// the operator is deciding on what the card shows.
+const (
+	previewClippedNotice  = "... (the change is larger than the 64 KiB preview limit; what lies past it is not shown)"
+	previewOutsideNotice  = "... (the existing file is outside the repository and was not read: the lines above are the whole new content, not an addition to it)"
+	previewSnippetNotice  = "... (the file could not be read for a preview: this shows only the target text and its replacement, not their place in the file)"
+	previewUnreadableHead = "existing file not previewed"
+)
+
+// clipPreviewInput cuts s to the preview read limit, at the last line break
+// inside it so no line is shown half-written, and reports whether it cut.
+func clipPreviewInput(s string) (string, bool) {
+	if len(s) <= maxDiffPreviewReadBytes {
+		return s, false
+	}
+	s = s[:maxDiffPreviewReadBytes]
+	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
+		s = s[:i+1]
+	}
+	return s, true
+}
+
+// withPreviewNotices appends each notice on a line of its own after the
+// bounded diff. The notices are fixed text, so they never push the preview
+// meaningfully past its bound.
+func withPreviewNotices(diff string, notices ...string) string {
+	for _, n := range notices {
+		if n == "" {
+			continue
+		}
+		if diff == "" {
+			diff = n
+			continue
+		}
+		diff += "\n" + n
+	}
+	return diff
+}
+
 func writeDiffPreview(target string, pinned *pinnedTarget, creating bool, after string) string {
-	var before string
-	if pinned != nil && pinned.targetExisted {
+	var before, outside string
+	switch {
+	case pinned != nil && pinned.targetExisted:
 		data, err := pinned.Read(maxDiffPreviewReadBytes)
 		if err != nil {
-			// File is larger than preview read cap or unreadable; emit a bounded
-			// header/notice rather than stalling escalation or failing the tool.
-			return boundDiffPreview(fmt.Sprintf("--- a/%s\n+++ b/%s\n@@ -0,0 +0,0 @@\n (existing file preview omitted: exceeds preview limit)", target, target))
+			// Too large, or refused by the pinned read (a second name, a swapped
+			// directory): say which rather than stall the escalation or fail it.
+			return boundDiffPreview(fmt.Sprintf("--- a/%s\n+++ b/%s\n (%s: %v)", target, target, previewUnreadableHead, err))
 		}
 		before = string(data)
 		creating = false
+	case pinned == nil && !creating:
+		// No pin means the path is outside the repository, and nothing here
+		// reads outside it. Without the notice the preview would show an
+		// overwrite as a file made of nothing but additions.
+		outside = previewOutsideNotice
 	}
-	if len(after) > maxDiffPreviewReadBytes {
-		after = after[:maxDiffPreviewReadBytes]
+	after, clipped := clipPreviewInput(after)
+	var clippedNotice string
+	if clipped {
+		clippedNotice = previewClippedNotice
 	}
-	return buildUnifiedDiffPreview(target, before, after, creating, false)
+	return withPreviewNotices(buildUnifiedDiffPreview(target, before, after, creating, false), outside, clippedNotice)
 }
 
 func deleteDiffPreview(target string, pinned *pinnedTarget) string {
@@ -104,7 +152,7 @@ func deleteDiffPreview(target string, pinned *pinnedTarget) string {
 	}
 	data, err := pinned.Read(maxDiffPreviewReadBytes)
 	if err != nil {
-		return boundDiffPreview(fmt.Sprintf("--- a/%s\n+++ /dev/null\n@@ -0,0 +0,0 @@\n (file preview omitted: exceeds preview limit)", target))
+		return boundDiffPreview(fmt.Sprintf("--- a/%s\n+++ /dev/null\n (%s: %v)", target, previewUnreadableHead, err))
 	}
 	return buildUnifiedDiffPreview(target, string(data), "", false, true)
 }
@@ -115,21 +163,25 @@ func patchDiffPreview(target string, pinned *pinnedTarget, path, targetContent, 
 		if err == nil {
 			before := string(data)
 			if after, patchErr := applyPatchContent(before, path, targetContent, replacement, startLine, endLine, allowMultiple); patchErr == nil {
-				return buildUnifiedDiffPreview(target, before, after, false, false)
+				after, clipped := clipPreviewInput(after)
+				var clippedNotice string
+				if clipped {
+					clippedNotice = previewClippedNotice
+				}
+				return withPreviewNotices(buildUnifiedDiffPreview(target, before, after, false, false), clippedNotice)
 			}
 		}
 	}
 	// Fall back to diffing the proposed target/replacement snippet if the file
-	// exceeds the preview read cap or cannot be read before approval.
-	tc := targetContent
-	if len(tc) > maxDiffPreviewReadBytes {
-		tc = tc[:maxDiffPreviewReadBytes]
+	// exceeds the preview read cap or cannot be read before approval, and say
+	// so: the hunk's line numbers are the snippet's, not the file's.
+	tc, tcClipped := clipPreviewInput(targetContent)
+	rc, rcClipped := clipPreviewInput(replacement)
+	var clippedNotice string
+	if tcClipped || rcClipped {
+		clippedNotice = previewClippedNotice
 	}
-	rc := replacement
-	if len(rc) > maxDiffPreviewReadBytes {
-		rc = rc[:maxDiffPreviewReadBytes]
-	}
-	return buildUnifiedDiffPreview(target, tc, rc, false, false)
+	return withPreviewNotices(buildUnifiedDiffPreview(target, tc, rc, false, false), previewSnippetNotice, clippedNotice)
 }
 
 func isBinaryPreview(s string) bool {
