@@ -1,0 +1,7 @@
+# Dead-code truth for C# accuracy fixture.
+# verdict	symbol_id	why
+truly_dead	src/Util/MathUtil.cs::MathUtil.UnusedHelper	private static helper, uncalled
+truly_dead	src/Store/DataStore.cs::DataStore.DeadCleanup	private method, uncalled
+exempt	src/Other/OtherStore.cs::OtherStore	public class
+exempt	src/Other/OtherStore.cs::OtherStore.Fetch	public method
+exempt	src/Service/AppService.cs::AppService.Main	entry point
