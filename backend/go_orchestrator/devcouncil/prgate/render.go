@@ -262,7 +262,7 @@ func RenderMarkdown(r Report) string {
 	}
 
 	if r.Blast.Available {
-		renderBlastSummary(&b, r.Blast)
+		renderBlastSummary(&b, r.Blast, r.Summary.AffectedTests)
 	}
 
 	if hasGraphSection(r) {
@@ -476,10 +476,19 @@ func renderGraphSection(b *strings.Builder, r Report) {
 	b.WriteString("\n</details>\n")
 }
 
-func renderBlastSummary(b *strings.Builder, blast BlastQualification) {
+// renderBlastSummary renders the blast section. affectedTestsTotal is the full
+// count of distinct affected tests (Summary.AffectedTests); blast.AffectedTests
+// and blast.AffectedTestDetails are display-capped, so they only bound it below.
+func renderBlastSummary(b *strings.Builder, blast BlastQualification, affectedTestsTotal int) {
+	if affectedTestsTotal < len(blast.AffectedTests) {
+		affectedTestsTotal = len(blast.AffectedTests)
+	}
+	if affectedTestsTotal < len(blast.AffectedTestDetails) {
+		affectedTestsTotal = len(blast.AffectedTestDetails)
+	}
 	b.WriteString("\n#### Blast Radius Summary\n\n")
 	fmt.Fprintf(b, "- **Changed seeds:** %d | **Impacted symbols:** %d | **Affected tests:** %d\n",
-		blast.SeedsCount, blast.ImpactedCount, len(blast.AffectedTests))
+		blast.SeedsCount, blast.ImpactedCount, affectedTestsTotal)
 
 	// Surface lower-bound completeness notices directly alongside the blast summary.
 	for _, n := range blast.Notices {
@@ -558,12 +567,8 @@ func renderBlastSummary(b *strings.Builder, blast BlastQualification) {
 			t := blast.AffectedTestDetails[i]
 			fmt.Fprintf(b, "| %s | %d |\n", EscapeMarkdownPath(t.Path), t.Distance)
 		}
-		total := len(blast.AffectedTests)
-		if total < len(blast.AffectedTestDetails) {
-			total = len(blast.AffectedTestDetails)
-		}
-		if total > limit {
-			fmt.Fprintf(b, "\n_... and %d more test file(s) omitted._\n", total-limit)
+		if affectedTestsTotal > limit {
+			fmt.Fprintf(b, "\n_... and %d more test file(s) omitted._\n", affectedTestsTotal-limit)
 		}
 	} else if len(blast.AffectedTests) > 0 {
 		b.WriteString("\n##### Affected Test Files\n\n")
@@ -577,8 +582,8 @@ func renderBlastSummary(b *strings.Builder, blast BlastQualification) {
 		for i := 0; i < limit; i++ {
 			fmt.Fprintf(b, "- %s\n", EscapeMarkdownPath(blast.AffectedTests[i]))
 		}
-		if len(blast.AffectedTests) > limit {
-			fmt.Fprintf(b, "- _... and %d more test file(s) omitted._\n", len(blast.AffectedTests)-limit)
+		if affectedTestsTotal > limit {
+			fmt.Fprintf(b, "- _... and %d more test file(s) omitted._\n", affectedTestsTotal-limit)
 		}
 	}
 
