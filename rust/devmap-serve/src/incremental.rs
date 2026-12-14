@@ -21,11 +21,11 @@ use anyhow::Result;
 use devmap_analyze::model::{AnalysisStatus, AnalysisSummary};
 use devmap_analyze::resolution_rate::UnresolvedTaxonomy;
 use devmap_analyze::{
-    analyze_from_contributions, analyze_with_discovery, build_contributions_from_resolution,
-    DiscoveryCoverage, FileAnalysisContribution,
+    analyze_from_contributions_with_packages, analyze_with_packages,
+    build_contributions_from_resolution, DiscoveryCoverage, FileAnalysisContribution,
 };
 use devmap_extract::model::{ExtractedImport, ExtractedSymbol, Extraction, ExtractionIndexStub};
-use devmap_extract::ProjectManifests;
+use devmap_extract::{PackageManifestSet, ProjectManifests};
 use devmap_resolve::model::{ResolutionLimits, ResolutionResult};
 use devmap_resolve::Resolver;
 use devmap_store::Store;
@@ -45,6 +45,7 @@ pub struct IncrementalBuildInput<'a> {
     pub root: &'a Path,
     pub store: &'a Store,
     pub manifests: &'a ProjectManifests,
+    pub package_manifests: Option<&'a PackageManifestSet>,
     pub discovery: DiscoveryCoverage,
     /// Freshly extracted files for this build.
     ///
@@ -133,6 +134,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
         root,
         store,
         manifests,
+        package_manifests,
         discovery,
         fresh_extractions,
         fresh_is_complete_corpus,
@@ -192,6 +194,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
             root,
             store,
             manifests,
+            package_manifests,
             discovery,
             fresh_extractions,
             fresh_is_complete_corpus,
@@ -215,6 +218,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
             root,
             store,
             manifests,
+            package_manifests,
             discovery,
             fresh_extractions,
             fresh_is_complete_corpus,
@@ -253,6 +257,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
             root,
             store,
             manifests,
+            package_manifests,
             discovery,
             recovered,
             fresh_is_complete_corpus,
@@ -261,7 +266,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
             force_full,
             explicit_affected,
             limits,
-            "missing v31 index stubs",
+            "missing v40 index stubs",
             diagnostics,
         );
     };
@@ -389,6 +394,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
             root,
             store,
             manifests,
+            package_manifests,
             discovery,
             recovered,
             fresh_is_complete_corpus,
@@ -403,7 +409,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
     }
 
     // Load unchanged analysis contributions BEFORE resolving so we can fall back
-    // cleanly if any unchanged file lacks a v31 contribution row.
+    // cleanly if any unchanged file lacks a v40 contribution row.
     let affected_and_deleted: HashSet<String> = affected
         .iter()
         .chain(deleted_paths.iter())
@@ -417,6 +423,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
             root,
             store,
             manifests,
+            package_manifests,
             discovery,
             recovered,
             fresh_is_complete_corpus,
@@ -425,7 +432,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
             force_full,
             explicit_affected,
             limits,
-            "missing v31 analysis contributions",
+            "missing v40 analysis contributions",
             diagnostics,
         );
     };
@@ -488,6 +495,7 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
             root,
             store,
             manifests,
+            package_manifests,
             discovery,
             recovered,
             fresh_is_complete_corpus,
@@ -511,7 +519,12 @@ pub fn run_incremental_or_full(input: IncrementalBuildInput<'_>) -> Result<Incre
     for c in &unchanged_contributions {
         unresolved_taxonomy.merge(&c.taxonomy);
     }
-    let mut analysis = analyze_from_contributions(&unchanged_contributions, discovery, None);
+    let mut analysis = analyze_from_contributions_with_packages(
+        &unchanged_contributions,
+        discovery,
+        None,
+        package_manifests,
+    );
     if let Some(reason) = resolver.degraded_reason() {
         diagnostics.push(reason.clone());
         analysis.qualify(&reason);
@@ -542,6 +555,7 @@ fn run_full_fallback(
     root: &Path,
     store: &Store,
     manifests: &ProjectManifests,
+    package_manifests: Option<&PackageManifestSet>,
     discovery: DiscoveryCoverage,
     fresh_extractions: Vec<Extraction>,
     fresh_is_complete_corpus: bool,
@@ -610,13 +624,13 @@ fn run_full_fallback(
         }))?)
     };
 
-    let analysis_contributions =
-        build_contributions_from_resolution(&all_extractions, &resolution);
+    let analysis_contributions = build_contributions_from_resolution(&all_extractions, &resolution);
     let mut unresolved_taxonomy = UnresolvedTaxonomy::default();
     for c in &analysis_contributions {
         unresolved_taxonomy.merge(&c.taxonomy);
     }
-    let mut analysis = analyze_with_discovery(&all_extractions, &resolution, discovery);
+    let mut analysis =
+        analyze_with_packages(&all_extractions, &resolution, discovery, package_manifests);
     if let Some(degraded) = resolver.degraded_reason() {
         diagnostics.push(degraded.clone());
         analysis.qualify(&degraded);
@@ -626,7 +640,9 @@ fn run_full_fallback(
         Vec::new()
     } else if let Some(explicit) = explicit_affected {
         explicit
-    } else if store.latest_generation_payload_is_current().unwrap_or(false)
+    } else if store
+        .latest_generation_payload_is_current()
+        .unwrap_or(false)
         && (!changed_paths.is_empty() || !deleted_paths.is_empty())
     {
         changed_paths.iter().cloned().collect()

@@ -1849,8 +1849,7 @@ fn update_profiles_separate_work_and_do_not_invent_skipped_phases() {
             .and_then(|s| s["sub"].as_array())
             .is_some_and(|subs| subs.iter().any(|p| p["stage"] == "resolve:pipeline"));
         assert_eq!(
-            has_resolve_pipeline,
-            extracts,
+            has_resolve_pipeline, extracts,
             "resolve:pipeline must exist on stage 2 exactly when extraction ran: {payload}"
         );
         let _ = full;

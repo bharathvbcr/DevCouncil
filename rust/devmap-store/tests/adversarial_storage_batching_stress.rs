@@ -260,9 +260,9 @@ fn test_unresolved_call_chunked_batching_remainders() {
                 source_symbol: format!("hub.py::caller_{i}"),
                 callee_name: format!("missing_fn_{i}"),
                 kind: UnresolvedKind::Call,
-                resolution: Resolution::Unresolved {
+                resolution: std::sync::Arc::new(Resolution::Unresolved {
                     reason: "no matching candidate found".into(),
-                },
+                }),
                 class: UnresolvedClass::Unresolved,
                 receiver: if i % 2 == 0 {
                     Some(format!("receiver_{i}"))
@@ -379,9 +379,9 @@ fn test_unresolved_call_reconciliation_across_batches() {
             source_symbol: format!("main.py::fn_{i}"),
             callee_name: format!("call_{i}"),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: "r1".into(),
-            },
+            }),
             class: UnresolvedClass::Unresolved,
             receiver: None,
             site: None,
@@ -408,9 +408,9 @@ fn test_unresolved_call_reconciliation_across_batches() {
             source_symbol: format!("main.py::fn_{i}"),
             callee_name: format!("call_{i}"),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: "r1".into(),
-            },
+            }),
             class: UnresolvedClass::Unresolved,
             receiver: None,
             site: None,
@@ -422,9 +422,9 @@ fn test_unresolved_call_reconciliation_across_batches() {
             source_symbol: format!("main.py::fn_{i}"),
             callee_name: format!("call_{i}"),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: "r1".into(),
-            },
+            }),
             class: UnresolvedClass::Unresolved,
             receiver: None,
             site: None,
@@ -451,7 +451,10 @@ fn test_unresolved_call_reconciliation_across_batches() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -623,7 +626,10 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -651,7 +657,10 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -678,7 +687,10 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -705,7 +717,10 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -733,7 +748,10 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -761,7 +779,10 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -794,7 +815,10 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -839,7 +863,10 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -885,7 +912,10 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -997,7 +1027,10 @@ fn test_fts5_multifile_carry_forward_and_deletion() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -1064,9 +1097,9 @@ fn test_unresolved_statement_cache_churn_across_sizes() {
                 source_symbol: format!("root.py::root_{i}"),
                 callee_name: format!("callee_{i}"),
                 kind: UnresolvedKind::Call,
-                resolution: Resolution::Unresolved {
+                resolution: std::sync::Arc::new(Resolution::Unresolved {
                     reason: format!("reason_for_{size}"),
-                },
+                }),
                 class: UnresolvedClass::Unresolved,
                 receiver: None,
                 site: None,
@@ -1098,7 +1131,10 @@ fn test_unresolved_statement_cache_churn_across_sizes() {
                         repo_root: None,
                         discovery_refusals: None,
                         over_limit: None,
+
+                        package_manifests: None,
                         verify_every_row: false,
+                        ..GenerationWriteOpts::default()
                     },
                 )
                 .unwrap()
@@ -1181,7 +1217,10 @@ fn test_parse_failure_fallback_when_prev_history_missing() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+
+                package_manifests: None,
                 verify_every_row: false,
+                ..GenerationWriteOpts::default()
             },
         )
         .unwrap();
@@ -1326,7 +1365,10 @@ fn test_parse_failure_30_generation_fuzz_oracle() {
                     repo_root: None,
                     discovery_refusals: None,
                     over_limit: None,
+
+                    package_manifests: None,
                     verify_every_row: false,
+                    ..GenerationWriteOpts::default()
                 },
             )
             .unwrap();

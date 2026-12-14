@@ -211,15 +211,14 @@ fn an_ambiguous_site_is_one_ledger_row_and_no_edges() {
     let rows: Vec<_> = result
         .unresolved
         .iter()
-        .filter(|row| matches!(row.resolution, Resolution::AmbiguousGlobal { .. }))
+        .filter(|row| matches!(row.resolution.as_ref(), Resolution::AmbiguousGlobal { .. }))
         .collect();
     assert_eq!(
         rows.len(),
         1,
         "two free-function `build` declarations and one bare call are one ambiguous site"
     );
-    assert!(matches!(
-        &rows[0].resolution,
+    assert!(matches!(rows[0].resolution.as_ref(),
         Resolution::AmbiguousGlobal { candidates, .. } if candidates.len() == 2
     ));
     assert!(

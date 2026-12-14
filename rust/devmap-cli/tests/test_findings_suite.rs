@@ -28,6 +28,7 @@ fn test_g8_parametric_depth_limits_traversal() {
                 resolution: None,
                 details: None,
                 evidence: None,
+                access_mode: None,
             })
             .collect(),
         receiver_types: BTreeMap::new(),
@@ -316,6 +317,7 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
                     repo_root: None,
                     discovery_refusals: None,
                     over_limit: None,
+                    package_manifests: None,
                     verify_every_row: false,
                     ..GenerationWriteOpts::default()
                 },

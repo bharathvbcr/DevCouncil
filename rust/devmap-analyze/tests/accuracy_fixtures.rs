@@ -165,13 +165,28 @@ fn language_of(path: &str) -> &'static str {
         // A Svelte component is TypeScript with a template: its rows are scored
         // with the TypeScript they call, so the gate does not need a language
         // of its own to hold a file that mostly is TypeScript.
-        "tsx" | "javascript" | "jsx" | "svelte" => "typescript",
+        "tsx" | "svelte" => "typescript",
+        "jsx" => "javascript",
         "kotlin_script" => "kotlin",
         other => other,
     }
 }
 
-const SCORED: [&str; 6] = ["go", "rust", "typescript", "python", "swift", "kotlin"];
+const SCORED: [&str; 13] = [
+    "go",
+    "rust",
+    "typescript",
+    "python",
+    "swift",
+    "kotlin",
+    "java",
+    "javascript",
+    "csharp",
+    "c",
+    "cpp",
+    "php",
+    "ruby",
+];
 
 /// The language a row is scored under: the caller's, unless the caller is in a
 /// language with no gate (Java calling Kotlin), then the callee's.
@@ -769,6 +784,10 @@ enum DeadVerdict {
     Live,
     ExportedUnreferenced,
     Exempt,
+    /// Every caller is itself dead: reported since iterative dead peeling
+    /// (#300), and capped below the confident tier, which the confident-row
+    /// check above already enforces for anything not labelled truly dead.
+    TransitivelyDead,
 }
 
 fn load_dead(dir: &Path) -> Option<BTreeMap<String, DeadVerdict>> {
@@ -784,6 +803,7 @@ fn load_dead(dir: &Path) -> Option<BTreeMap<String, DeadVerdict>> {
             Some("live") => DeadVerdict::Live,
             Some("exported_unreferenced") => DeadVerdict::ExportedUnreferenced,
             Some("exempt") => DeadVerdict::Exempt,
+            Some("transitively_dead") => DeadVerdict::TransitivelyDead,
             other => panic!("{}: unknown dead verdict {other:?}", dir.display()),
         };
         let id = cols
@@ -851,6 +871,13 @@ fn check_dead(
             DeadVerdict::Exempt => {
                 if reported.contains_key(id) {
                     violations.push(format!("{fixture}: exempt {id} must never be a candidate"));
+                }
+            }
+            DeadVerdict::TransitivelyDead => {
+                if !reported.contains_key(id) {
+                    violations.push(format!(
+                        "{fixture}: transitively dead {id} is not reported — every caller of it is dead"
+                    ));
                 }
             }
             DeadVerdict::ExportedUnreferenced => {}

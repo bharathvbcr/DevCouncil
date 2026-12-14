@@ -1104,6 +1104,129 @@ impl tokio::io::AsyncRead for Scripted {
     }
 }
 
+/// What the pipelined-flood test needs to know about one written frame.
+///
+/// The frame's text is kept only when one of the checks will fail on it, so
+/// the failure can still show the frame that broke the rule.
+struct FrameSummary {
+    id: Option<u64>,
+    has_error: bool,
+    tools_is_array: bool,
+    offending: Option<String>,
+}
+
+impl FrameSummary {
+    fn shown(&self) -> &str {
+        self.offending
+            .as_deref()
+            .unwrap_or("<frame passed every check>")
+    }
+}
+
+/// Every frame a session wrote, kept as separate lines and checked one at a
+/// time once the session ends.
+///
+/// Writing only splits lines, so the sink stays as fast as a plain buffer:
+/// parsing in the write path slowed the server's one writer, and under an
+/// unbounded admission every finished answer then waited in memory, as a
+/// parsed `Value`, for its turn. Separate lines also never need one
+/// contiguous allocation the size of the whole output, or a copy of it.
+#[derive(Default)]
+struct FrameLedger {
+    partial: Vec<u8>,
+    lines: Vec<Vec<u8>>,
+    frames: Vec<FrameSummary>,
+    not_json: Vec<String>,
+}
+
+impl FrameLedger {
+    fn accept(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while let Some(end) = rest.iter().position(|&byte| byte == b'\n') {
+            self.partial.extend_from_slice(&rest[..end]);
+            self.lines.push(std::mem::take(&mut self.partial));
+            rest = &rest[end + 1..];
+        }
+        self.partial.extend_from_slice(rest);
+    }
+
+    /// Takes a final line that ended without a newline, then parses and checks
+    /// every line, releasing each as soon as it has been read.
+    fn finish(&mut self) {
+        let rest = std::mem::take(&mut self.partial);
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.push(rest);
+        for line in lines {
+            self.record(&line);
+        }
+    }
+
+    fn record(&mut self, line: &[u8]) {
+        // The same line handling as `str::lines` over the lossy text.
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = String::from_utf8_lossy(line);
+        if line.trim().is_empty() {
+            return;
+        }
+        let frame: Value = match serde_json::from_str(&line) {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.not_json.push(format!("{err}: {line}"));
+                return;
+            }
+        };
+        let id = frame["id"].as_u64();
+        let has_error = frame.get("error").is_some();
+        let tools_is_array = frame["result"]["tools"].is_array();
+        let offending = (id.is_none() || has_error || !tools_is_array).then(|| line.into_owned());
+        self.frames.push(FrameSummary {
+            id,
+            has_error,
+            tools_is_array,
+            offending,
+        });
+    }
+
+    fn assert_all_json(&self) {
+        assert!(
+            self.not_json.is_empty(),
+            "every frame must be JSON: {:?}",
+            self.not_json
+        );
+    }
+}
+
+/// A sink that hands every written byte to a [`FrameLedger`].
+struct LedgerSink(Arc<std::sync::Mutex<FrameLedger>>);
+
+impl tokio::io::AsyncWrite for LedgerSink {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.0
+            .lock()
+            .expect("the ledger mutex is only taken here and after the session")
+            .accept(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// Ten thousand requests pipelined into one stdio session.
 ///
 /// The loop spawned a task per line and reaped the finished handles, which
@@ -1131,8 +1254,16 @@ async fn ten_thousand_pipelined_stdio_requests_stay_inside_the_ceiling() {
         })
         .collect();
 
-    async fn run(script: Vec<u8>, admission: devmap_serve::Admission) -> Vec<Value> {
-        let output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    // Collects the output as lines and checks them one at a time. Every frame
+    // is a whole `tools/list` answer (about 120 KB, and growing with each tool
+    // and schema field). Keeping the baseline's ten thousand answers parsed
+    // into `Value`s (several times the size of their text) while the bounded
+    // run wrote, copied and parsed ten thousand more measured about 1.9 GB per
+    // thousand requests: past the memory of a hosted runner at ten thousand.
+    // `FrameLedger` keeps only what the assertions below read. Every frame is
+    // still parsed and still checked.
+    async fn run(script: Vec<u8>, admission: devmap_serve::Admission) -> FrameLedger {
+        let ledger = Arc::new(std::sync::Mutex::new(FrameLedger::default()));
         let served = tokio::time::timeout(
             Duration::from_secs(300),
             devmap_serve::mcp::serve_streams_with_admission(
@@ -1144,30 +1275,30 @@ async fn ten_thousand_pipelined_stdio_requests_stay_inside_the_ceiling() {
                         offset: 0,
                     },
                 ),
-                SharedSink(Arc::clone(&output)),
+                LedgerSink(Arc::clone(&ledger)),
                 admission,
             ),
         )
         .await
         .expect("the session must finish rather than hang under a pipelined flood");
         served.expect("the session must end cleanly at EOF");
-        let written = output.lock().expect("sink").clone();
-        String::from_utf8_lossy(&written)
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str(line).expect("every frame must be JSON"))
-            .collect()
+        let mut ledger = std::mem::take(&mut *ledger.lock().expect("ledger"));
+        ledger.finish();
+        ledger
     }
 
     // Baseline through the same harness: the peak with nothing bounding it.
     let unbounded = devmap_serve::Admission::new(usize::MAX);
     let baseline = run(script.clone(), unbounded.clone()).await;
-    assert_eq!(baseline.len() as u64, REQUESTS);
+    baseline.assert_all_json();
+    assert_eq!(baseline.frames.len() as u64, REQUESTS);
+    drop(baseline);
     let baseline_peak = unbounded.peak();
 
     let admission = devmap_serve::Admission::new(CEILING);
     let started = Instant::now();
-    let frames = run(script, admission.clone()).await;
+    let ledger = run(script, admission.clone()).await;
+    ledger.assert_all_json();
 
     assert!(
         admission.peak() <= CEILING,
@@ -1188,19 +1319,24 @@ async fn ten_thousand_pipelined_stdio_requests_stay_inside_the_ceiling() {
     );
 
     let mut answered = std::collections::BTreeSet::new();
-    for frame in &frames {
-        let id = frame["id"].as_u64().unwrap_or_else(|| {
-            panic!("every answer must carry the id it was asked against: {frame}")
+    for frame in &ledger.frames {
+        let id = frame.id.unwrap_or_else(|| {
+            panic!(
+                "every answer must carry the id it was asked against: {}",
+                frame.shown()
+            )
         });
         assert!(answered.insert(id), "request {id} was answered twice");
         assert!(
-            frame.get("error").is_none(),
+            !frame.has_error,
             "the stdio ceiling is backpressure, not shedding: a well-formed \
-             request must be delayed, never refused: {frame}"
+             request must be delayed, never refused: {}",
+            frame.shown()
         );
         assert!(
-            frame["result"]["tools"].is_array(),
-            "an accepted request must be answered, not acknowledged: {frame}"
+            frame.tools_is_array,
+            "an accepted request must be answered, not acknowledged: {}",
+            frame.shown()
         );
     }
     assert_eq!(

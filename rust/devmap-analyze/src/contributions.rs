@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use devmap_extract::model::{EdgeKind, Extraction, ExtractionEngine, ReferenceKind};
-use devmap_resolve::model::{Resolution, ResolutionResult, ResolvedEdge, UnresolvedKind, UnresolvedReference};
+use devmap_resolve::model::{
+    Resolution, ResolutionResult, ResolvedEdge, UnresolvedKind, UnresolvedReference,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::clustering::detect_communities_from_weights;
@@ -76,6 +78,9 @@ pub struct FileAnalysisContribution {
     pub cross_file_edges: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub extra_target_files: BTreeSet<String>,
+    /// Target files reached by production wiring evidence edges from this file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wiring_target_files: Vec<String>,
 
     // Liveness & dead-cluster graph projections
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -94,6 +99,13 @@ pub struct FileAnalysisContribution {
     /// `dead_clusters` assigns identical node and cluster IDs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reaching_edges: Vec<(String, String)>,
+    /// Deterministic non-structural edges `(source_symbol, target_file, target_symbol)`
+    /// used by iterative dead-caller peeling.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peel_edges: Vec<(String, String, String)>,
+    /// Targets kept alive by implicit-receiver subtype overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implicit_override_targets: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qualifying_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -111,6 +123,8 @@ pub(crate) struct MergedGraphSummary<'a> {
     pub supertypes: HashMap<(&'a str, &'a str), Vec<(&'a str, &'a str)>>,
     pub unresolved_names: BTreeSet<String>,
     pub reaching_edges: Vec<(&'a str, &'a str)>,
+    pub peel_edges: Vec<(&'a str, &'a str, &'a str)>,
+    pub implicit_override_targets: HashSet<(String, String)>,
     pub qualifying_targets: BTreeSet<&'a str>,
     pub contributions: &'a [FileAnalysisContribution],
 }
@@ -210,6 +224,9 @@ pub fn strip_extraction_for_analysis(ext: &Extraction) -> Extraction {
         go_package: ext.go_package.clone(),
         jvm_package: ext.jvm_package.clone(),
         scope_receivers: Vec::new(),
+        kotlin_lambda_spans: Vec::new(),
+        kotlin_fn_facts: Vec::new(),
+        kotlin_call_type_args: Vec::new(),
         swift_type_aliases: Vec::new(),
         go_build_constrained: ext.go_build_constrained,
         go_interface_methods: ext.go_interface_methods.clone(),
@@ -241,6 +258,15 @@ pub fn strip_extraction_for_analysis(ext: &Extraction) -> Extraction {
         csharp_usings: Vec::new(),
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
+        py_facts: None,
+        csharp_project_root: None,
+        php_uses: Vec::new(),
+        php_namespace_scopes: Vec::new(),
+        clone_blocks: Vec::new(),
+        process_invocations: Vec::new(),
+        go_binary_hints: Vec::new(),
+        embedded_assets: Vec::new(),
+        http_client_calls: Vec::new(),
     }
 }
 
@@ -282,7 +308,10 @@ pub fn build_file_contribution(
     let mut non_dispatch_ambiguous_set: BTreeSet<(String, String)> = BTreeSet::new();
     let mut supertypes: Vec<((String, String), (String, String))> = Vec::new();
     let mut reaching_edges: Vec<(String, String)> = Vec::new();
+    let mut peel_edges: Vec<(String, String, String)> = Vec::new();
+    let mut implicit_override_set: BTreeSet<(String, String)> = BTreeSet::new();
     let mut qualifying_set: BTreeSet<String> = BTreeSet::new();
+    let mut wiring_targets: BTreeSet<String> = BTreeSet::new();
 
     // Site evidence for ambiguous edges: keyed by (target_file, target_symbol) ->
     // (sites, (enclosing, member)).
@@ -291,8 +320,14 @@ pub fn build_file_contribution(
     for edge in file_edges {
         // Communities: record cross-file edge weights and any synthetic target_file.
         if edge.target_file != ext.file_path {
-            *cross_file_edges.entry(edge.target_file.clone()).or_default() += 1;
+            *cross_file_edges
+                .entry(edge.target_file.clone())
+                .or_default() += 1;
             extra_target_files.insert(edge.target_file.clone());
+            if crate::unwired::is_wiring_evidence(edge) && !edge.target_file.starts_with("module:")
+            {
+                wiring_targets.insert(edge.target_file.clone());
+            }
         }
 
         // Resolution rate
@@ -389,10 +424,7 @@ pub fn build_file_contribution(
                         }
                     }
                     None => {
-                        amb_ev_map.insert(
-                            key,
-                            (1, edge.source_symbol.clone(), member.to_string()),
-                        );
+                        amb_ev_map.insert(key, (1, edge.source_symbol.clone(), member.to_string()));
                     }
                 }
             } else if !matches!(
@@ -402,6 +434,13 @@ pub fn build_file_contribution(
                 called_set.insert((edge.target_file.clone(), edge.target_symbol.clone()));
                 if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
                     called_set.insert((edge.target_file.clone(), short_name.to_string()));
+                }
+                if edge.edge_kind != EdgeKind::Imports {
+                    peel_edges.push((
+                        edge.source_symbol.clone(),
+                        edge.target_file.clone(),
+                        edge.target_symbol.clone(),
+                    ));
                 }
             }
         }
@@ -443,7 +482,7 @@ pub fn build_file_contribution(
         }
 
         if row.kind == UnresolvedKind::Call {
-            if let Resolution::Unresolved { ref reason } = row.resolution {
+            if let Resolution::Unresolved { ref reason } = *row.resolution {
                 if reason == "implicit receiver method is overridden by an indexed subtype" {
                     if let Some(short_caller) = row.source_symbol.rsplit("::").next() {
                         if let Some((type_name, _)) = short_caller.rsplit_once('.') {
@@ -452,6 +491,12 @@ pub fn build_file_contribution(
                                 format!("{type_name}.{}", row.callee_name),
                             ));
                             called_set.insert((row.source_file.clone(), row.callee_name.clone()));
+                            implicit_override_set.insert((
+                                row.source_file.clone(),
+                                format!("{type_name}.{}", row.callee_name),
+                            ));
+                            implicit_override_set
+                                .insert((row.source_file.clone(), row.callee_name.clone()));
                         }
                     }
                 }
@@ -509,6 +554,7 @@ pub fn build_file_contribution(
         taxonomy,
         cross_file_edges,
         extra_target_files,
+        wiring_target_files: wiring_targets.into_iter().collect(),
         called_targets: called_set.into_iter().collect(),
         ambiguous_targets,
         dispatch_targets: dispatch_set.into_iter().collect(),
@@ -516,6 +562,8 @@ pub fn build_file_contribution(
         supertypes,
         unresolved_namesake_names: namesake_set.into_iter().collect(),
         reaching_edges,
+        peel_edges,
+        implicit_override_targets: implicit_override_set.into_iter().collect(),
         qualifying_targets: qualifying_set.into_iter().collect(),
         ambiguous_evidence,
         unresolved_evidence,
@@ -569,6 +617,22 @@ pub fn analyze_from_contributions(
     discovery: DiscoveryCoverage,
     budget_reason: Option<String>,
 ) -> AnalysisSummary {
+    analyze_from_contributions_with_packages(contributions, discovery, budget_reason, None)
+}
+
+/// Combine per-file contributions with optional normalized package boundaries
+/// into the global [`AnalysisSummary`], matching [`crate::analyze_with_packages`]
+/// byte-for-byte.
+pub fn analyze_from_contributions_with_packages(
+    contributions: &[FileAnalysisContribution],
+    discovery: DiscoveryCoverage,
+    budget_reason: Option<String>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> AnalysisSummary {
+    const CONTRACT_EDGE_WEIGHT: f64 = 0.25;
+    let is_contract_node =
+        |path: &str| path.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX);
+
     let discovery_refused_files = discovery.refused_files();
     let over_limit_files = discovery.over_limit_files();
 
@@ -586,6 +650,7 @@ pub fn analyze_from_contributions(
 
     let mut community_names: BTreeSet<String> = BTreeSet::new();
     let mut community_weights: BTreeMap<(String, String), f64> = BTreeMap::new();
+    let mut community_inbound_callers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     let mut called_symbols: HashSet<(String, String)> = HashSet::new();
     let mut ambiguous_symbols: HashSet<(String, String)> = HashSet::new();
@@ -594,6 +659,8 @@ pub fn analyze_from_contributions(
     let mut supertypes: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
     let mut unresolved_names: BTreeSet<String> = BTreeSet::new();
     let mut reaching_edges: Vec<(&str, &str)> = Vec::new();
+    let mut peel_edges: Vec<(&str, &str, &str)> = Vec::new();
+    let mut implicit_override_targets: HashSet<(String, String)> = HashSet::new();
     let mut qualifying_targets: BTreeSet<&str> = BTreeSet::new();
 
     let mut extractions: Vec<Extraction> = Vec::with_capacity(ordered.len());
@@ -605,20 +672,37 @@ pub fn analyze_from_contributions(
         clone_cov.signed_symbols += c.signed_symbols;
         clone_cov.unsigned_symbols += c.unsigned_symbols;
 
-        community_names.insert(c.file_path.clone());
-        for target in &c.extra_target_files {
-            community_names.insert(target.clone());
-        }
-        for (target, &count) in &c.cross_file_edges {
-            if c.file_path == *target {
-                continue;
+        let src_is_test = devmap_extract::languages::is_test_path(&c.file_path);
+        if !src_is_test {
+            community_names.insert(c.file_path.clone());
+            for target in &c.extra_target_files {
+                if !devmap_extract::languages::is_test_path(target)
+                    && !(c.file_path == *target && is_contract_node(&c.file_path))
+                {
+                    community_names.insert(target.clone());
+                }
             }
-            let key = if c.file_path < *target {
-                (c.file_path.clone(), target.clone())
-            } else {
-                (target.clone(), c.file_path.clone())
-            };
-            *community_weights.entry(key).or_insert(0.0) += f64::from(count);
+            for (target, &count) in &c.cross_file_edges {
+                if c.file_path == *target || devmap_extract::languages::is_test_path(target) {
+                    continue;
+                }
+                community_names.insert(target.clone());
+                community_inbound_callers
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(c.file_path.clone());
+                let key = if c.file_path < *target {
+                    (c.file_path.clone(), target.clone())
+                } else {
+                    (target.clone(), c.file_path.clone())
+                };
+                if is_contract_node(&c.file_path) || is_contract_node(target) {
+                    let entry = community_weights.entry(key).or_insert(0.0);
+                    *entry = (*entry + CONTRACT_EDGE_WEIGHT).min(CONTRACT_EDGE_WEIGHT);
+                } else {
+                    *community_weights.entry(key).or_insert(0.0) += f64::from(count);
+                }
+            }
         }
 
         called_symbols.extend(c.called_targets.iter().cloned());
@@ -635,6 +719,10 @@ pub fn analyze_from_contributions(
         for (src, tgt) in &c.reaching_edges {
             reaching_edges.push((src.as_str(), tgt.as_str()));
         }
+        for (src, tf, tgt) in &c.peel_edges {
+            peel_edges.push((src.as_str(), tf.as_str(), tgt.as_str()));
+        }
+        implicit_override_targets.extend(c.implicit_override_targets.iter().cloned());
         for q in &c.qualifying_targets {
             qualifying_targets.insert(q.as_str());
         }
@@ -651,13 +739,20 @@ pub fn analyze_from_contributions(
         supertypes,
         unresolved_names,
         reaching_edges,
+        peel_edges,
+        implicit_override_targets,
         qualifying_targets,
         contributions,
     };
 
     let liveness = analyze_liveness_from_summary(&extractions, &summary, discovery);
     let dead_symbols = liveness.reports;
-    let detection = detect_communities_from_weights(community_names, community_weights);
+    let detection = detect_communities_from_weights(
+        community_names,
+        community_weights,
+        community_inbound_callers,
+        packages,
+    );
     let resolution_rate = resolution_rate_from_contributions(&ordered);
 
     let corpus_wide = detection.degraded.is_some() || budget_reason.is_some();
@@ -687,6 +782,7 @@ pub fn analyze_from_contributions(
             &summary,
             &liveness.exempt_names,
             &liveness.unresolved_names,
+            &liveness.peeled_dead_names,
         );
         let degraded = !liveness.coverage.is_complete();
         for cluster in &mut scan.clusters {
@@ -704,6 +800,15 @@ pub fn analyze_from_contributions(
         scan
     };
 
+    let unwired = Some(crate::unwired::unwired_candidates_from_file_edges(
+        &extractions,
+        ordered.iter().flat_map(|c| {
+            c.wiring_target_files
+                .iter()
+                .map(move |target| (c.file_path.as_str(), target.as_str()))
+        }),
+    ));
+
     AnalysisSummary {
         total_files: ordered.len(),
         total_symbols,
@@ -718,6 +823,7 @@ pub fn analyze_from_contributions(
         over_limit_files,
         resolution_rate,
         dead_clusters,
+        unwired,
     }
 }
 

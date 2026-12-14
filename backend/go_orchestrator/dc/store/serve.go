@@ -43,6 +43,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -58,6 +59,11 @@ import (
 )
 
 const (
+	// serveProtocolPrefix and serveProtocolVersion identify the framed session
+	// protocol negotiated at the start of a `dcstore serve` session.
+	serveProtocolPrefix  = "dcstore-serve/v"
+	serveProtocolVersion = "dcstore-serve/v1"
+
 	// serveMaxChildren bounds how many persistent store processes one client
 	// keeps alive. It is a concurrency width, not a queue depth: callers past
 	// it wait for a child rather than starting another.
@@ -118,6 +124,11 @@ var errStoreFatal = errors.New("the store reported a failure")
 // path.
 var errServeUnsupported = errors.New("the store binary does not support serve")
 
+// errServeHandshakeUnsupported is an internal sentinel indicating that the
+// child understands `serve` but predates the `dcstore-serve/v1` session
+// handshake, so the client should retry without sending the handshake header.
+var errServeHandshakeUnsupported = errors.New("the store binary predates serve framing handshake")
+
 // servedChild is one persistent dcstore process.
 type servedChild struct {
 	// dbID is the identity (device and inode) of the database file as it was
@@ -131,6 +142,10 @@ type servedChild struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
+
+	// handshaked records that this child completed the framing version
+	// handshake on its first exchange.
+	handshaked bool
 
 	mu     sync.Mutex
 	stderr proc.CappedBuffer
@@ -307,14 +322,101 @@ func readHeader(r *bufio.Reader) (string, error) {
 	}
 }
 
+// readReplyAfterStatus reads the length header and body bytes after the status
+// line ("ok" or "err") has already been consumed.
+func (c *servedChild) readReplyAfterStatus(status string) serveResult {
+	lengthHeader, err := readHeader(c.stdout)
+	if err != nil {
+		return serveResult{transport: c.streamError("reading the reply length", err)}
+	}
+	length, err := strconv.Atoi(strings.TrimSpace(lengthHeader))
+	if err != nil || length < 0 {
+		return serveResult{transport: fmt.Errorf(
+			"store: the served reply declared a length of %q, which is not a byte count", lengthHeader)}
+	}
+	if length > maxOutput {
+		// Reported the way an over-cap one-shot reply is reported, and the
+		// child is not read past: the stream position is now unknown, so this
+		// connection is retired by the caller rather than reused.
+		return serveResult{overflow: true, transport: nil}
+	}
+
+	body := make([]byte, length)
+	if _, err := io.ReadFull(c.stdout, body); err != nil {
+		return serveResult{transport: c.streamError("reading the reply body", err)}
+	}
+	return serveResult{body: body, fatal: status == "err", stderr: []byte(c.diagnostics())}
+}
+
 // exchange sends one request and reads one reply.
+//
+// On a fresh child with handshake enabled, it first exchanges the additive
+// `dcstore-serve/v1` framing header while preserving detection of pre-`serve`
+// JSON refusals (first byte `{`) and pre-handshake `serve` binaries.
 //
 // It attempts the read even when the write failed, because the one write
 // failure that is not a fault is a binary predating serve: it refuses the
 // command from argv, prints its refusal, and exits without reading, so the
 // write lands on a closed pipe and the explanation is already waiting on
 // stdout.
-func (c *servedChild) exchange(args []string) serveResult {
+func (c *servedChild) exchange(args []string, useHandshake bool) serveResult {
+	if useHandshake && !c.handshaked {
+		_, hsWriteErr := io.WriteString(c.stdin, serveProtocolVersion+"\n")
+
+		first, err := c.stdout.Peek(1)
+		if err != nil {
+			if hsWriteErr != nil {
+				return serveResult{transport: fmt.Errorf("store: writing handshake: %w", hsWriteErr)}
+			}
+			return serveResult{transport: c.streamError("reading the handshake reply", err)}
+		}
+		if first[0] == '{' {
+			return serveResult{transport: errServeUnsupported}
+		}
+
+		header, err := readHeader(c.stdout)
+		if err != nil {
+			return serveResult{transport: c.streamError("reading the handshake header", err)}
+		}
+		header = strings.TrimSpace(header)
+		switch {
+		case header == serveProtocolVersion:
+			c.handshaked = true
+		case strings.HasPrefix(header, serveProtocolPrefix):
+			return serveResult{transport: fmt.Errorf(
+				"store: serve framing version mismatch: server advertised %q, client requires %q",
+				header, serveProtocolVersion)}
+		case header == "ok" || header == "err":
+			// Either an older pre-handshake `dcstore serve` rejecting the
+			// handshake line as a non-numeric argument count, a newer server
+			// returning a structured `unsupported_protocol_version` error, or
+			// a pre-handshake stub that emitted a framed reply directly.
+			res := c.readReplyAfterStatus(header)
+			if res.transport != nil || res.overflow {
+				return res
+			}
+			if header == "err" {
+				var errDoc struct {
+					Code  string `json:"code"`
+					Error string `json:"error"`
+				}
+				if json.Unmarshal(res.body, &errDoc) == nil {
+					if errDoc.Code == "unsupported_protocol_version" {
+						return serveResult{transport: fmt.Errorf(
+							"store: serve framing version mismatch: %s", errDoc.Error)}
+					}
+					if strings.Contains(errDoc.Error, serveProtocolVersion) {
+						return serveResult{transport: errServeHandshakeUnsupported}
+					}
+				}
+			}
+			return res
+		default:
+			return serveResult{transport: fmt.Errorf(
+				"store: serve handshake opened with %q, expected %q", header, serveProtocolVersion)}
+		}
+	}
+
 	writeErr := writeRequest(c.stdin, args)
 
 	// A binary that predates serve answers argv rather than the protocol: it
@@ -345,28 +447,7 @@ func (c *servedChild) exchange(args []string) serveResult {
 		return serveResult{transport: fmt.Errorf(
 			"store: the served reply opened with %q, which is not a status", status)}
 	}
-
-	lengthHeader, err := readHeader(c.stdout)
-	if err != nil {
-		return serveResult{transport: c.streamError("reading the reply length", err)}
-	}
-	length, err := strconv.Atoi(strings.TrimSpace(lengthHeader))
-	if err != nil || length < 0 {
-		return serveResult{transport: fmt.Errorf(
-			"store: the served reply declared a length of %q, which is not a byte count", lengthHeader)}
-	}
-	if length > maxOutput {
-		// Reported the way an over-cap one-shot reply is reported, and the
-		// child is not read past: the stream position is now unknown, so this
-		// connection is retired by the caller rather than reused.
-		return serveResult{overflow: true, transport: nil}
-	}
-
-	body := make([]byte, length)
-	if _, err := io.ReadFull(c.stdout, body); err != nil {
-		return serveResult{transport: c.streamError("reading the reply body", err)}
-	}
-	return serveResult{body: body, fatal: status == "err", stderr: []byte(c.diagnostics())}
+	return c.readReplyAfterStatus(status)
 }
 
 // streamError explains a broken stream with whatever the child said about it.
@@ -628,8 +709,9 @@ func (c *Client) runServed(ctx context.Context, command string, args []string) (
 		return serveResult{}, err
 	}
 
+	useHandshake := !c.noHandshake.Load()
 	done := make(chan serveResult, 1)
-	go func() { done <- child.exchange(args) }()
+	go func() { done <- child.exchange(args, useHandshake) }()
 
 	select {
 	case result := <-done:
@@ -639,6 +721,16 @@ func (c *Client) runServed(ctx context.Context, command string, args []string) (
 			// next caller does not pay for the same discovery.
 			c.pool.retire(child)
 			return serveResult{}, errServeUnsupported
+		case errors.Is(result.transport, errServeHandshakeUnsupported):
+			// An older `dcstore serve` binary predates the session handshake
+			// and exited after rejecting the handshake line before running any
+			// command. Record that and retry cleanly without the handshake.
+			c.pool.retire(child)
+			c.noHandshake.Store(true)
+			if useHandshake {
+				return c.runServed(ctx, command, args)
+			}
+			return serveResult{}, result.transport
 		case result.transport != nil:
 			// The stream is broken. This is reported as the transport failure
 			// it is, rather than handed on as a reply: an empty body decoded as
