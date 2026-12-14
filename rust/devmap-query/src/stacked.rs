@@ -13553,7 +13553,7 @@ pub fn beta() -> i32 {
         run_git_ok(&anchor, &["commit", "-am", "edit beta"]);
         run_git_ok(&anchor, &["checkout", "main"]);
 
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
@@ -13613,7 +13613,7 @@ pub fn alpha() -> i32 {
         run_git_ok(&anchor, &["commit", "-am", "edit alpha"]);
         run_git_ok(&anchor, &["checkout", "main"]);
 
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
@@ -13682,7 +13682,7 @@ pub fn entry() -> i32 {
         run_git_ok(&anchor, &["commit", "-am", "edit entry"]);
         run_git_ok(&anchor, &["checkout", "main"]);
 
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let branch_report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
