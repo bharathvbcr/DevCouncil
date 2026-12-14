@@ -36,6 +36,8 @@ on:
       - "rust/vendor/**"
       - "rust/testdata/**"
       - "rust/tools/**"
+      - "tests/synthetic_benchmarks/**"
+      - "tools/calibration/**"
       - "rust/verify.sh"
       - "rust/Cargo.toml"
       - "rust/Cargo.lock"
@@ -78,6 +80,8 @@ on:
       - "rust/vendor/**"
       - "rust/testdata/**"
       - "rust/tools/**"
+      - "tests/synthetic_benchmarks/**"
+      - "tools/calibration/**"
       - "rust/verify.sh"
       - "rust/Cargo.toml"
       - "rust/Cargo.lock"
@@ -180,6 +184,18 @@ jobs:
       - name: Test
         if: ${{ !cancelled() }}
         run: cargo test --locked --workspace --exclude dc-glob --exclude dc-proc --exclude dc-redact --exclude dc-redact-cli --exclude dc-grep --exclude dc-store --exclude dc-verify --exclude dc-evidence --exclude dc-parity --no-fail-fast
+
+      - name: Synthetic Topology-D dead-code check (real devmap)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
+          DEVMAP_BIN="${GITHUB_WORKSPACE}/rust/target/debug/devmap${suffix}" \
+            python3 ../tests/synthetic_benchmarks/topology_d_deadcode.py
+          DEVMAP_BIN="${GITHUB_WORKSPACE}/rust/target/debug/devmap${suffix}" \
+            python3 ../tools/calibration/test_calibration_harness.py
 
       # cargo test --release still forces unwinding. This executable must use
       # the shipped profile or an aborting worker can pass every Rust test.

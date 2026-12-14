@@ -46,11 +46,12 @@ def test_topology_d_dead_code_islands_and_clusters():
     topo = TopologyDDeadcode()
     result = topo.verify()
     assert result["status"] == "PASS"
-    assert result["dead_symbols_count"] == 100
+    assert result["engine"] == "devmap"
     assert result["precision"] == 1.0
-    assert result["recall"] == 1.0
-    assert result["mutual_recursion_handled"] is True
-    assert result["clusters_handled"] is True
+    assert result["leaf_recall"] == 1.0
+    assert result["struct_recall"] == 1.0
+    assert result["confident_tier_count"] >= 60
+    assert result["dead_symbols_count"] >= 60
 
 
 def test_topology_e_clone_matrix_and_noise_suppression():

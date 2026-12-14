@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "description": "Pinned public Go, Rust, and TypeScript/TSX repositories for compiler-verified 0.9-tier dead-symbol deletion calibration.",
+  "thresholds": {
+    "max_deletion_breakage_rate": 0.05,
+    "confident_tier_min_confidence": 0.899
+  },
+  "corpora": [
+    {
+      "name": "cobra",
+      "language": "go",
+      "repo_url": "https://github.com/spf13/cobra.git",
+      "commit": "a08b7251e92a1e2f1e1f3a6d8e1a6765319f847c",
+      "ref": "v1.9.1",
+      "compile_cmd": ["go", "build", "./..."],
+      "test_compile_cmd": ["go", "test", "-run=^$", "./..."],
+      "max_candidates": 50
+    },
+    {
+      "name": "ripgrep",
+      "language": "rust",
+      "repo_url": "https://github.com/BurntSushi/ripgrep.git",
+      "commit": "cb6672756455264f9860495461482480366c85f7",
+      "ref": "14.1.1",
+      "compile_cmd": ["cargo", "check", "--all-targets"],
+      "max_candidates": 50
+    },
+    {
+      "name": "zod",
+      "language": "typescript",
+      "repo_url": "https://github.com/colinhacks/zod.git",
+      "commit": "417b09d12475617317415c9a71c51500f8892887",
+      "ref": "v3.24.2",
+      "setup_cmd": ["npm", "ci", "--ignore-scripts"],
+      "compile_cmd": ["npx", "tsc", "--noEmit"],
+      "max_candidates": 50
+    }
+  ]
+}
