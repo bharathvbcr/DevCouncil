@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,22 @@ type ReadOnlyTokenBroker interface {
 	ResolvePullRequest(ctx context.Context, installationID int64, owner, repo string, pullNumber int) (*PullRequestInfo, error)
 }
 
+// DiscoverSiblingsRequest specifies parameters for pre-CI sibling PR discovery.
+type DiscoverSiblingsRequest struct {
+	InstallationID int64  `json:"installation_id"`
+	Owner          string `json:"owner"`
+	Repo           string `json:"repo"`
+	BaseRef        string `json:"base_ref,omitempty"`
+	HeadSHA        string `json:"head_sha"`
+	PullNumber     int    `json:"pull_number"`
+}
+
+// SiblingPRDiscoverer is an optional extension of ReadOnlyTokenBroker that
+// lists bounded open sibling PRs on the same base branch for pre-CI dedup.
+type SiblingPRDiscoverer interface {
+	DiscoverSiblingPRs(ctx context.Context, req DiscoverSiblingsRequest) ([]SiblingPR, int, []string)
+}
+
 // ReviewPublisher is the isolated publishing interface invoked by
 // ReviewWorkerPool after static and/or agentic analysis finishes.
 type ReviewPublisher interface {
@@ -62,14 +79,21 @@ type PublishRequest struct {
 	Owner           string           `json:"owner"`
 	Repo            string           `json:"repo"`
 	PullNumber      int              `json:"pull_number"`
+	EventType       string           `json:"event_type,omitempty"`
+	BaseSHA         string           `json:"base_sha,omitempty"`
 	HeadSHA         string           `json:"head_sha"`
 	HeadRef         string           `json:"head_ref,omitempty"`
 	IsFork          bool             `json:"is_fork"`
+	CrossRepository bool             `json:"cross_repository,omitempty"`
 	CheckRunID      int64            `json:"check_run_id,omitempty"`
 	StickyCommentID int64            `json:"sticky_comment_id,omitempty"`
 	Command         SlashCommand     `json:"command,omitempty"`
 	CheckRun        *CheckRunRequest `json:"check_run,omitempty"`
 	StaticReport    *prgate.Report   `json:"static_report,omitempty"`
+	VerifyReport    *VerifyReport    `json:"verify_report,omitempty"`
+	VerifyCheckRun  *CheckRunRequest `json:"verify_check_run,omitempty"`
+	DedupReport     *DedupReport     `json:"dedup_report,omitempty"`
+	DedupCheckRun   *CheckRunRequest `json:"dedup_check_run,omitempty"`
 	AgenticReview   *PRReviewResult  `json:"agentic_review,omitempty"`
 	StickyMarkdown  string           `json:"sticky_markdown,omitempty"`
 	CommitAutoFix   bool             `json:"commit_autofix,omitempty"`
@@ -89,6 +113,7 @@ type PublisherConfig struct {
 	GitHub         GitHubClient
 	Scrubber       *redact.Scrubber
 	TrustedSigners dc.ReviewSigners
+	Notifier       RelayNotifier
 	// InternalAuthSecret authenticates worker -> publisher HTTP requests via
 	// HMAC-SHA256 when running PublisherService as a standalone HTTP service.
 	InternalAuthSecret string
@@ -156,6 +181,105 @@ func (p *PublisherService) ResolvePullRequest(ctx context.Context, installationI
 	return scoped.GetPullRequest(ctx, tok, owner, repo, pullNumber)
 }
 
+// DiscoverSiblingPRs lists bounded open sibling pull requests on the same base
+// branch using a read-only checks/pull_requests:read installation token.
+func (p *PublisherService) DiscoverSiblingPRs(ctx context.Context, req DiscoverSiblingsRequest) ([]SiblingPR, int, []string) {
+	if p.cfg.GitHub == nil {
+		return nil, 0, []string{"list_open_prs_failed"}
+	}
+	tok, err := p.mintToken(ctx, req.InstallationID, req.Repo, TokenScopeChecks)
+	if err != nil {
+		return nil, 0, []string{"list_open_prs_failed"}
+	}
+	openPRs, err := p.cfg.GitHub.ListOpenPullRequests(ctx, tok, req.Owner, req.Repo, req.BaseRef, MaxSiblingPRs)
+	if err != nil {
+		return nil, 0, []string{"list_open_prs_failed"}
+	}
+
+	var candidates []OpenPullRequest
+	for _, pr := range openPRs {
+		if req.PullNumber > 0 && pr.Number == req.PullNumber {
+			continue
+		}
+		if pr.Head.SHA == "" || pr.Head.SHA == req.HeadSHA {
+			continue
+		}
+		candidates = append(candidates, pr)
+		if len(candidates) >= MaxSiblingPRs {
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, 0, nil
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Number < candidates[j].Number
+	})
+
+	if req.PullNumber <= 0 {
+		limit := len(candidates)
+		if limit > MaxSiblingFetches {
+			limit = MaxSiblingFetches
+		}
+		out := make([]SiblingPR, 0, limit)
+		for _, pr := range candidates[:limit] {
+			out = append(out, SiblingPR{
+				Number:  pr.Number,
+				HeadSHA: pr.Head.SHA,
+				BaseSHA: pr.Base.SHA,
+			})
+		}
+		return out, len(candidates), nil
+	}
+
+	targetFiles, err := p.cfg.GitHub.ListPullRequestFiles(ctx, tok, req.Owner, req.Repo, req.PullNumber, MaxPRFilesPerPR)
+	if err != nil {
+		return nil, len(candidates), []string{"list_target_pr_files_failed"}
+	}
+	targetSet := make(map[string]struct{}, len(targetFiles))
+	for _, f := range targetFiles {
+		if f.Filename != "" && gitrev.CheckRepoPath(f.Filename) == nil {
+			targetSet[f.Filename] = struct{}{}
+		}
+	}
+	if len(targetSet) == 0 {
+		return nil, len(candidates), nil
+	}
+
+	var (
+		overlapping []SiblingPR
+		degraded    []string
+	)
+	for _, pr := range candidates {
+		sibFiles, fileErr := p.cfg.GitHub.ListPullRequestFiles(ctx, tok, req.Owner, req.Repo, pr.Number, MaxPRFilesPerPR)
+		if fileErr != nil {
+			degraded = append(degraded, fmt.Sprintf("list_sibling_files_failed_pr_%d", pr.Number))
+			continue
+		}
+		var shared []string
+		for _, f := range sibFiles {
+			if _, ok := targetSet[f.Filename]; ok {
+				shared = append(shared, f.Filename)
+			}
+		}
+		if len(shared) == 0 {
+			continue
+		}
+		sort.Strings(shared)
+		overlapping = append(overlapping, SiblingPR{
+			Number:           pr.Number,
+			HeadSHA:          pr.Head.SHA,
+			BaseSHA:          pr.Base.SHA,
+			OverlappingPaths: shared,
+		})
+		if len(overlapping) >= MaxSiblingFetches {
+			break
+		}
+	}
+	return overlapping, len(candidates), degraded
+}
+
 // StartCheckRun creates the initial `in_progress` Check Run on GitHub.
 func (p *PublisherService) StartCheckRun(ctx context.Context, req StartCheckRunRequest) (int64, error) {
 	if p.cfg.GitHub == nil {
@@ -212,7 +336,7 @@ func (p *PublisherService) PublishReview(ctx context.Context, req PublishRequest
 		}
 	}
 
-	// 2. Build/scrub Check Run if StaticReport or explicit CheckRun is provided.
+	// 2. Build/scrub Check Runs if StaticReport/CheckRun/Verify/Dedup are provided.
 	var checkReq *CheckRunRequest
 	if req.StaticReport != nil {
 		cr := buildReportCheckRunWithScrubber(ctx, req.HeadSHA, *req.StaticReport, p.cfg.Scrubber)
@@ -227,6 +351,46 @@ func (p *PublisherService) PublishReview(ctx context.Context, req PublishRequest
 		checkReq = &cr
 	}
 
+	// Structured auto-fix intent for failing pull_request Check Runs. Merge-group
+	// runs have no pull request branch to fix, so they never emit an intent.
+	var intent *AutoFixIntent
+	if req.EventType == "pull_request" && checkReq != nil && checkReq.Conclusion == "failure" {
+		nowFn := p.cfg.Now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		built := BuildAutoFixIntent(prGateJob{
+			eventType:       req.EventType,
+			baseSHA:         req.BaseSHA,
+			headSHA:         req.HeadSHA,
+			pullNumber:      req.PullNumber,
+			owner:           req.Owner,
+			repoName:        req.Repo,
+			headRef:         req.HeadRef,
+			crossRepository: req.CrossRepository,
+		}, *checkReq, req.StaticReport, nowFn())
+		checkReq.Output.Summary = AppendAutoFixIntentSummary(checkReq.Output.Summary, built)
+		intent = &built
+	}
+
+	var verifyReq *CheckRunRequest
+	if req.VerifyReport != nil {
+		cr := buildVerifyCheckRunWithScrubber(ctx, req.HeadSHA, *req.VerifyReport, p.cfg.Scrubber)
+		verifyReq = &cr
+	} else if req.VerifyCheckRun != nil {
+		cr := *req.VerifyCheckRun
+		verifyReq = &cr
+	}
+
+	var dedupReq *CheckRunRequest
+	if req.DedupReport != nil {
+		cr := buildDedupCheckRunWithScrubber(ctx, req.HeadSHA, *req.DedupReport, p.cfg.Scrubber)
+		dedupReq = &cr
+	} else if req.DedupCheckRun != nil {
+		cr := *req.DedupCheckRun
+		dedupReq = &cr
+	}
+
 	// Determine required token scope for Check Runs + Reviews/Comments.
 	needsReviewScope := req.AgenticReview != nil || strings.TrimSpace(req.StickyMarkdown) != ""
 	scope := TokenScopeChecks
@@ -235,7 +399,7 @@ func (p *PublisherService) PublishReview(ctx context.Context, req PublishRequest
 	}
 
 	var reviewTok string
-	if checkReq != nil || needsReviewScope {
+	if checkReq != nil || verifyReq != nil || dedupReq != nil || needsReviewScope {
 		var err error
 		reviewTok, err = p.mintToken(ctx, req.InstallationID, req.Repo, scope)
 		if err != nil {
@@ -243,7 +407,7 @@ func (p *PublisherService) PublishReview(ctx context.Context, req PublishRequest
 		}
 	}
 
-	// 3. Publish Check Run.
+	// 3. Publish Check Runs (`devcouncil/pr-gate`, `devcouncil/verify`, `devcouncil/pr-dedup`).
 	if checkReq != nil {
 		var resp *CheckRunResponse
 		var err error
@@ -258,6 +422,23 @@ func (p *PublisherService) PublishReview(ctx context.Context, req PublishRequest
 		if resp != nil {
 			out.CheckRunID = resp.ID
 		}
+	}
+	if verifyReq != nil {
+		if _, err := p.cfg.GitHub.CreateCheckRun(ctx, reviewTok, req.Owner, req.Repo, *verifyReq); err != nil {
+			return out, err
+		}
+	}
+	if dedupReq != nil {
+		if _, err := p.cfg.GitHub.CreateCheckRun(ctx, reviewTok, req.Owner, req.Repo, *dedupReq); err != nil {
+			return out, err
+		}
+	}
+	if intent != nil && p.cfg.Notifier != nil {
+		// Best-effort relay notification: never fail Check Run delivery if the
+		// optional notification hook is unavailable.
+		notifyCtx, notifyCancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = p.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
+		notifyCancel()
 	}
 
 	// 4. Publish verified inline Pull Request Review comments (strictly COMMENT).

@@ -13,6 +13,7 @@ type JobKind string
 
 const (
 	JobKindPullRequest  JobKind = "pull_request"
+	JobKindMergeGroup   JobKind = "merge_group"
 	JobKindSlashCommand JobKind = "slash_command"
 	JobKindBatchSweep   JobKind = "batch_sweep"
 )
@@ -94,10 +95,12 @@ type ReviewJob struct {
 	RepositoryVisibility string        `json:"repository_visibility"`
 	CloneURL             string        `json:"clone_url"`
 	PullNumber           int           `json:"pull_number"`
+	BaseRef              string        `json:"base_ref,omitempty"`
 	BaseSHA              string        `json:"base_sha,omitempty"`
 	HeadSHA              string        `json:"head_sha,omitempty"`
 	HeadRef              string        `json:"head_ref,omitempty"`
 	IsFork               bool          `json:"is_fork"`
+	CrossRepository      bool          `json:"cross_repository,omitempty"`
 	Command              SlashCommand  `json:"command,omitempty"`
 	CommandArgs          string        `json:"command_args,omitempty"`
 	CommentID            int64         `json:"comment_id,omitempty"`

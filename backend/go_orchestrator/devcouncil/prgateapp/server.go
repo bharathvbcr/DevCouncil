@@ -34,6 +34,7 @@ type ServerConfig struct {
 	Runner              Runner
 	Reviewer            AgenticReviewer
 	BatchSubmitter      BatchReviewSubmitter
+	Notifier            RelayNotifier
 	Scrubber            *redact.Scrubber
 	TrustedSigners      dc.ReviewSigners
 	Store               JobStore
@@ -44,6 +45,23 @@ type ServerConfig struct {
 	QueueCapacity       int
 	JobTimeout          time.Duration
 	RateLimitPerMinute  int
+}
+
+type prGateJob struct {
+	deliveryID   string
+	eventType    string // "pull_request" | "merge_group"
+	baseRef      string
+	baseSHA      string
+	headSHA      string
+	pullNumber   int
+	repository   RepositoryBody
+	installation InstallationRef
+	owner        string
+	repoName     string
+	// headRef and crossRepository describe the pull request head branch for
+	// auto-fix intents; both are zero for merge_group jobs.
+	headRef         string
+	crossRepository bool
 }
 
 // Server composes IngressService, a durable JobStore, ReviewWorkerPool, and
@@ -73,6 +91,7 @@ func NewServer(cfg ServerConfig) *Server {
 		GitHub:         cfg.GitHub,
 		Scrubber:       cfg.Scrubber,
 		TrustedSigners: cfg.TrustedSigners,
+		Notifier:       cfg.Notifier,
 	})
 	ingress := NewIngressService(IngressConfig{
 		WebhookSecret:      cfg.WebhookSecret,

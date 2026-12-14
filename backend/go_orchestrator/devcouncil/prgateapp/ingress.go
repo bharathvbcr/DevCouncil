@@ -146,6 +146,13 @@ func (s *IngressService) handleGitHubWebhook(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		job = parsedJob
+	case "merge_group":
+		parsedJob, status, payload, ok := parseMergeGroupWebhook(body, deliveryID)
+		if !ok {
+			writeJSON(w, status, payload)
+			return
+		}
+		job = parsedJob
 	case "issue_comment":
 		parsedJob, status, payload, ok := parseIssueCommentWebhook(body, deliveryID)
 		if !ok {
@@ -264,10 +271,61 @@ func parsePullRequestWebhook(body []byte, deliveryID string) (ReviewJob, int, ma
 		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
 		CloneURL:             cloneURL,
 		PullNumber:           prNum,
+		BaseRef:              normalizeBranchRef(ev.PullRequest.Base.Ref),
 		BaseSHA:              ev.PullRequest.Base.SHA,
 		HeadSHA:              ev.PullRequest.Head.SHA,
 		HeadRef:              strings.TrimSpace(ev.PullRequest.Head.Ref),
 		IsFork:               ev.PullRequest.IsFork(ev.Repository),
+		CrossRepository:      ev.IsCrossRepository(),
+	}, 0, nil, true
+}
+
+func parseMergeGroupWebhook(body []byte, deliveryID string) (ReviewJob, int, map[string]string, bool) {
+	var ev MergeGroupEvent
+	if err := json.Unmarshal(body, &ev); err != nil {
+		return ReviewJob{}, http.StatusBadRequest, map[string]string{"error": "invalid_json"}, false
+	}
+	if ev.Action != "checks_requested" {
+		return ReviewJob{}, http.StatusOK, map[string]string{"status": "ignored_action"}, false
+	}
+
+	owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
+	if !ok {
+		owner = strings.TrimSpace(ev.Repository.Owner.Login)
+		repoName = strings.TrimSpace(ev.Repository.Name)
+	}
+	if owner == "" || repoName == "" {
+		return ReviewJob{}, http.StatusBadRequest, map[string]string{"error": "invalid_repository"}, false
+	}
+	if ev.Installation.ID <= 0 {
+		return ReviewJob{}, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"}, false
+	}
+	if !gitrev.IsSHA40(ev.MergeGroup.BaseSHA) || !gitrev.IsSHA40(ev.MergeGroup.HeadSHA) {
+		return ReviewJob{}, http.StatusBadRequest, map[string]string{"error": "invalid_commit_sha"}, false
+	}
+	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", owner, repoName)
+	}
+
+	return ReviewJob{
+		DeliveryID:           deliveryID,
+		Kind:                 JobKindMergeGroup,
+		Lane:                 LaneFlex,
+		Priority:             PriorityPullRequest,
+		InstallationID:       ev.Installation.ID,
+		RepositoryID:         ev.Repository.ID,
+		Owner:                owner,
+		Repo:                 repoName,
+		RepositoryFullName:   owner + "/" + repoName,
+		RepositoryOwnerID:    ev.Repository.Owner.ID,
+		RepositoryPrivate:    ev.Repository.Private,
+		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
+		CloneURL:             cloneURL,
+		BaseRef:              normalizeBranchRef(ev.MergeGroup.BaseRef),
+		BaseSHA:              ev.MergeGroup.BaseSHA,
+		HeadSHA:              ev.MergeGroup.HeadSHA,
+		HeadRef:              strings.TrimSpace(ev.MergeGroup.HeadRef),
 	}, 0, nil, true
 }
 

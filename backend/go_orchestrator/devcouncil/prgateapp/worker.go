@@ -247,7 +247,13 @@ func (p *ReviewWorkerPool) processJob(workerID string, job ReviewJob) {
 	}
 
 	// Load persisted per-PR state for incremental diffing and sticky comment ID.
-	prState, hasPRState, _ := p.cfg.Store.GetPRState(ctx, job.PRKey())
+	var (
+		prState    PRReviewState
+		hasPRState bool
+	)
+	if job.PRKey().Valid() {
+		prState, hasPRState, _ = p.cfg.Store.GetPRState(ctx, job.PRKey())
+	}
 
 	// Resolve missing base/head SHAs (e.g. for `issue_comment` slash commands).
 	if !gitrev.IsSHA40(job.BaseSHA) || !gitrev.IsSHA40(job.HeadSHA) {
@@ -283,9 +289,11 @@ func (p *ReviewWorkerPool) processJob(workerID string, job ReviewJob) {
 		return
 	}
 
-	// Post initial `in_progress` Check Run for pull_request jobs.
+	isCheckRunJob := job.Kind == JobKindPullRequest || job.Kind == JobKindMergeGroup
+
+	// Post initial `in_progress` Check Run for pull_request and merge_group jobs.
 	var checkRunID int64
-	if job.Kind == JobKindPullRequest {
+	if isCheckRunJob {
 		if id, initErr := p.cfg.Publisher.StartCheckRun(ctx, StartCheckRunRequest{
 			InstallationID: job.InstallationID,
 			Owner:          job.Owner,
@@ -318,6 +326,27 @@ func (p *ReviewWorkerPool) processJob(workerID string, job ReviewJob) {
 			}
 			_ = p.cfg.Store.CompleteJob(context.Background(), job.ID, workerID)
 			return
+		}
+	}
+
+	// Discover bounded open sibling PRs on the same base branch before running
+	// the ephemeral checkout so CLIRunner can fetch overlapping sibling SHAs
+	// before purging installation credentials.
+	var (
+		siblings       []SiblingPR
+		inspectedCount int
+		dedupDegraded  []string
+	)
+	if isCheckRunJob {
+		if disc, ok := p.cfg.Tokens.(SiblingPRDiscoverer); ok {
+			siblings, inspectedCount, dedupDegraded = disc.DiscoverSiblingPRs(ctx, DiscoverSiblingsRequest{
+				InstallationID: job.InstallationID,
+				Owner:          job.Owner,
+				Repo:           job.Repo,
+				BaseRef:        job.BaseRef,
+				HeadSHA:        job.HeadSHA,
+				PullNumber:     job.PullNumber,
+			})
 		}
 	}
 
@@ -358,20 +387,29 @@ func (p *ReviewWorkerPool) processJob(workerID string, job ReviewJob) {
 	}
 
 	runReq := RunRequest{
-		Owner:           job.Owner,
-		Repo:            job.Repo,
-		CloneURL:        cloneURL,
-		InstallToken:    readToken,
-		BaseSHA:         job.BaseSHA,
-		HeadSHA:         job.HeadSHA,
-		LastReviewedSHA: prState.LastReviewedSHA,
-		PullNumber:      job.PullNumber,
-		Private:         !job.IsPublicRepo(),
+		Owner:             job.Owner,
+		Repo:              job.Repo,
+		CloneURL:          cloneURL,
+		InstallToken:      readToken,
+		BaseRef:           job.BaseRef,
+		BaseSHA:           job.BaseSHA,
+		HeadSHA:           job.HeadSHA,
+		LastReviewedSHA:   prState.LastReviewedSHA,
+		PullNumber:        job.PullNumber,
+		EventType:         string(job.Kind),
+		Private:           !job.IsPublicRepo(),
+		Siblings:          siblings,
+		InspectedSiblings: inspectedCount,
+		DedupDegraded:     dedupDegraded,
 	}
 
 	var (
 		staticReport  *prgate.Report
 		staticCheck   *CheckRunRequest
+		verifyReport  *VerifyReport
+		verifyCheck   *CheckRunRequest
+		dedupReport   *DedupReport
+		dedupCheck    *CheckRunRequest
 		agenticResult *PRReviewResult
 		agenticErr    error
 	)
@@ -389,30 +427,136 @@ func (p *ReviewWorkerPool) processJob(workerID string, job ReviewJob) {
 		agenticResult = &res
 	}
 
+	buildFallbackDedup := func() *DedupReport {
+		fb := DedupReport{
+			BaseRef:           job.BaseRef,
+			BaseSHA:           job.BaseSHA,
+			HeadSHA:           job.HeadSHA,
+			InspectedSiblings: inspectedCount,
+			Degraded:          dedupDegraded,
+		}
+		for _, sib := range siblings {
+			if len(sib.OverlappingPaths) > 0 {
+				fb.Overlaps = append(fb.Overlaps, SiblingOverlap{
+					Number:           sib.Number,
+					HeadSHA:          sib.HeadSHA,
+					OverlappingPaths: sib.OverlappingPaths,
+				})
+			}
+		}
+		return &fb
+	}
+
 	if p.cfg.Runner == nil {
-		if job.Kind == JobKindPullRequest {
+		if isCheckRunJob {
 			cr := buildDegradedCheckRun(job.HeadSHA, "DevCouncil PR Gate runner is not configured")
 			staticCheck = &cr
+			vc := buildDegradedVerifyCheckRun(job.HeadSHA, "DevCouncil Manvi verification runner is not configured")
+			verifyCheck = &vc
+			dc := buildDegradedDedupCheckRun(job.HeadSHA, "DevCouncil PR Dedup runner is not configured")
+			dedupCheck = &dc
 		}
 		invokeAgentic("", nil)
+	} else if scRunner, ok := p.cfg.Runner.(SuiteCheckoutRunner); ok {
+		suite, runErr := scRunner.RunSuiteWithCheckout(ctx, runReq, func(_ context.Context, repoDir string, report prgate.Report) error {
+			invokeAgentic(repoDir, &report)
+			return nil
+		})
+		if runErr != nil {
+			if isCheckRunJob {
+				cr := buildDegradedCheckRun(job.HeadSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+				staticCheck = &cr
+				vc := buildDegradedVerifyCheckRun(job.HeadSHA, "Manvi verification failed to complete cleanly; failing closed")
+				verifyCheck = &vc
+				dc := buildDegradedDedupCheckRun(job.HeadSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+				dedupCheck = &dc
+			}
+		} else {
+			if suite.PRGateErr != nil {
+				if isCheckRunJob {
+					cr := buildDegradedCheckRun(job.HeadSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+					staticCheck = &cr
+				}
+			} else {
+				rep := suite.PRGate
+				staticReport = &rep
+			}
+			if isCheckRunJob {
+				vr := suite.Verify
+				verifyReport = &vr
+				dr := suite.Dedup
+				dedupReport = &dr
+			}
+		}
+	} else if suiteRunner, ok := p.cfg.Runner.(SuiteRunner); ok {
+		suite, runErr := suiteRunner.RunSuite(ctx, runReq)
+		if runErr != nil {
+			if isCheckRunJob {
+				cr := buildDegradedCheckRun(job.HeadSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+				staticCheck = &cr
+				vc := buildDegradedVerifyCheckRun(job.HeadSHA, "Manvi verification failed to complete cleanly; failing closed")
+				verifyCheck = &vc
+				dc := buildDegradedDedupCheckRun(job.HeadSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+				dedupCheck = &dc
+			}
+		} else {
+			if suite.PRGateErr != nil {
+				if isCheckRunJob {
+					cr := buildDegradedCheckRun(job.HeadSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+					staticCheck = &cr
+				}
+			} else {
+				rep := suite.PRGate
+				staticReport = &rep
+			}
+			if isCheckRunJob {
+				vr := suite.Verify
+				verifyReport = &vr
+				dr := suite.Dedup
+				dedupReport = &dr
+			}
+		}
+		invokeAgentic("", staticReport)
 	} else if crRunner, ok := p.cfg.Runner.(CheckoutRunner); ok {
 		rep, runErr := crRunner.RunWithCheckout(ctx, runReq, func(_ context.Context, repoDir string, report prgate.Report) error {
 			invokeAgentic(repoDir, &report)
 			return nil
 		})
 		if runErr != nil {
-			cr := buildDegradedCheckRun(job.HeadSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
-			staticCheck = &cr
+			if isCheckRunJob {
+				cr := buildDegradedCheckRun(job.HeadSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+				staticCheck = &cr
+				vc := buildDegradedVerifyCheckRun(job.HeadSHA, "Manvi verification failed to complete cleanly; failing closed")
+				verifyCheck = &vc
+			}
 		} else {
 			staticReport = &rep
+			if isCheckRunJob {
+				vr := deriveVerifyReportFromPRGate(job.BaseSHA, job.HeadSHA, rep)
+				verifyReport = &vr
+			}
+		}
+		if isCheckRunJob {
+			dedupReport = buildFallbackDedup()
 		}
 	} else {
 		rep, runErr := p.cfg.Runner.Run(ctx, runReq)
 		if runErr != nil {
-			cr := buildDegradedCheckRun(job.HeadSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
-			staticCheck = &cr
+			if isCheckRunJob {
+				cr := buildDegradedCheckRun(job.HeadSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+				staticCheck = &cr
+				vc := buildDegradedVerifyCheckRun(job.HeadSHA, "Manvi verification failed to complete cleanly; failing closed")
+				verifyCheck = &vc
+			}
 		} else {
 			staticReport = &rep
+			if isCheckRunJob {
+				vr := deriveVerifyReportFromPRGate(job.BaseSHA, job.HeadSHA, rep)
+				verifyReport = &vr
+			}
+		}
+		if isCheckRunJob {
+			dedupReport = buildFallbackDedup()
 		}
 		invokeAgentic("", staticReport)
 	}
@@ -423,14 +567,21 @@ func (p *ReviewWorkerPool) processJob(workerID string, job ReviewJob) {
 		Owner:           job.Owner,
 		Repo:            job.Repo,
 		PullNumber:      job.PullNumber,
+		EventType:       string(job.Kind),
+		BaseSHA:         job.BaseSHA,
 		HeadSHA:         job.HeadSHA,
 		HeadRef:         job.HeadRef,
 		IsFork:          job.IsFork,
+		CrossRepository: job.CrossRepository,
 		CheckRunID:      checkRunID,
 		StickyCommentID: prState.StickyCommentID,
 		Command:         job.Command,
 		CheckRun:        staticCheck,
 		StaticReport:    staticReport,
+		VerifyReport:    verifyReport,
+		VerifyCheckRun:  verifyCheck,
+		DedupReport:     dedupReport,
+		DedupCheckRun:   dedupCheck,
 		AgenticReview:   agenticResult,
 		CommitAutoFix:   job.Command == SlashCommandAutoFix && !job.IsFork && agenticResult != nil && agenticResult.AutoFix != nil && agenticResult.AutoFix.Verified,
 	}

@@ -71,6 +71,14 @@ func (f *fakeScopedGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id 
 	return &CheckRunResponse{ID: id}, nil
 }
 
+func (f *fakeScopedGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, _ int) ([]OpenPullRequest, error) {
+	return nil, nil
+}
+
+func (f *fakeScopedGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, _ int, _ int) ([]PullRequestFile, error) {
+	return nil, nil
+}
+
 func (f *fakeScopedGitHub) GetPullRequest(_ context.Context, _, _, _ string, _ int) (*PullRequestInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

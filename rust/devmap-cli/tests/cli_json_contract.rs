@@ -975,3 +975,68 @@ fn text_renderers_report_empty_freshness_and_walk_incomplete() {
         );
     }
 }
+
+/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v1.json`, the
+/// shared wire contract consumed by `backend/go_orchestrator/dc/devmap`.
+#[test]
+fn devmap_json_satisfies_stdio_v1_contract() {
+    let contract_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocols/devmap/stdio.v1.json"
+    );
+    let raw = std::fs::read_to_string(contract_path)
+        .unwrap_or_else(|e| panic!("read {contract_path}: {e}"));
+    let contract: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {contract_path}: {e}"));
+    assert_eq!(contract["contract"], "devmap-stdio/v1");
+
+    let root = fixture("stdio-contract");
+    std::fs::write(root.join("app.py"), "def run():\n    return 1\n").unwrap();
+
+    let build_out = run(&root, &["--json", "build", "."]);
+    assert!(
+        build_out.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_doc = one_json_line(&build_out, "stdio contract build_result");
+    let required = contract["documents"]["build_result"]["required"]
+        .as_object()
+        .expect("build_result.required must be an object");
+    for (field, expected_type) in required {
+        let value = build_doc
+            .get(field)
+            .unwrap_or_else(|| panic!("build_result missing required field {field}: {build_doc}"));
+        let actual_type = match value {
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+            serde_json::Value::Null => "null",
+        };
+        assert_eq!(
+            actual_type,
+            expected_type.as_str().unwrap(),
+            "build_result.{field} type mismatch: {build_doc}"
+        );
+    }
+
+    let err_out = run(&root, &["--json", "build", "does-not-exist"]);
+    assert!(!err_out.status.success(), "missing root must fail");
+    let err_doc = one_json_line(&err_out, "stdio contract error_envelope");
+    assert!(
+        err_doc.get("error").and_then(|v| v.as_str()).is_some(),
+        "error_envelope must carry string `error`: {err_doc}"
+    );
+    for absent in contract["documents"]["error_envelope"]["absent"]
+        .as_array()
+        .expect("error_envelope.absent must be an array")
+    {
+        let key = absent.as_str().unwrap();
+        assert!(
+            err_doc.get(key).is_none(),
+            "error_envelope must not carry `{key}`: {err_doc}"
+        );
+    }
+}
