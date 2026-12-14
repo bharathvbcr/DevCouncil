@@ -336,7 +336,13 @@ fn default_cone_depth() -> u32 {
 /// would scan a different tree or nothing — and a scan of nothing reports every
 /// route as uncalled. The CLI falls back to its path argument; a socket or MCP
 /// request has no path argument to fall back to, so it refuses.
-fn route_scan_root(store: &Store) -> anyhow::Result<std::path::PathBuf> {
+fn route_scan_root(
+    store: &Store,
+    stacked: Option<&devmap_query::stacked::StackedStore>,
+) -> anyhow::Result<std::path::PathBuf> {
+    if let Some(stacked) = stacked {
+        return Ok(stacked.worktree_root().to_path_buf());
+    }
     store
         .latest_repo_root()?
         .map(std::path::PathBuf::from)
@@ -348,8 +354,14 @@ fn route_scan_root(store: &Store) -> anyhow::Result<std::path::PathBuf> {
         })
 }
 
-fn git_joined_graph(store: &Store) -> anyhow::Result<dc_regress_store::StoreGraph<'_>> {
-    dc_regress_store::StoreGraph::for_indexed_repo(store)
+fn git_joined_graph<'a>(
+    store: &'a Store,
+    stacked: Option<&'a devmap_query::stacked::StackedStore>,
+) -> anyhow::Result<dc_regress_store::StoreGraph<'a>> {
+    match stacked {
+        Some(stacked) => dc_regress_store::StoreGraph::from_stacked(stacked),
+        None => dc_regress_store::StoreGraph::for_indexed_repo(store),
+    }
 }
 
 /// Which of `blast`'s two selectors was given, refusing neither and both.
@@ -624,6 +636,10 @@ pub enum IpcCommand {
         /// deterministic edges should not have to know that means 1.0.
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional symbol access-mode filter (`read`, `write`, `read_write`,
+        /// `unrecorded`). Absent means unfiltered and omits `access_accounting`.
+        #[serde(default)]
+        access_modes: Option<Vec<String>>,
     },
     Impact {
         target: String,
@@ -638,12 +654,17 @@ pub enum IpcCommand {
         /// two that could not be narrowed.
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional symbol access-mode filter (`read`, `write`, `read_write`,
+        /// `unrecorded`). Refused together with `layers: true`.
+        #[serde(default)]
+        access_modes: Option<Vec<String>>,
         /// Band the reached symbols by distance as well as listing the edges.
         ///
         /// Defaulted false, so a client that predates this sends the request it
         /// always sent and reads the response it always read. Refused together
-        /// with `min_rung`: the band walk takes a confidence floor and no rung,
-        /// so honouring one would narrow half the answer.
+        /// with `min_rung` or `access_modes`: the band walk takes a confidence
+        /// floor and neither filter, so honouring one would narrow half the
+        /// answer.
         #[serde(default)]
         layers: bool,
     },
@@ -682,10 +703,22 @@ pub enum IpcCommand {
         /// floor, which is what every caller predating it already sent.
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional symbol access-mode filter applied uniformly to both
+        /// callers and callees.
+        #[serde(default)]
+        access_modes: Option<Vec<String>>,
     },
     Dead {
         #[serde(default = "default_budget")]
         budget: u32,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        languages: Vec<String>,
+        #[serde(default)]
+        kinds: Vec<String>,
+        #[serde(default)]
+        min_confidence: f32,
     },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
@@ -750,6 +783,16 @@ pub enum IpcCommand {
         /// names something inside one. False scans everything.
         #[serde(default = "default_true")]
         default_excludes: bool,
+    },
+    /// Subsystem cycle detection, boundary rule enforcement, and generation
+    /// structural diffs (`devmap_query::arch_check`).
+    ArchCheck {
+        #[serde(default)]
+        config: Option<String>,
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        #[serde(default)]
+        since: Option<u32>,
     },
     /// Test files reachable through the inbound blast radius of some targets.
     Affected {
@@ -839,6 +882,27 @@ pub enum IpcCommand {
         #[serde(default = "default_workspace_rows")]
         limit: u32,
     },
+    /// Cross-repository exact and structural clone grouping over the calling
+    /// repository's own workspace registry.
+    WorkspaceClones {
+        /// `exact`, `structural`, or absent for both.
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        min_nodes: u32,
+        #[serde(default)]
+        cross_repo_only: bool,
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
+    /// Cross-repository exported dead-symbol analysis over the calling
+    /// repository's own workspace registry.
+    WorkspaceDead {
+        #[serde(default)]
+        source_repo: Option<String>,
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
     Preview {
         /// Repository-relative path the buffer would be written to.
         file: String,
@@ -855,9 +919,9 @@ pub enum IpcCommand {
     Clones {
         #[serde(default = "default_budget")]
         budget: u32,
-        /// `exact`, `structural`, or absent for both. Rejected rather than
-        /// silently ignored when it is anything else, so a typo cannot come
-        /// back as a full report the caller reads as filtered.
+        /// `exact`, `structural`, `near`, or absent for all. Rejected rather
+        /// than silently ignored when it is anything else, so a typo cannot
+        /// come back as a full report the caller reads as filtered.
         #[serde(default)]
         kind: Option<String>,
         #[serde(default)]
@@ -866,6 +930,14 @@ pub enum IpcCommand {
         /// symbol from it. Absent for every group.
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        include_tests: bool,
+        #[serde(default)]
+        cross_file_only: bool,
+        #[serde(default)]
+        min_similarity: Option<f32>,
+        #[serde(default)]
+        granularity: Option<String>,
     },
     /// Ephemeral credential handoff from Waylode's AccountService over the
     /// local domain socket. Secrets are held strictly in memory inside
@@ -882,6 +954,77 @@ pub enum IpcCommand {
         #[serde(default)]
         pull_on_attach: bool,
     },
+    /// Architectural layers, subsystem boundaries, entry points, and
+    /// cross-subsystem edges from normalized store tables (merged with live
+    /// worktree delta overlays).
+    Architecture {
+        #[serde(default)]
+        subsystem: Option<String>,
+        #[serde(default)]
+        layer: Option<String>,
+        #[serde(default)]
+        depth: Option<u32>,
+        #[serde(default = "default_budget")]
+        budget: u32,
+    },
+    /// Oversized symbols and god files measured from persisted `payload_nodes`.
+    Bloat {
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// Optional override for minimum AST `body_nodes` count (>= 1).
+        #[serde(default)]
+        min_nodes: Option<u32>,
+        /// Optional override for minimum byte span (>= 1).
+        #[serde(default)]
+        min_bytes: Option<usize>,
+        /// Optional repository-relative file or directory prefix.
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Hardened graph intelligence: god nodes, circular imports, and churn hotspots.
+    Intel {
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// `god_nodes`, `circular_imports`, `hotspots`, or absent for all three.
+        #[serde(default)]
+        kind: Option<String>,
+        /// Optional repository-relative file or directory prefix.
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Unified diagnostics facade over dead symbols, filtered clones, and
+    /// `code_graph.json` health panels (`god_nodes`, `circular_imports`,
+    /// `hotspots`, and provenance metadata).
+    Diagnostics {
+        /// Which diagnostic check to run: `dead_symbols`, `clones`, or
+        /// `graph_health`.
+        check: String,
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// Clone-only filter: `exact`, `structural`, or absent for both.
+        #[serde(default)]
+        kind: Option<String>,
+        /// Clone-only filter: ignore groups smaller than this AST node count.
+        #[serde(default)]
+        min_nodes: u32,
+        /// Clone-only filter: repository-relative file or directory.
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Compare two branches or worktree paths for hunk-scoped direct and
+    /// 1-hop caller/callee semantic conflicts against the shared base CSR graph.
+    SemanticConflicts {
+        target_a: String,
+        target_b: String,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default = "default_semantic_conflicts_limit")]
+        limit: usize,
+    },
+}
+
+fn default_semantic_conflicts_limit() -> usize {
+    devmap_query::DEFAULT_SEMANTIC_CONFLICTS_LIMIT
 }
 
 fn default_preview_confidence() -> f32 {
@@ -1003,6 +1146,25 @@ fn request_min_rung(command: &IpcCommand) -> Option<&str> {
     }
 }
 
+/// The `access_modes` filter a command carries, if it accepts one.
+fn request_access_modes(command: &IpcCommand) -> Option<&[String]> {
+    match command {
+        IpcCommand::Deps { access_modes, .. }
+        | IpcCommand::Impact { access_modes, .. }
+        | IpcCommand::Neighbors { access_modes, .. } => access_modes.as_deref(),
+        _ => None,
+    }
+}
+
+/// The requested access modes, parsed after [`validate_request`] has checked them.
+fn parsed_access_modes(
+    access_modes: &Option<Vec<String>>,
+) -> Option<Vec<devmap_query::AccessMode>> {
+    access_modes
+        .as_deref()
+        .and_then(|raw| devmap_query::parse_access_modes(raw).ok())
+}
+
 /// The scope a ranking command carries, checked for shape.
 ///
 /// `Ok(None)` for a command with no scope, or none given. Whether each prefix
@@ -1087,11 +1249,16 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
         }
     }
 
+    if let Some(modes) = request_access_modes(&request.command) {
+        devmap_query::parse_access_modes(modes)?;
+    }
+
     // Refused rather than half-applied, exactly as the CLI refuses
-    // `--layers --min-rung`: the band walk takes a confidence floor and knows
-    // nothing of rungs, so serving both would return edges cut to the floor
-    // beside bands that were not — one answer whose halves describe different
-    // graphs, and nothing in it saying so.
+    // `--layers --min-rung` and `--layers --access-mode`: the band walk takes
+    // a confidence floor and knows nothing of rungs or access modes, so
+    // serving both would return edges cut to the filter beside bands that were
+    // not — one answer whose halves describe different graphs, and nothing in
+    // it saying so.
     if let IpcCommand::Impact {
         layers: true,
         min_rung: Some(_),
@@ -1101,6 +1268,19 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
         return Err(
             "impact cannot take both layers and min_rung: the distance bands are walked \
              without a rung floor, so the two halves of the answer would describe \
+             different graphs"
+                .to_string(),
+        );
+    }
+    if let IpcCommand::Impact {
+        layers: true,
+        access_modes: Some(_),
+        ..
+    } = &request.command
+    {
+        return Err(
+            "impact cannot take both layers and access_modes: the distance bands are walked \
+             without an access-mode filter, so the two halves of the answer would describe \
              different graphs"
                 .to_string(),
         );
@@ -1176,6 +1356,32 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             if symbol.len() > MAX_QUERY_BYTES {
                 return Err(format!("symbol exceeds {MAX_QUERY_BYTES} bytes"));
             }
+            if source_repo
+                .as_ref()
+                .is_some_and(|repo| repo.len() > MAX_QUERY_BYTES)
+            {
+                return Err(format!("source_repo exceeds {MAX_QUERY_BYTES} bytes"));
+            }
+            check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::WorkspaceClones {
+            kind,
+            min_nodes: _,
+            cross_repo_only: _,
+            limit,
+        } => {
+            if let Some(raw) = kind.as_deref() {
+                if devmap_query::parse_clone_kind(raw).is_none() {
+                    return Err(format!(
+                        "unknown clone kind {raw:?}: expected `exact` or `structural`"
+                    ));
+                }
+            }
+            check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::WorkspaceDead { source_repo, limit } => {
             if source_repo
                 .as_ref()
                 .is_some_and(|repo| repo.len() > MAX_QUERY_BYTES)
@@ -1289,7 +1495,11 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", *budget, *depth, Some(*min_confidence))
         }
-        IpcCommand::Dead { budget } => ("", *budget, 1, None),
+        IpcCommand::Dead {
+            budget,
+            min_confidence,
+            ..
+        } => ("", *budget, 1, Some(*min_confidence)),
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
         IpcCommand::Explore {
             query,
@@ -1340,6 +1550,28 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", *budget, 1, None)
         }
+        IpcCommand::ArchCheck {
+            config,
+            min_confidence,
+            ..
+        } => {
+            if let Some(path) = config {
+                if path.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "arch_check config path exceeds {MAX_QUERY_BYTES} bytes: {} bytes",
+                        path.len()
+                    ));
+                }
+            }
+            if let Some(conf) = min_confidence {
+                if !conf.is_finite() || !(0.0..=1.0).contains(conf) {
+                    return Err(format!(
+                        "arch_check min_confidence must be in 0.0..=1.0, got {conf}"
+                    ));
+                }
+            }
+            ("", 1, 1, None)
+        }
         IpcCommand::Affected {
             targets,
             budget,
@@ -1372,16 +1604,35 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             ..
         } => (file.as_str(), *budget, 1, Some(*min_confidence)),
         IpcCommand::Clones {
-            budget, kind, path, ..
+            budget,
+            kind,
+            path,
+            min_similarity,
+            granularity,
+            ..
         } => {
-            // Asks the parser rather than re-listing the names: a third kind
+            // Asks the parser rather than re-listing the names: a new kind
             // added later must not be accepted here and then silently ignored
             // by the filter, which is how a caller ends up reading an
             // unfiltered report as a filtered one.
             if let Some(kind) = kind {
                 if devmap_query::parse_clone_kind(kind).is_none() {
                     return Err(format!(
-                        "clone kind must be 'exact' or 'structural', got '{kind}'"
+                        "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                    ));
+                }
+            }
+            if let Some(gran) = granularity {
+                if devmap_query::parse_clone_granularity(gran).is_none() {
+                    return Err(format!(
+                        "clone granularity must be 'symbols', 'blocks', or 'all', got '{gran}'"
+                    ));
+                }
+            }
+            if let Some(sim) = min_similarity {
+                if !sim.is_finite() || *sim <= 0.0 || *sim > 1.0 {
+                    return Err(format!(
+                        "clone min_similarity must be a finite number in (0.0, 1.0], got '{sim}'"
                     ));
                 }
             }
@@ -1394,6 +1645,147 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 }
             }
             (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            depth,
+            budget,
+        } => {
+            if let Some(sub) = subsystem.as_deref() {
+                if sub.len() > MAX_QUERY_BYTES {
+                    return Err(format!("subsystem filter exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+            }
+            if let Some(l) = layer.as_deref() {
+                if l.len() > MAX_QUERY_BYTES {
+                    return Err(format!("layer filter exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+            }
+            if let Some(d) = depth {
+                if *d as usize > MAX_TRAVERSAL_DEPTH {
+                    return Err(format!("depth exceeds {MAX_TRAVERSAL_DEPTH}"));
+                }
+            }
+            (
+                subsystem.as_deref().or(layer.as_deref()).unwrap_or(""),
+                *budget,
+                1,
+                None,
+            )
+        }
+        IpcCommand::Bloat {
+            budget,
+            min_nodes,
+            min_bytes,
+            path,
+        } => {
+            if *min_nodes == Some(0) {
+                return Err("min_nodes must be at least 1".to_string());
+            }
+            if *min_bytes == Some(0) {
+                return Err("min_bytes must be at least 1".to_string());
+            }
+            if let Some(path) = path.as_deref() {
+                if !std::path::Path::new(path).is_absolute() {
+                    devmap_query::clone_path_scope(path, None)?;
+                }
+            }
+            (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Intel { budget, kind, path } => {
+            if let Some(kind) = kind {
+                if devmap_query::parse_graph_intel_kind(kind).is_none() {
+                    return Err(format!(
+                        "intel kind must be 'god_nodes', 'circular_imports', or 'hotspots', got '{kind}'"
+                    ));
+                }
+            }
+            if let Some(path) = path.as_deref() {
+                if !std::path::Path::new(path).is_absolute() {
+                    devmap_query::clone_path_scope(path, None)?;
+                }
+            }
+            (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Diagnostics {
+            check,
+            budget,
+            kind,
+            min_nodes,
+            path,
+        } => match check.as_str() {
+            "dead_symbols" | "graph_health" => {
+                let mut rejected = Vec::new();
+                if kind.is_some() {
+                    rejected.push("kind");
+                }
+                if *min_nodes > 0 {
+                    rejected.push("min_nodes");
+                }
+                if path.is_some() {
+                    rejected.push("path");
+                }
+                if !rejected.is_empty() {
+                    return Err(format!(
+                        "clone-only parameter{} ({}) cannot be used when check is '{check}'",
+                        if rejected.len() == 1 { "" } else { "s" },
+                        rejected.join(", ")
+                    ));
+                }
+                ("", *budget, 1, None)
+            }
+            "clones" => {
+                if let Some(kind) = kind {
+                    if devmap_query::parse_clone_kind(kind).is_none() {
+                        return Err(format!(
+                            "clone kind must be 'exact' or 'structural', got '{kind}'"
+                        ));
+                    }
+                }
+                if let Some(path) = path.as_deref() {
+                    if !std::path::Path::new(path).is_absolute() {
+                        devmap_query::clone_path_scope(path, None)?;
+                    }
+                }
+                (path.as_deref().unwrap_or(""), *budget, 1, None)
+            }
+            other => {
+                return Err(format!(
+                        "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+                    ));
+            }
+        },
+        IpcCommand::SemanticConflicts {
+            target_a,
+            target_b,
+            base_ref,
+            limit,
+        } => {
+            if target_a.trim().is_empty() || target_b.trim().is_empty() {
+                return Err(
+                    "semantic_conflicts requires non-empty target_a and target_b".to_string(),
+                );
+            }
+            if target_a.len() > MAX_QUERY_BYTES || target_b.len() > MAX_QUERY_BYTES {
+                return Err(format!(
+                    "semantic_conflicts target exceeds {MAX_QUERY_BYTES} bytes"
+                ));
+            }
+            if let Some(base) = base_ref {
+                if base.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "semantic_conflicts base_ref exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+            }
+            if *limit == 0 {
+                return Err("semantic_conflicts limit must be at least 1".to_string());
+            }
+            if *limit > 1024 {
+                return Err("semantic_conflicts limit exceeds 1024".to_string());
+            }
+            ("", default_budget(), 1, None)
         }
     };
     if text.len() > MAX_QUERY_BYTES {
@@ -1804,10 +2196,9 @@ pub(crate) fn dispatch(
 }
 
 /// [`dispatch`] over a stacked worktree: `stacked` carries the lane's delta, and
-/// the engine answers from the base merged with it. `store` must be the stacked
-/// store's own base (`StackedStore::base_store`); the commands that read the
-/// store directly (`status`, `blast`, `suspects`, the graph and route views)
-/// still answer from that base alone.
+/// the engine, git-joined commands (`blast`, `suspects`), and route views
+/// (`routes`, `api_impact`) answer from the base merged with it. `store` must
+/// be the stacked store's own base (`StackedStore::base_store`).
 pub(crate) fn dispatch_with_stacked(
     store: &Store,
     stacked: Option<&devmap_query::stacked::StackedStore>,
@@ -1922,6 +2313,20 @@ pub(crate) fn dispatch_with_stacked(
                 // Same persisted object `devmap build` prints. `null` when
                 // absent — unexplained is not zero. Shared owner with the CLI.
                 "resolution_rate": store.latest_resolution_rate()?,
+                // Currency of on-disk architectural artifacts (`repo_map.json`,
+                // `code_graph.json`) relative to `generation_id`, read from the
+                // `<db>.artifacts.json` sidecar. Shared owner with CLI `status`.
+                "artifacts": devmap_query::ArtifactCurrency::of(
+                    store
+                        .path()
+                        .and_then(|db| {
+                            devmap_query::ArtifactStamp::read(&devmap_query::artifact_stamp_path(
+                                db,
+                            ))
+                        })
+                        .as_ref(),
+                    status.latest_generation,
+                ),
             }))
         }
         IpcCommand::Search {
@@ -2007,6 +2412,7 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             min_confidence,
             min_rung,
+            access_modes,
             // The two floors are applied at different places, and both are
             // applied. `min_confidence` goes to the store, which drops rows
             // below it before the engine sees them; the rung is applied in the
@@ -2014,26 +2420,32 @@ pub(crate) fn dispatch_with_stacked(
             // can report what it removed. A caller sending both means the
             // intersection, and gets it — but only the rung's cut is
             // *countable*, which is why the named parameter exists.
-        } => Ok(serde_json::to_value(engine.dependencies_at_rung(
-            Request {
-                query: target,
-                min_confidence,
-                token_budget: budget,
-                max_depth: 1,
-            },
-            parsed_min_rung(&min_rung),
-        )?)?),
+        } => {
+            let modes = parsed_access_modes(&access_modes);
+            Ok(serde_json::to_value(engine.dependencies_at_rung(
+                Request {
+                    query: target,
+                    min_confidence,
+                    token_budget: budget,
+                    max_depth: 1,
+                },
+                parsed_min_rung(&min_rung),
+                modes.as_deref(),
+            )?)?)
+        }
         IpcCommand::Impact {
             target,
             budget,
             depth,
             min_confidence,
             min_rung,
+            access_modes,
             layers: true,
         } => {
-            // `min_rung` alongside `layers` was refused in `validate_request`,
-            // so it is `None` here by construction rather than by being dropped.
+            // `min_rung` and `access_modes` alongside `layers` were refused in
+            // `validate_request`, so both are `None` here by construction.
             debug_assert!(min_rung.is_none());
+            debug_assert!(access_modes.is_none());
             Ok(serde_json::to_value(engine.impact_layered(Request {
                 query: target,
                 token_budget: budget,
@@ -2047,16 +2459,21 @@ pub(crate) fn dispatch_with_stacked(
             depth,
             min_confidence,
             min_rung,
+            access_modes,
             layers: false,
-        } => Ok(serde_json::to_value(engine.impact_at_rung(
-            Request {
-                query: target,
-                token_budget: budget,
-                min_confidence,
-                max_depth: depth,
-            },
-            parsed_min_rung(&min_rung),
-        )?)?),
+        } => {
+            let modes = parsed_access_modes(&access_modes);
+            Ok(serde_json::to_value(engine.impact_at_rung(
+                Request {
+                    query: target,
+                    token_budget: budget,
+                    min_confidence,
+                    max_depth: depth,
+                },
+                parsed_min_rung(&min_rung),
+                modes.as_deref(),
+            )?)?)
+        }
         IpcCommand::Trace {
             from,
             to,
@@ -2096,16 +2513,35 @@ pub(crate) fn dispatch_with_stacked(
             depth,
             min_confidence,
             min_rung,
-        } => Ok(json!({
-            "neighbors": engine.neighbors_at_rung(
-                &targets,
+            access_modes,
+        } => {
+            let modes = parsed_access_modes(&access_modes);
+            Ok(json!({
+                "neighbors": engine.neighbors_at_rung(
+                    &targets,
+                    budget,
+                    min_confidence,
+                    depth,
+                    parsed_min_rung(&min_rung),
+                    modes.as_deref(),
+                )?,
+            }))
+        }
+        IpcCommand::Dead {
+            budget,
+            paths,
+            languages,
+            kinds,
+            min_confidence,
+        } => {
+            let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
+                .map_err(anyhow::Error::msg)?;
+            Ok(serde_json::to_value(engine.dead_symbols_filtered(
                 budget,
+                filter.as_ref(),
                 min_confidence,
-                depth,
-                parsed_min_rung(&min_rung),
-            )?,
-        })),
-        IpcCommand::Dead { budget } => Ok(serde_json::to_value(engine.dead_symbols(budget)?)?),
+            )?)?)
+        }
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
         }
@@ -2150,6 +2586,17 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             default_excludes,
         )?)?),
+        IpcCommand::ArchCheck {
+            config,
+            min_confidence,
+            since,
+        } => Ok(serde_json::to_value(engine.arch_check(
+            &devmap_query::ArchCheckOptions {
+                config_path: config,
+                min_confidence,
+                since_generation: since,
+            },
+        )?)?),
         IpcCommand::Affected {
             targets,
             budget,
@@ -2169,7 +2616,7 @@ pub(crate) fn dispatch_with_stacked(
         } => {
             // Before the store, for the same reason as `Blast` above.
             check_since(&since).map_err(|error| anyhow::anyhow!(error))?;
-            let graph = git_joined_graph(store)?;
+            let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
             Ok(serde_json::to_value(
@@ -2191,7 +2638,7 @@ pub(crate) fn dispatch_with_stacked(
             // cannot.
             let selector = blast_selector(since.as_deref(), at.as_deref())
                 .map_err(|error| anyhow::anyhow!(error))?;
-            let graph = git_joined_graph(store)?;
+            let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
             let report = match selector {
@@ -2222,13 +2669,27 @@ pub(crate) fn dispatch_with_stacked(
             Ok(serde_json::to_value(report)?)
         }
         IpcCommand::Routes { filter, budget } => {
-            let root = route_scan_root(store)?;
-            let mut mapped = devmap_query::api_routes::route_map_from_store(
-                &root,
-                store,
-                &route_scan_budget(cancel),
-                filter.as_deref(),
-            )?;
+            let root = route_scan_root(store, stacked)?;
+            let mut mapped = match stacked {
+                Some(stacked) => {
+                    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
+                    let mut mapped = devmap_query::api_routes::route_map(
+                        &root,
+                        &graph,
+                        &route_scan_budget(cancel),
+                    );
+                    if let Some(filter) = filter.as_deref() {
+                        devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
+                    }
+                    mapped
+                }
+                None => devmap_query::api_routes::route_map_from_store(
+                    &root,
+                    store,
+                    &route_scan_budget(cancel),
+                    filter.as_deref(),
+                )?,
+            };
             // A scan the caller abandoned says so in `scan.cancelled`, but the
             // dispatcher's contract is the engine arms': a cancelled request
             // answers with `QueryCancelled`, never a value that could be read
@@ -2239,19 +2700,32 @@ pub(crate) fn dispatch_with_stacked(
             Ok(mapped)
         }
         IpcCommand::ApiImpact { route } => {
-            let root = route_scan_root(store)?;
-            let impact = devmap_query::api_routes::api_impact_from_store(
-                &root,
-                store,
-                &route_scan_budget(cancel),
-                &route,
-            )?;
+            let root = route_scan_root(store, stacked)?;
+            let impact = match stacked {
+                Some(stacked) => {
+                    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
+                    devmap_query::api_routes::api_impact(
+                        &root,
+                        &graph,
+                        &route_scan_budget(cancel),
+                        &route,
+                    )
+                }
+                None => devmap_query::api_routes::api_impact_from_store(
+                    &root,
+                    store,
+                    &route_scan_budget(cancel),
+                    &route,
+                )?,
+            };
             cancel.check()?;
             Ok(impact)
         }
         IpcCommand::WorkspaceSearch { .. }
         | IpcCommand::WorkspaceLinks { .. }
-        | IpcCommand::FederateImpact { .. } => {
+        | IpcCommand::FederateImpact { .. }
+        | IpcCommand::WorkspaceClones { .. }
+        | IpcCommand::WorkspaceDead { .. } => {
             // Refused here rather than answered from the root this store
             // recorded: a store can be copied between checkouts, and the
             // registry these read decides which other repositories are opened.
@@ -2293,23 +2767,283 @@ pub(crate) fn dispatch_with_stacked(
             kind,
             min_nodes,
             path,
+            include_tests,
+            cross_file_only,
+            min_similarity,
+            granularity,
         } => {
-            // `validate` has already rejected any kind string that is neither
-            // of the two, so `None` here means "no filter requested".
             let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-            Ok(serde_json::to_value(engine.clones(
-                budget,
-                wanted,
+            let gran = granularity
+                .as_deref()
+                .and_then(devmap_query::parse_clone_granularity)
+                .unwrap_or(devmap_analyze::CloneGranularity::Symbols);
+            let options = devmap_query::CloneQueryOptions {
+                kind: wanted,
                 min_nodes,
-                path.as_deref(),
-            )?)?)
+                under: path.as_deref(),
+                include_tests,
+                cross_file_only,
+                min_similarity: min_similarity
+                    .unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
+                granularity: gran,
+            };
+            Ok(serde_json::to_value(
+                engine.clones_with_options(budget, &options)?,
+            )?)
         }
         IpcCommand::CacheSyncConfig { .. } => {
             anyhow::bail!(
                 "cache_sync_config is handled by the daemon transport, not store dispatch"
             )
         }
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            depth,
+            budget,
+        } => {
+            let query = devmap_query::ArchitectureQuery {
+                subsystem,
+                layer,
+                depth,
+                budget,
+            };
+            Ok(serde_json::to_value(engine.architecture(&query)?)?)
+        }
+        IpcCommand::Bloat {
+            budget,
+            min_nodes,
+            min_bytes,
+            path,
+        } => Ok(serde_json::to_value(engine.bloat(
+            budget,
+            min_nodes,
+            min_bytes,
+            path.as_deref(),
+        )?)?),
+        IpcCommand::Intel { budget, kind, path } => {
+            let wanted = kind
+                .as_deref()
+                .and_then(devmap_query::parse_graph_intel_kind);
+            Ok(serde_json::to_value(engine.graph_intel(
+                budget,
+                wanted,
+                path.as_deref(),
+            )?)?)
+        }
+        IpcCommand::Diagnostics {
+            check,
+            budget,
+            kind,
+            min_nodes,
+            path,
+        } => match check.as_str() {
+            "dead_symbols" => {
+                let mut payload = serde_json::to_value(engine.dead_symbols(budget)?)?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("check".to_string(), json!("dead_symbols"));
+                }
+                Ok(payload)
+            }
+            "clones" => {
+                let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let mut payload = serde_json::to_value(engine.clones(
+                    budget,
+                    wanted,
+                    min_nodes,
+                    path.as_deref(),
+                )?)?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("check".to_string(), json!("clones"));
+                }
+                Ok(payload)
+            }
+            "graph_health" => load_graph_health_from_store(store),
+            other => anyhow::bail!(
+                "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+            ),
+        },
+        IpcCommand::SemanticConflicts {
+            target_a,
+            target_b,
+            base_ref,
+            limit,
+        } => {
+            let root = route_scan_root(store, None)?;
+            let report = devmap_query::query_semantic_conflicts(
+                &root,
+                store,
+                &target_a,
+                &target_b,
+                base_ref.as_deref(),
+                limit,
+            )?;
+            cancel.check()?;
+            Ok(serde_json::to_value(report)?)
+        }
     }
+}
+
+fn unavailable_graph_health(reason: impl Into<String>, path: Option<String>) -> Value {
+    let reason_str = reason.into();
+    json!({
+        "check": "graph_health",
+        "available": false,
+        "reason": reason_str,
+        "path": path,
+        "generation_id": null,
+        "analysis_status": null,
+        "god_nodes": [],
+        "god_nodes_computed": false,
+        "god_nodes_shown": 0,
+        "god_nodes_total": 0,
+        "god_nodes_truncated": false,
+        "circular_imports": [],
+        "circular_imports_computed": false,
+        "circular_imports_shown": 0,
+        "circular_imports_total": 0,
+        "circular_imports_truncated": false,
+        "hotspots": [],
+        "hotspots_computed": false,
+        "hotspots_unavailable_reason": reason_str,
+        "hotspots_shown": 0,
+        "hotspots_total": 0,
+        "hotspots_truncated": false,
+        "hotspots_churn_truncated": false,
+        "unavailable": [],
+    })
+}
+
+fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
+    let Some(repo_root) = store.latest_repo_root()? else {
+        return Ok(unavailable_graph_health(
+            "no indexed repository root recorded in store; run `devmap build --manifest` first",
+            None,
+        ));
+    };
+    let path = devmap_query::paths::code_graph_path(&repo_root);
+    let path_str = path.to_string_lossy().into_owned();
+    if !path.is_file() {
+        return Ok(unavailable_graph_health(
+            format!("no code_graph.json at {path_str}; run `devmap build --manifest` first"),
+            Some(path_str),
+        ));
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return Ok(unavailable_graph_health(
+                format!("failed to read code_graph.json at {path_str}: {err}"),
+                Some(path_str),
+            ));
+        }
+    };
+    let doc: Value = match serde_json::from_str(&raw) {
+        Ok(doc) => doc,
+        Err(err) => {
+            return Ok(unavailable_graph_health(
+                format!("failed to parse code_graph.json at {path_str}: {err}"),
+                Some(path_str),
+            ));
+        }
+    };
+    let Some(meta) = doc.get("meta").and_then(Value::as_object) else {
+        return Ok(unavailable_graph_health(
+            format!("code_graph.json at {path_str} is missing a `meta` object"),
+            Some(path_str),
+        ));
+    };
+    let rust_meta = meta.get("devmap_rust").and_then(Value::as_object);
+
+    let god_nodes = meta
+        .get("god_nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let circular_imports = meta
+        .get("circular_imports")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let hotspots = meta
+        .get("hotspots")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let bool_field = |key: &str| -> bool {
+        rust_meta
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let usize_field = |key: &str, fallback: usize| -> usize {
+        rust_meta
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(fallback)
+    };
+    let str_field = |key: &str| -> String {
+        rust_meta
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let god_nodes_shown = usize_field("god_nodes_shown", god_nodes.len());
+    let god_nodes_total = usize_field("god_nodes_total", god_nodes_shown);
+    let circular_imports_shown = usize_field("circular_imports_shown", circular_imports.len());
+    let circular_imports_total = usize_field("circular_imports_total", circular_imports_shown);
+    let hotspots_shown = usize_field("hotspots_shown", hotspots.len());
+    let hotspots_total = usize_field("hotspots_total", hotspots_shown);
+    let hotspots_computed = bool_field("hotspots_computed");
+    let mut hotspots_unavailable_reason = str_field("hotspots_unavailable_reason");
+    if !hotspots_computed && hotspots_unavailable_reason.is_empty() {
+        hotspots_unavailable_reason =
+            "hotspots were not computed in this code_graph.json".to_string();
+    }
+
+    let generation_id = rust_meta
+        .and_then(|m| m.get("generation_id"))
+        .and_then(Value::as_i64);
+    let analysis_status = rust_meta
+        .and_then(|m| m.get("analysis_status"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let unavailable = rust_meta
+        .and_then(|m| m.get("unavailable"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    Ok(json!({
+        "check": "graph_health",
+        "available": true,
+        "reason": null,
+        "path": path_str,
+        "generation_id": generation_id,
+        "analysis_status": analysis_status,
+        "god_nodes": god_nodes,
+        "god_nodes_computed": bool_field("god_nodes_computed"),
+        "god_nodes_shown": god_nodes_shown,
+        "god_nodes_total": god_nodes_total,
+        "god_nodes_truncated": bool_field("god_nodes_truncated"),
+        "circular_imports": circular_imports,
+        "circular_imports_computed": bool_field("circular_imports_computed"),
+        "circular_imports_shown": circular_imports_shown,
+        "circular_imports_total": circular_imports_total,
+        "circular_imports_truncated": bool_field("circular_imports_truncated"),
+        "hotspots": hotspots,
+        "hotspots_computed": hotspots_computed,
+        "hotspots_unavailable_reason": hotspots_unavailable_reason,
+        "hotspots_shown": hotspots_shown,
+        "hotspots_total": hotspots_total,
+        "hotspots_truncated": bool_field("hotspots_truncated"),
+        "hotspots_churn_truncated": bool_field("hotspots_churn_truncated"),
+        "unavailable": unavailable,
+    }))
 }
 
 async fn write_envelope<S>(stream: &mut S, envelope: &Envelope) -> anyhow::Result<()>
@@ -3545,6 +4279,7 @@ mod tests {
                 budget: 10,
                 min_confidence,
                 min_rung: None,
+                access_modes: None,
             },
         };
 
@@ -3969,6 +4704,7 @@ mod tests {
                 depth: 1,
                 min_confidence: 0.0,
                 min_rung: None,
+                access_modes: None,
             },
         };
         let value = dispatch(
@@ -4032,6 +4768,7 @@ mod tests {
                 depth: 1,
                 min_confidence: 0.0,
                 min_rung: None,
+                access_modes: None,
             },
         };
         let limit = devmap_query::MAX_NEIGHBOR_TARGETS;
@@ -4190,6 +4927,7 @@ mod tests {
                 depth,
                 min_confidence: 0.0,
                 min_rung: None,
+                access_modes: None,
                 layers: false,
             },
         };
@@ -4233,6 +4971,7 @@ mod tests {
                 depth: 2,
                 min_confidence: 0.0,
                 min_rung: min_rung.map(str::to_string),
+                access_modes: None,
                 layers,
             },
         };
@@ -6217,6 +6956,49 @@ mod workspace_socket_tests {
                 refused.to_string().contains("answered only over MCP"),
                 "{request}: {refused}"
             );
+        }
+    }
+
+    #[test]
+    fn access_modes_validation_and_impact_layers_refusal() {
+        // layers: true + access_modes is refused.
+        let layered_impact: IpcRequest = serde_json::from_value(json!({
+            "version": 1,
+            "cmd": "impact",
+            "target": "hub",
+            "layers": true,
+            "access_modes": ["write"]
+        }))
+        .expect("deserialize impact");
+        let err = validate_request(&layered_impact)
+            .expect_err("impact with both layers and access_modes must be refused");
+        assert!(
+            err.contains("layers") && err.contains("access_modes"),
+            "{err}"
+        );
+
+        // Invalid access_mode values and empty lists are refused across deps, impact, neighbors.
+        for bad in [
+            json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": []}),
+            json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": ["bogus"]}),
+            json!({"version": 1, "cmd": "impact", "target": "hub", "access_modes": ["mutate"]}),
+            json!({"version": 1, "cmd": "neighbors", "targets": ["hub"], "access_modes": ["nope"]}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(bad.clone()).expect("deserialize");
+            assert!(
+                validate_request(&req).is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Valid access_modes pass validation on deps, impact (layers: false), and neighbors.
+        for good in [
+            json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": ["read", "write"]}),
+            json!({"version": 1, "cmd": "impact", "target": "hub", "access_modes": ["write", "read_write"]}),
+            json!({"version": 1, "cmd": "neighbors", "targets": ["hub"], "access_modes": ["unrecorded"]}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(good.clone()).expect("deserialize");
+            validate_request(&req).unwrap_or_else(|e| panic!("unexpected refusal for {good}: {e}"));
         }
     }
 }
