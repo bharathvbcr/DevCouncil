@@ -199,8 +199,24 @@ pub struct FederatedImpactReport {
     /// `repos_degraded` was examined and is stale.
     #[serde(default)]
     pub repos_unexamined: Vec<String>,
+    /// Fail-closed completeness: true only when every declared repository was
+    /// examined, no store was stale, results were not truncated, and `honesty`
+    /// contains zero warnings.
+    #[serde(default)]
+    pub complete: bool,
+    /// True when every declared repository was examined (`repos_unexamined` is
+    /// empty), regardless of staleness, truncation, or resolution caveats.
+    #[serde(default)]
+    pub all_repos_examined: bool,
     pub walk_incomplete: bool,
     pub walk_incomplete_reasons: Vec<String>,
+    /// Typed honesty caveats backing `walk_incomplete` and
+    /// `walk_incomplete_reasons`. Empty and omitted from JSON on clean walks.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::honesty::HonestySummary::is_empty"
+    )]
+    pub honesty: crate::honesty::HonestySummary,
     pub truncated: bool,
     pub total: usize,
     pub shown: usize,
@@ -2688,63 +2704,118 @@ pub fn federate_impact_in(
     }
     let shown = all_hits.len();
 
-    let mut walk_incomplete_reasons = Vec::new();
+    let mut honesty = crate::honesty::HonestySummary::default();
     if repos_queried == 0 {
-        walk_incomplete_reasons.push("zero workspace repositories were queried".to_string());
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::UnexaminedRepo,
+            None,
+            "zero workspace repositories were queried",
+        );
     }
-    if !repos_degraded.is_empty() {
-        walk_incomplete_reasons.push(format!(
-            "{} declared repository store(s) were degraded, stale, or unreadable",
-            repos_degraded.len()
-        ));
+    if !repos_unexamined.is_empty() {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::UnexaminedRepo,
+            Some(repos_unexamined.len()),
+            format!(
+                "{} declared repository store(s) were not examined (refused, unreadable, or stopped by bound)",
+                repos_unexamined.len()
+            ),
+        );
+    }
+    let stale_examined_repos = repos_degraded
+        .iter()
+        .filter(|row| !repos_unexamined.contains(&row.repo))
+        .count();
+    if stale_examined_repos > 0 {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::StaleStore,
+            Some(stale_examined_repos),
+            format!("{stale_examined_repos} examined repository store(s) were stale or degraded"),
+        );
     }
     // A manifest that could not be read takes the modules it declares with it,
     // and every import of them reads as a namesake.
     for gap in &providers.gaps {
-        walk_incomplete_reasons.push(format!(
-            "{}: {} (imports it would prove are reported as namesakes)",
-            gap.repo, gap.reason
-        ));
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::ManifestGap,
+            None,
+            format!(
+                "{}: {} (imports it would prove are reported as namesakes)",
+                gap.repo, gap.reason
+            ),
+        );
     }
     if defining_repos.is_empty() {
-        walk_incomplete_reasons.push(
-            "no exported definition of target symbol was found in any queried workspace repository (hits are namesake candidates only)"
-                .to_string(),
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            None,
+            "no exported definition of target symbol was found in any queried workspace repository (hits are namesake candidates only)",
         );
     }
     if skipped_dynamic_imports > 0 {
-        walk_incomplete_reasons.push(format!(
-            "skipped {skipped_dynamic_imports} dynamic path-loaded import(s) that cannot be resolved statically across repositories"
-        ));
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CrossRepoSkipped,
+            Some(skipped_dynamic_imports),
+            format!(
+                "skipped {skipped_dynamic_imports} dynamic path-loaded import(s) that cannot be resolved statically across repositories"
+            ),
+        );
     }
     if skipped_reexports > 0 {
-        walk_incomplete_reasons.push(format!(
-            "encountered {skipped_reexports} unresolved re-export(s) whose target module could not be resolved across workspace repositories"
-        ));
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CrossRepoSkipped,
+            Some(skipped_reexports),
+            format!(
+                "encountered {skipped_reexports} unresolved re-export(s) whose target module could not be resolved across workspace repositories"
+            ),
+        );
     }
     if closure.cycles_detected > 0 {
-        walk_incomplete_reasons.push(format!(
-            "stopped {} cyclic transitive re-export chain(s) during cross-repo closure",
-            closure.cycles_detected
-        ));
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CrossRepoSkipped,
+            Some(closure.cycles_detected),
+            format!(
+                "stopped {} cyclic transitive re-export chain(s) during cross-repo closure",
+                closure.cycles_detected
+            ),
+        );
     }
     if closure.depth_capped > 0 {
-        walk_incomplete_reasons.push(format!(
-            "capped {} transitive re-export chain(s) at maximum depth ({MAX_REEXPORT_HOPS} hops)",
-            closure.depth_capped
-        ));
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CrossRepoSkipped,
+            Some(closure.depth_capped),
+            format!(
+                "capped {} transitive re-export chain(s) at maximum depth ({MAX_REEXPORT_HOPS} hops)",
+                closure.depth_capped
+            ),
+        );
     }
     if suppressed_multi_definer_files > 0 {
-        walk_incomplete_reasons.push(format!(
-            "suppressed namesake references in {suppressed_multi_definer_files} file(s) inside co-defining repositories lacking an explicit cross-repo import"
-        ));
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CrossRepoSkipped,
+            Some(suppressed_multi_definer_files),
+            format!(
+                "suppressed namesake references in {suppressed_multi_definer_files} file(s) inside co-defining repositories lacking an explicit cross-repo import"
+            ),
+        );
     }
     if truncated {
-        walk_incomplete_reasons.push(format!(
-            "result set truncated to {shown} of {total} hits (limit={capped_limit})"
-        ));
+        honesty.push(crate::honesty::HonestyCaveat::WalkCap {
+            category: crate::honesty::HonestyCategory::NodeLimit,
+            count: Some(capped_limit),
+            message: format!(
+                "result set truncated to {shown} of {total} hits (limit={capped_limit})"
+            ),
+        });
     }
+    let walk_incomplete_reasons: Vec<String> = honesty
+        .caveats
+        .iter()
+        .map(|caveat| caveat.message().to_string())
+        .collect();
     let walk_incomplete = !walk_incomplete_reasons.is_empty();
+    let all_repos_examined = repos_unexamined.is_empty();
+    let complete = !honesty.has_warnings() && all_repos_examined && !truncated;
 
     Ok(FederatedImpactReport {
         target: target.to_string(),
@@ -2754,8 +2825,11 @@ pub fn federate_impact_in(
         repos_queried,
         repos_degraded,
         repos_unexamined,
+        complete,
+        all_repos_examined,
         walk_incomplete,
         walk_incomplete_reasons,
+        honesty,
         truncated,
         total,
         shown,
