@@ -508,23 +508,23 @@ mod tests {
         assert_eq!(arch.edges[0].target_subsystem, "store");
         assert!(arch.edges[0].edge_count >= 1);
 
-        // 2. Simulate a v30 store (drop v31 tables + stamp user_version = 30),
-        //    then reopen to migrate v30 -> v31 and verify schema & writes.
-        let v30_path = dir.join("migrated.sqlite");
+        // 2. Simulate a v34 store (drop v35 tables + stamp user_version = 34),
+        //    then reopen to migrate v34 -> v35 and verify schema & writes.
+        let v34_path = dir.join("migrated.sqlite");
         {
-            let seed = Store::open(&v30_path).expect("seed");
+            let seed = Store::open(&v34_path).expect("seed");
             drop(seed);
-            let conn = rusqlite::Connection::open(&v30_path).unwrap();
+            let conn = rusqlite::Connection::open(&v34_path).unwrap();
             conn.execute_batch(
                 "DROP TABLE generation_layers;
                  DROP TABLE generation_subsystems;
                  DROP TABLE generation_file_subsystems;
                  DROP TABLE generation_subsystem_edges;
-                 PRAGMA user_version = 30;",
+                 PRAGMA user_version = 34;",
             )
             .unwrap();
         }
-        let migrated = Store::open(&v30_path).expect("migrate v30 to v31");
+        let migrated = Store::open(&v34_path).expect("migrate v34 to v35");
         migrated
             .save_generation(&extractions, &resolution, &analysis)
             .expect("save after migration");
