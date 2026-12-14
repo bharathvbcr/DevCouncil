@@ -39,9 +39,94 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cancel::Cancel;
+use crate::model::{IndexState, RecoveryAction, RecoveryHint, SourceFreshness};
+
+/// Typed HTTP route map report stamped by [`crate::StoreQueryEngine::exit`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteMapReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
+    pub source_freshness: SourceFreshness,
+    pub routes: Vec<Value>,
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_used: Option<u64>,
+    pub scan: Value,
+    pub capabilities: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
+}
+
+impl RouteMapReport {
+    /// Trim `routes` to `token_budget` tokens, populating `shown`, `hidden`,
+    /// `total`, `truncated`, and `tokens_used` identically to [`budget_routes`].
+    pub fn apply_token_budget(&mut self, token_budget: u32) {
+        let total = self.routes.len();
+        let mut spent = 0u64;
+        let mut kept = Vec::new();
+        for route in std::mem::take(&mut self.routes) {
+            let cost = (route.to_string().len() as u64).div_ceil(u64::from(crate::BYTES_PER_TOKEN));
+            if spent + cost > u64::from(token_budget) {
+                break;
+            }
+            spent += cost;
+            kept.push(route);
+        }
+        self.shown = Some(kept.len());
+        self.hidden = Some(total - kept.len());
+        self.total = Some(total);
+        self.truncated = Some(kept.len() < total);
+        self.tokens_used = Some(spent);
+        self.routes = kept;
+    }
+}
+
+/// Typed HTTP API impact report stamped by [`crate::StoreQueryEngine::exit`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiImpactReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
+    pub source_freshness: SourceFreshness,
+    pub route: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verb: Option<String>,
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_routes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handlers: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_keys: Option<Value>,
+    pub consumers: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub middleware: Option<Value>,
+    pub shape_mismatches: Vec<Value>,
+    pub risk: String,
+    pub risk_reason: String,
+    pub scan: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
+}
 
 /// How much of the tree the client scan may read.
 ///
@@ -1387,6 +1472,10 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
 }
 
 fn api_impact_over(mapped: &Value, target: &str) -> Value {
+    api_impact_over_with_corpus(mapped, target, false)
+}
+
+fn api_impact_over_with_corpus(mapped: &Value, target: &str, corpus_incomplete: bool) -> Value {
     let matched: Vec<&Value> = mapped["routes"]
         .as_array()
         .into_iter()
@@ -1427,7 +1516,12 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
             "handler source was unavailable or exceeded the analysis budget; absence here is not evidence of no caller or no response keys".to_string(),
         )
     } else {
-        risk_band(consumers.len(), mismatches.len(), scan_complete)
+        risk_band(
+            consumers.len(),
+            mismatches.len(),
+            scan_complete,
+            corpus_incomplete,
+        )
     };
 
     json!({
@@ -1912,29 +2006,131 @@ pub fn api_impact_from_store(
     Ok(api_impact_over(&mapped, target))
 }
 
+/// Direct store-backed route map returning a typed [`RouteMapReport`] ready to
+/// be stamped by [`crate::StoreQueryEngine::exit`].
+pub fn route_map_report_from_store(
+    root: &Path,
+    store: &devmap_store::Store,
+    budget: &ScanBudget,
+    filter: Option<&str>,
+) -> anyhow::Result<RouteMapReport> {
+    let mapped = route_map_from_store(root, store, budget, filter)?;
+    let routes = mapped["routes"].as_array().cloned().unwrap_or_default();
+    let count = mapped["count"].as_u64().unwrap_or(0) as usize;
+    let shown = mapped
+        .get("shown")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    Ok(RouteMapReport {
+        index_state: IndexState::Ready,
+        recovery_action: None,
+        source_freshness: SourceFreshness::unverified("not checked"),
+        routes,
+        count,
+        shown,
+        hidden: None,
+        total: None,
+        truncated: None,
+        tokens_used: None,
+        scan: mapped["scan"].clone(),
+        capabilities: mapped["capabilities"].clone(),
+        walk_incomplete: None,
+    })
+}
+
+/// Direct store-backed API impact returning a typed [`ApiImpactReport`] ready
+/// to be stamped by [`crate::StoreQueryEngine::exit`].
+pub fn api_impact_report_from_store(
+    root: &Path,
+    store: &devmap_store::Store,
+    budget: &ScanBudget,
+    target: &str,
+    corpus_incomplete: bool,
+) -> anyhow::Result<ApiImpactReport> {
+    let mapped = route_map_from_store(root, store, budget, Some(target))?;
+    let none_matched = mapped["routes"].as_array().is_none_or(Vec::is_empty);
+    let value = if none_matched {
+        let (all_rows, _, _) = routes_from_store(root, store, &budget.cancel)?;
+        api_impact_miss(
+            target,
+            &route_rows_for_hints(&all_rows),
+            mapped["scan"].clone(),
+        )
+    } else {
+        api_impact_over_with_corpus(&mapped, target, corpus_incomplete)
+    };
+    let found = value["found"].as_bool().unwrap_or(false);
+    let recovery = value
+        .get("recovery")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<RecoveryHint>(v).ok());
+    Ok(ApiImpactReport {
+        index_state: IndexState::Ready,
+        recovery_action: None,
+        source_freshness: SourceFreshness::unverified("not checked"),
+        route: value["route"].as_str().unwrap_or(target).to_string(),
+        route_id: value
+            .get("route_id")
+            .and_then(Value::as_str)
+            .map(String::from),
+        verb: value.get("verb").and_then(Value::as_str).map(String::from),
+        found,
+        matched_routes: value
+            .get("matched_routes")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize),
+        handlers: value.get("handlers").cloned(),
+        handler_keys: value.get("handler_keys").cloned(),
+        consumers: value["consumers"].as_array().cloned().unwrap_or_default(),
+        middleware: value.get("middleware").cloned(),
+        shape_mismatches: value["shape_mismatches"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default(),
+        risk: value["risk"].as_str().unwrap_or("unknown").to_string(),
+        risk_reason: value["risk_reason"].as_str().unwrap_or("").to_string(),
+        scan: value["scan"].clone(),
+        walk_incomplete: None,
+        recovery,
+    })
+}
+
 /// Risk, and why.
 ///
 /// The Python returns `"none"` for a route with no consumers. That reads as
 /// "safe to change", and it is the one conclusion an unbounded, regex-based,
-/// possibly-truncated client scan cannot support. With an incomplete scan the
-/// band is `unknown`; with a complete one, zero consumers is `none_observed`.
-fn risk_band(consumers: usize, mismatches: usize, scan_complete: bool) -> (&'static str, String) {
+/// possibly-truncated client scan cannot support. With an incomplete scan or
+/// incomplete corpus analysis the band is `unknown`; with a complete one, zero
+/// consumers is `none_observed`.
+fn risk_band(
+    consumers: usize,
+    mismatches: usize,
+    scan_complete: bool,
+    corpus_incomplete: bool,
+) -> (&'static str, String) {
     if consumers == 0 {
-        return if scan_complete {
-            (
-                "none_observed",
-                "no client call site matched this route in a complete scan; \
-the scan is pattern-based, so this is not proof of no caller"
-                    .to_string(),
-            )
-        } else {
-            (
+        if !scan_complete {
+            return (
                 "unknown",
                 "no call site matched, but the scan did not finish — absence here \
 is not evidence"
                     .to_string(),
-            )
-        };
+            );
+        }
+        if corpus_incomplete {
+            return (
+                "unknown",
+                "no call site matched, but corpus analysis was incomplete — absence here \
+is not evidence"
+                    .to_string(),
+            );
+        }
+        return (
+            "none_observed",
+            "no client call site matched this route in a complete scan; \
+the scan is pattern-based, so this is not proof of no caller"
+                .to_string(),
+        );
     }
     let band = match (mismatches > 0, consumers >= 2) {
         (true, true) => "high",

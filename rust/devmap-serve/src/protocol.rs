@@ -2223,11 +2223,11 @@ pub(crate) fn dispatch_with_stacked(
         }
         IpcCommand::Routes { filter, budget } => {
             let root = route_scan_root(store)?;
-            let mut mapped = devmap_query::api_routes::route_map_from_store(
+            let mapped = engine.routes(
                 &root,
-                store,
                 &route_scan_budget(cancel),
                 filter.as_deref(),
+                Some(budget),
             )?;
             // A scan the caller abandoned says so in `scan.cancelled`, but the
             // dispatcher's contract is the engine arms': a cancelled request
@@ -2235,19 +2235,13 @@ pub(crate) fn dispatch_with_stacked(
             // as a finished route map. A cancel that arrives after a complete
             // scan returns `QueryCancelled` too, on purpose: the caller is gone.
             cancel.check()?;
-            devmap_query::api_routes::budget_routes(&mut mapped, budget);
-            Ok(mapped)
+            Ok(serde_json::to_value(mapped)?)
         }
         IpcCommand::ApiImpact { route } => {
             let root = route_scan_root(store)?;
-            let impact = devmap_query::api_routes::api_impact_from_store(
-                &root,
-                store,
-                &route_scan_budget(cancel),
-                &route,
-            )?;
+            let impact = engine.api_impact(&root, &route_scan_budget(cancel), &route)?;
             cancel.check()?;
-            Ok(impact)
+            Ok(serde_json::to_value(impact)?)
         }
         IpcCommand::WorkspaceSearch { .. }
         | IpcCommand::WorkspaceLinks { .. }
@@ -2264,18 +2258,18 @@ pub(crate) fn dispatch_with_stacked(
             )
         }
         IpcCommand::Cypher { query, limit } => {
-            let result = devmap_query::cypher::run_from_store(store, &query, limit, cancel)?;
+            let result = engine.cypher(&query, limit)?;
             cancel.check()?;
             // A refusal is an error, exactly as the CLI exits non-zero on one:
             // "your query was not run" must not arrive looking like "your query
             // matched nothing".
-            if result["ok"].as_bool() != Some(true) {
+            if !result.ok {
                 anyhow::bail!(
                     "{}",
-                    result["error"].as_str().unwrap_or("cypher query refused")
+                    result.error.as_deref().unwrap_or("cypher query refused")
                 );
             }
-            Ok(result)
+            Ok(serde_json::to_value(result)?)
         }
         IpcCommand::Preview {
             file,

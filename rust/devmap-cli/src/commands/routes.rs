@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use devmap_store::Store;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{emit_store_answer, emit_walk_incomplete, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "Routes")]
@@ -31,12 +31,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let store = open_for_read(cli)?.require_plain()?;
     let budget = scan_budget(*max_files, *max_file_bytes);
     let root = repo_root_for(&store, path)?;
-    let mapped =
-        devmap_query::api_routes::route_map_from_store(&root, &store, &budget, filter.as_deref())?;
+    let mapped = devmap_query::StoreQueryEngine::new(&store).routes(
+        &root,
+        &budget,
+        filter.as_deref(),
+        None,
+    )?;
     if cli.json {
-        emit_store_answer(cli, &store, mapped)?;
+        emit_store_answer(cli, &store, serde_json::to_value(&mapped)?)?;
     } else {
-        report_routes(&mapped);
+        report_routes(&mapped, cli.verbose);
     }
     Ok(())
 }
@@ -67,12 +71,11 @@ pub(crate) fn repo_root_for(store: &Store, path: &std::path::Path) -> anyhow::Re
 }
 
 /// One line per route, then the scan's own limits.
-fn report_routes(mapped: &serde_json::Value) {
-    let routes = mapped["routes"].as_array().cloned().unwrap_or_default();
-    if routes.is_empty() {
+fn report_routes(mapped: &devmap_query::RouteMapReport, verbose: bool) {
+    if mapped.routes.is_empty() {
         outln!("No routes in this generation.");
     }
-    for route in &routes {
+    for route in &mapped.routes {
         let handlers: Vec<String> = route["handlers"]
             .as_array()
             .into_iter()
@@ -102,13 +105,19 @@ fn report_routes(mapped: &serde_json::Value) {
             outln!("        {consumers} client call site(s)");
         }
     }
-    report_scan(mapped);
+    report_scan_value(&mapped.scan);
+    if let Some(reason) = mapped.walk_incomplete.as_deref() {
+        emit_walk_incomplete(reason, verbose);
+    }
 }
 
 /// What the scan read, and what it did not. Printed whenever it did not finish,
 /// because every count above it is then a lower bound.
 pub(crate) fn report_scan(payload: &serde_json::Value) {
-    let scan = &payload["scan"];
+    report_scan_value(&payload["scan"]);
+}
+
+pub(crate) fn report_scan_value(scan: &serde_json::Value) {
     match scan["complete"].as_bool() {
         Some(true) => return,
         Some(false) => {}

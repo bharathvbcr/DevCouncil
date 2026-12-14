@@ -256,3 +256,129 @@ fn explore_emits_definition_caller_callee_and_unavailable_warnings() {
     let _ = std::fs::remove_dir_all(&blind);
     let _ = std::fs::remove_dir_all(&clean);
 }
+
+#[test]
+fn cypher_routes_and_api_impact_emit_walk_incomplete_and_cypher_confidence() {
+    let partial = scratch("cypher-routes-partial");
+    write_partial_parse_repo(&partial);
+    std::fs::write(
+        partial.join("server.js"),
+        "import express from 'express';\n\
+         const app = express();\n\
+         function helper() { return { ok: true }; }\n\
+         function listItems(req, res) { return res.json(helper()); }\n\
+         app.get('/api/items', listItems);\n",
+    )
+    .unwrap();
+    let _ = run_json(&partial, &["--json", "build", "."]);
+
+    // 1. Cypher on partial store: JSON has walk_incomplete, index_state=degraded, and edge confidence;
+    //    text mode prints confidence and warning.
+    let cypher_json = run_json(
+        &partial,
+        &["--json", "cypher", "MATCH (a)-[r:calls]->(b) RETURN a, b"],
+    );
+    assert_eq!(cypher_json["index_state"], "degraded", "{cypher_json}");
+    assert!(
+        cypher_json["walk_incomplete"].is_string(),
+        "cypher JSON must include walk_incomplete on partial store: {cypher_json}"
+    );
+    assert!(
+        cypher_json["rows"][0]["confidence"].is_string(),
+        "cypher row must include confidence: {cypher_json}"
+    );
+    assert!(
+        cypher_json["rows"][0]["resolution_kind"].is_string(),
+        "cypher row must include resolution_kind: {cypher_json}"
+    );
+    assert!(
+        cypher_json["rows"][0]["resolution_source"].is_string(),
+        "cypher row must include resolution_source: {cypher_json}"
+    );
+
+    let cypher_text = run_text(
+        &partial,
+        &["cypher", "MATCH (a)-[r:calls]->(b) RETURN a, b"],
+    );
+    let expected_conf = cypher_json["rows"][0]["confidence"].as_str().unwrap();
+    assert!(
+        cypher_text.contains(&format!("[{expected_conf}]")),
+        "cypher text mode must print edge confidence:\n{cypher_text}"
+    );
+    assert!(
+        cypher_text.contains("warning: "),
+        "cypher text mode must print walk_incomplete warning on partial store:\n{cypher_text}"
+    );
+
+    // 2. Routes on partial store: JSON has walk_incomplete + degraded; text prints warning.
+    let routes_json = run_json(&partial, &["--json", "routes", "."]);
+    assert_eq!(routes_json["index_state"], "degraded", "{routes_json}");
+    assert!(
+        routes_json["walk_incomplete"].is_string(),
+        "routes JSON must include walk_incomplete: {routes_json}"
+    );
+    let routes_text = run_text(&partial, &["routes", "."]);
+    assert!(
+        routes_text.contains("warning: "),
+        "routes text mode must print walk_incomplete warning on partial store:\n{routes_text}"
+    );
+
+    // 3. API impact on partial store: zero-consumer route downgraded to risk=unknown, text prints warning.
+    let impact_json = run_json(&partial, &["--json", "api-impact", "/api/items", "."]);
+    assert_eq!(impact_json["index_state"], "degraded", "{impact_json}");
+    assert!(
+        impact_json["walk_incomplete"].is_string(),
+        "api-impact JSON must include walk_incomplete: {impact_json}"
+    );
+    assert_eq!(
+        impact_json["risk"], "unknown",
+        "api-impact must downgrade zero-consumer risk to unknown on partial store: {impact_json}"
+    );
+    let impact_text = run_text(&partial, &["api-impact", "/api/items", "."]);
+    assert!(
+        impact_text.contains("risk: unknown"),
+        "api-impact text mode must show unknown risk:\n{impact_text}"
+    );
+    assert!(
+        impact_text.contains("warning: "),
+        "api-impact text mode must print walk_incomplete warning on partial store:\n{impact_text}"
+    );
+
+    // 4. Clean store: no warnings in text mode; cypher still prints confidence.
+    let clean = scratch("cypher-routes-clean");
+    std::fs::write(
+        clean.join("server.js"),
+        "import express from 'express';\n\
+         const app = express();\n\
+         function helper() { return { ok: true }; }\n\
+         function listItems(req, res) { return res.json(helper()); }\n\
+         app.get('/api/items', listItems);\n",
+    )
+    .unwrap();
+    let _ = run_json(&clean, &["--json", "build", "."]);
+
+    let clean_cypher = run_text(&clean, &["cypher", "MATCH (a)-[r:calls]->(b) RETURN a, b"]);
+    assert!(
+        clean_cypher.contains("[extracted]")
+            || clean_cypher.contains("[inferred]")
+            || clean_cypher.contains("[ambiguous]"),
+        "clean cypher text must still display edge confidence:\n{clean_cypher}"
+    );
+    assert!(
+        !clean_cypher.contains("warning:"),
+        "clean cypher must stay quiet:\n{clean_cypher}"
+    );
+    let clean_routes = run_text(&clean, &["routes", "."]);
+    assert!(
+        !clean_routes.contains("warning:"),
+        "clean routes must stay quiet:\n{clean_routes}"
+    );
+    let clean_impact = run_text(&clean, &["api-impact", "/api/items", "."]);
+    assert!(
+        !clean_impact.contains("warning:"),
+        "clean api-impact must stay quiet:\n{clean_impact}"
+    );
+
+    let _ = std::fs::remove_dir_all(&partial);
+    let _ = std::fs::remove_dir_all(&clean);
+}

@@ -744,6 +744,32 @@ async fn the_route_views_and_cypher_answer_over_mcp() {
     .await;
     assert_eq!(edges["isError"], json!(false), "{edges}");
     assert_eq!(edges["structuredContent"]["total"], 1, "{edges}");
+    assert_eq!(
+        edges["structuredContent"]["index_state"], "ready",
+        "{edges}"
+    );
+    assert!(
+        edges["structuredContent"]["source_freshness"].is_object(),
+        "{edges}"
+    );
+    let edge_row = &edges["structuredContent"]["rows"][0];
+    assert!(
+        edge_row["confidence"].is_string(),
+        "cypher relationship row must carry confidence: {edge_row}"
+    );
+    assert!(
+        edge_row["resolution_kind"].is_string(),
+        "cypher relationship row must carry resolution_kind: {edge_row}"
+    );
+    assert!(
+        edge_row["resolution_source"].is_string(),
+        "cypher relationship row must carry resolution_source: {edge_row}"
+    );
+    assert_eq!(mapped["index_state"], "ready", "{mapped}");
+    assert_eq!(
+        impact["structuredContent"]["index_state"], "ready",
+        "{impact}"
+    );
 
     let refused = tool(
         &store,
@@ -763,6 +789,82 @@ async fn the_route_views_and_cypher_answer_over_mcp() {
         no_tree.to_string().contains("repository root"),
         "the refusal names what is missing: {no_tree}"
     );
+}
+
+#[tokio::test]
+async fn route_views_and_cypher_disclose_partial_and_stale_health_over_mcp() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-mcp-partial-routes-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let server_src = "import express from 'express';\n\
+const app = express();\n\
+function helper() { return { ok: true }; }\n\
+function listItems(req, res) { return res.json(helper()); }\n\
+app.get('/api/items', listItems);\n";
+    std::fs::write(dir.join("server.js"), server_src).unwrap();
+
+    let extractions = vec![devmap_extract::extract_file("server.js", server_src)];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let mut partial_analysis = devmap_analyze::analyze(&extractions, &resolution);
+    partial_analysis.status = devmap_analyze::model::AnalysisStatus::Partial {
+        reason: "1 file failed to parse".to_string(),
+    };
+
+    let store = Store::open_in_memory().expect("in-memory store");
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &partial_analysis,
+            devmap_store::GenerationWriteOpts {
+                repo_root: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("generation");
+    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::new(store)));
+
+    let routes = tool(&slot, "devmap_routes", json!({})).await;
+    assert_eq!(routes["isError"], json!(false), "{routes}");
+    assert_eq!(routes["structuredContent"]["index_state"], "degraded");
+    assert!(routes["structuredContent"]["recovery_action"].is_object());
+    assert!(routes["structuredContent"]["walk_incomplete"]
+        .as_str()
+        .is_some_and(|s| s.contains("1 file failed to parse")));
+
+    let impact = tool(&slot, "devmap_api_impact", json!({"route": "/api/items"})).await;
+    assert_eq!(impact["isError"], json!(false), "{impact}");
+    assert_eq!(impact["structuredContent"]["index_state"], "degraded");
+    assert!(impact["structuredContent"]["recovery_action"].is_object());
+    assert!(impact["structuredContent"]["walk_incomplete"].is_string());
+    assert_eq!(
+        impact["structuredContent"]["risk"], "unknown",
+        "zero-consumer api_impact on partial store must report unknown risk: {impact}"
+    );
+
+    let cypher = tool(
+        &slot,
+        "devmap_cypher",
+        json!({"query": "MATCH (a)-[r:calls]->(b) RETURN a, b"}),
+    )
+    .await;
+    assert_eq!(cypher["isError"], json!(false), "{cypher}");
+    assert_eq!(cypher["structuredContent"]["index_state"], "degraded");
+    assert!(cypher["structuredContent"]["recovery_action"].is_object());
+    assert!(cypher["structuredContent"]["walk_incomplete"].is_string());
+    assert!(cypher["structuredContent"]["rows"][0]["confidence"].is_string());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A store whose analysis is the given one, over a corpus holding a private

@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{emit_store_answer, emit_walk_incomplete, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "Cypher")]
@@ -30,52 +30,65 @@ impl std::error::Error for JsonRefusal {}
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args { query, limit } = args;
     let store = open_for_read(cli)?.require_plain()?;
-    let result =
-        devmap_query::cypher::run_from_store(&store, query, *limit, &devmap_query::Cancel::new())?;
+    let report = devmap_query::StoreQueryEngine::new(&store).cypher(query, *limit)?;
     if cli.json {
-        let refused_message = (result["ok"].as_bool() == Some(false)).then(|| {
-            result["error"]
-                .as_str()
-                .unwrap_or("query refused")
-                .to_string()
+        let refused_message = (!report.ok).then(|| {
+            report
+                .error
+                .clone()
+                .unwrap_or_else(|| "query refused".to_string())
         });
-        emit_store_answer(cli, &store, result)?;
+        emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
         if let Some(message) = refused_message {
             return Err(JsonRefusal(message).into());
         }
-    } else if result["ok"].as_bool() == Some(true) {
-        for row in result["rows"].as_array().into_iter().flatten() {
-            match row.get("rel").and_then(serde_json::Value::as_str) {
-                Some(rel) => outln!(
-                    "{}  -[{rel}]->  {}",
-                    row["a_id"].as_str().unwrap_or(""),
-                    row["b_id"].as_str().unwrap_or("")
-                ),
-                None => outln!("{}", row["a_id"].as_str().unwrap_or("")),
+    } else if report.ok {
+        for row in &report.rows {
+            match row.rel.as_deref() {
+                Some(rel) => {
+                    let conf = row
+                        .confidence
+                        .as_deref()
+                        .map(|c| format!("  [{c}]"))
+                        .unwrap_or_default();
+                    outln!(
+                        "{}  -[{rel}]->  {}{conf}",
+                        row.a_id,
+                        row.b_id.as_deref().unwrap_or("")
+                    );
+                }
+                None => outln!("{}", row.a_id),
             }
         }
         // Both numbers, always: a page reported as a count reads as a
         // total, and this surface exists to answer "how many".
         outln!(
             "  {} of {} row(s){}",
-            result["shown"].as_u64().unwrap_or(0),
-            result["total"].as_u64().unwrap_or(0),
-            if result["limit_capped"].as_bool() == Some(true) {
+            report.shown,
+            report.total,
+            if report.limit_capped {
                 format!(
                     " (LIMIT {} capped to {})",
-                    result["limit_requested"].as_u64().unwrap_or(0),
-                    result["limit_applied"].as_u64().unwrap_or(0)
+                    report.limit_requested, report.limit_applied
                 )
             } else {
                 String::new()
             }
         );
+        if let Some(reason) = report.walk_incomplete.as_deref() {
+            emit_walk_incomplete(reason, cli.verbose);
+        }
     } else {
         // A refusal is an error exit, not a zero-row success: a caller
         // that scripts this must be able to tell "your query was not
         // run" from "your query matched nothing".
-        let err = result["error"].as_str().unwrap_or("query refused");
-        if let Some(example) = result["recovery"]["suggestions"][0].as_str() {
+        let err = report.error.as_deref().unwrap_or("query refused");
+        if let Some(example) = report
+            .recovery
+            .as_ref()
+            .and_then(|recovery| recovery.suggestions.first())
+            .map(String::as_str)
+        {
             anyhow::bail!("{err}\nexample: {example}");
         }
         anyhow::bail!("{err}");

@@ -276,14 +276,6 @@ pub(crate) fn emit_recovery(
     }
 }
 
-/// Render a `"recovery"` JSON object produced by JSON-value query surfaces
-/// (`api_impact`, `cypher`).
-pub(crate) fn emit_recovery_json(value: &serde_json::Value) {
-    if let Ok(hint) = serde_json::from_value::<devmap_query::RecoveryHint>(value.clone()) {
-        emit_recovery(Some(&hint), None);
-    }
-}
-
 /// The line a truncated result must carry, if any.
 ///
 /// Split from the printing so the *policy* can be asserted directly. Mutation

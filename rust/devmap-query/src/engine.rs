@@ -36,11 +36,12 @@ use self::dependencies::{
     dependency_note, dependency_order, shadowed_symbol_count, DependencyFacts, InboundTarget,
 };
 use self::gaps::{
-    analysis_coverage_gap, analysis_status_gap, attribution_coverage_gap, empty_ask_gap,
-    empty_result_gap, empty_semantic_gap, empty_single_term_ask_note,
-    empty_single_term_search_note, empty_single_term_semantic_note, failed_parse_note,
-    file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows, ranking_coverage_gap,
-    search_coverage_gap, CallBlindStarts, RadiusSide, MAX_CALL_BLIND_FILES_CHECKED,
+    analysis_coverage_gap, analysis_status_gap, analysis_status_gap_from_status,
+    attribution_coverage_gap, empty_ask_gap, empty_result_gap, empty_semantic_gap,
+    empty_single_term_ask_note, empty_single_term_search_note, empty_single_term_semantic_note,
+    failed_parse_note, file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows,
+    ranking_coverage_gap, search_coverage_gap, CallBlindStarts, RadiusSide,
+    MAX_CALL_BLIND_FILES_CHECKED,
 };
 pub(crate) use self::hits::search_hit_tokens;
 use self::hits::{
@@ -361,6 +362,87 @@ impl<'a> StoreQueryEngine<'a> {
 
     pub fn search(&self, req: Request<String>) -> anyhow::Result<Response<SymbolHit>> {
         self.search_filtered(req, None)
+    }
+
+    /// Run a Cypher query against the store under the unified [`StoreVerdict`]
+    /// freshness, index-health, and corpus-coverage contract.
+    pub fn cypher(
+        &self,
+        query: &str,
+        default_limit: usize,
+    ) -> anyhow::Result<crate::cypher::CypherReport> {
+        self.exit(|| {
+            let mut report = crate::cypher::run_report_from_store(
+                self.store,
+                query,
+                default_limit,
+                &self.cancel,
+            )?;
+            let status = self.store.latest_analysis_status()?;
+            if let Some(reason) = analysis_status_gap_from_status(status.as_ref()) {
+                report.walk_incomplete = Some(reason);
+                report.index_state = IndexState::Degraded;
+                report.recovery_action = Some(self.index_recovery_action());
+            }
+            Ok(report)
+        })
+    }
+
+    /// List HTTP routes, handlers, middleware, and client consumers under the
+    /// unified [`StoreVerdict`] contract.
+    pub fn routes(
+        &self,
+        root: &Path,
+        budget: &crate::api_routes::ScanBudget,
+        filter: Option<&str>,
+        token_budget: Option<u32>,
+    ) -> anyhow::Result<crate::api_routes::RouteMapReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let mut report =
+                crate::api_routes::route_map_report_from_store(root, self.store, budget, filter)?;
+            self.cancel.check()?;
+            let status = self.store.latest_analysis_status()?;
+            if let Some(reason) = analysis_status_gap_from_status(status.as_ref()) {
+                report.walk_incomplete = Some(reason);
+                report.index_state = IndexState::Degraded;
+                report.recovery_action = Some(self.index_recovery_action());
+            }
+            if let Some(tb) = token_budget {
+                report.apply_token_budget(tb);
+            }
+            Ok(report)
+        })
+    }
+
+    /// Analyze HTTP API impact for a target route under the unified
+    /// [`StoreVerdict`] contract, downgrading zero-consumer risk to `unknown`
+    /// when corpus analysis is incomplete.
+    pub fn api_impact(
+        &self,
+        root: &Path,
+        budget: &crate::api_routes::ScanBudget,
+        target: &str,
+    ) -> anyhow::Result<crate::api_routes::ApiImpactReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let status = self.store.latest_analysis_status()?;
+            let gap = analysis_status_gap_from_status(status.as_ref());
+            let mut report = crate::api_routes::api_impact_report_from_store(
+                root,
+                self.store,
+                budget,
+                target,
+                gap.is_some(),
+            )?;
+            self.cancel.check()?;
+            if let Some(reason) = gap {
+                report.walk_incomplete = Some(reason);
+                report.index_state = IndexState::Degraded;
+                report.recovery_action = Some(self.index_recovery_action());
+            }
+            Ok(report)
+        })
     }
 
     /// [`Self::search`] over the files and kinds `filter` admits.

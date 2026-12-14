@@ -238,10 +238,12 @@ fn max_json_bytes_trims_status_routes_and_blast_with_retry_guidance() {
         "expected refusal to mention --summary: {tiny_stdout}"
     );
 
-    // 2. `routes` trimmed under `--max-json-bytes 1500`
-    let (routes_raw, routes_val) = run_json(&dir, &db, &["--max-json-bytes", "1500", "routes"]);
+    // 2. `routes` trimmed under `--max-json-bytes 2500` (full output with 35 routes is ~17.9 KiB;
+    //    the typed StoreVerdict envelope adds index_state, source_freshness, recovery_action, and
+    //    walk_incomplete on this 35-refused-file fixture).
+    let (routes_raw, routes_val) = run_json(&dir, &db, &["--max-json-bytes", "2500", "routes"]);
     assert!(
-        routes_raw.trim().len() <= 1500,
+        routes_raw.trim().len() <= 2500,
         "routes JSON exceeded cap: {} bytes",
         routes_raw.trim().len()
     );

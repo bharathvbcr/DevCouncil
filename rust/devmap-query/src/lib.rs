@@ -59,6 +59,7 @@ pub use devmap_analyze;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
+pub use api_routes::{ApiImpactReport, RouteMapReport};
 pub use artifacts::{
     should_regenerate, write_atomic, write_atomic_streaming, writer_identity, ArtifactCurrency,
     ArtifactFingerprint, ArtifactRecord, ArtifactStamp,
@@ -74,6 +75,7 @@ pub use code_graph::{
     write_verbose_code_graph_atomically, CODE_GRAPH_COMPACT_ENCODING, CODE_GRAPH_EXPORT_MAX_BYTES,
     CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS, EDGE_KIND_LABELS,
 };
+pub use cypher::{CypherReport, CypherRow};
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{
     budget_take, clone_group_tokens, clone_path_scope, graph_core_for_store,

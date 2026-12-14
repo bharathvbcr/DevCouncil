@@ -47,7 +47,72 @@
 //! match. `EXTENDS` is kept as an explicit alias for `inherits`, and the answer
 //! says which kind it actually ran against.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+
+use crate::model::{IndexState, RecoveryAction, RecoveryHint, SourceFreshness};
+
+/// One row returned by a Cypher query.
+///
+/// For node-only patterns (`MATCH (a) RETURN a`), only `a_*` fields are set.
+/// For relationship patterns (`MATCH (a)-[r:…]->(b) RETURN a, b`), `rel`,
+/// `b_*`, `confidence`, `resolution_kind`, and `resolution_source` are populated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CypherRow {
+    pub a_id: String,
+    pub a_name: String,
+    pub a_path: String,
+    pub a_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_source: Option<String>,
+}
+
+/// Typed Cypher query report stamped by [`crate::StoreQueryEngine::exit`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CypherReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
+    pub source_freshness: SourceFreshness,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unparsed_where: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_relationships: Vec<String>,
+    pub shown: usize,
+    pub total: usize,
+    pub truncated: bool,
+    pub limit_requested: usize,
+    pub limit_applied: usize,
+    pub limit_capped: bool,
+    pub relationships: Vec<String>,
+    pub rows: Vec<CypherRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
+}
 
 /// Most rows one query may materialise, whatever `LIMIT` asked for.
 ///
@@ -666,13 +731,32 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
             }
             total += 1;
             if rows.len() < limit {
-                rows.push(json!({
-                    "a_id": text(a, "id"), "a_name": text(a, "name"),
-                    "a_path": text(a, "path"), "a_kind": text(a, "kind"),
-                    "rel": text(edge, "kind"),
-                    "b_id": text(b, "id"), "b_name": text(b, "name"),
-                    "b_path": text(b, "path"), "b_kind": text(b, "kind"),
-                }));
+                let mut row = Map::new();
+                row.insert("a_id".into(), json!(text(a, "id")));
+                row.insert("a_name".into(), json!(text(a, "name")));
+                row.insert("a_path".into(), json!(text(a, "path")));
+                row.insert("a_kind".into(), json!(text(a, "kind")));
+                row.insert("rel".into(), json!(text(edge, "kind")));
+                row.insert("b_id".into(), json!(text(b, "id")));
+                row.insert("b_name".into(), json!(text(b, "name")));
+                row.insert("b_path".into(), json!(text(b, "path")));
+                row.insert("b_kind".into(), json!(text(b, "kind")));
+                if let Some(confidence) = edge.get("confidence").and_then(Value::as_str) {
+                    row.insert("confidence".into(), json!(confidence));
+                }
+                if let Some(resolution_kind) = edge
+                    .get("resolution_kind")
+                    .or_else(|| edge.get("resolution"))
+                    .and_then(Value::as_str)
+                {
+                    row.insert("resolution_kind".into(), json!(resolution_kind));
+                }
+                if let Some(resolution_source) =
+                    edge.get("resolution_source").and_then(Value::as_str)
+                {
+                    row.insert("resolution_source".into(), json!(resolution_source));
+                }
+                rows.push(Value::Object(row));
             }
         }
     }
@@ -695,16 +779,23 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     Value::Object(result)
 }
 
-/// Run a Cypher query directly against indexed SQLite tables (`payload_nodes`,
-/// `payload_routes`, `file_rows`, `paths`) and `Store::generation_edges`
-/// without decoding `file_payloads`, reading source files from disk, or
-/// materializing a `serde_json::Value` graph DOM.
-pub fn run_from_store(
+enum StoreCypherOutcome {
+    Success {
+        rows: Vec<CypherRow>,
+        total: usize,
+        limit_requested: usize,
+        limit_applied: usize,
+        relationships: Vec<String>,
+    },
+    Refusal(Value),
+}
+
+fn execute_store_query(
     store: &devmap_store::Store,
     query: &str,
     default_limit: usize,
     cancel: &crate::cancel::Cancel,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<StoreCypherOutcome> {
     cancel.check()?;
     store
         .latest_generation_id()?
@@ -712,11 +803,11 @@ pub fn run_from_store(
 
     let pattern = match parse_query(query, default_limit) {
         Ok(pattern) => pattern,
-        Err(error) => return Ok(error),
+        Err(error) => return Ok(StoreCypherOutcome::Refusal(error)),
     };
 
     if !pattern.where_clause.unparsed.is_empty() {
-        return Ok(json!({
+        return Ok(StoreCypherOutcome::Refusal(json!({
             "ok": false,
             "code": "unsupported_where",
             "error": format!(
@@ -729,7 +820,7 @@ pub fn run_from_store(
                 "Use contains(a.name, '...') and/or starts with(b.path, '...') joined by AND. Example: {}",
                 crate::recovery::CYPHER_EXAMPLE_QUERY
             )),
-        }));
+        })));
     }
 
     let limit = pattern.limit_requested.clamp(1, MAX_ROW_LIMIT);
@@ -815,7 +906,7 @@ pub fn run_from_store(
     drop(raw_nodes);
     drop(raw_routes);
 
-    let mut rows: Vec<Value> = Vec::new();
+    let mut rows: Vec<CypherRow> = Vec::new();
     let mut total = 0usize;
 
     if pattern.relationships.is_empty() {
@@ -828,12 +919,20 @@ pub fn run_from_store(
             }
             total += 1;
             if rows.len() < limit {
-                rows.push(json!({
-                    "a_id": node.id,
-                    "a_name": node.name,
-                    "a_path": node.path,
-                    "a_kind": node.kind,
-                }));
+                rows.push(CypherRow {
+                    a_id: node.id.clone(),
+                    a_name: node.name.clone(),
+                    a_path: node.path.clone(),
+                    a_kind: node.kind.to_string(),
+                    rel: None,
+                    b_id: None,
+                    b_name: None,
+                    b_path: None,
+                    b_kind: None,
+                    confidence: None,
+                    resolution_kind: None,
+                    resolution_source: None,
+                });
             }
         }
     } else {
@@ -872,7 +971,9 @@ pub fn run_from_store(
                 (left.0, left.1, left.2, left.3) == (right.0, right.1, right.2, right.3)
             });
 
-            for (idx, (source, target, kind, _, _, _)) in edge_keys.into_iter().enumerate() {
+            for (idx, (source, target, kind, confidence, resolution_kind, resolution_source)) in
+                edge_keys.into_iter().enumerate()
+            {
                 cancel.check_every(idx + 1)?;
                 let (Some(a), Some(b)) = (by_id.get(source), by_id.get(target)) else {
                     continue;
@@ -889,33 +990,163 @@ pub fn run_from_store(
                 }
                 total += 1;
                 if rows.len() < limit {
-                    rows.push(json!({
-                        "a_id": a.id, "a_name": a.name,
-                        "a_path": a.path, "a_kind": a.kind,
-                        "rel": kind,
-                        "b_id": b.id, "b_name": b.name,
-                        "b_path": b.path, "b_kind": b.kind,
-                    }));
+                    rows.push(CypherRow {
+                        a_id: a.id.clone(),
+                        a_name: a.name.clone(),
+                        a_path: a.path.clone(),
+                        a_kind: a.kind.to_string(),
+                        rel: Some(kind.to_string()),
+                        b_id: Some(b.id.clone()),
+                        b_name: Some(b.name.clone()),
+                        b_path: Some(b.path.clone()),
+                        b_kind: Some(b.kind.to_string()),
+                        confidence: Some(confidence.to_string()),
+                        resolution_kind: Some(resolution_kind.to_string()),
+                        resolution_source: Some(resolution_source.to_string()),
+                    });
                 }
             }
         }
     }
 
     cancel.check()?;
-    let mut result = Map::new();
-    result.insert("ok".into(), json!(true));
-    result.insert("shown".into(), json!(rows.len()));
-    result.insert("total".into(), json!(total));
-    result.insert("truncated".into(), json!(rows.len() < total));
-    result.insert("limit_requested".into(), json!(pattern.limit_requested));
-    result.insert("limit_applied".into(), json!(limit));
-    result.insert(
-        "limit_capped".into(),
-        json!(limit != pattern.limit_requested),
-    );
-    result.insert("relationships".into(), json!(pattern.relationships));
-    result.insert("rows".into(), json!(rows));
-    Ok(Value::Object(result))
+    Ok(StoreCypherOutcome::Success {
+        rows,
+        total,
+        limit_requested: pattern.limit_requested,
+        limit_applied: limit,
+        relationships: pattern.relationships,
+    })
+}
+
+/// Run a Cypher query directly against indexed SQLite tables (`payload_nodes`,
+/// `payload_routes`, `file_rows`, `paths`) and `Store::generation_edges`
+/// without decoding `file_payloads`, reading source files from disk, or
+/// materializing a `serde_json::Value` graph DOM.
+pub fn run_from_store(
+    store: &devmap_store::Store,
+    query: &str,
+    default_limit: usize,
+    cancel: &crate::cancel::Cancel,
+) -> anyhow::Result<Value> {
+    match execute_store_query(store, query, default_limit, cancel)? {
+        StoreCypherOutcome::Refusal(error) => Ok(error),
+        StoreCypherOutcome::Success {
+            rows,
+            total,
+            limit_requested,
+            limit_applied,
+            relationships,
+        } => {
+            let mut result = Map::new();
+            result.insert("ok".into(), json!(true));
+            result.insert("shown".into(), json!(rows.len()));
+            result.insert("total".into(), json!(total));
+            result.insert("truncated".into(), json!(rows.len() < total));
+            result.insert("limit_requested".into(), json!(limit_requested));
+            result.insert("limit_applied".into(), json!(limit_applied));
+            result.insert(
+                "limit_capped".into(),
+                json!(limit_applied != limit_requested),
+            );
+            result.insert("relationships".into(), json!(relationships));
+            result.insert("rows".into(), serde_json::to_value(rows)?);
+            Ok(Value::Object(result))
+        }
+    }
+}
+
+/// Run a Cypher query directly against the store and return a typed
+/// [`CypherReport`] ready to be stamped by [`crate::StoreQueryEngine::exit`].
+pub fn run_report_from_store(
+    store: &devmap_store::Store,
+    query: &str,
+    default_limit: usize,
+    cancel: &crate::cancel::Cancel,
+) -> anyhow::Result<CypherReport> {
+    let placeholder_freshness = SourceFreshness::unverified("not checked");
+    match execute_store_query(store, query, default_limit, cancel)? {
+        StoreCypherOutcome::Refusal(value) => {
+            let code = value.get("code").and_then(Value::as_str).map(String::from);
+            let error = value.get("error").and_then(Value::as_str).map(String::from);
+            let query_echo = value.get("query").and_then(Value::as_str).map(String::from);
+            let unparsed_where = value
+                .get("unparsed_where")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let known_relationships = value
+                .get("known_relationships")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let recovery = value
+                .get("recovery")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<RecoveryHint>(v).ok());
+            Ok(CypherReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
+                source_freshness: placeholder_freshness,
+                ok: false,
+                code,
+                error,
+                query: query_echo,
+                unparsed_where,
+                known_relationships,
+                shown: 0,
+                total: 0,
+                truncated: false,
+                limit_requested: default_limit,
+                limit_applied: 0,
+                limit_capped: false,
+                relationships: Vec::new(),
+                rows: Vec::new(),
+                walk_incomplete: None,
+                recovery,
+            })
+        }
+        StoreCypherOutcome::Success {
+            rows,
+            total,
+            limit_requested,
+            limit_applied,
+            relationships,
+        } => {
+            let shown = rows.len();
+            Ok(CypherReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
+                source_freshness: placeholder_freshness,
+                ok: true,
+                code: None,
+                error: None,
+                query: None,
+                unparsed_where: Vec::new(),
+                known_relationships: Vec::new(),
+                shown,
+                total,
+                truncated: shown < total,
+                limit_requested,
+                limit_applied,
+                limit_capped: limit_applied != limit_requested,
+                relationships,
+                rows,
+                walk_incomplete: None,
+                recovery: None,
+            })
+        }
+    }
 }
 
 #[cfg(test)]

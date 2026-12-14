@@ -2752,10 +2752,17 @@ Candidate list to verify, not a delete list.",
                          "modules", "tests", "unavailable", "complete"],
             "additionalProperties": true
         }),
-        // Fields transcribed from `api_routes::route_map` and `budget_routes`.
+        // Fields transcribed from `RouteMapReport` (`StoreQueryEngine::routes`).
         "routes" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, \
+        `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when \
+        `index_state` is not `ready`; omitted on healthy `ready` answers."},
+                "source_freshness": devmap_query::contract::source_freshness_schema(),
                 "routes": {"type": "array",
                     "description": "One row per route declaration: `id`, `verb`, `path`, \
         `normalized_path`, `file`, `line`, `framework`, `handlers`, `handler_keys`, `consumers`, \
@@ -2776,17 +2783,27 @@ Candidate list to verify, not a delete list.",
                 "capabilities": {"type": "object",
                     "description": "Which fields this index could fill, and for how many routes: \
         `framework_available`, `middleware_available`, `routes_with_middleware`, \
-        `routes_without_middleware_producer`."}
+        `routes_without_middleware_producer`."},
+                "walk_incomplete": {"type": "string",
+                    "description": "Present when corpus analysis was partial, timed out, or \
+        unreadable; omitted on a clean generation."}
             },
-            "required": ["routes", "count", "shown", "hidden", "total", "truncated", "scan",
-                         "capabilities"],
+            "required": ["index_state", "source_freshness", "routes", "count", "shown", "hidden",
+                         "total", "truncated", "scan", "capabilities"],
             "additionalProperties": true
         }),
-        // Fields transcribed from `api_routes::api_impact`; `required` names
-        // only what both its found and not-found answers carry.
+        // Fields transcribed from `ApiImpactReport` (`StoreQueryEngine::api_impact`);
+        // `required` names only what both its found and not-found answers carry.
         "api_impact" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, \
+        `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when \
+        `index_state` is not `ready`; omitted on healthy `ready` answers."},
+                "source_freshness": devmap_query::contract::source_freshness_schema(),
                 "route": {"type": "string"},
                 "found": {"type": "boolean",
                     "description": "False when no route matched the name — not the same as a \
@@ -2799,20 +2816,51 @@ Candidate list to verify, not a delete list.",
                 "risk": {"type": "string"},
                 "risk_reason": {"type": "string"},
                 "scan": {"type": "object"},
+                "walk_incomplete": {"type": "string",
+                    "description": "Present when corpus analysis was partial, timed out, or \
+        unreadable; omitted on a clean generation."},
                 "recovery": recovery_schema()
             },
-            "required": ["route", "found", "consumers", "shape_mismatches", "risk",
-                         "risk_reason", "scan"],
+            "required": ["index_state", "source_freshness", "route", "found", "consumers",
+                         "shape_mismatches", "risk", "risk_reason", "scan"],
             "additionalProperties": true
         }),
-        // Fields transcribed from `cypher::run`'s success answer; a refusal
+        // Fields transcribed from `CypherReport` (`StoreQueryEngine::cypher`); a refusal
         // never reaches here, `dispatch` turns it into a tool error.
         "cypher" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, \
+        `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when \
+        `index_state` is not `ready`; omitted on healthy `ready` answers."},
+                "source_freshness": devmap_query::contract::source_freshness_schema(),
                 "ok": {"type": "boolean"},
                 "rows": {"type": "array",
-                    "description": "`a_id` and, for a relationship pattern, `rel` and `b_id`."},
+                    "description": "Each row carries `a_id`, `a_name`, `a_path`, `a_kind` and, \
+        for a relationship pattern, `rel`, `b_id`, `b_name`, `b_path`, `b_kind`, `confidence`, \
+        `resolution_kind`, and `resolution_source`.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "a_id": {"type": "string"},
+                            "a_name": {"type": "string"},
+                            "a_path": {"type": "string"},
+                            "a_kind": {"type": "string"},
+                            "rel": {"type": "string"},
+                            "b_id": {"type": "string"},
+                            "b_name": {"type": "string"},
+                            "b_path": {"type": "string"},
+                            "b_kind": {"type": "string"},
+                            "confidence": {"type": "string"},
+                            "resolution_kind": {"type": "string"},
+                            "resolution_source": {"type": "string"}
+                        },
+                        "required": ["a_id", "a_name", "a_path", "a_kind"],
+                        "additionalProperties": true
+                    }},
                 "relationships": {"type": "array"},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer",
@@ -2822,9 +2870,13 @@ Candidate list to verify, not a delete list.",
                 "limit_applied": {"type": "integer"},
                 "limit_capped": {"type": "boolean",
                     "description": "True when a LIMIT above the server ceiling was cut to it."},
+                "walk_incomplete": {"type": "string",
+                    "description": "Present when corpus analysis was partial, timed out, or \
+        unreadable; omitted on a clean generation."},
                 "recovery": recovery_schema()
             },
-            "required": ["ok", "rows", "shown", "total", "truncated", "limit_applied"],
+            "required": ["index_state", "source_freshness", "ok", "rows", "shown", "total",
+                         "truncated", "limit_applied"],
             "additionalProperties": true
         }),
         "workspace_search" => json!({

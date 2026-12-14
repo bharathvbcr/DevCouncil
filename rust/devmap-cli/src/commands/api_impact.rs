@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
-use crate::commands::routes::{repo_root_for, report_scan, scan_budget};
-use crate::output::{emit_recovery_json, emit_store_answer, open_for_read};
+use crate::commands::routes::{repo_root_for, report_scan_value, scan_budget};
+use crate::output::{emit_recovery, emit_store_answer, emit_walk_incomplete, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "ApiImpact")]
@@ -27,43 +27,39 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let store = open_for_read(cli)?.require_plain()?;
     let budget = scan_budget(*max_files, *max_file_bytes);
     let root = repo_root_for(&store, path)?;
-    let impact = devmap_query::api_routes::api_impact_from_store(&root, &store, &budget, route)?;
+    let impact = devmap_query::StoreQueryEngine::new(&store).api_impact(&root, &budget, route)?;
     if cli.json {
-        emit_store_answer(cli, &store, impact)?;
+        emit_store_answer(cli, &store, serde_json::to_value(&impact)?)?;
     } else {
-        report_api_impact(&impact);
+        report_api_impact(&impact, cli.verbose);
     }
     Ok(())
 }
 
-fn report_api_impact(impact: &serde_json::Value) {
-    if impact["found"] != serde_json::json!(true) {
-        outln!(
-            "No route matched {:?}.",
-            impact["route"].as_str().unwrap_or("")
-        );
-        emit_recovery_json(&impact["recovery"]);
-        report_scan(impact);
+fn report_api_impact(impact: &devmap_query::ApiImpactReport, verbose: bool) {
+    if !impact.found {
+        outln!("No route matched {:?}.", impact.route);
+        emit_recovery(impact.recovery.as_ref(), None);
+        report_scan_value(&impact.scan);
+        if let Some(reason) = impact.walk_incomplete.as_deref() {
+            emit_walk_incomplete(reason, verbose);
+        }
         return;
     }
     outln!(
         "{} {}",
-        impact["verb"].as_str().unwrap_or("ANY"),
-        impact["route"].as_str().unwrap_or("")
+        impact.verb.as_deref().unwrap_or("ANY"),
+        impact.route
     );
-    outln!(
-        "  risk: {} — {}",
-        impact["risk"].as_str().unwrap_or("unknown"),
-        impact["risk_reason"].as_str().unwrap_or("")
-    );
-    for consumer in impact["consumers"].as_array().into_iter().flatten() {
+    outln!("  risk: {} — {}", impact.risk, impact.risk_reason);
+    for consumer in &impact.consumers {
         outln!(
             "  called from {}:{}",
             consumer["path"].as_str().unwrap_or(""),
             consumer["line"].as_u64().unwrap_or(0)
         );
     }
-    for mismatch in impact["shape_mismatches"].as_array().into_iter().flatten() {
+    for mismatch in &impact.shape_mismatches {
         let missing: Vec<&str> = mismatch["missing_in_handler"]
             .as_array()
             .into_iter()
@@ -72,5 +68,8 @@ fn report_api_impact(impact: &serde_json::Value) {
             .collect();
         outln!("  shape: consumers read {}", missing.join(", "));
     }
-    report_scan(impact);
+    report_scan_value(&impact.scan);
+    if let Some(reason) = impact.walk_incomplete.as_deref() {
+        emit_walk_incomplete(reason, verbose);
+    }
 }
