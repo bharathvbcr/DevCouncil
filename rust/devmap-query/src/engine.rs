@@ -55,11 +55,10 @@ pub(crate) use self::trace::PathSearch;
 pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
-    indexed_traversal_starts, indexed_traversal_starts_batch, indexed_traversed_edges,
-    node_id_of, reached_by, refuse_ambiguous_endpoint, symbol_not_indexed_reason, BlastBand,
-    BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
-    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON,
-    TRAVERSAL_MAX_NODES,
+    indexed_traversal_starts, indexed_traversal_starts_batch, indexed_traversed_edges, node_id_of,
+    reached_by, refuse_ambiguous_endpoint, symbol_not_indexed_reason, BlastBand, BlastWalk,
+    NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
+    MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
 
