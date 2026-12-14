@@ -25,6 +25,15 @@ import (
 )
 
 func runPRGate(args []string) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "auth":
+			return runPRGateAuth(args[1:])
+		case "publish":
+			return runPRGatePublish(args[1:])
+		}
+	}
+
 	fs := flag.NewFlagSet("pr-gate", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
@@ -36,6 +45,11 @@ func runPRGate(args []string) int {
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
                      [--coverage PATH] [--timeout 5m]
+  devcouncil pr-gate auth --relay-url URL [--relay-audience AUD]
+                          [--repo-visibility VIS] [--repo-private BOOL]
+  devcouncil pr-gate publish [--workflow-run] --repo OWNER/REPO --head-sha SHA
+                             [--report-json PATH] [--report-markdown PATH]
+                             [--meta-json PATH] [--artifacts-dir DIR]
 
 Exit codes:
   0   passed (or mode=off skipped)

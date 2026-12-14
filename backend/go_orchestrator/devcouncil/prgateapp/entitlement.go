@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -266,4 +267,140 @@ func sanitizeCode(raw string) string {
 		}
 	}
 	return b.String()
+}
+
+// ActionsOIDCPath is the GitHub Actions OIDC authorization endpoint served by
+// `gitpulse-relay`.
+const ActionsOIDCPath = "/v1/pr-gate/authorize"
+
+// ActionsOIDCConfig configures AuthorizeActionsOIDC.
+type ActionsOIDCConfig struct {
+	RelayURL         string
+	Audience         string
+	OIDCRequestURL   string
+	OIDCRequestToken string
+	HTTPClient       *http.Client
+}
+
+// AuthorizeActionsOIDC fetches a GitHub Actions OIDC token in memory (no temp
+// files) and POSTs it to `<RelayURL>/v1/pr-gate/authorize` over HTTPS. It fails
+// closed on non-HTTPS URLs, malformed tokens, network errors, non-200 HTTP
+// responses, or responses that do not confirm `allowed: true`.
+func AuthorizeActionsOIDC(ctx context.Context, cfg ActionsOIDCConfig) error {
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.RelayURL), "/")
+	if err := validateHTTPSURL(baseURL); err != nil {
+		return errors.New("relay-url must be a valid https:// URL")
+	}
+
+	oidcReqURL := strings.TrimSpace(cfg.OIDCRequestURL)
+	oidcReqToken := cfg.OIDCRequestToken
+	if oidcReqURL == "" || oidcReqToken == "" {
+		return errors.New("OIDC token environment unavailable (add 'id-token: write' permission to authorize private repositories)")
+	}
+	if err := validateHTTPSURL(oidcReqURL); err != nil {
+		return errors.New("ACTIONS_ID_TOKEN_REQUEST_URL must be a valid https:// URL")
+	}
+	if strings.ContainsAny(oidcReqToken, "\r\n\"\\") {
+		return errors.New("malformed ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+	}
+
+	audience := strings.TrimSpace(cfg.Audience)
+	if audience == "" {
+		audience = baseURL
+	}
+
+	sep := "?"
+	if strings.Contains(oidcReqURL, "?") {
+		sep = "&"
+	}
+	fullOIDCURL := oidcReqURL + sep + "audience=" + url.QueryEscape(audience)
+
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	oidcReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fullOIDCURL, nil)
+	if err != nil {
+		return errors.New("failed to construct GitHub Actions OIDC request")
+	}
+	oidcReq.Header.Set("Authorization", "bearer "+oidcReqToken)
+	oidcReq.Header.Set("Accept", "application/json; api-version=2.0")
+
+	oidcResp, err := client.Do(oidcReq)
+	if err != nil {
+		return errors.New("failed to request GitHub Actions OIDC token")
+	}
+	oidcBody, readErr := io.ReadAll(io.LimitReader(oidcResp.Body, 256*1024))
+	oidcResp.Body.Close()
+	if readErr != nil || oidcResp.StatusCode != http.StatusOK {
+		return errors.New("failed to request GitHub Actions OIDC token")
+	}
+
+	var oidcPayload struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(oidcBody, &oidcPayload); err != nil || strings.TrimSpace(oidcPayload.Value) == "" {
+		return errors.New("GitHub Actions OIDC response did not contain a token")
+	}
+
+	authPayload, err := json.Marshal(struct {
+		OIDCToken string `json:"oidc_token"`
+	}{OIDCToken: oidcPayload.Value})
+	if err != nil {
+		return errors.New("failed to encode relay authorization request")
+	}
+
+	relayReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+ActionsOIDCPath, bytes.NewReader(authPayload))
+	if err != nil {
+		return errors.New("failed to construct relay authorization request")
+	}
+	relayReq.Header.Set("Content-Type", "application/json")
+	relayReq.Header.Set("Accept", "application/json")
+	relayReq.Header.Set("User-Agent", "devcouncil-pr-gate")
+
+	relayResp, err := client.Do(relayReq)
+	if err != nil {
+		return errors.New("relay authorization request failed (network error)")
+	}
+	relayBody, relayReadErr := io.ReadAll(io.LimitReader(relayResp.Body, 256*1024))
+	relayResp.Body.Close()
+	if relayReadErr != nil {
+		return errors.New("relay authorization response read failed")
+	}
+
+	if relayResp.StatusCode != http.StatusOK {
+		var errPayload struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		_ = json.Unmarshal(relayBody, &errPayload)
+		errCode := sanitizeCode(errPayload.Error)
+		if errCode == "" {
+			errCode = sanitizeCode(errPayload.Code)
+		}
+		if errCode == "" {
+			errCode = "unauthorized"
+		}
+		return fmt.Errorf("private repository authorization denied by relay (HTTP %d: %s)", relayResp.StatusCode, errCode)
+	}
+
+	var authResp struct {
+		Allowed *bool `json:"allowed"`
+	}
+	if err := json.Unmarshal(relayBody, &authResp); err != nil || authResp.Allowed == nil || !*authResp.Allowed {
+		return errors.New("relay authorization response did not confirm allowed=true")
+	}
+	return nil
+}
+
+func validateHTTPSURL(raw string) error {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return errors.New("empty or contains whitespace")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("must be https:// with non-empty host")
+	}
+	return nil
 }

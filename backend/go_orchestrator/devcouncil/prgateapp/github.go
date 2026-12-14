@@ -18,6 +18,9 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
 const (
@@ -272,4 +275,274 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 		return nil, fmt.Errorf("decode check run response: %w", err)
 	}
 	return &out, nil
+}
+
+// PullRequestInfo holds the GitHub Pull Request fields verified before
+// publishing PR Gate commit statuses and comments.
+type PullRequestInfo struct {
+	Number int    `json:"number"`
+	State  string `json:"state"`
+	Head   struct {
+		SHA  string `json:"sha"`
+		Repo struct {
+			ID int64 `json:"id"`
+		} `json:"repo"`
+	} `json:"head"`
+	Base struct {
+		SHA  string `json:"sha"`
+		Repo struct {
+			ID int64 `json:"id"`
+		} `json:"repo"`
+	} `json:"base"`
+}
+
+// IssueComment holds the GitHub Issue/PR comment fields used for bot-authored
+// sticky comment upsert.
+type IssueComment struct {
+	ID   int64 `json:"id"`
+	User struct {
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	} `json:"user"`
+	Body string `json:"body"`
+}
+
+const maxIssueCommentPages = 50
+
+// PostCommitStatus publishes a commit status under `prgate.StatusContext` on
+// `owner/repo` at the verified 40-hex commit `sha`.
+func (c *HTTPGitHubClient) PostCommitStatus(ctx context.Context, token, owner, repo, sha, state, description string) error {
+	if strings.TrimSpace(token) == "" {
+		return errors.New("github token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return errors.New("owner and repo are required")
+	}
+	if !gitrev.IsSHA40(sha) {
+		return fmt.Errorf("invalid commit SHA: %q", sha)
+	}
+	switch state {
+	case prgate.OutcomeSuccess, prgate.OutcomeFailure, prgate.OutcomeError:
+	default:
+		return fmt.Errorf("invalid commit status state: %q", state)
+	}
+
+	desc := truncateStatusDescription(description, prgate.MaxStatusDescription)
+	payload, err := json.Marshal(struct {
+		State       string `json:"state"`
+		Context     string `json:"context"`
+		Description string `json:"description"`
+	}{
+		State:       state,
+		Context:     prgate.StatusContext,
+		Description: desc,
+	})
+	if err != nil {
+		return err
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/statuses/%s", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	c.setGitHubHeaders(req, token, true)
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("post commit status: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if _, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)); err != nil {
+		return fmt.Errorf("read commit status response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("github post commit status failed (HTTP %d)", resp.StatusCode)
+	}
+	return nil
+}
+
+// GetPullRequest fetches live pull request metadata for `owner/repo#number`.
+func (c *HTTPGitHubClient) GetPullRequest(ctx context.Context, token, owner, repo string, number int) (*PullRequestInfo, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("github token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if number <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", number)
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	c.setGitHubHeaders(req, token, false)
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("get pull request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read pull request response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github get pull request failed (HTTP %d)", resp.StatusCode)
+	}
+	var out PullRequestInfo
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode pull request response: %w", err)
+	}
+	return &out, nil
+}
+
+// ListIssueComments paginates comments on `owner/repo#number` (100 per page).
+func (c *HTTPGitHubClient) ListIssueComments(ctx context.Context, token, owner, repo string, number int) ([]IssueComment, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("github token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if number <= 0 {
+		return nil, fmt.Errorf("invalid issue number: %d", number)
+	}
+
+	var all []IssueComment
+	for page := 1; page <= maxIssueCommentPages; page++ {
+		endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=100&page=%d",
+			c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), number, page)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		c.setGitHubHeaders(req, token, false)
+
+		resp, err := c.httpClient().Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("list issue comments: %w", err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read issue comments response: %w", readErr)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("github list issue comments failed (HTTP %d)", resp.StatusCode)
+		}
+		var batch []IssueComment
+		if err := json.Unmarshal(body, &batch); err != nil {
+			return nil, fmt.Errorf("decode issue comments response: %w", err)
+		}
+		all = append(all, batch...)
+		if len(batch) < 100 {
+			break
+		}
+	}
+	return all, nil
+}
+
+// CreateIssueComment creates a new comment on `owner/repo#number`.
+func (c *HTTPGitHubClient) CreateIssueComment(ctx context.Context, token, owner, repo string, number int, body string) (*IssueComment, error) {
+	if number <= 0 {
+		return nil, fmt.Errorf("invalid issue number: %d", number)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), number)
+	return c.doCommentRequest(ctx, http.MethodPost, endpoint, token, owner, repo, body)
+}
+
+// UpdateIssueComment updates an existing comment by ID on `owner/repo`.
+func (c *HTTPGitHubClient) UpdateIssueComment(ctx context.Context, token, owner, repo string, commentID int64, body string) (*IssueComment, error) {
+	if commentID <= 0 {
+		return nil, fmt.Errorf("invalid comment ID: %d", commentID)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), commentID)
+	return c.doCommentRequest(ctx, http.MethodPatch, endpoint, token, owner, repo, body)
+}
+
+func (c *HTTPGitHubClient) doCommentRequest(ctx context.Context, method, endpoint, token, owner, repo, commentBody string) (*IssueComment, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("github token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	payload, err := json.Marshal(struct {
+		Body string `json:"body"`
+	}{Body: commentBody})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	c.setGitHubHeaders(req, token, true)
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%s issue comment: %w", method, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read issue comment response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github %s issue comment failed (HTTP %d)", method, resp.StatusCode)
+	}
+	var out IssueComment
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return nil, fmt.Errorf("decode issue comment response: %w", err)
+	}
+	return &out, nil
+}
+
+func (c *HTTPGitHubClient) setGitHubHeaders(req *http.Request, token string, hasBody bool) {
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+	if hasBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
+}
+
+func truncateStatusDescription(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	// Trim without splitting a multi-byte UTF-8 rune.
+	out := s[:maxBytes]
+	for len(out) > 0 && (out[len(out)-1]&0xC0) == 0x80 {
+		out = out[:len(out)-1]
+	}
+	if len(out) > 0 && (out[len(out)-1]&0x80) != 0 {
+		// Drop incomplete leading UTF-8 byte if it was truncated.
+		lastStart := len(out) - 1
+		if lastStart+utf8SeqLen(out[lastStart]) > maxBytes {
+			out = out[:lastStart]
+		}
+	}
+	return out
+}
+
+func utf8SeqLen(b byte) int {
+	switch {
+	case b&0xE0 == 0xC0:
+		return 2
+	case b&0xF0 == 0xE0:
+		return 3
+	case b&0xF8 == 0xF0:
+		return 4
+	default:
+		return 1
+	}
 }

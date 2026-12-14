@@ -96,105 +96,6 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Authorize private repository via GitPulse Relay (OIDC)
-      if: ${{ inputs.mode != 'off' && inputs.relay-url != '' }}
-      shell: bash
-      env:
-        RELAY_URL: ${{ inputs.relay-url }}
-        RELAY_AUDIENCE: ${{ inputs.relay-audience }}
-        REPO_VISIBILITY: ${{ github.event.repository.visibility }}
-        REPO_PRIVATE: ${{ github.event.repository.private }}
-      run: |
-        set -euo pipefail
-
-        # Note: in self-hosted workflows, passing relay-url is advisory (a private
-        # repo that omits relay-url runs the open-source static gate locally;
-        # paid entitlement enforcement lives on hosted GitPulse Relay / GitHub App
-        # features). Public repositories ALWAYS bypass the relay and run 100% free.
-        if [ "$REPO_VISIBILITY" = "public" ] || { [ -z "$REPO_VISIBILITY" ] && [ "$REPO_PRIVATE" = "false" ]; }; then
-          echo "::notice::DevCouncil PR Gate: public repository detected; bypassing relay authorization (free tier)."
-          exit 0
-        fi
-
-        BASE_URL="${RELAY_URL%/}"
-        if ! [[ "$BASE_URL" =~ ^https://[^[:space:]]+$ ]]; then
-          echo "::error::devcouncil pr-gate: relay-url must be a valid https:// URL"
-          exit 2
-        fi
-
-        AUDIENCE="${RELAY_AUDIENCE:-$BASE_URL}"
-        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-          echo "::error::devcouncil pr-gate: OIDC token environment unavailable (add 'id-token: write' permission to authorize private repositories)"
-          exit 2
-        fi
-        case "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" in
-          *$'\n'*|*$'\r'*|*'"'*|*\\*)
-            echo "::error::devcouncil pr-gate: malformed ACTIONS_ID_TOKEN_REQUEST_TOKEN"
-            exit 2
-            ;;
-        esac
-
-        ENCODED_AUD="$(jq -rn --arg a "$AUDIENCE" '$a | @uri')"
-        SEP="?"
-        if [[ "$ACTIONS_ID_TOKEN_REQUEST_URL" == *"?"* ]]; then
-          SEP="&"
-        fi
-        OIDC_URL="${ACTIONS_ID_TOKEN_REQUEST_URL}${SEP}audience=${ENCODED_AUD}"
-
-        CURL_CFG="$(mktemp "$RUNNER_TEMP/pr-gate-oidc-curl.XXXXXX")"
-        REQ_FILE="$(mktemp "$RUNNER_TEMP/pr-gate-oidc-req.XXXXXX")"
-        RESP_FILE="$(mktemp "$RUNNER_TEMP/pr-gate-oidc-resp.XXXXXX")"
-        chmod 600 "$CURL_CFG" "$REQ_FILE" "$RESP_FILE"
-        trap 'rm -f "$CURL_CFG" "$REQ_FILE" "$RESP_FILE"' EXIT
-
-        # Pass ACTIONS_ID_TOKEN_REQUEST_TOKEN via a mode-0600 curl --config file
-        # rather than on curl's command-line argv.
-        printf 'header = "Authorization: bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$CURL_CFG"
-        printf 'header = "Accept: application/json; api-version=2.0"\n' >> "$CURL_CFG"
-
-        OIDC_RESP="$(curl -fsSL --max-time 15 --proto '=https' --tlsv1.2 \
-          --config "$CURL_CFG" \
-          "$OIDC_URL")" || {
-          echo "::error::devcouncil pr-gate: failed to request GitHub Actions OIDC token"
-          exit 2
-        }
-        OIDC_TOKEN="$(printf '%s' "$OIDC_RESP" | jq -r '.value // ""')"
-        if [ -z "$OIDC_TOKEN" ]; then
-          echo "::error::devcouncil pr-gate: GitHub Actions OIDC response did not contain a token"
-          exit 2
-        fi
-
-        # Write token to a mode-0600 file rather than passing it in argv.
-        printf '%s' "$OIDC_TOKEN" | jq -Rs '{oidc_token: .}' > "$REQ_FILE"
-        unset OIDC_TOKEN OIDC_RESP
-
-        HTTP_CODE="$(curl -sS --max-time 15 --proto '=https' --tlsv1.2 \
-          -o "$RESP_FILE" \
-          -w '%{http_code}' \
-          -X POST \
-          -H "Content-Type: application/json" \
-          --data-binary "@${REQ_FILE}" \
-          "${BASE_URL}/v1/pr-gate/authorize")" || {
-          echo "::error::devcouncil pr-gate: relay authorization request failed (network error)"
-          exit 2
-        }
-
-        if [ "$HTTP_CODE" != "200" ]; then
-          RAW_ERR="$(jq -r '.error // .code // "unauthorized"' "$RESP_FILE" 2>/dev/null || echo "unauthorized")"
-          # Sanitize untrusted relay error before emitting a workflow command
-          # (strip CR/LF, %, ::, and non-safe characters).
-          ERR_CODE="$(printf '%s' "$RAW_ERR" | tr '\r\n' '  ' | sed -e 's/%//g' -e 's/::/ /g' | tr -cd 'A-Za-z0-9._ -' | cut -c1-80)"
-          [ -n "$ERR_CODE" ] || ERR_CODE="unauthorized"
-          echo "::error::devcouncil pr-gate: private repository authorization denied by relay (HTTP ${HTTP_CODE}: ${ERR_CODE})"
-          exit 2
-        fi
-
-        ALLOWED="$(jq -r 'if (.allowed | type) == "boolean" then (.allowed | tostring) else "false" end' "$RESP_FILE" 2>/dev/null || echo "false")"
-        if [ "$ALLOWED" != "true" ]; then
-          echo "::error::devcouncil pr-gate: relay authorization response did not confirm allowed=true"
-          exit 2
-        fi
-
     - name: Validate inputs and prepare binaries outside workspace
       id: prep
       shell: bash
@@ -253,8 +154,6 @@ runs:
         resolve_real() {
           if command -v realpath >/dev/null 2>&1; then
             realpath "$1"
-          elif command -v python3 >/dev/null 2>&1; then
-            python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
           elif [ -d "$1" ]; then
             (cd "$1" && pwd -P)
           else
@@ -384,6 +283,23 @@ runs:
           echo "out_dir=$OUT_DIR"
         } >> "$GITHUB_OUTPUT"
 
+    - name: Authorize private repository via GitPulse Relay (OIDC)
+      if: ${{ inputs.mode != 'off' && inputs.relay-url != '' }}
+      shell: bash
+      env:
+        BIN_DIR: ${{ steps.prep.outputs.bin_dir }}
+        RELAY_URL: ${{ inputs.relay-url }}
+        RELAY_AUDIENCE: ${{ inputs.relay-audience }}
+        REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+        REPO_PRIVATE: ${{ github.event.repository.private }}
+      run: |
+        set -euo pipefail
+        "$BIN_DIR/devcouncil" pr-gate auth \
+          --relay-url "$RELAY_URL" \
+          --relay-audience "$RELAY_AUDIENCE" \
+          --repo-visibility "$REPO_VISIBILITY" \
+          --repo-private "$REPO_PRIVATE"
+
     - name: Run DevCouncil PR Gate
       id: gate
       shell: bash
@@ -435,13 +351,9 @@ runs:
 
         OUTCOME="error"
         SHOULD_POST="false"
-        STATUS_STATE=""
-        STATUS_DESC=""
         if [ -f "$JSON_OUT" ]; then
           OUTCOME="$(jq -r '.outcome // "error"' "$JSON_OUT")"
           SHOULD_POST="$(jq -r '.should_post // false' "$JSON_OUT")"
-          STATUS_STATE="$(jq -r '.status_state // ""' "$JSON_OUT")"
-          STATUS_DESC="$(jq -r '.status_description // ""' "$JSON_OUT")"
         fi
 
         HAS_SARIF="false"
@@ -458,15 +370,11 @@ runs:
           echo "outcome=$OUTCOME"
           echo "exit_code=$EXIT_CODE"
           echo "should_post=$SHOULD_POST"
-          echo "status_state=$STATUS_STATE"
           echo "has_sarif=$HAS_SARIF"
           echo "report_json=$JSON_OUT"
           echo "report_markdown=$MD_OUT"
           echo "report_sarif=$SARIF_OUT"
         } >> "$GITHUB_OUTPUT"
-
-        # Save status description to file to avoid multiline/env escaping issues.
-        printf '%s' "$STATUS_DESC" > "$OUT_DIR/status-desc.txt"
 
     # Note: upload-sarif is same-repo PRs only (fork PRs lack security-events: write
     # and GitHub Code Scanning rejects SARIF uploads from untrusted fork tokens).
@@ -481,6 +389,7 @@ runs:
       if: ${{ !cancelled() && steps.gate.outputs.should_post == 'true' && (inputs.post-comment == 'true' || inputs.post-status == 'true') }}
       shell: bash
       env:
+        BIN_DIR: ${{ steps.prep.outputs.bin_dir }}
         GH_TOKEN: ${{ inputs.github-token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         GITHUB_REPO_ID: ${{ github.repository_id }}
@@ -489,66 +398,25 @@ runs:
         HEAD_SHA: ${{ inputs.head-sha }}
         POST_COMMENT: ${{ inputs.post-comment }}
         POST_STATUS: ${{ inputs.post-status }}
-        STATUS_STATE: ${{ steps.gate.outputs.status_state }}
-        OUT_DIR: ${{ steps.prep.outputs.out_dir }}
+        JSON_OUT: ${{ steps.gate.outputs.report_json }}
         MD_OUT: ${{ steps.gate.outputs.report_markdown }}
       run: |
         set -euo pipefail
-
-        # Fork PRs receive Job Summary + SARIF + exit code only; never attempt GitHub API writes.
-        if [ -z "$PR_HEAD_REPO_ID" ] || [ "$PR_HEAD_REPO_ID" != "$GITHUB_REPO_ID" ]; then
-          echo "::notice::DevCouncil PR Gate: fork pull request detected; skipping PR comment and commit status writes (Job Summary written)."
-          exit 0
+        ARGS=(
+          pr-gate publish
+          --repo "$GITHUB_REPOSITORY"
+          --repo-id "$GITHUB_REPO_ID"
+          --head-repo-id "$PR_HEAD_REPO_ID"
+          --head-sha "$HEAD_SHA"
+          --report-json "$JSON_OUT"
+          --report-markdown "$MD_OUT"
+          --post-status="$POST_STATUS"
+          --post-comment="$POST_COMMENT"
+        )
+        if [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+          ARGS+=(--pr-number "$PR_NUMBER")
         fi
-
-        if ! [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-          echo "::error::DevCouncil PR Gate: refusing to post status without a valid 40-hex pull_request.head.sha"
-          exit 2
-        fi
-
-        if [ "$POST_STATUS" = "true" ]; then
-          case "$STATUS_STATE" in
-            success|failure|error) ;;
-            *)
-              echo "::error::DevCouncil PR Gate: refusing invalid commit status state '$STATUS_STATE'"
-              exit 2
-              ;;
-          esac
-          STATUS_DESC="$(cat "$OUT_DIR/status-desc.txt")"
-          # Post strictly on pull_request.head.sha (never GITHUB_SHA) under dedicated context devcouncil/pr-gate.
-          gh api \
-            --method POST \
-            -H "Accept: application/vnd.github+json" \
-            "/repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
-            -f state="$STATUS_STATE" \
-            -f context="devcouncil/pr-gate" \
-            -f description="$STATUS_DESC" >/dev/null
-        fi
-
-        if [ "$POST_COMMENT" = "true" ] && [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] && [ -f "$MD_OUT" ]; then
-          # Match sticky comment by BOTH hidden marker AND bot author so a PR author
-          # cannot plant the marker in their own comment to hijack updates.
-          EXISTING_ID="$(
-            gh api --paginate \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-              --jq '.[] | select(.user.type == "Bot" and .user.login == "github-actions[bot]" and (.body | contains("<!-- devcouncil:pr-gate -->"))) | .id' \
-              | head -n 1
-          )"
-          if [ -n "$EXISTING_ID" ]; then
-            gh api \
-              --method PATCH \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" \
-              -F body=@"$MD_OUT" >/dev/null
-          else
-            gh api \
-              --method POST \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-              -F body=@"$MD_OUT" >/dev/null
-          fi
-        fi
+        "$BIN_DIR/devcouncil" "${ARGS[@]}"
 
     - name: Enforce PR Gate exit code
       if: ${{ !cancelled() }}

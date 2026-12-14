@@ -228,6 +228,14 @@ jobs:
           cp rust/target/debug/dcredact "$BIN_DIR/dcredact"
           chmod +x "$BIN_DIR/devcouncil" "$BIN_DIR/devmap" "$BIN_DIR/dcverify" "$BIN_DIR/dcredact"
 
+      - name: Upload trusted devcouncil binary for post job (before _pr_head checkout)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pr-gate-devcouncil-bin
+          path: ${{ runner.temp }}/devcouncil-pr-gate-bin/devcouncil
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Fetch PR base history into _pr_head as data only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -319,6 +327,14 @@ jobs:
       statuses: write
     steps:
       # Checks out NOTHING from the PR or repository.
+      - name: Download trusted devcouncil binary from analysis job
+        id: dl-bin
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pr-gate-devcouncil-bin
+          path: ${{ runner.temp }}/pr-gate-bin
+
       - name: Download trusted PR Gate artifacts from analysis job
         id: dl
         continue-on-error: true
@@ -336,154 +352,31 @@ jobs:
           WORKFLOW_RUN_HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
           ANALYSIS_RESULT: ${{ needs.analysis.result }}
           ART_DIR: ${{ runner.temp }}/pr-gate-artifacts
+          DEVCOUNCIL_BIN: ${{ runner.temp }}/pr-gate-bin/devcouncil
         run: |
           set -euo pipefail
 
-          if ! [[ "$WORKFLOW_RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::DevCouncil PR Gate: invalid workflow_run.head_sha"
-            exit 2
-          fi
-
-          post_status() {
-            local sha="$1"
-            local state="$2"
-            local desc="$3"
-            desc="${desc:0:140}"
-            gh api \
-              --method POST \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/statuses/${sha}" \
-              -f state="$state" \
-              -f context="devcouncil/pr-gate" \
-              -f description="$desc" >/dev/null
-          }
-
-          fail_closed() {
-            local desc="$1"
-            echo "::error::${desc}"
-            post_status "$WORKFLOW_RUN_HEAD_SHA" "error" "$desc"
-            exit 2
-          }
-
-          META_FILE="$ART_DIR/pr-gate-meta.json"
-          JSON_FILE="$ART_DIR/pr-gate.json"
-          MD_FILE="$ART_DIR/pr-gate.md"
-
-          # Require regular, non-symlink artifact files.
-          for f in "$META_FILE" "$JSON_FILE" "$MD_FILE"; do
-            if [ -L "$f" ] || [ ! -f "$f" ]; then
-              fail_closed "devcouncil pr-gate: analysis failed before producing required artifacts"
+          if [ -L "$DEVCOUNCIL_BIN" ] || [ ! -f "$DEVCOUNCIL_BIN" ]; then
+            DESC="devcouncil pr-gate: analysis failed before building trusted devcouncil binary"
+            echo "::error::${DESC}"
+            if [[ "$WORKFLOW_RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              gh api \
+                --method POST \
+                -H "Accept: application/vnd.github+json" \
+                "/repos/${GITHUB_REPOSITORY}/statuses/${WORKFLOW_RUN_HEAD_SHA}" \
+                -f state="error" \
+                -f context="devcouncil/pr-gate" \
+                -f description="$DESC" >/dev/null
             fi
-          done
-
-          # Enforce strict size caps BEFORE parsing with jq.
-          META_BYTES="$(wc -c < "$META_FILE")"
-          JSON_BYTES="$(wc -c < "$JSON_FILE")"
-          MD_BYTES="$(wc -c < "$MD_FILE")"
-          if [ "$META_BYTES" -gt 65536 ] || [ "$JSON_BYTES" -gt 2097152 ] || [ "$MD_BYTES" -ge 65536 ]; then
-            fail_closed "devcouncil pr-gate: report artifact exceeded size cap"
+            exit 2
           fi
 
-          # Strictly validate pr-gate-meta.json.
-          if ! jq -e 'type == "object"' "$META_FILE" >/dev/null 2>&1; then
-            fail_closed "devcouncil pr-gate: malformed pr-gate-meta.json"
-          fi
-          META_SCHEMA="$(jq -r 'if (.schema | type) == "string" then .schema else "" end' "$META_FILE")"
-          PR_NUMBER="$(jq -r 'if (.pr_number | type) == "number" and (.pr_number == (.pr_number | floor)) and .pr_number > 0 then (.pr_number | tostring) else "" end' "$META_FILE")"
-          META_HEAD_SHA="$(jq -r 'if (.head_sha | type) == "string" then .head_sha else "" end' "$META_FILE")"
-          META_HEAD_REPO_ID="$(jq -r 'if (.head_repo_id | type) == "number" and (.head_repo_id == (.head_repo_id | floor)) and .head_repo_id > 0 then (.head_repo_id | tostring) else "" end' "$META_FILE")"
-          META_BASE_REPO_ID="$(jq -r 'if (.base_repo_id | type) == "number" and (.base_repo_id == (.base_repo_id | floor)) and .base_repo_id > 0 then (.base_repo_id | tostring) else "" end' "$META_FILE")"
-
-          if [ "$META_SCHEMA" != "devcouncil.pr_gate_meta/v1" ]; then
-            fail_closed "devcouncil pr-gate: invalid metadata schema"
-          fi
-          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
-            fail_closed "devcouncil pr-gate: invalid pr_number in metadata"
-          fi
-          if ! [[ "$META_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$META_HEAD_SHA" != "$WORKFLOW_RUN_HEAD_SHA" ]; then
-            fail_closed "devcouncil pr-gate: metadata head_sha does not match workflow_run head_sha"
-          fi
-          if [ "$META_HEAD_REPO_ID" != "$WORKFLOW_RUN_HEAD_REPO_ID" ] || [ "$META_BASE_REPO_ID" != "$GITHUB_REPO_ID" ]; then
-            fail_closed "devcouncil pr-gate: metadata repo IDs do not match workflow_run"
-          fi
-
-          # Strictly validate pr-gate.json.
-          if ! jq -e 'type == "object"' "$JSON_FILE" >/dev/null 2>&1; then
-            fail_closed "devcouncil pr-gate: malformed pr-gate.json"
-          fi
-          SCHEMA="$(jq -r 'if (.schema | type) == "string" then .schema else "" end' "$JSON_FILE")"
-          REPORT_HEAD="$(jq -r 'if (.head_sha | type) == "string" then .head_sha else "" end' "$JSON_FILE")"
-          OUTCOME="$(jq -r 'if (.outcome | type) == "string" then .outcome else "" end' "$JSON_FILE")"
-          SHOULD_POST="$(jq -r 'if (.should_post | type) == "boolean" then (.should_post | tostring) else "false" end' "$JSON_FILE")"
-          STATUS_STATE="$(jq -r 'if (.status_state | type) == "string" then .status_state else "" end' "$JSON_FILE")"
-          STATUS_DESC="$(jq -r 'if (.status_description | type) == "string" then .status_description else "" end' "$JSON_FILE")"
-
-          if [ "$SCHEMA" != "devcouncil.pr_gate/v1" ]; then
-            fail_closed "devcouncil pr-gate: invalid report schema"
-          fi
-
-          if [ "$OUTCOME" = "skipped" ] || [ "$SHOULD_POST" != "true" ]; then
-            exit 0
-          fi
-
-          if [ "$REPORT_HEAD" != "$META_HEAD_SHA" ]; then
-            fail_closed "devcouncil pr-gate: report head_sha does not match metadata head_sha"
-          fi
-
-          case "$STATUS_STATE" in
-            success|failure|error) ;;
-            *)
-              fail_closed "devcouncil pr-gate: invalid status_state in report"
-              ;;
-          esac
-
-          # Defense in depth: never post success if the analysis job itself did not succeed.
-          if [ "$STATUS_STATE" = "success" ] && [ "$ANALYSIS_RESULT" != "success" ]; then
-            fail_closed "devcouncil pr-gate: analysis job did not succeed"
-          fi
-
-          # Verify pr-gate.md carries the sticky comment marker on line 1.
-          if [ "$(head -n 1 "$MD_FILE")" != "<!-- devcouncil:pr-gate -->" ] || ! grep -Fq "<!-- devcouncil:pr-gate -->" "$MD_FILE"; then
-            fail_closed "devcouncil pr-gate: invalid markdown report marker"
-          fi
-
-          # Cross-check BOTH head_sha AND head.repo.id against the live GitHub PR API
-          # so stale artifacts or cross-PR SHA reuse are rejected.
-          LIVE_PR="$(
-            gh api \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"
-          )"
-          LIVE_HEAD_SHA="$(printf '%s' "$LIVE_PR" | jq -r '.head.sha // ""')"
-          LIVE_HEAD_REPO_ID="$(printf '%s' "$LIVE_PR" | jq -r '.head.repo.id // ""')"
-          if ! [[ "$LIVE_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$LIVE_HEAD_SHA" != "$META_HEAD_SHA" ]; then
-            fail_closed "devcouncil pr-gate: artifact head_sha does not match live PR head SHA"
-          fi
-          if [ "$LIVE_HEAD_REPO_ID" != "$META_HEAD_REPO_ID" ]; then
-            fail_closed "devcouncil pr-gate: live PR head repo ID does not match metadata"
-          fi
-
-          # Post commit status on the verified PR head SHA.
-          post_status "$META_HEAD_SHA" "$STATUS_STATE" "$STATUS_DESC"
-
-          # Post or update the bot-authored sticky PR comment (both same-repo and fork PRs).
-          EXISTING_ID="$(
-            gh api --paginate \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-              --jq '.[] | select(.user.type == "Bot" and .user.login == "github-actions[bot]" and (.body | contains("<!-- devcouncil:pr-gate -->"))) | .id' \
-              | head -n 1
-          )"
-          if [ -n "$EXISTING_ID" ]; then
-            gh api \
-              --method PATCH \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" \
-              -F body=@"$MD_FILE" >/dev/null
-          else
-            gh api \
-              --method POST \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-              -F body=@"$MD_FILE" >/dev/null
-          fi
+          chmod +x "$DEVCOUNCIL_BIN"
+          "$DEVCOUNCIL_BIN" pr-gate publish \
+            --workflow-run \
+            --repo "$GITHUB_REPOSITORY" \
+            --repo-id "$GITHUB_REPO_ID" \
+            --head-repo-id "$WORKFLOW_RUN_HEAD_REPO_ID" \
+            --head-sha "$WORKFLOW_RUN_HEAD_SHA" \
+            --artifacts-dir "$ART_DIR" \
+            --analysis-result "$ANALYSIS_RESULT"
