@@ -2168,13 +2168,13 @@ mod tests {
         );
     }
 
-    // Simulate a v30 database (without caller_scope column) and verify opening
-    // migrates cleanly to v31 while preserving legacy rows as uncalled (NULL).
+    // Simulate a v34 database (without caller_scope column) and verify opening
+    // migrates cleanly to v35 while preserving legacy rows as uncalled (NULL).
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "ALTER TABLE generation_dead_symbols DROP COLUMN caller_scope; \
-             PRAGMA user_version = 30;",
+             PRAGMA user_version = 34;",
         )
         .unwrap();
     }
