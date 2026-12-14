@@ -3126,6 +3126,69 @@ impl StackedStore {
         Ok(Some(self.merge_indexed_files(generation, base_files)))
     }
 
+    /// Merged per-generation kind summary without loading base symbol rows or
+    /// payloads — excludes tombstoned/modified base files and adds delta
+    /// worktree extractions.
+    pub(crate) fn generation_kind_stats(
+        &self,
+        allowed_paths: Option<&HashSet<String>>,
+        allowed_kinds: Option<&HashSet<String>>,
+    ) -> Result<Option<devmap_store::GenerationKindStats>> {
+        let Some((analysis, base_counts)) = self.base.generation_path_kind_counts()? else {
+            return Ok(None);
+        };
+        let mut present_kinds = std::collections::BTreeSet::new();
+        let mut total_symbols: u64 = 0;
+        let mut scoped_symbols: u64 = 0;
+        let mut total_files: HashSet<String> = HashSet::new();
+        let mut scoped_files: HashSet<String> = HashSet::new();
+
+        for (path, kind, count) in base_counts {
+            let p = Path::new(&path);
+            if self.overlay.is_file_tombstoned(p) || self.overlay.modified_files.contains_key(p) {
+                continue;
+            }
+            let c = u64::from(count);
+            total_symbols = total_symbols.saturating_add(c);
+            total_files.insert(path.clone());
+            if allowed_paths.is_none_or(|paths| paths.contains(&path)) {
+                present_kinds.insert(kind.clone());
+                if allowed_kinds.is_none_or(|kinds| kinds.contains(&kind)) {
+                    scoped_symbols = scoped_symbols.saturating_add(c);
+                    scoped_files.insert(path);
+                }
+            }
+        }
+
+        for (path, ext) in &self.overlay.added_extractions {
+            if ext.symbols.is_empty() {
+                continue;
+            }
+            total_files.insert(path.clone());
+            let in_path_scope = allowed_paths.is_none_or(|paths| paths.contains(path));
+            for sym in &ext.symbols {
+                total_symbols = total_symbols.saturating_add(1);
+                if in_path_scope {
+                    let kind = sym.kind.as_str();
+                    present_kinds.insert(kind.to_string());
+                    if allowed_kinds.is_none_or(|kinds| kinds.contains(kind)) {
+                        scoped_symbols = scoped_symbols.saturating_add(1);
+                        scoped_files.insert(path.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(Some(devmap_store::GenerationKindStats {
+            present_kinds,
+            total_symbols: u32::try_from(total_symbols).unwrap_or(u32::MAX),
+            total_symbol_files: u32::try_from(total_files.len()).unwrap_or(u32::MAX),
+            scoped_symbols: u32::try_from(scoped_symbols).unwrap_or(u32::MAX),
+            scoped_kind_files: u32::try_from(scoped_files.len()).unwrap_or(u32::MAX),
+            analysis,
+        }))
+    }
+
     /// Merge base `ask_fts` BM25 candidates with delta worktree extractions,
     /// filtering out tombstoned/modified base files and scoring delta symbols
     /// on the same BM25 scale.
@@ -3134,19 +3197,28 @@ impl StackedStore {
         query_terms: &[String],
         coverage_probe_terms: &[String],
         limit: usize,
-        allowed_paths: Option<&HashSet<String>>,
+        opts: devmap_store::AskFtsOptions<'_>,
     ) -> Result<Option<devmap_store::AskFtsPage>> {
         use devmap_store::ask_fts::{
             bm25_score_columns, tokenize_for_fts, MAX_ASK_FTS_DOCSTRING_TOKENS,
         };
 
+        let allowed_paths = opts.allowed_paths;
+        let allowed_kinds = opts.allowed_kinds;
+        let names_only = opts.names_only;
+
         let base_limit = limit.saturating_add(self.overlay.modified_files.len() * 16 + 64);
+        let base_opts = devmap_store::AskFtsOptions {
+            allowed_paths,
+            allowed_kinds,
+            names_only,
+            need_bm25_stats: true,
+        };
         let Some(mut page) = self.base.ask_fts_candidates(
             query_terms,
             coverage_probe_terms,
             base_limit,
-            allowed_paths,
-            true,
+            base_opts,
         )?
         else {
             return Ok(None);
@@ -3181,16 +3253,23 @@ impl StackedStore {
             if allowed_paths.is_some_and(|paths| !paths.contains(path)) {
                 continue;
             }
-            delta_scoped_symbols = delta_scoped_symbols.saturating_add(sym_count);
 
             for sym in &ext.symbols {
+                if allowed_kinds.is_some_and(|kinds| !kinds.contains(sym.kind.as_str())) {
+                    continue;
+                }
+                delta_scoped_symbols = delta_scoped_symbols.saturating_add(1);
+
                 let name_tokens = tokenize_for_fts(&sym.name, None);
                 let qualified_name_tokens = tokenize_for_fts(&sym.qualified_name, None);
-                let docstring_tokens = sym
-                    .docstring
-                    .as_deref()
-                    .map(|doc| tokenize_for_fts(doc, Some(MAX_ASK_FTS_DOCSTRING_TOKENS)))
-                    .unwrap_or_default();
+                let docstring_tokens = if names_only {
+                    String::new()
+                } else {
+                    sym.docstring
+                        .as_deref()
+                        .map(|doc| tokenize_for_fts(doc, Some(MAX_ASK_FTS_DOCSTRING_TOKENS)))
+                        .unwrap_or_default()
+                };
 
                 // Record any coverage probe terms present in delta symbols.
                 if !coverage_probe_terms.is_empty() {
@@ -3215,6 +3294,7 @@ impl StackedStore {
                     total_docs,
                     avg_doc_len,
                     &page.doc_freqs,
+                    names_only,
                 );
                 if score > 0.0 {
                     delta_matches = delta_matches.saturating_add(1);
