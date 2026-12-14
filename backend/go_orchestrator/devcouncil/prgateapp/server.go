@@ -3,6 +3,7 @@ package prgateapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,19 +27,59 @@ const (
 	DefaultRateLimitPerMinute = 30
 )
 
+// AgenticRunRequest carries the verified metered capability envelope and PR
+// context handed to an optional hosted AgenticRunner.
+type AgenticRunRequest struct {
+	Owner          string
+	Repo           string
+	CloneURL       string
+	InstallToken   string
+	BaseSHA        string
+	HeadSHA        string
+	PullNumber     int
+	Private        bool
+	DeliveryID     string
+	ReservationID  string
+	BudgetEnvelope string
+	USDCeilingNano uint64
+	Deterministic  prgate.Report
+}
+
+// AgenticRunResult carries the privacy-safe review summary and exact metered
+// token/nano-USD spend reported by an AgenticRunner for settlement.
+type AgenticRunResult struct {
+	SummaryMarkdown string
+	Annotations     []CheckRunAnnotation
+	InputTokens     uint64
+	OutputTokens    uint64
+	SpendNano       uint64
+}
+
+// AgenticRunner executes optional metered agentic PR review under a verified
+// HMAC-signed gpbe_ budget envelope.
+type AgenticRunner interface {
+	RunAgentic(ctx context.Context, req AgenticRunRequest) (AgenticRunResult, error)
+}
+
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
-	WebhookSecret      string
-	GitHub             GitHubClient
-	Entitlements       EntitlementChecker
-	Runner             Runner
-	Scrubber           *redact.Scrubber
-	Deliveries         *DeliveryCache
-	RateLimiter        *KeyedRateLimiter
-	WorkerCount        int
-	QueueCapacity      int
-	JobTimeout         time.Duration
-	RateLimitPerMinute int
+	WebhookSecret            string
+	GitHub                   GitHubClient
+	Entitlements             EntitlementChecker
+	Settler                  EntitlementSettler
+	Runner                   Runner
+	AgenticRunner            AgenticRunner
+	BudgetEnvelopeKey        *[32]byte
+	RequestMetered           bool
+	EstimatedMeteredCostNano uint64
+	Now                      func() time.Time
+	Scrubber                 *redact.Scrubber
+	Deliveries               *DeliveryCache
+	RateLimiter              *KeyedRateLimiter
+	WorkerCount              int
+	QueueCapacity            int
+	JobTimeout               time.Duration
+	RateLimitPerMinute       int
 }
 
 type prGateJob struct {
@@ -341,6 +382,7 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	publishFinal := func(req CheckRunRequest) {
+		scrubCheckRunRequest(&req)
 		var postErr error
 		if checkRunID > 0 {
 			_, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
@@ -354,50 +396,245 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	// Entitlement gate:
-	//   - Public repositories ALWAYS run free and never consult the relay.
+	//   - Public repositories ALWAYS run deterministic checks free and never
+	//     consult the relay.
 	//   - Private / internal repositories require server-side HMAC-authenticated
-	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
+	//     entitlement from `gitpulse-relay`. Base entitlement fails closed on
+	//     missing plans / repo quota / relay outages, while HTTP 402 or missing
+	//     consent on the metered lane degrades to deterministic-only execution.
+	var entRes EntitlementResult
 	if !ev.Repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
+		var deniedCheck *CheckRunRequest
+		entRes, deniedCheck = s.authorizePrivateRepo(ctx, job.deliveryID, ev, job.owner, job.repoName)
+		if deniedCheck != nil {
+			if entRes.MeteredAgentic != nil && entRes.MeteredAgentic.ReservationID != "" {
+				s.settleMetered(ctx, SettlementRequest{
+					DeliveryID:     job.deliveryID,
+					HeadSHA:        ev.PullRequest.Head.SHA,
+					ReservationID:  entRes.MeteredAgentic.ReservationID,
+					InstallationID: ev.Installation.ID,
+					RepositoryID:   fmt.Sprintf("%d", ev.Repository.ID),
+					Status:         SettlementStatusReleased,
+					SpendNano:      0,
+					RetainHold:     false,
+					ReasonCode:     "base_entitlement_denied",
+				})
+			}
 			publishFinal(*deniedCheck)
 			return
 		}
+		// Release any reservation attached to an unbilled metered refusal (e.g. HTTP 402).
+		if entRes.MeteredAgentic != nil && !entRes.MeteredAllowed() && entRes.MeteredAgentic.ReservationID != "" {
+			s.settleMetered(ctx, SettlementRequest{
+				DeliveryID:     job.deliveryID,
+				HeadSHA:        ev.PullRequest.Head.SHA,
+				ReservationID:  entRes.MeteredAgentic.ReservationID,
+				InstallationID: ev.Installation.ID,
+				RepositoryID:   fmt.Sprintf("%d", ev.Repository.ID),
+				Status:         SettlementStatusReleased,
+				SpendNano:      0,
+				RetainHold:     false,
+				ReasonCode:     entRes.MeteredAgentic.ReasonCode,
+			})
+		}
 	}
 
-	// Dispatch pluggable PR Gate runner.
+	releaseUnusedHold := func(reasonCode string) {
+		if entRes.MeteredAgentic == nil || entRes.MeteredAgentic.ReservationID == "" {
+			return
+		}
+		s.settleMetered(ctx, SettlementRequest{
+			DeliveryID:     job.deliveryID,
+			HeadSHA:        ev.PullRequest.Head.SHA,
+			ReservationID:  entRes.MeteredAgentic.ReservationID,
+			InstallationID: ev.Installation.ID,
+			RepositoryID:   fmt.Sprintf("%d", ev.Repository.ID),
+			Status:         SettlementStatusReleased,
+			SpendNano:      0,
+			RetainHold:     false,
+			ReasonCode:     sanitizeCode(reasonCode),
+		})
+	}
+
+	// Dispatch pluggable deterministic PR Gate runner.
 	var checkReq CheckRunRequest
 	if s.cfg.Runner == nil {
+		releaseUnusedHold("runner_unconfigured")
 		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
-	} else {
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
-		}
-		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
-		if cloneURL == "" {
-			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
-		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-			Owner:        job.owner,
-			Repo:         job.repoName,
-			CloneURL:     cloneURL,
-			InstallToken: installToken,
-			BaseSHA:      ev.PullRequest.Base.SHA,
-			HeadSHA:      ev.PullRequest.Head.SHA,
-			PullNumber:   prNum,
-			Private:      !ev.Repository.IsPublic(),
-		})
-		if runErr != nil {
-			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
-		} else {
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+		publishFinal(checkReq)
+		return
+	}
+
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+	}
+	report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
+		Owner:        job.owner,
+		Repo:         job.repoName,
+		CloneURL:     cloneURL,
+		InstallToken: installToken,
+		BaseSHA:      ev.PullRequest.Base.SHA,
+		HeadSHA:      ev.PullRequest.Head.SHA,
+		PullNumber:   prNum,
+		Private:      !ev.Repository.IsPublic(),
+	})
+	if runErr != nil {
+		releaseUnusedHold("deterministic_failed")
+		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+		publishFinal(checkReq)
+		return
+	}
+	checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+
+	// Optional metered agentic lane: never alters deterministic conclusion.
+	if entRes.MeteredAgentic != nil {
+		switch {
+		case !entRes.MeteredAllowed():
+			appendCheckRunSummary(&checkReq, buildMeteredSkippedNotice(entRes.MeteredAgentic.ReasonCode, entRes.MeteredAgentic.ConsentRequired))
+		case s.cfg.AgenticRunner == nil:
+			releaseUnusedHold("agentic_runner_unconfigured")
+		default:
+			cap := entRes.MeteredAgentic
+			claims, verifyErr := s.verifyMeteredEnvelope(cap)
+			if verifyErr != nil {
+				releaseUnusedHold("invalid_budget_envelope")
+				appendCheckRunSummary(&checkReq, buildMeteredSkippedNotice("invalid_budget_envelope", false))
+			} else {
+				agenticRes, agenticErr := s.runAgenticSafe(ctx, AgenticRunRequest{
+					Owner:          job.owner,
+					Repo:           job.repoName,
+					CloneURL:       cloneURL,
+					InstallToken:   installToken,
+					BaseSHA:        ev.PullRequest.Base.SHA,
+					HeadSHA:        ev.PullRequest.Head.SHA,
+					PullNumber:     prNum,
+					Private:        !ev.Repository.IsPublic(),
+					DeliveryID:     job.deliveryID,
+					ReservationID:  cap.ReservationID,
+					BudgetEnvelope: cap.BudgetEnvelope,
+					USDCeilingNano: claims.USDCeilingNano,
+					Deterministic:  report,
+				})
+				if agenticErr != nil {
+					status := SettlementStatusFailed
+					reason := "metered_agentic_failed"
+					if errors.Is(agenticErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						status = SettlementStatusTimedOut
+						reason = "metered_agentic_timeout"
+					}
+					holdNano := cap.ReservedNano
+					if holdNano == 0 {
+						holdNano = claims.USDCeilingNano
+					}
+					if cap.ReservationID != "" {
+						s.settleMetered(ctx, SettlementRequest{
+							DeliveryID:     job.deliveryID,
+							HeadSHA:        ev.PullRequest.Head.SHA,
+							ReservationID:  cap.ReservationID,
+							InstallationID: ev.Installation.ID,
+							RepositoryID:   fmt.Sprintf("%d", ev.Repository.ID),
+							Status:         status,
+							SpendNano:      holdNano,
+							RetainHold:     true,
+							ReasonCode:     reason,
+						})
+					}
+					appendCheckRunSummary(&checkReq, buildMeteredSkippedNotice(reason, false))
+				} else {
+					if cap.ReservationID != "" {
+						s.settleMetered(ctx, SettlementRequest{
+							DeliveryID:     job.deliveryID,
+							HeadSHA:        ev.PullRequest.Head.SHA,
+							ReservationID:  cap.ReservationID,
+							InstallationID: ev.Installation.ID,
+							RepositoryID:   fmt.Sprintf("%d", ev.Repository.ID),
+							Status:         SettlementStatusCompleted,
+							InputTokens:    agenticRes.InputTokens,
+							OutputTokens:   agenticRes.OutputTokens,
+							SpendNano:      agenticRes.SpendNano,
+							RetainHold:     false,
+						})
+					}
+					if md := strings.TrimSpace(ScrubBudgetEnvelopes(agenticRes.SummaryMarkdown)); md != "" {
+						appendCheckRunSummary(&checkReq, "\n\n---\n#### Metered Agentic Review\n\n"+md)
+					}
+					for _, ann := range agenticRes.Annotations {
+						if len(checkReq.Output.Annotations) >= MaxCheckRunAnnotations {
+							break
+						}
+						if err := gitrev.CheckRepoPath(ann.Path); err != nil {
+							continue
+						}
+						ann.Title = sanitizeAnnotationText(ScrubBudgetEnvelopes(ann.Title))
+						ann.Message = sanitizeAnnotationText(ScrubBudgetEnvelopes(ann.Message))
+						checkReq.Output.Annotations = append(checkReq.Output.Annotations, ann)
+					}
+				}
+			}
 		}
 	}
 
 	publishFinal(checkReq)
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {
+func (s *Server) now() time.Time {
+	if s.cfg.Now != nil {
+		return s.cfg.Now()
+	}
+	return time.Now()
+}
+
+func (s *Server) verifyMeteredEnvelope(cap *MeteredAgenticCapability) (BudgetEnvelopeClaims, error) {
+	if cap == nil {
+		return BudgetEnvelopeClaims{}, errors.New("missing metered capability")
+	}
+	if s.cfg.BudgetEnvelopeKey == nil {
+		return BudgetEnvelopeClaims{}, errors.New("budget envelope signing key is not configured")
+	}
+	nowMs := uint64(max(0, s.now().UnixMilli()))
+	claims, err := VerifyBudgetEnvelopeAt(cap.BudgetEnvelope, *s.cfg.BudgetEnvelopeKey, nowMs)
+	if err != nil {
+		return BudgetEnvelopeClaims{}, errors.New(ScrubBudgetEnvelopes(err.Error()))
+	}
+	if claims.USDCeilingNano == 0 {
+		return BudgetEnvelopeClaims{}, errors.New("budget envelope usd_ceiling_nano must be positive")
+	}
+	if cap.USDCeilingNano > 0 && claims.USDCeilingNano > cap.USDCeilingNano {
+		return BudgetEnvelopeClaims{}, errors.New("budget envelope usd_ceiling_nano exceeds relay authorization")
+	}
+	return claims, nil
+}
+
+func (s *Server) runAgenticSafe(ctx context.Context, req AgenticRunRequest) (res AgenticRunResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("agentic runner panicked: %s", ScrubBudgetEnvelopes(fmt.Sprint(r)))
+		}
+	}()
+	return s.cfg.AgenticRunner.RunAgentic(ctx, req)
+}
+
+func (s *Server) settleMetered(ctx context.Context, req SettlementRequest) {
+	settler := s.cfg.Settler
+	if settler == nil {
+		if sImpl, ok := s.cfg.Entitlements.(EntitlementSettler); ok {
+			settler = sImpl
+		}
+	}
+	if settler == nil || strings.TrimSpace(req.ReservationID) == "" {
+		return
+	}
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	_, _ = settler.SettleMeteredRun(settleCtx, req)
+}
+
+func (s *Server) authorizePrivateRepo(ctx context.Context, deliveryID string, ev PullRequestEvent, owner, repoName string) (EntitlementResult, *CheckRunRequest) {
 	headSHA := ev.PullRequest.Head.SHA
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
@@ -410,7 +647,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 				Summary: "Private repository verification requires server-side entitlement verification via GitPulse Relay. Entitlement checking is not configured on this app instance; failing closed.",
 			},
 		}
-		return &req
+		return EntitlementResult{}, &req
 	}
 
 	entReq := EntitlementRequest{
@@ -421,18 +658,24 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 		RepositoryOwnerID:    ev.Repository.Owner.ID,
 		RepositoryVisibility: ev.Repository.NormalizedVisibility(),
 	}
+	if s.cfg.RequestMetered || s.cfg.AgenticRunner != nil {
+		entReq.DeliveryID = deliveryID
+		entReq.RequestMetered = true
+		entReq.EstimatedCostNano = s.cfg.EstimatedMeteredCostNano
+	}
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
-	if err == nil && res.Allowed {
-		return nil
+	if err == nil && res.DeterministicAllowed() {
+		return res, nil
 	}
 
+	det := res.EffectiveDeterministic()
 	conclusion := "failure"
 	title := "DevCouncil PR Gate: entitlement verification failed"
 	summary := "Private repository entitlement verification could not be completed; failing closed."
 
-	if err == nil && (res.QuotaLimited || res.TierRequired || res.ReasonCode == "pr_gate_quota_exceeded" || res.ReasonCode == "quota_exceeded" || res.ReasonCode == "feature_required" || res.ReasonCode == "account_not_found" || res.ReasonCode == "tier_required" || res.ReasonCode == "entitlement_denied") {
+	if err == nil && (det.QuotaLimited || det.TierRequired || det.ReasonCode == "pr_gate_quota_exceeded" || det.ReasonCode == "quota_exceeded" || det.ReasonCode == "feature_required" || det.ReasonCode == "account_not_found" || det.ReasonCode == "tier_required" || det.ReasonCode == "entitlement_denied") {
 		conclusion = "action_required"
-		if res.QuotaLimited || strings.Contains(res.ReasonCode, "quota") {
+		if det.QuotaLimited || strings.Contains(det.ReasonCode, "quota") {
 			title = "DevCouncil PR Gate: private repository quota exceeded"
 			summary = "This private repository has exceeded its hosted DevCouncil PR Gate quota. Upgrade your GitPulse / DevCouncil subscription plan to resume private PR verification. Public repositories always run free."
 		} else {
@@ -441,7 +684,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 		}
 	}
 
-	if code := sanitizeCode(res.ReasonCode); code != "" {
+	if code := sanitizeCode(det.ReasonCode); code != "" {
 		summary += "\n\nReason code: `" + code + "`"
 	}
 
@@ -455,7 +698,46 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEven
 			Summary: summary,
 		},
 	}
-	return &req
+	return res, &req
+}
+
+func buildMeteredSkippedNotice(reasonCode string, consentRequired bool) string {
+	code := sanitizeCode(reasonCode)
+	if consentRequired || code == ReasonCodeMeteredConsentRequired {
+		return "\n\n---\n**Metered Agentic Review:** Skipped because opt-in metered compute consent is required (`" + ReasonCodeMeteredConsentRequired + "`). Deterministic PR Gate checks ran normally."
+	}
+	if code == "" {
+		code = "metered_credits_exhausted"
+	}
+	switch code {
+	case "metered_agentic_timeout", "metered_agentic_failed", "invalid_budget_envelope":
+		return "\n\n---\n**Metered Agentic Review:** Skipped because metered execution could not be completed (`" + code + "`). Deterministic PR Gate checks ran normally."
+	default:
+		return "\n\n---\n**Metered Agentic Review:** Skipped because metered credits are unavailable (`" + code + "`). Deterministic PR Gate checks ran normally."
+	}
+}
+
+func appendCheckRunSummary(req *CheckRunRequest, extra string) {
+	if req == nil || extra == "" {
+		return
+	}
+	combined := ScrubBudgetEnvelopes(req.Output.Summary + extra)
+	if len(combined) > MaxCheckRunSummaryBytes {
+		combined = combined[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
+	}
+	req.Output.Summary = combined
+}
+
+func scrubCheckRunRequest(req *CheckRunRequest) {
+	if req == nil {
+		return
+	}
+	req.Output.Title = ScrubBudgetEnvelopes(req.Output.Title)
+	req.Output.Summary = ScrubBudgetEnvelopes(req.Output.Summary)
+	for i := range req.Output.Annotations {
+		req.Output.Annotations[i].Title = ScrubBudgetEnvelopes(req.Output.Annotations[i].Title)
+		req.Output.Annotations[i].Message = ScrubBudgetEnvelopes(req.Output.Annotations[i].Message)
+	}
 }
 
 func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {

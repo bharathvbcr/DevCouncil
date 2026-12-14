@@ -98,11 +98,21 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	var budgetKey *[32]byte
+	if budgetKeyPath := strings.TrimSpace(os.Getenv(prgateapp.BudgetKeyPathEnv)); budgetKeyPath != "" {
+		k, err := prgateapp.LoadBudgetKeyAt(budgetKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("load %s: %w", prgateapp.BudgetKeyPathEnv, err)
+		}
+		budgetKey = &k
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
 		Runner:             runner,
+		BudgetEnvelopeKey:  budgetKey,
 		Scrubber:           scrubber,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
