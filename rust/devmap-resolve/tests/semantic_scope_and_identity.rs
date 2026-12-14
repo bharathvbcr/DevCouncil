@@ -224,7 +224,7 @@ fn ra2_both_same_named_methods_remain_distinct_ambiguous_candidates() {
         .iter()
         .find(|u| u.callee_name == "ping" && u.source_symbol == "c.py::run")
         .expect("the bare site is recorded");
-    let Resolution::AmbiguousGlobal { candidates, .. } = &row.resolution else {
+    let Resolution::AmbiguousGlobal { candidates, .. } = row.resolution.as_ref() else {
         panic!("expected AmbiguousGlobal, got {:?}", row.resolution);
     };
     assert_eq!(
@@ -267,7 +267,7 @@ fn ra2_ambiguity_caps_count_distinct_identities_in_one_file() {
         .iter()
         .find(|u| u.callee_name == "ping")
         .expect("ledger row");
-    match &entry.resolution {
+    match entry.resolution.as_ref() {
         Resolution::AmbiguousGlobal { candidates, .. } => {
             assert_eq!(candidates.len(), 40);
         }

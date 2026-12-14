@@ -336,7 +336,7 @@ fn a_call_through_an_interface_with_too_many_implementers_is_one_ledger_row() {
     );
     assert!(
         result.unresolved.iter().any(|row| row.callee_name == "load"
-            && matches!(row.resolution, Resolution::Dispatch { ref candidates, .. } if candidates.len() == 20)),
+            && matches!(row.resolution.as_ref(), Resolution::Dispatch { ref candidates, .. } if candidates.len() == 20)),
         "and the whole candidate list is kept on one ledger row"
     );
     assert!(

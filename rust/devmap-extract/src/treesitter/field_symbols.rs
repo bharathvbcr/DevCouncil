@@ -72,6 +72,7 @@ fn push_field_symbol(
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     });
 }
 

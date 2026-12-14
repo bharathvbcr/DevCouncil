@@ -585,3 +585,146 @@ fn an_evidence_budget_that_fits_one_hit_spends_it_on_the_implementation() {
     assert_eq!(first.files[0].file_path, "app/redact.py", "{first:#?}");
     assert!(first.truncated, "the test was cut, and says so: {first:#?}");
 }
+
+#[test]
+fn stacked_worktree_delta_merges_added_and_modified_docstrings_with_base_ask_fts() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-ask-stacked-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let base_repo = dir.join("base");
+    let lane_repo = dir.join("lane");
+    std::fs::create_dir_all(&base_repo).unwrap();
+
+    let git = |cwd: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    // Base files
+    std::fs::write(
+        base_repo.join("keep.py"),
+        "def keep_base_handler():\n    \"\"\"handles base quantum routing\"\"\"\n    return 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base_repo.join("edit.py"),
+        "def old_removed_symbol():\n    \"\"\"obsolete legacy wording\"\"\"\n    return 2\n",
+    )
+    .unwrap();
+    std::fs::write(base_repo.join(".gitignore"), ".devmap/\n.devcouncil/\n").unwrap();
+    git(&base_repo, &["init", "-b", "main"]);
+    git(&base_repo, &["add", "."]);
+    git(&base_repo, &["commit", "-m", "initial"]);
+
+    // Build base store
+    let base_db = devmap_extract::paths::store_path(&base_repo);
+    std::fs::create_dir_all(base_db.parent().unwrap()).unwrap();
+    let mut extractions: Vec<Extraction> = ["keep.py", "edit.py"]
+        .iter()
+        .map(|p| extract_file(p, &std::fs::read_to_string(base_repo.join(p)).unwrap()))
+        .collect();
+    for ext in &mut extractions {
+        for sym in &mut ext.symbols {
+            if sym.name == "keep_base_handler" {
+                sym.docstring = Some("handles base quantum routing".to_string());
+            } else if sym.name == "old_removed_symbol" {
+                sym.docstring = Some("obsolete legacy wording".to_string());
+            }
+        }
+    }
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let base_store = Store::open(&base_db).unwrap();
+    base_store
+        .bind_repo_root(&base_repo.canonicalize().unwrap())
+        .unwrap();
+    let head = git(&base_repo, &["rev-parse", "HEAD"]);
+    base_store
+        .save_generation_with_metadata(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+            &head,
+        )
+        .unwrap();
+    let _ = base_store.write_latest_csr_sidecar().unwrap();
+    drop(base_store);
+
+    // Create a git worktree lane and provision stacked store over base
+    git(
+        &base_repo,
+        &["worktree", "add", "-b", "lane", lane_repo.to_str().unwrap()],
+    );
+    devmap_query::provision_stacked_worktree(&base_repo, &lane_repo).unwrap();
+
+    // Modify edit.py in the lane with a new symbol
+    std::fs::write(
+        lane_repo.join("edit.py"),
+        "def dispatch_nebula_telemetry():\n    return 3\n",
+    )
+    .unwrap();
+    let mut stacked = devmap_query::StackedStore::open(&lane_repo).unwrap();
+    stacked.sync_worktree().unwrap();
+
+    let engine = StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+
+    // 1. Delta symbol is found
+    let delta_hits = engine
+        .ask("nebula telemetry", 10_000, ASK_DEFAULT_MIN_CONFIDENCE)
+        .unwrap();
+    assert!(
+        delta_hits
+            .items
+            .iter()
+            .any(|h| h.symbol_name == "dispatch_nebula_telemetry"),
+        "delta symbol must be found: {delta_hits:?}"
+    );
+
+    // 2. Unmodified base docstring/symbol is still found
+    let base_hits = engine
+        .ask("quantum routing", 10_000, ASK_DEFAULT_MIN_CONFIDENCE)
+        .unwrap();
+    assert!(
+        base_hits
+            .items
+            .iter()
+            .any(|h| h.symbol_name == "keep_base_handler"),
+        "base symbol/docstring must be found: {base_hits:?}"
+    );
+
+    // 3. Replaced base symbol/docstring is tombstoned and excluded
+    let stale_hits = engine
+        .ask(
+            "obsolete legacy wording",
+            10_000,
+            ASK_DEFAULT_MIN_CONFIDENCE,
+        )
+        .unwrap();
+    assert!(
+        stale_hits.items.is_empty(),
+        "modified base file's old docstring must be excluded: {stale_hits:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
