@@ -153,6 +153,7 @@ pub(crate) fn extract_field_type(
             enclosing_symbol: Some(enclosing.clone()),
             assigned_to: Some(field.name.clone()),
             receiver_expr: None,
+            access_mode: None,
         });
     }
     // A field held through `Arc`/`Rc`/`Box` records the wrapper in its own
@@ -170,6 +171,7 @@ pub(crate) fn extract_field_type(
                 enclosing_symbol: Some(enclosing.clone()),
                 assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_HELD_BY)),
                 receiver_expr: None,
+                access_mode: None,
             });
         }
     }
@@ -186,6 +188,7 @@ pub(crate) fn extract_field_type(
                     enclosing_symbol: Some(enclosing.clone()),
                     assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_UPGRADE_SLOT)),
                     receiver_expr: None,
+                    access_mode: None,
                 });
             }
             if let Some(inner) = crate::treesitter::rust_inner_target(ty_node, source) {
@@ -196,6 +199,7 @@ pub(crate) fn extract_field_type(
                     enclosing_symbol: Some(enclosing.clone()),
                     assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_INNER_SLOT)),
                     receiver_expr: None,
+                    access_mode: None,
                 });
             }
             if let Some(elem) = crate::treesitter::rust_elem_target(ty_node, source) {
@@ -206,6 +210,7 @@ pub(crate) fn extract_field_type(
                     enclosing_symbol: Some(enclosing.clone()),
                     assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_ELEM_SLOT)),
                     receiver_expr: None,
+                    access_mode: None,
                 });
             }
         }
@@ -226,6 +231,7 @@ pub(crate) fn extract_field_type(
                 enclosing_symbol: Some(callable),
                 assigned_to: Some(field.name.clone()),
                 receiver_expr: None,
+                access_mode: None,
             });
         }
     }
@@ -236,6 +242,7 @@ pub(crate) fn extract_field_type(
         enclosing_symbol: Some(enclosing),
         assigned_to: Some(field.name),
         receiver_expr: None,
+        access_mode: None,
     });
     Some(())
 }

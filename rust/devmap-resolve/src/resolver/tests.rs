@@ -581,42 +581,113 @@ pub fn invoke(r: &Runner) {\n\
 
 #[test]
 #[cfg(feature = "parse")]
+fn rust_receiver_allows_cross_crate_pub_trait_and_trait_impl_methods() {
+    let result = resolve_files(&[
+        (
+            "crate_a/src/lib.rs",
+            "\
+pub trait Speak {
+    fn speak(&self);
+}
+pub struct Dog;
+impl Speak for Dog {
+    fn speak(&self) {}
+}
+trait HiddenTrait {
+    fn whisper(&self);
+}
+struct HiddenDog;
+impl Speak for HiddenDog {
+    fn speak(&self) {}
+}
+",
+        ),
+        (
+            "crate_b/src/lib.rs",
+            "\
+pub fn call_dyn(s: &dyn Speak) {
+    s.speak();
+}
+pub fn call_dog(d: &Dog) {
+    d.speak();
+}
+pub fn call_hidden_trait(h: &dyn HiddenTrait) {
+    h.whisper();
+}
+pub fn call_hidden_dog(h: &HiddenDog) {
+    h.speak();
+}
+",
+        ),
+    ]);
+    let from_dyn = call_targets(&result, "::call_dyn");
+    assert!(
+        from_dyn.iter().any(|(target, kind)| {
+            target == "crate_a/src/lib.rs::Speak.speak" && kind == "ReceiverType"
+        }),
+        "cross-crate pub trait method must bind as ReceiverType; got {from_dyn:?}"
+    );
+    let from_dog = call_targets(&result, "::call_dog");
+    assert!(
+        from_dog.iter().any(|(target, kind)| {
+            target == "crate_a/src/lib.rs::Dog.speak" && kind == "ReceiverType"
+        }),
+        "cross-crate trait-impl method on pub struct must bind as ReceiverType; got {from_dog:?}"
+    );
+    let from_hidden_trait = call_targets(&result, "::call_hidden_trait");
+    assert!(
+        from_hidden_trait
+            .iter()
+            .all(|(target, _)| target != "crate_a/src/lib.rs::HiddenTrait.whisper"),
+        "cross-crate private trait method must not bind; got {from_hidden_trait:?}"
+    );
+    let from_hidden_dog = call_targets(&result, "::call_hidden_dog");
+    assert!(
+        from_hidden_dog
+            .iter()
+            .all(|(target, _)| target != "crate_a/src/lib.rs::HiddenDog.speak"),
+        "cross-crate trait-impl method on private struct must not bind; got {from_hidden_dog:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
 fn rust_receiver_resolves_associated_type_field_chain() {
     let result = resolve_files(&[
         (
             "rt/src/lib.rs",
             "\
-pub mod window;\n\
-pub trait WindowDispatch<T> {\n\
-    fn scale_factor(&self) -> f64;\n\
-}\n\
-pub trait Runtime<T> {\n\
-    type WindowDispatcher: WindowDispatch<T, Runtime = Self>;\n\
-}\n\
+pub mod window;
+pub trait WindowDispatch<T> {
+    fn scale_factor(&self) -> f64;
+}
+pub trait Runtime<T> {
+    type WindowDispatcher: WindowDispatch<T, Runtime = Self>;
+}
 ",
         ),
         (
             "rt/src/window.rs",
             "\
-use crate::Runtime;\n\
-pub struct DetachedWindow<T, R: Runtime<T>> {\n\
-    pub dispatcher: R::WindowDispatcher,\n\
-}\n\
+use crate::Runtime;
+pub struct DetachedWindow<T, R: Runtime<T>> {
+    pub dispatcher: R::WindowDispatcher,
+}
 ",
         ),
         (
             "app/src/window.rs",
             "\
-use rt::window::DetachedWindow;\n\
-use rt::{Runtime, WindowDispatch};\n\
-pub struct Window<R: Runtime<()>> {\n\
-    pub window: DetachedWindow<(), R>,\n\
-}\n\
-impl<R: Runtime<()>> Window<R> {\n\
-    pub fn scale_factor(&self) -> f64 {\n\
-        self.window.dispatcher.scale_factor()\n\
-    }\n\
-}\n\
+use rt::window::DetachedWindow;
+use rt::{Runtime, WindowDispatch};
+pub struct Window<R: Runtime<()>> {
+    pub window: DetachedWindow<(), R>,
+}
+impl<R: Runtime<()>> Window<R> {
+    pub fn scale_factor(&self) -> f64 {
+        self.window.dispatcher.scale_factor()
+    }
+}
 ",
         ),
     ]);
@@ -637,51 +708,51 @@ fn rust_crate_root_alias_resolves_associated_type_field_chain() {
         (
             "rt/src/lib.rs",
             "\
-pub mod window;\n\
-pub trait WindowDispatch<T> {\n\
-    fn set_title(&self, title: &str);\n\
-}\n\
-pub trait Runtime<T> {\n\
-    type WindowDispatcher: WindowDispatch<T, Runtime = Self>;\n\
-}\n\
+pub mod window;
+pub trait WindowDispatch<T> {
+    fn set_title(&self, title: &str);
+}
+pub trait Runtime<T> {
+    type WindowDispatcher: WindowDispatch<T, Runtime = Self>;
+}
 ",
         ),
         (
             "rt/src/window.rs",
             "\
-use crate::Runtime;\n\
-pub struct DetachedWindow<T, R: Runtime<T>> {\n\
-    pub dispatcher: R::WindowDispatcher,\n\
-}\n\
+use crate::Runtime;
+pub struct DetachedWindow<T, R: Runtime<T>> {
+    pub dispatcher: R::WindowDispatcher,
+}
 ",
         ),
         ("other/src/window.rs", "pub struct Window { pub id: u32 }\n"),
         (
             "app/src/lib.rs",
             "\
-pub mod window;\n\
-use rt as runtime;\n\
-pub use rt::Runtime;\n\
+pub mod window;
+use rt as runtime;
+pub use rt::Runtime;
 ",
         ),
         (
             "app/src/window/mod.rs",
             "\
-use crate::{\n\
-    Runtime,\n\
-    runtime::{\n\
-        WindowDispatch,\n\
-        window::DetachedWindow,\n\
-    },\n\
-};\n\
-pub struct Window<R: Runtime<()>> {\n\
-    pub(crate) window: DetachedWindow<(), R>,\n\
-}\n\
-impl<R: Runtime<()>> Window<R> {\n\
-    pub fn set_title(&self, title: &str) {\n\
-        self.window.dispatcher.set_title(title);\n\
-    }\n\
-}\n\
+use crate::{
+    Runtime,
+    runtime::{
+        WindowDispatch,
+        window::DetachedWindow,
+    },
+};
+pub struct Window<R: Runtime<()>> {
+    pub(crate) window: DetachedWindow<(), R>,
+}
+impl<R: Runtime<()>> Window<R> {
+    pub fn set_title(&self, title: &str) {
+        self.window.dispatcher.set_title(title);
+    }
+}
 ",
         ),
     ]);
@@ -701,37 +772,37 @@ fn rust_struct_tuple_destructuring_and_map_elem_resolution() {
     let result = resolve_files(&[(
         "src/lib.rs",
         "\
-use std::cell::RefCell;\n\
-use std::collections::HashMap;\n\
-use std::rc::Rc;\n\
-use std::sync::Arc;\n\
-pub struct NativeWindow;\n\
-impl NativeWindow {\n\
-    pub fn scale_factor(&self) -> f64 { 1.0 }\n\
-}\n\
-pub struct WebView;\n\
-impl WebView {\n\
-    pub fn evaluate_script(&self, s: &str) {}\n\
-}\n\
-pub struct WindowWrapper {\n\
-    pub inner: Option<Arc<NativeWindow>>,\n\
-    pub webviews: Vec<WebView>,\n\
-}\n\
-pub struct WindowsStore(pub Rc<RefCell<HashMap<u32, WindowWrapper>>>);\n\
-pub struct Ctx<'a> {\n\
-    pub windows: &'a WindowsStore,\n\
-}\n\
-pub fn handle(ctx: Ctx<'_>, id: u32) {\n\
-    let Ctx { windows } = ctx;\n\
-    let w = windows.0.borrow().get(&id).map(|w| (\n\
-        w.inner.clone(),\n\
-        w.webviews.iter().find(|_| true).cloned(),\n\
-    ));\n\
-    if let Some((Some(window), Some(webview))) = w {\n\
-        let _ = window.scale_factor();\n\
-        webview.evaluate_script(\"hi\");\n\
-    }\n\
-}\n\
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+pub struct NativeWindow;
+impl NativeWindow {
+    pub fn scale_factor(&self) -> f64 { 1.0 }
+}
+pub struct WebView;
+impl WebView {
+    pub fn evaluate_script(&self, s: &str) {}
+}
+pub struct WindowWrapper {
+    pub inner: Option<Arc<NativeWindow>>,
+    pub webviews: Vec<WebView>,
+}
+pub struct WindowsStore(pub Rc<RefCell<HashMap<u32, WindowWrapper>>>);
+pub struct Ctx<'a> {
+    pub windows: &'a WindowsStore,
+}
+pub fn handle(ctx: Ctx<'_>, id: u32) {
+    let Ctx { windows } = ctx;
+    let w = windows.0.borrow().get(&id).map(|w| (
+        w.inner.clone(),
+        w.webviews.iter().find(|_| true).cloned(),
+    ));
+    if let Some((Some(window), Some(webview))) = w {
+        let _ = window.scale_factor();
+        webview.evaluate_script(\"hi\");
+    }
+}
 ",
     )]);
     let from_handle = call_targets(&result, "::handle");
@@ -759,60 +830,60 @@ fn rust_cfg_twin_platform_impl_dispatches_across_targets() {
         (
             "src/platform_impl/mod.rs",
             "\
-#[cfg(target_os = \"linux\")]\n\
-#[path = \"linux/mod.rs\"]\n\
-mod platform;\n\
-#[cfg(target_os = \"macos\")]\n\
-#[path = \"macos/mod.rs\"]\n\
-mod platform;\n\
-pub use platform::*;\n\
+#[cfg(target_os = \"linux\")]
+#[path = \"linux/mod.rs\"]
+mod platform;
+#[cfg(target_os = \"macos\")]
+#[path = \"macos/mod.rs\"]
+mod platform;
+pub use platform::*;
 ",
         ),
         (
             "src/platform_impl/linux/mod.rs",
             "\
-pub struct Window;\n\
-impl Window {\n\
-    pub fn scale_factor(&self) -> f64 { 1.0 }\n\
-}\n\
-pub struct PlatformItem;\n\
-impl PlatformItem {\n\
-    pub fn set_checked(&mut self, _v: bool) {}\n\
-}\n\
+pub struct Window;
+impl Window {
+    pub fn scale_factor(&self) -> f64 { 1.0 }
+}
+pub struct PlatformItem;
+impl PlatformItem {
+    pub fn set_checked(&mut self, _v: bool) {}
+}
 ",
         ),
         (
             "src/platform_impl/macos/mod.rs",
             "\
-pub struct Window;\n\
-impl Window {\n\
-    pub fn scale_factor(&self) -> f64 { 2.0 }\n\
-}\n\
-pub struct PlatformItem;\n\
-impl PlatformItem {\n\
-    pub fn set_checked(&mut self, _v: bool) {}\n\
-}\n\
+pub struct Window;
+impl Window {
+    pub fn scale_factor(&self) -> f64 { 2.0 }
+}
+pub struct PlatformItem;
+impl PlatformItem {
+    pub fn set_checked(&mut self, _v: bool) {}
+}
 ",
         ),
         (
             "src/window.rs",
             "\
-use std::cell::RefCell;\n\
-use std::rc::Rc;\n\
-use crate::platform_impl;\n\
-use crate::platform_impl::PlatformItem;\n\
-pub struct Window {\n\
-    window: platform_impl::Window,\n\
-    item: Rc<RefCell<PlatformItem>>,\n\
-}\n\
-impl Window {\n\
-    pub fn scale_factor(&self) -> f64 {\n\
-        self.window.scale_factor()\n\
-    }\n\
-    pub fn check(&self) {\n\
-        self.item.borrow_mut().set_checked(true);\n\
-    }\n\
-}\n\
+use std::cell::RefCell;
+use std::rc::Rc;
+use crate::platform_impl;
+use crate::platform_impl::PlatformItem;
+pub struct Window {
+    window: platform_impl::Window,
+    item: Rc<RefCell<PlatformItem>>,
+}
+impl Window {
+    pub fn scale_factor(&self) -> f64 {
+        self.window.scale_factor()
+    }
+    pub fn check(&self) {
+        self.item.borrow_mut().set_checked(true);
+    }
+}
 ",
         ),
     ]);
@@ -845,25 +916,25 @@ fn rust_try_operator_dispatches_across_multiple_from_impls_and_result_alias() {
         (
             "src/error.rs",
             "\
-pub struct Error;\n\
-pub type Result<T> = std::result::Result<T, Error>;\n\
-impl From<std::io::Error> for Error {\n\
-    fn from(_: std::io::Error) -> Self { Error }\n\
-}\n\
-impl From<std::fmt::Error> for Error {\n\
-    fn from(_: std::fmt::Error) -> Self { Error }\n\
-}\n\
+pub struct Error;
+pub type Result<T> = std::result::Result<T, Error>;
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self { Error }
+}
+impl From<std::fmt::Error> for Error {
+    fn from(_: std::fmt::Error) -> Self { Error }
+}
 ",
         ),
         (
             "src/lib.rs",
             "\
-pub mod error;\n\
-use crate::error::Result;\n\
-fn load() -> Result<()> {\n\
-    let _ = std::fs::read_to_string(\"a\")?;\n\
-    Ok(())\n\
-}\n\
+pub mod error;
+use crate::error::Result;
+fn load() -> Result<()> {
+    let _ = std::fs::read_to_string(\"a\")?;
+    Ok(())
+}
 ",
         ),
     ]);
@@ -883,25 +954,25 @@ fn rust_internal_import_alias_and_extension_trait_on_external_type_are_not_silen
         (
             "src/ext.rs",
             "\
-use std::process::Command;\n\
-pub trait LockedSpawn {\n\
-    fn spawn_locked(&mut self);\n\
-}\n\
-impl LockedSpawn for Command {\n\
-    fn spawn_locked(&mut self) {}\n\
-}\n\
+use std::process::Command;
+pub trait LockedSpawn {
+    fn spawn_locked(&mut self);
+}
+impl LockedSpawn for Command {
+    fn spawn_locked(&mut self) {}
+}
 ",
         ),
         (
             "src/lib.rs",
             "\
-pub mod ext;\n\
-use std::process::Command;\n\
-use crate::missing::orig_fn as aliased_fn;\n\
-pub fn run(cmd: &mut Command) {\n\
-    aliased_fn();\n\
-    cmd.spawn_locked();\n\
-}\n\
+pub mod ext;
+use std::process::Command;
+use crate::missing::orig_fn as aliased_fn;
+pub fn run(cmd: &mut Command) {
+    aliased_fn();
+    cmd.spawn_locked();
+}
 ",
         ),
     ]);
