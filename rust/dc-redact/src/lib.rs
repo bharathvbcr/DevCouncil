@@ -113,19 +113,43 @@ impl SecretPattern {
         content: &'a str,
         boundary: &'a dyn Fn(usize) -> bool,
     ) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
-        let pem = self.prefix == "-----BEGIN";
+        let pem_begin = self.prefix == "-----BEGIN";
+        let pem_end = self.prefix == "-----END";
+        let pem = pem_begin || pem_end;
+        let bytes = content.as_bytes();
+        let mut quote_pos = 0;
+        let mut quote_state: Option<u8> = None;
         let mut token_end = 0;
         let mut consumed = 0;
         content
             .match_indices(self.prefix)
             .filter_map(move |(start, _)| {
-                // A PEM header opens with its own dashes, which are the
+                // A PEM header or footer opens with its own dashes, which are the
                 // boundary; one glued to the word before it is still a header.
                 if start < consumed || !(pem || starts_a_token(content, start) || boundary(start)) {
                     return None;
                 }
-                let end = if pem {
-                    pem_private_header_end(content, start + self.prefix.len())?
+                let end = if pem_begin {
+                    let (header_end, header_label) =
+                        pem_private_header(content, start + self.prefix.len())?;
+                    quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
+                    quote_pos = start;
+                    let limit = match quote_state {
+                        Some(q) => {
+                            find_unescaped_quote(bytes, header_end, q).unwrap_or(content.len())
+                        }
+                        None => content.len(),
+                    };
+                    let end = first_pem_private_footer_end_matching(
+                        &content[..limit],
+                        header_end,
+                        header_label,
+                    )
+                    .unwrap_or(limit);
+                    quote_pos = end;
+                    end
+                } else if pem_end {
+                    pem_private_footer_end(content, start + self.prefix.len())?
                 } else {
                     // Reuse the token boundary when rejected prefixes occur in
                     // one long token, avoiding repeated scans of the same suffix.
@@ -178,14 +202,14 @@ fn is_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '=')
 }
 
-/// The end of a private-key PEM header whose `-----BEGIN` ends at `label_at`,
+/// The end and label of a private-key PEM header whose `-----BEGIN` ends at `label_at`,
 /// in RFC 7468's shape: one space, a label of printable ASCII other than `-`,
 /// then `-----`. The label must name a private key.
 ///
 /// Accepting any text up to the next `-----` let a header span other content.
 /// A redacted header keeps its `-----BEGIN`, so the redactor's own output then
 /// joined a later `… PRIVATE KEY-----` into a new match and was flagged again.
-fn pem_private_header_end(content: &str, label_at: usize) -> Option<usize> {
+fn pem_private_header(content: &str, label_at: usize) -> Option<(usize, &str)> {
     let label_start = label_at + content[label_at..].strip_prefix(' ').map(|_| 1)?;
     let label_len = content[label_start..]
         .find(|c: char| c == '-' || !(c == ' ' || c.is_ascii_graphic()))
@@ -193,37 +217,25 @@ fn pem_private_header_end(content: &str, label_at: usize) -> Option<usize> {
     let label = &content[label_start..label_start + label_len];
     let end = label_start + label_len;
     (content[end..].starts_with("-----") && label.to_ascii_lowercase().contains("private key"))
-        .then_some(end + 5)
+        .then_some((end + 5, label))
 }
 
-/// The end of a private-key PEM footer whose `-----END` ends at `label_at`,
-/// mirroring [`pem_private_header_end`] in RFC 7468's shape.
+/// The end and label of a private-key PEM footer whose `-----END` ends at `label_at`,
+/// mirroring [`pem_private_header`] in RFC 7468's shape.
+fn pem_private_footer(content: &str, label_at: usize) -> Option<(usize, &str)> {
+    let label_start = label_at + content[label_at..].strip_prefix(' ').map(|_| 1)?;
+    let label_len = content[label_start..]
+        .find(|c: char| c == '-' || !(c == ' ' || c.is_ascii_graphic()))
+        .unwrap_or(content.len() - label_start);
+    let label = &content[label_start..label_start + label_len];
+    let end = label_start + label_len;
+    (content[end..].starts_with("-----") && label.to_ascii_lowercase().contains("private key"))
+        .then_some((end + 5, label))
+}
+
+/// The end offset of a private-key PEM footer whose `-----END` ends at `label_at`.
 fn pem_private_footer_end(content: &str, label_at: usize) -> Option<usize> {
-    let label_start = label_at + content[label_at..].strip_prefix(' ').map(|_| 1)?;
-    let label_len = content[label_start..]
-        .find(|c: char| c == '-' || !(c == ' ' || c.is_ascii_graphic()))
-        .unwrap_or(content.len() - label_start);
-    let label = &content[label_start..label_start + label_len];
-    let end = label_start + label_len;
-    (content[end..].starts_with("-----") && label.to_ascii_lowercase().contains("private key"))
-        .then_some(end + 5)
-}
-
-/// The end offset of the last private-key PEM header on `line`, if any.
-fn last_pem_private_header_end(line: &str) -> Option<usize> {
-    let prefix = "-----BEGIN";
-    let mut consumed = 0;
-    let mut last = None;
-    for (start, _) in line.match_indices(prefix) {
-        if start < consumed {
-            continue;
-        }
-        if let Some(end) = pem_private_header_end(line, start + prefix.len()) {
-            consumed = end;
-            last = Some(end);
-        }
-    }
-    last
+    pem_private_footer(content, label_at).map(|(end, _)| end)
 }
 
 /// The end offset of the first private-key PEM footer on `line` at or after `from`.
@@ -238,12 +250,163 @@ fn first_pem_private_footer_end(line: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// Whether `line` opens a private-key PEM block that is not closed on the same line.
-fn opens_unclosed_pem_block(line: &str) -> bool {
-    match last_pem_private_header_end(line) {
-        Some(header_end) => first_pem_private_footer_end(line, header_end).is_none(),
-        None => false,
+/// The end offset of the first private-key PEM footer on `line` at or after `from`,
+/// preferring a footer whose label matches `header_label` (case-insensitively) and
+/// falling back to the first private-key footer if none matches exactly.
+fn first_pem_private_footer_end_matching(
+    line: &str,
+    from: usize,
+    header_label: &str,
+) -> Option<usize> {
+    let prefix = "-----END";
+    let mut first_any = None;
+    for (rel, _) in line[from..].match_indices(prefix) {
+        let start = from + rel;
+        if let Some((end, label)) = pem_private_footer(line, start + prefix.len()) {
+            if label.eq_ignore_ascii_case(header_label) {
+                return Some(end);
+            }
+            first_any.get_or_insert(end);
+        }
     }
+    first_any
+}
+
+/// Advances enclosing quote state across `bytes[from..to]`, handling backslash
+/// escapes inside quotes and ignoring single-quote apostrophes inside English words.
+fn advance_quote_state(bytes: &[u8], from: usize, to: usize, mut quote: Option<u8>) -> Option<u8> {
+    let mut i = from;
+    while i < to {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'`' {
+                    quote = Some(b);
+                } else if b == b'\'' {
+                    let prev_alpha = i > 0 && bytes[i - 1].is_ascii_alphabetic();
+                    let next_alpha = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic();
+                    if !(prev_alpha && next_alpha) {
+                        quote = Some(b);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    quote
+}
+
+/// Returns the byte offset of the first unescaped `quote` in `bytes[from..]`.
+fn find_unescaped_quote(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `line` opens a private-key PEM block that is not closed on the same line
+/// (neither by a same-line footer nor by a closing quote of its enclosing string literal).
+fn opens_unclosed_pem_block(line: &str) -> bool {
+    let prefix = "-----BEGIN";
+    let bytes = line.as_bytes();
+    let mut quote_pos = 0;
+    let mut quote_state: Option<u8> = None;
+    let mut consumed = 0;
+    let mut opens = false;
+    for (start, _) in line.match_indices(prefix) {
+        if start < consumed {
+            continue;
+        }
+        let Some((header_end, header_label)) = pem_private_header(line, start + prefix.len())
+        else {
+            continue;
+        };
+        quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
+        let closing_quote = quote_state.and_then(|q| find_unescaped_quote(bytes, header_end, q));
+        let limit = closing_quote.unwrap_or(line.len());
+        if let Some(footer_end) =
+            first_pem_private_footer_end_matching(&line[..limit], header_end, header_label)
+        {
+            consumed = footer_end;
+            quote_pos = footer_end;
+            opens = false;
+        } else if let Some(close) = closing_quote {
+            consumed = close;
+            quote_pos = close;
+            opens = false;
+        } else {
+            return true;
+        }
+    }
+    opens
+}
+
+/// Matches a partially rewritten PEM private-key block on a single line:
+/// a redacted `-----BEGIN… (N chars)` prefix followed by a private-key footer
+/// within the same quoted literal (or unquoted line).
+fn pem_partial_block_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+) -> Vec<std::ops::Range<usize>> {
+    let prefix = "-----BEGIN";
+    if !line.contains("-----END") || !line.contains(prefix) {
+        return Vec::new();
+    }
+    let bytes = line.as_bytes();
+    let mut quote_pos = 0;
+    let mut quote_state: Option<u8> = None;
+    let mut consumed = 0;
+    let mut spans = Vec::new();
+    for (start, _) in line.match_indices(prefix) {
+        if start < consumed {
+            continue;
+        }
+        let after_prefix = &line[start + prefix.len()..];
+        let rest = if let Some(r) = after_prefix.strip_prefix("… (") {
+            r
+        } else if let Some(r) = after_prefix.strip_prefix("... (") {
+            r
+        } else {
+            continue;
+        };
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 || !rest[digits_len..].starts_with(" chars)") {
+            continue;
+        }
+        let marker_end =
+            start + prefix.len() + (after_prefix.len() - rest.len()) + digits_len + " chars)".len();
+        quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
+        quote_pos = start;
+        let limit = match quote_state {
+            Some(q) => find_unescaped_quote(bytes, marker_end, q).unwrap_or(line.len()),
+            None => line.len(),
+        };
+        if let Some(footer_end) = first_pem_private_footer_end(&line[..limit], marker_end) {
+            spans.push(start..footer_end);
+            consumed = footer_end;
+            quote_pos = footer_end;
+        } else if first_pem_private_footer_end(line, marker_end).is_none() {
+            break;
+        }
+    }
+    spans
 }
 
 /// Whether `line` starts with a unified diff marker (`+`, `-`, or space) before a PEM header.
@@ -975,6 +1138,12 @@ const SECRET_PATTERNS: &[SecretPattern] = &[
         min_len: 20,
         body: Body::Any,
     },
+    SecretPattern {
+        name: "private key block",
+        prefix: "-----END",
+        min_len: 18,
+        body: Body::Any,
+    },
 ];
 
 /// Whether every byte of `body` is in standard base64's alphabet, padding
@@ -1064,6 +1233,11 @@ struct ContextPattern {
 /// Searched after [`SECRET_PATTERNS`], so a vendor-shaped value is named by its
 /// vendor even where it is also assigned to a credential-named key.
 const CONTEXT_PATTERNS: &[ContextPattern] = &[
+    ContextPattern {
+        name: "private key block",
+        keep: "-----BEGIN".len(),
+        spans: pem_partial_block_spans,
+    },
     ContextPattern {
         name: "json web token",
         keep: 3,
@@ -4003,6 +4177,122 @@ mod redaction_tests {
             trailing_report.kinds,
             vec!["github personal access token", "private key block"]
         );
+    }
+
+    #[test]
+    fn single_line_json_escaped_truncated_and_inline_pem_keys_redact_without_leaks() {
+        let ec_head = concat!("-----BEGIN EC PRIVATE", " KEY-----");
+        let ec_end = concat!("-----END EC PRIVATE", " KEY-----");
+        let rsa_head = concat!("-----BEGIN RSA PRIVATE", " KEY-----");
+        let rsa_end = concat!("-----END RSA PRIVATE", " KEY-----");
+        let pkcs8_head = concat!("-----BEGIN PRIVATE", " KEY-----");
+        let pkcs8_end = concat!("-----END PRIVATE", " KEY-----");
+        let body = "MHcCAQEEIExampleSecretKeyMaterial0123456789abcdef+/==";
+
+        // 1. JSON-escaped EC private key preserves valid JSON and adjacent fields.
+        let json_escaped = format!(
+            r#"{{"type":"service_account","private_key":"{ec_head}\n{body}\n{ec_end}\n","client_email":"sa@example.iam.gserviceaccount.com"}}"#
+        );
+        assert!(contains_secret(&json_escaped));
+        let json_out = redact_secrets(&json_escaped);
+        assert!(!json_out.contains(body), "leaked body: {json_out}");
+        assert!(!json_out.contains(ec_end), "leaked footer: {json_out}");
+        assert!(
+            json_out.contains(r#""client_email":"sa@example.iam.gserviceaccount.com""#),
+            "adjacent JSON field damaged: {json_out}"
+        );
+        assert!(!contains_secret(&json_out), "still flagged: {json_out}");
+        assert_eq!(redact_secrets(&json_out), json_out, "not idempotent");
+
+        // 2. Single-line inline PEM key preserves surrounding text.
+        let inline = format!("prefix {rsa_head} {body} {rsa_end} suffix");
+        let inline_report = redact_secrets_report(&inline);
+        assert_eq!(inline_report.spans, 1, "{}", inline_report.text);
+        assert_eq!(inline_report.kinds, vec!["private key block"]);
+        assert!(!inline_report.text.contains(body), "{}", inline_report.text);
+        assert!(
+            !inline_report.text.contains(rsa_end),
+            "{}",
+            inline_report.text
+        );
+        assert!(
+            inline_report.text.starts_with("prefix ") && inline_report.text.ends_with(" suffix"),
+            "surrounding text damaged: {}",
+            inline_report.text
+        );
+        assert!(!contains_secret(&inline_report.text));
+        assert_eq!(redact_secrets(&inline_report.text), inline_report.text);
+
+        // 3. Truncated quoted PEM inside single-line and pretty-printed JSON stops at closing quote.
+        let truncated_single =
+            format!(r#"{{"private_key":"{pkcs8_head}\n{body}","client_email":"a@b.com"}}"#);
+        let trunc_single_out = redact_secrets(&truncated_single);
+        assert!(!trunc_single_out.contains(body), "{trunc_single_out}");
+        assert!(
+            trunc_single_out.ends_with(r#"","client_email":"a@b.com"}"#)
+                || trunc_single_out.contains(r#""client_email":"a@b.com""#),
+            "adjacent JSON field damaged: {trunc_single_out}"
+        );
+        assert!(!contains_secret(&trunc_single_out));
+        assert_eq!(redact_secrets(&trunc_single_out), trunc_single_out);
+
+        let truncated_pretty = format!(
+            "{{\n  \"private_key\": \"{pkcs8_head}\\n{body}\",\n  \"client_email\": \"a@b.com\"\n}}\n"
+        );
+        let trunc_pretty_out = redact_secrets(&truncated_pretty);
+        assert!(!trunc_pretty_out.contains(body), "{trunc_pretty_out}");
+        assert!(
+            trunc_pretty_out.contains("  \"client_email\": \"a@b.com\"\n}\n"),
+            "subsequent JSON lines corrupted: {trunc_pretty_out}"
+        );
+        assert!(!contains_secret(&trunc_pretty_out));
+        assert_eq!(redact_secrets(&trunc_pretty_out), trunc_pretty_out);
+
+        // 4. Unquoted truncated PEM redacts through end of line.
+        let truncated_unquoted = format!("key={rsa_head} {body}");
+        let trunc_unquoted_out = redact_secrets(&truncated_unquoted);
+        assert!(!trunc_unquoted_out.contains(body), "{trunc_unquoted_out}");
+        assert!(trunc_unquoted_out.starts_with("key=-----BEGIN"));
+        assert!(!contains_secret(&trunc_unquoted_out));
+        assert_eq!(redact_secrets(&trunc_unquoted_out), trunc_unquoted_out);
+
+        // 5. Multiline PEM with inline body bytes on line 1 redacts line 1 and subsequent lines.
+        let body2 = "SECONDLINEBASE64KEYMATERIAL9876543210==";
+        let multiline_inline = format!("before\n{rsa_head} {body}\n{body2}\n{rsa_end}\nafter\n");
+        let ml_report = redact_secrets_report(&multiline_inline);
+        assert_eq!(ml_report.spans, 1, "{}", ml_report.text);
+        assert!(!ml_report.text.contains(body), "{}", ml_report.text);
+        assert!(!ml_report.text.contains(body2), "{}", ml_report.text);
+        assert!(!ml_report.text.contains(rsa_end), "{}", ml_report.text);
+        assert!(ml_report.text.starts_with("before\n"));
+        assert!(ml_report.text.ends_with("\nafter\n"));
+        assert!(!contains_secret(&ml_report.text));
+        assert_eq!(redact_secrets(&ml_report.text), ml_report.text);
+
+        // 6. Orphaned private-key footer and partially rewritten PEM block are detected & redacted.
+        assert!(contains_secret(pkcs8_end));
+        let orphan_out = redact_secrets(pkcs8_end);
+        assert!(!orphan_out.contains(pkcs8_end), "{orphan_out}");
+        assert!(!contains_secret(&orphan_out));
+        assert_eq!(redact_secrets(&orphan_out), orphan_out);
+
+        let partial = format!(r#"{{"k":"-----BEGIN… (27 chars)\n{body}\n{pkcs8_end}","ok":true}}"#);
+        assert!(contains_secret(&partial));
+        let partial_out = redact_secrets(&partial);
+        assert!(!partial_out.contains(body), "{partial_out}");
+        assert!(!partial_out.contains(pkcs8_end), "{partial_out}");
+        assert!(partial_out.contains(r#""ok":true"#), "{partial_out}");
+        assert!(!contains_secret(&partial_out));
+        assert_eq!(redact_secrets(&partial_out), partial_out);
+
+        // 7. Non-private PEM footers remain untouched.
+        for benign in [
+            concat!("-----END ", "CERTIFICATE-----"),
+            concat!("-----END ", "PUBLIC KEY-----"),
+        ] {
+            assert!(!contains_secret(benign), "flagged benign: {benign}");
+            assert_eq!(redact_secrets(benign), benign);
+        }
     }
 
     /// Every detector's worst line, at 400 KB, in linear time. The JWT
