@@ -111,7 +111,7 @@ flowchart TD
     end
 
     subgraph DevMapMCP["devmap mcp (Code Intelligence)"]
-        DM_Tools["21 Read-Only MCP Tools:<br/>- Inspection & Query: status, search, ask, ask_evidence<br/>- Navigation: explore, dependencies, impact, trace, neighbors<br/>- Analysis: dead_symbols, skeleton, clones, preview, literals, doc_drift, affected_tests<br/>- Structural & Routes: routes, api_impact, cypher<br/>- Git-Graph: blast (forward), suspects (backward)"]
+        DM_Tools["32 Read-Only MCP Tools:<br/>- Inspection & Query: status, search, ask, ask_evidence<br/>- Navigation: explore, dependencies, impact, trace, neighbors<br/>- Analysis: dead_symbols, skeleton, clones, bloat, intel, diagnostics, preview, literals, doc_drift, arch_check, affected_tests<br/>- Structural & Routes: routes, api_impact, cypher, architecture<br/>- Git-Graph: blast (forward), suspects (backward), semantic_conflicts<br/>- Workspace & Federation: workspace_search, workspace_links, federate_impact, workspace_clones, workspace_dead"]
         DM_Envelope["Multi-repo envelope check:<br/>Client sends repo_path<br/>Validates repository.root"]
     end
 
@@ -132,7 +132,7 @@ flowchart TD
 ## Code graph pipeline
 
 1. `devmap-extract` discovers files and extracts definitions, imports, calls and
-   language-specific evidence (extraction schema 118; a file's `content_hash` is FNV-1a 64
+   language-specific evidence (extraction schema 123; a file's `content_hash` is FNV-1a 64
    with its byte length folded in, `source_identity`), including bounded Lean 4
    declarations (`devmap lean-tcb`), Svelte 5 template/expression parsing,
    syntax repairs for TypeScript/Rust 2024/Shell, JS/TS factory-returned object
@@ -149,7 +149,7 @@ flowchart TD
    reached, candidate lists degrade gracefully (marking exported maps partial)
    rather than aborting the build.
 3. `devmap-analyze` computes graph analysis, lexical scoping (`scoping.rs`), normalized defect rates across the 9-class unresolved taxonomy (`resolution_rate.rs`), reachability, and liveness candidates.
-4. `devmap-store` owns SQLite persistence (schema 30, reader floor 30) with zstd
+4. `devmap-store` owns SQLite persistence (schema 39, reader floor 30) with zstd
    level-1 compressed extraction documents (`extraction_json`, `entry_wiring_json`,
    `extraction_cache`, and `symbol_details` payloads), multi-row batched FTS
    inserts (`FTS_50_SQL`; ledger rows stay one per execute, which measured faster
@@ -163,7 +163,7 @@ flowchart TD
    worktree delta overlays (`StackedStore`, `stack_lease.json` + `delta.sqlite`
    over immutable `0444` bases) with roaring bitmaps and tombstones (`overlay.rs`),
    bounded unresolved-namesake site lists (`sites_omitted`), and file-hit prefix reads.
-5. `devmap-serve` watches and updates state; `devmap-cli` exposes CLI/MCP (24 tools),
+5. `devmap-serve` watches and updates state; `devmap-cli` exposes CLI/MCP (32 tools),
    remote store/CSR cache relay (`devmap cache`), Codex plugin preflight &
    FIFO-safe host config checks, and integration surfaces.
 
