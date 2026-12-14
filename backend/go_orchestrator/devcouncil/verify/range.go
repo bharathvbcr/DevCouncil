@@ -30,8 +30,9 @@ import (
 //   - Text paths whose diff git suppressed as binary (e.g. `.gitattributes -diff`
 //     or `binary`) are recorded in BinarySuppressed (degrading the run) AND
 //     re-diffed with `--text` so hidden secrets/stubs are still scanned.
-//   - A diff exceeding gitDiffLimit sets DiffTooLarge and clears Diff rather
-//     than running a partial scan.
+//   - A diff exceeding gitDiffLimit sets DiffTooLarge, runs a second budgeted
+//     git diff over prioritized paths (SensitiveFiles, BinarySuppressed, then
+//     non-generated source files), and records omitted paths in UnscannedPaths.
 type RangeState struct {
 	BaseSHA string
 	HeadSHA string
@@ -40,10 +41,11 @@ type RangeState struct {
 	Added   map[string]struct{}
 	Deleted map[string]struct{}
 
-	Diff         string
-	StreamDiff   bool
-	Empty        bool
-	DiffTooLarge bool
+	Diff           string
+	StreamDiff     bool
+	Empty          bool
+	DiffTooLarge   bool
+	UnscannedPaths []string
 
 	MovedGitlinks    []proc.GitlinkChange
 	BinarySuppressed []string
@@ -112,6 +114,7 @@ type RangeResult struct {
 
 	DiffEmpty        bool
 	ChangedFiles     []string
+	UnscannedPaths   []string
 	SensitiveFiles   []string
 	DependencyFiles  []string
 	BinarySuppressed []string
@@ -176,21 +179,138 @@ func IsDependencyManifestPath(path string) bool {
 	return ok
 }
 
+// isGeneratedOrLockfilePRPath reports whether path is a lockfile, snapshot,
+// generated asset, or vendored/fixture file that should be deprioritized
+// behind sensitive and application source files when a PR diff exceeds
+// gitDiffLimit.
+func isGeneratedOrLockfilePRPath(path string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+	norm = strings.TrimPrefix(norm, "./")
+	base := norm
+	if i := strings.LastIndexByte(norm, '/'); i >= 0 {
+		base = norm[i+1:]
+	}
+	switch base {
+	case "cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+		"bun.lock", "bun.lockb", "poetry.lock", "pipfile.lock",
+		"gemfile.lock", "composer.lock", "go.sum", "flake.lock",
+		"podfile.lock", "package.resolved", "uv.lock", "mix.lock", "pubspec.lock":
+		return true
+	}
+	if strings.HasSuffix(base, ".snap") || strings.HasSuffix(base, ".snapshot") ||
+		strings.HasPrefix(norm, "__snapshots__/") || strings.Contains(norm, "/__snapshots__/") {
+		return true
+	}
+	if strings.HasSuffix(base, ".min.js") || strings.HasSuffix(base, ".min.css") ||
+		strings.HasSuffix(base, ".map") || strings.HasSuffix(base, ".pb.go") ||
+		strings.HasSuffix(base, "_pb2.py") || strings.HasSuffix(base, ".g.dart") ||
+		strings.Contains(base, ".generated.") || strings.Contains(base, ".gen.") {
+		return true
+	}
+	for _, dir := range []string{"vendor/", "vendored/", "node_modules/", "dist/", "fixtures/", "__fixtures__/", "testdata/"} {
+		if strings.HasPrefix(norm, dir) || strings.Contains(norm, "/"+dir) {
+			return true
+		}
+	}
+	return false
+}
+
 // CollectRangeState collects changed files, gitlinks, binary-suppression
-// signals, sensitive/dependency paths, and the unified diff for baseSHA..headSHA.
+// signals, and sensitive/dependency paths for baseSHA..headSHA, deferring
+// unified diff streaming to RunRange (`dcverify check-stream`).
 func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (RangeState, error) {
-	if !gitrev.IsFullSHA(baseSHA) {
-		return RangeState{}, fmt.Errorf("base revision %q is not a full commit SHA", baseSHA)
-	}
-	if !gitrev.IsFullSHA(headSHA) {
-		return RangeState{}, fmt.Errorf("head revision %q is not a full commit SHA", headSHA)
-	}
-	git, err := proc.NewGitSession(root)
+	ctx, cancel := proc.WithWalkBudget(ctx)
+	defer cancel()
+	_, state, err := collectRangeMetadata(ctx, root, baseSHA, headSHA)
 	if err != nil {
 		return RangeState{}, err
 	}
+	if !state.Empty {
+		// Defer unified diff generation to RunRange, which pipes guarded
+		// proc.GitSession `git diff` stdout directly into `dcverify check-stream`
+		// without buffering the full diff in Go memory up to gitDiffLimit.
+		state.StreamDiff = true
+	}
+	return state, nil
+}
+
+func collectRangeStateWithLimit(ctx context.Context, root, baseSHA, headSHA string, diffLimit int) (RangeState, error) {
 	ctx, cancel := proc.WithWalkBudget(ctx)
 	defer cancel()
+	git, state, err := collectRangeMetadata(ctx, root, baseSHA, headSHA)
+	if err != nil {
+		return RangeState{}, err
+	}
+	if state.Empty {
+		return state, nil
+	}
+
+	primaryArgs := []string{"-c", "core.quotePath=false", "diff", "--no-renames", baseSHA, headSHA}
+	if len(state.BinarySuppressed) > 0 {
+		primaryArgs = append(primaryArgs, "--", ".")
+		for _, p := range state.BinarySuppressed {
+			primaryArgs = append(primaryArgs, ":(top,exclude,literal)"+p)
+		}
+	}
+	diffBytes, err := runGit(ctx, git, diffLimit, primaryArgs...)
+	if errors.Is(err, ErrGitOutputTruncated) {
+		if err := collectBudgetedRangeDiff(ctx, git, baseSHA, headSHA, &state, diffLimit); err != nil {
+			return RangeState{}, err
+		}
+		return state, nil
+	}
+	if err != nil {
+		return RangeState{}, err
+	}
+
+	var combined strings.Builder
+	combined.Write(diffBytes)
+	if len(state.BinarySuppressed) > 0 {
+		remaining := diffLimit - combined.Len()
+		if remaining <= 0 {
+			if err := collectBudgetedRangeDiff(ctx, git, baseSHA, headSHA, &state, diffLimit); err != nil {
+				return RangeState{}, err
+			}
+			return state, nil
+		}
+		textArgs := append([]string{"-c", "core.quotePath=false", "diff", "--text", "--no-renames", baseSHA, headSHA}, literalSpec(state.BinarySuppressed, false)...)
+		textBytes, err := runGit(ctx, git, remaining, textArgs...)
+		if errors.Is(err, ErrGitOutputTruncated) {
+			if err := collectBudgetedRangeDiff(ctx, git, baseSHA, headSHA, &state, diffLimit); err != nil {
+				return RangeState{}, err
+			}
+			return state, nil
+		}
+		if err != nil {
+			return RangeState{}, err
+		}
+		if combined.Len() > 0 && len(textBytes) > 0 && !strings.HasSuffix(combined.String(), "\n") {
+			combined.WriteByte('\n')
+		}
+		combined.Write(textBytes)
+		if combined.Len() > diffLimit {
+			if err := collectBudgetedRangeDiff(ctx, git, baseSHA, headSHA, &state, diffLimit); err != nil {
+				return RangeState{}, err
+			}
+			return state, nil
+		}
+	}
+	state.Diff = combined.String()
+	state.Empty = len(state.Changed) == 0 && strings.TrimSpace(state.Diff) == ""
+	return state, nil
+}
+
+func collectRangeMetadata(ctx context.Context, root, baseSHA, headSHA string) (*proc.GitSession, RangeState, error) {
+	if !gitrev.IsFullSHA(baseSHA) {
+		return nil, RangeState{}, fmt.Errorf("base revision %q is not a full commit SHA", baseSHA)
+	}
+	if !gitrev.IsFullSHA(headSHA) {
+		return nil, RangeState{}, fmt.Errorf("head revision %q is not a full commit SHA", headSHA)
+	}
+	git, err := proc.NewGitSession(root)
+	if err != nil {
+		return nil, RangeState{}, err
+	}
 
 	// Require a clean tracked working tree before collecting range state:
 	// dcverify reads post-image bytes for binary diff sections from the working
@@ -198,10 +318,10 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 	// devmap's local index) are excluded via --untracked-files=no.
 	statusOut, err := runGit(ctx, git, gitListingLimit, "status", "--porcelain", "--untracked-files=no")
 	if err != nil {
-		return RangeState{}, err
+		return nil, RangeState{}, err
 	}
 	if len(bytes.TrimSpace(statusOut)) > 0 {
-		return RangeState{}, ErrDirtyTrackedWorktree
+		return nil, RangeState{}, ErrDirtyTrackedWorktree
 	}
 
 	state := RangeState{
@@ -213,11 +333,11 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 
 	nameOut, err := runGit(ctx, git, gitListingLimit, "diff", "--name-status", "-z", "--no-renames", baseSHA, headSHA)
 	if err != nil {
-		return RangeState{}, err
+		return nil, RangeState{}, err
 	}
 	entries, err := parseNameStatus(nameOut)
 	if err != nil {
-		return RangeState{}, err
+		return nil, RangeState{}, err
 	}
 	seen := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
@@ -247,7 +367,7 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 
 	moved, err := rangeMovedGitlinks(ctx, git, baseSHA, headSHA)
 	if err != nil {
-		return RangeState{}, err
+		return nil, RangeState{}, err
 	}
 	state.MovedGitlinks = moved
 	gitlinkSet := make(map[string]struct{}, len(moved))
@@ -257,7 +377,7 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 
 	if len(state.Changed) == 0 {
 		state.Empty = true
-		return state, nil
+		return git, state, nil
 	}
 
 	// Detect binary sections from --numstat (`-\t-\t<path>`). Any non-deleted,
@@ -265,7 +385,7 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 	// binaryProbeBytes was suppressed by `.gitattributes` (`-diff`/`binary`).
 	numstatOut, err := runGit(ctx, git, gitListingLimit, "diff", "--numstat", "-z", "--no-renames", baseSHA, headSHA)
 	if err != nil {
-		return RangeState{}, err
+		return nil, RangeState{}, err
 	}
 	for _, record := range bytes.Split(numstatOut, []byte{0}) {
 		if len(record) == 0 {
@@ -273,7 +393,7 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 		}
 		parts := strings.SplitN(string(record), "\t", 3)
 		if len(parts) != 3 || parts[2] == "" {
-			return RangeState{}, errors.New("git diff --numstat returned an unreadable record")
+			return nil, RangeState{}, errors.New("git diff --numstat returned an unreadable record")
 		}
 		if parts[0] != "-" || parts[1] != "-" {
 			continue
@@ -287,7 +407,7 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 		}
 		isBin, probeErr := probeBlobBinary(ctx, git, headSHA, p)
 		if probeErr != nil {
-			return RangeState{}, probeErr
+			return nil, RangeState{}, probeErr
 		}
 		if isBin {
 			state.BinaryPaths = append(state.BinaryPaths, p)
@@ -298,12 +418,8 @@ func CollectRangeState(ctx context.Context, root, baseSHA, headSHA string) (Rang
 	sort.Strings(state.BinarySuppressed)
 	sort.Strings(state.BinaryPaths)
 
-	// Defer unified diff generation to RunRange, which pipes guarded
-	// proc.GitSession `git diff` stdout directly into `dcverify check-stream`
-	// without buffering the full diff in Go memory up to gitDiffLimit.
-	state.StreamDiff = true
 	state.Empty = len(state.Changed) == 0
-	return state, nil
+	return git, state, nil
 }
 
 // streamRangeDiffToVerifier pipes guarded `git diff` stdout directly into
@@ -341,7 +457,6 @@ func streamRangeDiffToVerifier(
 			primaryArgs = append(primaryArgs, ":(top,exclude,literal)"+p)
 		}
 	}
-
 	var textArgs []string
 	if len(in.State.BinarySuppressed) > 0 {
 		textArgs = append([]string{"-c", "core.quotePath=false", "diff", "--text", "--no-renames", baseSHA, headSHA}, literalSpec(in.State.BinarySuppressed, false)...)
@@ -434,7 +549,16 @@ func streamRangeDiffToVerifier(
 			coverageSkippedReason: coverageReason,
 		}, result
 	}
-	return rigorOutcomeFromResult(taskID, result, coverageReason), result
+	inner := Input{
+		Root:         in.Root,
+		GateMode:     in.GateMode,
+		ChangedFiles: in.State.Changed,
+		AddedFiles:   in.State.Added,
+		DiffEmpty:    in.State.Empty,
+		Rigor:        in.Rigor,
+		CoveragePath: in.CoveragePath,
+	}
+	return rigorOutcomeFromResult(inner, taskID, result, coverageReason), result
 }
 
 func rigorUnavailable(taskID, coverageReason string, err error) rigorOutcome {
@@ -470,6 +594,139 @@ func (t *trailingNewlineWriter) Write(p []byte) (int, error) {
 		t.endedWithNewline = p[n-1] == '\n'
 	}
 	return n, err
+}
+
+const budgetedRangeBatchSize = 128
+
+// collectBudgetedRangeDiff runs a deterministic, risk-prioritized second pass
+// when the full diff exceeds diffLimit. Priority tiers:
+//  1. state.SensitiveFiles (lexicographically sorted; --text if also BinarySuppressed)
+//  2. state.BinarySuppressed (remaining; --text; lexicographically sorted)
+//  3. Non-generated source files (lexicographically sorted)
+//  4. Remaining generated/lockfile/vendored paths (lexicographically sorted)
+//
+// Any path that does not fit within diffLimit is recorded in state.UnscannedPaths.
+func collectBudgetedRangeDiff(ctx context.Context, git *proc.GitSession, baseSHA, headSHA string, state *RangeState, diffLimit int) error {
+	state.DiffTooLarge = true
+	state.Diff = ""
+	state.UnscannedPaths = nil
+
+	binarySuppressedSet := make(map[string]struct{}, len(state.BinarySuppressed))
+	for _, p := range state.BinarySuppressed {
+		binarySuppressedSet[p] = struct{}{}
+	}
+
+	assigned := make(map[string]struct{}, len(state.Changed))
+	var tier0Normal, tier0Text, tier1Text, tier2Source, tier3Generated []string
+
+	for _, p := range copySorted(state.SensitiveFiles) {
+		if _, dup := assigned[p]; dup {
+			continue
+		}
+		assigned[p] = struct{}{}
+		if _, isBinSup := binarySuppressedSet[p]; isBinSup {
+			tier0Text = append(tier0Text, p)
+		} else {
+			tier0Normal = append(tier0Normal, p)
+		}
+	}
+
+	for _, p := range copySorted(state.BinarySuppressed) {
+		if _, dup := assigned[p]; dup {
+			continue
+		}
+		assigned[p] = struct{}{}
+		tier1Text = append(tier1Text, p)
+	}
+
+	for _, p := range copySorted(state.Changed) {
+		if _, dup := assigned[p]; dup {
+			continue
+		}
+		assigned[p] = struct{}{}
+		if isGeneratedOrLockfilePRPath(p) {
+			tier3Generated = append(tier3Generated, p)
+		} else {
+			tier2Source = append(tier2Source, p)
+		}
+	}
+
+	var combined strings.Builder
+	var unscanned []string
+
+	type tierSpec struct {
+		paths []string
+		text  bool
+	}
+	tiers := []tierSpec{
+		{paths: tier0Normal, text: false},
+		{paths: tier0Text, text: true},
+		{paths: tier1Text, text: true},
+		{paths: tier2Source, text: false},
+		{paths: tier3Generated, text: false},
+	}
+
+	for _, t := range tiers {
+		for start := 0; start < len(t.paths); start += budgetedRangeBatchSize {
+			end := start + budgetedRangeBatchSize
+			if end > len(t.paths) {
+				end = len(t.paths)
+			}
+			if err := collectBudgetedRangeChunk(ctx, git, baseSHA, headSHA, t.paths[start:end], t.text, diffLimit, &combined, &unscanned); err != nil {
+				return err
+			}
+		}
+	}
+
+	state.Diff = combined.String()
+	state.UnscannedPaths = copySorted(unscanned)
+	state.Empty = len(state.Changed) == 0 && strings.TrimSpace(state.Diff) == ""
+	return nil
+}
+
+func collectBudgetedRangeChunk(ctx context.Context, git *proc.GitSession, baseSHA, headSHA string, paths []string, text bool, diffLimit int, combined *strings.Builder, unscanned *[]string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	sep := 0
+	if combined.Len() > 0 && !strings.HasSuffix(combined.String(), "\n") {
+		sep = 1
+	}
+	remaining := diffLimit - combined.Len() - sep
+	if remaining <= 0 {
+		*unscanned = append(*unscanned, paths...)
+		return nil
+	}
+
+	args := []string{"-c", "core.quotePath=false", "diff"}
+	if text {
+		args = append(args, "--text")
+	}
+	args = append(args, "--no-renames", baseSHA, headSHA)
+	args = append(args, literalSpec(paths, false)...)
+
+	chunkBytes, err := runGit(ctx, git, remaining, args...)
+	if errors.Is(err, ErrGitOutputTruncated) {
+		if len(paths) == 1 {
+			*unscanned = append(*unscanned, paths[0])
+			return nil
+		}
+		mid := len(paths) / 2
+		if err := collectBudgetedRangeChunk(ctx, git, baseSHA, headSHA, paths[:mid], text, diffLimit, combined, unscanned); err != nil {
+			return err
+		}
+		return collectBudgetedRangeChunk(ctx, git, baseSHA, headSHA, paths[mid:], text, diffLimit, combined, unscanned)
+	}
+	if err != nil {
+		return err
+	}
+	if len(chunkBytes) > 0 {
+		if sep == 1 {
+			combined.WriteByte('\n')
+		}
+		combined.Write(chunkBytes)
+	}
+	return nil
 }
 
 // probeBlobBinary inspects the first binaryProbeBytes of headSHA:path for a NUL byte.
@@ -590,6 +847,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		HeadSHA:          in.HeadSHA,
 		DiffEmpty:        in.State.Empty,
 		ChangedFiles:     copySorted(in.State.Changed),
+		UnscannedPaths:   copySorted(in.State.UnscannedPaths),
 		SensitiveFiles:   copySorted(in.State.SensitiveFiles),
 		DependencyFiles:  copySorted(in.State.DependencyFiles),
 		BinarySuppressed: copySorted(in.State.BinarySuppressed),
@@ -634,8 +892,15 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 	// Record structural range degradations first (these hold regardless of
 	// dcverify findings).
 	if in.State.DiffTooLarge {
-		res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedDiffTooLarge})
-		meta.DegradedReasons = append(meta.DegradedReasons, diffTooLargeError{}.Error())
+		res.Degraded = append(res.Degraded, RangeDegraded{
+			Code:   DegradedDiffTooLarge,
+			Detail: fmt.Sprintf("unscanned_paths=%d", len(in.State.UnscannedPaths)),
+		})
+		if len(in.State.UnscannedPaths) > 0 {
+			meta.DegradedReasons = append(meta.DegradedReasons, fmt.Sprintf("%s (%d unscanned path(s))", diffTooLargeError{}.Error(), len(in.State.UnscannedPaths)))
+		} else {
+			meta.DegradedReasons = append(meta.DegradedReasons, diffTooLargeError{}.Error())
+		}
 	}
 	for _, gl := range in.State.MovedGitlinks {
 		res.Degraded = append(res.Degraded, RangeDegraded{
@@ -675,13 +940,26 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			RecommendedFix: "Install dcverify and pass --dcverify or ensure it is on PATH outside the repository.",
 			Blocking:       true,
 		})
-	} else if !in.State.DiffTooLarge {
+	} else if !in.State.DiffTooLarge || strings.TrimSpace(in.State.Diff) != "" {
 		// Pass BinaryPaths as planned so dcverify reads and secret-scans the
 		// post-image bytes of binary sections from the clean working tree
 		// (same pattern as addToolStateSecretScan's ToolStateBinaryPaths).
 		// Cap at maxToolStateBinaryPaths and degrade any overflow so no binary
 		// path is silently skipped.
 		binaryPlanned := copySorted(in.State.BinaryPaths)
+		if in.State.DiffTooLarge && len(in.State.UnscannedPaths) > 0 {
+			unscannedSet := make(map[string]struct{}, len(in.State.UnscannedPaths))
+			for _, p := range in.State.UnscannedPaths {
+				unscannedSet[p] = struct{}{}
+			}
+			filtered := binaryPlanned[:0]
+			for _, p := range binaryPlanned {
+				if _, skip := unscannedSet[p]; !skip {
+					filtered = append(filtered, p)
+				}
+			}
+			binaryPlanned = filtered
+		}
 		if len(binaryPlanned) > maxToolStateBinaryPaths {
 			for _, extra := range binaryPlanned[maxToolStateBinaryPaths:] {
 				res.Degraded = append(res.Degraded, RangeDegraded{
@@ -780,7 +1058,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			}
 		}
 	} else {
-		// DiffTooLarge: coverage and rigor did not run (never a partial scan).
+		// DiffTooLarge with empty budgeted diff: coverage and rigor did not run.
 		res.CoverageSkippedReason = "diff exceeded size limit"
 	}
 

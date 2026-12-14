@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use dc_regress::blast::{blast_change_with_program, UnattributedReason};
 use dc_regress::change::{ChangeSet, ChangeStatus, ChangedRange, FileChange};
-use dc_regress::{AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol};
+use dc_regress::{
+    AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, WalkCompleteness,
+};
 
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
@@ -113,15 +115,24 @@ impl CodeGraph for FakeGraph {
             self.basis.clone().unwrap_or(BlobIdentity::Unknown),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
-    fn impacted(&self, seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn impacted(&self, seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
         self.seen_seeds.borrow_mut().extend(seeds.iter().cloned());
-        (self.inbound.clone(), self.inbound_incomplete)
+        let completeness = if self.inbound_incomplete {
+            WalkCompleteness::incomplete("inbound walk stopped by test cap")
+        } else {
+            WalkCompleteness::Complete
+        };
+        (self.inbound.clone(), completeness)
     }
-    fn affected_tests(&self, _seeds: &[String], _depth: u32) -> (Vec<AffectedTestFile>, bool) {
-        (self.tests.clone(), false)
+    fn affected_tests(
+        &self,
+        _seeds: &[String],
+        _depth: u32,
+    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
+        (self.tests.clone(), WalkCompleteness::Complete)
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()
@@ -145,6 +156,7 @@ fn change_of(path: &str, ranges: &[(u32, u32)]) -> ChangeSet {
         }],
         capped: false,
         coverage: Default::default(),
+        partial_coverage: None,
     }
 }
 
@@ -340,6 +352,7 @@ fn a_pure_deletion_seeds_the_function_it_was_removed_from() {
         }],
         capped: false,
         coverage: Default::default(),
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     assert_eq!(report.seeds.len(), 1, "{report:#?}");
@@ -504,6 +517,7 @@ fn a_deleted_file_contributes_no_seeds_and_says_why() {
         }],
         capped: false,
         coverage: Default::default(),
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     assert!(report.seeds.is_empty());
@@ -529,6 +543,7 @@ fn a_binary_file_contributes_no_seeds_and_says_why() {
         }],
         capped: false,
         coverage: Default::default(),
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     let UnattributedReason::NoPostImageLines { ref status } = report.unattributed[0].reason else {
@@ -552,6 +567,7 @@ fn a_file_changed_without_any_lines_leaves_the_report_complete() {
         }],
         capped: false,
         coverage: Default::default(),
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &change, &head);
     assert!(report.seeds.is_empty());
@@ -644,10 +660,13 @@ fn a_truncated_inbound_walk_makes_the_report_incomplete() {
     };
     let report = run(&repo, &graph, &change_of("src/lib.rs", &[(4, 4)]), &head);
     assert!(!report.complete);
-    assert!(report
-        .unavailable
-        .iter()
-        .any(|u| matches!(u, dc_regress::Unavailable::ImpactIncomplete { .. })));
+    assert!(report.unavailable.iter().any(|u| matches!(
+        u,
+        dc_regress::Unavailable::ImpactIncomplete {
+            reason: Some(reason),
+            ..
+        } if reason.contains("inbound walk stopped by test cap")
+    )));
 }
 
 /// Two runs over identical input must produce an identical report, or the

@@ -31,9 +31,8 @@ import (
 // and that the schema version it advertises is the one this repository's
 // protocol document names.
 
-// advertisedSchemaVersion is the number protocols/evidence/v1.md names when it
-// says the evidence protocol is advertised independently of
-// `dcverify health.schema_version=1`.
+// advertisedSchemaVersion is the number protocols/dcverify/v2.schema.json and
+// protocols/evidence/v1.md name for `dcverify health.schema_version=2`.
 //
 // It is pinned because it is a constant on both sides of a process boundary,
 // and the document is the side with no compiler. Raising it in Rust without

@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::Command;
 
 use dc_regress::change::{
-    changes_between, changes_between_paged, changes_for_commit, ChangePage, ChangeRefusal,
-    MergeParent,
+    changes_between, changes_between_paged, changes_for_commit_with_parent, ChangePage,
+    ChangeRefusal, MergeParent,
 };
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -130,24 +130,26 @@ fn merge_commit_requires_explicit_parent_selection() {
     let merge_oid = git(&tmp, &["rev-parse", "HEAD"]);
 
     // Without explicit parent selection, merge is still refused.
-    let err = changes_for_commit(&tmp, &merge_oid, None).expect_err("merge refused");
+    let err = changes_for_commit_with_parent(&tmp, &merge_oid, None).expect_err("merge refused");
     assert!(matches!(err, ChangeRefusal::MergeCommit { parents: 2, .. }));
 
     // Against first parent (main), feat.txt was added.
-    let p1 =
-        changes_for_commit(&tmp, &merge_oid, Some(MergeParent::FirstParent)).expect("first parent");
+    let p1 = changes_for_commit_with_parent(&tmp, &merge_oid, Some(MergeParent::FirstParent))
+        .expect("first parent");
     assert_eq!(p1.files.len(), 1);
     assert_eq!(p1.files[0].path, "feat.txt");
 
     // Against second parent (feature), main.txt was added.
-    let p2 = changes_for_commit(&tmp, &merge_oid, Some(MergeParent::Parent { index: 2 }))
-        .expect("second parent");
+    let p2 =
+        changes_for_commit_with_parent(&tmp, &merge_oid, Some(MergeParent::Parent { index: 2 }))
+            .expect("second parent");
     assert_eq!(p2.files.len(), 1);
     assert_eq!(p2.files[0].path, "main.txt");
 
     // Out-of-range parent index is refused.
-    let oob = changes_for_commit(&tmp, &merge_oid, Some(MergeParent::Parent { index: 3 }))
-        .expect_err("parent 3 out of range");
+    let oob =
+        changes_for_commit_with_parent(&tmp, &merge_oid, Some(MergeParent::Parent { index: 3 }))
+            .expect_err("parent 3 out of range");
     assert!(matches!(oob, ChangeRefusal::Git { .. }));
 
     let _ = std::fs::remove_dir_all(&tmp);

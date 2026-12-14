@@ -108,3 +108,6 @@ ts.SP7a	SP7	apps/web/src/v/spreaduser.ts::useOverridden	apps/web/src/v/spreadbui
 ts.SP7b	SP7	apps/web/src/v/spreaduser.ts::useOverridden	apps/web/src/v/spreadcore.ts::spreadCore.info	forbid_any_tier	must		the spread's info is overwritten by the explicit key
 ts.SP8	SP8	apps/web/src/v/spreaduser.ts::useUnknown	apps/web/src/v/spreadcore.ts::spreadCore.info	forbid_any_tier	must		a later spread of a call result may define info: abstain
 ts.SP9	SP9	apps/web/src/v/spreaduser.ts::useCycle	apps/web/src/v/spreadcore.ts::spreadCore.info	forbid_any_tier	must		a = {...b}; b = {...a} terminates and binds nothing
+ts.JS1a	JS1	apps/web/src/legacy/jsservice.js::JsCalc.scale	apps/web/src/legacy/jsutil.js::jsDouble	edge	must		plain JS cross-file call
+ts.JS1b	JS1	apps/web/src/legacy/jsservice.js::JsRunner.run	apps/web/src/legacy/jsservice.js::JsCalc.scale	edge	must		plain JS this.calc = new JsCalc() field-initializer dispatch
+ts.JS1c	JS1	apps/web/src/legacy/jsservice.js::runJsPipeline	apps/web/src/legacy/jsservice.js::JsRunner.run	edge	must		plain JS local new JsRunner() receiver dispatch

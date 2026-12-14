@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // PromptInputPatterns name the files whose contents a later turn reads as
@@ -216,7 +217,7 @@ func lexicalRepoRel(root, raw string) (string, bool) {
 		// Slash form, as below: Windows answers `..\x`, which skipped the
 		// resolved-root retry and refused a path that was inside it.
 		if err != nil || rel == ".." || strings.HasPrefix(filepath.ToSlash(rel), "../") {
-			resolved, rerr := filepath.EvalSymlinks(root)
+			resolved, rerr := safefile.ResolvePath(root)
 			if rerr != nil {
 				return "", false
 			}
@@ -244,7 +245,7 @@ func lexicalRepoRel(root, raw string) (string, bool) {
 // The last two only make sense for a path inside the root: with the hard rules
 // off the operator has asked for escapes, and a file of the same name out there
 // is not this repository's prompt input.
-func (g FileGate) promptInputReason(path, normalized string, outside bool, disk func() (string, bool)) string {
+func (g FileGate) promptInputReason(path, normalized string, outside bool, disk func() (string, bool, string)) string {
 	const direct = "Project instruction, skill and MCP declaration files cannot be modified by an agent: " +
 		"they become the next turn's prompt or the commands it runs."
 	if lexical, ok := lexicalRepoRel(g.Root, path); ok && IsPromptInput(lexical) {
@@ -263,7 +264,10 @@ func (g FileGate) promptInputReason(path, normalized string, outside bool, disk 
 	// caller) at its old price. The identity check below does not depend on
 	// spelling at all.
 	if !isASCII(normalized) {
-		if stored, differs := disk(); differs && IsPromptInput(stored) {
+		if stored, differs, incomplete := disk(); incomplete != "" {
+			return "Path's on-disk spelling could not be verified (" + incomplete + "); " +
+				"an unchecked file is not treated as clean."
+		} else if differs && IsPromptInput(stored) {
 			return "Path is another name for `" + stored + "`, a project instruction, skill or MCP declaration file, " +
 				"which an agent cannot modify."
 		}

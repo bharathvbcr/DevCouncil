@@ -265,6 +265,29 @@ pub struct FileChange {
     pub ranges: Vec<ChangedRange>,
 }
 
+/// Coverage metadata attached when a change set could not include every
+/// touched file within the diff byte or file-count budget, or was summarized
+/// against a merge commit's first parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialCoverage {
+    pub total_files: usize,
+    pub included_files: usize,
+    pub excluded_paths: Vec<String>,
+}
+
+/// How a merge commit is handled when reading a single commit's change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMode {
+    /// Refuse merge commits (default fail-closed behavior).
+    #[default]
+    Refuse,
+    /// Opt-in first-parent summary mode (`<commit>^1..<commit>`). Always
+    /// attaches [`PartialCoverage`] so any resulting report is marked
+    /// incomplete.
+    FirstParentSummary,
+}
+
 /// Everything a change touched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeSet {
@@ -275,6 +298,11 @@ pub struct ChangeSet {
     /// Exact file coverage counts for this change set.
     #[serde(default)]
     pub coverage: ChangeCoverage,
+    /// Present when only a prioritized subset of changed files was read within
+    /// the diff byte or file budget, or when a merge commit was summarized
+    /// against its first parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_coverage: Option<PartialCoverage>,
 }
 
 impl ChangeSet {
@@ -324,6 +352,7 @@ impl ChangeSet {
                 page_limit: MAX_CHANGED_FILES,
                 has_more: false,
             },
+            partial_coverage: None,
         }
     }
 }
@@ -416,16 +445,67 @@ pub fn changes_between_paged(
     changes_between_paged_with_program(std::ffi::OsStr::new("git"), repo, since, until, page)
 }
 
-/// The lines `commit` changed against its parent.
+/// The lines a single commit changed, with explicit handling for merge commits.
+///
+/// With [`MergeMode::Refuse`] (the default), merge commits return
+/// [`ChangeRefusal::MergeCommit`]. With [`MergeMode::FirstParentSummary`], a
+/// merge commit is diffed against its first parent (`<commit>^1..<commit>`)
+/// and ALWAYS carries [`PartialCoverage`] so downstream reports are marked
+/// incomplete.
+pub fn changes_for_commit(
+    repo: &Path,
+    commit: &str,
+    merge_mode: MergeMode,
+) -> Result<ChangeSet, ChangeRefusal> {
+    changes_for_commit_with_options(std::ffi::OsStr::new("git"), repo, commit, merge_mode)
+}
+
+#[doc(hidden)]
+pub fn changes_for_commit_with_options(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    commit: &str,
+    merge_mode: MergeMode,
+) -> Result<ChangeSet, ChangeRefusal> {
+    let git_refusal = |refusal: HistoryRefusal| ChangeRefusal::Git {
+        reason: refusal.describe(),
+    };
+    let oid = commit_oid(program, repo, commit).map_err(git_refusal)?;
+    let parents = parent_count(program, repo, &oid).map_err(git_refusal)?;
+    if parents == 0 {
+        return Err(ChangeRefusal::Git {
+            reason: format!("{oid} is a root commit with no parent to diff against"),
+        });
+    }
+    if parents > 1 && merge_mode == MergeMode::Refuse {
+        return Err(ChangeRefusal::MergeCommit {
+            commit: oid,
+            parents,
+        });
+    }
+    let first_parent = format!("{oid}^1");
+    let mut set = changes_between_with_program(program, repo, &first_parent, &oid)?;
+    if parents > 1 && set.partial_coverage.is_none() {
+        let total = set.files.len();
+        set.partial_coverage = Some(PartialCoverage {
+            total_files: total,
+            included_files: total,
+            excluded_paths: Vec::new(),
+        });
+    }
+    Ok(set)
+}
+
+/// The lines `commit` changed against an explicitly selected parent.
 ///
 /// For merge commits (more than one parent), `merge_parent` must be supplied
 /// explicitly; passing `None` refuses with [`ChangeRefusal::MergeCommit`].
-pub fn changes_for_commit(
+pub fn changes_for_commit_with_parent(
     repo: &Path,
     commit: &str,
     merge_parent: Option<MergeParent>,
 ) -> Result<ChangeSet, ChangeRefusal> {
-    changes_for_commit_with_program(
+    changes_for_commit_with_parent_and_program(
         std::ffi::OsStr::new("git"),
         repo,
         commit,
@@ -434,9 +514,9 @@ pub fn changes_for_commit(
     )
 }
 
-/// [`changes_for_commit`] with an explicit git binary and page window.
+/// [`changes_for_commit_with_parent`] with an explicit git binary and page window.
 #[doc(hidden)]
-pub fn changes_for_commit_with_program(
+pub fn changes_for_commit_with_parent_and_program(
     program: &std::ffi::OsStr,
     repo: &Path,
     commit: &str,
@@ -576,6 +656,88 @@ fn changes_between_raw_revs_with_program(
     })?;
     let blocks = scanner.into_blocks();
     pair_entries_and_blocks(entries, blocks, page)
+}
+
+/// Deterministic priority tier for budgeted diff selection.
+///
+/// - Tier 0: sensitive config/workflow files (`.github/workflows/*`, `.gitattributes`,
+///   `.devcouncil/*`, `.devmap/*`, etc.)
+/// - Tier 1: application source files
+/// - Tier 2: lockfiles, snapshots, generated/minified files, vendored/fixture assets
+pub fn classify_path_priority(path: &str) -> u8 {
+    let norm = path.replace('\\', "/");
+    let lower = norm.trim_start_matches("./").to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+
+    if lower.starts_with(".github/workflows/")
+        || lower.starts_with(".github/actions/")
+        || lower.starts_with(".devcouncil/")
+        || lower.starts_with(".devmap/")
+        || matches!(
+            base,
+            ".gitattributes"
+                | ".gitmodules"
+                | ".devmapignore"
+                | ".devcouncilignore"
+                | "action.yml"
+                | "action.yaml"
+        )
+    {
+        return 0;
+    }
+
+    let is_lockfile = matches!(
+        base,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "pipfile.lock"
+            | "gemfile.lock"
+            | "composer.lock"
+            | "go.sum"
+            | "flake.lock"
+            | "podfile.lock"
+            | "package.resolved"
+            | "uv.lock"
+            | "mix.lock"
+            | "pubspec.lock"
+    );
+    let is_snapshot = base.ends_with(".snap")
+        || base.ends_with(".snapshot")
+        || lower.contains("/__snapshots__/")
+        || lower.starts_with("__snapshots__/");
+    let is_generated = base.ends_with(".min.js")
+        || base.ends_with(".min.css")
+        || base.ends_with(".map")
+        || base.ends_with(".pb.go")
+        || base.ends_with("_pb2.py")
+        || base.ends_with(".g.dart")
+        || base.contains(".generated.")
+        || base.contains(".gen.");
+    let is_vendored_or_fixture = lower.starts_with("vendor/")
+        || lower.contains("/vendor/")
+        || lower.starts_with("vendored/")
+        || lower.contains("/vendored/")
+        || lower.starts_with("node_modules/")
+        || lower.contains("/node_modules/")
+        || lower.starts_with("dist/")
+        || lower.contains("/dist/")
+        || lower.starts_with("fixtures/")
+        || lower.contains("/fixtures/")
+        || lower.starts_with("__fixtures__/")
+        || lower.contains("/__fixtures__/")
+        || lower.starts_with("testdata/")
+        || lower.contains("/testdata/");
+
+    if is_lockfile || is_snapshot || is_generated || is_vendored_or_fixture {
+        2
+    } else {
+        1
+    }
 }
 
 /// One name from a patch header: the path it states, `None` for `/dev/null`,
@@ -747,6 +909,13 @@ fn finish_paged(mut files: Vec<FileChange>, page: ChangePage) -> ChangeSet {
     let total_files = files.len();
     let offset = page.offset.min(total_files);
     let limit = page.limit;
+    if total_files > limit && offset == 0 {
+        files.sort_by(|a, b| {
+            classify_path_priority(&a.path)
+                .cmp(&classify_path_priority(&b.path))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+    }
     let end = offset.saturating_add(limit).min(total_files);
     let mut window: Vec<FileChange> = files.drain(offset..end).collect();
     for file in &mut window {
@@ -756,6 +925,17 @@ fn finish_paged(mut files: Vec<FileChange>, page: ChangePage) -> ChangeSet {
     let truncated_files = total_files.saturating_sub(included_files);
     let has_more = end < total_files;
     let capped = truncated_files > 0;
+    let partial_coverage = if capped {
+        let mut excluded_paths: Vec<String> = files.into_iter().map(|f| f.path).collect();
+        excluded_paths.sort();
+        Some(PartialCoverage {
+            total_files,
+            included_files,
+            excluded_paths,
+        })
+    } else {
+        None
+    };
     ChangeSet {
         files: window,
         capped,
@@ -767,6 +947,7 @@ fn finish_paged(mut files: Vec<FileChange>, page: ChangePage) -> ChangeSet {
             page_limit: limit,
             has_more,
         },
+        partial_coverage,
     }
 }
 
@@ -1600,6 +1781,7 @@ mod tests {
             }],
             capped: false,
             coverage: ChangeCoverage::default(),
+            partial_coverage: None,
         };
         assert_eq!(set.touched_lines(), 4);
     }
