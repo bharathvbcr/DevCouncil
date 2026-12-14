@@ -222,7 +222,13 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 		}
 		entry.Target = norm
 		prev, exists := byTarget[norm]
-		if !exists || targetStatusRank(entry.Status) > targetStatusRank(prev.Status) {
+		switch {
+		case !exists, targetStatusRank(entry.Status) > targetStatusRank(prev.Status):
+			byTarget[norm] = entry
+		case targetStatusRank(entry.Status) == targetStatusRank(prev.Status) &&
+			!isPureTestRunnerCommand(prev.Command) && isPureTestRunnerCommand(entry.Command):
+			// Same status: keep the entry a test runner produced, so a
+			// non-runner command naming the target cannot mask runner evidence.
 			byTarget[norm] = entry
 		}
 	}
@@ -264,7 +270,10 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 		}
 
 		// Extract per-test targets from structured runner output when present.
-		if !r.Outcome.Skipped && !r.Unattested {
+		// Only a command made entirely of test-runner stages may contribute:
+		// stdout is shared by every stage, so any other stage (echo, cat, a
+		// backgrounded job) could print runner-shaped pass lines.
+		if !r.Outcome.Skipped && !r.Unattested && isPureTestRunnerCommand(trimmedCmd) {
 			for _, parsed := range extractOutputTestTargets(r.Outcome.Stdout) {
 				status := parsed.status
 				exitCode := 0
@@ -296,6 +305,60 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 	}
 	sortTestTargets(att.Targets)
 	return att
+}
+
+// isPureTestRunnerCommand reports whether every shell stage and pipeline
+// segment of cmd is a recognized test runner, with no command substitution and
+// no backgrounded job. Only such a command's output and exit status attest to
+// tests having run.
+func isPureTestRunnerCommand(cmd string) bool {
+	if strings.ContainsAny(cmd, "`") || strings.Contains(cmd, "$(") || strings.Contains(cmd, "<(") || strings.Contains(cmd, ">(") {
+		return false
+	}
+	runners := 0
+	for _, rawStage := range splitUnquotedShellStages(cmd) {
+		for _, rawPipe := range splitUnquotedPipeline(rawStage) {
+			stage := trimOuterSubshellParens(rawPipe)
+			if stage == "" {
+				continue
+			}
+			cleaned, _ := stripUnquotedRedirects(stage)
+			cleaned = strings.TrimSpace(cleaned)
+			if cleaned == "" {
+				continue
+			}
+			if hasUnquotedByte(cleaned, '&') {
+				return false
+			}
+			if kind, _ := classifySingleRunnerStage(cleaned); kind == "" {
+				return false
+			}
+			runners++
+		}
+	}
+	return runners > 0
+}
+
+// hasUnquotedByte reports whether b occurs in s outside single or double
+// quotes and not escaped.
+func hasUnquotedByte(s string, b byte) bool {
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case escaped:
+			escaped = false
+		case !inSingle && c == '\\':
+			escaped = true
+		case !inDouble && c == '\'':
+			inSingle = !inSingle
+		case !inSingle && c == '"':
+			inDouble = !inDouble
+		case !inSingle && !inDouble && c == b:
+			return true
+		}
+	}
+	return false
 }
 
 // targetStatusRank orders statuses so failures dominate skips and passes.

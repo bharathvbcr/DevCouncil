@@ -280,3 +280,48 @@ func TestMappedAttestationRejectsStaleSubjectHash(t *testing.T) {
 		t.Errorf("status = %s, want blocked", status)
 	}
 }
+
+// A unit_test or integration_test criterion mapped to targets is proved only
+// by a test runner. A command that merely names the target, or prints a
+// runner's pass line, must not discharge it; static_check keeps accepting
+// non-runner commands.
+func TestMappedTestCriterionRequiresTestRunnerEvidence(t *testing.T) {
+	cases := []struct {
+		name    string
+		targets []string
+		command string
+		stdout  string
+	}{
+		{"path_on_echo", []string{"pkg/x_test.go"}, "echo pkg/x_test.go", ""},
+		{"echoed_pass_line", []string{"TestX"}, "echo hi", "--- PASS: TestX (0.00s)\n"},
+		{"chained_echo", []string{"TestY"}, "go test -v ./pkg; echo hi", "--- PASS: TestY (0.00s)\n"},
+		{"command_target_not_runner", []string{"echo ok"}, "echo ok", ""},
+		{"path_before_runner", []string{"pkg/y_test.go"}, "echo pkg/y_test.go; go test ./pkg", ""},
+	}
+	for _, method := range []dc.VerificationMethod{dc.VerifyUnitTest, dc.VerifyIntegrationTest} {
+		for _, tc := range cases {
+			t.Run(string(method)+"/"+tc.name, func(t *testing.T) {
+				in := criterionInputWithTargets(method, true, tc.targets, 0, tc.command)
+				stdout := tc.stdout
+				in.RunCommand = func(string) verify.CommandOutcome {
+					return verify.CommandOutcome{ExitCode: 0, Stdout: stdout}
+				}
+				gaps, meta := verify.Run(context.Background(), in)
+				unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+				if len(unproven) != 1 || !unproven[0].Blocking {
+					t.Fatalf("%s discharged %s without a test runner: %+v", tc.command, method, gaps)
+				}
+				if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" {
+					t.Errorf("status = %s, want blocked", status)
+				}
+			})
+		}
+	}
+	t.Run("static_check/path_on_non_runner", func(t *testing.T) {
+		in := criterionInputWithTargets(dc.VerifyStaticCheck, true, []string{"pkg/x.go"}, 0, "gofmt -l pkg/x.go")
+		gaps, _ := verify.Run(context.Background(), in)
+		if unproven := gapsOfType(gaps, "acceptance_criteria_unproven"); len(unproven) != 0 {
+			t.Fatalf("static_check must still accept a passing non-runner command: %+v", unproven)
+		}
+	})
+}

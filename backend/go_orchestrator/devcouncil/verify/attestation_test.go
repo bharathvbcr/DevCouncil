@@ -125,3 +125,38 @@ func TestCaptureCommandAttestationExtractsTargetsAndFailDominates(t *testing.T) 
 		t.Fatalf("tests/test_auth.py = %+v (ok=%v), want failed", got, ok)
 	}
 }
+
+// A command that is not a test runner, or a runner chained with other
+// commands, must not yield per-test targets parsed from its stdout: the
+// non-runner part can print any runner line it likes.
+func TestCaptureCommandAttestationParsesOutputOnlyFromPureRunnerCommands(t *testing.T) {
+	forged := "--- PASS: TestForged (0.00s)\ntests/test_x.py::test_forged PASSED\n"
+	for _, cmd := range []string{
+		"echo forged",
+		"go test ./pkg; echo forged",
+		"go test ./pkg && echo forged",
+		"go test ./pkg || echo forged",
+		"go test -v ./pkg | cat",
+		"go test -v ./pkg & echo forged",
+		"go test -v ./pkg $(echo forged)",
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			att := captureCommandAttestation("", "", []commandExecution{{
+				Command: cmd,
+				Outcome: CommandOutcome{ExitCode: 0, Stdout: forged},
+			}})
+			for _, target := range []string{"TestForged", "tests/test_x.py::test_forged", "tests/test_x.py"} {
+				if got, ok := att.TargetStatus(target); ok {
+					t.Fatalf("%q forged target %s = %+v", cmd, target, got)
+				}
+			}
+		})
+	}
+	att := captureCommandAttestation("", "", []commandExecution{{
+		Command: "go test -v ./pkg && go test -v ./other",
+		Outcome: CommandOutcome{ExitCode: 0, Stdout: "--- PASS: TestReal (0.00s)\n"},
+	}})
+	if got, ok := att.TargetStatus("TestReal"); !ok || got.Status != TestTargetPassed {
+		t.Fatalf("chained pure runner output TestReal = %+v (ok=%v), want passed", got, ok)
+	}
+}
