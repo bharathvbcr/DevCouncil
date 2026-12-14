@@ -134,6 +134,7 @@ fn test_manifest_budget_resists_hostile_paths() {
             name: "hostile-community".to_string(),
             members: vec![long_path],
             cohesion_score: 1.0,
+            ..Default::default()
         }],
         status: AnalysisStatus::Ok,
         unresolved_calls: 0,
@@ -207,12 +208,14 @@ fn test_manifest_order_is_deterministic_for_tied_communities() {
                 name: "community-z".to_string(),
                 members: vec!["z.py".to_string()],
                 cohesion_score: 0.0,
+                ..Default::default()
             },
             CommunityReport {
                 community_id: 2,
                 name: "community-a".to_string(),
                 members: vec!["a.py".to_string()],
                 cohesion_score: 0.0,
+                ..Default::default()
             },
         ],
         status: AnalysisStatus::Ok,

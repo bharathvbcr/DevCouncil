@@ -89,7 +89,10 @@ pub fn detect_communities(
 
     // Edge weight is call multiplicity: every resolved edge between two files
     // adds one, so heavily-coupled file pairs resist being split apart.
+    // Directed inbound callers are tracked alongside so `emit` can rank
+    // cross-community boundary hubs independently of alphabetical member order.
     let mut weights: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    let mut inbound_callers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); names.len()];
     for edge in &resolution.edges {
         let (Some(&s), Some(&t)) = (
             index.get(edge.source_file.as_str()),
@@ -100,6 +103,7 @@ pub fn detect_communities(
         if s == t {
             continue; // Self-calls carry no partitioning information.
         }
+        inbound_callers[t].insert(s);
         let key = if s < t { (s, t) } else { (t, s) };
         *weights.entry(key).or_insert(0.0) += 1.0;
     }
@@ -114,7 +118,7 @@ pub fn detect_communities(
     let (partition, converged) = louvain(&base, MAX_PASSES, MAX_LOCAL_ROUNDS);
     let partition = split_disconnected(&base, &partition);
     CommunityDetection {
-        communities: emit(&names, &base, &partition),
+        communities: emit(&names, &base, &inbound_callers, &partition),
         degraded: (!converged).then(|| {
             format!(
                 "community detection stopped at its iteration ceiling \
@@ -316,8 +320,50 @@ fn split_disconnected(graph: &Graph, community: &[usize]) -> Vec<usize> {
     out
 }
 
+/// Parent directory of a repo-relative path, or `None` for repository-root files.
+fn member_directory(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let (dir, _) = normalized.rsplit_once('/')?;
+    if dir.is_empty() || dir == "." {
+        None
+    } else {
+        Some(dir.to_string())
+    }
+}
+
+/// Dominant directory area for a community, preferring production files over
+/// test files when any production files are present. Ties break lexicographically.
+fn dominant_directory_area(members: &[String]) -> Option<String> {
+    let prod: Vec<&String> = members
+        .iter()
+        .filter(|path| !devmap_extract::languages::is_test_path(path))
+        .collect();
+    let pool: Vec<&String> = if prod.is_empty() {
+        members.iter().collect()
+    } else {
+        prod
+    };
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for path in pool {
+        if let Some(dir) = member_directory(path) {
+            *counts.entry(dir).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by(|(dir_a, count_a), (dir_b, count_b)| {
+            count_a.cmp(count_b).then_with(|| dir_b.cmp(dir_a))
+        })
+        .map(|(dir, _)| dir)
+}
+
 /// Build reports, ordered by first member path so ids are stable (R4).
-fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityReport> {
+fn emit(
+    names: &[String],
+    graph: &Graph,
+    inbound_callers: &[BTreeSet<usize>],
+    community: &[usize],
+) -> Vec<CommunityReport> {
     let mut grouped: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for (node, &c) in community.iter().enumerate() {
         grouped.entry(c).or_default().insert(names[node].clone());
@@ -350,18 +396,45 @@ fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityRe
             // flattering 1.0 — an unmeasurable value must not read as a perfect one.
             let mut internal = 0.0f64;
             let mut external = 0.0f64;
-            for &node in &ids {
+            let mut member_centrality: Vec<CommunityMemberCentrality> =
+                Vec::with_capacity(members.len());
+            for path in &members {
+                let Some(&node) = index.get(path.as_str()) else {
+                    continue;
+                };
+                let mut internal_degree = 0u32;
                 for (&other, &w) in &graph.adj[node] {
                     if other == node {
                         continue;
                     }
                     if ids.contains(&other) {
                         internal += w; // Counted from both endpoints.
+                        internal_degree = internal_degree.saturating_add(1);
                     } else {
                         external += w;
                     }
                 }
+                let cross_community_inbound_degree = inbound_callers
+                    .get(node)
+                    .map(|callers| {
+                        callers
+                            .iter()
+                            .filter(|caller| !ids.contains(caller))
+                            .count() as u32
+                    })
+                    .unwrap_or(0);
+                member_centrality.push(CommunityMemberCentrality {
+                    path: path.clone(),
+                    internal_degree,
+                    cross_community_inbound_degree,
+                });
             }
+            member_centrality.sort_by(|a, b| {
+                b.cross_community_inbound_degree
+                    .cmp(&a.cross_community_inbound_degree)
+                    .then_with(|| b.internal_degree.cmp(&a.internal_degree))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
             internal /= 2.0;
             let denominator = internal + external;
             let cohesion_score = if denominator > 0.0 {
@@ -370,12 +443,15 @@ fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityRe
                 0.0
             };
 
+            let dominant_area = dominant_directory_area(&members);
             let id = (i + 1) as u32;
             CommunityReport {
                 community_id: id,
                 name: format!("community-{}", id),
                 members,
                 cohesion_score: cohesion_score.clamp(0.0, 1.0),
+                dominant_area,
+                member_centrality,
             }
         })
         .collect()
@@ -441,5 +517,89 @@ mod ceiling_tests {
         let (labels, converged) = louvain(&graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
         assert_eq!(labels.len(), 3);
         assert!(converged, "nothing to optimise is a complete answer");
+    }
+
+    #[test]
+    fn emit_ranks_cross_community_hubs_and_dominant_area_independently_of_alphabetical_order() {
+        // Community 0 has an alphabetically first test file (`a_tests/test_helper.rs`),
+        // a middle internal helper (`lib/src/alpha.rs`), and a late-alphabet boundary
+        // hub (`lib/src/zebra_api.rs`) called from two files in Community 1.
+        let names = vec![
+            "a_tests/test_helper.rs".to_string(),
+            "app/src/caller_one.rs".to_string(),
+            "app/src/caller_two.rs".to_string(),
+            "lib/src/alpha.rs".to_string(),
+            "lib/src/zebra_api.rs".to_string(),
+        ];
+        // Community 0: indices 0, 3, 4; Community 1: indices 1, 2.
+        let community = vec![0, 1, 1, 0, 0];
+        let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); names.len()];
+        // Internal edges inside Community 0: alpha <-> zebra_api, test_helper <-> alpha.
+        adj[3].insert(4, 1.0);
+        adj[4].insert(3, 1.0);
+        adj[0].insert(3, 1.0);
+        adj[3].insert(0, 1.0);
+        // Internal edge inside Community 1: caller_one <-> caller_two.
+        adj[1].insert(2, 1.0);
+        adj[2].insert(1, 1.0);
+        // Cross-community edges: caller_one -> zebra_api, caller_two -> zebra_api.
+        adj[1].insert(4, 1.0);
+        adj[4].insert(1, 1.0);
+        adj[2].insert(4, 1.0);
+        adj[4].insert(2, 1.0);
+        let graph = Graph { adj };
+
+        let mut inbound_callers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); names.len()];
+        inbound_callers[4].insert(1);
+        inbound_callers[4].insert(2);
+        inbound_callers[4].insert(3); // internal caller (must not count as cross-community)
+
+        let reports = emit(&names, &graph, &inbound_callers, &community);
+        assert_eq!(reports.len(), 2);
+
+        let lib_comm = reports
+            .iter()
+            .find(|c| c.members.iter().any(|m| m == "lib/src/zebra_api.rs"))
+            .expect("library community present");
+        // Alphabetical first member is a test file, but dominant_area picks production `lib/src`.
+        assert_eq!(lib_comm.members[0], "a_tests/test_helper.rs");
+        assert_eq!(lib_comm.dominant_area.as_deref(), Some("lib/src"));
+
+        // `zebra_api.rs` ranks first despite sorting last alphabetically because it has
+        // 2 cross-community inbound callers; `alpha.rs` ranks second by internal_degree (2 vs 1).
+        assert_eq!(
+            lib_comm.member_centrality,
+            vec![
+                CommunityMemberCentrality {
+                    path: "lib/src/zebra_api.rs".to_string(),
+                    internal_degree: 1,
+                    cross_community_inbound_degree: 2,
+                },
+                CommunityMemberCentrality {
+                    path: "lib/src/alpha.rs".to_string(),
+                    internal_degree: 2,
+                    cross_community_inbound_degree: 0,
+                },
+                CommunityMemberCentrality {
+                    path: "a_tests/test_helper.rs".to_string(),
+                    internal_degree: 1,
+                    cross_community_inbound_degree: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dominant_directory_area_breaks_ties_lexicographically() {
+        let members = vec![
+            "z_pkg/one.rs".to_string(),
+            "a_pkg/one.rs".to_string(),
+            "tests/t1.rs".to_string(),
+            "tests/t2.rs".to_string(),
+            "tests/t3.rs".to_string(),
+        ];
+        // Test directory has 3 files, but production directories win; tie between
+        // `a_pkg` and `z_pkg` breaks lexicographically to `a_pkg`.
+        assert_eq!(dominant_directory_area(&members).as_deref(), Some("a_pkg"));
     }
 }

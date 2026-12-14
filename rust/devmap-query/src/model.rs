@@ -855,6 +855,8 @@ pub struct Manifest {
 pub struct SubsystemEntry {
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
     pub entry_points: Vec<String>,
 }
 

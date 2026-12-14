@@ -133,12 +133,33 @@ pub struct OverLimitFile {
     pub limit: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Per-member centrality inside a detected community.
+///
+/// Ranked deterministically by cross-community inbound degree descending,
+/// internal degree descending, and lexicographical path ascending so downstream
+/// consumers never have to infer hub importance from alphabetical member order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityMemberCentrality {
+    pub path: String,
+    pub internal_degree: u32,
+    pub cross_community_inbound_degree: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommunityReport {
     pub community_id: u32,
     pub name: String,
     pub members: Vec<String>,
     pub cohesion_score: f32, // R6: every community reports cohesion
+    /// Dominant directory area derived from production members (falling back
+    /// to all members when a community contains only tests), ignoring root-level
+    /// files when non-root directories exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dominant_area: Option<String>,
+    /// Members ordered by architectural centrality: cross-community inbound
+    /// degree descending, then internal degree descending, then path ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_centrality: Vec<CommunityMemberCentrality>,
 }
 
 /// The scalar half of [`AnalysisSummary`]: what a coverage disclosure needs.

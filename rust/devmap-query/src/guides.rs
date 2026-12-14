@@ -548,8 +548,9 @@ fn agent_reference_body(map: &Value, map_rel: &str, graph_rel: &str, store_rel: 
         format!("1. Run `devmap paths --json` and `devmap status --json` first. Generated state is per-worktree and is not copied by Git. Read `{map_rel}` when present; if its location differs in this checkout, use the resolved `repo_map` path. If the store or map is missing, run `devmap build --manifest` from this worktree's root, then check status again. Never copy a sibling worktree's database."),
         "2. Use the `files` list to resolve module ownership and nearby siblings.".to_string(),
         "3. Use `subsystems` for subsystem-level navigation.".to_string(),
-        "4. In `subsystems`, use `entry_points` + `critical_files` for entry points and starting \
-context."
+        "4. In `subsystems`, use `entry_points` for verified executable entry roots, \
+`boundary_surfaces` for public library facades with cross-area callers and exported symbol \
+counts, and `critical_files` for high-centrality starting context."
             .to_string(),
         role_buckets_step(map),
         cross_subsystem_step(map),
@@ -1488,6 +1489,14 @@ mod tests {
             !text.contains("devcouncil_"),
             "the standalone guide must not name DevCouncil MCP tools: {text}"
         );
+    }
+
+    #[test]
+    fn the_agent_reference_documents_entry_points_boundary_surfaces_and_critical_files() {
+        let text = agent_reference_text(&computed_map(), "m.json", "g.json", "s.sqlite");
+        assert!(text.contains("`entry_points`"), "{text}");
+        assert!(text.contains("`boundary_surfaces`"), "{text}");
+        assert!(text.contains("`critical_files`"), "{text}");
     }
 
     #[test]
