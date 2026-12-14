@@ -2,6 +2,7 @@ package prgateapp
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"sync"
 	"testing"
@@ -104,5 +105,45 @@ func TestSupersededDuringFinalPublishCompletesTheRunAsCancelled(t *testing.T) {
 	st, ok, err := store.Get(context.Background(), PRKey{Owner: "acme", Repo: "widget", PullNumber: 42})
 	if err != nil || !ok || st.LastReviewedSHA != testHeadSHA2 {
 		t.Fatalf("PRStateStore = %+v (ok=%v err=%v), want last_reviewed_sha %s", st, ok, err, testHeadSHA2)
+	}
+}
+
+// TestSupersededDuringDeniedPublishCompletesTheRunAsCancelled is the same
+// race on the entitlement-denied branch: a private repository with no
+// entitlement checker publishes a denied check, and that publish fails on the
+// cancelled job context when a newer push supersedes the job.
+func TestSupersededDuringDeniedPublishCompletesTheRunAsCancelled(t *testing.T) {
+	gh := &supersedeOnFinalGitHub{fakeGitHub: &fakeGitHub{}, sha: testHeadSHA, finalStarted: make(chan struct{})}
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Runner: &fakeRunner{}, WorkerCount: 2})
+	defer srv.Shutdown(context.Background())
+	post := func(body []byte, id string) {
+		var ev PullRequestEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			t.Fatal(err)
+		}
+		ev.Repository.Private, ev.Repository.Visibility = true, "private"
+		body, _ = json.Marshal(ev)
+		if rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), id, "pull_request"); rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+	}
+	post(makeSyncPayload(t, "opened", 42, testBaseSHA, testHeadSHA, "", ""), "deliv-denied-1")
+	select {
+	case <-gh.finalStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the first job's denied publish")
+	}
+	post(makeSyncPayload(t, "synchronize", 42, testBaseSHA, testHeadSHA2, testHeadSHA, testHeadSHA2), "deliv-denied-2")
+	waitIdle(t, srv)
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	var cancelled []string
+	for _, cr := range gh.updateCalls {
+		if cr.Conclusion == "cancelled" {
+			cancelled = append(cancelled, cr.HeadSHA)
+		}
+	}
+	if len(cancelled) != 1 || cancelled[0] != testHeadSHA {
+		t.Fatalf("expected the superseded run for %s completed as cancelled once, got %v", testHeadSHA, cancelled)
 	}
 }
