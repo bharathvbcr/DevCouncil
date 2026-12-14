@@ -99,6 +99,82 @@ pub fn infer_subsystem(path: &str) -> String {
     }
 }
 
+/// Extract deterministic, normalized non-root package root directories from a
+/// [`devmap_extract::PackageManifestSet`].
+///
+/// Workspace-root container entries (`is_root == true` or normalized root
+/// `"."`) are excluded so they do not collapse the entire repository into a
+/// single subsystem.
+pub fn package_roots_from_manifests(manifests: &devmap_extract::PackageManifestSet) -> Vec<String> {
+    let roots: BTreeSet<String> = manifests
+        .packages
+        .iter()
+        .filter(|pkg| !pkg.is_root)
+        .map(|pkg| normalize_dir(&pkg.root_dir))
+        .filter(|root| !root.is_empty() && root != ".")
+        .collect();
+    roots.into_iter().collect()
+}
+
+/// Normalize, deduplicate, and sort package roots longest-first for efficient
+/// longest-prefix matching. Ignores empty and `"."` workspace-root entries.
+fn prepare_package_roots(package_roots: &[String]) -> Vec<String> {
+    let unique: BTreeSet<String> = package_roots
+        .iter()
+        .map(|root| normalize_dir(root))
+        .filter(|root| !root.is_empty() && root != ".")
+        .collect();
+    let mut sorted: Vec<String> = unique.into_iter().collect();
+    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sorted
+}
+
+fn path_matches_package_root(candidate: &str, root: &str) -> bool {
+    candidate == root
+        || candidate
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn match_prepared_package_root<'a>(
+    candidate: &str,
+    prepared_roots: &'a [String],
+) -> Option<&'a str> {
+    prepared_roots
+        .iter()
+        .find(|root| path_matches_package_root(candidate, root))
+        .map(String::as_str)
+}
+
+/// Infer a subsystem identifier by matching `path` (or a synthetic Go
+/// `package:*` target) against the longest non-root package root in
+/// `package_roots`, falling back to directory-based [`infer_subsystem`] when
+/// no package root matches.
+///
+/// Empty and `"."` roots in `package_roots` are ignored so workspace-root
+/// entries never collapse the entire repository into one subsystem.
+pub fn infer_subsystem_with_packages(path: &str, package_roots: &[String]) -> String {
+    let candidate = match normalize_go_package_target(path) {
+        Some(dir) => normalize_dir(dir),
+        None => normalize_path(path),
+    };
+    let mut best: Option<String> = None;
+    for raw_root in package_roots {
+        let root = normalize_dir(raw_root);
+        if root.is_empty() || root == "." {
+            continue;
+        }
+        if path_matches_package_root(&candidate, &root)
+            && best
+                .as_ref()
+                .is_none_or(|current| root.len() > current.len())
+        {
+            best = Some(root);
+        }
+    }
+    best.unwrap_or_else(|| infer_subsystem(path))
+}
+
 fn normalize_path(path: &str) -> String {
     let replaced = path.replace('\\', "/");
     replaced
@@ -121,7 +197,11 @@ fn normalize_dir(dir: &str) -> String {
 pub fn is_architectural_edge_kind(kind: EdgeKind) -> bool {
     matches!(
         kind,
-        EdgeKind::Imports | EdgeKind::Calls | EdgeKind::Implements | EdgeKind::Extends
+        EdgeKind::Imports
+            | EdgeKind::Calls
+            | EdgeKind::Implements
+            | EdgeKind::Extends
+            | EdgeKind::WiredTo
     )
 }
 
@@ -132,6 +212,7 @@ pub fn edge_kind_label(kind: EdgeKind) -> &'static str {
         EdgeKind::Calls => "calls",
         EdgeKind::Implements => "implements",
         EdgeKind::Extends => "extends",
+        EdgeKind::WiredTo => "wired_to",
         _ => "other",
     }
 }
@@ -143,8 +224,9 @@ fn parse_edge_kind_label(label: &str) -> anyhow::Result<EdgeKind> {
         "calls" | "call" => Ok(EdgeKind::Calls),
         "implements" | "implement" => Ok(EdgeKind::Implements),
         "extends" | "extend" => Ok(EdgeKind::Extends),
+        "wired_to" | "wiredto" => Ok(EdgeKind::WiredTo),
         other => anyhow::bail!(
-            "unknown architectural edge kind {other:?}; expected one of imports, calls, implements, extends"
+            "unknown architectural edge kind {other:?}; expected one of imports, calls, implements, extends, wired_to"
         ),
     }
 }
@@ -179,8 +261,8 @@ pub struct BoundaryRule {
     pub from: String,
     pub to: String,
     pub action: RuleAction,
-    /// Optional list of edge kinds (`imports`, `calls`, `implements`, `extends`).
-    /// Empty or omitted means all four architectural edge kinds.
+    /// Optional list of edge kinds (`imports`, `calls`, `implements`, `extends`, `wired_to`).
+    /// Empty or omitted means all architectural edge kinds.
     #[serde(default)]
     pub edge_kinds: Vec<String>,
     #[serde(default)]
@@ -253,6 +335,20 @@ impl BoundaryConfig {
     /// subsystem name using declared globs first, falling back to automatic
     /// inference when no glob matches.
     pub fn resolve_subsystem(&self, path: &str) -> String {
+        self.resolve_subsystem_with_packages(path, &[])
+    }
+
+    /// Resolve a repo-relative path (or synthetic Go `package:*` target) to its
+    /// subsystem name using declared `[[subsystems]]` globs first, then longest
+    /// matching non-root package root, and finally directory-based inference.
+    pub fn resolve_subsystem_with_packages(&self, path: &str, package_roots: &[String]) -> String {
+        if let Some(matched) = self.match_declared_subsystem(path) {
+            return matched;
+        }
+        infer_subsystem_with_packages(path, package_roots)
+    }
+
+    fn match_declared_subsystem(&self, path: &str) -> Option<String> {
         let candidate = match normalize_go_package_target(path) {
             Some(dir) => normalize_dir(dir),
             None => normalize_path(path),
@@ -260,7 +356,7 @@ impl BoundaryConfig {
         for sub in &self.subsystems {
             for glob in &sub.globs {
                 if dc_glob::matches(glob, &candidate) {
-                    return sub.name.clone();
+                    return Some(sub.name.clone());
                 }
                 // For synthetic Go package targets like `package:internal/svc/svc`
                 // normalized to `internal/svc`, also match globs written with a
@@ -268,11 +364,11 @@ impl BoundaryConfig {
                 if normalize_go_package_target(path).is_some()
                     && dc_glob::matches(glob, &format!("{candidate}/_pkg"))
                 {
-                    return sub.name.clone();
+                    return Some(sub.name.clone());
                 }
             }
         }
-        infer_subsystem(path)
+        None
     }
 
     fn check_rule_violation(
@@ -395,14 +491,40 @@ pub struct ArchDiff {
     pub removed_cross_subsystem_edges_total: usize,
 }
 
+/// Resolve a path using boundary config globs first, then pre-normalized
+/// longest-first package roots, then directory-based `infer_subsystem`.
+fn resolve_path_subsystem(
+    path: &str,
+    config: Option<&BoundaryConfig>,
+    prepared_roots: &[String],
+) -> String {
+    if let Some(cfg) = config {
+        if let Some(matched) = cfg.match_declared_subsystem(path) {
+            return matched;
+        }
+    }
+    if !prepared_roots.is_empty() {
+        let candidate = match normalize_go_package_target(path) {
+            Some(dir) => normalize_dir(dir),
+            None => normalize_path(path),
+        };
+        if let Some(root) = match_prepared_package_root(&candidate, prepared_roots) {
+            return root.to_string();
+        }
+    }
+    infer_subsystem(path)
+}
+
 /// Extract deterministic, filtered, high-confidence cross-subsystem edges from
 /// a slice of resolved edges.
 fn collect_cross_subsystem_edges(
     edges: &[ResolvedEdge],
     config: Option<&BoundaryConfig>,
+    package_roots: &[String],
     min_confidence: f32,
 ) -> (BTreeSet<String>, Vec<(EdgeKind, SubsystemEdge)>) {
     let floor_millis = confidence_millis(min_confidence);
+    let prepared_roots = prepare_package_roots(package_roots);
     let mut subsystems_seen: BTreeSet<String> = BTreeSet::new();
     let mut deduped: BTreeMap<SubsystemEdge, EdgeKind> = BTreeMap::new();
 
@@ -430,14 +552,8 @@ fn collect_cross_subsystem_edges(
             continue;
         }
 
-        let source_sub = match config {
-            Some(cfg) => cfg.resolve_subsystem(source_file),
-            None => infer_subsystem(source_file),
-        };
-        let target_sub = match config {
-            Some(cfg) => cfg.resolve_subsystem(target_file),
-            None => infer_subsystem(target_file),
-        };
+        let source_sub = resolve_path_subsystem(source_file, config, &prepared_roots);
+        let target_sub = resolve_path_subsystem(target_file, config, &prepared_roots);
         subsystems_seen.insert(source_sub.clone());
         subsystems_seen.insert(target_sub.clone());
 
@@ -471,11 +587,12 @@ fn collect_cross_subsystem_edges(
 pub fn analyze_architecture(
     edges: &[ResolvedEdge],
     config: Option<&BoundaryConfig>,
+    package_roots: &[String],
     min_confidence: f32,
     cycle_cap: usize,
 ) -> ArchAnalysis {
     let (subsystems_seen, cross_edges) =
-        collect_cross_subsystem_edges(edges, config, min_confidence);
+        collect_cross_subsystem_edges(edges, config, package_roots, min_confidence);
 
     let mut index_of: BTreeMap<&str, u32> = BTreeMap::new();
     let mut names: Vec<&str> = Vec::new();
@@ -593,16 +710,29 @@ pub fn analyze_architecture(
 
 /// Diff two generations' architectural state (baseline vs current).
 ///
-/// Pure function of two edge slices and optional boundary config.
+/// Pure function of two edge slices, optional boundary config, and package roots.
 pub fn diff_architecture(
     baseline_edges: &[ResolvedEdge],
     current_edges: &[ResolvedEdge],
     config: Option<&BoundaryConfig>,
+    package_roots: &[String],
     min_confidence: f32,
     edge_cap: usize,
 ) -> ArchDiff {
-    let baseline = analyze_architecture(baseline_edges, config, min_confidence, usize::MAX);
-    let current = analyze_architecture(current_edges, config, min_confidence, usize::MAX);
+    let baseline = analyze_architecture(
+        baseline_edges,
+        config,
+        package_roots,
+        min_confidence,
+        usize::MAX,
+    );
+    let current = analyze_architecture(
+        current_edges,
+        config,
+        package_roots,
+        min_confidence,
+        usize::MAX,
+    );
 
     let baseline_cycle_keys: BTreeSet<&[String]> = baseline
         .subsystem_cycles
@@ -646,8 +776,10 @@ pub fn diff_architecture(
         .cloned()
         .collect();
 
-    let (_, base_cross) = collect_cross_subsystem_edges(baseline_edges, config, min_confidence);
-    let (_, curr_cross) = collect_cross_subsystem_edges(current_edges, config, min_confidence);
+    let (_, base_cross) =
+        collect_cross_subsystem_edges(baseline_edges, config, package_roots, min_confidence);
+    let (_, curr_cross) =
+        collect_cross_subsystem_edges(current_edges, config, package_roots, min_confidence);
 
     let base_edge_set: BTreeSet<SubsystemEdge> = base_cross.into_iter().map(|(_, e)| e).collect();
     let curr_edge_set: BTreeSet<SubsystemEdge> = curr_cross.into_iter().map(|(_, e)| e).collect();
@@ -734,7 +866,8 @@ mod tests {
                 1.0,
             ),
         ];
-        let analysis = analyze_architecture(&edges, None, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, 30);
+        let analysis =
+            analyze_architecture(&edges, None, &[], DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, 30);
         assert_eq!(analysis.subsystem_cycles_total, 1);
         assert_eq!(
             analysis.subsystem_cycles[0].subsystems,
@@ -784,7 +917,8 @@ mod tests {
                 1.0,
             ),
         ];
-        let analysis = analyze_architecture(&edges, None, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, 30);
+        let analysis =
+            analyze_architecture(&edges, None, &[], DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, 30);
         assert_eq!(analysis.subsystem_cycles_total, 1);
         assert_eq!(
             analysis.subsystem_cycles[0].subsystems,
@@ -846,7 +980,7 @@ mod tests {
                 1.0,
             ),
         ];
-        let analysis = analyze_architecture(&edges, Some(&cfg), 0.9, 30);
+        let analysis = analyze_architecture(&edges, Some(&cfg), &[], 0.9, 30);
         assert_eq!(analysis.boundary_violations_total, 5);
         assert!(!analysis.passed());
         let kinds: BTreeSet<&str> = analysis
@@ -872,7 +1006,7 @@ mod tests {
             edge("rust/a/src/a.rs", "rust/b/src/b.rs", EdgeKind::Calls, 1.0),
             edge("rust/b/src/b.rs", "rust/a/src/a.rs", EdgeKind::Imports, 1.0),
         ];
-        let diff = diff_architecture(&base, &curr, None, 0.9, 50);
+        let diff = diff_architecture(&base, &curr, None, &[], 0.9, 50);
         assert_eq!(diff.new_cycles.len(), 1);
         assert_eq!(
             diff.new_cycles[0].subsystems,
@@ -881,5 +1015,289 @@ mod tests {
         assert!(diff.resolved_cycles.is_empty());
         assert_eq!(diff.added_cross_subsystem_edges_total, 1);
         assert_eq!(diff.removed_cross_subsystem_edges_total, 0);
+    }
+
+    #[test]
+    fn package_roots_use_longest_prefix_ignore_workspace_root_and_fallback() {
+        let roots = vec![
+            ".".to_string(),
+            "".to_string(),
+            "rust/devmap-store".to_string(),
+            "rust/devmap-cli".to_string(),
+            "backend/go_orchestrator".to_string(),
+            "backend/go_orchestrator/subpkg".to_string(),
+        ];
+
+        // Files inside a Rust crate resolve to the crate root, not parent subdir.
+        assert_eq!(
+            infer_subsystem_with_packages("rust/devmap-store/src/db/write.rs", &roots),
+            "rust/devmap-store"
+        );
+        assert_eq!(
+            infer_subsystem_with_packages("rust/devmap-store/src/edge_index.rs", &roots),
+            "rust/devmap-store"
+        );
+
+        // Longest-prefix match wins for nested packages.
+        assert_eq!(
+            infer_subsystem_with_packages("backend/go_orchestrator/subpkg/handler.go", &roots),
+            "backend/go_orchestrator/subpkg"
+        );
+        assert_eq!(
+            infer_subsystem_with_packages("backend/go_orchestrator/dc/main.go", &roots),
+            "backend/go_orchestrator"
+        );
+
+        // Synthetic Go package targets also resolve to owning package root.
+        assert_eq!(
+            infer_subsystem_with_packages("package:backend/go_orchestrator/dc/dc", &roots),
+            "backend/go_orchestrator"
+        );
+
+        // Path-segment boundary is enforced: `rust/devmap-cli-extra` must not
+        // match `rust/devmap-cli`, and falls back to directory-based inference.
+        assert_eq!(
+            infer_subsystem_with_packages("rust/devmap-cli-extra/src/main.rs", &roots),
+            "rust/devmap-cli-extra/src"
+        );
+
+        // Unmatched files fall back to parent directory (or "." at repo root),
+        // never collapsed by "." or "" entries.
+        assert_eq!(
+            infer_subsystem_with_packages("scripts/check/lint.py", &roots),
+            "scripts/check"
+        );
+        assert_eq!(infer_subsystem_with_packages("top_level.py", &roots), ".");
+    }
+
+    #[test]
+    fn package_roots_from_manifests_excludes_root_containers() {
+        let manifests = devmap_extract::PackageManifestSet::from_packages(vec![
+            devmap_extract::PackageBoundary {
+                package_id: "ts_workspace:.".to_string(),
+                name: "root".to_string(),
+                ecosystem: "ts_workspace".to_string(),
+                root_dir: ".".to_string(),
+                manifest_path: "package.json".to_string(),
+                is_root: true,
+                member_prefixes: vec![],
+                dependencies: vec![],
+            },
+            devmap_extract::PackageBoundary {
+                package_id: "go:.".to_string(),
+                name: "root-go".to_string(),
+                ecosystem: "go".to_string(),
+                root_dir: "".to_string(),
+                manifest_path: "go.mod".to_string(),
+                is_root: true,
+                member_prefixes: vec![],
+                dependencies: vec![],
+            },
+            devmap_extract::PackageBoundary {
+                package_id: "rust:rust/devmap-store".to_string(),
+                name: "devmap-store".to_string(),
+                ecosystem: "rust".to_string(),
+                root_dir: "rust/devmap-store".to_string(),
+                manifest_path: "rust/devmap-store/Cargo.toml".to_string(),
+                is_root: false,
+                member_prefixes: vec!["rust/devmap-store".to_string()],
+                dependencies: vec![],
+            },
+            devmap_extract::PackageBoundary {
+                package_id: "go:backend/go_orchestrator".to_string(),
+                name: "go_orchestrator".to_string(),
+                ecosystem: "go".to_string(),
+                root_dir: "backend/go_orchestrator".to_string(),
+                manifest_path: "backend/go_orchestrator/go.mod".to_string(),
+                is_root: false,
+                member_prefixes: vec!["backend/go_orchestrator".to_string()],
+                dependencies: vec![],
+            },
+        ]);
+
+        assert_eq!(
+            package_roots_from_manifests(&manifests),
+            vec![
+                "backend/go_orchestrator".to_string(),
+                "rust/devmap-store".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn intra_crate_submodule_edges_do_not_form_cycles_with_package_roots() {
+        let edges = vec![
+            // Intra-crate mutual imports inside rust/devmap-store:
+            edge(
+                "rust/devmap-store/src/db.rs",
+                "rust/devmap-store/src/db/write.rs",
+                EdgeKind::Imports,
+                1.0,
+            ),
+            edge(
+                "rust/devmap-store/src/db/write.rs",
+                "rust/devmap-store/src/db.rs",
+                EdgeKind::Imports,
+                1.0,
+            ),
+            // Real cross-crate cycle between crate_a and crate_b:
+            edge(
+                "rust/crate-a/src/a.rs",
+                "rust/crate-b/src/b.rs",
+                EdgeKind::Calls,
+                1.0,
+            ),
+            edge(
+                "rust/crate-b/src/sub/b2.rs",
+                "rust/crate-a/src/a.rs",
+                EdgeKind::Imports,
+                1.0,
+            ),
+        ];
+
+        // Without package roots, intra-crate db.rs <-> db/write.rs is a false cycle,
+        // while the cross-crate cycle split across crate-b/src and crate-b/src/sub is missed.
+        let without_roots = analyze_architecture(&edges, None, &[], 0.9, 30);
+        assert_eq!(without_roots.subsystem_cycles_total, 1);
+        assert_eq!(
+            without_roots.subsystem_cycles[0].subsystems,
+            vec!["rust/devmap-store/src", "rust/devmap-store/src/db"]
+        );
+
+        // With package roots, the false intra-crate cycle disappears and the true cross-crate cycle is detected.
+        let roots = vec![
+            ".".to_string(),
+            "rust/devmap-store".to_string(),
+            "rust/crate-a".to_string(),
+            "rust/crate-b".to_string(),
+        ];
+        let with_roots = analyze_architecture(&edges, None, &roots, 0.9, 30);
+        assert_eq!(with_roots.subsystem_cycles_total, 1);
+        assert_eq!(
+            with_roots.subsystem_cycles[0].subsystems,
+            vec!["rust/crate-a", "rust/crate-b"]
+        );
+    }
+
+    #[test]
+    fn boundary_config_globs_take_priority_over_package_roots() {
+        let toml = r#"
+            [[subsystems]]
+            name = "custom_db"
+            globs = ["rust/devmap-store/src/db/**"]
+
+            [[rules]]
+            from = "custom_db"
+            to = "rust/devmap-store"
+            action = "deny"
+            reason = "db layer must not depend on top-level store"
+        "#;
+        let cfg = BoundaryConfig::from_toml(toml).unwrap();
+        let roots = vec!["rust/devmap-store".to_string()];
+
+        assert_eq!(
+            cfg.resolve_subsystem_with_packages("rust/devmap-store/src/db/write.rs", &roots),
+            "custom_db"
+        );
+        assert_eq!(
+            cfg.resolve_subsystem_with_packages("rust/devmap-store/src/edge_index.rs", &roots),
+            "rust/devmap-store"
+        );
+
+        let edges = vec![edge(
+            "rust/devmap-store/src/db/write.rs",
+            "rust/devmap-store/src/edge_index.rs",
+            EdgeKind::Calls,
+            1.0,
+        )];
+        let analysis = analyze_architecture(&edges, Some(&cfg), &roots, 0.9, 30);
+        assert_eq!(analysis.boundary_violations_total, 1);
+        assert_eq!(
+            analysis.boundary_violations[0].edge.source_subsystem,
+            "custom_db"
+        );
+        assert_eq!(
+            analysis.boundary_violations[0].edge.target_subsystem,
+            "rust/devmap-store"
+        );
+    }
+
+    #[test]
+    fn wired_to_edges_participate_in_cycles_rules_diffs_and_filters() {
+        assert!(is_architectural_edge_kind(EdgeKind::WiredTo));
+        assert_eq!(edge_kind_label(EdgeKind::WiredTo), "wired_to");
+        assert_eq!(
+            parse_edge_kind_label("wired_to").unwrap(),
+            EdgeKind::WiredTo
+        );
+        assert_eq!(parse_edge_kind_label("wiredto").unwrap(), EdgeKind::WiredTo);
+
+        let toml = r#"
+            [[rules]]
+            from = "backend/go_orchestrator"
+            to = "rust/devmap-cli"
+            action = "deny"
+            edge_kinds = ["wired_to"]
+            reason = "restrict Go-to-Rust CLI process seams"
+        "#;
+        let cfg = BoundaryConfig::from_toml(toml).unwrap();
+        let roots = vec![
+            "backend/go_orchestrator".to_string(),
+            "rust/devmap-cli".to_string(),
+        ];
+
+        let base_edges = vec![
+            // Active non-test WiredTo seam at 0.9 confidence.
+            edge(
+                "backend/go_orchestrator/dc/runner.go",
+                "rust/devmap-cli/src/main.rs",
+                EdgeKind::WiredTo,
+                0.9,
+            ),
+            // Test-file WiredTo edge must be excluded.
+            edge(
+                "backend/go_orchestrator/dc/runner_test.go",
+                "rust/devmap-cli/src/main.rs",
+                EdgeKind::WiredTo,
+                0.9,
+            ),
+            // Low-confidence WiredTo edge must be excluded at min_confidence 0.9.
+            edge(
+                "backend/go_orchestrator/dc/other.go",
+                "rust/devmap-cli/src/main.rs",
+                EdgeKind::WiredTo,
+                0.5,
+            ),
+        ];
+
+        let analysis = analyze_architecture(&base_edges, Some(&cfg), &roots, 0.9, 30);
+        assert_eq!(analysis.cross_subsystem_edges_total, 1);
+        assert_eq!(analysis.boundary_violations_total, 1);
+        assert_eq!(analysis.boundary_violations[0].edge.edge_kind, "wired_to");
+        assert_eq!(
+            analysis.boundary_violations[0].edge.source_subsystem,
+            "backend/go_orchestrator"
+        );
+        assert_eq!(
+            analysis.boundary_violations[0].edge.target_subsystem,
+            "rust/devmap-cli"
+        );
+
+        // Adding a reverse WiredTo edge forms a cycle and appears in diff_architecture.
+        let mut curr_edges = base_edges.clone();
+        curr_edges.push(edge(
+            "rust/devmap-cli/src/main.rs",
+            "backend/go_orchestrator/dc/runner.go",
+            EdgeKind::WiredTo,
+            0.9,
+        ));
+        let diff = diff_architecture(&base_edges, &curr_edges, Some(&cfg), &roots, 0.9, 50);
+        assert_eq!(diff.new_cycles.len(), 1);
+        assert_eq!(
+            diff.new_cycles[0].subsystems,
+            vec!["backend/go_orchestrator", "rust/devmap-cli"]
+        );
+        assert_eq!(diff.added_cross_subsystem_edges_total, 1);
+        assert_eq!(diff.added_cross_subsystem_edges[0].edge_kind, "wired_to");
     }
 }

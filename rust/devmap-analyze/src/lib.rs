@@ -23,8 +23,9 @@ pub mod unwired;
 pub use scoping::*;
 
 pub use arch::{
-    analyze_architecture, diff_architecture, infer_subsystem, is_architectural_edge_kind,
-    is_excluded_cycle_path, is_module_barrel, normalize_go_package_target, ArchAnalysis, ArchDiff,
+    analyze_architecture, diff_architecture, infer_subsystem, infer_subsystem_with_packages,
+    is_architectural_edge_kind, is_excluded_cycle_path, is_module_barrel,
+    normalize_go_package_target, package_roots_from_manifests, ArchAnalysis, ArchDiff,
     BoundaryConfig, BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle,
     SubsystemDef, SubsystemEdge, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP,
     SUBSYSTEM_CYCLE_EDGE_CAP,

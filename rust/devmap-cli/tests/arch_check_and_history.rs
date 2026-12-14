@@ -267,3 +267,58 @@ fn history_deltas_and_since_diff_track_introduced_subsystem_cycle_and_code_graph
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn arch_check_and_build_history_group_rust_submodules_by_package_root() {
+    let root = temp_root("pkg-root-rust");
+    let db = root.join("index.sqlite");
+
+    fs::create_dir_all(root.join("crates/demo/src/sub")).unwrap();
+    fs::write(
+        root.join("crates/demo/Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/demo/src/lib.rs"),
+        "pub mod db;\npub mod sub;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/demo/src/db.rs"),
+        "use crate::sub::worker::work;\n\npub fn query() -> i32 {\n    work()\n}\n\npub fn helper() -> i32 {\n    1\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("crates/demo/src/sub/mod.rs"), "pub mod worker;\n").unwrap();
+    fs::write(
+        root.join("crates/demo/src/sub/worker.rs"),
+        "use crate::db::helper;\n\npub fn work() -> i32 {\n    helper()\n}\n",
+    )
+    .unwrap();
+
+    build(&root, &db);
+
+    let arch_out = run_devmap(&root, &db, &["--json", "arch-check"]);
+    assert!(
+        arch_out.status.success(),
+        "arch-check failed: {}",
+        String::from_utf8_lossy(&arch_out.stderr)
+    );
+    let arch_report: Value = serde_json::from_slice(&arch_out.stdout).unwrap();
+    assert_eq!(
+        arch_report["subsystem_cycles_total"], 0,
+        "intra-crate Rust submodules must not form subsystem cycles: {arch_report}"
+    );
+
+    let hist_out = run_devmap(&root, &db, &["--json", "history"]);
+    assert!(
+        hist_out.status.success(),
+        "history failed: {}",
+        String::from_utf8_lossy(&hist_out.stderr)
+    );
+    let hist: Value = serde_json::from_slice(&hist_out.stdout).unwrap();
+    let entries = hist["history"].as_array().expect("history entries array");
+    assert_eq!(entries[0]["subsystem_cycles"], 0);
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -3136,9 +3136,15 @@ impl Store {
             .as_ref()
             .and_then(|cfg| cfg.defaults.min_confidence)
             .unwrap_or(devmap_analyze::DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
+        let package_roots = opts
+            .package_manifests
+            .as_ref()
+            .map(devmap_analyze::package_roots_from_manifests)
+            .unwrap_or_default();
         let arch_summary = devmap_analyze::analyze_architecture(
             &resolution.edges,
             boundary_cfg.as_ref(),
+            &package_roots,
             arch_min_conf,
             usize::MAX,
         );

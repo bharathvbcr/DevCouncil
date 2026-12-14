@@ -462,6 +462,7 @@ impl GraphIntel {
         let analysis = analyze_architecture(
             edges,
             None,
+            &[],
             DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
             SUBSYSTEM_CYCLE_CAP,
         );

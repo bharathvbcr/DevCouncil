@@ -7,8 +7,8 @@
 use std::path::PathBuf;
 
 use devmap_analyze::{
-    analyze_architecture, diff_architecture, ArchDiff, BoundaryConfig, BoundaryViolation,
-    SubsystemCycle, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
+    analyze_architecture, diff_architecture, package_roots_from_manifests, ArchDiff,
+    BoundaryConfig, BoundaryViolation, SubsystemCycle, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
 };
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::Store;
@@ -125,8 +125,16 @@ pub fn arch_check_report(
         .map(resolved_edge_from_stored)
         .collect::<anyhow::Result<_>>()?;
 
-    let analysis =
-        analyze_architecture(&current_edges, config.as_ref(), min_confidence, usize::MAX);
+    let package_manifests = store.package_manifests_for_generation(gen_id)?;
+    let package_roots = package_roots_from_manifests(&package_manifests);
+
+    let analysis = analyze_architecture(
+        &current_edges,
+        config.as_ref(),
+        &package_roots,
+        min_confidence,
+        usize::MAX,
+    );
 
     let diff = if let Some(since_id) = opts.since_generation {
         let retained = store.retained_generation_ids()?;
@@ -140,6 +148,7 @@ pub fn arch_check_report(
                     &base_edges,
                     &current_edges,
                     config.as_ref(),
+                    &package_roots,
                     min_confidence,
                     DEFAULT_DIFF_EDGE_CAP,
                 );
