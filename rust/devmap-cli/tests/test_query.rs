@@ -134,6 +134,7 @@ fn test_manifest_budget_resists_hostile_paths() {
             name: "hostile-community".to_string(),
             members: vec![long_path],
             cohesion_score: 1.0,
+            ..Default::default()
         }],
         status: AnalysisStatus::Ok,
         unresolved_calls: 0,
@@ -207,12 +208,14 @@ fn test_manifest_order_is_deterministic_for_tied_communities() {
                 name: "community-z".to_string(),
                 members: vec!["z.py".to_string()],
                 cohesion_score: 0.0,
+                ..Default::default()
             },
             CommunityReport {
                 community_id: 2,
                 name: "community-a".to_string(),
                 members: vec!["a.py".to_string()],
                 cohesion_score: 0.0,
+                ..Default::default()
             },
         ],
         status: AnalysisStatus::Ok,
@@ -275,6 +278,7 @@ fn test_g8_impact_depth_expands_the_full_inbound_chain() {
         resolution: None,
         details: None,
         evidence: None,
+        access_mode: None,
     };
     let resolution = ResolutionResult {
         edges: vec![edge("a", "b"), edge("b", "c")],
@@ -934,6 +938,7 @@ fn savings_counts_files_it_could_not_read_rather_than_calling_them_empty() {
                 repo_root: Some(dir.to_string_lossy().into_owned()),
                 discovery_refusals: None,
                 over_limit: None,
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -988,6 +993,7 @@ fn savings_reports_the_query_side_without_assuming_a_saving() {
                 repo_root: Some(dir.to_string_lossy().into_owned()),
                 discovery_refusals: None,
                 over_limit: None,
+                package_manifests: None,
                 verify_every_row: false,
             },
         )

@@ -2040,7 +2040,56 @@ CREATE TABLE IF NOT EXISTS payload_clone_blocks (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 37;
+/// v38: additive structural summary columns on `build_history` so longitudinal
+/// history tracks subsystem cycles, boundary violations, and cross-subsystem
+/// couplings across generations. Existing rows keep NULL (unrecorded); v30
+/// readers never select these columns so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V37_TO_V38: &str = r#"
+ALTER TABLE build_history ADD COLUMN subsystem_cycles INTEGER;
+ALTER TABLE build_history ADD COLUMN boundary_violations INTEGER;
+ALTER TABLE build_history ADD COLUMN cross_subsystem_edges INTEGER;
+"#;
+
+/// v39: persist normalized package boundaries, member path prefixes, and
+/// declared inter-package dependencies per generation. Additive tables only,
+/// and v30 readers never select them, so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V38_TO_V39: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_packages (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    ecosystem     TEXT NOT NULL,
+    root_dir      TEXT NOT NULL,
+    manifest_path TEXT NOT NULL,
+    is_root       INTEGER NOT NULL CHECK (is_root IN (0, 1)),
+    PRIMARY KEY (generation_id, package_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_members (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    member_prefix TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, member_prefix)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_deps (
+    generation_id     INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id        TEXT NOT NULL,
+    target_name       TEXT NOT NULL,
+    target_package_id TEXT,
+    dep_kind          TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, target_name, dep_kind)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_packages_root
+    ON generation_packages(generation_id, root_dir);
+CREATE INDEX IF NOT EXISTS idx_generation_package_members_prefix
+    ON generation_package_members(generation_id, member_prefix);
+CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
+    ON generation_package_deps(generation_id, target_package_id);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 39;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2091,6 +2140,8 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (35, 30),
     (36, 30),
     (37, 30),
+    (38, 30),
+    (39, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2185,6 +2236,10 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V35_TO_V36,
     // v37 adds `payload_nodes.body_sketch` and `payload_clone_blocks`.
     MIGRATION_V36_TO_V37,
+    // v38 adds structural summary columns on `build_history`.
+    MIGRATION_V37_TO_V38,
+    // v39 adds generation-scoped package boundary tables.
+    MIGRATION_V38_TO_V39,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
