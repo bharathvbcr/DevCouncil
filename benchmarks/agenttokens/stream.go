@@ -110,7 +110,7 @@ type usage struct {
 func ParseStream(r io.Reader) RunMetrics {
 	m := RunMetrics{ToolCounts: map[string]int{}, ModelUsage: map[string]ModelUse{}}
 	toolUseKind := map[string]string{}
-	sawGateBlock := false
+	inRepair := false
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	for sc.Scan() {
@@ -135,13 +135,12 @@ func ParseStream(r io.Reader) RunMetrics {
 			if e.Message == nil {
 				continue
 			}
-			if sawGateBlock {
-				m.RepairTurns++
-			}
+			hasToolUse := false
 			for _, b := range e.Message.Content {
 				if b.Type != "tool_use" {
 					continue
 				}
+				hasToolUse = true
 				m.ToolCalls++
 				m.ToolCounts[b.Name]++
 				if in, err := json.Marshal(b.Input); err == nil {
@@ -192,6 +191,9 @@ func ParseStream(r io.Reader) RunMetrics {
 					}
 				}
 			}
+			if inRepair && hasToolUse {
+				m.RepairTurns++
+			}
 		case "user":
 			if e.Message == nil {
 				continue
@@ -209,13 +211,15 @@ func ParseStream(r io.Reader) RunMetrics {
 					continue
 				}
 				gr := parseGateResult(text)
-				if gr.hasStopDecision && kind != "stopgate_mcp" && kind != "bash_stopgate" {
+				if gr.hasStopDecision && kind == "devcouncil_mcp" {
 					m.StopgateCalls++
 				}
 				m.BlockingGaps += gr.blockingGaps
 				if gr.blocked {
 					m.GateBlocks++
-					sawGateBlock = true
+					inRepair = true
+				} else if gr.parsed {
+					inRepair = false
 				}
 			}
 		case "result":
@@ -292,9 +296,25 @@ func extractToolResultText(raw jsontext.Value) string {
 }
 
 type gateResultInfo struct {
+	parsed          bool
 	hasStopDecision bool
 	blockingGaps    int
 	blocked         bool
+}
+
+func parseBlockingGapsField(raw jsontext.Value) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil && n > 0 {
+		return n
+	}
+	var arr []jsontext.Value
+	if json.Unmarshal(raw, &arr) == nil {
+		return len(arr)
+	}
+	return 0
 }
 
 // parseGateResult extracts verification-gate telemetry from a devcouncil
@@ -306,53 +326,73 @@ func parseGateResult(text string) gateResultInfo {
 		trimmed = trimmed[idx:]
 	}
 	var payload struct {
-		Allow            *bool  `json:"allow"`
-		Passed           *bool  `json:"passed"`
-		StopDecision     string `json:"stop_decision"`
-		Status           string `json:"status"`
-		BlockingGapCount int    `json:"blocking_gap_count"`
-		BlockedTasks     int    `json:"blocked_tasks"`
+		Allow            *bool          `json:"allow"`
+		Passed           *bool          `json:"passed"`
+		StopDecision     string         `json:"stop_decision"`
+		Status           string         `json:"status"`
+		BlockingGapCount int            `json:"blocking_gap_count"`
+		BlockingGaps     jsontext.Value `json:"blocking_gaps"`
+		BlockedTasks     int            `json:"blocked_tasks"`
 		Tasks            []struct {
-			Status           string `json:"status"`
-			BlockingGapCount int    `json:"blocking_gap_count"`
+			Status           string         `json:"status"`
+			BlockingGapCount int            `json:"blocking_gap_count"`
+			BlockingGaps     jsontext.Value `json:"blocking_gaps"`
 		} `json:"tasks"`
 		Decision *struct {
-			Allow            *bool  `json:"allow"`
-			StopDecision     string `json:"stop_decision"`
-			Status           string `json:"status"`
-			BlockingGapCount int    `json:"blocking_gap_count"`
+			Allow            *bool          `json:"allow"`
+			StopDecision     string         `json:"stop_decision"`
+			Status           string         `json:"status"`
+			BlockingGapCount int            `json:"blocking_gap_count"`
+			BlockingGaps     jsontext.Value `json:"blocking_gaps"`
 		} `json:"decision"`
 	}
 	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
 		return info
 	}
+	info.parsed = true
 	if payload.StopDecision != "" {
 		info.hasStopDecision = true
 	}
-	if payload.BlockingGapCount > 0 {
-		info.blockingGaps += payload.BlockingGapCount
+	topGaps := payload.BlockingGapCount
+	if topGaps == 0 {
+		topGaps = parseBlockingGapsField(payload.BlockingGaps)
 	}
-	if payload.Status == "blocked" || payload.StopDecision == "CONTINUE" || (payload.Allow != nil && !*payload.Allow) || (payload.Passed != nil && !*payload.Passed && payload.BlockingGapCount > 0) || payload.BlockedTasks > 0 {
-		info.blocked = true
-	}
+	var taskGaps int
 	for _, t := range payload.Tasks {
-		if t.BlockingGapCount > 0 {
-			info.blockingGaps += t.BlockingGapCount
+		tg := t.BlockingGapCount
+		if tg == 0 {
+			tg = parseBlockingGapsField(t.BlockingGaps)
+		}
+		if tg > 0 {
+			taskGaps += tg
 		}
 		if t.Status == "blocked" {
 			info.blocked = true
 		}
 	}
+	var decGaps int
 	if d := payload.Decision; d != nil {
 		if d.StopDecision != "" {
 			info.hasStopDecision = true
 		}
-		if d.BlockingGapCount > 0 && payload.BlockingGapCount == 0 {
-			info.blockingGaps += d.BlockingGapCount
+		decGaps = d.BlockingGapCount
+		if decGaps == 0 {
+			decGaps = parseBlockingGapsField(d.BlockingGaps)
 		}
 		if d.Status == "blocked" || d.StopDecision == "CONTINUE" || (d.Allow != nil && !*d.Allow) {
 			info.blocked = true
 		}
+	}
+	switch {
+	case topGaps > 0:
+		info.blockingGaps = topGaps
+	case taskGaps > 0:
+		info.blockingGaps = taskGaps
+	case decGaps > 0:
+		info.blockingGaps = decGaps
+	}
+	if payload.Status == "blocked" || payload.StopDecision == "CONTINUE" || (payload.Allow != nil && !*payload.Allow) || (payload.Passed != nil && !*payload.Passed && info.blockingGaps > 0) || payload.BlockedTasks > 0 {
+		info.blocked = true
 	}
 	return info
 }

@@ -218,7 +218,6 @@ func (c *config) restore(t Task, arm string) (root string, err error) {
 
 func (c *config) runOne(t Task, rep int, arm, order string) Row {
 	row := Row{Tag: c.tag, Task: t.ID, Stratum: t.Stratum, Rep: rep, Arm: arm, Order: order, Model: c.model, GateMode: gateModeFor(arm), Started: time.Now().UTC().Format(time.RFC3339)}
-	row.Claude, row.Devmap, row.Devcouncil = c.versions(arm)
 	row.LoadAvg = loadAvg()
 	row.PromptSuffix = c.promptSuffix
 	hashes, err := c.checkPin(arm)
@@ -230,6 +229,7 @@ func (c *config) runOne(t Task, rep int, arm, order string) Row {
 		row.Halt = err.Error()
 		return row
 	}
+	row.Claude, row.Devmap, row.Devcouncil = c.versions(arm)
 	if gb, err := freeGB(c.bench); err != nil || gb < c.minFreeGB {
 		row.Halt = fmt.Sprintf("disk: %.1f GiB free, floor %.0f GiB (%v)", gb, c.minFreeGB, err)
 		return row
@@ -395,11 +395,13 @@ func (c *config) gradeEdit(t Task, root string) Grade {
 	}
 	var g Grade
 	if regCmd := regressionCmd(t); len(regCmd) > 0 {
-		regOK, regOut := c.runTestCmd(t, root, regCmd)
-		g.RegressionChecked = true
-		g.Regression = !regOK
-		if !regOK {
-			g.RegressionDetail = tail(regOut, 1500)
+		res := c.runTestCmd(t, root, regCmd)
+		if !res.infraErr {
+			g.RegressionChecked = true
+			g.Regression = !res.ok
+		}
+		if !res.ok {
+			g.RegressionDetail = tail(res.out, 1500)
 		}
 	}
 	for _, p := range t.HiddenTests {
@@ -454,21 +456,62 @@ func regressionCmd(t Task) []string {
 	return out
 }
 
-func (c *config) testCmd(t Task, root string) (bool, string) {
-	return c.runTestCmd(t, root, t.TestCmd)
+type cmdResult struct {
+	ok       bool
+	infraErr bool
+	out      string
 }
 
-func (c *config) runTestCmd(t Task, root string, argv []string) (bool, string) {
+func (c *config) testCmd(t Task, root string) (bool, string) {
+	res := c.runTestCmd(t, root, t.TestCmd)
+	return res.ok, res.out
+}
+
+// allowlistedTestCommand constructs an exec.Cmd only for known developer test
+// runners using static command literals so task specs cannot invoke arbitrary
+// executables.
+func allowlistedTestCommand(ctx context.Context, argv []string) (*exec.Cmd, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("empty test command")
+	}
+	args := argv[1:]
+	switch argv[0] {
+	case "go":
+		return exec.CommandContext(ctx, "go", args...), nil
+	case "npx":
+		return exec.CommandContext(ctx, "npx", args...), nil
+	case "npm":
+		return exec.CommandContext(ctx, "npm", args...), nil
+	case "bun":
+		return exec.CommandContext(ctx, "bun", args...), nil
+	case "bunx":
+		return exec.CommandContext(ctx, "bunx", args...), nil
+	case "cargo":
+		return exec.CommandContext(ctx, "cargo", args...), nil
+	case "python3":
+		return exec.CommandContext(ctx, "python3", args...), nil
+	case "make":
+		return exec.CommandContext(ctx, "make", args...), nil
+	default:
+		return nil, fmt.Errorf("test command %q is not an allowlisted runner", argv[0])
+	}
+}
+
+func (c *config) runTestCmd(t Task, root string, argv []string) cmdResult {
 	env, err := c.armEnv(ArmV, filepath.Join(root, "home"), filepath.Join(root, "tmp"))
 	if err != nil {
-		return false, err.Error()
+		return cmdResult{infraErr: true, out: err.Error()}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.testWall)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd, err := allowlistedTestCommand(ctx, argv)
+	if err != nil {
+		return cmdResult{infraErr: true, out: err.Error()}
+	}
 	// The test command resolves its tool from the arm's PATH, not the operator's.
 	if p, ok := lookIn(env, argv[0]); ok {
 		cmd.Path = p
+		cmd.Err = nil
 	}
 	cmd.Dir = filepath.Join(root, t.Repo, t.TestDir)
 	cmd.Env = env
@@ -477,9 +520,16 @@ func (c *config) runTestCmd(t Task, root string, argv []string) (bool, string) {
 	cmd.WaitDelay = 10 * time.Second
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
-		return false, "test wall bound reached\n" + string(out)
+		return cmdResult{infraErr: true, out: "test wall bound reached\n" + string(out)}
 	}
-	return err == nil, string(out)
+	if err == nil {
+		return cmdResult{ok: true, out: string(out)}
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return cmdResult{ok: false, infraErr: false, out: string(out)}
+	}
+	return cmdResult{ok: false, infraErr: true, out: err.Error() + "\n" + string(out)}
 }
 
 func lookIn(env []string, name string) (string, bool) {

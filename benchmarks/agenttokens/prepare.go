@@ -201,7 +201,7 @@ func (c *config) stamp(t Task, arm string) string {
 		h.Write([]byte("|gate=" + mode))
 	}
 	for _, pb := range c.pinnedBins(arm) {
-		h.Write([]byte("|" + pb.name + "=" + pb.sha))
+		h.Write([]byte("|" + pb.name + "=" + pb.path + ":" + pb.sha))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -276,6 +276,9 @@ func stripAgentFiles(dir string) error {
 // devcouncil integrate claude --apply (which registers both devmap and
 // devcouncil MCP servers), and devcouncil gate set --mode advisory|enforce.
 func (c *config) installDevCouncil(t Task, arm, repo, home, tmp string) error {
+	if _, err := c.checkPin(arm); err != nil {
+		return err
+	}
 	env, err := c.armEnv(arm, home, tmp)
 	if err != nil {
 		return err

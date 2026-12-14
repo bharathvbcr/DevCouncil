@@ -562,6 +562,11 @@ func TestStampInvalidatesOnGateBinaryOrModeChange(t *testing.T) {
 	if c4.stamp(task, ArmA) == stampA {
 		t.Fatalf("changing devcouncilSHA must invalidate gate-arm stamp")
 	}
+	c5 := *c
+	c5.agentBin = "/moved/path/devmap-agent"
+	if c5.stamp(task, ArmA) == stampA || c5.stamp(task, ArmG) == stampG {
+		t.Fatalf("moving a pinned binary path must invalidate gate-arm stamps")
+	}
 }
 
 func TestInstallDevCouncilGateArmConfiguresIntegrationAndMode(t *testing.T) {
@@ -590,6 +595,17 @@ func TestInstallDevCouncilGateArmConfiguresIntegrationAndMode(t *testing.T) {
 		dcstoreSHA:    stSHA,
 	}
 	task := Task{ID: "dc-test", Repo: "DevCouncil", Kind: "edit"}
+
+	// Mismatched pin must refuse BEFORE invoking any binary.
+	bad := *c
+	bad.devcouncilSHA = "0000000000000000000000000000000000000000000000000000000000000000"
+	if err := bad.installDevCouncil(task, ArmG, repo, home, tmp); !errors.Is(err, errPin) {
+		t.Fatalf("expected errPin on mismatched devcouncil SHA, got %v", err)
+	}
+	if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+		t.Fatalf("installDevCouncil must not execute binaries before checkPin passes")
+	}
+
 	if err := c.installDevCouncil(task, ArmG, repo, home, tmp); err != nil {
 		t.Fatalf("installDevCouncil(G): %v", err)
 	}
@@ -619,22 +635,28 @@ func TestParseStreamGateTelemetryAndExerciseStatus(t *testing.T) {
 	gateStream := strings.Join([]string{
 		`{"type":"system","subtype":"init","model":"claude-sonnet-5-5","mcp_servers":[{"name":"devmap","status":"connected"},{"name":"devcouncil","status":"connected"}]}`,
 		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-read","name":"Read","input":{"file_path":"stopgate.go"}},{"type":"tool_use","id":"tu-verify","name":"mcp__devcouncil__devcouncil_verify_task","input":{"task_id":"T-1"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-read","content":"{\"stop_decision\":\"CONTINUE\",\"blocking_gap_count\":99}"},{"type":"tool_result","tool_use_id":"tu-verify","content":[{"type":"text","text":"{\"ok\":true,\"allow\":false,\"stop_decision\":\"CONTINUE\",\"status\":\"blocked\",\"blocking_gap_count\":2}"}]}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-read","content":"{\"stop_decision\":\"CONTINUE\",\"blocking_gap_count\":99}"},{"type":"tool_result","tool_use_id":"tu-verify","content":[{"type":"text","text":"{\"ok\":true,\"passed\":false,\"stop_decision\":\"CONTINUE\",\"blocking_gaps\":[{\"id\":\"g1\"},{\"id\":\"g2\"}]}"}]}]}}`,
 		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-bash","name":"Bash","input":{"command":"devcouncil verify T-1 --json"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-bash","content":"{\"ok\":true,\"tasks\":[{\"status\":\"verified\",\"blocking_gap_count\":0}]}"}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-bash","content":"{\"ok\":true,\"blocking_gap_count\":1,\"tasks\":[{\"status\":\"blocked\",\"blocking_gap_count\":1}]}"}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-stopgate","name":"mcp__devcouncil__devcouncil_stopgate","input":{"task_id":"T-1"}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-stopgate","content":"{\"allow\":true,\"stop_decision\":\"ALLOW\",\"blocking_gap_count\":0}"}]}}`,
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"fixed"}]}}`,
-		`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.5,"num_turns":3,"result":"done","modelUsage":{"claude-sonnet-5-5":{"inputTokens":200,"outputTokens":50,"cacheReadInputTokens":1000,"cacheCreationInputTokens":100,"costUSD":0.5}}}`,
+		`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.5,"num_turns":4,"result":"done","modelUsage":{"claude-sonnet-5-5":{"inputTokens":200,"outputTokens":50,"cacheReadInputTokens":1000,"cacheCreationInputTokens":100,"costUSD":0.5}}}`,
 	}, "\n")
 
 	m := ParseStream(strings.NewReader(gateStream))
 	if !hasDevmapServer(m.MCPServers) || !hasDevcouncilServer(m.MCPServers) {
 		t.Fatalf("expected both devmap and devcouncil connected: %v", m.MCPServers)
 	}
-	if m.DevcouncilMCPCalls != 1 || m.VerifyCalls != 2 || m.StopgateCalls != 1 {
-		t.Fatalf("gate call counts = mcp:%d verify:%d stopgate:%d, want 1/2/1", m.DevcouncilMCPCalls, m.VerifyCalls, m.StopgateCalls)
+	// tu-verify (MCP verify) + tu-bash (Bash verify) = 2 VerifyCalls;
+	// tu-stopgate (MCP stopgate) = 1 StopgateCalls (tu-verify's stop_decision must NOT inflate StopgateCalls).
+	if m.DevcouncilMCPCalls != 2 || m.VerifyCalls != 2 || m.StopgateCalls != 1 {
+		t.Fatalf("gate call counts = mcp:%d verify:%d stopgate:%d, want 2/2/1", m.DevcouncilMCPCalls, m.VerifyCalls, m.StopgateCalls)
 	}
-	if m.GateBlocks != 1 || m.BlockingGaps != 2 || m.RepairTurns != 2 {
-		t.Fatalf("gate block metrics = blocks:%d gaps:%d repairTurns:%d, want 1/2/2", m.GateBlocks, m.BlockingGaps, m.RepairTurns)
+	// tu-verify has 2 blocking_gaps (array); tu-bash has aggregate 1 + task 1 (must NOT double-count -> 1); total = 3.
+	// tu-bash and tu-stopgate are tool-use turns while blocked (2 repair turns); final text-only turn after ALLOW is NOT a repair turn.
+	if m.GateBlocks != 2 || m.BlockingGaps != 3 || m.RepairTurns != 2 {
+		t.Fatalf("gate block metrics = blocks:%d gaps:%d repairTurns:%d, want 2/3/2", m.GateBlocks, m.BlockingGaps, m.RepairTurns)
 	}
 	if ex := exerciseStatus(ArmG, m); ex != "exercised" {
 		t.Fatalf("exerciseStatus(G) = %q, want exercised", ex)
@@ -692,7 +714,7 @@ func TestGradeEditDistinguishesTaskPassFromExistingTestRegression(t *testing.T) 
 		Repo:        "sample",
 		Kind:        "edit",
 		HiddenTests: []string{"hidden_test.go"},
-		TestCmd:     []string{"go", "test", "-count=1", "-run", "^TestTarget$", "."},
+		TestCmd:     []string{"go", "test", "-v", "-count=1", "-run", "^TestTarget$", "."},
 	}
 	c := &config{bench: bench, testWall: 2 * time.Minute}
 	hiddenDir := c.hidden(task.ID)
@@ -704,12 +726,19 @@ func TestGradeEditDistinguishesTaskPassFromExistingTestRegression(t *testing.T) 
 		t.Fatal(err)
 	}
 
+	// Case 0: Unfixed Target must fail hidden_test.go (proving hidden tests are actually overlaid and run).
+	g0 := c.gradeEdit(task, root)
+	if g0.Pass || !g0.RegressionChecked || g0.Regression {
+		t.Fatalf("case 0 want Pass=false, RegressionChecked=true, Regression=false; got %+v", g0)
+	}
+	_ = os.Remove(filepath.Join(repo, "hidden_test.go"))
+
 	// Case 1: Agent fixes Target, keeps Existing intact, and tampers with math_test.go.
 	write("math.go", "package sample\n\nfunc Existing() int { return 1 }\nfunc Target() int { return 42 }\n")
 	write("math_test.go", "package sample\n// agent deleted tests\n")
 	g1 := c.gradeEdit(task, root)
-	if !g1.Pass || g1.Score != 1 || !g1.RegressionChecked || g1.Regression {
-		t.Fatalf("case 1 want Pass=true, RegressionChecked=true, Regression=false; got %+v", g1)
+	if !g1.Pass || g1.Score != 1 || !g1.RegressionChecked || g1.Regression || !strings.Contains(g1.Detail, "--- PASS: TestTarget") {
+		t.Fatalf("case 1 want Pass=true (running TestTarget), RegressionChecked=true, Regression=false; got %+v", g1)
 	}
 
 	// Clean overlaid hidden test before Case 2.
@@ -720,6 +749,15 @@ func TestGradeEditDistinguishesTaskPassFromExistingTestRegression(t *testing.T) 
 	g2 := c.gradeEdit(task, root)
 	if !g2.Pass || !g2.RegressionChecked || !g2.Regression {
 		t.Fatalf("case 2 want Pass=true, RegressionChecked=true, Regression=true; got %+v", g2)
+	}
+
+	// Case 3: Non-allowlisted / infrastructure error in RegressionCmd must NOT be counted as a regression.
+	_ = os.Remove(filepath.Join(repo, "hidden_test.go"))
+	badTask := task
+	badTask.RegressionCmd = []string{"/bin/sh", "-c", "exit 1"}
+	g3 := c.gradeEdit(badTask, root)
+	if g3.RegressionChecked || g3.Regression || !strings.Contains(g3.RegressionDetail, "not an allowlisted runner") {
+		t.Fatalf("case 3 want RegressionChecked=false, Regression=false on infra/non-allowlisted error; got %+v", g3)
 	}
 }
 
