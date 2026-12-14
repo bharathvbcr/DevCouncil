@@ -57,7 +57,6 @@ func makeFakeDevmapForPRGate(t *testing.T, baseSHA, headSHA string) string {
 	binDir := t.TempDir()
 	bin := filepath.Join(binDir, "devmap")
 	blastJSON := `{"change":"` + baseSHA + `..` + headSHA + `","complete":true,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[{"distance":1,"path":"app_test.go"}],"unattributed":[],"unavailable":[]}`
-	breakingJSON := `{"schema":"dc.breaking_check/v1","base_sha":"` + baseSHA + `","head_sha":"` + headSHA + `","generation_id":1,"verdict":"pass","blocking_count":0,"advisory_count":0,"broken_callers_count":0,"transitive_broken_callers_count":0,"updated_callers_count":0,"route_mismatches_count":0,"api_impact_high_risk_count":0,"findings":[],"files":[],"route_contracts":[],"degraded":[],"cache_stats":{"range_cache_hit":false,"file_cache_hits":0,"file_cache_misses":2,"files_evaluated":1,"files_skipped_unchanged":0,"extractor_mode":"treesitter"}}`
 	script := `#!/bin/sh
 if [ "$1" = "--json" ]; then
   shift
@@ -79,20 +78,7 @@ case "$1" in
     printf '%s\n' '` + blastJSON + `'
     exit 0
     ;;
-  breaking-check)
-    printf '%s\n' '` + breakingJSON + `'
-    exit 0
-    ;;
-` + prGateFakeDevmapRangeCases(baseSHA, headSHA) + `  preview)
-    cat >/dev/null
-    echo '{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
-    exit 0
-    ;;
-  shape-check)
-    echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
-    exit 0
-    ;;
-  *)
+` + prGateFakeDevmapAnalysisCases(baseSHA, headSHA) + prGateFakeDevmapRangeCases(baseSHA, headSHA) + `  *)
     echo "unexpected devmap args: $*" >&2
     exit 1
     ;;
@@ -102,6 +88,21 @@ esac
 		t.Fatal(err)
 	}
 	return bin
+}
+
+// prGateFakeDevmapAnalysisCases returns clean answers for the per-change
+// analysis stages pr-gate runs after blast: breaking-check (PR #275),
+// preview and shape-check (PR #278). Each records a degraded item when it
+// cannot run, so a fake that leaves them out can never reach a pass. Tests
+// that exercise one of these stages write their own arm instead; sh takes the
+// first matching arm, so this helper is not combined with such an arm.
+func prGateFakeDevmapAnalysisCases(baseSHA, headSHA string) string {
+	breakingJSON := `{"schema":"dc.breaking_check/v1","base_sha":"` + baseSHA + `","head_sha":"` + headSHA + `","generation_id":1,"verdict":"pass","blocking_count":0,"advisory_count":0,"broken_callers_count":0,"transitive_broken_callers_count":0,"updated_callers_count":0,"route_mismatches_count":0,"api_impact_high_risk_count":0,"findings":[],"files":[],"route_contracts":[],"degraded":[],"cache_stats":{"range_cache_hit":false,"file_cache_hits":0,"file_cache_misses":2,"files_evaluated":1,"files_skipped_unchanged":0,"extractor_mode":"treesitter"}}`
+	previewJSON := `{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}`
+	shapeCheckJSON := `{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}`
+	return "  breaking-check)\n    printf '%s\\n' '" + breakingJSON + "'\n    exit 0\n    ;;\n" +
+		"  preview)\n    cat >/dev/null\n    printf '%s\\n' '" + previewJSON + "'\n    exit 0\n    ;;\n" +
+		"  shape-check)\n    printf '%s\\n' '" + shapeCheckJSON + "'\n    exit 0\n    ;;\n"
 }
 
 // prGateFakeDevmapRangeCases returns the shell case arms a fake devmap needs
@@ -900,7 +901,7 @@ case "$1" in
   build) echo '{"nodes":2,"edges":1}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
-  access)
+` + prGateFakeDevmapAnalysisCases(base, head) + prGateFakeDevmapRangeCases(base, head) + `  access)
     if [ "$2" = "--help" ]; then echo "Usage: devmap access <SYMBOL>"; exit 0; fi
     printf '{"symbol":"app.go::Run","writes":[{"file_path":"app.go","line":3}],"reads":[],"truncated":false,"unrecorded_sites":2}\n'
     exit 0
@@ -1487,7 +1488,7 @@ case "$1" in
   build) echo '{"nodes":2,"edges":1}'; exit 0 ;;
   status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
   blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
-  *) exit 1 ;;
+` + prGateFakeDevmapAnalysisCases(base, head) + prGateFakeDevmapRangeCases(base, head) + `  *) exit 1 ;;
 esac
 `
 		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
