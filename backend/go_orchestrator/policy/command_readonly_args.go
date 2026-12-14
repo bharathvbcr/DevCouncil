@@ -13,15 +13,35 @@ var readOnlyGitSubcommands = map[string]bool{
 	"diff": true, "log": true, "show": true, "status": true, "whatchanged": true,
 }
 
-// safeGitGlobalOptions are the global options a read-only invocation may carry:
-// presentation and locking only. Every other one is refused, so an option git
-// grows later is refused until someone decides it is safe. The ones that matter
-// today are -c and --config-env (they set diff.external, core.pager, aliases),
-// and --exec-path.
+// allowedGitSubcommands is the closed allowlist of modelled git subcommands
+// permitted under HardRules: true. Any git subcommand not in this set —
+// including unmodelled plumbing commands (fast-export, diff-tree, diff-files,
+// diff-index, reflog, stash, update-ref, config, am, etc.) and custom aliases —
+// fails closed with RuleCommandGitReadArgument.
+var allowedGitSubcommands = map[string]bool{
+	// Read-only orientation and inspection.
+	"status": true, "diff": true, "log": true, "show": true, "whatchanged": true,
+	"branch": true, "rev-parse": true, "ls-files": true, "blame": true,
+	"rev-list": true, "merge-base": true, "ls-tree": true, "cat-file": true,
+	"grep": true, "annotate": true, "describe": true, "for-each-ref": true,
+	"show-ref": true, "shortlog": true, "check-ignore": true, "version": true,
+	// Standard editing, staging, commit, branch, and remote operations.
+	"add": true, "commit": true, "checkout": true, "restore": true, "switch": true,
+	"fetch": true, "push": true, "pull": true, "merge": true, "rebase": true,
+	"rm": true, "mv": true, "clean": true, "apply": true,
+	"reset": true, "cherry-pick": true, "revert": true, "tag": true, "remote": true,
+}
+
+// safeGitGlobalOptions are the global options a git invocation may carry:
+// presentation, locking, and version query only. Every other one is refused, so
+// an option git grows later is refused until someone decides it is safe. The
+// ones that matter today are -c and --config-env (they set diff.external,
+// core.pager, aliases), and --exec-path.
 var safeGitGlobalOptions = map[string]bool{
 	"--no-pager": true, "--no-optional-locks": true, "-P": true,
 	"--no-replace-objects": true, "--literal-pathspecs": true,
 	"--glob-pathspecs": true, "--noglob-pathspecs": true, "--icase-pathspecs": true,
+	"--version": true, "-v": true,
 }
 
 // safeGitConfigKeys are the `-c` keys a read-only invocation may set: they
@@ -40,9 +60,6 @@ var safeGitConfigKeys = map[string]bool{
 	"diff.statgraphwidth": true, "diff.suppressblankempty": true,
 	"status.short": true, "status.branch": true, "status.showuntrackedfiles": true,
 	"status.renames": true, "i18n.logoutputencoding": true,
-	// Skipping the repository's own hooks is the person's call (owner
-	// decision, 2026-10-24), as --no-verify is; see gitSafetyVariant.
-	"core.hookspath": true,
 }
 
 // safeGitConfigPrefixes are the key families that only affect presentation.
@@ -56,16 +73,26 @@ var safePagers = map[string]bool{
 	"less -FR": true, "less -FRX": true, "true": true, "false": true,
 }
 
-// safeGitConfig reports whether one `-c key=value` is safe on a read-only
-// invocation. A key with no `=` is set to true, as git reads it.
+// safeGitConfig reports whether one `-c key=value` is safe on a git invocation.
+// A key with no `=` is set to true, as git reads it.
 func safeGitConfig(setting string) bool {
 	if hasExpansion(setting) {
 		return false
 	}
-	key, value, _ := strings.Cut(setting, "=")
+	key, value, hasEq := strings.Cut(setting, "=")
 	key = strings.ToLower(key)
 	if key == "core.pager" || strings.HasPrefix(key, "pager.") {
 		return safePagers[value]
+	}
+	// Skipping the repository's own hooks is allowed only when pointed at the
+	// null device (/dev/null or NUL); any other value can point git at a
+	// writable hook directory.
+	if key == "core.hookspath" {
+		return hasEq && isNullDevice(value)
+	}
+	// Disabling fsmonitor is safe; any other value names a program git runs.
+	if key == "core.fsmonitor" {
+		return hasEq && strings.EqualFold(value, "false")
 	}
 	if safeGitConfigKeys[key] {
 		return true
@@ -78,9 +105,16 @@ func safeGitConfig(setting string) bool {
 	return false
 }
 
-// safeGitEnvironment reports whether a GIT_* assignment ahead of a read-only
-// invocation only changes presentation or locking, or points git at an index
-// file inside the repository that is not a credential path.
+// isNullDevice reports whether value names the platform null device (/dev/null
+// on Unix or NUL on Windows).
+func isNullDevice(value string) bool {
+	return value == "/dev/null" || strings.EqualFold(value, "NUL")
+}
+
+// safeGitEnvironment reports whether a GIT_* assignment ahead of a git
+// invocation only changes presentation, locking, or commit identity metadata,
+// or points git at an index file inside the repository that is not a credential
+// path.
 func safeGitEnvironment(name, value, root string) bool {
 	if hasExpansion(value) {
 		return false
@@ -92,7 +126,9 @@ func safeGitEnvironment(name, value, root string) bool {
 		return value != "" && classifyReadOperand(root, value) == ReadAllowed
 	case "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "GIT_FLUSH",
 		"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
-		"GIT_ICASE_PATHSPECS", "GIT_NO_REPLACE_OBJECTS":
+		"GIT_ICASE_PATHSPECS", "GIT_NO_REPLACE_OBJECTS",
+		"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+		"GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE":
 		return true
 	}
 	return false
@@ -181,13 +217,28 @@ func readOnlyArgumentViolation(clause, root string) string {
 		}
 		i = next
 	}
-	if i >= len(words) || !readOnlyGitSubcommands[words[i].text] {
+	if i >= len(words) {
+		if unsafeGlobal != "" {
+			return fmt.Sprintf("`git` here runs with the global option `%s`, which can point git at "+
+				"other configuration, programs or trees and is not allowed.", unsafeGlobal)
+		}
+		for _, w := range words[:at] {
+			if name, value, ok := strings.Cut(w.text, "="); ok && strings.HasPrefix(name, "GIT_") && isAssignmentWord(w.text) &&
+				!safeGitEnvironment(name, value, effectiveRoot) {
+				return fmt.Sprintf("`git` here runs with %s set, which redirects git to other "+
+					"programs, configuration or trees than the ones the gate judged.", name)
+			}
+		}
 		return ""
 	}
 	sub := words[i].text
+	if !allowedGitSubcommands[sub] {
+		return fmt.Sprintf("`git %s` is not an allowlisted git subcommand: unmodelled plumbing commands "+
+			"and aliases are refused under hard rules.", sub)
+	}
 	if unsafeGlobal != "" {
 		return fmt.Sprintf("`git %s` here runs with the global option `%s`, which can point git at "+
-			"other configuration, programs or trees and is not part of read-only orientation.", sub, unsafeGlobal)
+			"other configuration, programs or trees and is not allowed.", sub, unsafeGlobal)
 	}
 	for _, w := range words[:at] {
 		if name, value, ok := strings.Cut(w.text, "="); ok && strings.HasPrefix(name, "GIT_") && isAssignmentWord(w.text) &&
@@ -195,6 +246,9 @@ func readOnlyArgumentViolation(clause, root string) string {
 			return fmt.Sprintf("`git %s` here runs with %s set, which redirects git to other "+
 				"programs, configuration or trees than the ones the gate judged.", sub, name)
 		}
+	}
+	if !readOnlyGitSubcommands[sub] {
+		return ""
 	}
 
 	endOfOptions := false

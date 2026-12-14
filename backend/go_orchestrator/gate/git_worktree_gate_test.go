@@ -273,23 +273,30 @@ func TestGateOnlyLetsGitReadAndRecordInARegisteredSiblingWorktree(t *testing.T) 
 		AllowedCommands: []string{"git *"},
 	}
 	unscoped := &dc.Task{ID: "TASK-002", AllowedCommands: []string{"git *"}}
-	refused := []string{
-		"reset --hard", "reset --hard HEAD~1", "reset --mixed", "stash", "stash drop", "stash pop",
-		"stash push -m x", "clean -fdx", "clean -f docs", "checkout -- docs/notes.md", "checkout main",
+	refusedBySibling := []string{
+		"reset --hard", "reset --hard HEAD~1", "reset --mixed",
+		"clean -fdx", "clean -f docs", "checkout -- docs/notes.md", "checkout main",
 		"switch main", "restore docs", "restore --staged docs/notes.md", "commit --amend",
-		"commit --amend -m x", "rebase main", "merge feat", "pull", "am fix.patch",
-		"read-tree HEAD", "update-ref -d refs/heads/feat", "branch -D feat", "branch newbranch",
-		"worktree remove ../x", "rm docs/notes.md", "mv a b", "cherry-pick HEAD", "revert HEAD",
-		"gc", "push",
+		"commit --amend -m x", "rebase main", "merge feat", "pull",
+		"branch -D feat", "branch newbranch",
+		"rm docs/notes.md", "mv a b", "cherry-pick HEAD", "revert HEAD",
+		"push",
+	}
+	// Unmodelled git subcommands are now refused even earlier by the top-level
+	// closed git subcommand allowlist (command.git_read_argument).
+	refusedByGitAllowlist := []string{
+		"stash", "stash drop", "stash pop", "stash push -m x", "stash list", "stash show",
+		"am fix.patch", "read-tree HEAD", "update-ref -d refs/heads/feat",
+		"worktree remove ../x", "worktree list", "gc",
 	}
 	allowed := []string{
 		"status", "status --short", "diff", "diff --stat HEAD", "log --oneline -5", "show HEAD",
 		"rev-parse HEAD", "ls-files", "blame README.md", "branch", "branch --list", "branch -a",
-		"worktree list", "stash list", "stash show", "apply --check fix.patch", "fetch",
+		"apply --check fix.patch", "fetch",
 		"add docs/notes.md", "commit -m msg", "describe --tags",
 	}
 	for name, task := range map[string]*dc.Task{"scoped": scoped, "unscoped": unscoped} {
-		for _, sub := range refused {
+		for _, sub := range refusedBySibling {
 			for _, target := range []string{"../wt-b", shellPath(wtB)} {
 				cmd := "git -C " + target + " " + sub
 				d, err := g.EvaluateCommand(cmd, task)
@@ -299,6 +306,19 @@ func TestGateOnlyLetsGitReadAndRecordInARegisteredSiblingWorktree(t *testing.T) 
 				if !d.Blocked() || d.Rule != policy.RuleCommandSubstitution || !strings.Contains(d.Reason, "another session's worktree") {
 					t.Errorf("%s task: %q = %s/%s (%s); want refused by the sibling-worktree allowlist",
 						name, cmd, d.Action, d.Rule, d.Reason)
+				}
+			}
+		}
+		for _, sub := range refusedByGitAllowlist {
+			for _, target := range []string{"../wt-b", shellPath(wtB)} {
+				cmd := "git -C " + target + " " + sub
+				d, err := g.EvaluateCommand(cmd, task)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !d.Blocked() || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
+					t.Errorf("%s task: %q = %s/%s/%s (%s); want hard refusal by closed git subcommand allowlist",
+						name, cmd, d.Action, d.Severity, d.Rule, d.Reason)
 				}
 			}
 		}
