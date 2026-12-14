@@ -75,13 +75,14 @@ type Options struct {
 
 // Receipt records what was written or would be written.
 type Receipt struct {
-	HookEntries map[string]int    `json:"hook_entries,omitempty"` // managed entries found before cleanup
-	Backups     map[string]string `json:"backups,omitempty"`      // original relative path -> recoverable backup
-	Host        string            `json:"host"`
-	Mode        string            `json:"mode"`
-	Files       map[string]string `json:"files"` // path -> wrote|unchanged|would_write|drift|not_ours|linked|needs_attention|unknown:<disposition>
-	Spawned     []string          `json:"spawned,omitempty"`
-	Notes       []string          `json:"notes,omitempty"`
+	HookEntries    map[string]int    `json:"hook_entries,omitempty"` // managed entries found before cleanup
+	Backups        map[string]string `json:"backups,omitempty"`      // original relative path -> recoverable backup
+	Host           string            `json:"host"`
+	Mode           string            `json:"mode"`
+	Files          map[string]string `json:"files"` // path -> wrote|unchanged|would_write|drift|not_ours|linked|needs_attention|unknown:<disposition>
+	SkillsWithheld string            `json:"skills_withheld,omitempty"`
+	Spawned        []string          `json:"spawned,omitempty"`
+	Notes          []string          `json:"notes,omitempty"`
 }
 
 // Drifted lists, sorted, the files a check found missing or different. A file
@@ -416,6 +417,9 @@ func foldReport(receipt *Receipt, root string, mode Mode, report *devmap.Integra
 	}
 	for _, dup := range report.SkillsDuplicate {
 		receipt.Files[rel(dup)] = "needs_attention"
+	}
+	if report.SkillsWithheld != "" {
+		receipt.SkillsWithheld = rel(report.SkillsWithheld)
 	}
 	for _, group := range [][]devmap.Asset{report.GlobalMCP, report.ProjectMCP, report.Hooks, report.Servers} {
 		for _, asset := range group {

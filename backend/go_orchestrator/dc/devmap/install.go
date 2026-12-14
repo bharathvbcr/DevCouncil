@@ -71,6 +71,7 @@ type IntegrateReport struct {
 	SkillsDiffering []string `json:"skills_differing"`
 	SkillsRetired   []string `json:"skills_retired"`
 	SkillsDuplicate []string `json:"skills_duplicate"`
+	SkillsWithheld  string   `json:"skills_withheld,omitempty"`
 	GlobalMCP       []Asset  `json:"global_mcp"`
 	ProjectMCP      []Asset  `json:"project_mcp"`
 	Hooks           []Asset  `json:"hooks"`

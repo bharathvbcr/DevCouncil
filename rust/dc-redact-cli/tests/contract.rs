@@ -338,3 +338,53 @@ fn output_equals_the_library_over_the_existing_fixtures() {
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(run.json["text"], redact_secrets(&whole).as_str());
 }
+
+#[test]
+fn redacts_json_escaped_inline_and_multiline_header_line_pem_keys() {
+    let ec_head = concat!("-----BEGIN EC PRIVATE", " KEY-----");
+    let ec_end = concat!("-----END EC PRIVATE", " KEY-----");
+    let rsa_head = concat!("-----BEGIN RSA PRIVATE", " KEY-----");
+    let rsa_end = concat!("-----END RSA PRIVATE", " KEY-----");
+    let body1 = "MHcCAQEEIReproSecretKeyBody0123456789abcdef+/==";
+    let body2 = "MIIEowIBAAKCAQEAInlineSecondLineKeyMaterial99==";
+
+    // 1. JSON-escaped EC key
+    let json_case = format!(
+        r#"{{"type":"service_account","private_key":"{ec_head}\n{body1}\n{ec_end}\n","client_email":"sa@example.iam.gserviceaccount.com"}}"#
+    );
+    let r1 = run(&["redact"], &request(&json_case));
+    assert_eq!(r1.code, Some(0), "stderr: {}", r1.stderr);
+    assert_eq!(r1.json["ok"], true);
+    assert_eq!(r1.json["redaction_ran"], true);
+    let out1 = r1.json["text"].as_str().expect("text");
+    assert!(!out1.contains(body1), "leaked body1: {out1}");
+    assert!(!out1.contains(ec_end), "leaked footer: {out1}");
+    let parsed: Value = serde_json::from_str(out1).expect("redacted JSON must remain valid");
+    assert_eq!(parsed["client_email"], "sa@example.iam.gserviceaccount.com");
+
+    // 2. Single-line inline key
+    let inline_case = format!("key: {rsa_head} {body1} {rsa_end} end");
+    let r2 = run(&["redact"], &request(&inline_case));
+    assert_eq!(r2.code, Some(0), "stderr: {}", r2.stderr);
+    assert_eq!(r2.json["ok"], true);
+    assert_eq!(r2.json["redaction_ran"], true);
+    let out2 = r2.json["text"].as_str().expect("text");
+    assert!(!out2.contains(body1), "leaked body1: {out2}");
+    assert!(!out2.contains(rsa_end), "leaked footer: {out2}");
+    assert!(
+        out2.starts_with("key: ") && out2.ends_with(" end"),
+        "{out2}"
+    );
+
+    // 3. Multiline key with inline line-1 bytes
+    let multiline_case = format!("{rsa_head} {body1}\n{body2}\n{rsa_end}\nafter\n");
+    let r3 = run(&["redact"], &request(&multiline_case));
+    assert_eq!(r3.code, Some(0), "stderr: {}", r3.stderr);
+    assert_eq!(r3.json["ok"], true);
+    assert_eq!(r3.json["redaction_ran"], true);
+    let out3 = r3.json["text"].as_str().expect("text");
+    assert!(!out3.contains(body1), "leaked body1: {out3}");
+    assert!(!out3.contains(body2), "leaked body2: {out3}");
+    assert!(!out3.contains(rsa_end), "leaked footer: {out3}");
+    assert!(out3.ends_with("\nafter\n"), "{out3}");
+}
