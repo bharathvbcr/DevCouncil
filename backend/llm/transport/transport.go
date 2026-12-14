@@ -1316,11 +1316,29 @@ func NewSSEWithStall(body io.ReadCloser, done string, idle time.Duration, clock 
 // A non-positive value for either limit disables the watchdog, and a nil clock
 // means real time.
 func NewSSEWithLimits(body io.ReadCloser, done string, firstToken, idle time.Duration, clock StallClock) *SSE {
-	s := NewSSE(body, done)
 	if firstToken > 0 && idle > 0 && body != nil {
-		s.watchdog = newStallWatchdog(body, firstToken, idle, clock)
+		// The watchdog and SSE.Close both own the body, so they share one
+		// close-once guard: a stall followed by the caller's Close releases it
+		// once.
+		shared := &closeOnceBody{ReadCloser: body}
+		s := NewSSE(shared, done)
+		s.watchdog = newStallWatchdog(shared, firstToken, idle, clock)
+		return s
 	}
-	return s
+	return NewSSE(body, done)
+}
+
+// closeOnceBody closes the wrapped body at most once, however many owners
+// call Close, and reports the first Close's error to every caller.
+type closeOnceBody struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
+}
+
+func (b *closeOnceBody) Close() error {
+	b.once.Do(func() { b.err = b.ReadCloser.Close() })
+	return b.err
 }
 
 // NewSSE wraps a response body.
