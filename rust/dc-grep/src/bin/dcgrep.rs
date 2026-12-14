@@ -13,7 +13,10 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use dc_grep::{IDENTITY, IndexRequest, ListRequest, RankedRequest, Request, SCHEMA_VERSION};
+use dc_grep::{
+    HealthCapabilities, HealthLimits, HealthResponse, IDENTITY, IndexRequest, ListRequest,
+    RankedRequest, Request, SCHEMA_VERSION,
+};
 use dc_proc::cli::{collect_args, is_version_arg, version_object};
 
 fn main() -> ExitCode {
@@ -43,18 +46,44 @@ fn main() -> ExitCode {
 const COMPONENT_ID: &str = "dcgrep";
 
 fn health_json() -> Result<String, String> {
-    Ok(format!(
-        "{{\"ok\":true,\"id\":\"{COMPONENT_ID}\",\"component\":\"{IDENTITY}\",\"version\":\"{}\",\"searcher\":\"{IDENTITY}\",\"schema_version\":{SCHEMA_VERSION},\
-         \"engine\":\"ripgrep\",\"index_engine\":\"tgrep-core\",\
-         \"ranked_engines\":{},\"ranked_vocabularies\":{},\
-         \"limits\":{{\"max_results\":{},\"max_list_results\":{}}},\
-         \"capabilities\":{{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}}}",
-        env!("CARGO_PKG_VERSION"),
-        render(&dc_grep::ranked_engines())?,
-        render(&dc_grep::ranked_vocabularies())?,
-        dc_grep::MAX_MAX_RESULTS,
-        dc_grep::MAX_LIST_RESULTS,
-    ))
+    // The ranked fields are what this build *can* read, taken from the one
+    // list next to the enum rather than written out here. They were single
+    // literals saying "bm25" and "code-v1", which stopped being true the
+    // moment a learned index could be published: health would have denied
+    // a capability the same binary was exercising.
+    // `limits` is reported because the other side of this boundary keeps
+    // its own copies of these numbers, and a copy that drifts low is
+    // invisible: the caller asks for everything, receives a prefix under a
+    // flag it is not obliged to read, and believes it has the whole tree.
+    // Reporting them lets that be asserted rather than assumed.
+    render(&HealthResponse {
+        ok: true,
+        id: COMPONENT_ID,
+        component: IDENTITY,
+        version: env!("CARGO_PKG_VERSION"),
+        searcher: IDENTITY,
+        schema_version: SCHEMA_VERSION,
+        engine: "ripgrep",
+        index_engine: "tgrep-core",
+        ranked_engines: dc_grep::ranked_engines().to_vec(),
+        ranked_vocabularies: dc_grep::ranked_vocabularies().to_vec(),
+        limits: HealthLimits {
+            max_results: dc_grep::MAX_MAX_RESULTS,
+            max_list_results: dc_grep::MAX_LIST_RESULTS,
+        },
+        capabilities: HealthCapabilities {
+            fixed_strings: true,
+            include_hidden: true,
+            preserve_whitespace: true,
+            include_oversized: true,
+            include_symlinks: true,
+            precompose_unicode: true,
+            include_devcouncil: true,
+            ignore_dot_ignore: true,
+            include_git_tracked: true,
+            exclude_paths: true,
+        },
+    })
 }
 
 fn serve_rpc() -> ExitCode {
@@ -68,11 +97,16 @@ fn serve_rpc() -> ExitCode {
     let max_bytes = usize::try_from(dc_grep::MAX_REQUEST_BYTES).unwrap_or(1024 * 1024) + 64 * 1024;
     dc_proc::stdio_rpc::serve_stdio(&info, max_bytes, |req| {
         if is_version_arg(&req.method) {
+            let schema_version = SCHEMA_VERSION.to_string();
+            let cache_schema = dc_grep::CACHE_SCHEMA.to_string();
             return dc_proc::stdio_rpc::RpcOutcome::Ok(version_object(
                 COMPONENT_ID,
                 IDENTITY,
                 env!("CARGO_PKG_VERSION"),
-                &[],
+                &[
+                    ("schema_version", &schema_version),
+                    ("cache_schema", &cache_schema),
+                ],
             ));
         }
         let payload = || -> Result<&str, String> {
@@ -116,11 +150,16 @@ fn serve_rpc() -> ExitCode {
 fn run() -> Result<String, String> {
     let args = collect_args()?;
     if args.iter().any(|arg| is_version_arg(arg)) {
+        let schema_version = SCHEMA_VERSION.to_string();
+        let cache_schema = dc_grep::CACHE_SCHEMA.to_string();
         return Ok(version_object(
             COMPONENT_ID,
             IDENTITY,
             env!("CARGO_PKG_VERSION"),
-            &[],
+            &[
+                ("schema_version", &schema_version),
+                ("cache_schema", &cache_schema),
+            ],
         ));
     }
     match args.first().map(String::as_str) {

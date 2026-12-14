@@ -423,11 +423,21 @@ fn run_hook_inner(
         // outcome, its handler is contracted to stay silent when the index
         // cannot answer, and `pre_tool_use_never_emits_a_permission_decision`
         // guards what it may emit. This says nothing there.
-        let stderr_line = Some("devmap hook: no indexed repository found; no-op".to_string());
-        let stdout = if event == HookEvent::SessionStart {
-            unindexed_worktree_notice(&payload, executable)
+        let (stdout, seeded) = if event == HookEvent::SessionStart {
+            match unindexed_worktree_notice_with_status(&payload, executable) {
+                Some(notice) => (Some(notice.stdout), notice.seeded),
+                None => (None, false),
+            }
         } else {
-            None
+            (None, false)
+        };
+        let stderr_line = if seeded {
+            Some(
+                "devmap hook: unindexed worktree found; started background seeded build"
+                    .to_string(),
+            )
+        } else {
+            Some("devmap hook: no indexed repository found; no-op".to_string())
         };
         return Ok(HookOutcome {
             exit_code: 0,
@@ -445,6 +455,14 @@ fn run_hook_inner(
 
     match event {
         HookEvent::SessionStart => {
+            if let (Some(root), Some(session)) = (
+                selection.roots.first(),
+                payload_str(&payload, &["session_id", "sessionId"])
+                    .and_then(session_log::normalize_session_id),
+            ) {
+                let stem = session_log::session_file_stem(&session);
+                let _ = claim_once(&marker_dir(root), &format!("{MARKER_PREFIX}start.{stem}"));
+            }
             let stdout = session_start_sync(executable, &selection)?;
             Ok(HookOutcome {
                 exit_code: 0,
@@ -515,13 +533,29 @@ fn run_hook_inner(
                 .first()
                 .filter(|_| !shell_post)
                 .and_then(|root| compose_write_blast(root, &payload, leftover));
+            // Passive structural diagnostics from the same on-disk generation,
+            // strictly bounded by whatever remains of POST_TOOL_BLAST_BUDGET.
+            // Never waits for the detached rebuild and skips cleanly when the
+            // remaining budget is zero.
+            let diag_leftover = POST_TOOL_BLAST_BUDGET.saturating_sub(started.elapsed());
+            let diagnostics = selection
+                .roots
+                .first()
+                .filter(|_| !shell_post && !diag_leftover.is_zero())
+                .and_then(|root| compose_write_diagnostics(root, &payload, diag_leftover));
+            let combined_context = match (blast, diagnostics) {
+                (Some(b), Some(d)) => Some(format!("{b}\n\n{d}")),
+                (Some(b), None) => Some(b),
+                (None, Some(d)) => Some(d),
+                (None, None) => None,
+            };
             // The exit code stays what a refused detach always gave: 1.
             let exit_code = if detach_error.is_some() { 1 } else { 0 };
             let detach_note =
                 detach_error.map(|error| format!("devmap hook post-tool-use: {error}"));
             Ok(HookOutcome {
                 exit_code,
-                stdout: blast.map(|context| {
+                stdout: combined_context.map(|context| {
                     json!({
                         "hookSpecificOutput": {
                             "hookEventName": "PostToolUse",
@@ -830,44 +864,84 @@ fn unindexed_context_name(root: &Path) -> String {
 /// is the opt-in: this repository already chose DevMap, so indexing its new
 /// worktree is no decision the hook takes on the user's behalf. Any other
 /// unindexed tree keeps the rule that a hook never creates a store.
-fn unindexed_worktree_notice(payload: &Value, executable: &Path) -> Option<Value> {
-    let cwd = canonicalize_existing(&payload_cwd(payload)?).ok()?;
-    let root = devmap_extract::git_worktree_root(&cwd)?;
-    if is_unsafe_root(&root) || store_exists(&root) {
-        return None;
+struct UnindexedWorktreeNotice {
+    stdout: Value,
+    seeded: bool,
+}
+
+fn unindexed_worktree_candidates(payload: &Value) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    push_unique(&mut candidates, payload_cwd(payload));
+    if let Some(roots) = payload.get("workspace_roots").and_then(Value::as_array) {
+        for root in roots {
+            if let Some(path) = root.as_str() {
+                push_unique(&mut candidates, Some(PathBuf::from(path)));
+            }
+        }
     }
+    candidates
+}
+
+fn unindexed_worktree_notice_with_status(
+    payload: &Value,
+    executable: &Path,
+) -> Option<UnindexedWorktreeNotice> {
+    let root = unindexed_worktree_candidates(payload)
+        .into_iter()
+        .filter_map(|candidate| canonicalize_existing(&candidate).ok())
+        .filter_map(|canon| devmap_extract::git_worktree_root(&canon))
+        .find(|root| !is_unsafe_root(root) && !store_exists(root))?;
     let name = unindexed_context_name(&root);
     let opted_in =
         main_checkout_of(&root).filter(|main| !is_unsafe_root(main) && store_exists(main));
-    let text = match opted_in.map(|main| (detach_seeded_build(executable, &root, &main), main)) {
-        Some((Ok(()), main)) => format!(
-            "{name}: no DevMap index in this working tree yet, so `devmap build --seed-from` \
-             was started here in the background, copying this repository's main checkout ({}) \
-             index and then updating it for this tree. Until it lands (`devmap status` reports \
-             it), devmap_* queries here cannot be trusted: they may answer nothing, and an \
-             empty result is not evidence that a symbol is absent. Do not query the main \
-             checkout's index for this tree: it describes a different working state.",
-            context_line(&main.display().to_string())
-        ),
-        Some((Err(error), _)) => format!(
-            "{name}: no DevMap index in this working tree, and starting `devmap build` here in \
-             the background failed ({}). Run `devmap build` here to enable devmap_* queries; \
-             until then they cannot answer, and an empty result is not evidence that a symbol \
-             is absent.",
-            context_line(&truncate(&error.to_string(), EXEC_REFUSAL_CAP))
-        ),
-        None => format!(
-            "{name}: no DevMap index in this working tree. Run `devmap build` here to enable \
-             devmap_* queries; until then they cannot answer, and an empty result is not \
-             evidence that a symbol is absent."
-        ),
-    };
-    Some(json!({
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": text,
-        }
-    }))
+    let (text, seeded) =
+        match opted_in.map(|main| (detach_seeded_build(executable, &root, &main), main)) {
+            Some((Ok(()), main)) => (
+                format!(
+                    "{name}: no DevMap index in this working tree yet, so `devmap build --seed-from` \
+                     was started here in the background, copying this repository's main checkout ({}) \
+                     index and then updating it for this tree. Until it lands (`devmap status` reports \
+                     it), devmap_* queries here cannot be trusted: they may answer nothing, and an \
+                     empty result is not evidence that a symbol is absent. Do not query the main \
+                     checkout's index for this tree: it describes a different working state.",
+                    context_line(&main.display().to_string())
+                ),
+                true,
+            ),
+            Some((Err(error), _)) => (
+                format!(
+                    "{name}: no DevMap index in this working tree, and starting `devmap build` here in \
+                     the background failed ({}). Run `devmap build` here to enable devmap_* queries; \
+                     until then they cannot answer, and an empty result is not evidence that a symbol \
+                     is absent.",
+                    context_line(&truncate(&error.to_string(), EXEC_REFUSAL_CAP))
+                ),
+                false,
+            ),
+            None => (
+                format!(
+                    "{name}: no DevMap index in this working tree. Run `devmap build` here to enable \
+                     devmap_* queries; until then they cannot answer, and an empty result is not \
+                     evidence that a symbol is absent."
+                ),
+                false,
+            ),
+        };
+    Some(UnindexedWorktreeNotice {
+        stdout: json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": text,
+            }
+        }),
+        seeded,
+    })
+}
+
+// Every caller is a unix-only test.
+#[cfg(all(test, unix))]
+fn unindexed_worktree_notice(payload: &Value, executable: &Path) -> Option<Value> {
+    unindexed_worktree_notice_with_status(payload, executable).map(|notice| notice.stdout)
 }
 
 /// The main checkout of the linked worktree at `root`, when git has registered
@@ -1035,7 +1109,8 @@ const SESSION_START_CONTEXT_CAP: usize = MAX_HOOK_ROOTS
     * (REPO_CLAUSE_CAP + MARKER_REFUSAL_CAP + EXEC_REFUSAL_CAP)
     + HEALTH_NOTE_CAP
     + HEALTH_REMEDY.len()
-    + 512;
+    + HEALTH_NOTE_CAP
+    + 544;
 
 /// Coverage buckets that mean information was lost.
 ///
@@ -1079,10 +1154,15 @@ fn parse_status(raw: &str) -> Option<Value> {
 /// the lane's tree, and its own sync-delta path keeps it current.
 fn index_is_behind_the_tree(status: &Value) -> bool {
     let flag = |key: &str| status.get(key).and_then(Value::as_bool);
+    let source_stale = match status.get("source_freshness") {
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::Object(obj)) => obj.get("fresh").and_then(Value::as_bool) == Some(false),
+        _ => flag("source_freshness_verified") == Some(false),
+    };
     flag("query_ready") == Some(true)
         && flag("rebuild_required") != Some(true)
         && status.get("stacked").is_none()
-        && (flag("source_freshness") == Some(false)
+        && (source_stale
             || status
                 .get("pending_count")
                 .and_then(Value::as_u64)
@@ -1235,6 +1315,25 @@ fn summarize_status(raw: &str) -> String {
         }
         _ => {}
     }
+    if let Some(artifacts) = status.get("artifacts").and_then(Value::as_object) {
+        if artifacts.get("current").and_then(Value::as_bool) == Some(false) {
+            let lag = artifacts.get("lag_generations").and_then(Value::as_u64);
+            let written = artifacts
+                .get("written_from_generation")
+                .and_then(Value::as_u64);
+            match (lag, written) {
+                (Some(n), _) if n > 0 => {
+                    clause.push_str(&format!("; artifacts {n} gen behind"));
+                }
+                (_, None) => {
+                    clause.push_str("; artifacts not written");
+                }
+                _ => {
+                    clause.push_str("; artifacts stale");
+                }
+            }
+        }
+    }
     clause
 }
 
@@ -1299,6 +1398,7 @@ fn session_start_within(
     let mut ran_out_of_time = false;
     let mut completed_roots: usize = 0;
     let mut refused_roots: usize = 0;
+    let mut unqueryable_roots: usize = 0;
     for root in &selection.roots {
         if let Some(refusal) = marker_dir_refusal(root) {
             clauses.push(truncate(&refusal, MARKER_REFUSAL_CAP));
@@ -1356,7 +1456,14 @@ fn session_start_within(
             Err(_) => (None, true),
         };
         completed_roots += 1;
-        let catch_up = parse_status(&status_text)
+        let parsed_status = parse_status(&status_text);
+        if parsed_status
+            .as_ref()
+            .is_some_and(|status| status.get("query_ready").and_then(Value::as_bool) != Some(true))
+        {
+            unqueryable_roots += 1;
+        }
+        let catch_up = parsed_status
             .filter(index_is_behind_the_tree)
             .map(|_| catch_up_note(executable, root, started, budget));
         let label = repo_context_label(root, "repo");
@@ -1370,12 +1477,13 @@ fn session_start_within(
         }
         clauses.push(truncate(&clause, REPO_CLAUSE_CAP));
     }
-    // The directive is withheld only when every root was refused: a root that
-    // merely ran out of budget (or whose probe failed) is still queryable, and
-    // the directive was always present when no repository answered.
-    let has_queryable_root = selection.roots.is_empty() || refused_roots < selection.roots.len();
+    // The directive is withheld when every root was refused or reported
+    // `query_ready: false`: a root that merely ran out of budget (or whose
+    // probe failed) is still treated as potentially queryable.
+    let has_queryable_root =
+        selection.roots.is_empty() || (refused_roots + unqueryable_roots) < selection.roots.len();
 
-    let additional = compose_session_start(
+    let additional = compose_session_start_with_codex(
         clauses,
         ran_out_of_time,
         selection.capped,
@@ -1383,6 +1491,7 @@ fn session_start_within(
         selection.roots.len(),
         has_queryable_root,
         crate::installation::plugin_warning(),
+        crate::installation::codex_trust_warning(),
     );
     Ok(json!({
         "hookSpecificOutput": {
@@ -1416,6 +1525,35 @@ const PROMPT_NUDGE: &str = "DevMap has recorded no query from this session. Befo
 /// lines instead of one on every turn.
 const MAX_PROMPT_NUDGES: usize = 3;
 
+/// Fallback recency window for unattributed CLI/MCP queries when no
+/// per-session start/prompt/pre-tool marker exists yet (for example, when
+/// `SessionStart` did not run before the first `UserPromptSubmit`).
+const UNATTRIBUTED_FALLBACK_WINDOW: Duration = Duration::from_secs(300);
+
+/// Earliest known timestamp for this session from its O(1) hook markers,
+/// opened read-only without following symlinks.
+fn session_started_at(dir: &Path, stem: &str) -> Option<SystemTime> {
+    use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
+    let pinned = PinnedDir::open(dir, false).ok()?;
+    let candidates = [
+        format!("{MARKER_PREFIX}start.{stem}"),
+        format!("{MARKER_PREFIX}{stem}"),
+        format!("{MARKER_PREFIX}prompt0.{stem}"),
+    ];
+    candidates
+        .iter()
+        .filter_map(|name| {
+            pinned
+                .open_file(OsStr::new(name), Access::Read, Creation::Never)
+                .ok()?
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()
+        })
+        .min()
+}
+
 /// Remind a session that has made no DevMap query, on the human's turn.
 ///
 /// Measured: 61 of 75 recorded sessions made zero queries, though every one
@@ -1424,11 +1562,13 @@ const MAX_PROMPT_NUDGES: usize = 3;
 ///
 /// On the human's critical path, so it spawns nothing and reads no log: one
 /// `stat` for the session's queried marker, which the MCP server writes on its
-/// first query ([`session_log::append_query`]), and at most a few `create_new`s
-/// for the nudge bound. Silent whenever "no query" cannot be told apart from
-/// "cannot tell": no session id in the payload, or a store beside which no
-/// query has ever been attributed to a session (a host that does not identify
-/// its sessions to the server, or a server older than attribution).
+/// first query ([`session_log::append_query`]), an O(1) check of the
+/// unattributed query marker for CLI-first sessions without
+/// `CLAUDE_CODE_SESSION_ID`, and at most a few `create_new`s for the nudge
+/// bound. Silent whenever "no query" cannot be told apart from "cannot tell":
+/// no session id in the payload, or a store beside which no query has ever
+/// been attributed to a session (a host that does not identify its sessions to
+/// the server, or a server older than attribution).
 fn user_prompt_submit_sync(selection: &RootSelection, payload: &Value) -> Option<Value> {
     let root = selection.roots.first()?;
     let session = payload_str(payload, &["session_id", "sessionId"])
@@ -1439,6 +1579,17 @@ fn user_prompt_submit_sync(selection: &RootSelection, payload: &Value) -> Option
     }
     let stem = session_log::session_file_stem(&session);
     let dir = marker_dir(root);
+    if let Some(unattributed_at) = session_log::unattributed_last_modified(&db) {
+        let suppress = match session_started_at(&dir, &stem) {
+            Some(started) => unattributed_at >= started,
+            None => SystemTime::now()
+                .duration_since(unattributed_at)
+                .is_ok_and(|age| age <= UNATTRIBUTED_FALLBACK_WINDOW),
+        };
+        if suppress {
+            return None;
+        }
+    }
     let owed = (0..MAX_PROMPT_NUDGES).any(|turn| {
         claim_once(&dir, &format!("{MARKER_PREFIX}prompt{turn}.{stem}")) == Claim::First
     });
@@ -1807,7 +1958,10 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
     if started.elapsed() >= budget {
         return Some("DevMap blast skipped: opening the store spent the leftover budget.".into());
     }
-    let graph = match dc_regress_store::StoreGraph::new(store, root) {
+    let graph = match match &hook_store {
+        HookStore::Plain(store) => dc_regress_store::StoreGraph::new(store, root),
+        HookStore::Stacked(stacked) => dc_regress_store::StoreGraph::from_stacked(stacked),
+    } {
         Ok(graph) => graph,
         Err(err) => {
             return Some(format!(
@@ -1815,6 +1969,7 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
             ));
         }
     };
+    let graph_root = graph.indexed_repo().to_path_buf();
     let until = match graph.indexed_head() {
         Some(head) => head.to_string(),
         None => {
@@ -1861,7 +2016,7 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
         };
         let report = dc_regress::blast::blast_change_bounded(
             std::ffi::OsStr::new("git"),
-            root,
+            &graph_root,
             &graph,
             &dc_regress::ChangeSet::at(path, *start, *end),
             &label_at,
@@ -1873,11 +2028,317 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
     }
     if locations.len() > MAX_LOCATIONS {
         parts.push(format!(
-            "list short: walked {MAX_LOCATIONS} of {} edited location(s); the rest were capped for context."
-            , locations.len()
+            "list short: walked {MAX_LOCATIONS} of {} edited location(s); the rest were capped for context.",
+            locations.len()
         ));
     }
-    Some(truncate(&parts.join("\n"), POST_TOOL_BLAST_CONTEXT_CAP))
+    let structural =
+        compose_local_structural_warnings(store, &locations, started, budget, MAX_LOCATIONS);
+    let blast_text = parts.join("\n");
+    if let Some(warnings) = structural {
+        // Reserve room for the bounded local structural warnings so a verbose
+        // blast block does not silently clip them out of additionalContext.
+        const STRUCTURAL_CAP: usize = 320;
+        let bounded_warnings = truncate(&warnings, STRUCTURAL_CAP);
+        let blast_cap = POST_TOOL_BLAST_CONTEXT_CAP
+            .saturating_sub(bounded_warnings.len())
+            .saturating_sub(1);
+        let combined = format!("{}\n{}", truncate(&blast_text, blast_cap), bounded_warnings);
+        return Some(truncate(&combined, POST_TOOL_BLAST_CONTEXT_CAP));
+    }
+    Some(truncate(&blast_text, POST_TOOL_BLAST_CONTEXT_CAP))
+}
+
+/// Lightweight, read-only local structural warnings for edited paths using the
+/// already-open on-disk `Store`. Checks ONLY local dead-symbol entries and
+/// whether the file has any local inbound importer — skipping expensive clone
+/// and full-graph `graph_intel` scans to stay within `POST_TOOL_BLAST_BUDGET`.
+fn compose_local_structural_warnings(
+    store: &devmap_store::Store,
+    locations: &[(String, u32, u32)],
+    started: Instant,
+    budget: Duration,
+    max_files: usize,
+) -> Option<String> {
+    const MAX_DEAD_PER_FILE: usize = 5;
+    const LOCAL_IMPORTER_MIN_CONFIDENCE: f32 = 0.4;
+
+    if started.elapsed() >= budget {
+        return None;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for (path, _, _) in locations {
+        if !seen.contains(&path.as_str()) {
+            seen.push(path.as_str());
+            if seen.len() >= max_files {
+                break;
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for path in seen {
+        if started.elapsed() >= budget {
+            break;
+        }
+        if let Ok(dead) = store.dead_symbols_for_file(path, MAX_DEAD_PER_FILE + 1) {
+            if !dead.is_empty() {
+                let names: Vec<&str> = dead
+                    .iter()
+                    .take(MAX_DEAD_PER_FILE)
+                    .map(|d| d.symbol_name.as_str())
+                    .collect();
+                let suffix = if dead.len() > MAX_DEAD_PER_FILE {
+                    " (+more)"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "  {path}: uncalled symbol(s): {}{suffix}",
+                    names.join(", ")
+                ));
+            }
+        }
+        if started.elapsed() >= budget {
+            break;
+        }
+        if !is_likely_hook_unwired_exempt(path) {
+            if let Ok(Some(false)) =
+                store.file_has_local_importer(path, LOCAL_IMPORTER_MIN_CONFIDENCE)
+            {
+                lines.push(format!(
+                    "  {path}: no inbound production importers in index (potentially unwired)"
+                ));
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    out.push("DevMap local structural warnings (pre-edit index):".to_string());
+    out.extend(lines);
+    Some(out.join("\n"))
+}
+
+/// Fast path-only filter for test files, entry points, and non-code files so
+/// passive PostToolUse unwired warnings avoid noisy false positives without
+/// needing a full-graph extraction scan.
+fn is_likely_hook_unwired_exempt(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.contains("/__tests__/")
+        || lower.contains("/testdata/")
+        || lower.starts_with("testdata/")
+        || lower.contains("/fixtures/")
+        || lower.contains("/vendor/")
+        || lower.starts_with("vendor/")
+        || file_name.starts_with("test_")
+        || file_name.ends_with("_test.go")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.py")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+    {
+        return true;
+    }
+    matches!(
+        file_name,
+        "main.go"
+            | "main.rs"
+            | "lib.rs"
+            | "mod.rs"
+            | "main.py"
+            | "__init__.py"
+            | "__main__.py"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+            | "main.ts"
+            | "main.js"
+            | "app.tsx"
+            | "app.ts"
+    )
+}
+
+/// Passive structural diagnostics for edited files, bounded by whatever
+/// remains of `POST_TOOL_BLAST_BUDGET` after `compose_write_blast`.
+///
+/// Read-only and advisory: never modifies files, never waits for the detached
+/// rebuild, skips cleanly when `budget` is zero or expires, and caps output
+/// size so agent context is never flooded.
+fn compose_write_diagnostics(root: &Path, payload: &Value, budget: Duration) -> Option<String> {
+    const POST_TOOL_DIAGNOSTICS_TOKEN_BUDGET: u32 = 1000;
+    const POST_TOOL_DIAGNOSTICS_CONTEXT_CAP: usize = 1200;
+    const MAX_DIAG_PATHS: usize = 4;
+    const MAX_DIAG_ITEMS: usize = 6;
+
+    let started = Instant::now();
+    if budget.is_zero() {
+        return None;
+    }
+    let locations = edited_locations(root, payload);
+    let mut paths: Vec<String> = Vec::new();
+    for (path, _, _) in locations.into_iter().take(MAX_DIAG_PATHS) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    let has_store = [
+        root.join(".devcouncil/codeintel/devmap.sqlite"),
+        root.join(".devmap/codeintel/devmap.sqlite"),
+        root.join(".devcouncil/codeintel/stack_lease.json"),
+        root.join(".devmap/codeintel/stack_lease.json"),
+    ]
+    .iter()
+    .any(|path| path.is_file());
+    if !has_store {
+        return None;
+    }
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return None;
+    }
+    let hook_store = match HookStore::open(root, remaining) {
+        Ok(Some(hook_store)) => hook_store,
+        _ => return None,
+    };
+    if started.elapsed() >= budget {
+        return None;
+    }
+
+    let engine = match &hook_store {
+        HookStore::Plain(store) => devmap_query::StoreQueryEngine::new(store.as_ref()),
+        HookStore::Stacked(stacked) => devmap_query::StoreQueryEngine::new(stacked.base_store())
+            .with_stacked(Some(stacked.as_ref())),
+    };
+    // Skip git-log churn inside PostToolUse so the in-process query stays well
+    // within POST_TOOL_BLAST_BUDGET.
+    let report = engine
+        .diagnostics(POST_TOOL_DIAGNOSTICS_TOKEN_BUDGET, &paths, false)
+        .ok()?;
+    if matches!(
+        report.resolution,
+        devmap_query::ResolutionAvailability::Unavailable { .. }
+    ) {
+        return None;
+    }
+
+    let freshness = hook_store.store().query_source_freshness();
+    let label = match freshness.fresh {
+        Some(false) => "pre-edit / stale index (rebuild detached)",
+        _ => "pre-edit index (rebuild detached)",
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    for path in &report.unwired.paths {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  unwired file: {path} (no production imports; wire or verify entry point)"
+        ));
+    }
+    for sym in report.dead.items.iter().filter(|s| !s.is_exempt) {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  dead symbol: {}::{} (confidence {:.2}; call/register or review)",
+            sym.file_path, sym.symbol_name, sym.confidence
+        ));
+    }
+    if let Some(clusters) = &report.dead.dead_clusters {
+        for cluster in clusters {
+            if warnings.len() >= MAX_DIAG_ITEMS {
+                break;
+            }
+            let sample: Vec<&str> = cluster.members.iter().take(2).map(String::as_str).collect();
+            warnings.push(format!(
+                "  stranded cycle: {} symbol(s) [{}]",
+                cluster.size,
+                sample.join(", ")
+            ));
+        }
+    }
+    for group in &report.clones.groups.items {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        let sample: Vec<String> = group
+            .members
+            .iter()
+            .take(2)
+            .map(|m| format!("{}::{}", m.file_path, m.symbol_name))
+            .collect();
+        warnings.push(format!(
+            "  duplicate body ({} members, {} nodes): {}",
+            group.members.len(),
+            group.min_nodes,
+            sample.join(" == ")
+        ));
+    }
+    for cycle in &report.graph_intel.circular_imports {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  circular import ({} files): {}",
+            cycle.length,
+            cycle.nodes.join(" -> ")
+        ));
+    }
+    for node in &report.graph_intel.god_nodes {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  god node: {}::{} (degree {}, fan-in {}, fan-out {})",
+            node.path, node.name, node.degree, node.fan_in, node.fan_out
+        ));
+    }
+
+    let mut incomplete_notes: Vec<&str> = Vec::new();
+    if report.dead.walk_incomplete.is_some() {
+        incomplete_notes.push("dead-walk partial");
+    }
+    if report.dead.dead_clusters_incomplete.is_some() {
+        incomplete_notes.push("clusters incomplete");
+    }
+    if report.unwired.incomplete_reason.is_some() {
+        incomplete_notes.push("unwired incomplete");
+    }
+    if report.graph_intel.incomplete_reason.is_some() {
+        incomplete_notes.push("graph-intel incomplete");
+    }
+
+    if warnings.is_empty() && incomplete_notes.is_empty() {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "DevMap passive structural diagnostics from {label} (read-only warnings):"
+    ));
+    lines.extend(warnings);
+    if !incomplete_notes.is_empty() {
+        lines.push(format!(
+            "  note: diagnostic pass incomplete ({})",
+            incomplete_notes.join(", ")
+        ));
+    }
+    Some(truncate(
+        &lines.join("\n"),
+        POST_TOOL_DIAGNOSTICS_CONTEXT_CAP,
+    ))
 }
 
 /// The stacked-lane line of a hook blast report. It reads only what is already
@@ -1896,9 +2357,9 @@ fn stacked_blast_note(stacked: &devmap_query::StackedStore) -> String {
     };
     match in_delta {
         Some(delta) => format!(
-            "stacked lane: {delta} file(s) are dirty or deleted in the delta{missing}; unsynced count not computed within the hook budget; the walk reads the immutable base, so this list is a lower bound."
+            "stacked lane: {delta} file(s) are dirty or deleted in the delta{missing}; unsynced count not computed within the hook budget; the walk reads the stacked base+delta graph, so unsynced edits are not included and this list is a lower bound."
         ),
-        None => "stacked lane: the delta counts could not be read and the unsynced count was not computed within the hook budget; the walk reads the immutable base, so this list is a lower bound.".into(),
+        None => "stacked lane: the delta counts could not be read and the unsynced count was not computed within the hook budget; the walk reads the stacked base+delta graph, so unsynced edits are not included and this list is a lower bound.".into(),
     }
 }
 
@@ -2835,6 +3296,7 @@ pub(crate) fn marker_dir_refusal(root: &Path) -> Option<String> {
 /// admit it was partial was the pass whose admission got cut. Budget logic
 /// reachable only by spawning child processes is budget logic that never gets
 /// a direct test, which is why this takes clauses rather than roots.
+#[cfg(test)]
 fn compose_session_start(
     clauses: Vec<String>,
     ran_out_of_time: bool,
@@ -2843,6 +3305,29 @@ fn compose_session_start(
     total_roots: usize,
     has_queryable_root: bool,
     health: Option<String>,
+) -> String {
+    compose_session_start_with_codex(
+        clauses,
+        ran_out_of_time,
+        capped,
+        completed_roots,
+        total_roots,
+        has_queryable_root,
+        health,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_session_start_with_codex(
+    clauses: Vec<String>,
+    ran_out_of_time: bool,
+    capped: bool,
+    completed_roots: usize,
+    total_roots: usize,
+    has_queryable_root: bool,
+    health: Option<String>,
+    codex_trust: Option<String>,
 ) -> String {
     let mut lines = clauses;
     // Installation health, stated once. A bundle whose hooks still use
@@ -2855,6 +3340,15 @@ fn compose_session_start(
         if !note.is_empty() {
             lines.push(format!(
                 "DevMap install: {} — {HEALTH_REMEDY}",
+                truncate(note, HEALTH_NOTE_CAP)
+            ));
+        }
+    }
+    if let Some(note) = codex_trust {
+        let note = note.trim();
+        if !note.is_empty() {
+            lines.push(format!(
+                "DevMap Codex config: {}",
                 truncate(note, HEALTH_NOTE_CAP)
             ));
         }
@@ -3155,10 +3649,16 @@ fn acquire_or_mark_dirty(root: &Path, lock_dir: &Path) -> anyhow::Result<bool> {
     try_acquire_lock_dir(lock_dir)
 }
 
-/// `build`'s argument vector; `--seed-from` is present exactly when a main
-/// checkout was named.
+/// `build`'s argument vector; `--repo-map` keeps `repo_map.json` and
+/// `<db>.artifacts.json` current on detached hook builds, and `--seed-from`
+/// is present exactly when a main checkout was named.
 fn build_args(root: &Path, seed_from: Option<&Path>) -> Vec<std::ffi::OsString> {
-    let mut args = vec!["--root".into(), root.as_os_str().to_owned(), "build".into()];
+    let mut args = vec![
+        "--root".into(),
+        root.as_os_str().to_owned(),
+        "build".into(),
+        "--repo-map".into(),
+    ];
     if let Some(main) = seed_from {
         args.push("--seed-from".into());
         args.push(main.as_os_str().to_owned());
@@ -5207,7 +5707,7 @@ mod tests {
             outcome.stderr_line
         );
         let expected = format!(
-            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
             lane.lane.display(),
             lane.main.display()
         );
@@ -5419,7 +5919,7 @@ mod tests {
                 lane.main_lock().is_dir(),
                 "{case}: no rebuild was started: {text:?}"
             );
-            let expected = format!("--root\n{}\nbuild\n", lane.main.display());
+            let expected = format!("--root\n{}\nbuild\n--repo-map\n", lane.main.display());
             assert!(
                 eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
                 "{case}: the rebuild was not an incremental build of the root: {:?}",
@@ -5555,7 +6055,7 @@ mod tests {
     #[cfg(unix)]
     fn expected_seed_args(root: &Path, main: &Path) -> String {
         format!(
-            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
             root.display(),
             main.display()
         )
@@ -5821,7 +6321,7 @@ mod tests {
         assert_eq!(outcome.exit_code, 0, "{:?}", outcome.stderr_line);
         assert!(lane.main_lock().is_dir(), "main was not rebuilt");
         assert!(!lane.lock().exists(), "the cwd worktree was seeded");
-        let expected = format!("--root\n{}\nbuild\n", lane.main.display());
+        let expected = format!("--root\n{}\nbuild\n--repo-map\n", lane.main.display());
         assert!(
             eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
             "{:?}",
@@ -6052,7 +6552,7 @@ mod tests {
                 lane.main_lock().is_dir(),
                 "{command}: no build was scheduled"
             );
-            let expected = format!("--root\n{}\nbuild\n", lane.main.display());
+            let expected = format!("--root\n{}\nbuild\n--repo-map\n", lane.main.display());
             assert!(
                 eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
                 "{command}: wrong build: {:?}",
@@ -7545,6 +8045,72 @@ mod tests {
         assert!(summary.starts_with("ready"), "{summary}");
         assert!(summary.contains("10824 symbols/35518 edges"), "{summary}");
         assert!(summary.contains("gen 2248"), "{summary}");
+    }
+
+    #[test]
+    fn status_summary_surfaces_artifact_lag_when_artifacts_are_not_current() {
+        let lagging = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": true,
+            "rebuild_required": false,
+            "node_count": 42,
+            "edge_count": 84,
+            "generation_id": 7,
+            "artifacts": {
+                "current": false,
+                "written_from_generation": 4,
+                "store_generation": 7,
+                "lag_generations": 3,
+                "reason": "artifacts lag behind store",
+                "outputs": {"repo_map": true},
+                "output_generations": {"repo_map": 4}
+            }
+        })
+        .to_string();
+        let summary = summarize_status(&lagging);
+        assert!(summary.contains("artifacts 3 gen behind"), "{summary}");
+
+        let missing = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": true,
+            "rebuild_required": false,
+            "node_count": 42,
+            "edge_count": 84,
+            "generation_id": 7,
+            "artifacts": {
+                "current": false,
+                "written_from_generation": null,
+                "store_generation": 7,
+                "lag_generations": null,
+                "reason": "no artifact stamp",
+                "outputs": {},
+                "output_generations": {}
+            }
+        })
+        .to_string();
+        let summary = summarize_status(&missing);
+        assert!(summary.contains("artifacts not written"), "{summary}");
+
+        let current = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": true,
+            "rebuild_required": false,
+            "node_count": 42,
+            "edge_count": 84,
+            "generation_id": 7,
+            "artifacts": {
+                "current": true,
+                "written_from_generation": 7,
+                "store_generation": 7,
+                "lag_generations": 0,
+                "reason": null,
+                "outputs": {"repo_map": true},
+                "output_generations": {"repo_map": 7}
+            }
+        })
+        .to_string();
+        let summary = summarize_status(&current);
+        assert!(!summary.contains("artifacts"), "{summary}");
     }
 
     #[test]
@@ -9640,7 +10206,7 @@ mod tests {
             "the linked worktree's earlier window should still be open"
         );
         let expected = format!(
-            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
             lane.lane.display(),
             lane.main.display()
         );
@@ -9701,10 +10267,13 @@ mod tests {
     #[test]
     fn skeleton_context_replaces_directive_and_names_a_list_cut() {
         let report = devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "pkg/mod.py".into(),
             presence: devmap_query::SkeletonPresence::Indexed,
             items: (0..80)
                 .map(|i| devmap_query::SkeletonSymbol {
+                    file_path: "pkg/mod.py".into(),
                     qualified_name: format!("pkg/mod.py::f{i}"),
                     kind: "Function".into(),
                     start_line: i + 1,
@@ -9718,10 +10287,13 @@ mod tests {
                 })
                 .collect(),
             shown: 80,
+            hidden: 0,
             total: 80,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            recovery: None,
         };
         let text = format_skeleton_for_hook(&report);
         assert!(text.contains("list cut:"), "{text}");
@@ -9740,10 +10312,13 @@ mod tests {
     #[test]
     fn skeleton_formats_newlines_quotes_and_missing_signatures() {
         let report = devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "a.py".into(),
             presence: devmap_query::SkeletonPresence::Indexed,
             items: vec![
                 devmap_query::SkeletonSymbol {
+                    file_path: "a.py".into(),
                     qualified_name: "a.py::weird".into(),
                     kind: "Function".into(),
                     start_line: 1,
@@ -9756,6 +10331,7 @@ mod tests {
                     withheld: None,
                 },
                 devmap_query::SkeletonSymbol {
+                    file_path: "a.py".into(),
                     qualified_name: "a.py::bare".into(),
                     kind: "Function".into(),
                     start_line: 5,
@@ -9769,10 +10345,13 @@ mod tests {
                 },
             ],
             shown: 2,
+            hidden: 0,
             total: 2,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            recovery: None,
         };
         let text = format_skeleton_for_hook(&report);
         let rows: Vec<_> = text.lines().filter(|l| l.starts_with("  L")).collect();
@@ -9788,24 +10367,34 @@ mod tests {
     #[test]
     fn empty_and_missing_skeleton_envelopes_differ() {
         let missing = format_skeleton_for_hook(&devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "gone.py".into(),
             presence: devmap_query::SkeletonPresence::NotInIndex,
             items: vec![],
             shown: 0,
+            hidden: 0,
             total: 0,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            recovery: None,
         });
         let empty = format_skeleton_for_hook(&devmap_query::SkeletonReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
             file: "empty.py".into(),
             presence: devmap_query::SkeletonPresence::Empty,
             items: vec![],
             shown: 0,
+            hidden: 0,
             total: 0,
             truncated: false,
+            walk_incomplete: None,
             source_freshness: devmap_query::SourceFreshness::unverified("test"),
             resolution: devmap_query::ResolutionAvailability::Available,
+            recovery: None,
         });
         assert!(missing.contains("not in the DevMap index"), "{missing}");
         assert!(empty.contains("no definitions"), "{empty}");
@@ -9985,6 +10574,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// PostToolUse blast on a stacked lane constructs `StoreGraph::from_stacked`
+    /// so callers added in `delta.sqlite` appear in the blast output rather than
+    /// being dropped by unwrapping `base_store()`.
+    #[test]
+    fn stacked_hook_blast_sees_synced_delta_callers() {
+        let (base, _main, lane) = stacked_lane_fixture("stacked-blast-delta-caller");
+        std::fs::write(
+            lane.join("caller.rs"),
+            "use crate::lib::base_only;\npub fn lane_delta_caller() -> i32 { base_only() }\n",
+        )
+        .unwrap();
+        {
+            let mut stacked = devmap_query::StackedStore::open(&lane).expect("open lane");
+            stacked.sync_worktree().expect("sync delta");
+        }
+        let payload = json!({
+            "file_path": lane.join("lib.rs").to_str().unwrap(),
+            "old_string": "pub fn base_only() -> i32 { 1 }",
+            "new_string": "pub fn base_only() -> i32 { 2 }"
+        });
+        let note = compose_write_blast(&lane, &payload, Duration::from_secs(10))
+            .expect("stacked hook blast must produce output");
+        assert!(
+            note.contains("lane_delta_caller"),
+            "hook blast on stacked lane must include synced delta caller: {note}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The hook surfaces why a stacked lane cannot be read, with the recovery
     /// command, instead of the bare "could not be opened": here a lease left by
     /// an earlier format (v1).
@@ -10006,6 +10624,33 @@ mod tests {
         assert!(
             !note.contains("could not be opened; list is empty"),
             "{note}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_tool_use_blast_on_stacked_lane_includes_delta_callers() {
+        let (base, _main, lane) = stacked_lane_fixture("stacked-blast-delta");
+        // Add a new caller in the stacked worktree and sync delta.sqlite.
+        std::fs::write(
+            lane.join("delta_caller.rs"),
+            "use crate::lib::base_only;\npub fn stacked_hook_caller() {\n    base_only();\n}\n",
+        )
+        .unwrap();
+        {
+            let mut stacked = devmap_query::StackedStore::open(&lane).expect("open lane");
+            stacked.sync_worktree().expect("sync delta");
+        }
+        let payload = json!({
+            "file_path": lane.join("lib.rs").to_str().unwrap(),
+            "old_string": "pub fn base_only()",
+            "new_string": "pub fn base_only() /* edited */"
+        });
+        let note = compose_write_blast(&lane, &payload, Duration::from_secs(10))
+            .expect("stacked lane blast must produce a note");
+        assert!(
+            note.contains("stacked_hook_caller"),
+            "PostToolUse blast hook must use StoreGraph::from_stacked and include delta callers: {note}"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -10528,6 +11173,73 @@ mod tests {
             prompt(&root, "  ").stdout.is_none(),
             "no id, no attribution, no nudge"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unattributed_cli_query_after_session_start_suppresses_prompt_nudge() {
+        let root = scratch("prompt-unattr-cli");
+        store_bearing(&root);
+        let db = store_db(&root);
+        // Attribution is active on this store (from another session).
+        session_log::append_query(&db, Some("other"), "devmap_search", None, None, None, 1);
+
+        // Record a session start marker for `cli-sess`, backdated slightly so
+        // the unattributed query's mtime is strictly after session start.
+        let stem = session_log::session_file_stem("cli-sess");
+        let start_marker = marker_dir(&root).join(format!("{MARKER_PREFIX}start.{stem}"));
+        fs::create_dir_all(start_marker.parent().unwrap()).unwrap();
+        fs::write(&start_marker, b"").unwrap();
+        let earlier = SystemTime::now() - Duration::from_secs(30);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&start_marker)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+
+        // A stale unattributed marker from before session start must NOT suppress.
+        session_log::append_query_from(
+            Some(session_log::ORIGIN_CLI),
+            &db,
+            None,
+            "devmap_search",
+            None,
+            None,
+            None,
+            1,
+        );
+        let stale = earlier - Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(session_log::unattributed_marker_path(&db))
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        assert!(
+            prompt(&root, "cli-sess").stdout.is_some(),
+            "stale unattributed query before session start must still nudge"
+        );
+
+        // Now the CLI-first session runs a DevMap query without CLAUDE_CODE_SESSION_ID.
+        session_log::append_query_from(
+            Some(session_log::ORIGIN_CLI),
+            &db,
+            None,
+            "devmap_explore",
+            None,
+            None,
+            None,
+            1,
+        );
+        for _ in 0..3 {
+            let outcome = prompt(&root, "cli-sess");
+            assert!(
+                outcome.stdout.is_none(),
+                "unattributed query after session start must suppress nudge: {:?}",
+                outcome.stdout
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -11655,6 +12367,7 @@ mod lock_tests {
                 "--root".to_string(),
                 fx.lane.display().to_string(),
                 "build".to_string(),
+                "--repo-map".to_string(),
                 "--seed-from".to_string(),
                 fx.main.display().to_string(),
             ]
@@ -11673,10 +12386,11 @@ mod lock_tests {
             vec![
                 "--root".to_string(),
                 fx.lane.display().to_string(),
-                "build".to_string()
+                "build".to_string(),
+                "--repo-map".to_string(),
             ]
         );
-        assert_eq!(build_args(&fx.lane, None).len(), 3);
+        assert_eq!(build_args(&fx.lane, None).len(), 4);
     }
 
     /// Not opted in (the main checkout has no store): nothing is started.
@@ -12363,5 +13077,258 @@ mod attack_hook_trust {
             !notice.contains('\u{202e}'),
             "raw bidi override in hook context: {notice:?}"
         );
+    }
+
+    #[test]
+    fn compose_session_start_with_codex_omits_claude_remedy_for_codex_trust() {
+        let out = compose_session_start_with_codex(
+            vec!["repo: ready".into()],
+            false,
+            false,
+            1,
+            1,
+            true,
+            None,
+            Some("Codex hooks.trust names missing /tmp/hooks.json: stale trust record".into()),
+        );
+        assert!(
+            out.contains("Codex hooks.trust"),
+            "codex trust warning must be emitted: {out}"
+        );
+        assert!(
+            !out.contains("devmap claude plugin"),
+            "codex trust warning must not append Claude plugin remedy: {out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_start_omits_directive_when_all_roots_are_not_query_ready() {
+        let base = scratch("ss-unqueryable");
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".devcouncil/codeintel")).unwrap();
+        fs::write(repo.join(".devcouncil/codeintel/devmap.sqlite"), b"x").unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let fake = outside.join("devmap");
+        // `probe` runs `<exe> --root <root> --json status --auto-rebuild`, so
+        // the subcommand is `$4`.
+        fs::write(
+            &fake,
+            "#!/bin/sh\nif [ \"$4\" = \"status\" ]; then\n  printf '{\"query_ready\":false,\"degraded_reason\":\"no generation\"}\\n'\nfi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let selection = RootSelection::whole(vec![repo.clone()]);
+        let result = session_start_within(&fake, &selection, SESSION_START_BUDGET)
+            .expect("session_start_within succeeds");
+        let _ = fs::remove_dir_all(&base);
+        let text = result.to_string();
+        assert!(text.contains("NOT QUERYABLE"), "{text}");
+        assert!(
+            !text.contains("Ask DevMap before reading files"),
+            "unqueryable roots must omit DEVMAP_DIRECTIVE: {text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_start_logs_background_seeding_from_cwd_and_workspace_roots() {
+        let base = scratch("ss-auto-seed-stderr");
+        let main = base.join("main");
+        let wt = base.join("wt");
+        fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
+        fs::create_dir_all(main.join(".devcouncil/codeintel")).unwrap();
+        fs::write(main.join(".devcouncil/codeintel/devmap.sqlite"), b"x").unwrap();
+        // Git writes `commondir` into every linked worktree's admin dir, and
+        // `main_checkout_of` requires it to find the main checkout.
+        fs::write(main.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", main.join(".git/worktrees/wt").display()),
+        )
+        .unwrap();
+        fs::write(
+            main.join(".git/worktrees/wt/gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let fake = outside.join("devmap");
+        fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Case 1: unindexed worktree via `cwd`
+        let cwd_payload = json!({ "cwd": wt.display().to_string() }).to_string();
+        let outcome_cwd = run_hook(HookEvent::SessionStart, cwd_payload.as_bytes(), &fake, None);
+        assert_eq!(outcome_cwd.exit_code, 0);
+        let stderr_cwd = outcome_cwd.stderr_line.as_deref().unwrap_or("");
+        assert!(
+            stderr_cwd.contains("background seeded build") && !stderr_cwd.contains("no-op"),
+            "cwd auto-seed must not log no-op: {stderr_cwd:?}"
+        );
+        assert!(
+            outcome_cwd
+                .stdout
+                .as_ref()
+                .is_some_and(|v| v.to_string().contains("--seed-from")),
+            "cwd auto-seed must report seeded build in stdout: {:?}",
+            outcome_cwd.stdout
+        );
+
+        // Case 2: unindexed worktree via `workspace_roots` (without `cwd`)
+        let ws_payload = json!({ "workspace_roots": [wt.display().to_string()] }).to_string();
+        let outcome_ws = run_hook(HookEvent::SessionStart, ws_payload.as_bytes(), &fake, None);
+        assert_eq!(outcome_ws.exit_code, 0);
+        let stderr_ws = outcome_ws.stderr_line.as_deref().unwrap_or("");
+        assert!(
+            stderr_ws.contains("background seeded build") && !stderr_ws.contains("no-op"),
+            "workspace_roots auto-seed must not log no-op: {stderr_ws:?}"
+        );
+        assert!(
+            outcome_ws
+                .stdout
+                .as_ref()
+                .is_some_and(|v| v.to_string().contains("--seed-from")),
+            "workspace_roots auto-seed must report seeded build in stdout: {:?}",
+            outcome_ws.stdout
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_tool_diagnostics_skips_when_budget_is_zero() {
+        let base = scratch("diag-zero");
+        let file = base.join("orphan.py");
+        fs::write(&file, "def never_called():\n    return 1\n").unwrap();
+        let payload = json!({"file_path": file.to_str().unwrap()});
+        let out = compose_write_diagnostics(&base, &payload, Duration::ZERO);
+        let _ = fs::remove_dir_all(&base);
+        assert!(out.is_none(), "zero budget must skip diagnostics cleanly");
+    }
+
+    #[test]
+    fn post_tool_diagnostics_emits_bounded_passive_warning_for_indexed_repo() {
+        let base = scratch("diag-passive");
+        let file = base.join("orphan.py");
+        let original = "def never_called_helper():\n    return 42\n";
+        fs::write(&file, original).unwrap();
+
+        let db = devmap_extract::paths::store_path(&base);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db).unwrap();
+        store.bind_repo_root(&base.canonicalize().unwrap()).unwrap();
+        let exts = vec![devmap_extract::extract_file("orphan.py", original)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                "1111111111111111111111111111111111111111",
+            )
+            .unwrap();
+        drop(store);
+
+        let payload = json!({"file_path": file.to_str().unwrap()});
+        let out = compose_write_diagnostics(&base, &payload, Duration::from_secs(2));
+        // File must never be modified or deleted by passive diagnostics.
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        let _ = fs::remove_dir_all(&base);
+
+        let text = out.expect("expected passive diagnostics warning for unwired/dead orphan.py");
+        assert!(
+            text.len() <= 1232,
+            "diagnostics note exceeded cap: {} bytes",
+            text.len()
+        );
+        assert!(
+            text.contains("DevMap passive structural diagnostics"),
+            "expected diagnostics label in {text:?}"
+        );
+        assert!(
+            text.contains("unwired file: orphan.py")
+                && text.contains("dead symbol: orphan.py::never_called_helper"),
+            "expected unwired file and dead symbol warnings in {text:?}"
+        );
+    }
+
+    #[test]
+    fn post_tool_use_local_structural_warnings_report_dead_and_unwired_within_budget() {
+        let base = scratch("local-structural");
+        let db_path = base.join("devmap.sqlite");
+        let store = devmap_store::Store::open(&db_path).expect("open store");
+
+        let exts = vec![devmap_extract::extract_file(
+            "pkg/orphan.py",
+            "def _unused_helper():\n    return 1\n",
+        )];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).expect("resolve");
+        let mut analysis = devmap_analyze::analyze(&exts, &res);
+        if !analysis
+            .dead_symbols
+            .iter()
+            .any(|d| d.symbol_name == "_unused_helper" && !d.is_exempt)
+        {
+            analysis
+                .dead_symbols
+                .push(devmap_analyze::DeadSymbolReport {
+                    symbol_name: "_unused_helper".into(),
+                    file_path: "pkg/orphan.py".into(),
+                    confidence: 0.9,
+                    is_exempt: false,
+                    exemption_reason: None,
+                    evidence: None,
+                });
+        }
+        store
+            .save_generation(&exts, &res, &analysis)
+            .expect("save generation");
+
+        let locations = vec![("pkg/orphan.py".to_string(), 1, 3)];
+        let note = compose_local_structural_warnings(
+            &store,
+            &locations,
+            Instant::now(),
+            POST_TOOL_BLAST_BUDGET,
+            4,
+        )
+        .expect("expected local structural warning");
+        assert!(
+            note.contains("_unused_helper"),
+            "missing dead symbol warning: {note}"
+        );
+        assert!(
+            note.contains("potentially unwired"),
+            "missing unwired file warning: {note}"
+        );
+
+        // Expired budget must return None immediately without blocking.
+        let expired = compose_local_structural_warnings(
+            &store,
+            &locations,
+            Instant::now(),
+            Duration::ZERO,
+            4,
+        );
+        assert!(expired.is_none(), "zero budget must skip local warnings");
+
+        // Test files and entry points are not flagged as unwired.
+        assert!(is_likely_hook_unwired_exempt("pkg/foo_test.go"));
+        assert!(is_likely_hook_unwired_exempt("src/main.rs"));
+        assert!(!is_likely_hook_unwired_exempt("pkg/orphan.py"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

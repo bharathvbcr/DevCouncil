@@ -38,11 +38,17 @@ const MICRO_LANGS: &[MicroLang] = &[
     MicroLang::Python,
 ];
 
-const PSD1_PATH: &str = "scripts/manifest.psd1";
-const PSD1_BODY: &str = "@{ ModuleVersion = '1.0' }\n";
-const PROTO_PATH: &str = "proto/mod.proto";
-const PROTO_WITH_MSG: &str = "message User {\n  string id = 1;\n}\n";
-const PROTO_EMPTY: &str = "// empty proto\n";
+// The "psd1" and "proto" gap files are `.vb` now: #192 linked
+// tree-sitter-powershell and tree-sitter-proto, so a `.psd1` and a `.proto`
+// parse and are no longer coverage gaps. `.vb` is the grammarless fallback
+// extension #192 moved its own fixtures to: a body the line-pattern scanner
+// recovers nothing from is `parse_failed`, and one declaring a class is
+// `pattern_recovered` — the same two gap kinds the old fixtures produced.
+const PSD1_PATH: &str = "scripts/manifest.vb";
+const PSD1_BODY: &str = "' nothing but a comment\n";
+const PROTO_PATH: &str = "proto/mod.vb";
+const PROTO_WITH_MSG: &str = "Class User\nEnd Class\n";
+const PROTO_EMPTY: &str = "' empty module\n";
 
 fn micro_lang_for_path(path: &str) -> Option<MicroLang> {
     if path.ends_with(".rs") {
@@ -325,7 +331,7 @@ impl FuzzState {
             match resolver.resolve_all_with_limits_reusing(
                 &all_extractions,
                 ResolutionLimits::default(),
-                &self.reuse_cache,
+                self.reuse_cache.clone(),
             ) {
                 Ok(reused) => {
                     for (path, entry) in reused.produced {
@@ -346,7 +352,7 @@ impl FuzzState {
             match resolver.resolve_all_with_limits_reusing(
                 &all_extractions,
                 ResolutionLimits::default(),
-                &BTreeMap::new(),
+                BTreeMap::new(),
             ) {
                 Ok(fresh) => {
                     self.reuse_cache = fresh.produced;

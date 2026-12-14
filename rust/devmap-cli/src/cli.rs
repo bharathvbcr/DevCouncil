@@ -137,6 +137,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub(crate) json: bool,
 
+    /// Maximum byte size of a `--json` response on stdout. Arrays are trimmed
+    /// with `result_truncation` metadata when a payload exceeds this ceiling.
+    #[arg(long, global = true, default_value_t = devmap_wire_budget::DEFAULT_CLI_JSON_BYTES)]
+    pub(crate) max_json_bytes: usize,
+
     /// Command progress policy. Auto animates work on interactive stderr;
     /// always also emits plain progress in logs. JSON stdout stays clean.
     #[arg(long, value_enum, global = true, default_value_t = ProgressMode::Auto)]
@@ -152,26 +157,84 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub(crate) no_freshness_walk: bool,
 
+    /// Bypass the resident `devmap serve` daemon socket and read the store
+    /// directly in this process (also disabled by `DEVMAP_NO_DAEMON=1` or `true`).
+    #[arg(long, global = true, default_value_t = false)]
+    pub(crate) no_daemon: bool,
+
     #[command(subcommand)]
     pub(crate) command: Commands,
 }
 
 pub(crate) const NO_CLI_FRESHNESS_ENV: &str = "DEVMAP_NO_CLI_FRESHNESS";
 pub(crate) const CLI_FRESHNESS_BUDGET_MS_ENV: &str = "DEVMAP_CLI_FRESHNESS_BUDGET_MS";
+pub(crate) const NO_DAEMON_ENV: &str = "DEVMAP_NO_DAEMON";
+pub(crate) const AUTOSPAWN_ENV: &str = "DEVMAP_AUTOSPAWN";
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+impl Cli {
+    /// Canonical command name for the shared `devmap-wire-budget` capability
+    /// registry, so `result_truncation.retry_guidance` cites real CLI flags.
+    pub(crate) fn command_budget_name(&self) -> &'static str {
+        match &self.command {
+            Commands::Status(_) => "status",
+            Commands::Routes(_) => "routes",
+            Commands::ApiImpact(_) => "api-impact",
+            Commands::Workspace(args) => match &args.action {
+                commands::workspace::WorkspaceAction::Links { .. } => "workspace links",
+                commands::workspace::WorkspaceAction::Search { .. } => "workspace search",
+                _ => "workspace",
+            },
+            Commands::Federate(_) => "federate impact",
+            Commands::Blast(_) => "blast",
+            Commands::Suspects(_) => "suspects",
+            Commands::Search(_) => "search",
+            Commands::Explore(_) => "explore",
+            Commands::Cypher(_) => "cypher",
+            Commands::Impact(_) => "impact",
+            Commands::Deps(_) => "dependencies",
+            Commands::Trace(_) => "trace",
+            Commands::Neighbors(_) => "neighbors",
+            Commands::Dead(_) => "dead",
+            Commands::Clones(_) => "clones",
+            Commands::Preview(_) => "preview",
+            Commands::Access(_) => "access",
+            Commands::Writers(_) => "writers",
+            Commands::Literals(_) => "literals",
+            Commands::DocDrift(_) => "doc-drift",
+            Commands::Affected(_) => "affected-tests",
+            Commands::Ask(_) => "ask",
+            Commands::Skeleton(_) => "skeleton",
+            _ => "devmap",
+        }
+    }
+}
 
 impl Cli {
     /// Whether the bounded CLI lazy freshness walk was opted out via
     /// `--no-freshness-walk` or `DEVMAP_NO_CLI_FRESHNESS`.
     pub(crate) fn freshness_walk_disabled(&self) -> bool {
-        if self.no_freshness_walk {
-            return true;
-        }
-        std::env::var(NO_CLI_FRESHNESS_ENV).ok().is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+        self.no_freshness_walk || env_flag_enabled(NO_CLI_FRESHNESS_ENV)
+    }
+
+    /// Whether routing read commands through a resident `devmap serve` daemon
+    /// was opted out via `--no-daemon` or `DEVMAP_NO_DAEMON`.
+    pub(crate) fn daemon_disabled(&self) -> bool {
+        self.no_daemon || env_flag_enabled(NO_DAEMON_ENV)
+    }
+
+    /// Whether optional background auto-start of `devmap serve` on a CLI
+    /// socket miss was enabled via `DEVMAP_AUTOSPAWN=1|true|yes|on`.
+    pub(crate) fn daemon_autospawn_enabled(&self) -> bool {
+        !self.daemon_disabled() && env_flag_enabled(AUTOSPAWN_ENV)
     }
 
     pub(crate) fn cli_freshness_walk_budget(&self) -> std::time::Duration {
@@ -204,6 +267,7 @@ impl Cli {
             | Commands::Routes(commands::routes::Args { path, .. })
             | Commands::ShapeCheck(commands::shape_check::Args { path, .. })
             | Commands::ApiImpact(commands::api_impact::Args { path, .. })
+            | Commands::BreakingCheck(commands::breaking_check::Args { path, .. })
             | Commands::Paths(commands::paths::Args { path }) => path.clone(),
             // The positional is optional here so `run` can tell a spelled path
             // from the default and refuse one that names another repository
@@ -444,6 +508,7 @@ pub(crate) enum Commands {
     Cache(commands::cache::Args),
     /// Seed or stack a linked worktree's index from a registered checkout
     Seed(commands::seed::Args),
+    /// Find symbols by name (FTS5 prefix or `--semantic` TF-IDF).
     Search(commands::search::Args),
     /// Plain-language find over names, docstrings, and the call graph.
     ///
@@ -451,7 +516,13 @@ pub(crate) enum Commands {
     /// re-ranks with personalized PageRank over stored call edges. Distinct
     /// from `--semantic` search, which ranks names only.
     Ask(commands::ask::Args),
+    /// Alias for `ask --evidence` matching MCP `devmap_ask_evidence`.
+    #[command(name = "ask-evidence")]
+    AskEvidence(commands::ask::Args),
+    /// Outbound dependencies of a file or symbol.
+    #[command(alias = "dependencies")]
     Deps(commands::deps::Args),
+    /// Inbound callers and blast radius of a file or symbol.
     Impact(commands::impact::Args),
     /// Callers and callees for several targets in one invocation.
     ///
@@ -461,6 +532,7 @@ pub(crate) enum Commands {
     /// clock. More than `MAX_NEIGHBOR_TARGETS` targets is refused rather than
     /// trimmed, so a short answer is never mistaken for a complete one.
     Neighbors(commands::neighbors::Args),
+    /// Call graph reachable from a symbol, or a path between two symbols.
     Trace(commands::trace::Args),
     /// Dead-symbol candidates with per-row confidence — not one flat delete list.
     ///
@@ -470,6 +542,7 @@ pub(crate) enum Commands {
     /// explained gaps in the unresolved ledger, not dead findings — they do
     /// not appear here. Read `walk_incomplete` before treating an empty or
     /// short list as complete coverage.
+    #[command(alias = "dead-symbols")]
     Dead(commands::dead::Args),
     /// Definitions in one file as signature plus span — never the body.
     ///
@@ -516,6 +589,11 @@ pub(crate) enum Commands {
     /// break. This command needs a committed post-image so the basis is a real
     /// blob rather than a worktree read that nothing can be compared against.
     Blast(commands::blast::Args),
+    /// Range-level breaking-change check over `<since>..HEAD` in one store session.
+    DiffCheck(commands::diff_check::Args),
+    /// Budgeted pull-request context slice: diff hunks, touched symbol bodies,
+    /// and distance-ranked callers and callees packed within a token cap.
+    SlicePr(commands::slice_pr::Args),
     /// Definitions matching a query, with source, callers, callees and a
     /// layered blast radius — the whole neighbourhood in one invocation.
     ///
@@ -545,10 +623,15 @@ pub(crate) enum Commands {
     /// directory prefixes. An empty list is clean only when `walk_incomplete`
     /// is absent. Exit status is 0 even with findings.
     DocDrift(commands::doc_drift::Args),
+    /// Detect subsystem-level dependency cycles, enforce declarative boundary
+    /// rules (`.devcouncil/boundaries.toml`), and diff structural coupling
+    /// across retained generations.
+    ArchCheck(commands::arch_check::Args),
     /// Test files reachable through the inbound blast radius of some targets.
     ///
     /// Ranked nearest-first: a budget-trimmed list keeps the tests closest to
     /// the change. Targets that match nothing are named rather than dropped.
+    #[command(alias = "affected-tests")]
     Affected(commands::affected::Args),
     /// Ask what an unsaved edit would do to the graph, without writing it.
     ///
@@ -557,6 +640,10 @@ pub(crate) enum Commands {
     /// added, removed and re-declared, plus the calls from other files that a
     /// removal or re-declaration would break.
     Preview(commands::preview::Args),
+    /// Read and write access provenance for a symbol, field, or file.
+    Access(commands::access::Args),
+    /// Writer set for a symbol, field, global, or file.
+    Writers(commands::writers::Args),
     /// Manage the workspace registry and query across every repository in it.
     ///
     /// `devmap serve` indexes one root, which is the right unit for a build and
@@ -577,6 +664,21 @@ pub(crate) enum Commands {
     /// `structural` groups are the same shape under renaming, and are limited
     /// to callables.
     Clones(commands::clones::Args),
+    /// Query architectural layers, subsystem boundaries, entry points, and
+    /// cross-subsystem edges from normalized store tables (merged with live
+    /// worktree delta overlays).
+    Architecture(commands::architecture::Args),
+
+    /// Oversized symbols and god files measured from persisted symbol spans and `body_nodes`.
+    Bloat(commands::bloat::Args),
+
+    /// Structural graph intelligence: god nodes, circular imports, and churn hotspots.
+    Intel(commands::intel::Args),
+    /// Unified, diff-scoped structural diagnostics over a single index
+    /// generation: dead symbols (with clusters and exclusions), unwired
+    /// candidates, clones, and graph intelligence (`god_nodes`, `hotspots`,
+    /// `circular_imports`).
+    Diagnostics(commands::diagnostics::Args),
     /// Write the consumer artifacts: `repo_map.json` and its symbol-level
     /// companion `code_graph.json`.
     ///
@@ -618,7 +720,7 @@ pub(crate) enum Commands {
     /// into this build, the resolved store path, and every `devmap` found on
     /// `PATH` plus common host configs (with version), so binary skew is visible
     /// before a hook or MCP entry points at the wrong one.
-    Doctor,
+    Doctor(commands::doctor::Args),
     /// Write a session insights report from the MCP query log.
     ///
     /// SessionEnd hooks share a short budget, so this only reads the live log
@@ -658,7 +760,9 @@ pub(crate) enum Commands {
     /// prunes and the vacuum, and a CLI build's row also counts the time it
     /// waited for the lock. Compare `build_ms` only within one era.
     History(commands::history::Args),
+    /// Repair store schema, full-text index, pending queue, or page size.
     Repair(commands::repair::Args),
+    /// Semantic snapshots of symbols in the latest generation.
     Snapshots(commands::snapshots::Args),
     /// Serve queries over IPC, watching the tree for changes.
     ///
@@ -732,6 +836,10 @@ pub(crate) enum Commands {
     /// What changing one route reaches: callers, shape, and a risk band.
     #[command(name = "api-impact")]
     ApiImpact(commands::api_impact::Args),
+
+    /// Evaluate breaking changes (symbol deltas, transitive callers, route contracts) over a git range.
+    #[command(name = "breaking-check")]
+    BreakingCheck(commands::breaking_check::Args),
 
     /// Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes.
     #[command(name = "lean-tcb")]
@@ -861,6 +969,12 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             )),
         }
     };
+    let check_access_modes = |values: &[String]| -> Result<(), String> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        devmap_query::parse_access_modes(values).map(|_| ())
+    };
 
     match command {
         Commands::Search(commands::search::Args { budget, .. })
@@ -872,11 +986,23 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             budget,
             min_confidence,
             ..
+        })
+        | Commands::AskEvidence(commands::ask::Args {
+            budget,
+            min_confidence,
+            ..
         }) => {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
-        Commands::Dead(commands::dead::Args { budget }) => check_budget(*budget),
+        Commands::Dead(commands::dead::Args {
+            budget,
+            min_confidence,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            check_confidence(*min_confidence)
+        }
         Commands::Skeleton(commands::skeleton::Args { budget, .. }) => check_budget(*budget),
         Commands::Suspects(commands::suspects::Args { since, depth, .. }) => {
             // A blank revision would make the window `..HEAD`, which git reads
@@ -890,6 +1016,25 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
                 );
             }
             check_depth(*depth as usize)
+        }
+        Commands::DiffCheck(commands::diff_check::Args {
+            since,
+            head: _,
+            min_confidence,
+            max_files: _,
+            max_file_bytes: _,
+        }) => {
+            if since.trim().is_empty() {
+                return Err(
+                    "--since must name a revision: an empty one asks about the whole \
+                     history rather than a change"
+                        .to_string(),
+                );
+            }
+            if !min_confidence.is_finite() || *min_confidence < 0.0 || *min_confidence > 1.0 {
+                return Err("--min-confidence must be a finite number in [0.0, 1.0]".to_string());
+            }
+            Ok(())
         }
         Commands::Blast(commands::blast::Args {
             since,
@@ -931,34 +1076,70 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             check_depth(*depth as usize)
         }
+        Commands::SlicePr(commands::slice_pr::Args {
+            since,
+            budget,
+            depth,
+            max_hunks,
+        }) => {
+            if since.trim().is_empty() {
+                return Err(
+                    "--since must name a revision: an empty one asks about the whole \
+                     history rather than a pull request diff"
+                        .to_string(),
+                );
+            }
+            check_budget(*budget)?;
+            check_depth(*depth as usize)?;
+            if *max_hunks == 0 || *max_hunks > dc_regress::MAX_SLICE_HUNKS {
+                return Err(format!(
+                    "--max-hunks must be between 1 and {}, got {max_hunks}",
+                    dc_regress::MAX_SLICE_HUNKS
+                ));
+            }
+            Ok(())
+        }
         Commands::Deps(commands::deps::Args {
             budget,
             min_confidence,
             min_rung,
+            access_modes,
             ..
         }) => {
             check_budget(*budget)?;
             check_rung(min_rung)?;
+            check_access_modes(access_modes)?;
             check_confidence(*min_confidence)
         }
         Commands::Impact(commands::impact::Args {
             budget,
             depth,
             min_rung,
+            access_modes,
             layers,
             ..
         }) => {
             check_rung(min_rung)?;
+            check_access_modes(access_modes)?;
             check_budget(*budget)?;
             // Refused rather than half-applied. The band walk filters on
-            // confidence and knows nothing of rungs, so a request for both
-            // would return edges cut to the floor beside bands that were not —
-            // one answer whose two halves disagree about the question.
+            // confidence and knows nothing of rungs or access modes, so a
+            // request for both would return edges cut to the filter beside
+            // bands that were not — one answer whose two halves disagree about
+            // the question.
             if *layers && min_rung.is_some() {
                 return Err(
                     "--layers cannot be combined with --min-rung: the distance bands are \
                      walked without a rung floor, so the two halves of the answer would \
                      describe different graphs"
+                        .to_string(),
+                );
+            }
+            if *layers && !access_modes.is_empty() {
+                return Err(
+                    "--layers cannot be combined with --access-mode: the distance bands are \
+                     walked without an access-mode filter, so the two halves of the answer \
+                     would describe different graphs"
                         .to_string(),
                 );
             }
@@ -980,8 +1161,10 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             depth,
             min_confidence,
             min_rung,
+            access_modes,
         }) => {
             check_rung(min_rung)?;
+            check_access_modes(access_modes)?;
             // Refused, not trimmed, exactly as `validate_request` does over the
             // socket: answering the first sixteen of twenty hands back a short
             // list that reads like a complete one.
@@ -1028,7 +1211,57 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
+        Commands::Access(commands::access::Args {
+            depth,
+            budget,
+            limit,
+            ..
+        }) => {
+            if *limit == 0 {
+                return Err("--limit must be at least 1".to_string());
+            }
+            check_budget(*budget)?;
+            check_depth(*depth)
+        }
+        Commands::Writers(commands::writers::Args {
+            depth,
+            budget,
+            limit,
+            ..
+        }) => {
+            if *limit == 0 {
+                return Err("--limit must be at least 1".to_string());
+            }
+            check_budget(*budget)?;
+            check_depth(*depth)
+        }
         Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
+        Commands::Architecture(commands::architecture::Args { budget, depth, .. }) => {
+            check_budget(*budget)?;
+            if let Some(d) = depth {
+                if *d as usize > MAX_TRAVERSAL_DEPTH {
+                    return Err(format!("--depth must be at most {MAX_TRAVERSAL_DEPTH}"));
+                }
+            }
+            Ok(())
+        }
+        Commands::Bloat(commands::bloat::Args {
+            budget,
+            min_nodes,
+            min_bytes,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            if *min_nodes == Some(0) {
+                return Err("--min-nodes must be at least 1".to_string());
+            }
+            if *min_bytes == Some(0) {
+                return Err("--min-bytes must be at least 1".to_string());
+            }
+            Ok(())
+        }
+        Commands::Intel(commands::intel::Args { budget, .. }) => check_budget(*budget),
+        Commands::Diagnostics(commands::diagnostics::Args { budget, .. }) => check_budget(*budget),
         Commands::History(commands::history::Args { last }) => {
             if *last == 0 {
                 return Err("--last must be at least 1".to_string());
@@ -1046,7 +1279,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Cache(_)
         | Commands::Seed(_)
         | Commands::Status(_)
-        | Commands::Doctor
+        | Commands::Doctor(_)
         | Commands::SessionReport(_)
         // Its arguments are validated by `session::record_gap`, which refuses
         // before it writes. Checking them here as well would put the same rule
@@ -1071,6 +1304,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Routes(_)
         | Commands::ShapeCheck(_)
         | Commands::ApiImpact(_)
+        | Commands::BreakingCheck(_)
         | Commands::Claude(_)
         | Commands::Skills(_)
         | Commands::Agents(_)
@@ -1078,6 +1312,16 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Version(_)
         | Commands::Logs(_)
         | Commands::Hook(_) => Ok(()),
+        Commands::ArchCheck(commands::arch_check::Args { min_confidence, .. }) => {
+            if let Some(conf) = min_confidence {
+                if !conf.is_finite() || !(0.0..=1.0).contains(conf) {
+                    return Err(format!(
+                        "--min-confidence must be a finite number in 0.0..=1.0, got {conf}"
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1118,6 +1362,7 @@ impl Commands {
         Some(match self {
             Commands::Search(_) => "search",
             Commands::Ask(args) if args.evidence => "ask_evidence",
+            Commands::AskEvidence(_) => "ask_evidence",
             Commands::Ask(_) => "ask",
             Commands::Deps(_) => "deps",
             Commands::Impact(_) => "impact",
@@ -1127,12 +1372,21 @@ impl Commands {
             Commands::Skeleton(_) => "skeleton",
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
+            Commands::DiffCheck(_) => "diff_check",
+            Commands::SlicePr(_) => "slice_pr",
             Commands::Explore(_) => "explore",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc_drift",
+            Commands::ArchCheck(_) => "arch_check",
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
+            Commands::Access(_) => "access",
+            Commands::Writers(_) => "writers",
             Commands::Clones(_) => "clones",
+            Commands::Architecture(_) => "architecture",
+            Commands::Bloat(_) => "bloat",
+            Commands::Intel(_) => "intel",
+            Commands::Diagnostics(_) => "diagnostics",
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
@@ -1235,6 +1489,7 @@ mod tests {
                 "devmap_literals",
             ),
             (&["devmap", "doc-drift"], "doc_drift", "devmap_doc_drift"),
+            (&["devmap", "arch-check"], "arch_check", "devmap_arch_check"),
             (
                 &["devmap", "affected", "foo"],
                 "affected",
@@ -1253,6 +1508,13 @@ mod tests {
                 "devmap_preview",
             ),
             (&["devmap", "clones"], "clones", "devmap_clones"),
+            (&["devmap", "bloat"], "bloat", "devmap_bloat"),
+            (&["devmap", "intel"], "intel", "devmap_intel"),
+            (
+                &["devmap", "architecture"],
+                "architecture",
+                "devmap_architecture",
+            ),
             (
                 &["devmap", "cypher", "MATCH (a)-[r]->(b) RETURN a, b LIMIT 1"],
                 "cypher",
@@ -1264,6 +1526,8 @@ mod tests {
                 "api_impact",
                 "devmap_api_impact",
             ),
+            (&["devmap", "access", "foo"], "access", "devmap_access"),
+            (&["devmap", "writers", "foo"], "writers", "devmap_writers"),
         ];
 
         for (argv, expected_tag, expected_tool) in query_invocations {
@@ -1314,5 +1578,82 @@ mod tests {
             commands::tool_label_for_tag("cli_only_probe"),
             "devmap_cli_only_probe"
         );
+    }
+
+    #[test]
+    fn neighbors_defaults_match_devmap_query_params() {
+        let parsed = Cli::try_parse_from(["devmap", "neighbors", "foo"]).expect("parse neighbors");
+        match parsed.command {
+            Commands::Neighbors(args) => {
+                assert_eq!(args.depth, devmap_query::params::DEFAULT_WALK_DEPTH);
+                assert_eq!(args.budget, devmap_query::params::DEFAULT_TOKEN_BUDGET);
+            }
+            _ => panic!("expected Neighbors command"),
+        }
+    }
+
+    #[test]
+    fn mcp_aligned_aliases_and_short_names_both_parse() {
+        for (argv, expected_tag) in [
+            (&["devmap", "deps", "foo"][..], "deps"),
+            (&["devmap", "dependencies", "foo"][..], "deps"),
+            (&["devmap", "dead"][..], "dead"),
+            (&["devmap", "dead-symbols"][..], "dead"),
+            (&["devmap", "affected", "foo"][..], "affected"),
+            (&["devmap", "affected-tests", "foo"][..], "affected"),
+            (
+                &["devmap", "ask", "--evidence", "where is auth"][..],
+                "ask_evidence",
+            ),
+            (
+                &["devmap", "ask-evidence", "where is auth"][..],
+                "ask_evidence",
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert_eq!(
+                parsed.command.query_tag(),
+                Some(expected_tag),
+                "{argv:?} query_tag"
+            );
+        }
+    }
+
+    #[test]
+    fn access_mode_flag_parses_on_deps_impact_and_neighbors() {
+        let deps = Cli::try_parse_from(["devmap", "deps", "hub", "--access-mode", "read,write"])
+            .expect("parse deps --access-mode");
+        match deps.command {
+            Commands::Deps(args) => assert_eq!(args.access_modes, vec!["read", "write"]),
+            _ => panic!("expected Commands::Deps"),
+        }
+
+        let impact = Cli::try_parse_from([
+            "devmap",
+            "impact",
+            "hub",
+            "--access-mode",
+            "write",
+            "--access-mode",
+            "read_write",
+        ])
+        .expect("parse impact --access-mode");
+        match impact.command {
+            Commands::Impact(args) => {
+                assert_eq!(args.access_modes, vec!["write", "read_write"])
+            }
+            _ => panic!("expected Commands::Impact"),
+        }
+
+        let neighbors =
+            Cli::try_parse_from(["devmap", "neighbors", "hub", "--access-mode", "unrecorded"])
+                .expect("parse neighbors --access-mode");
+        match neighbors.command {
+            Commands::Neighbors(args) => {
+                assert_eq!(args.access_modes, vec!["unrecorded"])
+            }
+            _ => panic!("expected Commands::Neighbors"),
+        }
     }
 }

@@ -59,6 +59,11 @@ import (
 )
 
 const (
+	// serveProtocolPrefix and serveProtocolVersion identify the framed session
+	// protocol negotiated at the start of a `dcstore serve` session.
+	serveProtocolPrefix  = "dcstore-serve/v"
+	serveProtocolVersion = "dcstore-serve/v1"
+
 	// serveMaxChildren bounds how many persistent store processes one client
 	// keeps alive. It is a concurrency width, not a queue depth: callers past
 	// it wait for a child rather than starting another.
@@ -119,6 +124,11 @@ var errStoreFatal = errors.New("the store reported a failure")
 // path.
 var errServeUnsupported = errors.New("the store binary does not support serve")
 
+// errServeHandshakeUnsupported is an internal sentinel indicating that the
+// child understands `serve` but predates the `dcstore-serve/v1` session
+// handshake, so the client should retry without sending the handshake header.
+var errServeHandshakeUnsupported = errors.New("the store binary predates serve framing handshake")
+
 // servedChild is one persistent dcstore process.
 type servedChild struct {
 	// dbID is the identity (device and inode) of the database file as it was
@@ -129,10 +139,13 @@ type servedChild struct {
 	// clients each lease the same task, one on each file.
 	dbID os.FileInfo
 
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	stdout     *bufio.Reader
-	negotiated bool
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+
+	// handshaked records that this child completed the framing version
+	// handshake on its first exchange.
+	handshaked bool
 
 	mu     sync.Mutex
 	stderr proc.CappedBuffer
@@ -272,6 +285,26 @@ func (c *servedChild) close() {
 	})
 }
 
+// writeRequest frames one argument vector in the pre-handshake legacy
+// `dcstore serve` format for compatibility with binaries predating `serve-rpc`.
+func writeRequest(w io.Writer, args []string) error {
+	var frame strings.Builder
+	frame.WriteString(strconv.Itoa(len(args)))
+	frame.WriteByte('\n')
+	for _, arg := range args {
+		frame.WriteString(strconv.Itoa(len(arg)))
+		frame.WriteByte('\n')
+		frame.WriteString(arg)
+	}
+	_, err := io.WriteString(w, frame.String())
+	return err
+}
+
+// readHeader reads one bounded, newline-terminated header line.
+func readHeader(r *bufio.Reader) (string, error) {
+	return stdiorpc.ReadBoundedLine(r)
+}
+
 // exchange sends one request and reads one reply over the unified versioned
 // framed stdio RPC protocol (`dc-stdio-rpc/1`), negotiating the startup
 // handshake on the first call of a child session.
@@ -279,8 +312,31 @@ func (c *servedChild) close() {
 // It attempts the read even when the write failed, because the one write
 // failure that is not a fault is a binary predating serve-rpc: it refuses the
 // command from argv, prints its refusal as JSON, and exits without reading.
-func (c *servedChild) exchange(args []string) serveResult {
-	if !c.negotiated {
+func (c *servedChild) exchange(args []string, useHandshake bool) serveResult {
+	if !useHandshake {
+		writeErr := writeRequest(c.stdin, args)
+		first, err := c.stdout.Peek(1)
+		if err != nil {
+			if writeErr != nil {
+				return serveResult{transport: fmt.Errorf("store: writing request: %w", writeErr)}
+			}
+			return serveResult{transport: c.streamError("reading the reply", err)}
+		}
+		if first[0] == '{' {
+			return serveResult{transport: errServeUnsupported}
+		}
+		status, err := stdiorpc.ReadBoundedLine(c.stdout)
+		if err != nil {
+			return serveResult{transport: c.streamError("reading the reply status", err)}
+		}
+		if status != "ok" && status != "err" {
+			return serveResult{transport: fmt.Errorf(
+				"store: the served reply opened with %q, which is not a status", status)}
+		}
+		return c.readLegacyBody(status)
+	}
+
+	if !c.handshaked {
 		if res, handled := c.negotiate(); handled {
 			return res
 		}
@@ -359,10 +415,36 @@ func (c *servedChild) negotiate() (serveResult, bool) {
 		return serveResult{transport: c.streamError("reading handshake header", err)}, true
 	}
 
+	trimmedHeader := strings.TrimSpace(headerLine)
+	if strings.HasPrefix(trimmedHeader, serveProtocolPrefix) {
+		return serveResult{transport: fmt.Errorf(
+			"store: serve framing version mismatch: server advertised %q, client requires %q",
+			trimmedHeader, serveProtocolVersion)}, true
+	}
+
 	// Legacy unversioned serve frame compatibility (e.g. older dcstore or
 	// shell fakes emitting `ok\n<len>\n<body>` or `err\n<len>\n<body>`).
-	if headerLine == "ok" || headerLine == "err" {
-		return c.readLegacyBody(headerLine), true
+	if trimmedHeader == "ok" || trimmedHeader == "err" {
+		res := c.readLegacyBody(trimmedHeader)
+		if res.transport != nil || res.overflow {
+			return res, true
+		}
+		if trimmedHeader == "err" {
+			var errDoc struct {
+				Code  string `json:"code"`
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(res.body, &errDoc) == nil {
+				if errDoc.Code == "unsupported_protocol_version" {
+					return serveResult{transport: fmt.Errorf(
+						"store: serve framing version mismatch: %s", errDoc.Error)}, true
+				}
+				if strings.Contains(errDoc.Error, serveProtocolVersion) || strings.Contains(errDoc.Error, "DC-RPC/") {
+					return serveResult{transport: errServeHandshakeUnsupported}, true
+				}
+			}
+		}
+		return res, true
 	}
 
 	hdr, err := stdiorpc.ParseFrameHeader(headerLine)
@@ -397,7 +479,7 @@ func (c *servedChild) negotiate() (serveResult, bool) {
 	if err := json.Unmarshal(payload, &ready); err != nil || !ready.OK {
 		return serveResult{transport: fmt.Errorf("store: invalid READY handshake payload")}, true
 	}
-	c.negotiated = true
+	c.handshaked = true
 	return serveResult{}, false
 }
 
@@ -680,8 +762,9 @@ func (c *Client) runServed(ctx context.Context, command string, args []string) (
 		return serveResult{}, err
 	}
 
+	useHandshake := !c.noHandshake.Load()
 	done := make(chan serveResult, 1)
-	go func() { done <- child.exchange(args) }()
+	go func() { done <- child.exchange(args, useHandshake) }()
 
 	select {
 	case result := <-done:
@@ -691,6 +774,16 @@ func (c *Client) runServed(ctx context.Context, command string, args []string) (
 			// next caller does not pay for the same discovery.
 			c.pool.retire(child)
 			return serveResult{}, errServeUnsupported
+		case errors.Is(result.transport, errServeHandshakeUnsupported):
+			// An older `dcstore serve` binary predates the session handshake
+			// and exited after rejecting the handshake line before running any
+			// command. Record that and retry cleanly without the handshake.
+			c.pool.retire(child)
+			c.noHandshake.Store(true)
+			if useHandshake {
+				return c.runServed(ctx, command, args)
+			}
+			return serveResult{}, result.transport
 		case result.transport != nil:
 			// The stream is broken. This is reported as the transport failure
 			// it is, rather than handed on as a reply: an empty body decoded as
