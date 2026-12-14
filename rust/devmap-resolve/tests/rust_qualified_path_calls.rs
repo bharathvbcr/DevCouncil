@@ -733,3 +733,325 @@ fn a_bare_crate_root_two_directories_claim_abstains() {
         call_edges(&result, "::matches")
     );
 }
+
+fn ref_edges<'a>(
+    result: &'a ResolutionResult,
+    target_suffix: &str,
+) -> Vec<&'a devmap_resolve::model::ResolvedEdge> {
+    result
+        .edges
+        .iter()
+        .filter(|edge| {
+            matches!(edge.edge_kind, EdgeKind::References | EdgeKind::Implements)
+                && edge.target_symbol.ends_with(target_suffix)
+        })
+        .collect()
+}
+
+fn is_module_path_resolution(edge: &devmap_resolve::model::ResolvedEdge) -> bool {
+    edge.evidence.as_ref().is_some_and(|ev| {
+        matches!(
+            format!("{:?}", ev.kind).as_str(),
+            "ImportScoped" | "SameFile"
+        )
+    })
+}
+
+#[test]
+fn a_crate_path_enum_reference_resolves_to_the_enum() {
+    let (_, result) = resolve(&[
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod engine;\npub mod query_match;\n",
+        ),
+        (
+            "crates/thing/src/query_match.rs",
+            "pub enum StartQuery {\n    Qualified { name: u32 },\n    Path,\n}\n",
+        ),
+        (
+            "crates/thing/src/engine.rs",
+            "pub fn check(q: crate::query_match::StartQuery) -> bool {\n    \
+             matches!(q, crate::query_match::StartQuery::Qualified { .. })\n}\n",
+        ),
+        (
+            "src/query_match.rs",
+            "pub enum StartQuery {\n    Qualified { name: u32 },\n}\n",
+        ),
+    ]);
+
+    let edges = ref_edges(&result, "::StartQuery");
+    assert!(
+        !edges.is_empty(),
+        "`crate::query_match::StartQuery` should resolve to the enum; got {edges:?}"
+    );
+    assert!(
+        edges.iter().all(|edge| {
+            edge.source_file == "crates/thing/src/engine.rs"
+                && edge.target_file == "crates/thing/src/query_match.rs"
+                && is_module_path_resolution(edge)
+        }),
+        "all `StartQuery` edges should target the workspace crate's enum via module path; got {edges:?}"
+    );
+    assert!(
+        !classes_of(&result, "StartQuery").contains(&"module_path".to_string()),
+        "resolved enum references should not stay unresolved as module_path: {:?}",
+        classes_of(&result, "StartQuery")
+    );
+}
+
+#[test]
+fn a_crate_path_trait_reference_resolves_to_the_trait() {
+    let (_, result) = resolve(&[
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod engine;\npub mod runner;\n",
+        ),
+        (
+            "crates/thing/src/runner.rs",
+            "pub trait Runner {\n    fn run(&self);\n}\n",
+        ),
+        (
+            "crates/thing/src/engine.rs",
+            "pub fn invoke(r: &dyn crate::runner::Runner) {\n    r.run();\n}\n",
+        ),
+        (
+            "src/runner.rs",
+            "pub trait Runner {\n    fn run(&self);\n}\n",
+        ),
+    ]);
+
+    let edges = ref_edges(&result, "::Runner");
+    assert!(
+        !edges.is_empty(),
+        "`crate::runner::Runner` should resolve to the trait; got {edges:?}"
+    );
+    assert!(
+        edges.iter().all(|edge| {
+            edge.source_file == "crates/thing/src/engine.rs"
+                && edge.target_file == "crates/thing/src/runner.rs"
+                && is_module_path_resolution(edge)
+        }),
+        "all `Runner` edges should target `runner.rs` via module path; got {edges:?}"
+    );
+    assert!(
+        !classes_of(&result, "Runner").contains(&"module_path".to_string()),
+        "resolved trait references should not stay unresolved as module_path: {:?}",
+        classes_of(&result, "Runner")
+    );
+}
+
+#[test]
+fn a_super_path_enum_and_trait_reference_resolves_to_parent_module() {
+    let (_, result) = resolve(&[
+        (
+            "src/deep/mod.rs",
+            "pub mod leaf;\npub enum Mode {\n    Fast,\n}\npub trait Worker {\n    fn go(&self);\n}\n",
+        ),
+        (
+            "src/deep/leaf.rs",
+            "pub struct Job;\n\
+             impl super::Worker for Job {\n    fn go(&self) {}\n}\n\
+             pub fn pick(m: super::Mode) -> bool {\n    matches!(m, super::Mode::Fast)\n}\n",
+        ),
+        (
+            "src/decoy.rs",
+            "pub enum Mode {\n    Fast,\n}\npub trait Worker {\n    fn go(&self);\n}\n",
+        ),
+    ]);
+
+    let mode_edges = ref_edges(&result, "::Mode");
+    assert!(
+        !mode_edges.is_empty()
+            && mode_edges
+                .iter()
+                .all(|e| e.target_file == "src/deep/mod.rs" && is_module_path_resolution(e)),
+        "`super::Mode` should resolve to `src/deep/mod.rs`; got {mode_edges:?}"
+    );
+
+    let worker_edges = ref_edges(&result, "::Worker");
+    assert!(
+        !worker_edges.is_empty()
+            && worker_edges
+                .iter()
+                .all(|e| e.target_file == "src/deep/mod.rs" && is_module_path_resolution(e)),
+        "`super::Worker` should resolve to `src/deep/mod.rs`; got {worker_edges:?}"
+    );
+}
+
+#[test]
+fn a_self_path_enum_and_trait_reference_resolves_in_current_module() {
+    let (_, result) = resolve(&[
+        (
+            "src/lib.rs",
+            "pub enum Mode {\n    Fast,\n}\n\
+             pub trait Worker {\n    fn go(&self);\n}\n\
+             pub struct Job;\n\
+             impl self::Worker for Job {\n    fn go(&self) {}\n}\n\
+             pub fn pick(m: self::Mode) -> bool {\n    matches!(m, self::Mode::Fast)\n}\n",
+        ),
+        (
+            "src/decoy.rs",
+            "pub enum Mode {\n    Fast,\n}\npub trait Worker {\n    fn go(&self);\n}\n",
+        ),
+    ]);
+
+    let mode_edges = ref_edges(&result, "::Mode");
+    assert!(
+        !mode_edges.is_empty()
+            && mode_edges
+                .iter()
+                .all(|e| e.target_file == "src/lib.rs" && is_module_path_resolution(e)),
+        "`self::Mode` should resolve in `src/lib.rs`; got {mode_edges:?}"
+    );
+
+    let worker_edges = ref_edges(&result, "::Worker");
+    assert!(
+        !worker_edges.is_empty()
+            && worker_edges
+                .iter()
+                .all(|e| e.target_file == "src/lib.rs" && is_module_path_resolution(e)),
+        "`self::Worker` should resolve in `src/lib.rs`; got {worker_edges:?}"
+    );
+}
+
+#[test]
+fn an_inline_module_enum_and_trait_reference_resolves() {
+    let (_, result) = resolve(&[
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod inner {\n\
+                 pub enum Status {\n        Ready,\n    }\n\
+                 pub trait Check {\n        fn ok(&self) -> bool;\n    }\n\
+             }\n\
+             pub struct Probe;\n\
+             impl inner::Check for Probe {\n    fn ok(&self) -> bool { true }\n}\n\
+             pub fn inspect(s: crate::inner::Status) -> bool {\n    \
+                 matches!(s, inner::Status::Ready)\n}\n",
+        ),
+        (
+            "src/decoy.rs",
+            "pub enum Status {\n    Ready,\n}\npub trait Check {\n    fn ok(&self) -> bool;\n}\n",
+        ),
+    ]);
+
+    let status_edges = ref_edges(&result, "Status");
+    assert!(
+        !status_edges.is_empty()
+            && status_edges.iter().all(|e| {
+                e.target_file == "crates/thing/src/lib.rs" && is_module_path_resolution(e)
+            }),
+        "inline module `Status` should resolve in `crates/thing/src/lib.rs`; got {status_edges:?}"
+    );
+
+    let check_edges = ref_edges(&result, "Check");
+    assert!(
+        !check_edges.is_empty()
+            && check_edges.iter().all(|e| {
+                e.target_file == "crates/thing/src/lib.rs" && is_module_path_resolution(e)
+            }),
+        "inline module `Check` should resolve in `crates/thing/src/lib.rs`; got {check_edges:?}"
+    );
+}
+
+#[test]
+fn a_reexported_enum_and_trait_reference_resolves_to_declaring_file() {
+    let (_, result) = resolve(&[
+        (
+            "rust/app/src/lib.rs",
+            "pub struct Impl;\n\
+             impl other_crate::Runner for Impl {\n    fn run(&self) {}\n}\n\
+             pub fn handle(s: other_crate::Status) -> bool {\n    \
+                 matches!(s, other_crate::Status::Ok)\n}\n",
+        ),
+        (
+            "rust/other-crate/src/lib.rs",
+            "mod types;\npub use types::{Runner, Status};\n",
+        ),
+        (
+            "rust/other-crate/src/types.rs",
+            "pub enum Status {\n    Ok,\n}\npub trait Runner {\n    fn run(&self);\n}\n",
+        ),
+        (
+            "rust/decoy/src/types.rs",
+            "pub enum Status {\n    Ok,\n}\npub trait Runner {\n    fn run(&self);\n}\n",
+        ),
+    ]);
+
+    let status_edges = ref_edges(&result, "::Status");
+    assert!(
+        !status_edges.is_empty()
+            && status_edges.iter().all(|e| {
+                e.target_file == "rust/other-crate/src/types.rs" && is_module_path_resolution(e)
+            }),
+        "re-exported `Status` should resolve to declaring file; got {status_edges:?}"
+    );
+
+    let runner_edges = ref_edges(&result, "::Runner");
+    assert!(
+        !runner_edges.is_empty()
+            && runner_edges.iter().all(|e| {
+                e.target_file == "rust/other-crate/src/types.rs" && is_module_path_resolution(e)
+            }),
+        "re-exported `Runner` should resolve to declaring file; got {runner_edges:?}"
+    );
+}
+
+#[test]
+fn restricted_visibility_enum_and_trait_references_stay_hidden() {
+    let (_, result) = resolve(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a/mod.rs", "pub mod secret;\n"),
+        (
+            "src/a/secret.rs",
+            "pub(super) enum HiddenEnum {\n    A,\n}\n\
+             pub(in crate::a) trait HiddenTrait {\n    fn f(&self);\n}\n",
+        ),
+        (
+            "src/b.rs",
+            "pub struct S;\n\
+             impl crate::a::secret::HiddenTrait for S {\n    fn f(&self) {}\n}\n\
+             pub fn use_hidden(e: crate::a::secret::HiddenEnum) -> bool {\n    \
+                 matches!(e, crate::a::secret::HiddenEnum::A)\n}\n",
+        ),
+    ]);
+
+    assert!(
+        ref_edges(&result, "::HiddenEnum").is_empty(),
+        "`pub(super)` enum outside visible scope must not emit an edge; got {:?}",
+        ref_edges(&result, "::HiddenEnum")
+    );
+    assert!(
+        ref_edges(&result, "::HiddenTrait").is_empty(),
+        "`pub(in crate::a)` trait outside visible scope must not emit an edge; got {:?}",
+        ref_edges(&result, "::HiddenTrait")
+    );
+}
+
+#[test]
+fn a_qualified_call_does_not_bind_to_an_enum_or_trait() {
+    let (_, result) = resolve(&[
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod types;\npub mod caller;\n",
+        ),
+        (
+            "crates/thing/src/types.rs",
+            "pub enum Kind {\n    A,\n}\npub trait Service {\n    fn call(&self);\n}\n",
+        ),
+        (
+            "crates/thing/src/caller.rs",
+            "pub fn bad_calls() {\n    crate::types::Kind();\n    crate::types::Service();\n}\n",
+        ),
+    ]);
+
+    assert!(
+        call_edges(&result, "::Kind").is_empty(),
+        "a call expression must not bind to an enum; got {:?}",
+        call_edges(&result, "::Kind")
+    );
+    assert!(
+        call_edges(&result, "::Service").is_empty(),
+        "a call expression must not bind to a trait; got {:?}",
+        call_edges(&result, "::Service")
+    );
+}
