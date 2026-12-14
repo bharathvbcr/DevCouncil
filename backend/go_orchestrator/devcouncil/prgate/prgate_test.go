@@ -146,13 +146,13 @@ func TestQualifyBlastContractTable(t *testing.T) {
 	}
 
 	// 1e. Trusted full-suite fallback matching headSHA converts impact_incomplete,
-	// affected_tests_incomplete, and no_post_image_lines into audited Notices
-	// (FallbackResolved), and outside_every_symbol into a Notice.
+	// affected_tests_incomplete, outside_every_symbol and no_post_image_lines
+	// into audited Notices, each counted in FallbackResolved.
 	qFallback := QualifyBlastWithPolicy(b, nil, testHead, BlastPolicy{FullSuiteVerifiedSHA: testHead})
 	if qFallback.Error || len(qFallback.Degraded) != 0 || len(qFallback.Notices) != 5 {
 		t.Fatalf("fallback blast: err=%t degraded=%+v notices=%+v", qFallback.Error, qFallback.Degraded, qFallback.Notices)
 	}
-	if !qFallback.FullSuiteVerified || qFallback.FullSuiteFallback != FullSuiteFallbackApplied || qFallback.FallbackResolved != 3 {
+	if !qFallback.FullSuiteVerified || qFallback.FullSuiteFallback != FullSuiteFallbackApplied || qFallback.FallbackResolved != 4 {
 		t.Fatalf("fallback metadata: %+v", qFallback)
 	}
 

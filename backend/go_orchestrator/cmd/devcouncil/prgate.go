@@ -132,7 +132,7 @@ Exit codes:
 	fs.BoolVar(&allowIncompleteBlast, "allow-incomplete-blast", false, "allow incomplete DevMap blast analysis by downgrading completeness gaps to notices (never read from PR tree)")
 	fs.BoolVar(&graphEnrich, "graph-enrich", true, "run bounded DevMap neighbors, deps, dead, and preview enrichment after blast")
 	fs.IntVar(&graphBudget, "graph-budget", prgate.DefaultGraphBudget, "token budget per DevMap enrichment query")
-	fs.BoolVar(&strictUnattributed, "strict-unattributed", false, "promote outside_every_symbol blast notices to degraded checks")
+	fs.BoolVar(&strictUnattributed, "strict-unattributed", false, "keep outside_every_symbol blast gaps degraded even under --allow-incomplete-blast or --full-suite-verified (they are degraded by default)")
 	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.StringVar(&testAttestationPath, "test-attestation", "", "optional Go test attestation JSON path bound to --head")

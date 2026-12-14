@@ -96,8 +96,10 @@ type BlastOptions struct {
 // BlastPolicy controls the tiered blast completeness policy and trusted
 // full-suite fallback proof for QualifyBlastWithPolicy.
 type BlastPolicy struct {
-	// StrictUnattributed promotes `outside_every_symbol` to a hard Degraded
-	// item.
+	// StrictUnattributed keeps `outside_every_symbol` a hard Degraded item
+	// that neither AllowIncompleteBlast nor the full-suite fallback resolves.
+	// Without it the gap is still Degraded by default; only the waiver or a
+	// matching full-suite proof turns it into a Notice.
 	StrictUnattributed bool
 	// FullSuiteVerifiedSHA is the trusted 40-hex commit SHA verified by a CI
 	// full test suite fallback run. It must equal headSHA for fallback
@@ -123,9 +125,10 @@ func (p BlastPolicy) CompletenessTier() string {
 //   - impact_incomplete, affected_tests_incomplete, other no_post_image_lines
 //     -> Degraded by default; audited Notices when trusted full-suite fallback
 //     proof matches headSHA, or Notices when AllowIncompleteBlast is set.
-//   - outside_every_symbol -> Degraded by default; Notices when
-//     AllowIncompleteBlast is set or full-suite fallback proof matches
-//     headSHA; always Degraded under StrictUnattributed.
+//   - outside_every_symbol -> Degraded by default; an audited Notice
+//     counted in FallbackResolved when full-suite fallback proof matches
+//     headSHA, or a Notice when AllowIncompleteBlast is set; always Degraded
+//     under StrictUnattributed.
 //   - file_not_indexed, file_renamed, deleted no_post_image_lines,
 //     basis_mismatch, content_unavailable, beyond_end_of_file, partial
 //     coverage, a byte-budget truncated answer, unexplained
@@ -540,7 +543,16 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 			switch {
 			case opts.StrictUnattributed:
 				degrade(BlastDegOutsideEverySymbol, redactedPath, "Changed lines lie outside any indexed symbol; strict unattributed policy requires symbol attribution.")
-			case opts.AllowIncompleteBlast || fullSuiteValid:
+			case fullSuiteValid:
+				// A full-suite run verified on the head commit resolves this gap
+				// the way it resolves the other completeness gaps. Counting it in
+				// FallbackResolved keeps the outcome monotonic: a lone
+				// outside_every_symbol under proof passes, as it does beside an
+				// impact_incomplete gap, instead of failing until a second gap
+				// appears.
+				notice(BlastNoticeOutsideEverySymbol, redactedPath, "Changed lines lie outside any indexed symbol; resolved by full-suite fallback verification.")
+				q.FallbackResolved++
+			case opts.AllowIncompleteBlast:
 				notice(BlastNoticeOutsideEverySymbol, redactedPath, "Changed lines lie outside any indexed symbol; impact is a lower bound.")
 			default:
 				degrade(BlastDegOutsideEverySymbol, redactedPath, "Changed lines lie outside any indexed symbol; impact is a lower bound.")
