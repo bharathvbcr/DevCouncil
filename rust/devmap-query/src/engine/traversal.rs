@@ -234,6 +234,41 @@ pub(super) fn indexed_traversal_starts(
     min_confidence: f32,
     cancel: &Cancel,
 ) -> anyhow::Result<Vec<(String, String)>> {
+    let (starts, check_ambiguity) =
+        indexed_traversal_starts_inner(index, target, reverse, min_confidence, cancel)?;
+    if check_ambiguity {
+        refuse_ambiguous(target, &starts)?;
+    }
+    Ok(starts)
+}
+
+/// Validate one `trace_between` endpoint across both outbound and inbound edge
+/// tables using the exact same bare-name disambiguation rule as `impact`,
+/// single-target `trace`, `neighbors`, and `affected_tests`.
+pub(super) fn refuse_ambiguous_endpoint(
+    index: &GenerationEdges,
+    target: &str,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<()> {
+    let (mut starts, check_out) =
+        indexed_traversal_starts_inner(index, target, false, min_confidence, cancel)?;
+    let (in_starts, check_in) =
+        indexed_traversal_starts_inner(index, target, true, min_confidence, cancel)?;
+    if check_out || check_in {
+        starts.extend(in_starts);
+        refuse_ambiguous(target, &starts)?;
+    }
+    Ok(())
+}
+
+fn indexed_traversal_starts_inner(
+    index: &GenerationEdges,
+    target: &str,
+    reverse: bool,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<(Vec<(String, String)>, bool)> {
     let query = crate::query_match::classify(target);
     let mut ids: Vec<u32> = Vec::new();
     let mut symbol_fallback = false;
@@ -331,10 +366,9 @@ pub(super) fn indexed_traversal_starts(
         .collect();
     // Bare names only. A file seed expanding to every member, or a qualified
     // `file::symbol`, is a deliberate scope — unioning those is correct.
-    if symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_)) {
-        refuse_ambiguous(target, &starts)?;
-    }
-    Ok(starts)
+    let check_ambiguity =
+        symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_));
+    Ok((starts, check_ambiguity))
 }
 
 /// Resolves traversal starts for a batch of targets against `index` in a single

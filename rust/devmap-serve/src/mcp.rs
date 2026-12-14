@@ -2830,7 +2830,7 @@ fn describe_output(cmd: &str) -> Value {
             ],
         ),
         "search" => with_scope_output(budgeted_envelope(
-            "Ranked symbol hits: name, file, kind, span and source.",
+            "Ranked symbol hits: name, qualified_name, file, kind, span and source.",
         )),
         "ask" => with_scope_output(budgeted_envelope(
             "Symbols matching a plain-language question, seeded by name/docstring TF-IDF and \
@@ -3098,6 +3098,10 @@ Candidate list to verify, not a delete list.",
             "properties": {
                 "symptom": {"type": "string",
                     "description": "The symptom as asked."},
+                "resolved_targets": {"type": "array",
+                    "items": {"type": "string"},
+                    "description": "Exact qualified symbol ID(s) or file node(s) analyzed. \
+        Empty when the analysis was refused before resolving a single target."},
                 "suspects": {"type": "array",
                     "description": "Ranked most-suspect first. `evidence` is the primary key and \
         is a class, not a weight: `body_changed` beats `unknown` beats `moved_only`, and no \
@@ -3109,15 +3113,17 @@ Candidate list to verify, not a delete list.",
                     "description": "How many of them were actually blamed."},
                 "unavailable": {"type": "array",
                     "description": "Everything that could not be done, each naming what was \
-        attempted and why it stopped. Non-empty means the suspect list is a lower bound."},
+        attempted and why it stopped (including `symptom_ambiguous` with candidate qualified IDs \
+        when a bare symptom matches multiple symbols). Non-empty means the suspect list is a \
+        lower bound or refused."},
                 "complete": {"type": "boolean",
                     "description": "False whenever anything at all could not be done. An empty \
         `suspects` with `complete: true` means nothing in the window touched the cone; with \
         `complete: false` it means something was not examined. Read this before concluding \
         that no commit is responsible."}
             },
-            "required": ["symptom", "suspects", "cone_size", "blamed_symbols", "unavailable",
-                         "complete"],
+            "required": ["symptom", "resolved_targets", "suspects", "cone_size", "blamed_symbols",
+                         "unavailable", "complete"],
             "additionalProperties": true
         }),
         // Fields transcribed from `dc_regress::BlastReport`.
