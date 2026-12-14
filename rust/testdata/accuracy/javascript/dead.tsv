@@ -1,0 +1,7 @@
+# Dead-code truth for JavaScript accuracy fixture.
+# verdict	symbol_id	why
+truly_dead	src/math.js::unusedMathHelper	unexported helper, uncalled
+truly_dead	src/store.js::deadStoreHelper	unexported helper, uncalled
+exempt	src/index.js::runApp	exported entry function
+exempt	src/other.js::OtherStore	exported class
+exempt	src/other.js::OtherStore.fetch	public method on exported class

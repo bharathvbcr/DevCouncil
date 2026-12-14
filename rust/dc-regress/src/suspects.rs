@@ -22,7 +22,7 @@ use crate::budget::Budget;
 use crate::history::{commit_window_with_program, HistoryRefusal};
 use crate::join::{attribute, Attribution};
 use crate::rank::{rank, RankInputs, TouchedSymbol};
-use crate::{CodeGraph, SuspectReport, Unavailable};
+use crate::{CodeGraph, SuspectReport, Unavailable, WalkCompleteness, WalkReasonCollector};
 
 /// How deep the dependency walk goes by default.
 ///
@@ -136,7 +136,7 @@ pub fn suspects_bounded<G: CodeGraph>(
     //    qualified name, keeping the *shortest* distance — a symbol reachable
     //    from two targets is as close as its closest route.
     let mut cone: BTreeMap<String, (String, u32)> = BTreeMap::new();
-    let mut cone_completeness = crate::WalkCompleteness::complete();
+    let mut cone_completeness = WalkCompleteness::complete();
     for target in &targets {
         let (entries, completeness) = graph.cone(target, depth);
         cone_completeness.merge(completeness);
@@ -167,22 +167,28 @@ pub fn suspects_bounded<G: CodeGraph>(
         unavailable.push(Unavailable::ConeIncomplete {
             depth,
             reached: cone.len(),
+            reason: cone_completeness.cap_reason.clone(),
         });
     }
     if !cone_completeness.resolution_unavailable.is_empty() {
-        unavailable.push(Unavailable::GraphResolutionUnavailable {
-            reason: cone_completeness.resolution_unavailable.join("; "),
-        });
+        let mut collector = WalkReasonCollector::default();
+        for reason in &cone_completeness.resolution_unavailable {
+            collector.push_reason(reason);
+        }
+        if let Some(reason) = collector.finish() {
+            unavailable.push(Unavailable::GraphResolutionUnavailable { reason });
+        }
     }
-    let mut cone_coverage_reasons = cone_completeness.graph_gaps;
+    let mut coverage_collector = WalkReasonCollector::default();
+    for gap in &cone_completeness.graph_gaps {
+        coverage_collector.push_reason(gap);
+    }
     if !cone_completeness.unmatched_targets.is_empty() {
         let count = cone_completeness.unmatched_targets.len();
-        cone_coverage_reasons.push(format!("{count} walk target(s) matched no indexed symbol"));
+        coverage_collector.push_reason(format!("{count} walk target(s) matched no indexed symbol"));
     }
-    if !cone_coverage_reasons.is_empty() {
-        unavailable.push(Unavailable::GraphCoverageGap {
-            reason: cone_coverage_reasons.join("; "),
-        });
+    if let Some(reason) = coverage_collector.finish() {
+        unavailable.push(Unavailable::GraphCoverageGap { reason });
     }
     let cone_size = cone.len();
 

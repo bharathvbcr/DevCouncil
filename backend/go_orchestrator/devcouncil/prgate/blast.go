@@ -15,14 +15,15 @@ const (
 	BlastErrUnattributedMismatch = "blast_unattributed_mismatch"
 	BlastErrInvalidPath          = "blast_invalid_path"
 
-	BlastDegFileNotIndexed           = "blast_file_not_indexed"
-	BlastDegBasisMismatch            = "blast_basis_mismatch"
-	BlastDegContentUnavailable       = "blast_content_unavailable"
-	BlastDegBeyondEndOfFile          = "blast_beyond_end_of_file"
-	BlastDegGraphCoverageGap         = "blast_graph_coverage_gap"
-	BlastDegGraphResolutionUnavail   = "blast_graph_resolution_unavailable"
-	BlastDegUnknownUnavailable       = "blast_unknown_unavailable"
-	BlastDegUnknownUnattrib          = "blast_unknown_unattributed"
+	BlastDegFileNotIndexed         = "blast_file_not_indexed"
+	BlastDegBasisMismatch          = "blast_basis_mismatch"
+	BlastDegContentUnavailable     = "blast_content_unavailable"
+	BlastDegBeyondEndOfFile        = "blast_beyond_end_of_file"
+	BlastDegPartialCoverage        = "blast_partial_coverage"
+	BlastDegGraphCoverageGap       = "blast_graph_coverage_gap"
+	BlastDegGraphResolutionUnavail = "blast_graph_resolution_unavailable"
+	BlastDegUnknownUnavailable     = "blast_unknown_unavailable"
+	BlastDegUnknownUnattrib        = "blast_unknown_unattributed"
 
 	BlastNoticeImpactIncomplete   = "blast_impact_incomplete"
 	BlastNoticeTestsIncomplete    = "blast_affected_tests_incomplete"
@@ -146,6 +147,11 @@ func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQual
 			})
 		case "change_unattributed":
 			// Resolved per-entry via blast.Unattributed below.
+		case "partial_coverage":
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegPartialCoverage,
+				Message: "DevMap blast analyzed a prioritized subset of changed files; impact is a lower bound.",
+			})
 		default:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegUnknownUnavailable,

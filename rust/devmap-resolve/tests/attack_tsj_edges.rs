@@ -95,7 +95,7 @@ fn reasons(result: &ResolutionResult, from: &str, callee: &str) -> Vec<String> {
         .unresolved
         .iter()
         .filter(|row| row.source_symbol == from && row.callee_name == callee)
-        .filter_map(|row| match &row.resolution {
+        .filter_map(|row| match row.resolution.as_ref() {
             devmap_resolve::model::Resolution::Unresolved { reason }
                 if !reason.starts_with("no resolution ladder rung matched") =>
             {

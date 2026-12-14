@@ -367,25 +367,41 @@ fn z6d_a_parameter_typed_root_reads_the_field_annotation() {
     );
 }
 
-/// py.Z6e stays an honest miss: `log = result.loss_log` records no initializer
-/// for `log` (the extractor attaches `assigned_to` to calls, not to an
-/// attribute read), so the resolver has nothing to read the field from.
-/// Needs extractor change (schema frozen at 97).
+/// py.Z6e: `log = result.loss_log` attaches the field type to `log` via `PyFacts`.
 #[test]
-fn z6e_a_field_read_into_a_local_is_an_honest_miss() {
+fn z6e_a_field_read_into_a_local_types_the_receiver() {
     let res = resolve(&field_files());
     assert!(
-        !reaches(
+        reaches(
             &res,
             "pkg/run.py::run_param_plainlog",
             "pkg/trainer.py::ZqLogPlain.losses"
         ),
-        "the extractor change landed: move py.Z6e out of known_failing.tsv and assert the edge"
+        "{:?}",
+        calls_from(&res, "pkg/run.py::run_param_plainlog")
     );
+}
+
+/// Soundness guard for py.Z6e: when `log` is rebound in the same scope, the
+/// resolver must abstain rather than assume the first assignment still holds.
+#[test]
+fn z6e_rebound_local_abstains() {
+    let run = "from .trainer import ZqHolderPlain\n\n\ndef run_rebound(result: ZqHolderPlain, other):\n    log = result.loss_log\n    log = other\n    return log.losses()\n";
+    let res = resolve(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/trainer.py", TRAINER),
+        ("pkg/run.py", run),
+    ]);
     assert!(
-        unresolved_call(&res, "pkg/run.py::run_param_plainlog", "losses"),
-        "an absent edge must be a recorded unresolved row"
+        !reaches(
+            &res,
+            "pkg/run.py::run_rebound",
+            "pkg/trainer.py::ZqLogPlain.losses"
+        ),
+        "rebound local should abstain: {:?}",
+        calls_from(&res, "pkg/run.py::run_rebound")
     );
+    assert!(unresolved_call(&res, "pkg/run.py::run_rebound", "losses"));
 }
 
 /// The field is keyed by its owner: a namesake field on a sibling class of the
@@ -501,12 +517,10 @@ fn z6_an_inherited_field_annotation_is_not_read_through_the_subclass() {
 
 // --------------------------------------------------- tuple unpack and pytest
 
-/// py.Z4 stays an honest miss: the helper has no annotation and its `return
-/// table, other` is not a fact the extractor records (the extraction has no
-/// return-statement or tuple-element facts), so the unpacked name has no type.
-/// Needs extractor change (schema frozen at 97).
+/// py.Z4: tuple-unpack of an unannotated helper's returned constructor locals
+/// resolves via `PyFacts` return-shape + tuple-unpack tables.
 #[test]
-fn z4_tuple_unpack_from_an_unannotated_helper_is_an_honest_miss() {
+fn z4_tuple_unpack_from_an_unannotated_helper_types_the_receiver() {
     let res = resolve(&[
         ("pkg/__init__.py", ""),
         (
@@ -519,46 +533,237 @@ fn z4_tuple_unpack_from_an_unannotated_helper_is_an_honest_miss() {
         ),
     ]);
     assert!(
-        !reaches(
+        reaches(
             &res,
             "pkg/calls.py::use_tuple_unpack",
             "pkg/base.py::ZqTable.digest_of"
         ),
-        "the extractor change landed: move py.Z4 out of known_failing.tsv and assert the edge"
+        "{:?}",
+        calls_from(&res, "pkg/calls.py::use_tuple_unpack")
     );
-    assert!(unresolved_call(
-        &res,
-        "pkg/calls.py::use_tuple_unpack",
-        "digest_of"
-    ));
 }
 
-/// py.Z5 / py.C23b stay honest misses: the extraction records `@pytest.fixture`
-/// as two Name references with no link to the function it decorates, so the
-/// resolver cannot tell a fixture from a function that merely sits below some
-/// other reference, nor see a `@pytest.mark.parametrize("zq_env", ..)` that
-/// replaces it. Needs extractor change (schema frozen at 97).
+/// Soundness guard for py.Z4: conflicting return types or mismatched tuple
+/// arity across return branches must abstain.
 #[test]
-fn z5_a_pytest_fixture_parameter_is_an_honest_miss() {
+fn z4_mismatched_arity_or_conflicting_returns_abstain() {
     let res = resolve(&[
+        ("pkg/__init__.py", ""),
         (
-            "tests/test_zq.py",
-            "import pytest\n\n\nclass ZqEnv:\n    def launch(self):\n        return 1\n\n\n@pytest.fixture\ndef zq_env() -> ZqEnv:\n    return ZqEnv()\n\n\ndef test_zq_launches(zq_env):\n    assert zq_env.launch() == 1\n",
+            "pkg/base.py",
+            "class ZqTable:\n    def digest_of(self):\n        return 'd'\n\n\nclass ZqOther:\n    def digest_of(self):\n        return 'o'\n\n\ndef conflicting_pair(flag):\n    if flag:\n        return ZqTable(), 1\n    return ZqOther(), 2\n\n\ndef wrong_arity():\n    return ZqTable(), 1, 2\n",
+        ),
+        (
+            "pkg/calls.py",
+            "from .base import conflicting_pair, wrong_arity\n\n\ndef use_conflicting(flag):\n    table, _ = conflicting_pair(flag)\n    return table.digest_of()\n\n\ndef use_wrong_arity():\n    table, _ = wrong_arity()\n    return table.digest_of()\n",
         ),
     ]);
     assert!(
         !reaches(
             &res,
+            "pkg/calls.py::use_conflicting",
+            "pkg/base.py::ZqTable.digest_of"
+        ),
+        "{:?}",
+        calls_from(&res, "pkg/calls.py::use_conflicting")
+    );
+    assert!(
+        !reaches(
+            &res,
+            "pkg/calls.py::use_wrong_arity",
+            "pkg/base.py::ZqTable.digest_of"
+        ),
+        "{:?}",
+        calls_from(&res, "pkg/calls.py::use_wrong_arity")
+    );
+}
+
+/// py.Z5: pytest fixture parameter typed by the fixture's return annotation
+/// resolves via `PyFacts`.
+#[test]
+fn z5_a_pytest_fixture_parameter_types_the_receiver() {
+    let res = resolve(&[(
+        "tests/test_zq.py",
+        "import pytest\n\n\nclass ZqEnv:\n    def launch(self):\n        return 1\n\n\n@pytest.fixture\ndef zq_env() -> ZqEnv:\n    return ZqEnv()\n\n\ndef test_zq_launches(zq_env):\n    assert zq_env.launch() == 1\n",
+    )]);
+    assert!(
+        reaches(
+            &res,
             "tests/test_zq.py::test_zq_launches",
             "tests/test_zq.py::ZqEnv.launch"
         ),
-        "the extractor change landed: move py.Z5 out of known_failing.tsv and assert the edge"
+        "{:?}",
+        calls_from(&res, "tests/test_zq.py::test_zq_launches")
     );
-    assert!(unresolved_call(
-        &res,
-        "tests/test_zq.py::test_zq_launches",
-        "launch"
-    ));
+}
+
+/// Soundness guard for py.Z5: `@pytest.mark.parametrize` overriding the
+/// fixture parameter (or with an opaque first argument) must abstain, and a
+/// non-parameter local with the fixture name must not receive fixture typing.
+#[test]
+fn z5_parametrized_or_non_param_fixture_abstains() {
+    let res = resolve(&[(
+        "tests/test_zq.py",
+        "import pytest\n\n\nclass ZqEnv:\n    def launch(self):\n        return 1\n\n\n@pytest.fixture\ndef zq_env() -> ZqEnv:\n    return ZqEnv()\n\n\n@pytest.mark.parametrize('zq_env', [None])\ndef test_parametrized_override(zq_env):\n    assert zq_env.launch() == 1\n\n\nARGS = 'zq_env'\n@pytest.mark.parametrize(ARGS, [None])\ndef test_parametrized_opaque(zq_env):\n    assert zq_env.launch() == 1\n\n\ndef test_local_not_param():\n    zq_env = get_unknown()\n    assert zq_env.launch() == 1\n",
+    )]);
+    for caller in [
+        "tests/test_zq.py::test_parametrized_override",
+        "tests/test_zq.py::test_parametrized_opaque",
+        "tests/test_zq.py::test_local_not_param",
+    ] {
+        assert!(
+            !reaches(&res, caller, "tests/test_zq.py::ZqEnv.launch"),
+            "{caller} should abstain: {:?}",
+            calls_from(&res, caller)
+        );
+        assert!(unresolved_call(&res, caller, "launch"));
+    }
+}
+
+/// py.C23b: unannotated fixture in `conftest.py` returning via helper resolves.
+#[test]
+fn c23b_conftest_unannotated_fixture_types_the_receiver() {
+    let res = resolve(&[
+        (
+            "lib/pkg/__init__.py",
+            "",
+        ),
+        (
+            "lib/pkg/core.py",
+            "class Engine:\n    def step(self) -> int:\n        return 1\n",
+        ),
+        (
+            "tests/conftest.py",
+            "import pytest\nfrom pkg.core import Engine\n\n\ndef make_engine():\n    return Engine()\n\n\n@pytest.fixture\ndef engine():\n    return make_engine()\n",
+        ),
+        (
+            "tests/test_core.py",
+            "def test_engine(engine):\n    assert engine.step() == 1\n",
+        ),
+    ]);
+    assert!(
+        reaches(
+            &res,
+            "tests/test_core.py::test_engine",
+            "lib/pkg/core.py::Engine.step"
+        ),
+        "{:?}",
+        calls_from(&res, "tests/test_core.py::test_engine")
+    );
+}
+
+/// py.AR1: function-local relative import alias resolves when not rebound and
+/// abstains when rebound by assignment, `for`, or `with ... as`.
+#[test]
+fn ar1_local_import_alias_resolves_and_rebind_abstains() {
+    let res = resolve(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/m.py", "CONST_READ = 42\n"),
+        (
+            "pkg/use.py",
+            "def clean():\n    from . import m as cr\n    return cr.CONST_READ\n\n\ndef rebound_assign():\n    from . import m as cr\n    cr = None\n    return cr.CONST_READ\n\n\ndef rebound_for(items):\n    from . import m as cr\n    for cr in items:\n        pass\n    return cr.CONST_READ\n\n\ndef rebound_with(ctx):\n    from . import m as cr\n    with ctx as cr:\n        return cr.CONST_READ\n",
+        ),
+    ]);
+    let has_ref = |caller: &str| {
+        res.edges.iter().any(|e| {
+            e.source_symbol == caller
+                && e.target_symbol == "pkg/m.py::CONST_READ"
+                && e.edge_kind == EdgeKind::References
+        })
+    };
+    assert!(has_ref("pkg/use.py::clean"), "clean alias should resolve");
+    assert!(
+        !has_ref("pkg/use.py::rebound_assign"),
+        "rebound assignment should abstain"
+    );
+    assert!(
+        !has_ref("pkg/use.py::rebound_for"),
+        "for-loop rebind should abstain"
+    );
+    assert!(
+        !has_ref("pkg/use.py::rebound_with"),
+        "with-as rebind should abstain"
+    );
+}
+
+/// Guarded Python UniqueGlobal: unimported cross-file bare calls and references
+/// abstain as honest unresolved rows rather than binding at high confidence.
+#[test]
+fn python_unique_global_cross_file_calls_and_refs_abstain() {
+    let res = resolve(&[
+        (
+            "pkg/a.py",
+            "def unique_helper():\n    return 1\n\nUNIQUE_CONST = 99\n",
+        ),
+        (
+            "pkg/b.py",
+            "def caller():\n    x = UNIQUE_CONST\n    return unique_helper() + x\n",
+        ),
+    ]);
+    assert!(
+        !reaches(&res, "pkg/b.py::caller", "pkg/a.py::unique_helper"),
+        "unimported cross-file Python call must not bind via UniqueGlobal: {:?}",
+        calls_from(&res, "pkg/b.py::caller")
+    );
+    assert!(unresolved_call(&res, "pkg/b.py::caller", "unique_helper"));
+    assert!(
+        !res.edges.iter().any(|e| {
+            e.source_symbol == "pkg/b.py::caller"
+                && e.target_symbol == "pkg/a.py::UNIQUE_CONST"
+                && e.edge_kind == EdgeKind::References
+        }),
+        "unimported cross-file Python ref must not bind via UniqueGlobal"
+    );
+}
+
+/// Widened `super(Other, self)` resolution: resolves when `Other` is in the
+/// enclosing class's C3 MRO, and abstains when `Other` is not in MRO, opaque,
+/// dotted, or computed.
+#[test]
+fn python_super_explicit_other_in_mro_and_abstentions() {
+    let res = resolve(&[(
+        "pkg/mro.py",
+        "class Root:\n    def ping(self):\n        return 'root'\n\n\nclass Mid(Root):\n    def ping(self):\n        return 'mid'\n\n\nclass Leaf(Mid):\n    def ping(self):\n        return 'leaf'\n\n    def call_skip_mid(self):\n        return super(Mid, self).ping()\n\n    def call_unrelated(self):\n        return super(Unrelated, self).ping()\n\n    def call_computed(self):\n        return super(get_cls(), self).ping()\n\n\nclass Unrelated:\n    def ping(self):\n        return 'unrelated'\n",
+    )]);
+    assert!(
+        reaches(
+            &res,
+            "pkg/mro.py::Leaf.call_skip_mid",
+            "pkg/mro.py::Root.ping"
+        ),
+        "super(Mid, self).ping() should resolve to Root.ping: {:?}",
+        calls_from(&res, "pkg/mro.py::Leaf.call_skip_mid")
+    );
+    assert!(
+        !reaches(
+            &res,
+            "pkg/mro.py::Leaf.call_unrelated",
+            "pkg/mro.py::Root.ping"
+        ) && !reaches(
+            &res,
+            "pkg/mro.py::Leaf.call_unrelated",
+            "pkg/mro.py::Mid.ping"
+        ) && !reaches(
+            &res,
+            "pkg/mro.py::Leaf.call_unrelated",
+            "pkg/mro.py::Unrelated.ping"
+        ),
+        "super(Unrelated, self) must abstain: {:?}",
+        calls_from(&res, "pkg/mro.py::Leaf.call_unrelated")
+    );
+    assert!(
+        !reaches(
+            &res,
+            "pkg/mro.py::Leaf.call_computed",
+            "pkg/mro.py::Root.ping"
+        ) && !reaches(
+            &res,
+            "pkg/mro.py::Leaf.call_computed",
+            "pkg/mro.py::Mid.ping"
+        ),
+        "super(get_cls(), self) must abstain: {:?}",
+        calls_from(&res, "pkg/mro.py::Leaf.call_computed")
+    );
 }
 
 // ------------------------------------------------------ 3-segment module path
