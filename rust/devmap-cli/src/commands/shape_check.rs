@@ -26,18 +26,23 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_file_bytes,
     } = args;
     let read_store = open_for_read(cli)?;
-    let (root, graph) = match &read_store {
-        ReadStore::Plain(store) => (
-            repo_root_for(store, path)?,
-            devmap_query::graph_core_for_store(store)?,
-        ),
-        ReadStore::Stacked(stacked) => (
-            stacked.worktree_root().to_path_buf(),
-            devmap_query::graph_core_for_stacked(stacked)?,
-        ),
-    };
     let budget = scan_budget(*max_files, *max_file_bytes);
-    let checked = devmap_query::api_routes::shape_check(&root, &graph, &budget, filter.as_deref());
+    let checked = match &read_store {
+        ReadStore::Plain(store) => {
+            let root = repo_root_for(store, path)?;
+            devmap_query::api_routes::shape_check_from_store(
+                &root,
+                store,
+                &budget,
+                filter.as_deref(),
+            )?
+        }
+        ReadStore::Stacked(stacked) => {
+            let root = stacked.worktree_root().to_path_buf();
+            let graph = devmap_query::graph_core_for_stacked(stacked)?;
+            devmap_query::api_routes::shape_check(&root, &graph, &budget, filter.as_deref())
+        }
+    };
     if cli.json {
         read_store.emit_answer(cli, checked)?;
     } else {

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::commands::routes::{repo_root_for, report_scan, scan_budget};
-use crate::output::{open_for_read, ReadStore};
+use crate::output::{emit_recovery_json, open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "ApiImpact")]
@@ -25,18 +25,18 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_file_bytes,
     } = args;
     let read_store = open_for_read(cli)?;
-    let (root, graph) = match &read_store {
-        ReadStore::Plain(store) => (
-            repo_root_for(store, path)?,
-            devmap_query::graph_core_for_store(store)?,
-        ),
-        ReadStore::Stacked(stacked) => (
-            stacked.worktree_root().to_path_buf(),
-            devmap_query::graph_core_for_stacked(stacked)?,
-        ),
-    };
     let budget = scan_budget(*max_files, *max_file_bytes);
-    let impact = devmap_query::api_routes::api_impact(&root, &graph, &budget, route);
+    let impact = match &read_store {
+        ReadStore::Plain(store) => {
+            let root = repo_root_for(store, path)?;
+            devmap_query::api_routes::api_impact_from_store(&root, store, &budget, route)?
+        }
+        ReadStore::Stacked(stacked) => {
+            let root = stacked.worktree_root().to_path_buf();
+            let graph = devmap_query::graph_core_for_stacked(stacked)?;
+            devmap_query::api_routes::api_impact(&root, &graph, &budget, route)
+        }
+    };
     if cli.json {
         read_store.emit_answer(cli, impact)?;
     } else {
@@ -52,6 +52,7 @@ fn report_api_impact(impact: &serde_json::Value) {
             "No route matched {:?}.",
             impact["route"].as_str().unwrap_or("")
         );
+        emit_recovery_json(&impact["recovery"]);
         report_scan(impact);
         return;
     }

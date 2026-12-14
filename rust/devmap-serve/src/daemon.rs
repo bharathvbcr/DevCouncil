@@ -8,7 +8,11 @@ use devmap_extract::{
     collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
     DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
 };
-use devmap_resolve::Resolver;
+use devmap_resolve::{ResolutionLimits, Resolver};
+use devmap_store::reuse_cache::{
+    changed_file_state, load_resolution_reuse, persist_resolution_reuse, reuse_must_fall_back,
+    unbind_reuse_cache, LoadedReuse,
+};
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
 use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
@@ -290,6 +294,9 @@ pub struct Daemon {
     /// say — and the store half of [`Daemon::vanished_reason`] is then skipped
     /// rather than guessed at. A guess here retires a working daemon.
     store_path: Option<std::path::PathBuf>,
+    /// Build identifier of the binary hosting this daemon, reported in IPC
+    /// handshakes so upgraded CLI binaries can retire an older daemon cleanly.
+    build_id: Option<String>,
     /// Device and inode of `store_path` at [`Self::with_store_path`].
     ///
     /// `None` when that path was not a regular file then. There is nothing to
@@ -318,6 +325,11 @@ pub struct Daemon {
     walk_token: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
     /// Walks started: the cost the settle window exists to bound.
     freshness_walks: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runner used by the background encrypted cache sync coordinator.
+    cache_sync_runner: Arc<dyn crate::cache_sync::CacheSyncRunner>,
+    /// Debounce window after a drain commits a new generation before pushing
+    /// an updated encrypted cache bundle to the relay.
+    cache_push_debounce: Duration,
     /// Runs at the top of every walk, on the walk's thread.
     #[cfg(test)]
     freshness_probe: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -542,6 +554,7 @@ impl Daemon {
             // way.
             serving: Arc::new(tokio::sync::watch::channel(false).0),
             store_path: None,
+            build_id: None,
             #[cfg(unix)]
             opened_store: None,
             drain_write_budget: DEFAULT_DRAIN_WRITE_BUDGET,
@@ -550,6 +563,8 @@ impl Daemon {
             walk_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             walk_token: Arc::new(std::sync::Mutex::new(None)),
             freshness_walks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cache_sync_runner: crate::cache_sync::default_runner(),
+            cache_push_debounce: crate::cache_sync::DEFAULT_CACHE_PUSH_DEBOUNCE,
             #[cfg(test)]
             freshness_probe: None,
             #[cfg(test)]
@@ -572,6 +587,23 @@ impl Daemon {
     /// `settle` instead of [`DEFAULT_FRESHNESS_SETTLE`].
     pub fn with_freshness_settle(mut self, settle: Duration) -> Self {
         self.freshness_settle = settle;
+        self
+    }
+
+    /// Override the debounce window before pushing a settled generation to the
+    /// remote encrypted DevMap cache.
+    pub fn with_cache_push_debounce(mut self, debounce: Duration) -> Self {
+        self.cache_push_debounce = debounce;
+        self
+    }
+
+    /// Substitute the cache sync runner (used by tests to verify attach-time
+    /// pulls and debounced pushes without hitting a live relay).
+    pub fn with_cache_sync_runner(
+        mut self,
+        runner: Arc<dyn crate::cache_sync::CacheSyncRunner>,
+    ) -> Self {
+        self.cache_sync_runner = runner;
         self
     }
 
@@ -601,6 +633,13 @@ impl Daemon {
             .preinstalled_signals
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(signals);
+        self
+    }
+
+    /// Record the build identifier of the binary hosting this daemon so IPC
+    /// handshakes can detect an upgraded CLI and retire the daemon cleanly.
+    pub fn with_build_id(mut self, build_id: impl Into<String>) -> Self {
+        self.build_id = Some(build_id.into());
         self
     }
 
@@ -1894,6 +1933,12 @@ impl Daemon {
         }
         let discovery = inventory.coverage();
         extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+        let full_resolve_scope = matches!(write_scope, DrainWriteScope::Full);
+        let reuse_change_state = if full_resolve_scope {
+            None
+        } else {
+            Some(changed_file_state(&self.store, &extractions)?)
+        };
         let mut resolver = Resolver::new();
         resolver.index_project_manifests(&manifests);
         resolver.index_extractions(&extractions);
@@ -1902,12 +1947,55 @@ impl Daemon {
             &self.root,
             extractions.iter().map(|ext| ext.file_path.as_str()),
         ));
-        let resolution = resolver.resolve_all(&extractions)?;
+        drop(manifests);
+        let limits = ResolutionLimits::default();
+        let resolver_degraded_reason = resolver.degraded_reason();
+        let disabled_rung = resolver_degraded_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+        let loaded = load_resolution_reuse(
+            &self.root,
+            &self.store,
+            &resolver,
+            &extractions,
+            reuse_change_state.as_ref(),
+            full_resolve_scope,
+            false,
+            disabled_rung,
+            &limits,
+        )?;
+        let LoadedReuse {
+            files: reused_files,
+            usage: saved_usage,
+            diagnostics: reuse_diagnostics,
+        } = loaded;
+        for line in &reuse_diagnostics {
+            debug!("{line}");
+        }
+        drop(reuse_diagnostics);
+        let mut reused_any = !reused_files.is_empty();
+        let mut outcome =
+            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
+            debug!("resolution reuse: daemon drain falling back to full resolve");
+            drop(outcome);
+            reused_any = false;
+            outcome = resolver.resolve_all_with_limits_reusing(
+                &extractions,
+                limits,
+                std::collections::BTreeMap::new(),
+            )?;
+        }
+        drop(resolver);
+        let produced = outcome.produced;
+        let full_resolve = !reused_any;
+        let usage = outcome.budget;
+        let resolution = outcome.result;
         let mut analysis = analyze_with_discovery(&extractions, &resolution, discovery);
         // What `devmap build` records about its own resolver run, recorded the
         // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
         // same old payloads.
-        if let Some(reason) = resolver.degraded_reason() {
+        if let Some(reason) = resolver_degraded_reason {
             analysis.qualify(&reason);
         }
         // The reading the carry-forward decision was made against, not a fresh
@@ -1966,6 +2054,30 @@ impl Daemon {
             excluded_by_policy.as_deref(),
             Some(&policy_rule_set),
         )?;
+
+        // Update the shared resolution-reuse cache so subsequent CLI builds and
+        // daemon drains reuse unchanged files instead of seeing an unbound cache.
+        // The generation is already committed; a cache failure is logged and
+        // must not fail the drain.
+        if disabled_rung {
+            if let Err(error) = unbind_reuse_cache(&self.root) {
+                warn!(
+                    "resolution reuse: could not unbind reuse cache during degraded drain: {error}"
+                );
+            }
+        } else if let Err(error) = persist_resolution_reuse(
+            &self.root,
+            &self.store,
+            generation_id,
+            &extractions,
+            &produced,
+            full_resolve,
+            &limits,
+            usage,
+        ) {
+            warn!("resolution reuse: generation {generation_id} committed but reuse cache update failed: {error}");
+        }
+        drop(produced);
 
         // Bound retention on the write path that runs most often. An always-on
         // watcher commits a generation per edit batch, and each one carries a
@@ -2114,7 +2226,17 @@ impl Daemon {
             info!("bounded-idle retirement disabled (DEVMAP_MAX_IDLE_SECS=0)");
         }
 
-        let state = Arc::new(crate::protocol::ServeState::default());
+        let mut state_val = crate::protocol::ServeState::with_identity(
+            crate::protocol::ServeIdentity {
+                build_id: self.build_id.clone(),
+                store_path: self.store_path.clone(),
+                started_executable: started_as.clone(),
+            },
+            Arc::clone(&self.shutdown),
+        );
+        state_val.owner_root = Some(self.root.clone());
+        state_val.cache_sync.seed_from_env();
+        let state = Arc::new(state_val);
         state.unapplied.begin_initial_sweep();
         let max_idle = self.resolved_max_idle();
 
@@ -2185,6 +2307,18 @@ impl Daemon {
         // not aged out. The guard clears it however this loop leaves.
         let _watching = WatcherLive::mark(&self.store);
 
+        // IPC queries read through a bounded pool of read-only handles sharing
+        // `self.store`'s live-watcher and freshness state, while the watcher
+        // callback and background drain worker keep `self.store` for writes.
+        let reader_pool_path = self
+            .store_path
+            .clone()
+            .or_else(|| self.store.db_path().map(std::path::Path::to_path_buf));
+        let reader_pool = Arc::new(crate::protocol::DaemonReaderPool::new(
+            Arc::clone(&self.store),
+            reader_pool_path,
+        ));
+
         #[cfg(unix)]
         let mut ipc_task = AbortTaskOnDrop({
             let server = crate::protocol::UnixIpcServer::bind(&self.ipc_path)?;
@@ -2192,13 +2326,11 @@ impl Daemon {
             // so this is where the endpoint is live — before the accept loop is
             // even spawned, exactly as a connecting client sees it.
             self.announce_serving();
-            let store = Arc::clone(&self.store);
-            tokio::spawn(server.run(store, Arc::clone(&state)))
+            tokio::spawn(server.run_with_pool(reader_pool, Arc::clone(&state)))
         });
 
         #[cfg(windows)]
         let mut ipc_task = AbortTaskOnDrop({
-            let store = Arc::clone(&self.store);
             let state = Arc::clone(&state);
             let name = self.ipc_path.to_string_lossy().into_owned();
             // The named pipe's first instance is created inside the loop rather
@@ -2207,8 +2339,10 @@ impl Daemon {
             // would announce a spawned task, not a live endpoint.
             let serving = self.clone();
             tokio::spawn(async move {
-                crate::protocol::run_named_pipe(store, &name, state, || serving.announce_serving())
-                    .await
+                crate::protocol::run_named_pipe_with_pool(reader_pool, &name, state, || {
+                    serving.announce_serving()
+                })
+                .await
             })
         });
 
@@ -2302,6 +2436,28 @@ impl Daemon {
         let mut verdict_due: Option<tokio::time::Instant> = None;
         let mut verdict_walk: Option<tokio::task::JoinHandle<anyhow::Result<Duration>>> = None;
         let mut walk_token: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+        enum CacheSyncJobOutcome {
+            Pull(Result<(), String>),
+            Push {
+                generation: Option<u32>,
+                result: Result<(), String>,
+            },
+        }
+        let mut cache_push_due: Option<tokio::time::Instant> = None;
+        let mut cache_sync_task: Option<tokio::task::JoinHandle<CacheSyncJobOutcome>> = None;
+        if state.cache_sync.take_pull_request() {
+            if let Some(creds) = state.cache_sync.credentials() {
+                state.cache_sync.begin_pull();
+                let runner = Arc::clone(&self.cache_sync_runner);
+                let root = self.root.clone();
+                cache_sync_task = Some(tokio::task::spawn_blocking(move || {
+                    let res = runner
+                        .run_pull(&root, &creds)
+                        .map_err(|err| crate::cache_sync::scrub_secrets(&err.to_string(), &creds));
+                    CacheSyncJobOutcome::Pull(res)
+                }));
+            }
+        }
         // An untouched activity record means no consumer ever spoke to this
         // daemon — idle time runs from loop start, not from zero. That is the
         // orphan case: spawned, used once, client died, nothing left to ask.
@@ -2371,6 +2527,47 @@ impl Daemon {
                         Err(error) => warn!(
                             "post-drain freshness verification task failed: {error}"
                         ),
+                    }
+                }
+                _ = state.cache_sync.notified(), if cache_sync_task.is_none() => {
+                    if state.cache_sync.take_pull_request() {
+                        if let Some(creds) = state.cache_sync.credentials() {
+                            state.cache_sync.begin_pull();
+                            let runner = Arc::clone(&self.cache_sync_runner);
+                            let root = self.root.clone();
+                            cache_sync_task = Some(tokio::task::spawn_blocking(move || {
+                                let res = runner.run_pull(&root, &creds).map_err(|err| {
+                                    crate::cache_sync::scrub_secrets(&err.to_string(), &creds)
+                                });
+                                CacheSyncJobOutcome::Pull(res)
+                            }));
+                        }
+                    }
+                }
+                joined = async {
+                    match cache_sync_task.as_mut() {
+                        Some(task) => task.await,
+                        None => std::future::pending().await,
+                    }
+                }, if cache_sync_task.is_some() => {
+                    cache_sync_task = None;
+                    match joined {
+                        Ok(CacheSyncJobOutcome::Pull(outcome)) => {
+                            if let Err(ref err) = outcome {
+                                warn!("background devmap cache pull failed: {err}");
+                            }
+                            state.cache_sync.finish_pull(outcome);
+                        }
+                        Ok(CacheSyncJobOutcome::Push { generation, result }) => {
+                            if let Err(ref err) = result {
+                                warn!("background devmap cache push failed: {err}");
+                            }
+                            state.cache_sync.finish_push(generation, result);
+                        }
+                        Err(error) => {
+                            warn!("background devmap cache sync task failed: {error}");
+                            state.cache_sync.finish_pull(Err(format!("cache sync task failed: {error}")));
+                        }
                     }
                 }
                 _ = ticker.tick() => {
@@ -2467,7 +2664,7 @@ impl Daemon {
                             ),
                         }
                     }
-                    if should_retire_for_new_binary(started_as, executable_identity()) {
+                    if should_retire_for_new_binary(&started_as, &executable_identity()) {
                         info!(
                             "devmap binary changed on disk since this daemon started; \
                              retiring so the next client gets the current kernel \
@@ -2499,6 +2696,59 @@ impl Daemon {
                                 Ok(_) => {}
                                 Err(error) => {
                                     break LoopExit::ReleaseEndpoint(Err(error.into()));
+                                }
+                            }
+                        }
+                    }
+                    if cache_sync_task.is_none() {
+                        if state.cache_sync.take_pull_request() {
+                            if let Some(creds) = state.cache_sync.credentials() {
+                                state.cache_sync.begin_pull();
+                                let runner = Arc::clone(&self.cache_sync_runner);
+                                let root = self.root.clone();
+                                cache_sync_task = Some(tokio::task::spawn_blocking(move || {
+                                    let res = runner.run_pull(&root, &creds).map_err(|err| {
+                                        crate::cache_sync::scrub_secrets(&err.to_string(), &creds)
+                                    });
+                                    CacheSyncJobOutcome::Pull(res)
+                                }));
+                            }
+                        } else if let Some(due) = cache_push_due {
+                            let now = tokio::time::Instant::now();
+                            if now >= due {
+                                if self.freshness_walk_blocked() {
+                                    cache_push_due = Some(now + self.cache_push_debounce);
+                                } else {
+                                    cache_push_due = None;
+                                    if let Some(creds) = state.cache_sync.credentials() {
+                                        let latest_gen = self
+                                            .store
+                                            .status("daemon")
+                                            .ok()
+                                            .and_then(|s| s.latest_generation);
+                                        if latest_gen.is_some()
+                                            && latest_gen != state.cache_sync.last_synced_generation()
+                                        {
+                                            state.cache_sync.begin_push();
+                                            let runner = Arc::clone(&self.cache_sync_runner);
+                                            let root = self.root.clone();
+                                            cache_sync_task =
+                                                Some(tokio::task::spawn_blocking(move || {
+                                                    let res = runner
+                                                        .run_push(&root, &creds)
+                                                        .map_err(|err| {
+                                                            crate::cache_sync::scrub_secrets(
+                                                                &err.to_string(),
+                                                                &creds,
+                                                            )
+                                                        });
+                                                    CacheSyncJobOutcome::Push {
+                                                        generation: latest_gen,
+                                                        result: res,
+                                                    }
+                                                }));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2655,6 +2905,8 @@ impl Daemon {
                             // this arms the next one.
                             verdict_due =
                                 Some(tokio::time::Instant::now() + self.freshness_settle);
+                            cache_push_due =
+                                Some(tokio::time::Instant::now() + self.cache_push_debounce);
                         }
                         Err(err) => {
                             // A failed drain is the loudest symptom of a
@@ -7253,7 +7505,7 @@ mod tests {
                 &daemon.store,
                 crate::protocol::IpcRequest {
                     version: crate::protocol::PROTOCOL_VERSION,
-                    command: crate::protocol::IpcCommand::Status,
+                    command: crate::protocol::IpcCommand::Status { summary: false },
                 },
                 &devmap_query::Cancel::new(),
                 unapplied,
@@ -7349,7 +7601,7 @@ mod tests {
             store,
             crate::protocol::IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: crate::protocol::IpcCommand::Status,
+                command: crate::protocol::IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             unapplied,

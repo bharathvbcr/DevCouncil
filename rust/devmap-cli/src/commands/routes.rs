@@ -29,21 +29,27 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_file_bytes,
     } = args;
     let read_store = open_for_read(cli)?;
-    let (root, graph) = match &read_store {
-        ReadStore::Plain(store) => (
-            repo_root_for(store, path)?,
-            devmap_query::graph_core_for_store(store)?,
-        ),
-        ReadStore::Stacked(stacked) => (
-            stacked.worktree_root().to_path_buf(),
-            devmap_query::graph_core_for_stacked(stacked)?,
-        ),
-    };
     let budget = scan_budget(*max_files, *max_file_bytes);
-    let mut mapped = devmap_query::api_routes::route_map(&root, &graph, &budget);
-    if let Some(filter) = filter {
-        devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
-    }
+    let mapped = match &read_store {
+        ReadStore::Plain(store) => {
+            let root = repo_root_for(store, path)?;
+            devmap_query::api_routes::route_map_from_store(
+                &root,
+                store,
+                &budget,
+                filter.as_deref(),
+            )?
+        }
+        ReadStore::Stacked(stacked) => {
+            let root = stacked.worktree_root().to_path_buf();
+            let graph = devmap_query::graph_core_for_stacked(stacked)?;
+            let mut mapped = devmap_query::api_routes::route_map(&root, &graph, &budget);
+            if let Some(filter) = filter {
+                devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
+            }
+            mapped
+        }
+    };
     if cli.json {
         read_store.emit_answer(cli, mapped)?;
     } else {
