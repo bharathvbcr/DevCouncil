@@ -230,3 +230,7 @@ required-features = ["parse"]
 [[test]]
 name = "package_manifests_roundtrip"
 required-features = ["parse"]
+
+[[test]]
+name = "symbol_sizes_excluding"
+required-features = ["parse"]

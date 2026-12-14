@@ -251,12 +251,18 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
-    pub(super) fn latest_repo_root(&self) -> anyhow::Result<Option<String>> {
+    /// Unified current-generation view over this engine's stacked overlay
+    /// (when attached) or its plain base store.
+    pub(crate) fn view(&self) -> &dyn crate::query_view::QueryView {
         if let Some(stacked) = self.stacked {
-            Ok(Some(stacked.worktree_root().to_string_lossy().into_owned()))
+            stacked
         } else {
-            Ok(self.store.latest_repo_root()?)
+            self.store
         }
+    }
+
+    pub(super) fn latest_repo_root(&self) -> anyhow::Result<Option<String>> {
+        self.view().latest_repo_root()
     }
 
     pub(super) fn latest_scope_inputs(
@@ -3258,12 +3264,10 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
             devmap_store::checked_min_confidence(min_confidence)?;
+            let view = self.view();
             let dead_filter = match filter {
                 Some(f) => {
-                    let repo_root = self
-                        .stacked
-                        .map(|s| s.worktree_root().to_string_lossy().into_owned())
-                        .or_else(|| self.store.latest_repo_root().ok().flatten());
+                    let repo_root = view.latest_repo_root().ok().flatten();
                     let mut paths = Vec::with_capacity(f.paths().len());
                     for raw in f.paths() {
                         let rel = crate::scope::relative_to_root(raw, repo_root.as_deref())?;
@@ -3299,11 +3303,7 @@ impl<'a> StoreQueryEngine<'a> {
             // and reports `truncated` for the right reason.
             let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
             self.cancel.check()?;
-            let page = if let Some(stacked) = self.stacked {
-                stacked.dead_page_filtered(limit, dead_filter.as_ref(), &self.cancel)?
-            } else {
-                self.store.dead_page_filtered(limit, dead_filter.as_ref())?
-            };
+            let page = view.dead_page_filtered(limit, dead_filter.as_ref(), &self.cancel)?;
             let Some(page) = page else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "no persisted generation is available".to_string(),
@@ -3351,10 +3351,7 @@ impl<'a> StoreQueryEngine<'a> {
                         .to_string(),
                 );
             }
-            let unwired_dropped = self.stacked.and_then(|s| s.unwired_dropped_reason());
-            if let Some(reason) = unwired_dropped {
-                response.unwired_incomplete = Some(reason);
-            } else if let Some(scan) = page.unwired {
+            if let Some(scan) = page.unwired {
                 response.unwired_excluded = Some(scan.excluded());
                 response.unwired_candidates = Some(scan.paths);
             } else {
@@ -3611,7 +3608,8 @@ impl<'a> StoreQueryEngine<'a> {
                     message: "min_bytes must be at least 1".to_string(),
                 }));
             }
-            if self.store.latest_generation_id()?.is_none() {
+            let view = self.view();
+            if view.latest_generation_id()?.is_none() {
                 let reason = "no persisted generation is available";
                 return Ok(BloatReport {
                     oversized_symbols: unavailable_response(ResolutionAvailability::Unavailable {
@@ -3628,16 +3626,12 @@ impl<'a> StoreQueryEngine<'a> {
                 });
             }
             self.cancel.check()?;
-            let (mut records, unrecognized) = if let Some(stacked) = self.stacked {
-                stacked.latest_symbol_sizes()?
-            } else {
-                self.store.latest_symbol_sizes()?
-            };
+            let (mut records, unrecognized) = view.latest_symbol_sizes()?;
             self.cancel.check()?;
             let scoped_unrecognized = match under {
                 None => unrecognized,
                 Some(raw) => {
-                    let root = self.latest_repo_root()?;
+                    let root = view.latest_repo_root()?;
                     let scope = clone_path_scope(raw, root.as_deref())
                         .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
                     let indexed = records
@@ -3770,11 +3764,7 @@ impl<'a> StoreQueryEngine<'a> {
             }
             self.cancel.check()?;
 
-            let (symbol_sizes, _) = if let Some(stacked) = self.stacked {
-                stacked.latest_symbol_sizes()?
-            } else {
-                self.store.latest_symbol_sizes()?
-            };
+            let (symbol_sizes, _) = self.view().latest_symbol_sizes()?;
             self.cancel.check()?;
 
             let churn = match kind {
@@ -3900,12 +3890,9 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<DiagnosticsReport> {
         self.exit(|| {
             self.cancel.check()?;
-            let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-                stacked.delta_source_freshness()
-            } else {
-                SourceFreshness::from_store(self.store.query_source_freshness())
-            };
-            let Some(gen_before) = self.store.latest_generation_id()? else {
+            let view = self.view();
+            let freshness = view.source_freshness();
+            let Some(gen_before) = view.latest_generation_id()? else {
                 let reason = "no persisted generation is available".to_string();
                 return Ok(DiagnosticsReport {
                     schema_version: DIAGNOSTICS_SCHEMA_VERSION,
@@ -3938,7 +3925,7 @@ impl<'a> StoreQueryEngine<'a> {
                 });
             };
 
-            let repo_root = self.latest_repo_root()?;
+            let repo_root = view.latest_repo_root()?;
             let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
             let in_scope = |file_path: &str| -> bool {
                 scoped_paths.is_empty()
@@ -3963,11 +3950,7 @@ impl<'a> StoreQueryEngine<'a> {
                     .clamp(512, 8192)
             };
             self.cancel.check()?;
-            let dead_page = if let Some(stacked) = self.stacked {
-                stacked.dead_page(dead_limit, &self.cancel)?
-            } else {
-                self.store.dead_page(dead_limit)?
-            };
+            let dead_page = view.dead_page_filtered(dead_limit, None, &self.cancel)?;
             let mut dead = match dead_page {
                 None => unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "no persisted generation is available".to_string(),
@@ -4032,11 +4015,7 @@ impl<'a> StoreQueryEngine<'a> {
             // 2. Clones (scoped to groups touching any scoped path, keeping
             // every member of matching groups so the duplicate location is visible).
             self.cancel.check()?;
-            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
-                stacked.latest_clone_candidates()?
-            } else {
-                self.store.latest_clone_candidates()?
-            };
+            let (candidates, unsigned) = view.latest_clone_candidates()?;
             self.cancel.check()?;
             let summary = devmap_analyze::group_clones(&candidates, unsigned);
             let matching_clones: Vec<_> = summary
@@ -4057,18 +4036,19 @@ impl<'a> StoreQueryEngine<'a> {
 
             // 3. Extractions + edges for unwired_candidates and graph_intel.
             self.cancel.check()?;
-            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            let extractions = view.latest_extractions_cancellable(&self.cancel)?;
             self.cancel.check()?;
-            let edges = self
-                .store
-                .latest_edges(0.0)?
-                .into_iter()
-                .enumerate()
-                .map(|(index, edge)| {
-                    self.cancel.check_every(index + 1)?;
-                    resolved_edge_from_stored(edge)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut edges = Vec::new();
+            if let Some((_, index)) = view.generation_edges_with_id(&self.cancel)? {
+                edges.reserve(index.len());
+                for id in 0..index.len() as u32 {
+                    self.cancel.check_every(id as usize + 1)?;
+                    if !index.admits(id, 0.0) {
+                        continue;
+                    }
+                    edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
+                }
+            }
             self.cancel.check()?;
 
             let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
@@ -4139,7 +4119,7 @@ impl<'a> StoreQueryEngine<'a> {
             // Verify single-generation consistency: if the store advanced while
             // we were reading, mark the sections incomplete rather than
             // presenting a torn snapshot as clean.
-            let gen_after = self.store.latest_generation_id()?;
+            let gen_after = view.latest_generation_id()?;
             if gen_after != Some(gen_before) {
                 let torn = format!(
                     "index generation changed during diagnostics read (started at {gen_before}, ended at {gen_after:?})"
@@ -4602,7 +4582,7 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         opts: &crate::arch_check::ArchCheckOptions,
     ) -> anyhow::Result<crate::arch_check::ArchCheckReport> {
-        crate::arch_check::arch_check_report(self.store, opts)
+        crate::arch_check::arch_check_report_on_view(self.view(), &self.cancel, opts)
     }
 
     /// The symbol rows a ranking runs over: the whole latest generation, or

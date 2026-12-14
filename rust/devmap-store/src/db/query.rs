@@ -2591,6 +2591,19 @@ impl Store {
     /// tuple element counts rows whose persisted `kind` this binary does not
     /// recognize so they are still accounted for in the unmeasured denominator.
     pub fn latest_symbol_sizes(&self) -> Result<(Vec<SymbolSizeRecord>, usize)> {
+        self.latest_symbol_sizes_excluding(&std::collections::HashSet::new())
+    }
+
+    /// Like [`Self::latest_symbol_sizes`], skipping every row whose `path` is
+    /// in `excluded_paths` before counting unrecognized symbol kinds.
+    ///
+    /// Used by `StackedStore::latest_symbol_sizes` to exclude tombstoned and
+    /// modified base files before adding delta symbols so deleted or edited
+    /// files do not inflate `unmeasured_symbols`.
+    pub fn latest_symbol_sizes_excluding(
+        &self,
+        excluded_paths: &std::collections::HashSet<&str>,
+    ) -> Result<(Vec<SymbolSizeRecord>, usize)> {
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
@@ -2623,6 +2636,9 @@ impl Store {
         let mut unrecognized = 0usize;
         for row in rows {
             let (path, name, qn, kind, start, end, is_exported, nodes) = row?;
+            if excluded_paths.contains(path.as_str()) {
+                continue;
+            }
             let Some(kind) = SymbolKind::from_persisted(&kind) else {
                 unrecognized += 1;
                 continue;

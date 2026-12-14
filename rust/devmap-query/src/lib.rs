@@ -42,6 +42,7 @@ mod page;
 pub mod params;
 pub mod path_norm;
 pub mod query_match;
+pub(crate) mod query_view;
 pub mod recovery;
 pub mod rung;
 pub mod scope;

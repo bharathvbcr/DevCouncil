@@ -1781,6 +1781,7 @@ struct CachedDeadAnalysis {
     generation: u32,
     analysis: Option<devmap_analyze::model::AnalysisDisclosure>,
     dead_clusters: Option<devmap_analyze::DeadClusterScan>,
+    unwired: Option<devmap_analyze::UnwiredScan>,
     /// All non-exempt dead rows, sorted identically to `Store::dead_symbols_page_in`
     /// (`confidence DESC, file_path ASC, symbol_name ASC, ordinal ASC`).
     non_exempt_rows: Vec<devmap_analyze::DeadSymbolReport>,
@@ -2037,56 +2038,11 @@ impl StackedStore {
         ))
     }
 
-    /// Why the base's unwired-file scan is not reported over this lane, or
-    /// `None` when the delta changes nothing. The scan is a whole-graph pass
-    /// over the base; a delta that adds or removes imports or files makes the
-    /// base's unwired list stale, so it is dropped rather than passed through.
+    /// Legacy hook retained for API compatibility. Unwired candidates are now
+    /// recomputed over the merged graph on dirty stacked lanes inside
+    /// `recompute_dead_analysis`, so this always returns `None`.
     pub fn unwired_dropped_reason(&self) -> Option<String> {
-        let delta = self.delta_files_summary()?;
-        Some(format!(
-            "unwired candidates are not reported over this lane: the base's unwired scan cannot see the stacked delta, which {delta}; run `devmap build` for the unwired-file list"
-        ))
-    }
-
-    /// "edits or adds N file(s) (..) and deletes M (..)" for the delta, or
-    /// `None` when it changes nothing.
-    fn delta_files_summary(&self) -> Option<String> {
-        if !self.has_delta_changes() {
-            return None;
-        }
-        let mut edited: Vec<String> = self
-            .overlay
-            .modified_files
-            .keys()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let mut deleted: Vec<String> = self
-            .overlay
-            .tombstoned_files
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        edited.sort();
-        deleted.sort();
-        let name = |files: &[String]| {
-            let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
-            format!(
-                "{}{}",
-                shown.join(", "),
-                if files.len() > shown.len() {
-                    ", ..."
-                } else {
-                    ""
-                }
-            )
-        };
-        Some(format!(
-            "edits or adds {} file(s) ({}) and deletes {} ({})",
-            edited.len(),
-            name(&edited),
-            deleted.len(),
-            name(&deleted)
-        ))
+        None
     }
 
     /// What a lane answer may be missing, or `None` when it is complete.
@@ -3509,10 +3465,14 @@ impl StackedStore {
             }),
         });
 
+        let unwired = devmap_analyze::unwired_candidates(&extractions, &resolution.edges);
+        cancel.check()?;
+
         let built = Arc::new(CachedDeadAnalysis {
             generation,
             analysis,
             dead_clusters: Some(dead_clusters),
+            unwired: Some(unwired),
             non_exempt_rows,
             non_exempt_kinds,
             total_non_exempt,
@@ -3547,16 +3507,13 @@ impl StackedStore {
         let Some(cached) = self.recompute_dead_analysis(cancel)? else {
             return Ok(None);
         };
-        // The unwired scan needs the base's manifest and entry roots and is not
-        // recomputed over the merged graph; the engine reports
-        // `unwired_dropped_reason` for a dirty lane instead.
         let Some(f) = filter.filter(|f| !f.is_empty()) else {
             let rows = cached.non_exempt_rows.iter().take(limit).cloned().collect();
             return Ok(Some(DeadPage {
                 generation: cached.generation,
                 analysis: cached.analysis.clone(),
                 dead_clusters: cached.dead_clusters.clone(),
-                unwired: None,
+                unwired: cached.unwired.clone(),
                 rows,
                 total_non_exempt: cached.total_non_exempt,
                 excluded: cached.excluded.clone(),
@@ -3617,16 +3574,20 @@ impl StackedStore {
                 .map(|((lang, reason), count)| (lang, reason, count)),
         );
         let mut dead_clusters = cached.dead_clusters.clone();
+        let mut unwired = cached.unwired.clone();
         if !f.paths.is_empty() || !f.languages.is_empty() {
             if let Some(ref mut scan) = dead_clusters {
                 scan.unreachable_files.retain(|path| file_matches(path));
+            }
+            if let Some(ref mut scan) = unwired {
+                scan.paths.retain(|path| file_matches(path));
             }
         }
         Ok(Some(DeadPage {
             generation: cached.generation,
             analysis: cached.analysis.clone(),
             dead_clusters,
-            unwired: None,
+            unwired,
             rows,
             total_non_exempt,
             excluded,
@@ -3889,16 +3850,23 @@ impl StackedStore {
     }
 
     pub fn latest_symbol_sizes(&self) -> Result<(Vec<devmap_analyze::SymbolSizeRecord>, usize)> {
-        let (mut records, unrecognized) = self.base.latest_symbol_sizes()?;
         if !self.has_delta_changes() {
-            return Ok((records, unrecognized));
+            return Ok(self.base.latest_symbol_sizes()?);
         }
-        records.retain(|rec| {
-            let p = Path::new(&rec.file_path);
-            !self.overlay.is_file_tombstoned(p)
-                && !self.overlay.modified_files.contains_key(p)
-                && !self.overlay.is_symbol_tombstoned(&rec.qualified_name)
-        });
+        let mut excluded_paths: HashSet<&str> = HashSet::new();
+        for path in &self.overlay.tombstoned_files {
+            if let Some(s) = path.to_str() {
+                excluded_paths.insert(s);
+            }
+        }
+        for path in self.overlay.modified_files.keys() {
+            if let Some(s) = path.to_str() {
+                excluded_paths.insert(s);
+            }
+        }
+        let (mut records, unrecognized) =
+            self.base.latest_symbol_sizes_excluding(&excluded_paths)?;
+        records.retain(|rec| !self.overlay.is_symbol_tombstoned(&rec.qualified_name));
         let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
         dirty_paths.sort();
         for path in dirty_paths {
