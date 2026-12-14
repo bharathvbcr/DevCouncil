@@ -61,8 +61,8 @@ fn sample_files() -> Vec<(&'static str, &'static str)> {
             "def caller_e(obj):\n    obj.target_fn()\n",
         ),
         (
-            "infra/main.tf",
-            "resource \"null_resource\" \"demo\" {}\n",
+            "legacy/util.cfc",
+            "<cfcomponent>\n  <cffunction name=\"region\">\n  </cffunction>\n</cfcomponent>\n",
         ),
     ]
 }
@@ -87,7 +87,7 @@ fn run_pipeline(
 
 #[test]
 fn summary_snapshot_persists_and_matches_live_sqlite_ledger() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = tmp_dir("parity");
@@ -134,10 +134,10 @@ fn summary_snapshot_persists_and_matches_live_sqlite_ledger() {
     assert!(py_meta.is_clean);
     assert!(!py_meta.is_call_blind);
 
-    let tf_meta = summary
-        .file_meta("infra/main.tf")
-        .expect("main.tf metadata");
-    assert!(tf_meta.is_call_blind);
+    let cfc_meta = summary
+        .file_meta("legacy/util.cfc")
+        .expect("util.cfc metadata");
+    assert!(cfc_meta.is_call_blind);
     assert!(summary.file_meta("does/not/exist.py").is_none());
 
     // Exact parity with live SQLite for `by_callee`, `by_source_symbol`, and `by_source_file`.

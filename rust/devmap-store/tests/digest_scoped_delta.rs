@@ -1247,7 +1247,8 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, 35);
+    // v35–v40 each raised the store schema; the reader floor stays at v30.
+    assert_eq!(version, devmap_store::CURRENT_SCHEMA_VERSION);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);

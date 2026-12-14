@@ -225,7 +225,13 @@ required-features = ["parse"]
 name = "v31_edge_snapshot_and_status_summary"
 required-features = ["parse"]
 
-# v35: precomputed per-generation symbol, file-metadata, and bounded unattributed-site
+# Package manifest (schema v39) round-trip and pruning tests build generations from
+# extracted source and write them with `save_generation_with_opts`.
+[[test]]
+name = "package_manifests_roundtrip"
+required-features = ["parse"]
+
+# v40: precomputed per-generation symbol, file-metadata, and bounded unattributed-site
 # summary snapshots.
 [[test]]
 name = "v35_generation_summary_snapshot"
