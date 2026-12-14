@@ -411,6 +411,8 @@ async fn every_published_default_is_the_default_that_is_applied() {
             // both arms refuse alike — the same plain statement as for the
             // git-joined pair above.
             "devmap_semantic_conflicts" => json!({"target_a": "main", "target_b": "HEAD"}),
+            "devmap_workspace_clones" => json!({"repo_path": app}),
+            "devmap_workspace_dead" => json!({"repo_path": app}),
             other => panic!("tool {other} has no fixture in this gate"),
         };
 

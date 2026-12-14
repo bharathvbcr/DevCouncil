@@ -1554,6 +1554,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_federate_impact", "federate_impact"),
     ("devmap_architecture", "architecture"),
     ("devmap_semantic_conflicts", "semantic_conflicts"),
+    ("devmap_workspace_clones", "workspace_clones"),
+    ("devmap_workspace_dead", "workspace_dead"),
 ];
 
 /// The declared tool names, in published order.
@@ -2531,6 +2533,40 @@ as a change that affects nothing.",
                 "additionalProperties": false
             }),
         ),
+        "workspace_clones" => (
+            "Find exact and structural duplicate code across every healthy repository this repository's own workspace registry declares, joining persisted 64-bit hashes without re-parsing source files. Every member carries `repo` and `repository.root`. Filter by `kind` (`exact` or `structural`), `min_nodes`, or `cross_repo_only` (groups spanning 2+ repositories). Read `unavailable` and `walk_incomplete_reasons` before treating an empty `groups` list as clean; `signed_symbols` and `unsigned_symbols` give the denominator across queried stores.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["exact", "structural"],
+                        "description": "Filter by clone kind (`exact` or `structural`). Omit for both."},
+                    "min_nodes": {"type": "integer", "minimum": 0, "default": 0,
+                        "description": "Minimum AST node count for reported clone groups."},
+                    "cross_repo_only": {"type": "boolean", "default": false,
+                        "description": "When true, only return clone groups with members in two or more distinct repositories."},
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
+                        "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
+                        "description": "Clone groups to return; `total` still counts all matching groups."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "workspace_dead" => (
+            "Evaluate exported symbols that single-repo liveness exempted (`EXPORTED_NOT_EXAMINED_REASON`) across every repository this repository's own workspace registry declares, checking direct cross-repo imports and bounded transitive re-export chains. Separates `unused_exports` from `active_exports` (with consumer evidence). Never marks an exported symbol `confirmed_dead` when any repository is degraded, unexamined, or has unresolved dynamic imports or depth-capped/cyclic re-export chains — read `coverage_complete`, `unavailable`, and `walk_incomplete_reasons`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source_repo": {"type": "string", "maxLength": 4096,
+                        "description": "Optional registered repository to restrict candidate exported symbols to; every declared repository is still scanned as a consumer."},
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
+                        "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
+                        "description": "Exported symbols to return across `unused_exports` and `active_exports`; `total` still counts all examined exports."}
+                },
+                "additionalProperties": false
+            }),
+        ),
         "literals" => (
             "Where a string constant is written. Matches the literal text, not a symbol name. \
 By default the value contains the query anywhere, so sky-time matches --sky-time and session. \
@@ -2772,6 +2808,11 @@ fn describe_output(cmd: &str) -> Value {
                     "description": "The same per-language attribution rate `devmap build` \
             prints, persisted on the generation. Includes `by_language`. Null when no generation \
             exists or the summary predates the field — unexplained is not zero."},
+                "artifacts": {"type": "object",
+                    "description": "Currency of on-disk architectural artifacts (`repo_map.json`, \
+            `code_graph.json`) relative to `generation_id`, read from `<db>.artifacts.json`. Includes \
+            `current`, `written_from_generation`, `store_generation`, `lag_generations`, `reason`, \
+            `outputs`, and `output_generations`."},
                 "candidate_roots": {"type": "array",
                     "description": "MCP roots that currently hold a DevMap store. Present so a \
             shared process can name every repository it could have answered from."},
@@ -3339,6 +3380,70 @@ Candidate list to verify, not a delete list.",
                          "registry_root", "root_confinement", "unavailable", "complete"],
             "additionalProperties": true
         }),
+        "workspace_clones" => json!({
+            "type": "object",
+            "properties": {
+                "groups": {"type": "array",
+                    "description": "Clone groups, each with `kind`, `signature`, `min_nodes`, `repo_count`, `cross_repo`, and `members` carrying `repo` and `repository` (`name`, `root`)."},
+                "signed_symbols": {"type": "integer"},
+                "unsigned_symbols": {"type": "integer"},
+                "repos_queried": {"type": "integer"},
+                "repos_degraded": {"type": "array"},
+                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete_reasons": {"type": "array"},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "registry_root": {"type": "string"},
+                "registry": {"type": "string"},
+                "root_confinement": {"type": "object"},
+                "repos_total": {"type": "integer"},
+                "unavailable": {"type": "array"},
+                "complete": {"type": "boolean"},
+                "source_freshness": {"type": "object"},
+                "queued_ms": {"type": "integer"}
+            },
+            "required": ["groups", "signed_symbols", "unsigned_symbols", "shown", "total",
+                         "truncated", "walk_incomplete", "walk_incomplete_reasons",
+                         "registry_root", "root_confinement", "repos_total", "unavailable",
+                         "complete", "queued_ms"],
+            "additionalProperties": true
+        }),
+        "workspace_dead" => json!({
+            "type": "object",
+            "properties": {
+                "unused_exports": {"type": "array",
+                    "description": "Exported symbols with zero workspace consumers (`confirmed_dead` only when `coverage_complete` is true, else `unverified_unused`)."},
+                "active_exports": {"type": "array",
+                    "description": "Exported symbols consumed directly or through transitive re-exports, with `consumers` evidence."},
+                "examined_exports": {"type": "integer"},
+                "confirmed_dead_count": {"type": "integer"},
+                "unverified_unused_count": {"type": "integer"},
+                "active_count": {"type": "integer"},
+                "coverage_complete": {"type": "boolean"},
+                "repos_queried": {"type": "integer"},
+                "repos_degraded": {"type": "array"},
+                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete_reasons": {"type": "array"},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "registry_root": {"type": "string"},
+                "registry": {"type": "string"},
+                "root_confinement": {"type": "object"},
+                "repos_total": {"type": "integer"},
+                "unavailable": {"type": "array"},
+                "complete": {"type": "boolean"},
+                "source_freshness": {"type": "object"},
+                "queued_ms": {"type": "integer"}
+            },
+            "required": ["unused_exports", "active_exports", "examined_exports",
+                         "confirmed_dead_count", "unverified_unused_count", "active_count",
+                         "coverage_complete", "shown", "total", "truncated", "walk_incomplete",
+                         "walk_incomplete_reasons", "registry_root", "root_confinement",
+                         "repos_total", "unavailable", "complete", "queued_ms"],
+            "additionalProperties": true
+        }),
         "literals" => json!({
             "type": "object",
             "properties": {
@@ -3536,7 +3641,8 @@ pub fn mcp_contract_json() -> Value {
                 "budget_refused",
                 "edge_resolution_source",
                 "edge_confidence_mismatches",
-                "resolution_rate"
+                "resolution_rate",
+                "artifacts"
             ],
             "properties": {
                 "generation_id": {"type": ["integer", "null"]},
@@ -3566,7 +3672,8 @@ pub fn mcp_contract_json() -> Value {
                 "budget_refused": {"type": ["object", "null"]},
                 "edge_resolution_source": {"type": ["string", "null"]},
                 "edge_confidence_mismatches": {"type": ["integer", "null"]},
-                "resolution_rate": {"type": ["object", "null"]}
+                "resolution_rate": {"type": ["object", "null"]},
+                "artifacts": {"type": "object"}
             }
         }
     })
@@ -7697,7 +7804,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 19, "expected 19 non-core tools");
+        assert_eq!(non_core.len(), 21, "expected 21 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
@@ -7814,7 +7921,7 @@ mod cache_open_stat_and_poison_tests {
             live_keys, contract_keys,
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
-        assert_eq!(contract_keys.len(), 28);
+        assert_eq!(contract_keys.len(), 29);
     }
 
     #[tokio::test]

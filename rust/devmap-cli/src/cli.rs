@@ -206,6 +206,8 @@ impl Cli {
             Commands::Dead(_) => "dead",
             Commands::Clones(_) => "clones",
             Commands::Preview(_) => "preview",
+            Commands::Access(_) => "access",
+            Commands::Writers(_) => "writers",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc-drift",
             Commands::Affected(_) => "affected-tests",
@@ -589,6 +591,9 @@ pub(crate) enum Commands {
     Blast(commands::blast::Args),
     /// Range-level breaking-change check over `<since>..HEAD` in one store session.
     DiffCheck(commands::diff_check::Args),
+    /// Budgeted pull-request context slice: diff hunks, touched symbol bodies,
+    /// and distance-ranked callers and callees packed within a token cap.
+    SlicePr(commands::slice_pr::Args),
     /// Definitions matching a query, with source, callers, callees and a
     /// layered blast radius — the whole neighbourhood in one invocation.
     ///
@@ -635,6 +640,10 @@ pub(crate) enum Commands {
     /// added, removed and re-declared, plus the calls from other files that a
     /// removal or re-declaration would break.
     Preview(commands::preview::Args),
+    /// Read and write access provenance for a symbol, field, or file.
+    Access(commands::access::Args),
+    /// Writer set for a symbol, field, global, or file.
+    Writers(commands::writers::Args),
     /// Manage the workspace registry and query across every repository in it.
     ///
     /// `devmap serve` indexes one root, which is the right unit for a build and
@@ -1064,6 +1073,29 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             check_depth(*depth as usize)
         }
+        Commands::SlicePr(commands::slice_pr::Args {
+            since,
+            budget,
+            depth,
+            max_hunks,
+        }) => {
+            if since.trim().is_empty() {
+                return Err(
+                    "--since must name a revision: an empty one asks about the whole \
+                     history rather than a pull request diff"
+                        .to_string(),
+                );
+            }
+            check_budget(*budget)?;
+            check_depth(*depth as usize)?;
+            if *max_hunks == 0 || *max_hunks > dc_regress::MAX_SLICE_HUNKS {
+                return Err(format!(
+                    "--max-hunks must be between 1 and {}, got {max_hunks}",
+                    dc_regress::MAX_SLICE_HUNKS
+                ));
+            }
+            Ok(())
+        }
         Commands::Deps(commands::deps::Args {
             budget,
             min_confidence,
@@ -1175,6 +1207,30 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         }) => {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
+        }
+        Commands::Access(commands::access::Args {
+            depth,
+            budget,
+            limit,
+            ..
+        }) => {
+            if *limit == 0 {
+                return Err("--limit must be at least 1".to_string());
+            }
+            check_budget(*budget)?;
+            check_depth(*depth)
+        }
+        Commands::Writers(commands::writers::Args {
+            depth,
+            budget,
+            limit,
+            ..
+        }) => {
+            if *limit == 0 {
+                return Err("--limit must be at least 1".to_string());
+            }
+            check_budget(*budget)?;
+            check_depth(*depth)
         }
         Commands::Clones(commands::clones::Args { budget, .. }) => check_budget(*budget),
         Commands::Architecture(commands::architecture::Args { budget, depth, .. }) => {
@@ -1310,12 +1366,15 @@ impl Commands {
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
             Commands::DiffCheck(_) => "diff_check",
+            Commands::SlicePr(_) => "slice_pr",
             Commands::Explore(_) => "explore",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc_drift",
             Commands::ArchCheck(_) => "arch_check",
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
+            Commands::Access(_) => "access",
+            Commands::Writers(_) => "writers",
             Commands::Clones(_) => "clones",
             Commands::Architecture(_) => "architecture",
             Commands::Bloat(_) => "bloat",
@@ -1460,6 +1519,8 @@ mod tests {
                 "api_impact",
                 "devmap_api_impact",
             ),
+            (&["devmap", "access", "foo"], "access", "devmap_access"),
+            (&["devmap", "writers", "foo"], "writers", "devmap_writers"),
         ];
 
         for (argv, expected_tag, expected_tool) in query_invocations {

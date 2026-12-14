@@ -78,8 +78,10 @@ pub use architecture::{
     ArchitectureQuery, ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
 };
 pub use artifacts::{
-    should_regenerate, write_atomic, write_atomic_streaming, writer_identity, ArtifactCurrency,
-    ArtifactFingerprint, ArtifactRecord, ArtifactStamp,
+    artifact_stamp_path, should_regenerate, write_atomic, write_atomic_streaming,
+    write_consumer_artifacts, write_consumer_artifacts_default, writer_identity, ArtifactCurrency,
+    ArtifactFingerprint, ArtifactHooks, ArtifactRecord, ArtifactStamp, ArtifactWriteCancelled,
+    ConsumerArtifactOutcome, ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
 };
 pub use ask::*;
 pub use bounded::{
@@ -111,12 +113,15 @@ pub use engine::{
 pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
 pub use federate::{
-    federate_impact, federate_impact_in, federate_impact_with_opts, federate_status,
-    federate_status_in, federate_status_with_opts, FederateOptions, FederatedDefinition,
-    FederatedDegradedRepo, FederatedHitKind, FederatedImpactHit, FederatedImpactReport,
-    FederatedRepoSpec, FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest,
-    Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT,
-    MAX_FEDERATE_LIMIT,
+    federate_clones, federate_clones_in, federate_clones_with_opts, federate_dead,
+    federate_dead_in, federate_dead_with_opts, federate_impact, federate_impact_in,
+    federate_impact_with_opts, federate_status, federate_status_in, federate_status_with_opts,
+    FederateOptions, FederatedCloneGroup, FederatedCloneMember, FederatedCloneReport,
+    FederatedConsumerKind, FederatedDeadConsumer, FederatedDeadReport, FederatedDefinition,
+    FederatedDegradedRepo, FederatedExportLiveness, FederatedExportedSymbol, FederatedHitKind,
+    FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec, FederatedRepoStatus,
+    FederatedStatusReport, FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement,
+    WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_REEXPORT_HOPS,
 };
 pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
 pub use lean_tcb::{

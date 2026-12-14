@@ -216,6 +216,20 @@
       "key_params": ["symbol", "source_repo", "limit"]
     },
     {
+      "name": "devmap_workspace_clones",
+      "ipc_cmd": "workspace_clones",
+      "cli": "devmap federate clones",
+      "profiles": ["all"],
+      "key_params": ["kind", "min_nodes", "cross_repo_only", "limit"]
+    },
+    {
+      "name": "devmap_workspace_dead",
+      "ipc_cmd": "workspace_dead",
+      "cli": "devmap federate dead",
+      "profiles": ["all"],
+      "key_params": ["source_repo", "limit"]
+    },
+    {
       "name": "devmap_architecture",
       "ipc_cmd": "architecture",
       "cli": "devmap architecture",
