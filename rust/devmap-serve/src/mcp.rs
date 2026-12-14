@@ -1520,6 +1520,8 @@ fn cli_command_for_tool(name: &str) -> Option<String> {
         "workspace_search" => "devmap workspace search".to_string(),
         "workspace_links" => "devmap workspace links".to_string(),
         "federate_impact" => "devmap federate impact".to_string(),
+        "workspace_clones" => "devmap federate clones".to_string(),
+        "workspace_dead" => "devmap federate dead".to_string(),
         other => format!("devmap {other}"),
     };
     Some(command)
@@ -7340,7 +7342,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 17, "expected 17 non-core tools");
+        assert_eq!(non_core.len(), 19, "expected 19 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
