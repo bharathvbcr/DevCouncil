@@ -2757,33 +2757,12 @@ pub fn claude_plugin_install_in(config_dir: &Path) -> ClaudePluginInstall {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => record_error = Some(format!("{}: {error}", record.display())),
     }
-    let (in_place, load_error) = match in_place_plugin_dir(&plugins) {
-        Ok(dir) => (dir, None),
-        Err(error) => (None, Some(error)),
-    };
-    let loaded = match in_place {
-        Some(dir) => {
-            // An in-place plugin may have no record at all; its enabled flag
-            // is still keyed `<plugin>@<marketplace>`.
-            let key = format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}");
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-            vec![LoadedPlugin {
-                version: manifest_version(&dir),
-                dir,
-                origin: LoadOrigin::InPlace,
-            }]
-        }
-        None => recorded
-            .iter()
-            .map(|dir| LoadedPlugin {
-                dir: dir.clone(),
-                version: dir.file_name().and_then(|n| n.to_str()).map(str::to_string),
-                origin: LoadOrigin::InstallRecord,
-            })
-            .collect(),
-    };
+    // An in-place plugin may have no install record at all; its enabled flag
+    // is still keyed `<plugin>@<marketplace>`.
+    let default_key = format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}");
+    if !keys.contains(&default_key) {
+        keys.push(default_key);
+    }
     let enabled = std::fs::read_to_string(config_dir.join("settings.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -2795,6 +2774,31 @@ pub fn claude_plugin_install_in(config_dir: &Path) -> ClaudePluginInstall {
                 .collect();
             (!flags.is_empty()).then(|| flags.contains(&true))
         });
+    let should_probe_in_place =
+        enabled == Some(true) || (!recorded.is_empty() && enabled != Some(false));
+    let (in_place, load_error) = if should_probe_in_place {
+        match in_place_plugin_dir(&plugins) {
+            Ok(dir) => (dir, None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    let loaded = match in_place {
+        Some(dir) => vec![LoadedPlugin {
+            version: manifest_version(&dir),
+            dir,
+            origin: LoadOrigin::InPlace,
+        }],
+        None => recorded
+            .iter()
+            .map(|dir| LoadedPlugin {
+                dir: dir.clone(),
+                version: dir.file_name().and_then(|n| n.to_str()).map(str::to_string),
+                origin: LoadOrigin::InstallRecord,
+            })
+            .collect(),
+    };
     let mut leftovers: Vec<PathBuf> = std::fs::read_dir(&cache)
         .map(|entries| {
             entries
