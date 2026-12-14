@@ -694,44 +694,49 @@ impl Store {
             }
             Self::delete_payload_rows(tx, payload_id)?;
         }
-        let line_index = extraction
-            .source_code
-            .as_deref()
-            .map(devmap_extract::model::LineIndex::new)
-            .or_else(|| {
-                repo_root.and_then(|root| {
-                    devmap_extract::safe_fs::read_repo_source(
-                        Some(root),
-                        &extraction.file_path,
-                        devmap_extract::MAX_SOURCE_BYTES,
-                    )
-                    .ok()
-                    .filter(|text| devmap_extract::source_identity(text) == extraction.content_hash)
-                    .map(|text| devmap_extract::model::LineIndex::new(&text))
+        let line_index = {
+            let _charge = charge(&mut spent.nodes);
+            extraction
+                .source_code
+                .as_deref()
+                .map(devmap_extract::model::LineIndex::new)
+                .or_else(|| {
+                    repo_root.and_then(|root| {
+                        devmap_extract::safe_fs::read_repo_source(
+                            Some(root),
+                            &extraction.file_path,
+                            devmap_extract::MAX_SOURCE_BYTES,
+                        )
+                        .ok()
+                        .filter(|text| {
+                            devmap_extract::source_identity(text) == extraction.content_hash
+                        })
+                        .map(|text| devmap_extract::model::LineIndex::new(&text))
+                    })
                 })
-            });
+        };
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
         let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
             Vec::with_capacity(FTS_CHUNK_SIZE);
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
-            let (start_line, end_line) = match &line_index {
-                Some(lines) => {
-                    if sym.kind == devmap_extract::model::SymbolKind::File {
-                        (Some(0i64), Some(0i64))
-                    } else {
-                        let (s, e) = super::clamped_line_range(
-                            lines,
-                            sym.span.start_byte,
-                            sym.span.end_byte,
-                        );
-                        (Some(s), Some(e))
-                    }
-                }
-                None => (None, None),
-            };
             {
                 let _charge = charge(&mut spent.nodes);
+                let (start_line, end_line) = match &line_index {
+                    Some(lines) => {
+                        if sym.kind == devmap_extract::model::SymbolKind::File {
+                            (Some(0i64), Some(0i64))
+                        } else {
+                            let (s, e) = super::clamped_line_range(
+                                lines,
+                                sym.span.start_byte,
+                                sym.span.end_byte,
+                            );
+                            (Some(s), Some(e))
+                        }
+                    }
+                    None => (None, None),
+                };
                 tx.prepare_cached(
                     "INSERT INTO payload_nodes
                         (payload_id, ord_in_file, name, qualified_name, kind, span_start,
@@ -833,6 +838,7 @@ impl Store {
             ])?;
         }
         for (ord_in_file, route) in extraction.routes.iter().enumerate() {
+            let _charge = charge(&mut spent.nodes);
             let node_id = route.node_id(&extraction.file_path);
             let middleware_json = super::serialize_route_middleware(route.middleware.as_deref())?;
             let (start_line, end_line) = match &line_index {
