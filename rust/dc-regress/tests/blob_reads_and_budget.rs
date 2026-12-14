@@ -16,7 +16,7 @@ use dc_regress::blast::{blast_bounded, blast_change_bounded, UnattributedReason}
 use dc_regress::history::{HistoryRefusal, CONTENT_CAP};
 use dc_regress::{
     AffectedTestFile, BlobIdentity, BlobReader, Budget, ChangeSet, ChangeStatus, ChangedRange,
-    CodeGraph, ConeEntry, FileChange, GraphSymbol, Unavailable,
+    CodeGraph, ConeEntry, FileChange, GraphSymbol, Unavailable, WalkStatus,
 };
 
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
@@ -250,18 +250,18 @@ impl CodeGraph for SharedGraph {
             basis,
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkStatus) {
-        (Vec::new(), dc_regress::WalkStatus::complete())
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, WalkStatus) {
+        (Vec::new(), WalkStatus::complete())
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkStatus) {
-        (Vec::new(), dc_regress::WalkStatus::complete())
+    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, WalkStatus) {
+        (Vec::new(), WalkStatus::complete())
     }
     fn affected_tests(
         &self,
         _seeds: &[String],
         _depth: u32,
-    ) -> (Vec<AffectedTestFile>, dc_regress::WalkStatus) {
-        (Vec::new(), dc_regress::WalkStatus::complete())
+    ) -> (Vec<AffectedTestFile>, WalkStatus) {
+        (Vec::new(), WalkStatus::complete())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()
@@ -286,6 +286,7 @@ fn change_of(files: usize) -> ChangeSet {
             })
             .collect(),
         capped: false,
+        partial_coverage: None,
     }
 }
 
@@ -403,18 +404,18 @@ impl CodeGraph for EmptyGraph {
     fn symbols_in(&self, _file: &str) -> (Vec<GraphSymbol>, BlobIdentity) {
         (Vec::new(), BlobIdentity::Unknown)
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkStatus) {
-        (Vec::new(), dc_regress::WalkStatus::complete())
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, WalkStatus) {
+        (Vec::new(), WalkStatus::complete())
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkStatus) {
-        (Vec::new(), dc_regress::WalkStatus::complete())
+    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, WalkStatus) {
+        (Vec::new(), WalkStatus::complete())
     }
     fn affected_tests(
         &self,
         _seeds: &[String],
         _depth: u32,
-    ) -> (Vec<AffectedTestFile>, dc_regress::WalkStatus) {
-        (Vec::new(), dc_regress::WalkStatus::complete())
+    ) -> (Vec<AffectedTestFile>, WalkStatus) {
+        (Vec::new(), WalkStatus::complete())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()

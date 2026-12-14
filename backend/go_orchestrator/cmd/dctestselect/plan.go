@@ -88,12 +88,13 @@ type Plan struct {
 	// skipped and nothing can be outside the selection. It is also the plan for
 	// a selection that names every package of a suite's universe: that command
 	// would be the full suite's own, run twice.
-	Everything bool       `json:"everything"`
-	Widened    []Widening `json:"widened"`
-	Selected   []Selected `json:"selected"`
-	Dropped    []Dropped  `json:"dropped"`
-	Full       []Command  `json:"full"`
-	Notices    []string   `json:"notices"`
+	Everything   bool       `json:"everything"`
+	DeferredFull []string   `json:"deferred_full,omitempty"`
+	Widened      []Widening `json:"widened"`
+	Selected     []Selected `json:"selected"`
+	Dropped      []Dropped  `json:"dropped"`
+	Full         []Command  `json:"full"`
+	Notices      []string   `json:"notices"`
 }
 
 // normalize turns every list a plan decoded as JSON null into an empty one. The
@@ -221,7 +222,7 @@ type Inputs struct {
 // DefaultRustExcludes is rust.yml's `--exclude` list for its `Test` step: the
 // analysis-plane crates that analysis-plane.yml tests. The universe of this
 // job's full suite is the workspace less these, exactly as rust.yml's.
-var DefaultRustExcludes = []string{"dc-glob", "dc-proc", "dc-redact", "dc-redact-cli", "dc-grep", "dc-store", "dc-verify", "dc-evidence"}
+var DefaultRustExcludes = []string{"dc-glob", "dc-proc", "dc-redact", "dc-redact-cli", "dc-grep", "dc-store", "dc-verify", "dc-evidence", "dc-parity"}
 
 const (
 	maxSeedsKept   = 100
@@ -403,6 +404,7 @@ func BuildPlan(in Inputs) Plan {
 		if len(kept) == 0 {
 			return everything(goFull)
 		}
+		p.DeferredFull = append(p.DeferredFull, "go")
 		p.Notices = append(p.Notices, goFull+"; that command is dropped from the fast phase and the full suite runs it")
 	}
 	p.Selected = kept

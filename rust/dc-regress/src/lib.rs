@@ -57,6 +57,8 @@
 //! not look". [`Unavailable`] keeps them apart and [`SuspectReport::complete`]
 //! is false whenever any of them fired.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 pub mod blame;
@@ -77,7 +79,8 @@ pub use blast::{
 pub use blob::BlobReader;
 pub use budget::{Budget, Exhausted};
 pub use change::{
-    ChangeRefusal, ChangeSet, ChangeStatus, ChangedRange, FileChange, WHOLE_FILE_END_LINE,
+    ChangeRefusal, ChangeSet, ChangeStatus, ChangedRange, FileChange, MergeMode, PartialCoverage,
+    WHOLE_FILE_END_LINE,
 };
 pub use join::{attribute, Attribution, SymbolBlame};
 pub use rank::{rank, EvidenceClass, RankInputs, Suspect, TouchedSymbol};
@@ -275,6 +278,20 @@ impl WalkStatus {
             self.push_detail(detail);
         }
     }
+
+    /// Build a deduplicated, length-bounded summary of [`Self::details`] using
+    /// [`WalkReasonCollector`], suitable for the `reason` field on incomplete
+    /// [`Unavailable`] variants.
+    pub fn bounded_reason(&self) -> Option<String> {
+        if self.details.is_empty() {
+            return None;
+        }
+        let mut collector = WalkReasonCollector::default();
+        for detail in &self.details {
+            collector.push_reason(detail);
+        }
+        collector.finish().into_reason()
+    }
 }
 
 fn format_reasons(reasons: &[WalkIncompleteReason]) -> String {
@@ -330,6 +347,8 @@ pub enum Unavailable {
     ConeIncomplete {
         depth: u32,
         reached: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reasons: Vec<WalkIncompleteReason>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -362,6 +381,14 @@ pub enum Unavailable {
     },
     /// The change spanned more files than one analysis reads.
     ChangedFilesCapped { considered: usize, cap: usize },
+    /// The change exceeded the diff byte or file budget, or was summarized via
+    /// opt-in first-parent merge mode, so only a prioritized subset of paths
+    /// was examined.
+    PartialCoverage {
+        total_files: usize,
+        included_files: usize,
+        excluded_paths: Vec<String>,
+    },
     /// The change touched more symbols than one walk is seeded with, so the
     /// radius is that of the most-changed symbols rather than of all of them.
     SeedsCapped {
@@ -369,19 +396,23 @@ pub enum Unavailable {
         touched: usize,
         cap: usize,
     },
-    /// The inbound walk stopped at a cap or gap, so the impacted set is a lower
-    /// bound.
+    /// The inbound walk did not complete, so the impacted set is a lower bound.
     ImpactIncomplete {
         depth: u32,
         reached: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reasons: Vec<WalkIncompleteReason>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         details: Vec<String>,
     },
-    /// The affected-test walk was incomplete, so the test list is a lower bound.
+    /// The affected-test walk did not complete, so the test list is a lower
+    /// bound.
     AffectedTestsIncomplete {
         found: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reasons: Vec<WalkIncompleteReason>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -439,22 +470,29 @@ impl Unavailable {
             Unavailable::ConeIncomplete {
                 depth,
                 reached,
+                reason,
                 reasons,
                 ..
-            } => {
-                if reasons.is_empty() {
-                    format!(
-                        "the cone walk stopped at depth {depth} having reached {reached} symbols; the \
-                         suspect list is a lower bound"
-                    )
-                } else {
-                    format!(
-                        "the cone walk was incomplete ({}) at depth {depth} having reached {reached} \
-                         symbols; the suspect list is a lower bound",
-                        format_reasons(reasons)
-                    )
-                }
-            }
+            } => match (reasons.is_empty(), reason) {
+                (false, Some(reason)) => format!(
+                    "the cone walk was incomplete ({}) after reaching {reached} symbols (depth \
+                     {depth}): {reason}; the suspect list is a lower bound",
+                    format_reasons(reasons)
+                ),
+                (false, None) => format!(
+                    "the cone walk was incomplete ({}) at depth {depth} having reached {reached} \
+                     symbols; the suspect list is a lower bound",
+                    format_reasons(reasons)
+                ),
+                (true, Some(reason)) => format!(
+                    "the cone walk was incomplete after reaching {reached} symbols (depth \
+                     {depth}): {reason}; the suspect list is a lower bound"
+                ),
+                (true, None) => format!(
+                    "the cone walk stopped at depth {depth} having reached {reached} symbols; the \
+                     suspect list is a lower bound"
+                ),
+            },
             Unavailable::ChangeUnreadable { reason } => {
                 format!("the change could not be read: {reason}")
             }
@@ -478,6 +516,15 @@ impl Unavailable {
                 "the change spans more than {cap} files ({considered} seen); only the first \
                  {cap} were read"
             ),
+            Unavailable::PartialCoverage {
+                total_files,
+                included_files,
+                excluded_paths,
+            } => format!(
+                "partial diff coverage: examined {included_files} of {total_files} changed \
+                 file(s) ({} excluded); the report is a lower bound",
+                excluded_paths.len()
+            ),
             Unavailable::SeedsCapped {
                 seeded,
                 touched,
@@ -489,36 +536,54 @@ impl Unavailable {
             Unavailable::ImpactIncomplete {
                 depth,
                 reached,
+                reason,
                 reasons,
                 ..
-            } => {
-                if reasons.is_empty() {
-                    format!(
-                        "the inbound walk stopped at depth {depth} having reached {reached} symbols; \
-                         the impacted set is a lower bound"
-                    )
-                } else {
-                    format!(
-                        "the inbound walk was incomplete ({}) at depth {depth} having reached \
-                         {reached} symbols; the impacted set is a lower bound",
-                        format_reasons(reasons)
-                    )
-                }
-            }
-            Unavailable::AffectedTestsIncomplete { found, reasons, .. } => {
-                if reasons.is_empty() {
-                    format!(
-                        "the affected-test walk was trimmed at {found} test file(s); the test list is \
-                         a lower bound"
-                    )
-                } else {
-                    format!(
-                        "the affected-test walk was incomplete ({}) at {found} test file(s); the test \
-                         list is a lower bound",
-                        format_reasons(reasons)
-                    )
-                }
-            }
+            } => match (reasons.is_empty(), reason) {
+                (false, Some(reason)) => format!(
+                    "the inbound walk was incomplete ({}) after reaching {reached} symbols (depth \
+                     {depth}): {reason}; the impacted set is a lower bound",
+                    format_reasons(reasons)
+                ),
+                (false, None) => format!(
+                    "the inbound walk was incomplete ({}) at depth {depth} having reached \
+                     {reached} symbols; the impacted set is a lower bound",
+                    format_reasons(reasons)
+                ),
+                (true, Some(reason)) => format!(
+                    "the inbound walk was incomplete after reaching {reached} symbols (depth \
+                     {depth}): {reason}; the impacted set is a lower bound"
+                ),
+                (true, None) => format!(
+                    "the inbound walk stopped at depth {depth} having reached {reached} symbols; \
+                     the impacted set is a lower bound"
+                ),
+            },
+            Unavailable::AffectedTestsIncomplete {
+                found,
+                reason,
+                reasons,
+                ..
+            } => match (reasons.is_empty(), reason) {
+                (false, Some(reason)) => format!(
+                    "the affected-test walk was incomplete ({}) after finding {found} test \
+                     file(s): {reason}; the test list is a lower bound",
+                    format_reasons(reasons)
+                ),
+                (false, None) => format!(
+                    "the affected-test walk was incomplete ({}) at {found} test file(s); the test \
+                     list is a lower bound",
+                    format_reasons(reasons)
+                ),
+                (true, Some(reason)) => format!(
+                    "the affected-test walk was incomplete after finding {found} test file(s): \
+                     {reason}; the test list is a lower bound"
+                ),
+                (true, None) => format!(
+                    "the affected-test walk was trimmed at {found} test file(s); the test list is \
+                     a lower bound"
+                ),
+            },
             Unavailable::OwnersUnavailable { reason } => {
                 format!("owners of the changed paths could not be fully read: {reason}")
             }
@@ -530,6 +595,186 @@ impl Unavailable {
                 "{reason}, after {completed} of {total} unit(s) of work; everything past that \
                  point was not examined, so the report is a lower bound"
             ),
+        }
+    }
+}
+
+/// Maximum UTF-8 byte length of a walk-incompleteness reason string carried
+/// through [`CodeGraph`] and [`Unavailable`]. Keeps refusal payloads bounded
+/// even when large multi-seed or chunked walks accumulate several causes.
+pub const MAX_WALK_INCOMPLETE_REASON_BYTES: usize = 1024;
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes, appending `"..."` when
+/// truncated.
+fn bound_reason_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    const ELLIPSIS: &str = "...";
+    if max_bytes <= ELLIPSIS.len() {
+        return ELLIPSIS[..max_bytes].to_string();
+    }
+    let mut end = max_bytes - ELLIPSIS.len();
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = text[..end].trim_end();
+    format!("{prefix}{ELLIPSIS}")
+}
+
+/// Whether a graph walk ran to completion, or stopped/degraded early with an
+/// optional bounded reason.
+///
+/// Replaces the bare `bool` previously returned by [`CodeGraph::cone`],
+/// [`CodeGraph::impacted`], and [`CodeGraph::affected_tests`]. A boolean forced
+/// every downstream refusal to assume a depth cap or budget trim even when a
+/// parse gap, node limit, or unmatched target was the actual cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WalkCompleteness {
+    /// The walk examined the full reachable set within the requested scope.
+    Complete,
+    /// The walk was partial or degraded. `reason` carries the bounded cause
+    /// when known, or `None` when no specific cause was provided.
+    Incomplete {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+impl WalkCompleteness {
+    /// Construct a complete walk result.
+    pub fn complete() -> Self {
+        Self::Complete
+    }
+
+    /// Construct an incomplete walk result with a bounded reason string.
+    ///
+    /// Empty or whitespace-only reasons normalize to `Incomplete { reason: None }`.
+    pub fn incomplete(reason: impl Into<String>) -> Self {
+        let mut collector = WalkReasonCollector::default();
+        collector.push_reason(reason.into());
+        collector.finish()
+    }
+
+    /// Construct an incomplete walk result without a specific reason.
+    pub fn incomplete_unknown() -> Self {
+        Self::Incomplete { reason: None }
+    }
+
+    /// Returns `true` when the walk completed without gaps or caps.
+    pub fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete)
+    }
+
+    /// Returns `true` when the walk was partial or degraded.
+    pub fn is_incomplete(&self) -> bool {
+        !self.is_complete()
+    }
+
+    /// Returns the specific incompleteness reason, if any.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Complete => None,
+            Self::Incomplete { reason } => reason.as_deref(),
+        }
+    }
+
+    /// Consumes `self` and returns the specific incompleteness reason, if any.
+    pub fn into_reason(self) -> Option<String> {
+        match self {
+            Self::Complete => None,
+            Self::Incomplete { reason } => reason,
+        }
+    }
+}
+
+/// Deduplicates and bounds walk-incompleteness reasons across multi-seed or
+/// chunked walks while preserving deterministic first-seen order.
+#[derive(Debug, Default, Clone)]
+pub struct WalkReasonCollector {
+    incomplete: bool,
+    seen: BTreeSet<String>,
+    reasons: Vec<String>,
+}
+
+impl WalkReasonCollector {
+    /// Mark the walk incomplete even if no specific reason string is available.
+    pub fn mark_incomplete(&mut self) {
+        self.incomplete = true;
+    }
+
+    /// Record a reason string (splitting `;`-delimited clauses, trimming
+    /// whitespace, and deduplicating in deterministic first-seen order).
+    pub fn push_reason(&mut self, reason: impl AsRef<str>) {
+        self.incomplete = true;
+        for part in reason.as_ref().split(';') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if self.seen.insert(trimmed.to_string()) {
+                self.reasons.push(trimmed.to_string());
+            }
+        }
+    }
+
+    /// Fold another [`WalkCompleteness`] into this collector.
+    pub fn merge(&mut self, completeness: WalkCompleteness) {
+        if let WalkCompleteness::Incomplete { reason } = completeness {
+            self.incomplete = true;
+            if let Some(reason) = reason {
+                self.push_reason(reason);
+            }
+        }
+    }
+
+    /// Finalize into a bounded [`WalkCompleteness`].
+    pub fn finish(self) -> WalkCompleteness {
+        if !self.incomplete {
+            return WalkCompleteness::Complete;
+        }
+        if self.reasons.is_empty() {
+            return WalkCompleteness::Incomplete { reason: None };
+        }
+        let mut out = String::new();
+        for (idx, clause) in self.reasons.iter().enumerate() {
+            let remaining_after = self.reasons.len() - idx - 1;
+            let suffix_if_stopped_here = format!("; (+{} more)", self.reasons.len() - idx);
+            let suffix_if_stopped_next = if remaining_after > 0 {
+                format!("; (+{remaining_after} more)")
+            } else {
+                String::new()
+            };
+            if out.is_empty() {
+                if remaining_after == 0 {
+                    out = bound_reason_bytes(clause, MAX_WALK_INCOMPLETE_REASON_BYTES);
+                } else {
+                    let max_first = MAX_WALK_INCOMPLETE_REASON_BYTES
+                        .saturating_sub(suffix_if_stopped_next.len());
+                    if clause.len() <= max_first {
+                        out.push_str(clause);
+                    } else {
+                        out = bound_reason_bytes(clause, max_first);
+                        out.push_str(&suffix_if_stopped_next);
+                        break;
+                    }
+                }
+            } else {
+                let candidate_len = out.len() + 2 + clause.len() + suffix_if_stopped_next.len();
+                if candidate_len <= MAX_WALK_INCOMPLETE_REASON_BYTES {
+                    out.push_str("; ");
+                    out.push_str(clause);
+                } else {
+                    if out.len() + suffix_if_stopped_here.len() <= MAX_WALK_INCOMPLETE_REASON_BYTES
+                    {
+                        out.push_str(&suffix_if_stopped_here);
+                    }
+                    break;
+                }
+            }
+        }
+        WalkCompleteness::Incomplete {
+            reason: (!out.is_empty()).then_some(out),
         }
     }
 }
@@ -829,6 +1074,10 @@ mod report_tests {
                 "parse failure in foo.rs".to_string(),
             ]
         );
+        assert_eq!(
+            status.bounded_reason().as_deref(),
+            Some("stopped at depth 3; parse failure in foo.rs")
+        );
     }
 
     #[test]
@@ -842,12 +1091,14 @@ mod report_tests {
             Unavailable::ImpactIncomplete {
                 depth: 3,
                 reached: 42,
+                reason: None,
                 reasons: Vec::new(),
                 details: Vec::new(),
             }
         );
         let serialized = serde_json::to_value(&parsed).unwrap();
         assert_eq!(serialized["kind"], "impact_incomplete");
+        assert!(serialized.get("reason").is_none());
         assert!(serialized.get("reasons").is_none());
         assert!(serialized.get("details").is_none());
 
@@ -857,6 +1108,7 @@ mod report_tests {
             parsed_tests,
             Unavailable::AffectedTestsIncomplete {
                 found: 5,
+                reason: None,
                 reasons: Vec::new(),
                 details: Vec::new(),
             }
@@ -865,6 +1117,7 @@ mod report_tests {
         let enriched = Unavailable::ImpactIncomplete {
             depth: 3,
             reached: 42,
+            reason: Some("stopped at depth 3".into()),
             reasons: vec![
                 WalkIncompleteReason::DepthCapped,
                 WalkIncompleteReason::CoverageGap,
@@ -873,6 +1126,7 @@ mod report_tests {
         };
         let enriched_json = serde_json::to_value(&enriched).unwrap();
         assert_eq!(enriched_json["kind"], "impact_incomplete");
+        assert_eq!(enriched_json["reason"], "stopped at depth 3");
         assert_eq!(
             enriched_json["reasons"],
             serde_json::json!(["depth_capped", "coverage_gap"])
@@ -885,6 +1139,124 @@ mod report_tests {
         assert_eq!(
             serde_json::from_value::<Unavailable>(enriched_json).unwrap(),
             enriched
+        );
+    }
+
+    #[test]
+    fn unavailable_reason_is_additive_in_json() {
+        let without_reason = Unavailable::ImpactIncomplete {
+            depth: 3,
+            reached: 4,
+            reason: None,
+            reasons: Vec::new(),
+            details: Vec::new(),
+        };
+        let json = serde_json::to_string(&without_reason).unwrap();
+        assert!(
+            !json.contains("reason"),
+            "reason: None must be omitted from JSON for wire compatibility: {json}"
+        );
+        let parsed: Unavailable = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, without_reason);
+
+        let with_reason = Unavailable::ImpactIncomplete {
+            depth: 3,
+            reached: 4,
+            reason: Some("1 file(s) failed to parse".into()),
+            reasons: Vec::new(),
+            details: Vec::new(),
+        };
+        let json_with = serde_json::to_string(&with_reason).unwrap();
+        assert!(json_with.contains("1 file(s) failed to parse"));
+        let parsed_with: Unavailable = serde_json::from_str(&json_with).unwrap();
+        assert_eq!(parsed_with, with_reason);
+    }
+
+    #[test]
+    fn describe_surfaces_specific_reason_without_assuming_depth_cap() {
+        let parse_gap = Unavailable::ImpactIncomplete {
+            depth: 3,
+            reached: 5,
+            reason: Some("1 file(s) failed to parse: src/broken.rs".into()),
+            reasons: Vec::new(),
+            details: Vec::new(),
+        };
+        let desc = parse_gap.describe();
+        assert!(desc.contains("1 file(s) failed to parse: src/broken.rs"));
+        assert!(
+            !desc.contains("stopped at depth"),
+            "a parse gap must not claim the walk stopped at a depth cap: {desc}"
+        );
+
+        let fallback = Unavailable::ImpactIncomplete {
+            depth: 3,
+            reached: 5,
+            reason: None,
+            reasons: Vec::new(),
+            details: Vec::new(),
+        };
+        assert!(fallback.describe().contains("stopped at depth 3"));
+
+        let cone = Unavailable::ConeIncomplete {
+            depth: 1,
+            reached: 2,
+            reason: Some("traversal reached max depth 1".into()),
+            reasons: Vec::new(),
+            details: Vec::new(),
+        };
+        assert!(cone.describe().contains("traversal reached max depth 1"));
+        assert!(!cone.describe().contains("stopped at depth"));
+
+        let tests = Unavailable::AffectedTestsIncomplete {
+            found: 1,
+            reason: Some("unmatched target: src/lib.rs::missing".into()),
+            reasons: Vec::new(),
+            details: Vec::new(),
+        };
+        assert!(tests
+            .describe()
+            .contains("unmatched target: src/lib.rs::missing"));
+        assert!(!tests.describe().contains("was trimmed"));
+    }
+
+    #[test]
+    fn walk_reason_collector_deduplicates_deterministically_and_bounds_length() {
+        use super::{WalkCompleteness, WalkReasonCollector, MAX_WALK_INCOMPLETE_REASON_BYTES};
+
+        let mut collector = WalkReasonCollector::default();
+        collector.push_reason("1 file(s) failed to parse; depth cap reached");
+        collector.push_reason("depth cap reached");
+        collector.push_reason("1 file(s) failed to parse; unmatched target: a::b");
+        assert_eq!(
+            collector.finish(),
+            WalkCompleteness::Incomplete {
+                reason: Some(
+                    "1 file(s) failed to parse; depth cap reached; unmatched target: a::b".into()
+                ),
+            }
+        );
+
+        let mut big = WalkReasonCollector::default();
+        for i in 0..40 {
+            big.push_reason(format!(
+                "distinct walk incompleteness reason number {i:02} with extra details"
+            ));
+        }
+        let WalkCompleteness::Incomplete {
+            reason: Some(bounded),
+        } = big.finish()
+        else {
+            panic!("expected bounded incomplete reason");
+        };
+        assert!(
+            bounded.len() <= MAX_WALK_INCOMPLETE_REASON_BYTES,
+            "reason length {} exceeded cap {}",
+            bounded.len(),
+            MAX_WALK_INCOMPLETE_REASON_BYTES
+        );
+        assert!(
+            bounded.contains("more)"),
+            "bounded summary should note omitted reasons: {bounded}"
         );
     }
 }

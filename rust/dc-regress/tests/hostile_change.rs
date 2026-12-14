@@ -12,7 +12,9 @@
 
 use dc_regress::blast::{blast_change_with_program, UnattributedReason, MAX_SEED_SYMBOLS};
 use dc_regress::change::{parse_diff, ChangeRefusal, ChangeStatus, ChangedRange, FileChange};
-use dc_regress::{AffectedTestFile, BlobIdentity, ChangeSet, CodeGraph, ConeEntry, GraphSymbol};
+use dc_regress::{
+    AffectedTestFile, BlobIdentity, ChangeSet, CodeGraph, ConeEntry, GraphSymbol, WalkStatus,
+};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,18 +88,18 @@ impl CodeGraph for Graph {
             self.basis.clone(),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkStatus) {
-        (Vec::new(), dc_regress::WalkStatus::complete())
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, WalkStatus) {
+        (Vec::new(), WalkStatus::complete())
     }
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, dc_regress::WalkStatus) {
-        (Vec::new(), dc_regress::WalkStatus::complete())
+    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, WalkStatus) {
+        (Vec::new(), WalkStatus::complete())
     }
     fn affected_tests(
         &self,
         _seeds: &[String],
         _depth: u32,
-    ) -> (Vec<AffectedTestFile>, dc_regress::WalkStatus) {
-        (Vec::new(), dc_regress::WalkStatus::complete())
+    ) -> (Vec<AffectedTestFile>, WalkStatus) {
+        (Vec::new(), WalkStatus::complete())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         Vec::new()
@@ -121,6 +123,7 @@ fn change(path: &str, ranges: Vec<ChangedRange>) -> ChangeSet {
             ranges,
         }],
         capped: false,
+        partial_coverage: None,
     }
 }
 
@@ -194,6 +197,7 @@ fn counting_the_widest_possible_range_does_not_overflow() {
             }],
         }],
         capped: false,
+        partial_coverage: None,
     };
     assert_eq!(set.touched_lines(), u64::from(u32::MAX) + 1);
 }
@@ -431,6 +435,7 @@ fn the_same_file_appearing_twice_accumulates_rather_than_duplicating() {
     let set = ChangeSet {
         files: vec![entry(vec![range(3, 3)]), entry(vec![range(4, 4)])],
         capped: false,
+        partial_coverage: None,
     };
     let report = run(&repo, &graph, &set, &head);
     assert_eq!(report.seeds.len(), 1, "one symbol, not two: {report:#?}");

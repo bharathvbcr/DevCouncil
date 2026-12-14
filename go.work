@@ -4,4 +4,5 @@ use (
 	./backend/go_orchestrator
 	./benchmarks/plots
 	./tools/accuracy
+	./tools/mcp-conformance
 )

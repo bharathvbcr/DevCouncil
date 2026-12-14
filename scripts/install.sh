@@ -16,7 +16,7 @@
 #
 # Without Go, devmap alone installs with (pinned to a release tag; the
 # default branch is whatever was merged last)
-#   cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag vX.Y.Z --locked devmap-cli
+#   cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag vX.Y.Z --locked --root ~/.local devmap-cli
 
 set -eu
 
@@ -34,7 +34,7 @@ if ! command -v go >/dev/null 2>&1; then
   done < "$script_dir/../backend/go_orchestrator/devcouncil/version/version.go" || :
   echo "go is required: this script builds the DevCouncil host, and the host is the installer." >&2
   echo "Without Go, install prebuilt devmap (no toolchain): curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.sh | sh" >&2
-  echo "Or build devmap alone with Cargo: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag $tag --locked devmap-cli" >&2
+  echo "Or build devmap alone with Cargo: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag $tag --locked --root ~/.local devmap-cli" >&2
   exit 1
 fi
 
