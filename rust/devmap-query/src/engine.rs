@@ -3442,7 +3442,7 @@ impl<'a> StoreQueryEngine<'a> {
         self.exit(|| {
             self.cancel.check()?;
             let arch = if let Some(stacked) = self.stacked {
-                stacked.latest_architecture()?
+                stacked.latest_architecture_with_cancel(&self.cancel)?
             } else {
                 self.store.latest_architecture()?
             };

@@ -74,8 +74,9 @@ pub use arch_check::{
     DEFAULT_BOUNDARIES_CONFIG, DEFAULT_DIFF_EDGE_CAP,
 };
 pub use architecture::{
-    build_architecture_report, merge_architecture_with_delta, ArchitectureEdge, ArchitectureLayer,
-    ArchitectureQuery, ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
+    build_architecture_report, merge_architecture_with_delta,
+    merge_architecture_with_resolved_edges, ArchitectureEdge, ArchitectureLayer, ArchitectureQuery,
+    ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
 };
 pub use artifacts::{
     artifact_stamp_path, should_regenerate, write_atomic, write_atomic_streaming,
