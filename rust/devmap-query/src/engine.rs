@@ -614,13 +614,7 @@ impl<'a> StoreQueryEngine<'a> {
                     .file_edges(&normalized_query, req.min_confidence)?
             };
             let Some(snapshot) = snapshot else {
-                return self.symbol_dependencies(
-                    Request {
-                        query: normalized_query,
-                        ..req
-                    },
-                    min_rung,
-                );
+                return self.symbol_dependencies(req, &normalized_query, min_rung);
             };
             if matches!(snapshot.file.parse_outcome, ParseOutcome::Failed { .. }) {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -709,6 +703,7 @@ impl<'a> StoreQueryEngine<'a> {
     fn symbol_dependencies(
         &self,
         req: Request<String>,
+        normalized_query: &str,
         min_rung: Option<crate::rung::Rung>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         let min_confidence = devmap_store::checked_min_confidence(req.min_confidence)?;
@@ -718,7 +713,7 @@ impl<'a> StoreQueryEngine<'a> {
         let Some(index) = self.generation_edges()? else {
             return Ok(unbuilt_response(self.index_recovery_action()));
         };
-        let target = req.query.trim();
+        let target = normalized_query.trim();
         let outbound_starts =
             indexed_traversal_starts(&index, target, false, min_confidence, &self.cancel)?;
         let inbound_starts =
@@ -835,7 +830,7 @@ impl<'a> StoreQueryEngine<'a> {
             }
         }
         let note = dependency_note(&DependencyFacts {
-            query: &req.query,
+            query: normalized_query,
             outbound_before_rung,
             outbound_after_rung: edges.len(),
             inbound: inbound_ids.len(),

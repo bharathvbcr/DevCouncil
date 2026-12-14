@@ -619,7 +619,7 @@ fn every_degenerate_target_shape_keeps_the_response_invariants() {
         ("/", true),
         ("../core.py", true),
         ("../../../../../../etc/passwd", true),
-        ("./core.py", true),
+        ("./core.py", false), // normalized to canonical repo-relative core.py
         ("pkg/../core.py", true),
         ("nul\0byte.py", true),
         ("core.py\0", true),
