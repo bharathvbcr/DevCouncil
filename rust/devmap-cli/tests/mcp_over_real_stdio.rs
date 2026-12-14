@@ -221,7 +221,7 @@ fn an_agent_host_can_speak_mcp_to_the_binary_over_a_pipe() {
     let tools = reply["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("tools/list returned no tools array: {reply}"));
-    // Standalone `devmap mcp` defaults to the 7 Core tools.
+    // Standalone `devmap mcp` defaults to the Core tool set.
     assert_eq!(
         tools.len(),
         devmap_serve::mcp::CORE_TOOL_NAMES.len(),
@@ -441,8 +441,8 @@ fn all_tool_set_via_env_and_flag_lists_all_tools_and_expanded_instructions() {
         let reply = server.request(
             json!(3),
             "tools/call",
-            json!({"name": "devmap_dead_symbols", "arguments": {}}),
-            "tools/call devmap_dead_symbols",
+            json!({"name": "devmap_routes", "arguments": {}}),
+            "tools/call devmap_routes",
         );
         assert!(
             reply.get("error").is_none(),

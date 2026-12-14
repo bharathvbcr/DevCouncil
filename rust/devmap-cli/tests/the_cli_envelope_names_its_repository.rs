@@ -63,11 +63,14 @@ fn cli(cwd: &Path, args: &[&str]) -> Value {
 }
 
 /// One `tools/call` against a real `devmap mcp` child pinned to `root`.
+/// Passes `--tools all` because this test checks CLI/MCP envelope parity
+/// across both core and non-core tools (`devmap_routes`, `devmap_api_impact`,
+/// `devmap_suspects`, `devmap_cypher`).
 fn mcp(root: &Path, tool: &str, arguments: Value) -> Value {
     let mut child = Command::new(devmap())
         .arg("--root")
         .arg(root)
-        .arg("mcp")
+        .args(["mcp", "--tools", "all"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
