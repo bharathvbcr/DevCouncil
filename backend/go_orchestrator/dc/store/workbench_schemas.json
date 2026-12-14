@@ -3,6 +3,393 @@
   "$comment": "Canonical dc-store workbench method schemas exported to Go hosts (DevCouncil dc/store and Manvi serve).",
   "schema_version": 1,
   "methods": {
+    "agent.propose_item": {
+      "method": "agent.propose_item",
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "caps": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "checklist_chars": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "checklist_entries": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "creates_per_hour": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "creates_per_task": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "description_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "log_append_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "open_proposed": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "region_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "title_chars": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "writes_per_task": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              }
+            },
+            "additionalProperties": false
+          },
+          "checklist": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "own_task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "reserve_request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "session_id": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "request_id",
+          "id",
+          "repository_id",
+          "run_id",
+          "session_id",
+          "title"
+        ]
+      },
+      "result_schema": {
+        "type": "object",
+        "required": [
+          "ok",
+          "item",
+          "sequence"
+        ],
+        "properties": {
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "item": {
+            "type": "object",
+            "required": [
+              "id",
+              "revision"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "additionalProperties": true
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "automatic_enhancement_queued": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "errors": [
+        "cap_exceeded",
+        "invalid_input",
+        "log_region_damaged",
+        "not_found",
+        "repository_unmapped",
+        "request_replayed",
+        "schema_upgrade_required",
+        "store_error"
+      ]
+    },
+    "agent.update_item": {
+      "method": "agent.update_item",
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "caps": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "checklist_chars": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "checklist_entries": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "creates_per_hour": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "creates_per_task": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "description_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "log_append_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "open_proposed": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "region_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "title_chars": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "writes_per_task": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              }
+            },
+            "additionalProperties": false
+          },
+          "expected_revision": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "log": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "related_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "session_id": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tick": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "request_id",
+          "id",
+          "expected_revision",
+          "repository_id",
+          "run_id",
+          "session_id"
+        ]
+      },
+      "result_schema": {
+        "type": "object",
+        "required": [
+          "ok",
+          "item",
+          "sequence"
+        ],
+        "properties": {
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "item": {
+            "type": "object",
+            "required": [
+              "id",
+              "revision"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "additionalProperties": true
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "automatic_enhancement_queued": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "errors": [
+        "cap_exceeded",
+        "invalid_input",
+        "log_region_damaged",
+        "not_found",
+        "own_task_unmapped",
+        "repository_unmapped",
+        "request_replayed",
+        "revision_conflict",
+        "schema_upgrade_required",
+        "status_refused",
+        "store_error"
+      ]
+    },
     "attention.get": {
       "method": "attention.get",
       "params_schema": {
