@@ -128,6 +128,7 @@ mod status_names_budget_refused_files;
 mod status_names_what_it_could_not_read;
 mod status_reason_parity;
 mod suspects_names_the_commit;
+mod symbol_directives_and_baseline;
 mod test_code_graph_artifact;
 mod test_concurrency;
 mod test_extraction;

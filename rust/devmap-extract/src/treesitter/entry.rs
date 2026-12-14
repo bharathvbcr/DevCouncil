@@ -1246,6 +1246,33 @@ pub(super) fn extract_treesitter_before_deadline(
                         )),
                     );
                 }
+                wiring.extend(crate::wiring::extract_symbol_directives_with_filter(
+                    path,
+                    source,
+                    &symbols,
+                    |start_byte, end_byte| {
+                        let Some(mut node) = root.descendant_for_byte_range(start_byte, end_byte)
+                        else {
+                            return true;
+                        };
+                        loop {
+                            let kind = node.kind();
+                            if kind.contains("comment") {
+                                return true;
+                            }
+                            if kind.contains("string")
+                                || kind.contains("template")
+                                || kind.contains("heredoc")
+                            {
+                                return false;
+                            }
+                            match node.parent() {
+                                Some(parent) => node = parent,
+                                None => return true,
+                            }
+                        }
+                    },
+                ));
                 // Ties on a span break by name, except for a Python base: its
                 // segments share the base's one span and their emission order
                 // (member, then the qualifier from the root down) is what says which

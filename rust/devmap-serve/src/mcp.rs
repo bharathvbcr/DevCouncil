@@ -1741,7 +1741,16 @@ measured, and `dead_clusters_incomplete` says why when the pass refused. \
 `dead_clusters_truncated` counts clusters the producer's cap left out. Always pass `repo_path`.",
             json!({
                 "type": "object",
-                "properties": {"budget": budget_prop(2000)},
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "baseline": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Read-only repository-relative path to a baseline JSON file \
+(e.g. `.devmap/baseline.json`). Pre-existing dead-symbol entries are suppressed before budgeting; \
+`..` traversal and paths outside the indexed repository are refused."},
+                    "include_suppressed": {"type": "boolean",
+                        "description": "When true, include inline-suppressed and baselined dead \
+symbols in `suppressions.suppressed_dead` for auditing."}
+                },
                 "additionalProperties": false
             }),
         ),
@@ -1776,7 +1785,14 @@ and a path the index does not contain are different envelopes (`presence`: `inde
 indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each \
 with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
 whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
-under."}
+under."},
+                    "baseline": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Read-only repository-relative path to a baseline JSON file \
+(e.g. `.devmap/baseline.json`). Pre-existing clone groups are suppressed before budgeting; \
+`..` traversal and paths outside the indexed repository are refused."},
+                    "include_suppressed": {"type": "boolean",
+                        "description": "When true, include inline-suppressed and baselined clones \
+in `suppressions.suppressed_clones` for auditing."}
                 },
                 "additionalProperties": false
             }),
@@ -2302,6 +2318,14 @@ Candidate list to verify, not a delete list.",
         refused — a graph too large to walk. Never read an absent `dead_clusters` as 'no abandoned \
         subsystems'."}),
                 );
+                properties.insert(
+                    "suppressions".into(),
+                    json!({"type": "object",
+                        "description": "Inline directive and baseline suppression disclosure: \
+        `inline_suppressed`, `baseline_suppressed`, `diagnostics` (stale directives, missing-reason \
+        directives, stale baseline entries, deprecated `devcouncil: allow-unwired`), and optional \
+        `suppressed_dead` when `include_suppressed` is true."}),
+                );
             }
             schema
         }
@@ -2340,7 +2364,11 @@ Candidate list to verify, not a delete list.",
         compared."},
                 "unsigned_symbols": {"type": "integer",
                     "description": "Symbols that could not be compared at all. `groups` empty \
-        with this large means 'we could not look', not 'there is no duplication'."}
+        with this large means 'we could not look', not 'there is no duplication'."},
+                "suppressions": {"type": "object",
+                    "description": "Inline directive and baseline suppression disclosure: \
+        `inline_suppressed`, `baseline_suppressed`, `diagnostics`, and optional `suppressed_clones` \
+        when `include_suppressed` is true."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
             "additionalProperties": true

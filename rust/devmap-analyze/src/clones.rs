@@ -14,7 +14,8 @@
 //! A structural group whose members are all byte-identical says nothing the
 //! exact report has not already said, so it is dropped rather than duplicated.
 
-use devmap_extract::model::{Extraction, SymbolKind};
+use crate::baseline::SuppressedClone;
+use devmap_extract::model::{Extraction, SymbolKind, WiringKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -29,7 +30,7 @@ use std::collections::HashMap;
 /// them a given caller sees.
 pub const MAX_GROUP_MEMBERS: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CloneKind {
     /// The same code: node kinds and leaf text both match.
     Exact,
@@ -106,6 +107,9 @@ pub struct CloneCandidate {
     pub exact: u64,
     pub structural: u64,
     pub nodes: u32,
+    /// Non-empty justification from a symbol-scoped `devmap:allow-clone: <reason>`
+    /// directive attached to this symbol, if any.
+    pub allow_clone_reason: Option<String>,
 }
 
 /// Whether a kind's shape means anything under renaming.
@@ -145,6 +149,15 @@ pub fn clone_coverage(extractions: &[Extraction]) -> CloneCoverage {
 pub fn candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandidate> {
     let mut candidates = Vec::new();
     for extraction in extractions {
+        let allow_clone_by_symbol: HashMap<&str, &str> = extraction
+            .wiring
+            .iter()
+            .filter(|w| w.kind == WiringKind::AllowClone && !w.target_symbol.is_empty())
+            .filter_map(|w| {
+                devmap_extract::wiring::parse_directive_details(&w.details)
+                    .map(|reason| (w.target_symbol.as_str(), reason))
+            })
+            .collect();
         for symbol in &extraction.symbols {
             let Some(signature) = symbol.body_signature else {
                 continue;
@@ -159,10 +172,24 @@ pub fn candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandi
                 exact: signature.exact,
                 structural: signature.structural,
                 nodes: signature.nodes,
+                allow_clone_reason: allow_clone_by_symbol
+                    .get(symbol.qualified_name.as_str())
+                    .map(|reason| (*reason).to_string()),
             });
         }
     }
     candidates
+}
+
+/// Detailed clone grouping outcome including inline-suppressed members and
+/// stale `devmap:allow-clone` directives whose symbol has no clone peers.
+#[derive(Debug, Clone, Default)]
+pub struct CloneGroupingResult {
+    pub summary: CloneSummary,
+    pub inline_suppressed: Vec<SuppressedClone>,
+    /// `(file_path, qualified_name, reason)` for each valid `devmap:allow-clone`
+    /// directive on a signed symbol that has no clone peer.
+    pub stale_directives: Vec<(String, String, String)>,
 }
 
 /// The single owner of what counts as a clone group.
@@ -171,15 +198,69 @@ pub fn candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandi
 /// no way to know how many symbols were skipped before it was built, and
 /// guessing zero would turn a partially-signed tree into a clean bill of health.
 pub fn group_clones(candidates: &[CloneCandidate], unsigned_symbols: usize) -> CloneSummary {
+    group_clones_detailed(candidates, unsigned_symbols).summary
+}
+
+/// Group clones while tracking symbol-scoped `devmap:allow-clone` suppressions
+/// and stale directives, preserving exact `signed_symbols` and
+/// `unsigned_symbols` coverage denominators.
+pub fn group_clones_detailed(
+    candidates: &[CloneCandidate],
+    unsigned_symbols: usize,
+) -> CloneGroupingResult {
+    let mut all_by_exact: HashMap<u64, usize> = HashMap::new();
+    let mut all_by_structural: HashMap<u64, usize> = HashMap::new();
     let mut by_exact: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut by_structural: HashMap<u64, Vec<usize>> = HashMap::new();
     for (index, candidate) in candidates.iter().enumerate() {
+        *all_by_exact.entry(candidate.exact).or_default() += 1;
+        if structurally_comparable(candidate.kind) {
+            *all_by_structural.entry(candidate.structural).or_default() += 1;
+        }
+        if candidate.allow_clone_reason.is_some() {
+            continue;
+        }
         by_exact.entry(candidate.exact).or_default().push(index);
         if structurally_comparable(candidate.kind) {
             by_structural
                 .entry(candidate.structural)
                 .or_default()
                 .push(index);
+        }
+    }
+
+    let mut inline_suppressed = Vec::new();
+    let mut stale_directives = Vec::new();
+    for candidate in candidates {
+        let Some(reason) = candidate.allow_clone_reason.as_deref() else {
+            continue;
+        };
+        let has_exact_peer = all_by_exact.get(&candidate.exact).copied().unwrap_or(0) >= 2;
+        let has_structural_peer = structurally_comparable(candidate.kind)
+            && all_by_structural
+                .get(&candidate.structural)
+                .copied()
+                .unwrap_or(0)
+                >= 2;
+        if has_exact_peer || has_structural_peer {
+            inline_suppressed.push(SuppressedClone {
+                kind: "inline_member".to_string(),
+                signature: Some(if has_exact_peer {
+                    candidate.exact
+                } else {
+                    candidate.structural
+                }),
+                file_path: Some(candidate.file_path.clone()),
+                symbol_name: Some(candidate.symbol_name.clone()),
+                source: "inline".to_string(),
+                reason: Some(reason.to_string()),
+            });
+        } else {
+            stale_directives.push((
+                candidate.file_path.clone(),
+                candidate.qualified_name.clone(),
+                reason.to_string(),
+            ));
         }
     }
 
@@ -232,10 +313,14 @@ pub fn group_clones(candidates: &[CloneCandidate], unsigned_symbols: usize) -> C
             .then(a.signature.cmp(&b.signature))
     });
 
-    CloneSummary {
-        groups,
-        signed_symbols: candidates.len(),
-        unsigned_symbols,
+    CloneGroupingResult {
+        summary: CloneSummary {
+            groups,
+            signed_symbols: candidates.len(),
+            unsigned_symbols,
+        },
+        inline_suppressed,
+        stale_directives,
     }
 }
 
@@ -258,10 +343,9 @@ pub fn clone_signatures_under(
 ) {
     let mut exact = std::collections::HashSet::new();
     let mut structural = std::collections::HashSet::new();
-    for candidate in candidates
-        .iter()
-        .filter(|candidate| path_is_under(&candidate.file_path, under))
-    {
+    for candidate in candidates.iter().filter(|candidate| {
+        candidate.allow_clone_reason.is_none() && path_is_under(&candidate.file_path, under)
+    }) {
         exact.insert(candidate.exact);
         if structurally_comparable(candidate.kind) {
             structural.insert(candidate.structural);
@@ -350,6 +434,7 @@ mod ranking_regressions {
                     exact: signature,
                     structural: signature,
                     nodes: 40,
+                    allow_clone_reason: None,
                 });
             }
         }
@@ -388,6 +473,7 @@ mod ranking_regressions {
                 exact: member,
                 structural: 99,
                 nodes: 40,
+                allow_clone_reason: None,
             })
             .collect();
         let report = group_clones(&candidates, 0);

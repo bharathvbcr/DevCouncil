@@ -305,6 +305,13 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    /// Inline directive and baseline suppression disclosure, plus audit
+    /// diagnostics (stale directives, missing-reason directives, stale
+    /// baseline entries, and deprecated file-wide `devcouncil: allow-unwired`
+    /// markers). Omitted when empty and no baseline or `--include-suppressed`
+    /// was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressions: Option<devmap_analyze::SuppressionSummary>,
 }
 
 /// The unresolved call sites that name an `impact` target. See
@@ -571,6 +578,11 @@ pub struct CloneReport {
     /// Symbols with none: below the size floor, a kind with no comparable body,
     /// or a file no grammar parsed.
     pub unsigned_symbols: usize,
+    /// Inline directive and baseline suppression disclosure, plus audit
+    /// diagnostics. Omitted when empty and no baseline or `--include-suppressed`
+    /// was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressions: Option<devmap_analyze::SuppressionSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -12,11 +12,11 @@ use devmap_analyze::model::{
     AnalysisDisclosure, DeadEvidence, DeadSymbolReport, ExcludedPopulation,
 };
 use devmap_analyze::DeadClusterScan;
-use devmap_extract::model::{Extraction, SymbolKind};
+use devmap_extract::model::{Extraction, SymbolKind, WiringAnnotation, WiringKind};
 use rusqlite::types::ToSql;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter, Connection, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
@@ -787,6 +787,101 @@ impl Store {
             extractions.push(extraction);
         }
         Ok(Some(extractions))
+    }
+
+    /// Read symbol-scoped suppression directives (`AllowDead`, `AllowClone`)
+    /// and deprecated file-wide `AllowUnwired` annotations across the latest
+    /// generation without deserializing full extraction documents.
+    pub fn latest_wiring_directives_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<(String, WiringAnnotation)>>> {
+        #[derive(serde::Deserialize)]
+        struct WiringOnly {
+            #[serde(default)]
+            wiring: Vec<WiringAnnotation>,
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT f.extraction_json, p.path
+             FROM generation_files f
+             JOIN paths p ON p.id = f.file_id
+             WHERE f.generation_id = ?1
+             ORDER BY p.path",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            let path: String = row.get(1)?;
+            let json = crate::payload_codec::decode_value(row.get_ref(0)?, &path)?.into_owned();
+            Ok((json, path))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if stop() {
+                return Ok(None);
+            }
+            let (json, path) = row?;
+            // Fast pre-check before JSON parse: skip files carrying none of the
+            // three directive/exemption kinds.
+            if !json.contains("AllowDead")
+                && !json.contains("AllowClone")
+                && !json.contains("AllowUnwired")
+            {
+                continue;
+            }
+            let parsed: WiringOnly = serde_json::from_str(&json).map_err(|error| {
+                refusal(format!("stored extraction for {path} is invalid: {error}"))
+            })?;
+            for ann in parsed.wiring {
+                if matches!(
+                    ann.kind,
+                    WiringKind::AllowDead | WiringKind::AllowClone | WiringKind::AllowUnwired
+                ) {
+                    out.push((path.clone(), ann));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Look up exempt dead-symbol reasons for a specific set of `(file_path,
+    /// symbol_name)` pairs in the latest generation. Used to tell whether a
+    /// `devmap:allow-dead` directive exempted an uncalled symbol or sits on a
+    /// live (called) symbol.
+    pub fn dead_exempt_reasons_for_targets(
+        &self,
+        targets: &[(String, String)],
+    ) -> Result<HashMap<(String, String), Option<String>>> {
+        if targets.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(HashMap::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT exemption_reason
+             FROM generation_dead_symbols
+             WHERE generation_id = ?1
+               AND is_exempt = 1
+               AND file_path = ?2
+               AND symbol_name = ?3
+             LIMIT 1",
+        )?;
+        let mut found = HashMap::new();
+        for (file_path, symbol_name) in targets {
+            if let Some(reason) = stmt
+                .query_row(params![gen, file_path, symbol_name], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .optional()?
+            {
+                found.insert((file_path.clone(), symbol_name.clone()), reason);
+            }
+        }
+        Ok(found)
     }
 
     /// One file's stored extraction, or `None` when the latest generation does
@@ -1748,6 +1843,7 @@ impl Store {
                 exact: exact as u64,
                 structural: structural as u64,
                 nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
+                allow_clone_reason: None,
             });
         }
         Ok((candidates, unsigned))

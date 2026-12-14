@@ -72,7 +72,8 @@ pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{
     budget_take, clone_group_tokens, clone_path_scope, graph_core_for_store,
     graph_core_for_store_cancellable, is_test_path, link_candidates, parse_clone_kind,
-    resolved_edge_from_stored, traversal_starts, traversed_resolution_edges, workspace_search,
+    resolve_baseline_path, resolved_edge_from_stored, traversal_starts, traversed_resolution_edges,
+    validate_baseline_path, workspace_search, CloneQueryOptions, DeadQueryOptions,
     InvalidParameter, PathOutsideRepoRoot, QueryEngine, StoreQueryEngine, BYTES_PER_TOKEN,
     EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_NEIGHBOR_TARGETS, MAX_TOKEN_BUDGET,
     MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,

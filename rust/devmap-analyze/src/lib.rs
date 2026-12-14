@@ -1,3 +1,4 @@
+pub mod baseline;
 pub mod clones;
 pub mod clustering;
 pub mod dead_clusters;
@@ -17,11 +18,16 @@ pub mod resolution_rate;
 pub mod scoping;
 pub mod traversal;
 
+pub use baseline::{
+    Baseline, BaselineCloneEntry, SuppressedClone, SuppressedDeadSymbol, SuppressionDiagnostic,
+    SuppressionSummary, BASELINE_SCHEMA_VERSION, DEFAULT_BASELINE_PATH,
+};
 pub use scoping::*;
 
 pub use clones::{
     candidates_from_extractions, clone_coverage, clone_signatures_under, group_clones,
-    path_is_under, CloneCandidate, CloneCoverage, CloneGroup, CloneKind, CloneMember, CloneSummary,
+    group_clones_detailed, path_is_under, CloneCandidate, CloneCoverage, CloneGroup,
+    CloneGroupingResult, CloneKind, CloneMember, CloneSummary,
 };
 pub use clustering::{detect_communities, CommunityDetection};
 pub use dead_clusters::{
@@ -37,12 +43,12 @@ pub use liveness::{
     confident_tier_unproven_reason, earned_confident_tier, exempt_symbol_names, exemption_token,
     extraction_coverage, extraction_gaps, language_can_reference, partial_parse_severity,
     DiscoveryCoverage, ExtractionCoverage, ExtractionGap, ExtractionGapEntry, LivenessOutcome,
-    CALL_BLIND_REASON, CONFIDENT_TIER_ELIGIBLE, CONFIDENT_TIER_UNPROVEN,
-    COVERAGE_LOSS_CONFIDENCE_CAP, COVERAGE_LOSS_REASON, EXPORTED_NOT_EXAMINED_REASON,
-    EXPORTED_UNREFERENCED, EXTERNAL_SUPERTYPE, FILE_EXEMPT_REASON, GO_BUILD_VARIANT_REASON,
-    GO_STD_INTERFACE_REASON, GO_TYPE_MENTION_REASON, GO_VALUE_MENTION_REASON,
-    HIGHEST_DEGRADED_CONFIDENCE, NAMESPACE_READ_UNEXTRACTED, OBJECT_LITERAL_MEMBER,
-    UNPROVEN_TIER_CONFIDENCE, UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
+    ALLOW_DEAD_MISSING_REASON_WARNING, CALL_BLIND_REASON, CONFIDENT_TIER_ELIGIBLE,
+    CONFIDENT_TIER_UNPROVEN, COVERAGE_LOSS_CONFIDENCE_CAP, COVERAGE_LOSS_REASON,
+    EXPORTED_NOT_EXAMINED_REASON, EXPORTED_UNREFERENCED, EXTERNAL_SUPERTYPE, FILE_EXEMPT_REASON,
+    GO_BUILD_VARIANT_REASON, GO_STD_INTERFACE_REASON, GO_TYPE_MENTION_REASON,
+    GO_VALUE_MENTION_REASON, HIGHEST_DEGRADED_CONFIDENCE, NAMESPACE_READ_UNEXTRACTED,
+    OBJECT_LITERAL_MEMBER, UNPROVEN_TIER_CONFIDENCE, UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
 };
 pub use model::*;
 pub use pdg::*;

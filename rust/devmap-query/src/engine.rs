@@ -1,4 +1,4 @@
-use devmap_analyze::clones::group_clones;
+use devmap_analyze::clones::group_clones_detailed;
 use devmap_analyze::traversal::{traverse_graph_indexed, TraversalLimits, TraversalStop};
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
@@ -2530,21 +2530,35 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         token_budget: u32,
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        self.dead_symbols_with_options(token_budget, &DeadQueryOptions::default())
+    }
+
+    /// Dead-symbol candidates with optional baseline filtering and suppression
+    /// audit disclosure.
+    ///
+    /// Baseline filtering runs *before* token budgeting so `total`, `hidden`,
+    /// `truncated`, and suppressed counts remain exact.
+    pub fn dead_symbols_with_options(
+        &self,
+        token_budget: u32,
+        options: &DeadQueryOptions<'_>,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
-            // One snapshot. This resolved the generation three times — an existence
-            // check, the analysis, then the rows — so the coverage disclosure could
-            // describe a different generation than the findings it was attached to.
-            // That combination is what promotes a row from "look at this" to "safe
-            // to delete": a disclosure saying the corpus was fully covered, over
-            // rows from a generation where it was not.
-            //
-            // Bounded by the answer, not by the corpus. The exempt filter and the
-            // cut both run in SQL now; this used to materialise every dead row of
-            // the generation and drop almost all of them here — 80,000 read to show
-            // 66 on the benchmark corpus. One more row than the budget can seat is
-            // read on purpose, so `budget_take` still sees something it cannot fit
-            // and reports `truncated` for the right reason.
-            let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
+            let loaded_baseline = match options.baseline {
+                None => None,
+                Some(raw) => {
+                    let resolved = self.resolve_repo_baseline_path(raw)?;
+                    let baseline = devmap_analyze::Baseline::load_from_path(&resolved)
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+                    Some(baseline)
+                }
+            };
+
+            let limit = if loaded_baseline.is_some() {
+                usize::MAX
+            } else {
+                (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1
+            };
             self.cancel.check()?;
             let page = if let Some(stacked) = self.stacked {
                 stacked.dead_page(limit, &self.cancel)?
@@ -2556,42 +2570,83 @@ impl<'a> StoreQueryEngine<'a> {
                     reason: "no persisted generation is available".to_string(),
                 }));
             };
-            let mut rows = page.rows;
-            self.locate_dead_evidence(&mut rows)?;
-            let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
+
+            let mut summary = devmap_analyze::SuppressionSummary::default();
+            let (mut rows, total_active) = if let Some(baseline) = loaded_baseline.as_ref() {
+                let mut active = Vec::new();
+                let mut matched_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for row in page.rows {
+                    let key = format!("{}::{}", row.file_path, row.symbol_name);
+                    if baseline.dead_symbols.contains(&key) {
+                        summary.baseline_suppressed += 1;
+                        matched_keys.insert(key);
+                        if options.include_suppressed {
+                            summary
+                                .suppressed_dead
+                                .push(devmap_analyze::SuppressedDeadSymbol {
+                                    symbol_name: row.symbol_name,
+                                    file_path: row.file_path,
+                                    source: "baseline".to_string(),
+                                    reason: None,
+                                });
+                        }
+                    } else {
+                        active.push(row);
+                    }
+                }
+                for stale_key in &baseline.dead_symbols {
+                    if !matched_keys.contains(stale_key) {
+                        let file_path =
+                            stale_key.split_once("::").map(|(file, _)| file.to_string());
+                        summary
+                            .diagnostics
+                            .push(devmap_analyze::SuppressionDiagnostic {
+                                kind: "stale_baseline".to_string(),
+                                directive: "baseline".to_string(),
+                                file_path,
+                                target: Some(stale_key.clone()),
+                                message: format!(
+                                    "baseline dead-symbol entry `{stale_key}` no longer matches an \
+                                     active dead-code finding and can be removed"
+                                ),
+                            });
+                    }
+                }
+                let active_count = active.len();
+                (active, active_count)
+            } else {
+                (page.rows, page.total_non_exempt)
+            };
+
+            // Audit inline `devmap:allow-dead` directives and deprecated
+            // file-wide `devcouncil: allow-unwired` exemptions.
+            self.collect_dead_directive_audit(&mut summary, options.include_suppressed)?;
+
+            let mut response = budget_take(std::mem::take(&mut rows), token_budget, |_| {
+                DEAD_SYMBOL_TOKENS
+            });
+            self.locate_dead_evidence(&mut response.items)?;
             response.excluded = Some(page.excluded);
-            // `budget_take` counts the page it was handed, and the page is now a
-            // bounded read — so the generation-wide count has to be restored as the
-            // denominator, exactly as `explore` does for definitions. Without this
-            // a capped list would report itself as the whole truth.
-            response.total = u32::try_from(page.total_non_exempt)
+            // `budget_take` counts the page it was handed, and the page may be a
+            // bounded read — so the generation-wide (post-baseline) count has to
+            // be restored as the denominator.
+            response.total = u32::try_from(total_active)
                 .unwrap_or(u32::MAX)
                 .max(response.shown);
             response.hidden = response.total.saturating_sub(response.shown);
             response.truncated = response.hidden > 0;
             response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
-            // A lane's list is the base's with the delta's resurrections
-            // removed; what the delta killed is not in it, so say so.
             if let Some(reason) = self.stacked.and_then(|s| s.dead_lower_bound_reason()) {
                 response.walk_incomplete =
                     devmap_analyze::combine_reasons(response.walk_incomplete.take(), Some(reason));
             }
             self.note_failed_parses(&mut response)?;
-            // The other half of the answer, and until now the half nothing could
-            // see. A one-hop inbound-edge join structurally cannot report a
-            // subsystem whose functions call each other, so a `dead` answer without
-            // the component pass is not a shorter list — it is a list missing an
-            // entire class of finding. `DeadClusterScan::clusters` is capped at
-            // `DEAD_CLUSTER_CAP` by the producer, so this needs no budget of its
-            // own; what the cap dropped travels beside it.
             let dropped = self.stacked.and_then(|s| s.dead_clusters_dropped_reason());
             if let Some(reason) = dropped {
-                // The base's scan describes the base, not this lane.
                 response.dead_clusters_incomplete = Some(reason);
             } else if let Some(scan) = page.dead_clusters {
                 if scan.refused_oversized_graph {
-                    // The one outcome an `Option<Vec<_>>` cannot hold. Leaving the
-                    // empty list here would say the walk ran and found nothing.
                     response.dead_clusters_incomplete = Some(format!(
                         "the call graph exceeded {} distinct symbols, so no \
                      component scan ran for this generation",
@@ -2602,8 +2657,163 @@ impl<'a> StoreQueryEngine<'a> {
                     response.dead_clusters = Some(scan.clusters);
                 }
             }
+            if !summary.is_empty() || options.baseline.is_some() || options.include_suppressed {
+                summary.diagnostics.sort();
+                response.suppressions = Some(summary);
+            }
             Ok(response)
         })
+    }
+
+    /// Export all active (non-exempt) canonical dead-symbol identities
+    /// (`file_path::symbol_name`) for `--write-baseline`.
+    pub fn export_dead_baseline(&self) -> anyhow::Result<std::collections::BTreeSet<String>> {
+        self.cancel.check()?;
+        let page = if let Some(stacked) = self.stacked {
+            stacked.dead_page(usize::MAX, &self.cancel)?
+        } else {
+            self.store.dead_page(usize::MAX)?
+        };
+        let Some(page) = page else {
+            anyhow::bail!("no persisted generation is available");
+        };
+        Ok(page
+            .rows
+            .into_iter()
+            .map(|row| format!("{}::{}", row.file_path, row.symbol_name))
+            .collect())
+    }
+
+    /// Validate and resolve a repository-relative (or repo-contained absolute)
+    /// baseline file path against the indexed repository root.
+    pub fn resolve_repo_baseline_path(&self, raw: &str) -> anyhow::Result<std::path::PathBuf> {
+        let root = self.latest_repo_root()?;
+        resolve_baseline_path(raw, root.as_deref())
+            .map_err(|message| anyhow::Error::new(InvalidParameter { message }))
+    }
+
+    fn latest_wiring_directives(
+        &self,
+    ) -> anyhow::Result<Vec<(String, devmap_extract::model::WiringAnnotation)>> {
+        if let Some(stacked) = self.stacked {
+            return stacked.latest_wiring_directives_cancellable(&self.cancel);
+        }
+        self.store
+            .latest_wiring_directives_until(&mut || self.cancel.check().is_err())?
+            .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))
+    }
+
+    fn collect_dead_directive_audit(
+        &self,
+        summary: &mut devmap_analyze::SuppressionSummary,
+        include_suppressed: bool,
+    ) -> anyhow::Result<()> {
+        let directives = self.latest_wiring_directives()?;
+        let mut valid_allow_dead: Vec<(String, String, String, String)> = Vec::new();
+        for (file_path, ann) in directives {
+            match ann.kind {
+                devmap_extract::model::WiringKind::AllowUnwired => {
+                    summary
+                        .diagnostics
+                        .push(devmap_analyze::SuppressionDiagnostic {
+                            kind: "deprecated_file_exemption".to_string(),
+                            directive: devmap_extract::wiring::ALLOW_UNWIRED.to_string(),
+                            file_path: Some(file_path.clone()),
+                            target: Some(file_path),
+                            message: "deprecated file-wide `devcouncil: allow-unwired` marker \
+                                      exempts every symbol in this file; migrate to symbol-scoped \
+                                      `devmap:allow-dead: <reason>` directives"
+                                .to_string(),
+                        });
+                }
+                devmap_extract::model::WiringKind::AllowDead => {
+                    match devmap_extract::wiring::parse_directive_details(&ann.details) {
+                        None => {
+                            summary
+                                .diagnostics
+                                .push(devmap_analyze::SuppressionDiagnostic {
+                                    kind: "missing_reason".to_string(),
+                                    directive: devmap_extract::wiring::ALLOW_DEAD_DIRECTIVE
+                                        .to_string(),
+                                    file_path: Some(file_path),
+                                    target: (!ann.target_symbol.is_empty())
+                                        .then_some(ann.target_symbol),
+                                    message: "devmap:allow-dead directive omits a non-empty \
+                                              reason and is not honoured"
+                                        .to_string(),
+                                });
+                        }
+                        Some(reason) if ann.target_symbol.is_empty() => {
+                            summary
+                                .diagnostics
+                                .push(devmap_analyze::SuppressionDiagnostic {
+                                    kind: "stale_directive".to_string(),
+                                    directive: devmap_extract::wiring::ALLOW_DEAD_DIRECTIVE
+                                        .to_string(),
+                                    file_path: Some(file_path),
+                                    target: None,
+                                    message: format!(
+                                        "devmap:allow-dead directive ({reason}) is not attached \
+                                         to any following symbol declaration"
+                                    ),
+                                });
+                        }
+                        Some(reason) => {
+                            let symbol_name = ann
+                                .target_symbol
+                                .strip_prefix(&file_path)
+                                .and_then(|rest| rest.strip_prefix("::"))
+                                .unwrap_or(ann.target_symbol.as_str())
+                                .to_string();
+                            valid_allow_dead.push((
+                                file_path,
+                                symbol_name,
+                                ann.target_symbol,
+                                reason.to_string(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if valid_allow_dead.is_empty() {
+            return Ok(());
+        }
+        let lookup_pairs: Vec<(String, String)> = valid_allow_dead
+            .iter()
+            .map(|(file_path, symbol_name, _, _)| (file_path.clone(), symbol_name.clone()))
+            .collect();
+        let exempt_map = self.store.dead_exempt_reasons_for_targets(&lookup_pairs)?;
+        for (file_path, symbol_name, qualified_name, reason) in valid_allow_dead {
+            if exempt_map.contains_key(&(file_path.clone(), symbol_name.clone())) {
+                summary.inline_suppressed += 1;
+                if include_suppressed {
+                    summary
+                        .suppressed_dead
+                        .push(devmap_analyze::SuppressedDeadSymbol {
+                            symbol_name,
+                            file_path,
+                            source: "inline".to_string(),
+                            reason: Some(reason),
+                        });
+                }
+            } else {
+                summary
+                    .diagnostics
+                    .push(devmap_analyze::SuppressionDiagnostic {
+                        kind: "stale_directive".to_string(),
+                        directive: devmap_extract::wiring::ALLOW_DEAD_DIRECTIVE.to_string(),
+                        file_path: Some(file_path),
+                        target: Some(qualified_name.clone()),
+                        message: format!(
+                            "devmap:allow-dead directive on live symbol `{qualified_name}` is \
+                             stale and can be removed"
+                        ),
+                    });
+            }
+        }
+        Ok(())
     }
 
     /// Turn each unconfirmed row's first-site byte into a line, so a reader
@@ -2681,7 +2891,36 @@ impl<'a> StoreQueryEngine<'a> {
         min_nodes: u32,
         under: Option<&str>,
     ) -> anyhow::Result<CloneReport> {
+        self.clones_with_options(
+            token_budget,
+            &CloneQueryOptions {
+                kind,
+                min_nodes,
+                under,
+                baseline: None,
+                include_suppressed: false,
+            },
+        )
+    }
+
+    /// Duplicate bodies in the latest generation with optional inline/baseline
+    /// suppression filtering and audit disclosure.
+    pub fn clones_with_options(
+        &self,
+        token_budget: u32,
+        options: &CloneQueryOptions<'_>,
+    ) -> anyhow::Result<CloneReport> {
         self.exit(|| {
+            let loaded_baseline = match options.baseline {
+                None => None,
+                Some(raw) => {
+                    let resolved = self.resolve_repo_baseline_path(raw)?;
+                    let baseline = devmap_analyze::Baseline::load_from_path(&resolved)
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+                    Some(baseline)
+                }
+            };
+
             if self.store.latest_generation_id()?.is_none() {
                 return Ok(CloneReport {
                     groups: unavailable_response(ResolutionAvailability::Unavailable {
@@ -2689,18 +2928,19 @@ impl<'a> StoreQueryEngine<'a> {
                     }),
                     signed_symbols: 0,
                     unsigned_symbols: 0,
+                    suppressions: None,
                 });
             }
             // Both the candidate read and the grouping cover every signed symbol of
             // the generation before the budget cuts anything.
             self.cancel.check()?;
-            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
+            let (mut candidates, unsigned) = if let Some(stacked) = self.stacked {
                 stacked.latest_clone_candidates()?
             } else {
                 self.store.latest_clone_candidates()?
             };
             self.cancel.check()?;
-            let under = match under {
+            let under = match options.under {
                 None => None,
                 Some(raw) => {
                     let root = self.latest_repo_root()?;
@@ -2729,15 +2969,98 @@ impl<'a> StoreQueryEngine<'a> {
                     Some(scope)
                 }
             };
-            let summary = group_clones(&candidates, unsigned);
+
+            let mut supp = devmap_analyze::SuppressionSummary::default();
+            self.apply_clone_directives(&mut candidates, &mut supp)?;
+
+            let grouping = devmap_analyze::group_clones_detailed(&candidates, unsigned);
+            supp.inline_suppressed = grouping.inline_suppressed.len();
+            if options.include_suppressed {
+                supp.suppressed_clones.extend(grouping.inline_suppressed);
+            }
+            for (file_path, qualified_name, _reason) in grouping.stale_directives {
+                supp.diagnostics
+                    .push(devmap_analyze::SuppressionDiagnostic {
+                        kind: "stale_directive".to_string(),
+                        directive: devmap_extract::wiring::ALLOW_CLONE_DIRECTIVE.to_string(),
+                        file_path: Some(file_path),
+                        target: Some(qualified_name.clone()),
+                        message: format!(
+                        "devmap:allow-clone directive on `{qualified_name}` is stale because no \
+                         clone peer remains"
+                    ),
+                    });
+            }
+
+            // Apply baseline filtering BEFORE narrowing/budgeting so stale
+            // baseline entries are judged against the whole corpus and totals
+            // remain exact.
+            let post_baseline_groups = if let Some(baseline) = loaded_baseline.as_ref() {
+                let mut active = Vec::new();
+                let mut matched: std::collections::HashSet<devmap_analyze::BaselineCloneEntry> =
+                    std::collections::HashSet::new();
+                for group in grouping.summary.groups {
+                    let key = devmap_analyze::BaselineCloneEntry {
+                        kind: group.kind,
+                        signature: group.signature,
+                    };
+                    if baseline.clones.contains(&key) {
+                        supp.baseline_suppressed += 1;
+                        matched.insert(key);
+                        if options.include_suppressed {
+                            let kind_str = match group.kind {
+                                devmap_analyze::CloneKind::Exact => "exact",
+                                devmap_analyze::CloneKind::Structural => "structural",
+                            };
+                            supp.suppressed_clones
+                                .push(devmap_analyze::SuppressedClone {
+                                    kind: kind_str.to_string(),
+                                    signature: Some(group.signature),
+                                    file_path: group.members.first().map(|m| m.file_path.clone()),
+                                    symbol_name: group
+                                        .members
+                                        .first()
+                                        .map(|m| m.symbol_name.clone()),
+                                    source: "baseline".to_string(),
+                                    reason: None,
+                                });
+                        }
+                    } else {
+                        active.push(group);
+                    }
+                }
+                for stale in &baseline.clones {
+                    if !matched.contains(stale) {
+                        let kind_str = match stale.kind {
+                            devmap_analyze::CloneKind::Exact => "exact",
+                            devmap_analyze::CloneKind::Structural => "structural",
+                        };
+                        supp.diagnostics
+                            .push(devmap_analyze::SuppressionDiagnostic {
+                                kind: "stale_baseline".to_string(),
+                                directive: "baseline".to_string(),
+                                file_path: None,
+                                target: Some(format!("{kind_str}:#{:016x}", stale.signature)),
+                                message: format!(
+                                "baseline clone entry `{kind_str}:#{:016x}` no longer matches an \
+                                 active clone group and can be removed",
+                                stale.signature
+                            ),
+                            });
+                    }
+                }
+                active
+            } else {
+                grouping.summary.groups
+            };
+
             let touched = under
                 .as_deref()
                 .map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
-            let matching: Vec<_> = summary
-                .groups
+            let matching: Vec<_> = post_baseline_groups
                 .into_iter()
-                .filter(|group| kind.is_none_or(|wanted| group.kind == wanted))
-                .filter(|group| group.min_nodes >= min_nodes)
+                .filter(|group| options.kind.is_none_or(|wanted| group.kind == wanted))
+                .filter(|group| group.min_nodes >= options.min_nodes)
                 .filter(|group| {
                     touched
                         .as_ref()
@@ -2749,12 +3072,127 @@ impl<'a> StoreQueryEngine<'a> {
                         })
                 })
                 .collect();
+
+            let suppressions =
+                if !supp.is_empty() || options.baseline.is_some() || options.include_suppressed {
+                    supp.diagnostics.sort();
+                    Some(supp)
+                } else {
+                    None
+                };
+
             Ok(CloneReport {
                 groups: budget_take(matching, token_budget, clone_group_tokens),
-                signed_symbols: summary.signed_symbols,
-                unsigned_symbols: summary.unsigned_symbols,
+                signed_symbols: grouping.summary.signed_symbols,
+                unsigned_symbols: grouping.summary.unsigned_symbols,
+                suppressions,
             })
         })
+    }
+
+    /// Export all active clone group identities `(kind, signature)` (respecting
+    /// inline `devmap:allow-clone` directives) for `--write-baseline`.
+    pub fn export_clone_baseline(
+        &self,
+    ) -> anyhow::Result<std::collections::BTreeSet<devmap_analyze::BaselineCloneEntry>> {
+        if self.store.latest_generation_id()?.is_none() {
+            anyhow::bail!("no persisted generation is available");
+        }
+        self.cancel.check()?;
+        let (mut candidates, unsigned) = if let Some(stacked) = self.stacked {
+            stacked.latest_clone_candidates()?
+        } else {
+            self.store.latest_clone_candidates()?
+        };
+        self.cancel.check()?;
+        let mut ignored_supp = devmap_analyze::SuppressionSummary::default();
+        self.apply_clone_directives(&mut candidates, &mut ignored_supp)?;
+        let grouping = group_clones_detailed(&candidates, unsigned);
+        Ok(grouping
+            .summary
+            .groups
+            .into_iter()
+            .map(|g| devmap_analyze::BaselineCloneEntry {
+                kind: g.kind,
+                signature: g.signature,
+            })
+            .collect())
+    }
+
+    fn apply_clone_directives(
+        &self,
+        candidates: &mut [devmap_analyze::CloneCandidate],
+        summary: &mut devmap_analyze::SuppressionSummary,
+    ) -> anyhow::Result<()> {
+        let directives = self.latest_wiring_directives()?;
+        let mut valid_by_qn: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        for (file_path, ann) in directives {
+            if ann.kind != devmap_extract::model::WiringKind::AllowClone {
+                continue;
+            }
+            match devmap_extract::wiring::parse_directive_details(&ann.details) {
+                None => {
+                    summary
+                        .diagnostics
+                        .push(devmap_analyze::SuppressionDiagnostic {
+                            kind: "missing_reason".to_string(),
+                            directive: devmap_extract::wiring::ALLOW_CLONE_DIRECTIVE.to_string(),
+                            file_path: Some(file_path),
+                            target: (!ann.target_symbol.is_empty()).then_some(ann.target_symbol),
+                            message: "devmap:allow-clone directive omits a non-empty reason and \
+                                      is not honoured"
+                                .to_string(),
+                        });
+                }
+                Some(reason) if ann.target_symbol.is_empty() => {
+                    summary
+                        .diagnostics
+                        .push(devmap_analyze::SuppressionDiagnostic {
+                            kind: "stale_directive".to_string(),
+                            directive: devmap_extract::wiring::ALLOW_CLONE_DIRECTIVE.to_string(),
+                            file_path: Some(file_path),
+                            target: None,
+                            message: format!(
+                                "devmap:allow-clone directive ({reason}) is not attached to any \
+                                 following symbol declaration"
+                            ),
+                        });
+                }
+                Some(reason) => {
+                    valid_by_qn.insert(ann.target_symbol, (file_path, reason.to_string()));
+                }
+            }
+        }
+        if valid_by_qn.is_empty() {
+            return Ok(());
+        }
+        let mut matched_qns: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for cand in candidates.iter_mut() {
+            if let Some((_, reason)) = valid_by_qn.get(&cand.qualified_name) {
+                cand.allow_clone_reason = Some(reason.clone());
+                matched_qns.insert(cand.qualified_name.clone());
+            }
+        }
+        // Any valid `devmap:allow-clone` on a symbol with no body signature
+        // (below size floor or non-callable) has no clone peers and is stale.
+        for (qn, (file_path, _reason)) in valid_by_qn {
+            if !matched_qns.contains(&qn) {
+                summary
+                    .diagnostics
+                    .push(devmap_analyze::SuppressionDiagnostic {
+                        kind: "stale_directive".to_string(),
+                        directive: devmap_extract::wiring::ALLOW_CLONE_DIRECTIVE.to_string(),
+                        file_path: Some(file_path),
+                        target: Some(qn.clone()),
+                        message: format!(
+                            "devmap:allow-clone directive on `{qn}` is stale because the symbol \
+                             has no clone peers"
+                        ),
+                    });
+            }
+        }
+        Ok(())
     }
 
     /// Definitions in one file as signature plus span — never the body.
@@ -3898,6 +4336,7 @@ impl<'a> StoreQueryEngine<'a> {
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                suppressions: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
@@ -4292,6 +4731,122 @@ pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, St
         return Err(whole());
     }
     Ok(parts.join("/"))
+}
+
+/// Query options for [`StoreQueryEngine::dead_symbols_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct DeadQueryOptions<'a> {
+    pub baseline: Option<&'a str>,
+    pub include_suppressed: bool,
+}
+
+/// Query options for [`StoreQueryEngine::clones_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct CloneQueryOptions<'a> {
+    pub kind: Option<devmap_analyze::CloneKind>,
+    pub min_nodes: u32,
+    pub under: Option<&'a str>,
+    pub baseline: Option<&'a str>,
+    pub include_suppressed: bool,
+}
+
+/// Validate a baseline file path against the repository root, rejecting empty
+/// paths, `.`, `/`, `..` traversal components, and absolute paths outside the
+/// indexed repository root.
+pub fn validate_baseline_path(raw: &str, repo_root: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("baseline path must not be empty".to_string());
+    }
+    let path = Path::new(trimmed);
+    let rooted = path.is_absolute()
+        || path.has_root()
+        || matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        );
+    let relative = if rooted {
+        let Some(root) = repo_root else {
+            return Err(format!(
+                "baseline path {raw:?} is absolute, and this index records no repository root to \
+                 place it under; name a repository-relative path"
+            ));
+        };
+        match path.strip_prefix(root) {
+            Ok(rest) if rest.as_os_str().is_empty() => {
+                return Err(format!(
+                    "baseline path {raw:?} names the repository root itself; name a file path \
+                     such as `.devmap/baseline.json`"
+                ));
+            }
+            Ok(rest) => rest.to_string_lossy().into_owned(),
+            Err(_) => {
+                return Err(format!(
+                    "baseline path {raw:?} is outside the indexed repository ({root})"
+                ));
+            }
+        }
+    } else {
+        trimmed.to_string()
+    };
+    if Path::new(&relative)
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "baseline path {raw:?} contains a `..` traversal component; name a \
+             repository-relative path without `..`"
+        ));
+    }
+    let parts: Vec<String> = Path::new(&relative)
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return Err(format!(
+            "baseline path {raw:?} names the repository root itself; name a file path such as \
+             `.devmap/baseline.json`"
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Resolve a validated baseline path to an absolute filesystem path confined
+/// under `repo_root`, rejecting symlink escapes outside `repo_root`.
+pub fn resolve_baseline_path(
+    raw: &str,
+    repo_root: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let rel = validate_baseline_path(raw, repo_root)?;
+    let Some(root) = repo_root else {
+        return Err(
+            "this index records no repository root; cannot resolve baseline path".to_string(),
+        );
+    };
+    let root_path = Path::new(root);
+    let joined = root_path.join(&rel);
+    if let Ok(canon_root) = root_path.canonicalize() {
+        // Check the file itself if it exists, or its nearest existing ancestor
+        // (for `--write-baseline` creating a new file).
+        let mut check = joined.as_path();
+        while !check.exists() {
+            match check.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => check = parent,
+                _ => break,
+            }
+        }
+        if let Ok(canon_target) = check.canonicalize() {
+            if !canon_target.starts_with(&canon_root) {
+                return Err(format!(
+                    "baseline path {raw:?} resolves outside the indexed repository ({root})"
+                ));
+            }
+        }
+    }
+    Ok(joined)
 }
 
 /// Token cost of one clone group: a header line plus one line per member.

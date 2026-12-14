@@ -1795,6 +1795,229 @@ pub fn extract_wiring_annotations(path: &str, source: &str) -> Vec<WiringAnnotat
 /// ignores — silently, and only for the files that use it.
 pub const ALLOW_UNWIRED: &str = "devcouncil: allow-unwired";
 
+/// Symbol-scoped dead-code suppression directive (`devmap:allow-dead: <reason>`).
+pub const ALLOW_DEAD_DIRECTIVE: &str = "devmap:allow-dead";
+
+/// Symbol-scoped clone suppression directive (`devmap:allow-clone: <reason>`).
+pub const ALLOW_CLONE_DIRECTIVE: &str = "devmap:allow-clone";
+
+/// Extract the non-empty justification reason from a stored directive `details`
+/// string (`"devmap:allow-dead: <reason>"` or `"devmap:allow-clone: <reason>"`).
+///
+/// Returns `None` for bare directives that omitted a reason.
+pub fn parse_directive_details(details: &str) -> Option<&str> {
+    let rest = details
+        .strip_prefix(ALLOW_DEAD_DIRECTIVE)
+        .or_else(|| details.strip_prefix(ALLOW_CLONE_DIRECTIVE))?;
+    let after_colon = rest.strip_prefix(':')?.trim();
+    (!after_colon.is_empty()).then_some(after_colon)
+}
+
+/// Prose extensions where directives are written *about*, not used as code
+/// annotations (matching `dc-verify/src/rigor.rs`).
+fn is_prose_directive_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".md", ".markdown", ".rst", ".txt", ".adoc", ".org"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Strip a leading comment opener and optional closing delimiter from a trimmed
+/// line. Returns `None` when the line is not a comment-only line (so string
+/// literals and code statements are ignored).
+fn strip_comment_line(trimmed: &str) -> Option<&str> {
+    let body = if let Some(rest) = trimmed.strip_prefix("///") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("//!") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("/*") {
+        rest.strip_suffix("*/").unwrap_or(rest)
+    } else if let Some(rest) = trimmed.strip_prefix('*') {
+        rest.strip_suffix("*/").unwrap_or(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("<!--") {
+        rest.strip_suffix("-->").unwrap_or(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("--") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix('#') {
+        // Reject Rust attributes `#[...]` / `#![...]` and C preprocessor `#include`.
+        if rest.starts_with('[') || rest.starts_with('!') {
+            return None;
+        }
+        rest
+    } else {
+        trimmed.strip_prefix('%')?
+    };
+    Some(body.trim())
+}
+
+/// Parse a `devmap:allow-dead` or `devmap:allow-clone` directive from a
+/// comment-only line. Returns `Some((kind, reason_opt))` where `reason_opt` is
+/// `Some(reason)` when a non-empty reason follows `:`, or `None` for a bare
+/// directive without a reason.
+fn parse_comment_directive(trimmed: &str) -> Option<(WiringKind, Option<String>)> {
+    let body = strip_comment_line(trimmed)?;
+    for (prefix, kind) in [
+        (ALLOW_DEAD_DIRECTIVE, WiringKind::AllowDead),
+        (ALLOW_CLONE_DIRECTIVE, WiringKind::AllowClone),
+    ] {
+        if let Some(rest) = body.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return Some((kind, None));
+            }
+            if let Some(after_colon) = rest.strip_prefix(':') {
+                let reason = after_colon.trim();
+                return Some((kind, (!reason.is_empty()).then(|| reason.to_string())));
+            }
+            if rest.starts_with(char::is_whitespace) {
+                // e.g. `// devmap:allow-dead   ` (trailing whitespace only) or
+                // missing colon — treat as bare / missing reason so it is not
+                // silently ignored.
+                return Some((kind, None));
+            }
+        }
+    }
+    None
+}
+
+/// Lines that may sit between a symbol directive and the symbol declaration it
+/// governs: other comment lines, block-comment closers, and attributes /
+/// decorators (`#[...]`, `@decorator`).
+fn is_intervening_annotation_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "*/" || trimmed == "-->" {
+        return true;
+    }
+    if trimmed.starts_with("#[") || trimmed.starts_with("#![") || trimmed.starts_with('@') {
+        return true;
+    }
+    strip_comment_line(trimmed).is_some()
+}
+
+/// Extract comment-only symbol-scoped `devmap:allow-dead` and
+/// `devmap:allow-clone` directives and attach each to the immediately following
+/// symbol declaration.
+pub fn extract_symbol_directives(
+    path: &str,
+    source: &str,
+    symbols: &[crate::model::ExtractedSymbol],
+) -> Vec<WiringAnnotation> {
+    extract_symbol_directives_with_filter(path, source, symbols, |_, _| true)
+}
+
+/// Same as [`extract_symbol_directives`], with an AST-level predicate
+/// `is_comment_span(start_byte, end_byte)` so callers with a tree-sitter tree
+/// can reject comment-shaped lines sitting inside multi-line string literals.
+pub fn extract_symbol_directives_with_filter<F>(
+    path: &str,
+    source: &str,
+    symbols: &[crate::model::ExtractedSymbol],
+    mut is_comment_span: F,
+) -> Vec<WiringAnnotation>
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    if is_prose_directive_path(path)
+        || (!source.contains(ALLOW_DEAD_DIRECTIVE) && !source.contains(ALLOW_CLONE_DIRECTIVE))
+    {
+        return Vec::new();
+    }
+
+    // Build line slices with their byte ranges (0-indexed line vector).
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw in source.split_inclusive('\n') {
+        let len = raw.len();
+        let without_nl = raw.strip_suffix('\n').unwrap_or(raw);
+        let without_cr = without_nl.strip_suffix('\r').unwrap_or(without_nl);
+        lines.push((offset, offset + without_cr.len(), without_cr));
+        offset += len;
+    }
+    if offset < source.len() {
+        lines.push((offset, source.len(), &source[offset..]));
+    }
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    // Map 0-based line index -> earliest non-File symbol starting on that line.
+    let line_starts: Vec<usize> = lines.iter().map(|(start, _, _)| *start).collect();
+    let byte_to_line = |byte: usize| -> usize {
+        match line_starts.binary_search(&byte) {
+            Ok(idx) => idx,
+            Err(idx) => idx.saturating_sub(1),
+        }
+    };
+    let mut symbol_at_line: std::collections::HashMap<usize, (usize, &str)> =
+        std::collections::HashMap::new();
+    for sym in symbols {
+        if sym.kind == crate::model::SymbolKind::File {
+            continue;
+        }
+        let line_idx = byte_to_line(sym.span.start_byte);
+        symbol_at_line
+            .entry(line_idx)
+            .and_modify(|(best_start, best_qn)| {
+                if sym.span.start_byte < *best_start {
+                    *best_start = sym.span.start_byte;
+                    *best_qn = sym.qualified_name.as_str();
+                }
+            })
+            .or_insert((sym.span.start_byte, sym.qualified_name.as_str()));
+    }
+
+    let mut out = Vec::new();
+    for (idx, (line_start, _line_end, text)) in lines.iter().enumerate() {
+        let trimmed = text.trim();
+        let Some((kind, reason_opt)) = parse_comment_directive(trimmed) else {
+            continue;
+        };
+        let leading = text.len() - text.trim_start().len();
+        let span_start = line_start + leading;
+        let span_end = span_start + trimmed.len();
+        if !is_comment_span(span_start, span_end) {
+            continue;
+        }
+
+        // Walk forward to find the immediately following symbol declaration,
+        // skipping stacked comments and attributes/decorators.
+        let mut target_symbol = String::new();
+        let mut cur = idx + 1;
+        while cur < lines.len() {
+            if let Some((_, qn)) = symbol_at_line.get(&cur) {
+                target_symbol = (*qn).to_string();
+                break;
+            }
+            let next_trimmed = lines[cur].2.trim();
+            if is_intervening_annotation_line(next_trimmed) {
+                cur += 1;
+                continue;
+            }
+            break;
+        }
+
+        let prefix = match kind {
+            WiringKind::AllowDead => ALLOW_DEAD_DIRECTIVE,
+            WiringKind::AllowClone => ALLOW_CLONE_DIRECTIVE,
+            _ => continue,
+        };
+        let details = match reason_opt {
+            Some(reason) => format!("{prefix}: {reason}"),
+            None => prefix.to_string(),
+        };
+        out.push(WiringAnnotation {
+            kind,
+            target_symbol,
+            details,
+        });
+    }
+
+    out
+}
+
 /// Suffixes whose source is worth scanning for dynamic references.
 ///
 /// Mirrors `_CODE_CONFIG_SUFFIXES`. Config formats are in the list because
@@ -3166,5 +3389,142 @@ mod test_path_conformance {
             .map(|(path, expected)| format!("{path} (expected {expected})"))
             .collect();
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+}
+
+#[cfg(test)]
+mod symbol_directives_tests {
+    use super::*;
+    use crate::model::{ExtractedSymbol, Span, SymbolKind, WiringKind};
+
+    fn make_fn(name: &str, source: &str, needle: &str) -> ExtractedSymbol {
+        let start_byte = source
+            .find(needle)
+            .unwrap_or_else(|| panic!("needle {needle:?} not found in source"));
+        ExtractedSymbol {
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            kind: SymbolKind::Function,
+            span: Span {
+                start_byte,
+                end_byte: start_byte + needle.len(),
+            },
+            is_exported: false,
+            docstring: None,
+            signature: None,
+            parent_symbol: None,
+            body_signature: None,
+            declaration_hash: None,
+            return_type: None,
+        }
+    }
+
+    #[test]
+    fn valid_directives_attach_across_comments_and_attributes() {
+        let source = "\
+// devmap:allow-dead: invoked via FFI callback table
+// another comment
+#[inline]
+fn ffi_hook() {}
+
+/* devmap:allow-clone: intentionally mirrored protocol handler */
+fn handle_v2() {}
+";
+        let symbols = vec![
+            make_fn("ffi_hook", source, "fn ffi_hook() {}"),
+            make_fn("handle_v2", source, "fn handle_v2() {}"),
+        ];
+        let annotations = extract_symbol_directives("src/hooks.rs", source, &symbols);
+        assert_eq!(annotations.len(), 2, "{annotations:?}");
+
+        assert_eq!(annotations[0].kind, WiringKind::AllowDead);
+        assert_eq!(annotations[0].target_symbol, "ffi_hook");
+        assert_eq!(
+            parse_directive_details(&annotations[0].details),
+            Some("invoked via FFI callback table")
+        );
+
+        assert_eq!(annotations[1].kind, WiringKind::AllowClone);
+        assert_eq!(annotations[1].target_symbol, "handle_v2");
+        assert_eq!(
+            parse_directive_details(&annotations[1].details),
+            Some("intentionally mirrored protocol handler")
+        );
+    }
+
+    #[test]
+    fn bare_directives_have_no_reason() {
+        let source = "\
+# devmap:allow-dead
+def orphan():
+    pass
+
+# devmap:allow-clone:
+def dup():
+    pass
+";
+        let symbols = vec![
+            make_fn("orphan", source, "def orphan():"),
+            make_fn("dup", source, "def dup():"),
+        ];
+        let annotations = extract_symbol_directives("pkg/mod.py", source, &symbols);
+        assert_eq!(annotations.len(), 2, "{annotations:?}");
+        assert_eq!(annotations[0].kind, WiringKind::AllowDead);
+        assert_eq!(annotations[0].target_symbol, "orphan");
+        assert_eq!(parse_directive_details(&annotations[0].details), None);
+
+        assert_eq!(annotations[1].kind, WiringKind::AllowClone);
+        assert_eq!(annotations[1].target_symbol, "dup");
+        assert_eq!(parse_directive_details(&annotations[1].details), None);
+    }
+
+    #[test]
+    fn blank_line_breaks_attachment() {
+        let source = "\
+// devmap:allow-dead: detached by blank line
+
+fn orphan() {}
+";
+        let symbols = vec![make_fn("orphan", source, "fn orphan() {}")];
+        let annotations = extract_symbol_directives("src/lib.rs", source, &symbols);
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].target_symbol, "");
+    }
+
+    #[test]
+    fn directives_in_string_literals_and_prose_files_are_ignored() {
+        let code = "\
+const MSG = \"// devmap:allow-dead: inside string\";
+fn helper() {}
+";
+        let symbols = vec![make_fn("helper", code, "fn helper() {}")];
+        assert!(extract_symbol_directives("src/a.rs", code, &symbols).is_empty());
+
+        let markdown = "\
+# Docs
+// devmap:allow-dead: prose example
+";
+        assert!(extract_symbol_directives("README.md", markdown, &symbols).is_empty());
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn multiline_string_literals_do_not_produce_directives() {
+        let py = "\
+DOC = \"\"\"
+# devmap:allow-dead: inside triple-quoted string
+\"\"\"
+def orphan():
+    return 1
+";
+        let extraction = crate::extract_file("pkg/mod.py", py);
+        assert!(
+            !extraction
+                .wiring
+                .iter()
+                .any(|w| matches!(w.kind, WiringKind::AllowDead | WiringKind::AllowClone)),
+            "multiline string literal must not emit symbol directives: {:?}",
+            extraction.wiring
+        );
     }
 }

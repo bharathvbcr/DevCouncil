@@ -1801,12 +1801,19 @@ pub fn exemption_token(reason: &str) -> &'static str {
         "parse_error_overlap"
     } else if reason == FILE_EXEMPT_REASON {
         "file_exempt"
+    } else if reason.starts_with(devmap_extract::wiring::ALLOW_DEAD_DIRECTIVE) {
+        "allow_dead"
     } else if reason.ends_with("excluded from dead code candidates") {
         "not_parsed"
     } else {
         "wiring"
     }
 }
+
+/// Explanatory note attached to an active dead-symbol finding when a bare
+/// `devmap:allow-dead` directive (omitting a non-empty reason) sits above it.
+pub const ALLOW_DEAD_MISSING_REASON_WARNING: &str =
+    "devmap:allow-dead directive has no reason and is not honoured";
 
 /// Exempt-reason tokens that are visibility rather than evidence.
 ///
@@ -3412,12 +3419,13 @@ fn symbol_exemption_index(
         let wired: HashMap<&str, &str> = ext
             .wiring
             .iter()
-            .filter(|w| w.target_symbol != ext.file_path)
-            .filter(|w| {
-                matches!(
-                    w.kind,
-                    WiringKind::RuntimeEntryPoint | WiringKind::StructuralExempt
-                )
+            .filter(|w| !w.target_symbol.is_empty() && w.target_symbol != ext.file_path)
+            .filter(|w| match w.kind {
+                WiringKind::RuntimeEntryPoint | WiringKind::StructuralExempt => true,
+                WiringKind::AllowDead => {
+                    devmap_extract::wiring::parse_directive_details(&w.details).is_some()
+                }
+                _ => false,
             })
             .map(|w| (w.target_symbol.as_str(), w.details.as_str()))
             .collect();
@@ -3936,6 +3944,16 @@ pub fn analyze_liveness_with_coverage(
             *overlaps_by_identity.entry(identity).or_default() |= overlaps;
         }
         let mut reported: HashSet<&str> = HashSet::new();
+        let bare_allow_dead_targets: HashSet<&str> = ext
+            .wiring
+            .iter()
+            .filter(|w| {
+                w.kind == WiringKind::AllowDead
+                    && !w.target_symbol.is_empty()
+                    && devmap_extract::wiring::parse_directive_details(&w.details).is_none()
+            })
+            .map(|w| w.target_symbol.as_str())
+            .collect();
 
         for sym in &ext.symbols {
             // `starts_with("__")` was also tested here and is subsumed by the
@@ -3990,6 +4008,7 @@ pub fn analyze_liveness_with_coverage(
                     unconfirmed_dispatch_reason(ext, sym, &identity, &supertypes, &external_bases)
                 })
                 .flatten();
+            let reports_before = reports.len();
 
             if !is_called && is_ambiguously_called && !is_exported && unspared {
                 pending.push((reports.len(), ext.file_path.as_str(), sym));
@@ -4144,6 +4163,20 @@ pub fn analyze_liveness_with_coverage(
                     },
                     evidence: None,
                 });
+            }
+            if reports.len() > reports_before
+                && bare_allow_dead_targets.contains(sym.qualified_name.as_str())
+            {
+                if let Some(last) = reports.last_mut() {
+                    if !last.is_exempt {
+                        last.exemption_reason = match last.exemption_reason.take() {
+                            Some(existing) if !existing.is_empty() => {
+                                Some(format!("{existing}; {ALLOW_DEAD_MISSING_REASON_WARNING}"))
+                            }
+                            _ => Some(ALLOW_DEAD_MISSING_REASON_WARNING.to_string()),
+                        };
+                    }
+                }
             }
         }
     }

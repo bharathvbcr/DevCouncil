@@ -10,12 +10,60 @@ use crate::output::{
 pub(crate) struct Args {
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Path to a repository diagnostic baseline JSON file (e.g. `.devmap/baseline.json`)
+    /// whose pre-existing dead-symbol entries are suppressed before budgeting.
+    #[arg(long)]
+    pub(crate) baseline: Option<String>,
+    /// Write the current active dead-symbol findings to this repository-relative
+    /// baseline JSON file (preserving any existing `clones` section).
+    #[arg(long, conflicts_with = "baseline")]
+    pub(crate) write_baseline: Option<String>,
+    /// Include suppressed dead symbols (inline `devmap:allow-dead` and baseline
+    /// matches) in the response for auditing.
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_suppressed: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let Args { budget } = args;
+    let Args {
+        budget,
+        baseline,
+        write_baseline,
+        include_suppressed,
+    } = args;
     let store = open_for_read(cli)?;
-    let payload = store.engine().dead_symbols(*budget)?;
+    if let Some(target_path) = write_baseline.as_deref() {
+        let resolved = store.engine().resolve_repo_baseline_path(target_path)?;
+        let dead_symbols = store.engine().export_dead_baseline()?;
+        let count = dead_symbols.len();
+        let written = devmap_analyze::Baseline::write_dead_section(&resolved, dead_symbols)
+            .map_err(|msg| anyhow::anyhow!(msg))?;
+        if cli.json {
+            store.emit_answer(
+                cli,
+                serde_json::json!({
+                    "baseline": target_path,
+                    "dead_symbols": count,
+                    "clones": written.clones.len(),
+                }),
+            )?;
+        } else {
+            outln!(
+                "wrote baseline {} ({} dead symbol(s), {} clone group(s))",
+                target_path,
+                count,
+                written.clones.len()
+            );
+        }
+        return Ok(());
+    }
+    let payload = store.engine().dead_symbols_with_options(
+        *budget,
+        &devmap_query::DeadQueryOptions {
+            baseline: baseline.as_deref(),
+            include_suppressed: *include_suppressed,
+        },
+    )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&payload)?)?;
     } else {
@@ -69,7 +117,45 @@ fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, ve
     for line in excluded_lines(resp.excluded.as_ref()) {
         outln!("{line}");
     }
+    if let Some(supp) = resp.suppressions.as_ref() {
+        emit_dead_suppressions(supp);
+    }
     emit_dead_clusters(resp);
+}
+
+fn emit_dead_suppressions(supp: &devmap_analyze::SuppressionSummary) {
+    if supp.inline_suppressed > 0 || supp.baseline_suppressed > 0 {
+        outln!(
+            "\nsuppressed: {} inline, {} baseline",
+            supp.inline_suppressed,
+            supp.baseline_suppressed
+        );
+    }
+    if !supp.suppressed_dead.is_empty() {
+        outln!("suppressed dead symbols:");
+        for item in &supp.suppressed_dead {
+            match item.reason.as_deref() {
+                Some(reason) => outln!(
+                    "  [{}] {}::{}  ({reason})",
+                    item.source,
+                    item.file_path,
+                    item.symbol_name
+                ),
+                None => outln!(
+                    "  [{}] {}::{}",
+                    item.source,
+                    item.file_path,
+                    item.symbol_name
+                ),
+            }
+        }
+    }
+    if !supp.diagnostics.is_empty() {
+        outln!("\nsuppression audit:");
+        for diag in &supp.diagnostics {
+            outln!("  [{}] {}", diag.kind, diag.message);
+        }
+    }
 }
 
 /// The population the list never examined, one line per language.
@@ -282,6 +368,7 @@ mod tests {
                 dead_clusters_incomplete: incomplete.map(str::to_string),
                 excluded: None,
                 unresolved_namesakes: None,
+                suppressions: None,
                 note: None,
                 scope: None,
             }

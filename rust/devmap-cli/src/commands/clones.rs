@@ -21,6 +21,17 @@ pub(crate) struct Args {
     /// elsewhere is shown.
     #[arg(long)]
     pub(crate) path: Option<String>,
+    /// Path to a repository diagnostic baseline JSON file (e.g. `.devmap/baseline.json`)
+    /// whose pre-existing clone groups are suppressed before budgeting.
+    #[arg(long)]
+    pub(crate) baseline: Option<String>,
+    /// Write the current active clone groups to this repository-relative
+    /// baseline JSON file (preserving any existing `dead_symbols` section).
+    #[arg(long, conflicts_with = "baseline")]
+    pub(crate) write_baseline: Option<String>,
+    /// Include suppressed clone members and groups in the response for auditing.
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_suppressed: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -29,16 +40,51 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         kind,
         min_nodes,
         path,
+        baseline,
+        write_baseline,
+        include_suppressed,
     } = args;
     // `--path` is checked by the engine (`devmap_query::clone_path_scope`),
     // which also knows the indexed root an absolute path must lie under.
     let store = open_for_read(cli)?;
+    if let Some(target_path) = write_baseline.as_deref() {
+        let resolved = store.engine().resolve_repo_baseline_path(target_path)?;
+        let clones = store.engine().export_clone_baseline()?;
+        let count = clones.len();
+        let written = devmap_analyze::Baseline::write_clones_section(&resolved, clones)
+            .map_err(|msg| anyhow::anyhow!(msg))?;
+        if cli.json {
+            store.emit_answer(
+                cli,
+                serde_json::json!({
+                    "baseline": target_path,
+                    "dead_symbols": written.dead_symbols.len(),
+                    "clones": count,
+                }),
+            )?;
+        } else {
+            outln!(
+                "wrote baseline {} ({} dead symbol(s), {} clone group(s))",
+                target_path,
+                written.dead_symbols.len(),
+                count
+            );
+        }
+        return Ok(());
+    }
     // `value_parser` has already rejected anything but the two names,
     // so a `None` here can only be "no filter requested".
     let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-    let report = store
-        .engine()
-        .clones(*budget, wanted, *min_nodes, path.as_deref())?;
+    let report = store.engine().clones_with_options(
+        *budget,
+        &devmap_query::CloneQueryOptions {
+            kind: wanted,
+            min_nodes: *min_nodes,
+            under: path.as_deref(),
+            baseline: baseline.as_deref(),
+            include_suppressed: *include_suppressed,
+        },
+    )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -90,4 +136,39 @@ fn emit_clones(report: &devmap_query::CloneReport) {
         report.groups.truncated,
         Some(WIDEN_BUDGET),
     );
+    if let Some(supp) = report.suppressions.as_ref() {
+        if supp.inline_suppressed > 0 || supp.baseline_suppressed > 0 {
+            outln!(
+                "suppressed: {} inline, {} baseline",
+                supp.inline_suppressed,
+                supp.baseline_suppressed
+            );
+        }
+        if !supp.suppressed_clones.is_empty() {
+            outln!("suppressed clones:");
+            for item in &supp.suppressed_clones {
+                let sig = item
+                    .signature
+                    .map(|s| format!("#{s:016x}"))
+                    .unwrap_or_default();
+                let loc = match (item.file_path.as_deref(), item.symbol_name.as_deref()) {
+                    (Some(f), Some(s)) => format!("{f}::{s}"),
+                    (Some(f), None) => f.to_string(),
+                    _ => String::new(),
+                };
+                match item.reason.as_deref() {
+                    Some(reason) => {
+                        outln!("  [{}] {} {sig} {loc} ({reason})", item.source, item.kind)
+                    }
+                    None => outln!("  [{}] {} {sig} {loc}", item.source, item.kind),
+                }
+            }
+        }
+        if !supp.diagnostics.is_empty() {
+            outln!("suppression audit:");
+            for diag in &supp.diagnostics {
+                outln!("  [{}] {}", diag.kind, diag.message);
+            }
+        }
+    }
 }

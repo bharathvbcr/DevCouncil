@@ -270,3 +270,8 @@ required-features = ["parse"]
 [[test]]
 name = "resolved_edges_survive_a_refused_first_pass"
 required-features = ["parse"]
+
+[[test]]
+name = "symbol_directives_and_baseline"
+required-features = ["parse"]
+

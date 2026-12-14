@@ -1597,6 +1597,21 @@ pub enum WiringKind {
     /// is a fact about who *can* call, which only ever widens what is
     /// examined.
     ModulePrivateScope,
+    /// Symbol-scoped author directive (`devmap:allow-dead: <reason>`) placed
+    /// in a comment directly above a symbol declaration.
+    ///
+    /// `target_symbol` is the immediately following symbol's `qualified_name`
+    /// (or empty when no symbol follows). `details` is `"devmap:allow-dead: <reason>"`
+    /// when a non-empty reason is given, or `"devmap:allow-dead"` when bare
+    /// (which does not suppress the finding and surfaces a missing-reason warning).
+    AllowDead,
+    /// Symbol-scoped author directive (`devmap:allow-clone: <reason>`) placed
+    /// in a comment directly above a symbol declaration.
+    ///
+    /// `target_symbol` is the immediately following symbol's `qualified_name`
+    /// (or empty when no symbol follows). `details` is `"devmap:allow-clone: <reason>"`
+    /// when a non-empty reason is given, or `"devmap:allow-clone"` when bare.
+    AllowClone,
 }
 
 /// Whether a file can be the subject of a liveness verdict at all, and if not,

@@ -3097,6 +3097,40 @@ impl StackedStore {
         Ok(exts)
     }
 
+    pub fn latest_wiring_directives_cancellable(
+        &self,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Vec<(String, devmap_extract::model::WiringAnnotation)>> {
+        let mut directives = self
+            .base
+            .latest_wiring_directives_until(&mut || cancel.check().is_err())?
+            .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+        if !self.has_delta_changes() {
+            return Ok(directives);
+        }
+        directives.retain(|(path, _)| {
+            let p = Path::new(path);
+            !self.overlay.is_file_tombstoned(p) && !self.overlay.modified_files.contains_key(p)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            if let Some(ext) = self.overlay.added_extractions.get(path) {
+                for ann in &ext.wiring {
+                    if matches!(
+                        ann.kind,
+                        devmap_extract::model::WiringKind::AllowDead
+                            | devmap_extract::model::WiringKind::AllowClone
+                            | devmap_extract::model::WiringKind::AllowUnwired
+                    ) {
+                        directives.push((path.clone(), ann.clone()));
+                    }
+                }
+            }
+        }
+        Ok(directives)
+    }
+
     pub fn latest_clone_candidates(&self) -> Result<(Vec<devmap_analyze::CloneCandidate>, usize)> {
         let (mut candidates, mut unsigned) = self.base.latest_clone_candidates()?;
         if !self.has_delta_changes() {
@@ -3124,6 +3158,7 @@ impl StackedStore {
                             exact: sig.exact,
                             structural: sig.structural,
                             nodes: sig.nodes,
+                            allow_clone_reason: None,
                         });
                     } else {
                         unsigned += 1;

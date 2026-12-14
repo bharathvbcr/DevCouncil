@@ -528,6 +528,12 @@ pub enum IpcCommand {
     Dead {
         #[serde(default = "default_budget")]
         budget: u32,
+        /// Optional repository-relative baseline JSON path (read-only).
+        #[serde(default)]
+        baseline: Option<String>,
+        /// Include suppressed dead symbols in the response for auditing.
+        #[serde(default)]
+        include_suppressed: bool,
     },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
@@ -704,6 +710,12 @@ pub enum IpcCommand {
         /// symbol from it. Absent for every group.
         #[serde(default)]
         path: Option<String>,
+        /// Optional repository-relative baseline JSON path (read-only).
+        #[serde(default)]
+        baseline: Option<String>,
+        /// Include suppressed clone members/groups in the response for auditing.
+        #[serde(default)]
+        include_suppressed: bool,
     },
 }
 
@@ -1087,7 +1099,19 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", *budget, *depth, Some(*min_confidence))
         }
-        IpcCommand::Dead { budget } => ("", *budget, 1, None),
+        IpcCommand::Dead {
+            budget, baseline, ..
+        } => {
+            if let Some(baseline) = baseline.as_deref() {
+                if baseline.len() > MAX_QUERY_BYTES {
+                    return Err(format!("baseline path exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+                if !std::path::Path::new(baseline).is_absolute() {
+                    devmap_query::validate_baseline_path(baseline, None)?;
+                }
+            }
+            ("", *budget, 1, None)
+        }
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
         IpcCommand::Explore {
             query,
@@ -1169,7 +1193,11 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             ..
         } => (file.as_str(), *budget, 1, Some(*min_confidence)),
         IpcCommand::Clones {
-            budget, kind, path, ..
+            budget,
+            kind,
+            path,
+            baseline,
+            ..
         } => {
             // Asks the parser rather than re-listing the names: a third kind
             // added later must not be accepted here and then silently ignored
@@ -1188,6 +1216,14 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             if let Some(path) = path.as_deref() {
                 if !std::path::Path::new(path).is_absolute() {
                     devmap_query::clone_path_scope(path, None)?;
+                }
+            }
+            if let Some(baseline) = baseline.as_deref() {
+                if baseline.len() > MAX_QUERY_BYTES {
+                    return Err(format!("baseline path exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+                if !std::path::Path::new(baseline).is_absolute() {
+                    devmap_query::validate_baseline_path(baseline, None)?;
                 }
             }
             (path.as_deref().unwrap_or(""), *budget, 1, None)
@@ -1874,7 +1910,17 @@ pub(crate) fn dispatch_with_stacked(
                 parsed_min_rung(&min_rung),
             )?,
         })),
-        IpcCommand::Dead { budget } => Ok(serde_json::to_value(engine.dead_symbols(budget)?)?),
+        IpcCommand::Dead {
+            budget,
+            baseline,
+            include_suppressed,
+        } => Ok(serde_json::to_value(engine.dead_symbols_with_options(
+            budget,
+            &devmap_query::DeadQueryOptions {
+                baseline: baseline.as_deref(),
+                include_suppressed,
+            },
+        )?)?),
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
         }
@@ -2063,15 +2109,21 @@ pub(crate) fn dispatch_with_stacked(
             kind,
             min_nodes,
             path,
+            baseline,
+            include_suppressed,
         } => {
             // `validate` has already rejected any kind string that is neither
             // of the two, so `None` here means "no filter requested".
             let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-            Ok(serde_json::to_value(engine.clones(
+            Ok(serde_json::to_value(engine.clones_with_options(
                 budget,
-                wanted,
-                min_nodes,
-                path.as_deref(),
+                &devmap_query::CloneQueryOptions {
+                    kind: wanted,
+                    min_nodes,
+                    under: path.as_deref(),
+                    baseline: baseline.as_deref(),
+                    include_suppressed,
+                },
             )?)?)
         }
     }
