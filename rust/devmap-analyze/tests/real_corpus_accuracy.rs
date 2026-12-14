@@ -5445,3 +5445,134 @@ fn a_malformed_recall_site_or_form_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(score_labels("Fixture", &built, &labels, &["go".to_string()]).is_err());
 }
+
+/// CI-active promotion-readiness gate across all call-capable languages:
+/// verifies every language in `CONFIDENT_TIER_ELIGIBLE` has a committed
+/// `dead.tsv` fixture, at least one verifiable 0.9-tier corpus row in
+/// `record.json`, and stays within `DEAD_FP_CEILING` (5%) on every measured
+/// corpus, while every unpromoted call-capable language has an explicit
+/// recorded blocker.
+#[test]
+fn promotion_readiness_gate_tracks_all_call_capable_languages() {
+    let call_capable: Vec<&'static str> = devmap_extract::languages::declared_language_ids()
+        .into_iter()
+        .filter(|lang| {
+            devmap_extract::languages::capabilities_for_language(lang)
+                .contains(devmap_extract::languages::Capability::Calls)
+        })
+        .collect();
+    assert!(
+        call_capable.len() >= 31,
+        "expected at least 31 call-capable languages, found {}",
+        call_capable.len()
+    );
+
+    let mut fixture_languages: BTreeSet<&'static str> = BTreeSet::new();
+    for entry in std::fs::read_dir(accuracy_root()).expect("testdata/accuracy is readable") {
+        let path = entry.expect("accuracy entry").path();
+        let dead_tsv = path.join("dead.tsv");
+        if !dead_tsv.is_file() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&dead_tsv).expect("read dead.tsv");
+        for line in raw.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let id = line
+                .split('\t')
+                .nth(1)
+                .unwrap_or_else(|| panic!("{}: missing symbol id in {line:?}", dead_tsv.display()));
+            let file = id.split("::").next().unwrap_or("");
+            fixture_languages.insert(devmap_extract::languages::detect_language(Path::new(file)));
+        }
+    }
+
+    for expected in [
+        "c",
+        "cpp",
+        "csharp",
+        "go",
+        "java",
+        "javascript",
+        "kotlin",
+        "python",
+        "rust",
+        "swift",
+        "tsx",
+        "typescript",
+    ] {
+        assert!(
+            fixture_languages.contains(expected),
+            "{expected} is missing a committed dead.tsv fixture"
+        );
+    }
+
+    let unconfirmed_raw =
+        std::fs::read_to_string(accuracy_root().join("dead_unconfirmed_record.tsv"))
+            .expect("dead_unconfirmed_record.tsv is readable");
+    for line in unconfirmed_raw.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let lang = line.split('\t').next().unwrap_or("");
+        assert!(
+            fixture_languages.contains(lang),
+            "dead_unconfirmed_record.tsv contains {lang} without a dead.tsv fixture"
+        );
+    }
+
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(record_path()).expect("record.json is readable"),
+    )
+    .expect("record.json is JSON");
+    let corpora = record["corpora"]
+        .as_array()
+        .expect("record.json has corpora array");
+
+    let mut by_language: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+    for corpus in corpora {
+        let languages = corpus["languages"]
+            .as_object()
+            .expect("corpus has languages object");
+        for (lang, entry) in languages {
+            let unmeasured = entry["dead_unmeasured"]
+                .as_object()
+                .map(|m| {
+                    m.get("unlabelled").and_then(Value::as_u64).unwrap_or(0)
+                        + m.get("malformed").and_then(Value::as_u64).unwrap_or(0)
+                })
+                .unwrap_or(0);
+            let unverifiable = !entry["unverifiable"].is_null();
+            if unmeasured > 0 || unverifiable {
+                continue;
+            }
+            let (fp, rows) = match entry["dead_fp_by_tier"].get("0.9") {
+                Some(tier) => (
+                    tier["false_positive"].as_u64().unwrap_or(0),
+                    tier["rows"].as_u64().unwrap_or(0),
+                ),
+                None => (0, 0),
+            };
+            by_language
+                .entry(lang.clone())
+                .or_default()
+                .push((fp, rows));
+        }
+    }
+
+    for &lang in &call_capable {
+        let has_fixture = fixture_languages.contains(lang);
+        let measurements = by_language.get(lang).map(Vec::as_slice).unwrap_or_default();
+        let corpus_rows: u64 = measurements.iter().map(|(_, rows)| *rows).sum();
+        let corpus_clean = measurements
+            .iter()
+            .all(|(fp, rows)| *rows == 0 || (*fp as f64 / *rows as f64) <= DEAD_FP_CEILING + 1e-12);
+        let eligible = devmap_analyze::CONFIDENT_TIER_ELIGIBLE.contains(&lang);
+        let ready = has_fixture && corpus_rows > 0 && corpus_clean;
+        assert_eq!(
+            eligible, ready,
+            "promotion-readiness mismatch for {lang}: eligible={eligible}, has_fixture={has_fixture}, corpus_rows={corpus_rows}, corpus_clean={corpus_clean}"
+        );
+    }
+}

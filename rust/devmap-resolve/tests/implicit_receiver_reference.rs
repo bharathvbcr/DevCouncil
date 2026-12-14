@@ -160,10 +160,9 @@ class Service:
     );
 }
 
-/// A plain field read stays recorded, and never in the tier that means
-/// "probable defect". The row is the evidence that the ladder ran. A field is
-/// not a symbol, so with no indexed symbol named `count` the read is
-/// `no_namesake`: nothing the index holds could be its target.
+/// A declared `self.count` field now resolves via `type_fields`, while an
+/// undeclared attribute read stays recorded as `no_namesake` rather than a
+/// probable defect.
 #[test]
 fn a_plain_attribute_read_is_still_recorded_and_still_not_a_defect() {
     const FIELD: &str = "\
@@ -172,20 +171,27 @@ class Service:
         self.count = 0
 
     def report(self):
-        return self.count
+        return self.count + self.missing
 ";
     let result = resolve(&[("svc.py", FIELD)]);
+
+    let edges = edges_from(&result, "svc.py::Service.report", "count");
+    assert_eq!(
+        edges.len(),
+        1,
+        "self.count resolves to Service.count: {edges:?}"
+    );
+    assert_eq!(edges[0].target_symbol, "svc.py::Service.count");
 
     let row = result
         .unresolved
         .iter()
-        .find(|row| row.source_symbol == "svc.py::Service.report" && row.callee_name == "count")
-        .expect("an attribute read the ladder could not attribute is still recorded");
+        .find(|row| row.source_symbol == "svc.py::Service.report" && row.callee_name == "missing")
+        .expect("an undeclared attribute read is still recorded");
     assert_eq!(
         row.class.label(),
         "no_namesake",
-        "a field is not a member the ladder can name, and that is a structural \
-         limit rather than a defect"
+        "an undeclared attribute is not a defect"
     );
 }
 
