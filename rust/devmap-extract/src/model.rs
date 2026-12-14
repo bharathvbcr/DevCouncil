@@ -3281,11 +3281,19 @@ pub enum JsObjectPart {
     Unknown,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One string literal and the symbol whose span contains it.
 ///
 /// `enclosing_qualified_name` is empty when the literal sits outside every
 /// symbol (a module-level private const has no graph symbol of its own).
 /// `line` is 1-based. `value` is the decoded text, never the quoted source.
+/// `in_cfg_test` is true when a Rust literal sits inside a `#[cfg(test)]`
+/// item or module; `devmap literals` still surfaces it, while contract edge
+/// resolution skips it so test-only fixtures do not emit production contract
+/// dependencies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedLiteral {
     pub value: String,
@@ -3293,6 +3301,8 @@ pub struct ExtractedLiteral {
     pub line: u32,
     pub enclosing_qualified_name: String,
     pub enclosing_name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_cfg_test: bool,
 }
 
 /// A lexical binding at a specific use site. `scope` is absent for an

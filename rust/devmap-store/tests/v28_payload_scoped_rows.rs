@@ -803,6 +803,7 @@ fn a_file_of_fifty_thousand_literals_is_written_once() {
             line: 1,
             enclosing_qualified_name: String::new(),
             enclosing_name: String::new(),
+            in_cfg_test: false,
         })
         .collect();
     let mut extractions = vec![table];
