@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type QueryKind string
@@ -23,6 +24,22 @@ const (
 	// source, the call edges between the hits and the tests that reach them.
 	// It walks no fixed depth, so Depth must be zero for it.
 	QueryAskEvidence QueryKind = "ask_evidence"
+
+	// Extended DevMap query kinds routed through Client.Advanced and the warm
+	// MCP session (with bounded CLI fallback).
+	QueryBlast     QueryKind = "blast"
+	QuerySuspects  QueryKind = "suspects"
+	QuerySkeleton  QueryKind = "skeleton"
+	QueryLiterals  QueryKind = "literals"
+	QueryDocDrift  QueryKind = "doc_drift"
+	QueryRoutes    QueryKind = "routes"
+	QueryAPIImpact QueryKind = "api_impact"
+	QueryCypher    QueryKind = "cypher"
+	QueryPreview   QueryKind = "preview"
+
+	maxPreviewContentBytes = 512 << 10
+	maxCypherLimit         = 500
+	maxDocDriftTargets     = 64
 )
 
 // AdvancedQuery is the bounded, typed subset of devmap's graph API exposed to
@@ -36,6 +53,41 @@ type AdvancedQuery struct {
 	Budget        int
 	MinConfidence float64
 	MinRung       string
+	Since         string
+	At            string
+	File          string
+	Content       string
+	Route         string
+	Filter        string
+	Exact         bool
+	Limit         int
+}
+
+func isExtendedQueryKind(kind QueryKind) bool {
+	switch kind {
+	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateSafeToken(name, value string, allowLeadingDash bool) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	if len(trimmed) > 4096 {
+		return fmt.Errorf("%s must be at most 4096 bytes", name)
+	}
+	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, 0) {
+		return fmt.Errorf("%s contains invalid Unicode or NUL", name)
+	}
+	if !allowLeadingDash && strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("%s must not start with '-'", name)
+	}
+	return nil
 }
 
 // AdvancedResult preserves the producer's complete JSON envelope and pairs it
@@ -52,15 +104,22 @@ type AdvancedResult struct {
 // configured default; all other bounds are complete here so every adapter can
 // classify caller errors the same way.
 func ValidateAdvancedQuery(q AdvancedQuery) error {
-	if q.Kind == QueryAskEvidence {
+	switch {
+	case q.Kind == QueryAskEvidence:
 		// ask ranks by PageRank over the whole graph; it takes no depth, and
 		// a depth the producer would ignore is a bound the caller believes in
 		// and nothing enforces.
 		if q.Depth != 0 {
 			return fmt.Errorf("ask_evidence takes no depth, got %d", q.Depth)
 		}
-	} else if q.Depth < 1 || q.Depth > 64 {
-		return fmt.Errorf("depth must be in 1..64, got %d", q.Depth)
+	case isExtendedQueryKind(q.Kind):
+		if q.Depth < 0 || q.Depth > 64 {
+			return fmt.Errorf("depth must be in 0..64, got %d", q.Depth)
+		}
+	default:
+		if q.Depth < 1 || q.Depth > 64 {
+			return fmt.Errorf("depth must be in 1..64, got %d", q.Depth)
+		}
 	}
 	if q.Budget < 0 || q.Budget > 1_000_000 {
 		return fmt.Errorf("budget must be zero (configured default) or in 1..1000000, got %d", q.Budget)
@@ -71,8 +130,39 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 	if q.MinRung != "" && q.MinRung != "deterministic" && q.MinRung != "high" && q.MinRung != "speculative" {
 		return fmt.Errorf("unknown min_rung %q", q.MinRung)
 	}
+	if q.Limit < 0 || q.Limit > maxCypherLimit {
+		return fmt.Errorf("limit must be in 0..%d, got %d", maxCypherLimit, q.Limit)
+	}
 	if len(q.Query) > 4096 || len(q.To) > 4096 {
 		return fmt.Errorf("query endpoints must be at most 4096 bytes")
+	}
+	if isExtendedQueryKind(q.Kind) {
+		if err := validateSafeToken("query", q.Query, q.Kind == QueryLiterals); err != nil {
+			return err
+		}
+		if err := validateSafeToken("since", q.Since, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("at", q.At, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("file", q.File, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("route", q.Route, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("filter", q.Filter, false); err != nil {
+			return err
+		}
+		if q.Content != "" {
+			if !utf8.ValidString(q.Content) || strings.ContainsRune(q.Content, 0) {
+				return fmt.Errorf("content contains invalid Unicode or NUL")
+			}
+			if len(q.Content) > maxPreviewContentBytes {
+				return fmt.Errorf("preview content exceeds %d bytes", maxPreviewContentBytes)
+			}
+		}
 	}
 	switch q.Kind {
 	case QueryExplore:
@@ -100,10 +190,172 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 				return fmt.Errorf("affected targets must be 1..4096 bytes each")
 			}
 		}
+	case QueryBlast:
+		since, at := strings.TrimSpace(q.Since), strings.TrimSpace(q.At)
+		if since == "" && at == "" {
+			return fmt.Errorf("blast requires since or at")
+		}
+		if since != "" && at != "" {
+			return fmt.Errorf("blast accepts either since or at, not both")
+		}
+	case QuerySuspects:
+		if strings.TrimSpace(q.Query) == "" {
+			return fmt.Errorf("suspects requires query (symptom)")
+		}
+		if strings.TrimSpace(q.Since) == "" {
+			return fmt.Errorf("suspects requires since")
+		}
+	case QuerySkeleton:
+		file := strings.TrimSpace(q.File)
+		if file == "" {
+			file = strings.TrimSpace(q.Query)
+		}
+		if file == "" {
+			return fmt.Errorf("skeleton requires file (or query)")
+		}
+	case QueryLiterals:
+		if strings.TrimSpace(q.Query) == "" {
+			return fmt.Errorf("literals requires query")
+		}
+	case QueryDocDrift:
+		if len(q.Targets) > maxDocDriftTargets {
+			return fmt.Errorf("doc_drift accepts at most %d targets, got %d", maxDocDriftTargets, len(q.Targets))
+		}
+		for _, target := range q.Targets {
+			if err := validateSafeToken("targets", target, false); err != nil {
+				return err
+			}
+		}
+	case QueryRoutes:
+		// Optional filter (or query) and budget.
+	case QueryAPIImpact:
+		route := strings.TrimSpace(q.Route)
+		if route == "" {
+			route = strings.TrimSpace(q.Query)
+		}
+		if route == "" {
+			return fmt.Errorf("api_impact requires route (or query)")
+		}
+	case QueryCypher:
+		if strings.TrimSpace(q.Query) == "" {
+			return fmt.Errorf("cypher requires query")
+		}
+	case QueryPreview:
+		if strings.TrimSpace(q.File) == "" {
+			return fmt.Errorf("preview requires file")
+		}
+		if q.Content == "" {
+			return fmt.Errorf("preview requires content")
+		}
 	default:
 		return fmt.Errorf("unsupported advanced query %q", q.Kind)
 	}
 	return nil
+}
+
+func advancedCLIArgs(q AdvancedQuery, budget int) (args []string, stdin []byte) {
+	switch q.Kind {
+	case QueryExplore:
+		return []string{"explore", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth),
+			"--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--", q.Query}, nil
+	case QueryImpact:
+		args = []string{"impact", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
+		if q.MinRung != "" {
+			args = append(args, "--min-rung", q.MinRung)
+		}
+		return append(args, "--", q.Query), nil
+	case QueryTrace:
+		args = []string{"trace", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
+		if q.MinRung != "" {
+			args = append(args, "--min-rung", q.MinRung)
+		}
+		return append(args, "--", q.Query, q.To), nil
+	case QueryAffected:
+		args = []string{"affected", "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth),
+			"--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--"}
+		return append(args, q.Targets...), nil
+	case QueryAskEvidence:
+		args = []string{"ask", "--evidence", "--budget", strconv.Itoa(budget)}
+		// MinConfidence zero means the producer's default (the deterministic
+		// rung), not "every speculative edge": an unset float is not a choice.
+		if q.MinConfidence > 0 {
+			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
+		}
+		return append(args, "--", q.Query), nil
+	case QueryBlast:
+		args = []string{"blast"}
+		if since := strings.TrimSpace(q.Since); since != "" {
+			args = append(args, "--since", since)
+		}
+		if at := strings.TrimSpace(q.At); at != "" {
+			args = append(args, "--at", at)
+		}
+		if q.Depth > 0 {
+			args = append(args, "--depth", strconv.Itoa(q.Depth))
+		}
+		return args, nil
+	case QuerySuspects:
+		args = []string{"suspects", "--since", strings.TrimSpace(q.Since)}
+		if q.Depth > 0 {
+			args = append(args, "--depth", strconv.Itoa(q.Depth))
+		}
+		return append(args, "--", strings.TrimSpace(q.Query)), nil
+	case QuerySkeleton:
+		file := strings.TrimSpace(q.File)
+		if file == "" {
+			file = strings.TrimSpace(q.Query)
+		}
+		return []string{"skeleton", "--budget", strconv.Itoa(budget), "--", file}, nil
+	case QueryLiterals:
+		args = []string{"literals"}
+		if q.Exact {
+			args = append(args, "--exact")
+		}
+		return append(args, "--budget", strconv.Itoa(budget), "--", strings.TrimSpace(q.Query)), nil
+	case QueryDocDrift:
+		args = []string{"doc-drift", "--budget", strconv.Itoa(budget)}
+		var cleanTargets []string
+		for _, target := range q.Targets {
+			if tok := strings.TrimSpace(target); tok != "" {
+				cleanTargets = append(cleanTargets, tok)
+			}
+		}
+		if len(cleanTargets) > 0 {
+			args = append(args, "--")
+			args = append(args, cleanTargets...)
+		}
+		return args, nil
+	case QueryRoutes:
+		args = []string{"routes", "--budget", strconv.Itoa(budget)}
+		filter := strings.TrimSpace(q.Filter)
+		if filter == "" {
+			filter = strings.TrimSpace(q.Query)
+		}
+		if filter != "" {
+			args = append(args, "--filter", filter)
+		}
+		return args, nil
+	case QueryAPIImpact:
+		route := strings.TrimSpace(q.Route)
+		if route == "" {
+			route = strings.TrimSpace(q.Query)
+		}
+		return []string{"api-impact", "--", route}, nil
+	case QueryCypher:
+		args = []string{"cypher"}
+		if q.Limit > 0 {
+			args = append(args, "--limit", strconv.Itoa(q.Limit))
+		}
+		return append(args, "--", strings.TrimSpace(q.Query)), nil
+	case QueryPreview:
+		args = []string{"preview", "--file", strings.TrimSpace(q.File), "--content", "-", "--budget", strconv.Itoa(budget)}
+		if q.MinConfidence > 0 {
+			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
+		}
+		return args, []byte(q.Content)
+	default:
+		return nil, nil
+	}
 }
 
 func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult, error) {
@@ -124,34 +376,7 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 		return AdvancedResult{}, fmt.Errorf("budget must be in 1..1000000, got %d", budget)
 	}
 
-	args := []string{string(q.Kind), "--budget", strconv.Itoa(budget), "--depth", strconv.Itoa(q.Depth)}
-	if q.Kind == QueryAskEvidence {
-		args = []string{"ask", "--evidence", "--budget", strconv.Itoa(budget)}
-	}
-	switch q.Kind {
-	case QueryExplore:
-		args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--", q.Query)
-	case QueryImpact:
-		if q.MinRung != "" {
-			args = append(args, "--min-rung", q.MinRung)
-		}
-		args = append(args, "--", q.Query)
-	case QueryTrace:
-		if q.MinRung != "" {
-			args = append(args, "--min-rung", q.MinRung)
-		}
-		args = append(args, "--", q.Query, q.To)
-	case QueryAffected:
-		args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64), "--")
-		args = append(args, q.Targets...)
-	case QueryAskEvidence:
-		// MinConfidence zero means the producer's default (the deterministic
-		// rung), not "every speculative edge": an unset float is not a choice.
-		if q.MinConfidence > 0 {
-			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
-		}
-		args = append(args, "--", q.Query)
-	}
+	args, stdin := advancedCLIArgs(q, budget)
 
 	statusCtx := withCLIStatus(ctx)
 	before, err := c.Status(statusCtx)
@@ -163,7 +388,7 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 	}
 
 	var data json.RawMessage
-	if _, err := c.decode(ctx, &data, c.Timeout, args...); err != nil {
+	if _, err := c.decodeWithStdin(ctx, &data, c.Timeout, stdin, args...); err != nil {
 		return AdvancedResult{}, err
 	}
 	if err := validateAdvancedEnvelope(q.Kind, data); err != nil {
@@ -241,6 +466,12 @@ func validateAdvancedEnvelope(kind QueryKind, data json.RawMessage) error {
 		if err := validateCountedEnvelope(kind, "blast_radius.layers", blast["layers"]); err != nil {
 			return err
 		}
+	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		// Extended kinds return structured JSON objects whose per-kind shapes
+		// vary (e.g. routes, findings, rows, symbols, found). Top-level object
+		// decoding above already verified a valid JSON object.
+		return nil
 	default:
 		return fmt.Errorf("unsupported advanced query %q", kind)
 	}
@@ -335,12 +566,19 @@ func rawResolution(raw json.RawMessage) bool {
 	}
 }
 
+// HostContractVersion is the devmap status contract this build reads. It
+// mirrors devmap_query::contract::HOST_CONTRACT_VERSION, which moved from 1 to
+// 2 when status `source_freshness` became the 4-field object (fresh,
+// generation_id, reason, verified_age_ms). Status does not decode that field,
+// so the v2 shape needs no other change here.
+const HostContractVersion = 2
+
 func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if status == nil {
 		return fmt.Errorf("devmap status is missing")
 	}
-	if status.HostContractVersion != 1 {
-		return fmt.Errorf("devmap host contract %d is unsupported; this build requires 1", status.HostContractVersion)
+	if status.HostContractVersion != HostContractVersion {
+		return fmt.Errorf("devmap host contract %d is unsupported; this build requires %d", status.HostContractVersion, HostContractVersion)
 	}
 	// The versioned host contract owns compatibility. Schema numbers and the
 	// relation string are diagnostics; treating exact equality as the contract
@@ -353,6 +591,14 @@ func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if strings.TrimSpace(status.DBPath) == "" || status.GenerationID <= 0 {
 		return fmt.Errorf("devmap status lacks a concrete snapshot identity (db_path=%q generation_id=%d)",
 			status.DBPath, status.GenerationID)
+	}
+	if isExtendedQueryKind(kind) {
+		if raw, exists := status.Capabilities[string(kind)]; exists {
+			if available, ok := raw.(bool); !ok || !available {
+				return fmt.Errorf("devmap did not advertise capability %q; this operation is unavailable", kind)
+			}
+		}
+		return nil
 	}
 	available, ok := status.Capabilities[string(kind)].(bool)
 	if !ok || !available {

@@ -48,7 +48,7 @@
 //! before it reaches the source. `include_ignored` turns the whole set off for
 //! the case where the build output *is* the question.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -65,11 +65,22 @@ use unicode_normalization::UnicodeNormalization;
 mod git;
 mod index;
 mod lexical;
-pub use index::{IndexRequest, IndexResponse, LeftOut, SearchIndex, build_index};
+#[cfg(any(test, feature = "schema"))]
+pub mod schema;
+pub use index::{CACHE_SCHEMA, IndexRequest, IndexResponse, LeftOut, SearchIndex, build_index};
 pub use lexical::{
     RankedHit, RankedRequest, RankedResponse, ranked_engines, ranked_search, ranked_vocabularies,
     wordpiece_ids,
 };
+
+/// The on-disk schema version of the ranked lexical index (`lexical.bin`).
+pub const LEXICAL_SCHEMA: u32 = lexical::store::SCHEMA;
+
+/// On-disk lexical inverted index schema version (`lexical::store::SCHEMA`).
+pub const LEXICAL_STORE_SCHEMA: u32 = lexical::store::SCHEMA;
+
+/// Producer-encoded lexical payload schema version (`lexical::ingest::ENCODED_SCHEMA`).
+pub const LEXICAL_ENCODED_SCHEMA: u32 = lexical::ingest::ENCODED_SCHEMA;
 
 /// The wire schema this crate speaks. The Go client refuses a binary that
 /// answers with a different one rather than decoding through the wrong shape.
@@ -181,8 +192,59 @@ pub const MAX_LINE_BYTES_CEILING: usize = 64 * 1024;
 /// would have walked straight past it.
 const ALWAYS_EXCLUDED: &[&str] = &[".git", ".devcouncil"];
 
+/// Ceilings reported by `dcgrep health` so clients do not hard-code stale copies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
+pub struct HealthLimits {
+    pub max_results: usize,
+    pub max_list_results: usize,
+}
+
+/// Optional request flags supported by this `dcgrep` binary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
+pub struct HealthCapabilities {
+    pub fixed_strings: bool,
+    pub include_hidden: bool,
+    pub preserve_whitespace: bool,
+    pub include_oversized: bool,
+    pub include_symlinks: bool,
+    pub precompose_unicode: bool,
+    pub include_devcouncil: bool,
+    pub ignore_dot_ignore: bool,
+    pub include_git_tracked: bool,
+    pub exclude_paths: bool,
+}
+
+/// The answer to `dcgrep health`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub id: &'static str,
+    pub component: &'static str,
+    pub version: &'static str,
+    pub searcher: &'static str,
+    pub schema_version: u32,
+    pub engine: &'static str,
+    pub index_engine: &'static str,
+    pub ranked_engines: Vec<&'static str>,
+    pub ranked_vocabularies: Vec<&'static str>,
+    pub limits: HealthLimits,
+    pub capabilities: HealthCapabilities,
+}
+
+/// The error envelope emitted on stdout when a command fails (exit code 2).
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
+pub struct ErrorResponse {
+    pub ok: bool,
+    pub error: String,
+}
+
 /// One search, as the Go execution plane asked for it.
 #[derive(Debug, Default, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct Request {
     /// The regular expression (or literal string when `fixed_strings` is true)
     /// to find. Required, and never empty.
@@ -235,10 +297,16 @@ pub struct Request {
     /// matches them (ignored if `include_ignored` is already true).
     #[serde(default)]
     pub include_git_tracked: bool,
+    /// Exact repository-relative, forward-slashed file paths to skip before
+    /// opening or counting. Excluded paths are omitted from matches,
+    /// `files_searched`, `files_pruned`, and `skipped`.
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
 }
 
 /// One matching line.
 #[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct Hit {
     /// Repository-relative, forward-slashed on every platform.
     pub path: String,
@@ -268,6 +336,7 @@ pub struct Hit {
 /// caller deciding whether to warn about coverage needs to know which of these
 /// numbers is a fact about the repository and which is a fact about the run.
 #[derive(Debug, Default, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct Skipped {
     /// Files at or over `max_file_bytes`.
     pub too_large: u64,
@@ -300,11 +369,13 @@ pub struct Skipped {
 
 /// The answer to one `Request`.
 #[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct Response {
     /// Always true on this type. A failure is a different shape entirely —
     /// `{"ok":false,"error":...}` — so no caller can read a zero count out of
     /// a search that never ran.
     pub ok: bool,
+    pub schema_version: u32,
     pub pattern: String,
     pub count: usize,
     pub matches: Vec<Hit>,
@@ -426,6 +497,9 @@ pub fn search(request: &Request) -> Result<Response, String> {
         ignore_case: bool,
     }
 
+    let excluded_paths: HashSet<&str> = request.exclude_paths.iter().map(String::as_str).collect();
+    let excluded_ref = &excluded_paths;
+
     let tracked_state = if request.include_git_tracked && apply_ignore_rules && has_git_root {
         let target_rel = if target == root {
             String::new()
@@ -442,6 +516,17 @@ pub fn search(request: &Request) -> Result<Response, String> {
         for rel in tracked {
             if is_excluded_machinery_rel(&rel, request.include_devcouncil) {
                 continue;
+            }
+            if !excluded_ref.is_empty() {
+                if excluded_ref.contains(rel.as_str()) {
+                    continue;
+                }
+                if request.precompose_unicode && !rel.is_ascii() {
+                    let nfc: String = rel.nfc().collect();
+                    if excluded_ref.contains(nfc.as_str()) {
+                        continue;
+                    }
+                }
             }
             if !target_rel.is_empty() && !rel_is_under_target(&rel, &target_rel, ignore_case) {
                 continue;
@@ -531,6 +616,12 @@ pub fn search(request: &Request) -> Result<Response, String> {
                 } else {
                     raw_rel.clone()
                 };
+                if !excluded_ref.is_empty()
+                    && (excluded_ref.contains(raw_rel.as_str())
+                        || (precompose_unicode && excluded_ref.contains(display_rel.as_str())))
+                {
+                    return WalkState::Continue;
+                }
 
                 // Size is decided from the walk's own stat, before the prune, so
                 // that `too_large` counts the same files on every run. It is a
@@ -674,6 +765,7 @@ pub fn search(request: &Request) -> Result<Response, String> {
 
     Ok(Response {
         ok: true,
+        schema_version: SCHEMA_VERSION,
         pattern: request.pattern.clone(),
         count: matches.len(),
         matches,
@@ -689,6 +781,7 @@ pub fn search(request: &Request) -> Result<Response, String> {
 
 /// One file listing, as the Go execution plane asked for it.
 #[derive(Debug, Default, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct ListRequest {
     /// The repository root. Every path is relative to it.
     pub root: PathBuf,
@@ -731,8 +824,10 @@ pub struct ListRequest {
 
 /// The answer to one `ListRequest`.
 #[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct ListResponse {
     pub ok: bool,
+    pub schema_version: u32,
     pub count: usize,
     pub paths: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
@@ -791,6 +886,7 @@ pub fn list_files(request: &ListRequest) -> Result<ListResponse, String> {
     if apply_ignore_rules && has_git_root && target_inside_nested_git(&root, &target) {
         return Ok(ListResponse {
             ok: true,
+            schema_version: SCHEMA_VERSION,
             count: 0,
             paths: Vec::new(),
             truncated: false,
@@ -868,6 +964,7 @@ pub fn list_files(request: &ListRequest) -> Result<ListResponse, String> {
 
     Ok(ListResponse {
         ok: true,
+        schema_version: SCHEMA_VERSION,
         count: paths.len(),
         paths,
         truncated,
@@ -3491,5 +3588,137 @@ mod tests {
             assert_eq!(matched, expected, "v{index_version} matches: {res:?}");
             assert_eq!(res.skipped.unreadable, 0);
         }
+    }
+
+    #[test]
+    fn exclude_paths_skips_exact_files_before_opening_or_counting() {
+        let scratch = Scratch::new();
+        scratch.write(".env", b"TOKEN=secret needle\n");
+        scratch.write("cfg/.env", b"TOKEN=nested needle\n");
+        scratch.write("cfg/app.go", b"needle app\n");
+        scratch.write("cfg/deep/x.go", b"needle deep\n");
+        scratch.write("top.go", b"needle top\n");
+        // Excluded binary and oversized files must not be counted in skipped.
+        scratch.write("secret.bin", b"needle\x00binary\n");
+        scratch.write("secret.big", &vec![b'x'; 2 * 1024 * 1024 + 16]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            scratch.write("secret.locked", b"needle locked\n");
+            fs::set_permissions(
+                scratch.path.join("secret.locked"),
+                fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
+        }
+
+        let mut exclude = vec![
+            ".env".to_string(),
+            "cfg/.env".to_string(),
+            "secret.bin".to_string(),
+            "secret.big".to_string(),
+        ];
+        #[cfg(unix)]
+        exclude.push("secret.locked".to_string());
+
+        let mut req = scratch.request("needle");
+        req.include_ignored = true;
+        req.exclude_paths = exclude;
+        let res = search(&req).expect("excluded search runs");
+
+        let mut matched = paths(&res);
+        matched.sort();
+        assert_eq!(matched, vec!["cfg/app.go", "cfg/deep/x.go", "top.go"]);
+        assert_eq!(res.files_searched, 3);
+        assert_eq!(res.files_pruned, 0);
+        assert_eq!(res.skipped.too_large, 0);
+        assert_eq!(res.skipped.binary, 0);
+        assert_eq!(res.skipped.unreadable, 0);
+        assert_eq!(res.skipped.unrepresentable_name, 0);
+
+        // Restore permissions so tempdir cleanup succeeds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                scratch.path.join("secret.locked"),
+                fs::Permissions::from_mode(0o600),
+            );
+        }
+    }
+
+    #[test]
+    fn exclude_paths_uses_exact_equality_without_glob_or_directory_expansion() {
+        let scratch = Scratch::new();
+        scratch.write("a*b.txt", b"needle literal star\n");
+        scratch.write("axb.txt", b"needle plain\n");
+        scratch.write("f[0].txt", b"needle literal bracket\n");
+        scratch.write("f0.txt", b"needle zero\n");
+        scratch.write("src/a.go", b"needle src\n");
+
+        let mut req = scratch.request("needle");
+        req.include_ignored = true;
+        // "src" is a directory name, not a file path, so src/a.go must still match.
+        req.exclude_paths = vec![
+            "a*b.txt".to_string(),
+            "f[0].txt".to_string(),
+            "src".to_string(),
+        ];
+        let res = search(&req).expect("exact exclusion search runs");
+
+        let mut matched = paths(&res);
+        matched.sort();
+        assert_eq!(matched, vec!["axb.txt", "f0.txt", "src/a.go"]);
+        assert_eq!(res.files_searched, 3);
+    }
+
+    #[test]
+    fn exclude_paths_skips_single_file_target_and_preserves_limit() {
+        let scratch = Scratch::new();
+        scratch.write(".env", b"needle one\nneedle two\nneedle three\n");
+        scratch.write("src/a.go", b"needle visible\n");
+
+        // Single-file target excluded.
+        let mut single = scratch.request("needle");
+        single.path = ".env".to_string();
+        single.include_ignored = true;
+        single.exclude_paths = vec![".env".to_string()];
+        let single_res = search(&single).expect("single excluded target runs");
+        assert_eq!(single_res.count, 0);
+        assert_eq!(single_res.files_searched, 0);
+        assert!(!single_res.truncated);
+
+        // Limit=1: excluded ".env" sorts before "src/a.go" but must not consume the slot.
+        let mut capped = scratch.request("needle");
+        capped.include_ignored = true;
+        capped.max_results = 1;
+        capped.exclude_paths = vec![".env".to_string()];
+        let capped_res = search(&capped).expect("capped excluded search runs");
+        assert_eq!(paths(&capped_res), vec!["src/a.go"]);
+        assert!(!capped_res.truncated);
+        assert_eq!(capped_res.files_searched, 1);
+    }
+
+    #[test]
+    fn exclude_paths_applies_to_include_git_tracked() {
+        let scratch = Scratch::new();
+        run_git_helper(&scratch.path, &["init", "-q"]);
+        scratch.write(".gitignore", b"secret.env\nAGENTS.md\n");
+        scratch.write("secret.env", b"tracked needle\n");
+        scratch.write("AGENTS.md", b"guide needle\n");
+        scratch.write("src/lib.rs", b"code needle\n");
+        run_git_helper(&scratch.path, &["add", ".gitignore", "src/lib.rs"]);
+        run_git_helper(&scratch.path, &["add", "-f", "secret.env", "AGENTS.md"]);
+
+        let mut req = scratch.request("needle");
+        req.include_hidden = true;
+        req.include_git_tracked = true;
+        req.exclude_paths = vec!["secret.env".to_string()];
+        let res = search(&req).expect("tracked excluded search runs");
+
+        let mut matched = paths(&res);
+        matched.sort();
+        assert_eq!(matched, vec!["AGENTS.md", "src/lib.rs"]);
     }
 }
