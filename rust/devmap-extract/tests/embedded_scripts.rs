@@ -1169,8 +1169,10 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // (stamped 119 on its branch).
     // v125 adds typed `ReceiverChain` steps across Java, C#, Kotlin, Dart,
     // PHP and Ruby (stamped 119 on its branch).
+    // v126 extracts Java method references and `super` calls (unbumped on
+    // its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "125",
+        EXTRACTION_SCHEMA_VERSION, "126",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

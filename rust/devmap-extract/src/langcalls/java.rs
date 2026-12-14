@@ -101,14 +101,18 @@ fn super_qualifier_chain(object: Node, source: &str) -> Option<ReceiverChain> {
             let name = get_node_text(object, source);
             (!name.is_empty()).then(|| vec![name])
         }
-        "field_access" => collect_java_field_chain(object, source),
+        // `pkg.Interface.super.m()`: only a dotted chain of plain fields
+        // names a type; a method call or constructor in it does not.
+        "field_access" => collect_java_receiver_chain(object, source).and_then(|steps| {
+            steps[1..]
+                .iter()
+                .all(|step| step.kind == ReceiverChainStepKind::Field)
+                .then(|| steps.into_iter().map(|step| step.name).collect())
+        }),
         "scoped_type_identifier" => collect_java_type_chain(object, source),
         _ => None,
     }?;
-    Some(ReceiverChain {
-        kind: ReceiverChainKind::TypeQualifier,
-        segments,
-    })
+    Some(ReceiverChain::type_qualifier(segments))
 }
 
 /// Extracts a `CallSite` from a Java 8+ `method_reference` node.
@@ -168,13 +172,7 @@ fn method_reference_receiver(
             if let Some(segments) = collect_java_type_chain(target, source) {
                 if segments.len() >= 2 {
                     let receiver = segments.last().cloned();
-                    return (
-                        receiver,
-                        Some(ReceiverChain {
-                            kind: ReceiverChainKind::TypeQualifier,
-                            segments,
-                        }),
-                    );
+                    return (receiver, Some(ReceiverChain::type_qualifier(segments)));
                 }
                 return (segments.into_iter().next(), None);
             }

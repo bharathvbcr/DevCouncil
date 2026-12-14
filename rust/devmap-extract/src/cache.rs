@@ -1086,7 +1086,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Dart, PHP, and Ruby. A v124 row carries no typed `steps` and no structured
 /// receiver chains for method calls, constructors, Kotlin, Dart, PHP, or Ruby.
 /// (Its branch stamped 119; the merge takes 125.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "125";
+///
+/// v126 extracts Java 8+ `method_reference` expressions (`Type::m`,
+/// `obj::m`, `this::m`, `super::m`, non-array `Type::new`) as calls and
+/// constructor references and keeps `super.m()` / `Interface.super.m()` calls
+/// with a `super` receiver. A v125 Java row has none of those calls. (Its
+/// branch did not bump; the merge takes 126.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "126";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
