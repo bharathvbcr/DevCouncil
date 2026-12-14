@@ -7,11 +7,6 @@ import (
 	"strings"
 )
 
-// HostContractVersion is the devmap host contract version required by this
-// build. Version 2 requires the unified CompletenessEnvelope on graph responses
-// and blast reports.
-const HostContractVersion = 2
-
 const (
 	ResolutionAvailable   = "available"
 	ResolutionUnavailable = "unavailable"
