@@ -472,24 +472,28 @@ func commandListsGoTests(cmd string) bool {
 // non-empty pattern, in any of the spellings go test accepts: -list or
 // --list, with the test. prefix or without, and with its pattern after '='
 // or as the next word. go test -list prints the matching test names and runs
-// none of them, yet exits 0. An empty pattern (`-list=`, or an empty quoted word) lists
-// nothing and runs the tests as usual, so it is not a listing run. A pattern
-// this reading cannot bound — a missing value, a quote that does not close in
-// its own word — is taken as a listing run, which attests nothing.
+// none of them, yet exits 0. An empty pattern lists nothing and runs the tests
+// as usual, so it is not a listing run.
+//
+// Each word is read once, the way sh reads it (readShellWord), and only then
+// split into flag name and value, so a quote character that survives the
+// reading is a literal pattern character: double quotes around -list= and two
+// apostrophes leave a pattern of two apostrophes, which lists. A word this
+// reading cannot bound — an unterminated quote, a word cut at a space inside
+// quotes, an expansion, a glob — is taken as a listing run, which attests
+// nothing, whenever it is or may become a -list word or its value.
 func goTestArgsList(args []string) bool {
 	for i := 0; i < len(args); i++ {
-		word := args[i]
-		if unq, ok := unquoteGoTestWord(word); ok {
-			// `"-list=x"`: the quotes wrap the whole word.
-			word = unq
+		word, partial, ok := readShellWord(args[i])
+		if !ok {
+			if mayBeGoTestListWord(partial) {
+				return true
+			}
+			continue
 		}
 		name, value, hasValue := strings.Cut(word, "=")
 		name = goTestFlagShortForm(name)
 		if name != "-list" && name != "--list" {
-			if n := goTestFlagShortForm(strings.Trim(name, `"'`)); n == "-list" || n == "--list" {
-				// A quote opened on the flag and not closed in its word.
-				return true
-			}
 			continue
 		}
 		if !hasValue {
@@ -497,31 +501,108 @@ func goTestArgsList(args []string) bool {
 				return true
 			}
 			i++
-			value = args[i]
+			if value, _, ok = readShellWord(args[i]); !ok {
+				return true
+			}
 		}
-		pattern, ok := unquoteGoTestWord(value)
-		if !ok || pattern != "" {
+		if value != "" {
 			return true
 		}
 	}
 	return false
 }
 
-// unquoteGoTestWord returns s without one pair of quotes wrapping it whole,
-// and false when s holds a quote it cannot pair that way: such a word may
-// have been cut at a space inside quotes, so its value is not known.
-func unquoteGoTestWord(s string) (string, bool) {
-	if s == "" {
-		return s, true
+// goTestListSpellings are the flag names go test reads as -list.
+var goTestListSpellings = []string{"-list", "--list", "-test.list", "--test.list"}
+
+// mayBeGoTestListWord reports whether a word whose reading stopped at
+// something unbounded, after reading partial, may still be a -list word: its
+// text names list, or what was read is the start of a -list spelling (so
+// `-l$X` may become -list=x). A word that starts with the unbounded part has
+// nothing read to judge by and is not counted here.
+func mayBeGoTestListWord(partial string) bool {
+	if partial == "" {
+		return false
 	}
-	q := s[0]
-	if q != '\'' && q != '"' {
-		return s, !strings.ContainsAny(s, `"'`)
+	if strings.Contains(partial, "list") {
+		return true
 	}
-	if len(s) < 2 || s[len(s)-1] != q || strings.IndexByte(s[1:len(s)-1], q) >= 0 {
-		return "", false
+	for _, s := range goTestListSpellings {
+		if strings.HasPrefix(s, partial) {
+			return true
+		}
 	}
-	return s[1 : len(s)-1], true
+	return false
+}
+
+// readShellWord reads one word of a stage the way sh does, once: text inside
+// single quotes is literal; inside double quotes a backslash escapes only $,
+// `, " and \ (and is kept before anything else); outside quotes a backslash
+// makes the next character literal; adjacent quoted and unquoted parts join.
+// The word comes from a split at every space, so it may have been cut inside
+// quotes.
+//
+// ok is false when the reading is not bounded: an unterminated quote (which
+// is also how a word cut at a space inside quotes looks), a trailing
+// backslash, a parameter, command or arithmetic expansion ($ or a backtick,
+// quoted or not), an unquoted glob or brace character (* ? [ ] { }), a
+// leading tilde or #, or an unquoted shell operator character (& ( ) < > | ;).
+// partial is then what was read before that point, for the caller to judge
+// whether the word may still matter.
+func readShellWord(w string) (word, partial string, ok bool) {
+	var b strings.Builder
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		switch c {
+		case '\'':
+			end := strings.IndexByte(w[i+1:], '\'')
+			if end < 0 {
+				b.WriteString(w[i+1:])
+				return "", b.String(), false
+			}
+			b.WriteString(w[i+1 : i+1+end])
+			i += end + 1
+		case '"':
+			closed := false
+			for i++; i < len(w); i++ {
+				d := w[i]
+				if d == '"' {
+					closed = true
+					break
+				}
+				if d == '$' || d == '`' {
+					return "", b.String(), false
+				}
+				if d == '\\' && i+1 < len(w) {
+					switch w[i+1] {
+					case '$', '`', '"', '\\':
+						i++
+						d = w[i]
+					}
+				}
+				b.WriteByte(d)
+			}
+			if !closed {
+				return "", b.String(), false
+			}
+		case '\\':
+			if i+1 >= len(w) {
+				return "", b.String(), false
+			}
+			i++
+			b.WriteByte(w[i])
+		case '$', '`', '*', '?', '[', ']', '{', '}', '&', '(', ')', '<', '>', '|', ';':
+			return "", b.String(), false
+		case '~', '#':
+			if i == 0 {
+				return "", "", false
+			}
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), "", true
 }
 
 // goTestFlagShortForm drops the test. prefix go test accepts on every test

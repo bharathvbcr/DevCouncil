@@ -105,6 +105,81 @@ func TestCaptureCommandAttestationGoTestEmptyListPatternIsANormalRun(t *testing.
 	}
 }
 
+// The shell reads each word once: single quotes are literal, double quotes
+// keep their backslash rules, a backslash outside quotes escapes the next
+// character, and adjacent parts concatenate. A quote character that survives
+// that reading is a literal pattern character, so the pattern is not empty and
+// go only lists. Every row records what go 1.27 did when the command was run
+// through /bin/sh -c in a module with two tests ("ran": RUN and PASS lines;
+// "listed": test names or only the ok line, no test run).
+func TestGoTestArgsListReadsEachWordOnceLikeTheShell(t *testing.T) {
+	for _, tc := range []struct {
+		cmd      string
+		wantList bool
+	}{
+		// Real go: listed (pattern is two apostrophes; only the ok line).
+		{`go test -v "-list=''" ./pkg/a`, true},
+		{`go test -v '-list=""' ./pkg/a`, true},
+		{`go test -v -list='""' ./pkg/a`, true},
+		{`go test -v -list="''" ./pkg/a`, true},
+		{`go test -v -list=\"\" ./pkg/a`, true},
+		{`go test -v -list=\'\' ./pkg/a`, true},
+		{`go test -v -list '""' ./pkg/a`, true},
+		{`go test -v -list "''" ./pkg/a`, true},
+		{`go test -v -list \"\" ./pkg/a`, true},
+		{`go test -v -list="\"\"" ./pkg/a`, true},
+		// Real go: listed (a one-space pattern); the word was cut at the space.
+		{`go test -v "-list= " ./pkg/a`, true},
+		{`go test -v -list=\  ./pkg/a`, true},
+		// Real go: ran (with X unset), but an expansion is not a reading this
+		// check can bound, so it is taken as listing.
+		{`go test -v -list=$X ./pkg/a`, true},
+		{`go test -v -list="$X" ./pkg/a`, true},
+		{"go test -v -list=`true` ./pkg/a", true},
+		{`go test -v -list=$(true) ./pkg/a`, true},
+		{`go test -v -l$X ./pkg/a`, true},
+		// Unterminated or cut quotes are not bounded either.
+		{`go test -v "-list=`, true},
+		{`go test -v -li"st= x" ./pkg/a`, true},
+		// Real go: ran (the reading is an empty pattern).
+		{`go test -v -list= ./pkg/a`, false},
+		{`go test -v -list='' ./pkg/a`, false},
+		{`go test -v -list="" ./pkg/a`, false},
+		{`go test -v -list=''"" ./pkg/a`, false},
+		{`go test -v -list='''' ./pkg/a`, false},
+		{`go test -v "-list=" ./pkg/a`, false},
+		{`go test -v -l''ist= ./pkg/a`, false},
+		{`go test -v -li"st"= ./pkg/a`, false},
+		{`go test -v -li"st=" ./pkg/a`, false},
+		{`go test -v '-list'= ./pkg/a`, false},
+		{`go test -v -list '' ./pkg/a`, false},
+		{`go test -v -list "" ./pkg/a`, false},
+		// No -list at all, with an expansion elsewhere: not a listing run.
+		{`go test -v -count=$N ./pkg/a`, false},
+	} {
+		if got := goTestArgsList(runnerStageFields(tc.cmd)[2:]); got != tc.wantList {
+			t.Errorf("goTestArgsList(%q) = %v, want %v", tc.cmd, got, tc.wantList)
+		}
+	}
+}
+
+// go test -v with -list= and two apostrophes, all in double quotes, passes
+// two apostrophes as the list pattern (the first table row above): go 1.27
+// printed only "ok  \texample.com/probe/a\t0.003s" and ran no test. That ok
+// line must not attest the package.
+func TestCaptureCommandAttestationQuotedApostropheListPatternAttestsNothing(t *testing.T) {
+	const cmd = `go test -v "-list=''" ./pkg/a`
+	att := captureCommandAttestation("", "", []commandExecution{{
+		Command: cmd,
+		Outcome: CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/pkg/a\t0.003s\n"},
+	}})
+	for _, target := range []string{"pkg/a", "./pkg/a", "example.com/pkg/a", "TestSmoke"} {
+		if got, ok := att.TargetStatus(target); ok && got.Status == TestTargetPassed {
+			t.Fatalf("%q ran no test but recorded %s as passed: %+v", cmd, target, got)
+		}
+	}
+}
+
 // The separate value of -skip is a test name pattern, not a path target. -skip
 // already marks the run as filtered, so a value shaped like a path is never
 // attested and the package named after it is not attested whole.
