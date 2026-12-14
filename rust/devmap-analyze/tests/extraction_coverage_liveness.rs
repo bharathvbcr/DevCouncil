@@ -32,7 +32,7 @@ fn fixture() -> Vec<Extraction> {
         ),
         extract_file(
             "app.py",
-            "from lib import helper\n\n\ndef main():\n    return helper()\n",
+            "from lib import helper\n\n\ndef main():\n    return helper()\n\n\nif __name__ == \"__main__\":\n    main()\n",
         ),
     ]
 }
