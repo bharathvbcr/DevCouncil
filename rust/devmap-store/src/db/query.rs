@@ -138,6 +138,122 @@ impl Store {
         )))
     }
 
+    /// Lightweight metadata for the latest generation: generation ID, `repo_root`,
+    /// and sorted `(path, language)` list without loading any symbol rows.
+    pub fn latest_generation_files_and_root(
+        &self,
+    ) -> Result<Option<(u32, Option<String>, IndexedFiles)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, f.language
+             FROM generation_files f
+             JOIN paths p ON p.id = f.file_id
+             WHERE f.generation_id = ?1
+             ORDER BY p.path",
+        )?;
+        let files = stmt
+            .query_map(params![generation], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>>>()?;
+        let repo_root = self.generation_repo_root_in(&snapshot, generation)?;
+        Ok(Some((generation, repo_root, files)))
+    }
+
+    /// Symbols in `generation` whose exact `name` is in `names`, ordered by
+    /// `(file_rows.row_id, payload_nodes.ord_in_file)` to match
+    /// [`Self::all_symbols_page_with_files`].
+    ///
+    /// Uses `idx_payload_nodes_name` on v40+ stores; falls back to scanning the
+    /// generation once on older read-only stores that lack that index.
+    pub fn symbols_by_names_in_generation(
+        &self,
+        generation: u32,
+        names: &[&str],
+    ) -> Result<Vec<StoredSymbol>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<&str> = names.iter().copied().filter(|n| !n.is_empty()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = lock_conn(&self.conn)?;
+        let has_name_index: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master
+                  WHERE type = 'index' AND name = 'idx_payload_nodes_name'
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_name_index {
+            let wanted: std::collections::HashSet<&str> = unique.into_iter().collect();
+            let all = Self::all_symbols_in(&conn, generation)?;
+            return Ok(all
+                .into_iter()
+                .filter(|sym| wanted.contains(sym.name.as_str()))
+                .collect());
+        }
+
+        const CHUNK_SIZE: usize = 500;
+        let mut keyed: Vec<(i64, i64, StoredSymbol)> = Vec::new();
+        for chunk in unique.chunks(CHUNK_SIZE) {
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT r.row_id, n.ord_in_file, n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, f.content_hash
+                 FROM payload_nodes n
+                 JOIN file_rows r
+                   ON r.payload_id = n.payload_id
+                  AND ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 JOIN paths p ON p.id = r.file_id
+                 WHERE n.name IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let gen_param = i64::from(generation);
+            let mut param_values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            param_values.push(&gen_param);
+            for name in chunk {
+                param_values.push(name);
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(param_values), |row| {
+                let row_id: i64 = row.get(0)?;
+                let ord_in_file: i64 = row.get(1)?;
+                let name: String = row.get(2)?;
+                let path: String = row.get(5)?;
+                let (span_start, span_end) = checked_span(&path, &name, row.get(6)?, row.get(7)?)?;
+                Ok((
+                    row_id,
+                    ord_in_file,
+                    StoredSymbol {
+                        name,
+                        qualified_name: row.get(3)?,
+                        kind: row.get(4)?,
+                        path,
+                        span_start,
+                        span_end,
+                        is_exported: row.get::<_, i64>(8)? != 0,
+                        content_hash: row.get::<_, i64>(9)? as u64,
+                    },
+                ))
+            })?;
+            for item in rows {
+                keyed.push(item?);
+            }
+        }
+        keyed.sort_unstable_by_key(|(row_id, ord_in_file, _)| (*row_id, *ord_in_file));
+        Ok(keyed.into_iter().map(|(_, _, sym)| sym).collect())
+    }
+
     fn all_symbols_in(snapshot: &Connection, gen: u32) -> Result<Vec<StoredSymbol>> {
         let mut stmt = snapshot.prepare(
             // `ORDER BY r.row_id, n.ord_in_file` is the order v27 wrote the
@@ -3577,6 +3693,77 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![gen_id], |row| row.get::<_, String>(0))?;
         rows.collect()
+    }
+
+    /// Indexed HTTP client call sites for the latest generation from
+    /// `payload_route_sites`, ordered by `path ASC, ord_in_file ASC`.
+    ///
+    /// Returns `Ok(None)` when `stop` triggers, when the store predates v40
+    /// (`payload_route_sites` or `file_payloads.route_sites_bytes` absent), or
+    /// when any live file payload in the latest generation has
+    /// `route_sites_bytes IS NULL` (e.g. a store migrated from v39 that has not
+    /// been rebuilt yet), signaling the caller to fall back to disk scanning.
+    pub fn latest_route_sites_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<super::StoredRouteSiteScan>> {
+        if stop() {
+            return Ok(None);
+        }
+        let conn = lock_conn(&self.conn)?;
+        if !Self::relation_is_table(&conn, "payload_route_sites")?
+            || !Self::has_column(&conn, "file_payloads", "route_sites_bytes")?
+        {
+            return Ok(None);
+        }
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Some(super::StoredRouteSiteScan::default()));
+        };
+        let (files_eligible, unindexed, source_bytes_read): (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN fp.route_sites_bytes IS NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(fp.route_sites_bytes), 0)
+               FROM file_rows r
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+            params![gen_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if unindexed > 0 {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT p.path, prs.line, prs.url, prs.verb, prs.response_var,
+                    prs.keys_json, prs.unreadable_count
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN payload_route_sites prs ON prs.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC, prs.ord_in_file ASC",
+        )?;
+        let mut rows_iter = stmt.query(params![gen_id])?;
+        let mut rows = Vec::new();
+        let mut seen = 0usize;
+        while let Some(row) = rows_iter.next()? {
+            seen += 1;
+            if seen.is_multiple_of(256) && stop() {
+                return Ok(None);
+            }
+            rows.push(super::StoredRouteSite {
+                path: row.get(0)?,
+                line: usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0),
+                url: row.get(2)?,
+                verb: row.get(3)?,
+                response_var: row.get(4)?,
+                keys_json: row.get(5)?,
+                unreadable_count: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+            });
+        }
+        Ok(Some(super::StoredRouteSiteScan {
+            files_eligible: usize::try_from(files_eligible.max(0)).unwrap_or(0),
+            source_bytes_read: u64::try_from(source_bytes_read.max(0)).unwrap_or(0),
+            rows,
+        }))
     }
 
     /// Resolve only the symbols whose `qualified_name` is in `ids` or whose

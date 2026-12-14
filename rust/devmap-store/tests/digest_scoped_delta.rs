@@ -1236,6 +1236,30 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected the reused-payload route count to search payload_routes by payload_id, got: {reused_routes_plan}"
     );
 
+    // v40 added `payload_route_sites` and `idx_payload_nodes_name`. Verify both
+    // use indexed searches rather than table scans.
+    let reused_route_sites_plan = explain_plan(
+        &conn,
+        "SELECT COUNT(*) FROM payload_route_sites WHERE payload_id = ?1",
+        &[&1i64],
+    );
+    assert!(
+        reused_route_sites_plan.contains("SEARCH payload_route_sites")
+            && !reused_route_sites_plan.contains("SCAN"),
+        "expected payload_route_sites count to search by payload_id, got: {reused_route_sites_plan}"
+    );
+
+    let nodes_by_name_plan = explain_plan(
+        &conn,
+        "SELECT payload_id, ord_in_file FROM payload_nodes WHERE name IN (?1, ?2)",
+        &[&"foo", &"bar"],
+    );
+    assert!(
+        nodes_by_name_plan.contains("idx_payload_nodes_name")
+            && !nodes_by_name_plan.contains("SCAN"),
+        "expected payload_nodes(name) lookup to use idx_payload_nodes_name, got: {nodes_by_name_plan}"
+    );
+
     // Confirm a v31+ store maintains the v30 reader compatibility floor.
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1248,9 +1272,11 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         )
         .unwrap();
     // v35 (#275, breaking-check cache), v36 (#295, normalized architecture
-    // tables) and v37 (#307, sub-function clone blocks) each raised the store
-    // schema; the reader floor stays at v30.
-    assert_eq!(version, 37);
+    // tables), v37 (#307, sub-function clone blocks), v38 (build_history
+    // structural summaries), v39 (package boundaries) and v40 (#408, HTTP
+    // client route sites) each raised the store schema; the reader floor
+    // stays at v30.
+    assert_eq!(version, 40);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);

@@ -2089,7 +2089,35 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
     ON generation_package_deps(generation_id, target_package_id);
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 39;
+/// v40: store extracted HTTP client call sites per payload (`payload_route_sites`)
+/// so `routes`, `shape-check`, and `api-impact` avoid per-call full-tree disk scans,
+/// and add `idx_payload_nodes_name` on `payload_nodes(name)` so `doc-drift` can
+/// query only referenced symbol names without loading the entire symbol table.
+pub const MIGRATION_V39_TO_V40: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_route_sites (
+    payload_id       INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file      INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    line             INTEGER NOT NULL,
+    url              TEXT NOT NULL,
+    verb             TEXT NOT NULL,
+    response_var     TEXT NOT NULL,
+    keys_json        TEXT NOT NULL,
+    unreadable_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_payload_nodes_name
+    ON payload_nodes(name);
+"#;
+
+/// v40: nullable per-payload byte count recorded when HTTP client call sites
+/// were scanned from source text; `NULL` means the payload has no indexed
+/// client site data (e.g. migrated from v39) and readers fall back to disk.
+pub const MIGRATION_V39_TO_V40_BYTES_COLUMN: &str = r#"
+ALTER TABLE file_payloads ADD COLUMN route_sites_bytes INTEGER;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 40;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2142,6 +2170,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (37, 30),
     (38, 30),
     (39, 30),
+    (40, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2240,6 +2269,10 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V37_TO_V38,
     // v39 adds generation-scoped package boundary tables.
     MIGRATION_V38_TO_V39,
+    // v40 adds `payload_route_sites`, `idx_payload_nodes_name`, and
+    // `file_payloads.route_sites_bytes`.
+    MIGRATION_V39_TO_V40,
+    MIGRATION_V39_TO_V40_BYTES_COLUMN,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

@@ -46,7 +46,7 @@ pub use db::{
     PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede,
     PendingWatermark, QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing,
     SearchPage, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredGraphNode,
-    StoredGraphRoute, StoredLiteral, StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow,
+    StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan, StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow,
     UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode,
     WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS,
     RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,

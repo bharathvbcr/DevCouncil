@@ -951,6 +951,8 @@ impl Store {
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
+        tx.prepare_cached("DELETE FROM payload_route_sites WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
         Ok(fts)
     }
 

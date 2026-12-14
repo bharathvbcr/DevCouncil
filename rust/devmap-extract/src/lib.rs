@@ -47,6 +47,7 @@ pub mod lean;
 /// walks a parse tree is behind `parse`.
 pub mod markup;
 pub mod model;
+pub mod route_sites;
 
 /// Which characters are escaped wherever outside text is shown to an agent or
 /// a terminal. Ungated, and shared by the resolver and the query layer.
