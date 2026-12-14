@@ -45,6 +45,8 @@ mod a_walk_names_only_the_gaps_it_touches;
 #[cfg(feature = "parse")]
 mod a_wrapped_callback_is_a_function;
 #[cfg(feature = "parse")]
+mod access_hydration;
+#[cfg(feature = "parse")]
 mod affected_counts_inline_tests;
 #[cfg(feature = "parse")]
 mod ambiguous_impact_seeds;

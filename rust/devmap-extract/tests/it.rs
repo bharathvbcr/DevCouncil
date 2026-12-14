@@ -28,6 +28,8 @@ mod a_minified_bundle_is_not_parsed;
 mod a_receiver_is_not_its_operator;
 mod a_subprocess_is_bounded_in_time_and_bytes;
 #[cfg(feature = "parse")]
+mod access_mode_extraction;
+#[cfg(feature = "parse")]
 mod adversarial_corpus;
 #[cfg(feature = "parse")]
 mod allow_unwired_and_dynamic_imports;
@@ -84,6 +86,8 @@ mod embedded_scripts;
 mod extract_all_bench;
 #[cfg(feature = "parse")]
 mod extract_bindings;
+#[cfg(feature = "parse")]
+mod field_symbols_and_private_globals;
 #[cfg(feature = "parse")]
 mod file_liveness_eligibility;
 #[cfg(feature = "parse")]

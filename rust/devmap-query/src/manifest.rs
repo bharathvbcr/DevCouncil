@@ -492,6 +492,7 @@ fn consumer_manifest_json(
         depended_by,
         handoffs,
         external_call_areas,
+        contract_handoffs,
         unresolved_endpoints,
     } = area_adjacency(&lookup_areas, &file_paths, edges);
     let extractions_by_path: BTreeMap<&str, &Extraction> = extractions
@@ -544,12 +545,25 @@ fn consumer_manifest_json(
             // agent to follow. Ranked and tie-broken by the same rule, so the
             // strongest flow survives the cap and the order is not hash order.
             let crossings = handoffs.get(area);
+            let contract_crossings = contract_handoffs.get(area);
             let handoff_total = crossings.map_or(0, BTreeMap::len);
             let mut ranked_handoffs: Vec<(&(&str, &str), &usize)> = crossings
                 .map(|map| map.iter().collect())
                 .unwrap_or_default();
-            ranked_handoffs
-                .sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+            // Contract-mediated handoffs represent explicit cross-boundary
+            // protocol/schema couplings (often across languages) whose edge
+            // count is small (1 per shared contract) compared to intra-language
+            // call volume. Prioritize them ahead of lower-level call pairs so
+            // they survive `SUBSYSTEM_HANDOFF_CAP` while keeping deterministic
+            // count + lexical tie-breaking.
+            ranked_handoffs.sort_by(|left, right| {
+                let left_contract = contract_crossings.is_some_and(|set| set.contains(left.0));
+                let right_contract = contract_crossings.is_some_and(|set| set.contains(right.0));
+                right_contract
+                    .cmp(&left_contract)
+                    .then_with(|| right.1.cmp(left.1))
+                    .then_with(|| left.0.cmp(right.0))
+            });
             let handoff_paths: Vec<String> = ranked_handoffs
                 .iter()
                 .take(SUBSYSTEM_HANDOFF_CAP)
@@ -1708,6 +1722,9 @@ struct AreaCoupling<'edges> {
     handoffs: BTreeMap<String, BTreeMap<(&'edges str, &'edges str), usize>>,
     /// source file -> distinct external target areas called via `EdgeKind::Calls`.
     external_call_areas: BTreeMap<&'edges str, BTreeSet<String>>,
+    /// Subset of `handoffs` pairs that were projected through a shared
+    /// synthetic contract boundary node, prioritized when capping handoffs.
+    contract_handoffs: BTreeMap<String, BTreeSet<(&'edges str, &'edges str)>>,
     /// Coupling edges with an endpoint this generation could place in no area.
     unresolved_endpoints: usize,
 }
@@ -1743,11 +1760,14 @@ struct AreaCoupling<'edges> {
 /// more honest.
 ///
 /// The remaining kinds are deliberately not listed. `Instantiates`,
-/// `SubscribesTo`, `Registers`, `WiredTo`, `DependsOn` and `TaintFlow` are each
+/// `SubscribesTo`, `Registers`, `DependsOn` and `TaintFlow` are each
 /// arguably a coupling, but this relation is read by a write gate to *widen* what a task
 /// may touch, and each one needs its own evidence that it is a dependency and
-/// not a coincidence before it earns that. They are a separate question, not
-/// an oversight.
+/// not a coincidence before it earns that. `WiredTo` carries deterministic
+/// cross-language seam edges (process spawns, embedded asset bundles, and
+/// static HTTP route-to-client bindings) and is admitted at `extracted`
+/// confidence so polyglot subsystems connect in `neighbors` and
+/// `handoff_paths`.
 pub(crate) fn is_area_coupling(kind: EdgeKind) -> bool {
     matches!(
         kind,
@@ -1757,7 +1777,20 @@ pub(crate) fn is_area_coupling(kind: EdgeKind) -> bool {
             | EdgeKind::Extends
             | EdgeKind::Implements
             | EdgeKind::HandlesRoute
+            | EdgeKind::WiredTo
     )
+}
+
+fn is_contract_node(endpoint: &str) -> bool {
+    endpoint.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+}
+
+/// Whether `edge` is a coupling edge admitted into area adjacency:
+/// standard code-coupling edges from [`is_area_coupling`], plus
+/// `EdgeKind::DependsOn` edges targeting a synthetic contract boundary node.
+fn is_area_coupling_edge(edge: &ResolvedEdge) -> bool {
+    is_area_coupling(edge.edge_kind)
+        || (edge.edge_kind == EdgeKind::DependsOn && is_contract_node(&edge.target_file))
 }
 
 /// Which areas are coupled, and how strongly, from the generation's own edges.
@@ -1807,6 +1840,13 @@ fn area_adjacency<'edges>(
     // the node's own area is the area of any member. A generation this reads
     // holds those edges by construction.
     let mut member_file: BTreeMap<&str, &str> = BTreeMap::new();
+    // Synthetic contract boundary nodes (`contract:<repo-relative-path>`)
+    // connect producers and consumers across languages via two-hop paths:
+    // `file_a --DependsOn--> contract:<path> <--DependsOn-- file_b`.
+    // Collect concrete indexed member files per contract node so we can
+    // project two-hop couplings onto real areas and concrete `handoff_paths`
+    // without ever exposing raw `contract:` prefixes in `neighbors`.
+    let mut contract_members: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for edge in edges {
         if edge.edge_kind == EdgeKind::MemberOf
             && !file_paths.contains(edge.target_file.as_str())
@@ -1825,6 +1865,15 @@ fn area_adjacency<'edges>(
                     }
                 })
                 .or_insert(edge.source_file.as_str());
+        } else if edge.edge_kind == EdgeKind::DependsOn
+            && is_contract_node(&edge.target_file)
+            && crate::code_graph::confidence_label(edge.confidence.0) == "extracted"
+            && file_paths.contains(edge.source_file.as_str())
+        {
+            contract_members
+                .entry(edge.target_file.as_str())
+                .or_default()
+                .insert(edge.source_file.as_str());
         }
     }
     // One memo for the sweep. A generation has thousands of files and hundreds
@@ -1838,15 +1887,22 @@ fn area_adjacency<'edges>(
     let mut depended_by: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut handoffs: BTreeMap<String, BTreeMap<(&str, &str), usize>> = BTreeMap::new();
     let mut external_call_areas: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut contract_handoffs: BTreeMap<String, BTreeSet<(&str, &str)>> = BTreeMap::new();
     let mut unresolved = 0usize;
     for edge in edges {
-        if !is_area_coupling(edge.edge_kind) {
+        if !is_area_coupling_edge(edge) {
             continue;
         }
         if crate::code_graph::confidence_label(edge.confidence.0) != "extracted" {
             continue;
         }
         if edge.source_file == edge.target_file {
+            continue;
+        }
+        // Contract-node edges are projected as two-hop paths below rather than
+        // directly, so synthetic `contract:` prefixes never appear as areas or
+        // unresolved endpoints.
+        if is_contract_node(&edge.source_file) || is_contract_node(&edge.target_file) {
             continue;
         }
         let source_file = endpoint_file(&edge.source_file, file_paths, &member_file);
@@ -1919,12 +1975,61 @@ fn area_adjacency<'edges>(
             .or_default() += 1;
         *adjacency.entry(to).or_default().entry(from).or_default() += 1;
     }
+
+    // Two-hop projection through synthetic contract nodes: every pair of
+    // distinct areas whose concrete files bind to the same contract node
+    // becomes symmetric neighbors with concrete member-file handoffs.
+    for members in contract_members.values() {
+        let mut by_area: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for &file in members {
+            let area = resolved_area(file, lookup_areas);
+            by_area.entry(area).or_default().push(file);
+        }
+        let area_entries: Vec<(String, Vec<&str>)> = by_area.into_iter().collect();
+        for i in 0..area_entries.len() {
+            let (ref area_a, ref files_a) = area_entries[i];
+            let rep_a = files_a[0];
+            for (area_b, files_b) in area_entries.iter().skip(i + 1) {
+                let rep_b = files_b[0];
+                *handoffs
+                    .entry(area_a.clone())
+                    .or_default()
+                    .entry((rep_a, rep_b))
+                    .or_default() += 1;
+                contract_handoffs
+                    .entry(area_a.clone())
+                    .or_default()
+                    .insert((rep_a, rep_b));
+                *handoffs
+                    .entry(area_b.clone())
+                    .or_default()
+                    .entry((rep_b, rep_a))
+                    .or_default() += 1;
+                contract_handoffs
+                    .entry(area_b.clone())
+                    .or_default()
+                    .insert((rep_b, rep_a));
+                *adjacency
+                    .entry(area_a.clone())
+                    .or_default()
+                    .entry(area_b.clone())
+                    .or_default() += 1;
+                *adjacency
+                    .entry(area_b.clone())
+                    .or_default()
+                    .entry(area_a.clone())
+                    .or_default() += 1;
+            }
+        }
+    }
+
     AreaCoupling {
         adjacency,
         depends_on,
         depended_by,
         handoffs,
         external_call_areas,
+        contract_handoffs,
         unresolved_endpoints: unresolved,
     }
 }
@@ -1992,7 +2097,7 @@ fn build_dependents(
 ) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, usize>) {
     let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for edge in edges {
-        if edge.edge_kind != EdgeKind::Imports {
+        if !matches!(edge.edge_kind, EdgeKind::Imports | EdgeKind::WiredTo) {
             continue;
         }
         if edge.source_file == edge.target_file {
@@ -2602,6 +2707,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wired_to_seam_edges_couple_subsystems_neighbors_handoffs_and_dependents() {
+        assert!(is_area_coupling(EdgeKind::WiredTo));
+
+        let edges = vec![devmap_resolve::model::ResolvedEdge::resolved(
+            "backend/dc/devmap/devmap.go".into(),
+            "rust/devmap-cli/src/main.rs".into(),
+            "backend/dc/devmap/devmap.go::Invoke".into(),
+            "rust/devmap-cli/src/main.rs".into(),
+            EdgeKind::WiredTo,
+            std::sync::Arc::new(devmap_resolve::model::Resolution::UniqueNamespaced {
+                target_symbol: "rust/devmap-cli/src/main.rs".into(),
+                target_file: "rust/devmap-cli/src/main.rs".into(),
+            }),
+            Some("process_invocation:devmap".into()),
+        )];
+
+        let (deps, _) = build_dependents(&edges);
+        assert_eq!(
+            deps.get("rust/devmap-cli/src/main.rs"),
+            Some(&vec!["backend/dc/devmap/devmap.go".to_string()]),
+            "build_dependents must include EdgeKind::WiredTo callers"
+        );
+
+        let lookup_areas = vec![
+            "backend/dc/devmap".to_string(),
+            "rust/devmap-cli/src".to_string(),
+        ];
+        let file_paths: BTreeSet<&str> =
+            ["backend/dc/devmap/devmap.go", "rust/devmap-cli/src/main.rs"]
+                .into_iter()
+                .collect();
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges);
+        assert_eq!(
+            coupling
+                .adjacency
+                .get("backend/dc/devmap")
+                .and_then(|m| m.get("rust/devmap-cli/src"))
+                .copied(),
+            Some(1),
+            "WiredTo seam edge must couple Go and Rust areas symmetrically: {:?}",
+            coupling.adjacency
+        );
+        assert_eq!(
+            coupling
+                .adjacency
+                .get("rust/devmap-cli/src")
+                .and_then(|m| m.get("backend/dc/devmap"))
+                .copied(),
+            Some(1),
+            "WiredTo seam edge must couple Rust and Go areas symmetrically: {:?}",
+            coupling.adjacency
+        );
+        assert_eq!(
+            coupling
+                .handoffs
+                .get("backend/dc/devmap")
+                .and_then(|m| m.get(&("backend/dc/devmap/devmap.go", "rust/devmap-cli/src/main.rs")))
+                .copied(),
+            Some(1),
+            "WiredTo seam edge must record directed file handoff: {:?}",
+            coupling.handoffs
+        );
+    }
+
     fn community(id: u32, members: &[&str]) -> CommunityReport {
         CommunityReport {
             community_id: id,
@@ -3094,5 +3264,179 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("depends on 0, depended on by 0"));
+    }
+
+    #[test]
+    fn area_adjacency_projects_two_hop_contract_couplings_without_raw_prefixes() {
+        use devmap_resolve::model::Resolution;
+        use std::sync::Arc;
+
+        let go_file = "backend/go_orchestrator/dc/example/wire_contract_test.go";
+        let rust_file = "rust/example-cli/tests/cli_json_contract.rs";
+        let contract = "contract:protocols/example/wire.v1.json";
+
+        let lookup_areas = vec![
+            "backend/go_orchestrator/dc/example".to_string(),
+            "rust/example-cli".to_string(),
+        ];
+        let file_paths: BTreeSet<&str> = [go_file, rust_file].into_iter().collect();
+        let edges = vec![
+            ResolvedEdge::resolved(
+                contract.to_string(),
+                contract.to_string(),
+                contract.to_string(),
+                contract.to_string(),
+                EdgeKind::Defines,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+            ResolvedEdge::resolved(
+                go_file.to_string(),
+                contract.to_string(),
+                go_file.to_string(),
+                contract.to_string(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+            ResolvedEdge::resolved(
+                rust_file.to_string(),
+                contract.to_string(),
+                rust_file.to_string(),
+                contract.to_string(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+        ];
+
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges);
+        assert_eq!(coupling.unresolved_endpoints, 0);
+        assert!(
+            coupling.adjacency["backend/go_orchestrator/dc/example"]
+                .contains_key("rust/example-cli"),
+            "Go area must list Rust area as neighbor: {:?}",
+            coupling.adjacency
+        );
+        assert!(
+            coupling.adjacency["rust/example-cli"]
+                .contains_key("backend/go_orchestrator/dc/example"),
+            "Rust area must list Go area as neighbor: {:?}",
+            coupling.adjacency
+        );
+        for (area, neighbors) in &coupling.adjacency {
+            assert!(!area.starts_with("contract:"), "raw prefix leaked: {area}");
+            for n in neighbors.keys() {
+                assert!(!n.starts_with("contract:"), "raw prefix leaked: {n}");
+            }
+        }
+        assert!(
+            coupling.handoffs["backend/go_orchestrator/dc/example"]
+                .contains_key(&(go_file, rust_file)),
+            "handoff must project to concrete indexed member files: {:?}",
+            coupling.handoffs
+        );
+        assert!(
+            coupling.handoffs["rust/example-cli"].contains_key(&(rust_file, go_file)),
+            "symmetric handoff must project to concrete indexed member files: {:?}",
+            coupling.handoffs
+        );
+        assert!(
+            coupling.contract_handoffs["backend/go_orchestrator/dc/example"]
+                .contains(&(go_file, rust_file)),
+            "contract handoff must be recorded for prioritization"
+        );
+    }
+
+    #[test]
+    fn contract_handoff_survives_subsystem_handoff_cap() {
+        use devmap_resolve::model::Resolution;
+        use std::sync::Arc;
+
+        let mut extractions = vec![
+            extract_file("go/svc/main.go", "package svc\nfunc Main() {}\n"),
+            extract_file("rust/cli/main.rs", "fn main() {}\n"),
+        ];
+        let mut edges = Vec::new();
+        // Add more than SUBSYSTEM_HANDOFF_CAP high-weight intra-language handoffs
+        // leaving `go/svc` to `go/util`.
+        for i in 0..(SUBSYSTEM_HANDOFF_CAP + 4) {
+            let target = format!("go/util/helper_{i:02}.go");
+            extractions.push(extract_file(&target, "package util\nfunc H() {}\n"));
+            for _ in 0..5 {
+                edges.push(ResolvedEdge::resolved(
+                    "go/svc/main.go".to_string(),
+                    target.clone(),
+                    "go/svc/main.go".to_string(),
+                    target.clone(),
+                    EdgeKind::Calls,
+                    Arc::new(Resolution::Structural {
+                        target_symbol: target.clone(),
+                        target_file: target.clone(),
+                    }),
+                    None,
+                ));
+            }
+        }
+        // Add a single shared contract connecting `go/svc/main.go` and `rust/cli/main.rs`.
+        let contract = "contract:protocols/example/wire.v1.json".to_string();
+        for endpoint in ["go/svc/main.go", "rust/cli/main.rs"] {
+            edges.push(ResolvedEdge::resolved(
+                endpoint.to_string(),
+                contract.clone(),
+                endpoint.to_string(),
+                contract.clone(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.clone(),
+                    target_file: contract.clone(),
+                }),
+                None,
+            ));
+        }
+
+        let mut analysis = empty_analysis();
+        analysis.communities = vec![
+            CommunityReport {
+                community_id: 0,
+                name: "go-svc".to_string(),
+                members: vec!["go/svc/main.go".to_string()],
+                cohesion_score: 1.0,
+            },
+            CommunityReport {
+                community_id: 1,
+                name: "rust-cli".to_string(),
+                members: vec!["rust/cli/main.rs".to_string()],
+                cohesion_score: 1.0,
+            },
+        ];
+
+        let value = consumer_json(&extractions, &analysis, &edges);
+        let go_sub = value["subsystems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["area"] == "go/svc")
+            .expect("go/svc subsystem");
+        let handoffs: Vec<&str> = go_sub["handoff_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(handoffs.len(), SUBSYSTEM_HANDOFF_CAP);
+        assert!(
+            handoffs.contains(&"go/svc/main.go -> rust/cli/main.rs"),
+            "contract-mediated handoff must survive SUBSYSTEM_HANDOFF_CAP: {handoffs:?}"
+        );
     }
 }

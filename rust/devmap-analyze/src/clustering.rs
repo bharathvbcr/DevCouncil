@@ -25,6 +25,15 @@ const MAX_LOCAL_ROUNDS: usize = 50;
 /// Modularity gains below this are treated as noise rather than improvements,
 /// so float jitter cannot flip a tie and break determinism.
 const MIN_GAIN: f64 = 1e-12;
+/// Bounded edge weight for edges touching a synthetic contract boundary node
+/// (`contract:<path>`). Strictly positive so shared contracts connect
+/// subsystems in the graph, yet small enough that internal subsystem edges
+/// (weight 1.0 each) keep unrelated modules from collapsing into one cluster.
+const CONTRACT_EDGE_WEIGHT: f64 = 0.25;
+
+fn is_contract_node(path: &str) -> bool {
+    path.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+}
 
 /// Undirected weighted graph over dense node indices.
 ///
@@ -74,6 +83,7 @@ pub fn detect_communities(
     for edge in &resolution.edges {
         if devmap_extract::languages::is_test_path(&edge.source_file)
             || devmap_extract::languages::is_test_path(&edge.target_file)
+            || (edge.source_file == edge.target_file && is_contract_node(&edge.source_file))
         {
             continue;
         }
@@ -108,7 +118,12 @@ pub fn detect_communities(
             continue; // Self-calls carry no partitioning information.
         }
         let key = if s < t { (s, t) } else { (t, s) };
-        *weights.entry(key).or_insert(0.0) += 1.0;
+        if is_contract_node(&edge.source_file) || is_contract_node(&edge.target_file) {
+            let entry = weights.entry(key).or_insert(0.0);
+            *entry = (*entry + CONTRACT_EDGE_WEIGHT).min(CONTRACT_EDGE_WEIGHT);
+        } else {
+            *weights.entry(key).or_insert(0.0) += 1.0;
+        }
     }
 
     let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); names.len()];
@@ -550,5 +565,73 @@ mod ceiling_tests {
         let result = detect_communities(&extractions, &resolution);
         assert!(result.communities.is_empty());
         assert!(result.degraded.is_none());
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn contract_edges_have_bounded_weight_and_preserve_distinct_subsystems() {
+        use std::sync::Arc;
+
+        let go_files = ["go/a.go", "go/b.go", "go/c.go", "go/d.go"];
+        let rust_files = ["rust/a.rs", "rust/b.rs", "rust/c.rs", "rust/d.rs"];
+        let extractions: Vec<Extraction> = go_files
+            .iter()
+            .map(|p| devmap_extract::extract_file(p, "package go_pkg\n"))
+            .chain(
+                rust_files
+                    .iter()
+                    .map(|p| devmap_extract::extract_file(p, "pub fn f() {}\n")),
+            )
+            .collect();
+
+        let mut edges = Vec::new();
+        for clique in [&go_files, &rust_files] {
+            for i in 0..clique.len() {
+                for j in (i + 1)..clique.len() {
+                    edges.push(ResolvedEdge::resolved(
+                        clique[i].to_string(),
+                        clique[j].to_string(),
+                        clique[i].to_string(),
+                        clique[j].to_string(),
+                        EdgeKind::Imports,
+                        Arc::new(Resolution::SamePackage {
+                            target_symbol: clique[j].to_string(),
+                            target_file: clique[j].to_string(),
+                            package_name: "pkg".to_string(),
+                        }),
+                        None,
+                    ));
+                }
+            }
+        }
+        let contract = "contract:protocols/example/wire.v1.json".to_string();
+        for consumer in ["go/a.go", "rust/a.rs"] {
+            edges.push(ResolvedEdge::resolved(
+                consumer.to_string(),
+                contract.clone(),
+                consumer.to_string(),
+                contract.clone(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.clone(),
+                    target_file: contract.clone(),
+                }),
+                None,
+            ));
+        }
+
+        let resolution = ResolutionResult {
+            edges,
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let detected = detect_communities(&extractions, &resolution);
+        assert!(detected.degraded.is_none());
+        assert!(
+            detected.communities.len() >= 2,
+            "bounded contract edge weight should not collapse distinct cliques: {:?}",
+            detected.communities
+        );
     }
 }

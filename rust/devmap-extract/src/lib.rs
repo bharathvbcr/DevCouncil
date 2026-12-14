@@ -60,6 +60,7 @@ pub mod paths;
 pub mod process;
 pub mod progress;
 pub mod safe_fs;
+pub mod seams;
 pub mod secret;
 /// The bounded subprocess runner, re-exported at the path its callers have
 /// always used by the kernel crates. The implementation lives in `dc-proc`
@@ -111,6 +112,7 @@ mod sveltetext;
 mod parse_repair;
 // Python-only facts (dynamic dispatch). Walks a parse tree; its one caller is
 // `treesitter::extract_treesitter`.
+pub mod contracts;
 #[cfg(feature = "parse")]
 mod pyfacts;
 pub mod pyproject;
@@ -140,6 +142,7 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 pub use composer::{ComposerAutoloadEntry, ComposerAutoloadStandard, ComposerManifest};
+pub use contracts::{is_contract_artifact_path, ContractArtifact};
 pub use csproj::{
     associate_csharp_projects, is_csproj_name, nearest_csharp_project_dir, parse_csproj,
     CSharpProjectManifest,
@@ -147,8 +150,8 @@ pub use csproj::{
 pub use gomod::{
     collect_go_modules, collect_project_manifests, collect_project_manifests_cancellable,
     git_worktree_root, go_dirs_with_unindexed_files, is_resolution_input_name, owning_rust_crate,
-    parse_cargo_crate_names, parse_go_mod, GoModule, GradleSettings, ProjectManifests,
-    RustCrateManifest, RustDependency, RustDependencyPath,
+    parse_cargo_crate_names, parse_go_mod, AssetBundleMapping, GoModule, GradleSettings,
+    ProjectManifests, RustCrateManifest, RustDependency, RustDependencyPath, WorkspaceBinary,
 };
 pub use languages::{
     declared_language_ids, detect_language, is_default_index_excluded, is_ignored_path,
