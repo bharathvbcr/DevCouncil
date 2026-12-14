@@ -20,9 +20,13 @@ pub(crate) struct Args {
     /// The `content_fingerprint` a map carries.
     #[arg(long)]
     pub(crate) expect_content_fingerprint: Option<String>,
-    /// Read the digest memo but never write it, for callers that must not
-    /// modify the project — the MCP freshness probe runs on tools annotated
-    /// `readOnlyHint: true`, and that annotation is a promise.
+    /// Persist the digest memo (`cache/content_hashes.json`) after computing
+    /// file digests. By default `devmap freshness` is read-only and never
+    /// writes to disk.
+    #[arg(long)]
+    pub(crate) write_cache: bool,
+    /// Accepted for backwards compatibility; `devmap freshness` is read-only by
+    /// default unless `--write-cache` is passed.
     #[arg(long)]
     pub(crate) no_cache_write: bool,
     #[command(flatten)]
@@ -35,6 +39,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         expect_head,
         expect_indexed_hash,
         expect_content_fingerprint,
+        write_cache,
         no_cache_write,
         inventory,
     } = args;
@@ -92,10 +97,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         && (expect_content_fingerprint.is_some()
             || (expect_head.is_none() && expect_indexed_hash.is_none()));
     if content_wanted && listing.is_available() {
+        let persist_cache = *write_cache && !*no_cache_write;
         digests.content_fingerprint = Some(freshness::content_fingerprint(
             path,
             &listing.files,
-            !*no_cache_write,
+            persist_cache,
         ));
     }
     let content = if content_wanted {
