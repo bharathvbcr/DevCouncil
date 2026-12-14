@@ -996,11 +996,8 @@ fn run_route_shape_checks(
     // The checkout is read only for the routes in the graph, so only their
     // files can make it disagree with `head_sha`.
     if index_unbound.is_none() {
-        let route_paths: BTreeSet<&str> = route_files
-            .values()
-            .flatten()
-            .map(String::as_str)
-            .collect();
+        let route_paths: BTreeSet<&str> =
+            route_files.values().flatten().map(String::as_str).collect();
         if let Some(reason) = route_checkout_unbound_reason(root, head_sha, &route_paths) {
             degraded.push(DiffCheckDegraded {
                 code: "route_inputs_unbound".to_string(),
