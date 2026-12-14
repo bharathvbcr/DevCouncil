@@ -116,6 +116,12 @@ type EvalInput struct {
 	RepoMap        *repomap.Map
 	Diagnostics    *devmap.Diagnostics
 	DiagnosticsErr error
+	// DiagnosticsScope, when non-nil, is the path scope the structural
+	// diagnostics are evaluated against in place of Range.ChangedFiles. An
+	// incremental run sets it to the merge-base changed paths, so a finding
+	// in a file only an earlier, already-reviewed push touched is still
+	// reported.
+	DiagnosticsScope []string
 	// StructuralGaps and Structural carry optional advisory DevMap structural
 	// diagnostics from the Go multi-query adapter.
 	StructuralGaps []verify.Gap

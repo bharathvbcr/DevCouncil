@@ -2027,6 +2027,171 @@ func TestPRGateE2EIncrementalRangeDiffAndFallback(t *testing.T) {
 	}
 }
 
+// makeFakeDevmapForMergeBaseScope is makeFakeDevmapForFile for an incremental
+// run whose blast, diff-check, preview and shape-check cover
+// lastReviewed..head while breaking-check and diagnostics must cover
+// mergeBase..head. Its breaking-check arm fails unless it is asked for exactly
+// --base=<mergeBase> --head=<head>. Its diagnostics arm reports
+// unwiredFile as unwired, the way a real devmap does, only when that file is
+// among the --path arguments it was given.
+func makeFakeDevmapForMergeBaseScope(t *testing.T, mergeBase, lastReviewed, head, changedFile, unwiredFile string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	binDir := t.TempDir()
+	bin := filepath.Join(binDir, "devmap")
+	blastJSON := `{"change":"` + lastReviewed + `..` + head + `","complete":true,"changed_files":[{"path":"` + changedFile + `","status":{"kind":"modified"}}],"seeds":[{"file_path":"` + changedFile + `","qualified_name":"` + changedFile + `::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]}`
+	breakingJSON := `{"schema":"dc.breaking_check/v1","base_sha":"` + mergeBase + `","head_sha":"` + head + `","generation_id":1,"verdict":"pass","blocking_count":0,"advisory_count":0,"broken_callers_count":0,"transitive_broken_callers_count":0,"updated_callers_count":0,"route_mismatches_count":0,"api_impact_high_risk_count":0,"findings":[],"files":[],"route_contracts":[],"degraded":[],"cache_stats":{"range_cache_hit":false,"file_cache_hits":0,"file_cache_misses":2,"files_evaluated":1,"files_skipped_unchanged":0,"extractor_mode":"treesitter"}}`
+	diagUnwired := `{"schema_version":1,"generation_id":1,"resolution":"Resolved","dead":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved","dead_clusters":[]},"unwired":{"paths":["` + unwiredFile + `"],"total":1},"clones":{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved"},"signed_symbols":0,"unsigned_symbols":0},"graph_intel":{"god_nodes":[],"god_nodes_total":0,"god_nodes_truncated":false,"circular_imports":[],"circular_imports_total":0,"circular_imports_truncated":false,"hotspots":[],"hotspots_total":0,"hotspots_truncated":false,"hotspots_computed":true,"hotspots_churn_truncated":false}}`
+	diagClean := strings.Replace(diagUnwired, `{"paths":["`+unwiredFile+`"],"total":1}`, `{"paths":[],"total":0}`, 1)
+	diffCheckJSON := `{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"cancelled":false,"files_total":1,"files_checked":1,"files_skipped_non_source":0,"findings":[],"degraded":[]}`
+	script := `#!/bin/sh
+if [ "$1" = "--json" ]; then
+  shift
+fi
+case "$1" in
+  manifest)
+    echo "Usage: devmap manifest --graph-output PATH"
+    exit 0
+    ;;
+  build)
+    echo '{"nodes":2,"edges":1}'
+    exit 0
+    ;;
+  status)
+    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
+    exit 0
+    ;;
+  blast)
+    printf '%s\n' '` + blastJSON + `'
+    exit 0
+    ;;
+  preview)
+    cat >/dev/null
+    echo '{"file_path":"` + changedFile + `","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
+    exit 0
+    ;;
+  shape-check)
+    echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
+    exit 0
+    ;;
+  breaking-check)
+    if [ "$2" != "--base=` + mergeBase + `" ] || [ "$3" != "--head=` + head + `" ]; then
+      echo "breaking-check asked for $2 $3, want the merge-base range" >&2
+      exit 1
+    fi
+    printf '%s\n' '` + breakingJSON + `'
+    exit 0
+    ;;
+  diff-check)
+    since="${2#--since=}"
+    h=$(git rev-parse HEAD)
+    printf '` + diffCheckJSON + `\n' "$since" "$h" "$since" "$h"
+    exit 0
+    ;;
+  diagnostics)
+    case " $* " in
+      *" --path ` + unwiredFile + ` "*) printf '%s\n' '` + diagUnwired + `' ;;
+      *) printf '%s\n' '` + diagClean + `' ;;
+    esac
+    exit 0
+    ;;
+  *)
+    echo "unexpected devmap args: $*" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// TestPRGateE2EIncrementalBreakingAndDiagnosticsUseMergeBase pins that an
+// incremental run (diff base = the last reviewed head) still runs
+// breaking-check and structural diagnostics over the whole PR,
+// merge_base..head. An incremental range can hide both: a later push can add
+// a caller of a signature an earlier, already-reviewed push changed, and it
+// can unwire a file an earlier push added without touching that file.
+func TestPRGateE2EIncrementalBreakingAndDiagnosticsUseMergeBase(t *testing.T) {
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	git("checkout", "-b", "feature")
+	writeRepoFile(t, repo, "a.go", "package app\nfunc A() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "push 1: add a.go")
+	reviewed := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "push 2: update b.go")
+	head := git("rev-parse", "HEAD")
+
+	dcverifyB := makeFakeDCVerifyForPRGate(t, `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["b.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":["b.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"b.go","added_lines":1,"substantive_lines":1}]}}`)
+
+	run := func(t *testing.T, devmapBin string) (int, prgate.Report, string) {
+		t.Helper()
+		stdout, restoreOut := swapStdout(t)
+		stderr, restoreErr := swapStderr(t)
+		code := dispatch([]string{
+			"pr-gate",
+			"--repo", repo,
+			"--base", base,
+			"--head", head,
+			"--last-reviewed-sha", reviewed,
+			"--last-merge-base-sha", base,
+			"--mode", "enforce",
+			"--devmap", devmapBin,
+			"--dcverify", dcverifyB,
+			"--format", "json",
+		})
+		restoreErr()
+		restoreOut()
+		var rep prgate.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("decode report: %v\nstderr=%s\nstdout=%s", err, stderr.String(), stdout.String())
+		}
+		if rep.AnalysisMode != prgate.AnalysisModeIncremental || rep.DiffBaseSHA != reviewed || rep.Summary.ChangedFiles != 1 {
+			t.Fatalf("want an incremental run over %s..%s with one changed file, got mode=%s diff_base=%s changed=%d", reviewed, head, rep.AnalysisMode, rep.DiffBaseSHA, rep.Summary.ChangedFiles)
+		}
+		return code, rep, stdout.String()
+	}
+
+	t.Run("breaking-check gets the merge-base range", func(t *testing.T) {
+		// The diagnostics arm reports nothing unwired: no fake file name matches.
+		bin := makeFakeDevmapForMergeBaseScope(t, base, reviewed, head, "b.go", "none.go")
+		code, rep, out := run(t, bin)
+		if code != prgate.ExitPass || rep.Outcome != prgate.OutcomeSuccess {
+			t.Fatalf("exit=%d outcome=%s want pass: breaking-check must be asked for %s..%s\nstdout=%s", code, rep.Outcome, base, head, out)
+		}
+	})
+
+	t.Run("diagnostics see files only an earlier push changed", func(t *testing.T) {
+		// a.go was added by the reviewed push 1 and is outside the
+		// incremental range; it is unwired at head.
+		bin := makeFakeDevmapForMergeBaseScope(t, base, reviewed, head, "b.go", "a.go")
+		code, rep, out := run(t, bin)
+		if code != prgate.ExitFail || rep.Outcome != prgate.OutcomeFailure {
+			t.Fatalf("exit=%d outcome=%s want failure from the unwired a.go\nstdout=%s", code, rep.Outcome, out)
+		}
+		found := false
+		for _, f := range rep.Findings {
+			if f.Path == "a.go" && f.Blocking {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("want a blocking finding on a.go, got %+v", rep.Findings)
+		}
+	})
+}
+
 func TestPRGateE2ETieredBlastPolicyAndFallbackFlags(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fakes require unix")

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -53,8 +54,10 @@ type prGateEvalOptions struct {
 	GraphEnrich          bool
 	BlastDetail          string
 	GraphBudget          int
-	// StrictUnattributed and FullSuiteVerifiedSHA select main's #335 tiered
-	// blast policy (strict outside_every_symbol, trusted full-suite fallback).
+	// StrictUnattributed and FullSuiteVerifiedSHA select the tiered blast
+	// policy: outside_every_symbol is Degraded by default (#334), and
+	// StrictUnattributed keeps it Degraded even under the
+	// --allow-incomplete-blast waiver or the trusted full-suite fallback.
 	StrictUnattributed   bool
 	FullSuiteVerifiedSHA string
 	// LLMReview is the opt-in Stage 2 multi-persona review, run after the
@@ -195,10 +198,18 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast + breaking-check + diff-check +
-	// diagnostics on diffBase..headSHA, plus advisory multi-query structural
-	// diagnostics scoped to changed files, then optional bounded graph
-	// enrichment over a single warm devmap session.
+	// Run DevMap build (if requested) + blast + diff-check on diffBase..headSHA,
+	// breaking-check and structural diagnostics on mergeBase..headSHA, plus
+	// advisory multi-query structural diagnostics scoped to changed files, then
+	// optional bounded graph enrichment over a single warm devmap session.
+	//
+	// breaking-check and diagnostics always cover the whole PR. An incremental
+	// range (the last reviewed head..headSHA) can hide what they look for: a
+	// later push can add a caller of a signature an earlier, already-reviewed
+	// push changed, which the incremental range shows without the signature
+	// change; and a later push can unwire a file, or leave a symbol dead, in a
+	// file only an earlier push touched, which a diagnostics query scoped to
+	// the incremental changed paths never reports.
 	// The per-file preview and API shape-check breaking-change pass runs
 	// whenever blast succeeded, alongside the range diff-check. Both can report
 	// the same breaking_symbol_removed / breaking_signature_changed /
@@ -221,6 +232,18 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		accessSummary    *prgate.AccessProvenanceSummary
 		enrichment       *prgate.GraphEnrichment
 	)
+	// diagScope is the path scope of the diagnostics query and of its
+	// evaluation: the merge-base changed paths. It equals state.Changed unless
+	// the run is incremental, when it is listed separately; nil keeps
+	// Evaluate's default, the range's changed files.
+	var diagScope []string
+	var diagScopeErr error
+	if rangeGitErr == nil {
+		diagScope = state.Changed
+		if diffBaseSHA != mergeBaseSHA {
+			diagScope, diagScopeErr = prGateChangedPaths(ctx, git, mergeBaseSHA, headSHA)
+		}
+	}
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
 		diffCheckErr = rangeGitErr
@@ -250,10 +273,14 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 			if blastErr == nil {
 				blast, blastErr = dm.Blast(gateCtx, diffBaseSHA)
 				diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, diffBaseSHA)
-				breaking, breakingErr = dm.BreakingCheck(gateCtx, diffBaseSHA, headSHA)
-				diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
-					Paths: state.Changed,
-				})
+				breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
+				if diagScopeErr != nil {
+					diagErr = diagScopeErr
+				} else {
+					diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
+						Paths: diagScope,
+					})
+				}
 			}
 			if blastErr == nil {
 				previews = runPRGatePreviews(gateCtx, git, dm, diffBaseSHA, rangeRes.ChangedFiles, blast)
@@ -330,6 +357,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		DiffCheckErr:         diffCheckErr,
 		Diagnostics:          diag,
 		DiagnosticsErr:       diagErr,
+		DiagnosticsScope:     diagScope,
 		Breaking:             breaking,
 		BreakingErr:          breakingErr,
 		RepoMap:              repoMap,
@@ -1032,4 +1060,31 @@ func appendGitHubSummary(path string, content []byte) error {
 	}
 	_, werr := f.Write(content)
 	return errors.Join(werr, f.Close())
+}
+
+// prGateChangedPathsLimit caps the merge-base path listing read for an
+// incremental run's diagnostics scope; the range state reads its own listing
+// under the same 8 MiB bound.
+const prGateChangedPathsLimit = 8 << 20
+
+// prGateChangedPaths lists the paths changed in base..head (no rename
+// detection, as the range state lists them), sorted. It fails closed: an
+// error or a listing cut at the byte cap is returned as an error, never as a
+// shorter scope.
+func prGateChangedPaths(ctx context.Context, git *proc.GitSession, base, head string) ([]string, error) {
+	res, err := git.Run(ctx, prGateChangedPathsLimit, "diff", "--name-only", "-z", "--no-renames", base, head)
+	if err != nil {
+		return nil, fmt.Errorf("list merge-base changed paths: %w", err)
+	}
+	if res.Truncated {
+		return nil, fmt.Errorf("list merge-base changed paths: output exceeded %d bytes", prGateChangedPathsLimit)
+	}
+	paths := []string{}
+	for _, p := range strings.Split(string(res.Stdout), "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
 }

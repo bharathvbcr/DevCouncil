@@ -183,7 +183,11 @@ func Evaluate(in EvalInput) Report {
 	var structEval verify.StructuralEvalResult
 	hasStructuralDiagnostics := in.Diagnostics != nil || in.DiagnosticsErr != nil
 	if hasStructuralDiagnostics {
-		structEval = verify.EvaluateStructuralDiagnostics("", in.Diagnostics, in.DiagnosticsErr, in.Range.ChangedFiles, mode)
+		diagScope := in.Range.ChangedFiles
+		if in.DiagnosticsScope != nil {
+			diagScope = in.DiagnosticsScope
+		}
+		structEval = verify.EvaluateStructuralDiagnostics("", in.Diagnostics, in.DiagnosticsErr, diagScope, mode)
 	}
 
 	allGaps := make([]verify.Gap, 0, len(in.Range.Gaps)+len(structEval.Gaps))
