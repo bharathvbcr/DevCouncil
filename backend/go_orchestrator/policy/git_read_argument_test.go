@@ -251,8 +251,8 @@ func TestGitGlobalOptionsAndEnvCheckedAcrossAllAllowlistedSubcommands(t *testing
 	}
 	for _, command := range refusedAsHookBypass {
 		d := gate.EvaluateCommand(command, broadTask)
-		if d.Action != Deny || d.Rule != RuleCommandBypassFlag {
-			t.Errorf("%q = %s/%s/%s (%s); want deny/%s",
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandBypassFlag {
+			t.Errorf("%q = %s/%s/%s (%s); want deny/hard/%s",
 				command, d.Action, d.Severity, d.Rule, d.Reason, RuleCommandBypassFlag)
 		}
 	}
