@@ -183,8 +183,8 @@ const (
 	// asked: an engine outage recorded as path.secret would say something
 	// false about the path. Hard, because nothing was judged, so there is
 	// nothing a grant could be scoped to.
-	RulePathEngineUnavailable       RuleID = "path.engine_unavailable"
-	RuleCommandEngineUnavailable    RuleID = "command.engine_unavailable"
+	RulePathEngineUnavailable    RuleID = "path.engine_unavailable"
+	RuleCommandEngineUnavailable RuleID = "command.engine_unavailable"
 
 	// Capability rules govern non-shell external capabilities (MCP tools,
 	// MCP resources, Open Plugins) evaluated without shell command-chain
@@ -216,25 +216,25 @@ var severities = map[RuleID]Severity{
 	// the whole system reasons about, and no scope decision authorises that.
 	// (--no-verify, which skips the repository's own hooks, is allowed by owner
 	// decision; see gitSafetyVariant.)
-	RuleCommandEmpty:               Hard,
-	RuleCommandBypassFlag:          Hard,
-	RuleCommandForcePush:           Hard,
-	RuleCommandRemotePush:          Soft,
-	RuleCommandProtectedReset:      Hard,
-	RuleCommandProtectedPush:       WarnSeverity,
-	RuleCommandNoLease:             Soft,
-	RuleCommandNotAllowed:          Soft,
-	RuleCommandSubstitution:        Hard,
-	RuleCommandHeredoc:             Hard,
-	RuleCommandReparse:             Hard,
-	RuleCommandTooLong:             Hard,
-	RuleCommandDirectoryChange:     Hard,
-	RuleSecretRead:                 Hard,
-	RuleCommandSecretRead:          Hard,
-	RuleCommandHarnessOnly:         Hard,
-	RuleCommandRemotePrMutation:    Hard,
-	RuleCommandGitReadArgument:     Hard,
-	RuleCommandOperandUnverifiable: Hard,
+	RuleCommandEmpty:                Hard,
+	RuleCommandBypassFlag:           Hard,
+	RuleCommandForcePush:            Hard,
+	RuleCommandRemotePush:           Soft,
+	RuleCommandProtectedReset:       Hard,
+	RuleCommandProtectedPush:        WarnSeverity,
+	RuleCommandNoLease:              Soft,
+	RuleCommandNotAllowed:           Soft,
+	RuleCommandSubstitution:         Hard,
+	RuleCommandHeredoc:              Hard,
+	RuleCommandReparse:              Hard,
+	RuleCommandTooLong:              Hard,
+	RuleCommandDirectoryChange:      Hard,
+	RuleSecretRead:                  Hard,
+	RuleCommandSecretRead:           Hard,
+	RuleCommandHarnessOnly:          Hard,
+	RuleCommandRemotePrMutation:     Hard,
+	RuleCommandGitReadArgument:      Hard,
+	RuleCommandOperandUnverifiable:  Hard,
 	RulePathEngineUnavailable:       Hard,
 	RuleCommandEngineUnavailable:    Hard,
 	RuleCapabilityMalformed:         Hard,
