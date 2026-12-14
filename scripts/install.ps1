@@ -12,7 +12,8 @@
 #
 # Without Go, devmap alone installs with (pinned to a release tag; the
 # default branch is whatever was merged last)
-#   cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag vX.Y.Z --locked devmap-cli
+#   cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag vX.Y.Z --locked --root "$env:USERPROFILE\.devcouncil\current" devmap-cli
+# Then place $env:USERPROFILE\.devcouncil\current\bin first on PATH.
 param(
     [string]$Prefix = "",
     [string[]]$Components = @(),
@@ -22,7 +23,9 @@ param(
     [switch]$HostOnly,
     [switch]$Yes,
     [switch]$List,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$Rollback,
+    [switch]$CleanLegacy
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,13 +41,16 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     if ($Match) { $Tag = "v" + $Match.Matches[0].Groups[1].Value }
     [Console]::Error.WriteLine("go is required: this script builds the DevCouncil host, and the host is the installer.")
     [Console]::Error.WriteLine('Without Go, install prebuilt devmap (no toolchain): powershell -ExecutionPolicy Bypass -c "irm https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.ps1 | iex"')
-    [Console]::Error.WriteLine("Or build devmap alone with Cargo: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag $Tag --locked devmap-cli")
+    [Console]::Error.WriteLine("Or build devmap alone with Cargo into the managed prefix: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag $Tag --locked --root `"`$env:USERPROFILE\.devcouncil\current`" devmap-cli")
+    [Console]::Error.WriteLine("Then place `$env:USERPROFILE\.devcouncil\current\bin first on PATH.")
     exit 1
 }
 
 $argv = @(if ($Uninstall) { "uninstall" } else { "install" })
 if ($Help) { $argv += "--help" }
 if ($List) { $argv += "--list" }
+if ($Rollback) { $argv += "--rollback" }
+if ($CleanLegacy) { $argv += "--clean-legacy" }
 if ($HostOnly) { $argv += "host" }
 $argv += $Components
 # --all and --yes are uninstall's; install refuses flags it does not know.

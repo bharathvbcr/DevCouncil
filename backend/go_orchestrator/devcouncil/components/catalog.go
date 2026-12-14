@@ -217,16 +217,20 @@ func looksLikeCheckout(root string) bool {
 	return err1 == nil && err2 == nil
 }
 
-// DefaultPrefix is ~/.local, matching the install scripts.
+// DefaultPrefix is ~/.devcouncil, the managed release root whose active
+// binaries live at ~/.devcouncil/current/bin.
 func DefaultPrefix() string {
 	if v := strings.TrimSpace(os.Getenv("PREFIX")); v != "" {
 		return v
 	}
+	if v := strings.TrimSpace(os.Getenv("DEVCOUNCIL_HOME")); v != "" {
+		return v
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(".", ".local")
+		return filepath.Join(".", ".devcouncil")
 	}
-	return filepath.Join(home, ".local")
+	return filepath.Join(home, ".devcouncil")
 }
 
 // PublicGit is the repository to clone for a checkout install. The host has

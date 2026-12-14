@@ -22,6 +22,7 @@ const HelpText = `devcouncil install — install DevCouncil components
 
 Usage:
   devcouncil install [names…] [options]
+  devcouncil install --rollback [--prefix DIR] [--json]
   devcouncil install --list [--json]
   devcouncil uninstall [names…] [--all] [--yes] [--prefix DIR] [--dry-run]
   devcouncil disable NAME [--prefix DIR]
@@ -50,7 +51,12 @@ Options:
   --rev COMMIT        pin a remote install (no checkout) to this commit
                       instead of this host's release tag
   --json              machine-readable list/status
-  --prefix DIR        install root (default: $PREFIX or ~/.local)
+  --prefix DIR        managed install root (default: $PREFIX, $DEVCOUNCIL_HOME,
+                      or ~/.devcouncil; active binaries at <prefix>/current/bin)
+  --rollback          atomically switch <prefix>/current back to the previous
+                      verified release and update the install receipt
+  --clean-legacy      remove conflicting older copies detected in ~/.local/bin,
+                      ~/.cargo/bin, ~/go/bin, and Waylode's app bin directory
   --src DIR           DevCouncil checkout to build from (default: $DEVCOUNCIL_ROOT,
                       then the checkout containing the working directory). The
                       host installs only from a checkout: git clone <repo>, then
@@ -70,12 +76,15 @@ Options:
   -h, --help          this help
 
 From a checkout, Rust components are built with cargo (PROFILE=release by
-default, or debug), each build is health-checked before any is installed, and
-each binary is copied beside its destination and renamed into place. Outside a
-checkout they come from cargo install --git, pinned to this host's release
-tag (v` + version.Version + `) or to --rev; a development build, whose version
-has no release tag, refuses rather than fetch the default branch. The receipt
-records the source and ref of every component; --list prints them.
+default, or debug), every build is staged into a new versioned release under
+~/.devcouncil/releases/<release_id>/bin and health-checked before
+~/.devcouncil/current is switched atomically. A failed or interrupted install
+leaves the previous ~/.devcouncil/current target untouched. Outside a checkout
+they come from cargo install --git, pinned to this host's release tag
+(v` + version.Version + `) or to --rev; a development build, whose version has
+no release tag, refuses rather than fetch the default branch. The receipt
+records the active release, previous release, source, and ref of every
+component; --list prints them.
 
 After a checkout install, the apps that read DevCouncil's schemas (GitPulse,
 Manvi, Jarvis) are asked whether they carry this checkout's numbers, through
@@ -89,7 +98,8 @@ Bootstrap (no host binary yet): bash scripts/install.sh [same arguments], or
 .\scripts\install.ps1 on Windows. Each builds cmd/dcinstall (this command,
 without the Gusset engine the host links) into a temporary directory and runs
 it. Installing the host still needs Gusset checked out beside DevCouncil. Without Go, devmap alone installs with:
-  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v` + version.Version + ` --locked --root ~/.local devmap-cli
+  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v` + version.Version + ` --locked --root ~/.devcouncil/current devmap-cli
+Place ~/.devcouncil/current/bin first on PATH.
 
 There is no uv / Python install path. Components are native Go and Rust
 binaries.
@@ -168,6 +178,12 @@ type Options struct {
 	RefreshHome string
 	// RefreshFunc overrides the post-install refresh phase for tests.
 	RefreshFunc func(prefix string, opts Options) RefreshReport
+	// CleanLegacy removes conflicting legacy copies found in ~/.local/bin,
+	// ~/.cargo/bin, ~/go/bin, and Waylode's app bin directory.
+	CleanLegacy bool
+	// LegacyHome overrides the home directory scanned for legacy copies
+	// (default: os.UserHomeDir()). Tests set it to isolate from the host.
+	LegacyHome string
 }
 
 func (o Options) runner() Runner {
@@ -251,15 +267,22 @@ func ListJSON(prefix string) ([]byte, error) {
 		rows = append(rows, row{Component: c, PresetOf: presets})
 	}
 	out := map[string]any{
-		"components": rows,
-		"presets":    Presets,
-		"prefix":     prefix,
+		"components":     rows,
+		"presets":        Presets,
+		"prefix":         prefix,
+		"active_bin_dir": ActiveBinDir(prefix),
 	}
 	st, err := LoadState(prefix)
 	if err != nil {
 		out["receipt_error"] = err.Error()
 	} else {
 		out["installed"] = st.Installed
+		if st.ActiveRelease != "" {
+			out["active_release"] = st.ActiveRelease
+		}
+		if st.PreviousRelease != "" {
+			out["previous_release"] = st.PreviousRelease
+		}
 	}
 	return json.MarshalIndent(out, "", "  ")
 }
@@ -274,7 +297,11 @@ func ReceiptLines(prefix string) []string {
 	if len(st.Installed) == 0 {
 		return []string{fmt.Sprintf("Installed under %s: nothing recorded", prefix)}
 	}
-	lines := []string{fmt.Sprintf("Installed under %s:", prefix)}
+	header := fmt.Sprintf("Installed under %s:", prefix)
+	if st.ActiveRelease != "" {
+		header = fmt.Sprintf("Installed under %s (active release %s -> %s):", prefix, st.ActiveRelease, ActiveBinDir(prefix))
+	}
+	lines := []string{header}
 	for _, c := range Catalog {
 		rec, ok := st.Installed[c.ID]
 		if !ok {
@@ -300,29 +327,33 @@ func ReceiptLines(prefix string) []string {
 func PlannedCommands(cs []Component, o Options) []string {
 	src := o.source()
 	prefix := o.prefix()
+	stageBin := filepath.Join(ReleasesDir(prefix), "<release_id>", "bin")
 	var cmds []string
 	if IncludesHost(cs) {
 		if src != "" {
-			out := filepath.Join(prefix, "bin", hostBinaryName())
+			out := filepath.Join(stageBin, hostBinaryName())
 			if runtime.GOOS != "windows" {
 				cmds = append(cmds, fmt.Sprintf("bash %s  # build the Gusset engine; its CGO_* lines go to the next command",
 					shellQuote(filepath.Join(src, "rust", "gusset-engine", "cgo-env.sh"))))
 			}
 			if runtime.GOOS == "windows" {
-				cmds = append(cmds, fmt.Sprintf("go -C %s build -o <stage>\\%s ./cmd/devcouncil, then copy it beside %s and rename it into place (a running copy moves aside)",
-					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), hostBinaryName(), shellQuote(out)))
+				cmds = append(cmds, fmt.Sprintf("go -C %s build -o %s ./cmd/devcouncil",
+					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), shellQuote(out)))
 			} else {
-				cmds = append(cmds, fmt.Sprintf("go -C %s build -o <stage>/%s ./cmd/devcouncil, ad-hoc sign on macOS, then copy it beside %s and rename it into place",
-					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), hostBinaryName(), shellQuote(out)))
+				cmds = append(cmds, fmt.Sprintf("go -C %s build -o %s ./cmd/devcouncil, ad-hoc sign on macOS",
+					shellQuote(filepath.Join(src, "backend", "go_orchestrator")), shellQuote(out)))
 			}
-			cmds = append(cmds, fmt.Sprintf("ln -sf %s %s", hostBinaryName(), shellQuote(filepath.Join(prefix, "bin", "devc"))))
-			cmds = append(cmds, fmt.Sprintf("ln -sf %s %s", hostBinaryName(), shellQuote(filepath.Join(prefix, "bin", "dev"))))
+			cmds = append(cmds, fmt.Sprintf("ln -sf %s %s", hostBinaryName(), shellQuote(filepath.Join(stageBin, "devc"))))
+			cmds = append(cmds, fmt.Sprintf("ln -sf %s %s", hostBinaryName(), shellQuote(filepath.Join(stageBin, "dev"))))
 		} else {
 			cmds = append(cmds, o.hostSourceError().Error())
 		}
 	}
 	rust := RustIDs(cs)
 	if len(rust) == 0 {
+		if IncludesHost(cs) && src != "" {
+			cmds = append(cmds, fmt.Sprintf("atomically switch %s -> releases/<release_id>", shellQuote(CurrentLink(prefix))))
+		}
 		return cmds
 	}
 	if src != "" {
@@ -341,10 +372,11 @@ func PlannedCommands(cs []Component, o Options) []string {
 		}
 		for _, c := range cs {
 			built := filepath.Join(builtDir, rustBinaryName(c.Binary))
-			dest := filepath.Join(prefix, "bin", rustBinaryName(c.Binary))
-			cmds = append(cmds, fmt.Sprintf("health-check %s, then copy it beside %s and rename it into place",
+			dest := filepath.Join(stageBin, rustBinaryName(c.Binary))
+			cmds = append(cmds, fmt.Sprintf("health-check %s, then stage to %s",
 				shellQuote(built), shellQuote(dest)))
 		}
+		cmds = append(cmds, fmt.Sprintf("atomically switch %s -> releases/<release_id>", shellQuote(CurrentLink(prefix))))
 		return cmds
 	}
 	ref, err := o.remoteRef()
@@ -352,15 +384,16 @@ func PlannedCommands(cs []Component, o Options) []string {
 		return append(cmds, err.Error())
 	}
 	for _, id := range rust {
-		name, args, err := cargoInstallArgs(id, "<stage>", ref)
+		name, args, err := cargoInstallArgs(id, filepath.Join(ReleasesDir(prefix), "<release_id>"), ref)
 		if err != nil {
 			cmds = append(cmds, err.Error())
 			continue
 		}
-		dest := filepath.Join(prefix, "bin", rustBinaryName(id))
-		cmds = append(cmds, fmt.Sprintf("%s %s, health-check staged binary, then atomically install to %s and refresh aliases",
+		dest := filepath.Join(stageBin, rustBinaryName(id))
+		cmds = append(cmds, fmt.Sprintf("%s %s, health-check staged binary %s and refresh aliases",
 			name, joinQuoted(args), shellQuote(dest)))
 	}
+	cmds = append(cmds, fmt.Sprintf("atomically switch %s -> releases/<release_id>", shellQuote(CurrentLink(prefix))))
 	return cmds
 }
 
@@ -464,7 +497,9 @@ func rustBinaryName(id string) string {
 	return id
 }
 
-// Install builds and copies the selected components.
+// Install stages all selected components into a new versioned release directory
+// (<prefix>/releases/<release_id>/bin), health-checks every built binary, and
+// atomically switches <prefix>/current only after all checks pass.
 func Install(cs []Component, o Options) error {
 	if o.DryRun {
 		for _, c := range PlannedCommands(cs, o) {
@@ -473,8 +508,7 @@ func Install(cs []Component, o Options) error {
 		return nil
 	}
 	prefix := o.prefix()
-	bindir := filepath.Join(prefix, "bin")
-	if err := os.MkdirAll(bindir, 0o755); err != nil {
+	if err := os.MkdirAll(prefix, 0o755); err != nil {
 		return err
 	}
 	src := o.source()
@@ -493,49 +527,170 @@ func Install(cs []Component, o Options) error {
 		}
 		rustFrom = Origin{Source: PublicGit, Ref: ref.String()}
 	}
+	if IncludesHost(cs) && src == "" {
+		return o.hostSourceError()
+	}
 
-	var firstErr error
+	prevRelease := st.ActiveRelease
+	if prevRelease == "" {
+		prevRelease = CurrentReleaseID(prefix)
+	}
+	releaseID := NewReleaseID()
+	stageBinDir, err := StageRelease(prefix, releaseID)
+	if err != nil {
+		return err
+	}
+	activated := false
+	defer func() {
+		if !activated {
+			_ = os.RemoveAll(ReleaseDir(prefix, releaseID))
+		}
+	}()
+
 	var names []string
 	if IncludesHost(cs) {
-		if err := installHost(src, prefix, o); err != nil {
+		if err := stageHost(src, stageBinDir, o); err != nil {
 			return err
 		}
-		st.Record("host", filepath.Join(bindir, hostBinaryName()), Origin{Source: src})
 		names = append(names, hostBinaryName())
 	}
 
+	var stagedRust []string
 	if len(rust) > 0 {
-		installed, err := installRust(src, prefix, rust, ref, o)
-		// A checkout install that stopped part-way still put these on disk;
-		// the receipt must say so or uninstall cannot find them.
-		for _, id := range installed {
-			st.Record(id, filepath.Join(bindir, rustBinaryName(id)), rustFrom)
-			st.SetDisabled(id, false)
+		stagedRust, err = stageRust(src, prefix, stageBinDir, rust, ref, o)
+		if err != nil {
+			return err
+		}
+		for _, id := range stagedRust {
 			names = append(names, rustBinaryName(id))
 		}
-		if err != nil {
-			firstErr = err
-		}
 	}
-	if err := SaveState(st); err != nil {
-		if firstErr != nil {
-			return fmt.Errorf("%v; also save receipt: %w", firstErr, err)
-		}
+
+	if err := ActivateRelease(prefix, releaseID); err != nil {
 		return err
 	}
-	for _, note := range resolutionNotes(bindir, names, o.lookPath()) {
+	activated = true
+
+	activeBinDir := ActiveBinDir(prefix)
+	if prevRelease != "" && prevRelease != releaseID {
+		st.PreviousRelease = prevRelease
+	}
+	st.ActiveRelease = releaseID
+	st.ReleaseHistory = recordReleaseHistory(st.ReleaseHistory, releaseID)
+
+	if IncludesHost(cs) {
+		st.Record("host", filepath.Join(activeBinDir, hostBinaryName()), Origin{Source: src})
+	}
+	for _, id := range stagedRust {
+		st.Record(id, filepath.Join(activeBinDir, rustBinaryName(id)), rustFrom)
+		st.SetDisabled(id, false)
+	}
+	if err := SaveState(st); err != nil {
+		return err
+	}
+
+	if pruned, err := PruneReleases(prefix, defaultRetainedReleases, st.ActiveRelease, st.PreviousRelease); err != nil {
+		console.Errorf("note: could not prune old releases: %v\n", err)
+	} else if len(pruned) > 0 {
+		console.Errorf("pruned %d older release(s) under %s\n", len(pruned), ReleasesDir(prefix))
+	}
+
+	console.Errorf("activated release %s -> %s\n", releaseID, activeBinDir)
+	for _, note := range resolutionNotes(activeBinDir, names, o.lookPath()) {
 		console.Errorln(note)
 	}
-	if firstErr == nil && IncludesHost(cs) {
+	legacy := DetectLegacyBinaries(activeBinDir, names, o.LegacyHome)
+	if len(legacy) > 0 {
+		if o.CleanLegacy {
+			removed, cerr := CleanLegacyBinaries(legacy, false)
+			for _, p := range removed {
+				console.Errorf("removed legacy binary %s\n", p)
+			}
+			if cerr != nil {
+				console.Errorf("warning: %v\n", cerr)
+			}
+		} else {
+			console.Errorf("note: detected %d legacy binary copy/copies outside %s:\n", len(legacy), activeBinDir)
+			for _, c := range legacy {
+				console.Errorf("  - %s\n", c.Path)
+			}
+			console.Errorf("  Put %s first on PATH, or re-run with --clean-legacy to remove legacy copies.\n", activeBinDir)
+		}
+	}
+	if IncludesHost(cs) {
 		printLocalModelHint()
 	}
-	return firstErr
+	return nil
 }
 
-func installHost(src, prefix string, o Options) error {
+// RollbackResult describes an atomic rollback to a prior verified release.
+type RollbackResult struct {
+	PreviousRelease string `json:"previous_release"`
+	ActiveRelease   string `json:"active_release"`
+	ActiveBinDir    string `json:"active_bin_dir"`
+}
+
+// Rollback atomically switches <prefix>/current back to the previous verified
+// release and updates the install receipt.
+func Rollback(o Options) (RollbackResult, error) {
+	prefix := o.prefix()
+	st, err := LoadState(prefix)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+	active := st.ActiveRelease
+	if active == "" {
+		active = CurrentReleaseID(prefix)
+	}
+
+	candidates := []string{}
+	if st.PreviousRelease != "" {
+		candidates = append(candidates, st.PreviousRelease)
+	}
+	candidates = append(candidates, st.ReleaseHistory...)
+	if diskReleases, err := ListReleases(prefix); err == nil {
+		candidates = append(candidates, diskReleases...)
+	}
+
+	var target string
+	for _, cand := range unique(candidates) {
+		if cand == "" || cand == active {
+			continue
+		}
+		if info, err := os.Stat(ReleaseBinDir(prefix, cand)); err == nil && info.IsDir() {
+			target = cand
+			break
+		}
+	}
+	if target == "" {
+		return RollbackResult{}, fmt.Errorf("no previous verified release available to roll back to under %s", ReleasesDir(prefix))
+	}
+	if o.DryRun {
+		return RollbackResult{
+			PreviousRelease: active,
+			ActiveRelease:   target,
+			ActiveBinDir:    ActiveBinDir(prefix),
+		}, nil
+	}
+	if err := ActivateRelease(prefix, target); err != nil {
+		return RollbackResult{}, err
+	}
+	st.PreviousRelease = active
+	st.ActiveRelease = target
+	st.ReleaseHistory = recordReleaseHistory(st.ReleaseHistory, target)
+	if err := SaveState(st); err != nil {
+		return RollbackResult{}, err
+	}
+	return RollbackResult{
+		PreviousRelease: active,
+		ActiveRelease:   target,
+		ActiveBinDir:    ActiveBinDir(prefix),
+	}, nil
+}
+
+func stageHost(src, stageBinDir string, o Options) error {
 	run := o.runner()
-	bindir := filepath.Join(prefix, "bin")
-	out := filepath.Join(bindir, hostBinaryName())
+	out := filepath.Join(stageBinDir, hostBinaryName())
 	if src != "" {
 		mod := filepath.Join(src, "backend", "go_orchestrator")
 		// On Unix the host links the Gusset engine. A plain go build fails at
@@ -566,7 +721,7 @@ func installHost(src, prefix string, o Options) error {
 	} else {
 		return o.hostSourceError()
 	}
-	return installDevLink(bindir)
+	return installDevLink(stageBinDir)
 }
 
 func installDevLink(bindir string) error {
@@ -637,12 +792,12 @@ func classifyComponentLink(dest, targetBin string) (devLinkKind, error) {
 	return devLinkForeign, fmt.Errorf("refusing to replace %s (not a symlink to our binary)", dest)
 }
 
-// installRust builds from the checkout when there is one, and otherwise
-// installs from the public repository at ref with cargo. It returns the IDs it
-// put on disk, which a failure part-way through can leave non-empty.
-func installRust(src, prefix string, ids []string, ref gitRef, o Options) ([]string, error) {
+// stageRust builds from the checkout when there is one, and otherwise
+// installs from the public repository at ref with cargo, staging verified
+// binaries into stageBinDir before the active release pointer is switched.
+func stageRust(src, prefix, stageBinDir string, ids []string, ref gitRef, o Options) ([]string, error) {
 	if src != "" {
-		return installRustFromCheckout(src, prefix, ids, o)
+		return stageRustFromCheckout(src, stageBinDir, ids, o)
 	}
 	cs, err := rustComponents(ids)
 	if err != nil {
@@ -676,27 +831,27 @@ func installRust(src, prefix string, ids []string, ref gitRef, o Options) ([]str
 		console.Errorf("  %s: healthy\n", c.ID)
 	}
 
-	bindir := filepath.Join(prefix, "bin")
-	installed := make([]string, 0, len(cs))
+	stagedIDs := make([]string, 0, len(cs))
 	for _, c := range cs {
 		staged := filepath.Join(stageRoot, "bin", rustBinaryName(c.Binary))
-		dest := filepath.Join(bindir, rustBinaryName(c.Binary))
+		dest := filepath.Join(stageBinDir, rustBinaryName(c.Binary))
 		if err := installAtomic(staged, dest); err != nil {
-			return installed, fmt.Errorf("install %s: %w", c.ID, err)
+			return stagedIDs, fmt.Errorf("install %s: %w", c.ID, err)
 		}
 		for _, alias := range c.Aliases {
-			if err := installComponentLink(bindir, c.Binary, alias); err != nil {
-				return installed, fmt.Errorf("install %s alias %s: %w", c.ID, alias, err)
+			if err := installComponentLink(stageBinDir, c.Binary, alias); err != nil {
+				return stagedIDs, fmt.Errorf("install %s alias %s: %w", c.ID, alias, err)
 			}
 		}
-		console.Errorf("installed %s -> %s\n", c.ID, dest)
-		installed = append(installed, c.ID)
+		console.Errorf("staged %s -> %s\n", c.ID, dest)
+		stagedIDs = append(stagedIDs, c.ID)
 	}
-	return installed, nil
+	return stagedIDs, nil
 }
 
-// Uninstall removes binaries we have a receipt for, or that live in $PREFIX/bin
-// under a catalog name. It never cargo-uninstalls a foreign toolchain copy.
+// Uninstall removes binaries we have a receipt for, or that live in
+// $PREFIX/current/bin or legacy $PREFIX/bin under a catalog name. It never
+// cargo-uninstalls a foreign toolchain copy.
 //
 // A component that cannot be removed does not stop the others. Each one
 // removed is forgotten and the receipt saved before the next, so the receipt
@@ -708,7 +863,7 @@ func Uninstall(cs []Component, o Options) error {
 	if err != nil {
 		return err
 	}
-	bindir := filepath.Join(prefix, "bin")
+	bindirs := []string{ActiveBinDir(prefix), filepath.Join(prefix, "bin")}
 	var errs []error
 	for _, c := range cs {
 		rec, have := st.Installed[c.ID]
@@ -716,17 +871,19 @@ func Uninstall(cs []Component, o Options) error {
 		if have {
 			candidates = append(candidates, rec.Binary)
 		}
-		candidates = append(candidates, filepath.Join(bindir, rustBinaryName(c.Binary)))
-		if c.ID == "host" {
-			candidates = append(candidates, filepath.Join(bindir, hostBinaryName()))
-			if runtime.GOOS == "windows" {
+		for _, bindir := range bindirs {
+			candidates = append(candidates, filepath.Join(bindir, rustBinaryName(c.Binary)))
+			if c.ID == "host" {
+				candidates = append(candidates, filepath.Join(bindir, hostBinaryName()))
+				if runtime.GOOS == "windows" {
+					for _, alias := range c.Aliases {
+						candidates = append(candidates, filepath.Join(bindir, alias+".exe"))
+					}
+				}
+			} else if runtime.GOOS == "windows" {
 				for _, alias := range c.Aliases {
 					candidates = append(candidates, filepath.Join(bindir, alias+".exe"))
 				}
-			}
-		} else if runtime.GOOS == "windows" {
-			for _, alias := range c.Aliases {
-				candidates = append(candidates, filepath.Join(bindir, alias+".exe"))
 			}
 		}
 		removed, failed := false, false
@@ -742,15 +899,17 @@ func Uninstall(cs []Component, o Options) error {
 			}
 		}
 		if runtime.GOOS != "windows" {
-			for _, alias := range c.Aliases {
-				linkPath := filepath.Join(bindir, alias)
-				kind, err := classifyComponentLink(linkPath, c.Binary)
-				if err != nil {
-					console.Errorf("note: left %s in place: %v\n", linkPath, err)
-				} else if kind == devLinkOurs {
-					if _, err := removeOwned(prefix, linkPath, o.DryRun); err != nil {
-						errs = append(errs, fmt.Errorf("%s: %w", c.ID, err))
-						failed = true
+			for _, bindir := range bindirs {
+				for _, alias := range c.Aliases {
+					linkPath := filepath.Join(bindir, alias)
+					kind, err := classifyComponentLink(linkPath, c.Binary)
+					if err != nil {
+						console.Errorf("note: left %s in place: %v\n", linkPath, err)
+					} else if kind == devLinkOurs {
+						if _, err := removeOwned(prefix, linkPath, o.DryRun); err != nil {
+							errs = append(errs, fmt.Errorf("%s: %w", c.ID, err))
+							failed = true
+						}
 					}
 				}
 			}

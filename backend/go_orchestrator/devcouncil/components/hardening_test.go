@@ -214,7 +214,7 @@ func TestInstallRustUsesStructuredArgsNotFields(t *testing.T) {
 	}
 }
 
-func TestInstallSavesHostReceiptIfRustFails(t *testing.T) {
+func TestInstallLeavesReceiptAndCurrentUntouchedIfRustFails(t *testing.T) {
 	src := t.TempDir()
 	if err := osMkdirCheckout(src); err != nil {
 		t.Fatal(err)
@@ -232,8 +232,11 @@ func TestInstallSavesHostReceiptIfRustFails(t *testing.T) {
 		t.Fatal("expected rust failure")
 	}
 	st, _ := LoadState(prefix)
-	if _, ok := st.Installed["host"]; !ok {
-		t.Fatalf("host succeeded but receipt was dropped: %+v", st.Installed)
+	if len(st.Installed) != 0 || st.ActiveRelease != "" {
+		t.Fatalf("atomic install must not activate or record partial release on failure: %+v", st)
+	}
+	if got := CurrentReleaseID(prefix); got != "" {
+		t.Fatalf("current link should not exist after failed initial install, got %q", got)
 	}
 }
 

@@ -103,7 +103,7 @@ func TestInstallDevmapFromCheckoutBuildsChecksAndInstalls(t *testing.T) {
 	if r.dirs[0] != filepath.Join(src, "rust") {
 		t.Fatalf("cargo ran in %s", r.dirs[0])
 	}
-	got, err := os.ReadFile(filepath.Join(prefix, "bin", rustBinaryName("devmap")))
+	got, err := os.ReadFile(filepath.Join(ActiveBinDir(prefix), rustBinaryName("devmap")))
 	if err != nil || string(got) != "built devmap" {
 		t.Fatalf("installed binary = %q, %v", got, err)
 	}
@@ -342,6 +342,9 @@ func TestRemoteInstallPinsTheHostsReleaseTag(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range PlannedCommands(cs, Options{Prefix: "/opt"}) {
+		if strings.HasPrefix(c, "atomically switch ") {
+			continue
+		}
 		if !strings.Contains(c, want) {
 			t.Errorf("planned remote install is unpinned: %s", c)
 		}

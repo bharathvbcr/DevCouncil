@@ -21,10 +21,13 @@ const stateVersion = 1
 
 // State is the install receipt under $PREFIX/share/devcouncil/components.json.
 type State struct {
-	Version   int                   `json:"version"`
-	Prefix    string                `json:"prefix"`
-	Installed map[string]InstallRec `json:"installed"`
-	Disabled  []string              `json:"disabled"`
+	Version         int                   `json:"version"`
+	Prefix          string                `json:"prefix"`
+	ActiveRelease   string                `json:"active_release,omitempty"`
+	PreviousRelease string                `json:"previous_release,omitempty"`
+	ReleaseHistory  []string              `json:"release_history,omitempty"`
+	Installed       map[string]InstallRec `json:"installed"`
+	Disabled        []string              `json:"disabled"`
 }
 
 // InstallRec records one binary we put on disk.
@@ -79,6 +82,9 @@ func LoadState(prefix string) (State, error) {
 		if parsed.Installed != nil {
 			st.Installed = parsed.Installed
 		}
+		st.ActiveRelease = parsed.ActiveRelease
+		st.PreviousRelease = parsed.PreviousRelease
+		st.ReleaseHistory = parsed.ReleaseHistory
 		st.Disabled = parsed.Disabled
 	case !errors.Is(err, fs.ErrNotExist):
 		return st, fmt.Errorf("components receipt %s is unreadable: %w", statePath(prefix), err)

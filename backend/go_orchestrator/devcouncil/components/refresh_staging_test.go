@@ -16,14 +16,19 @@ func TestHostBuildStagesOutsidePrefixAndPreservesExistingOnFailure(t *testing.T)
 		t.Fatal(err)
 	}
 	prefix := t.TempDir()
-	bindir := filepath.Join(prefix, "bin")
-	if err := os.MkdirAll(bindir, 0o755); err != nil {
+	initID := "v0.0.1-initial"
+	initBin := ReleaseBinDir(prefix, initID)
+	if err := os.MkdirAll(initBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(initBin, hostBinaryName()), []byte("previous good host"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ActivateRelease(prefix, initID); err != nil {
+		t.Fatal(err)
+	}
+	bindir := ActiveBinDir(prefix)
 	existing := filepath.Join(bindir, hostBinaryName())
-	if err := os.WriteFile(existing, []byte("previous good host"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 
 	engine := func(string) ([]string, error) { return []string{"CGO_LDFLAGS=-L/engine"}, nil }
 	cs, err := Resolve([]string{"host"})
@@ -73,14 +78,19 @@ func TestHostBuildStagesOutsidePrefixAndPreservesExistingOnFailure(t *testing.T)
 func TestRemoteCargoInstallStagesHealthChecksAndCreatesAliases(t *testing.T) {
 	noCheckoutEnv(t)
 	prefix := t.TempDir()
-	bindir := filepath.Join(prefix, "bin")
-	if err := os.MkdirAll(bindir, 0o755); err != nil {
+	initID := "v0.0.1-initial"
+	initBin := ReleaseBinDir(prefix, initID)
+	if err := os.MkdirAll(initBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(initBin, rustBinaryName("devmap")), []byte("previous good devmap"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ActivateRelease(prefix, initID); err != nil {
+		t.Fatal(err)
+	}
+	bindir := ActiveBinDir(prefix)
 	live := filepath.Join(bindir, rustBinaryName("devmap"))
-	if err := os.WriteFile(live, []byte("previous good devmap"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 
 	cs, err := Resolve([]string{"devmap"})
 	if err != nil {

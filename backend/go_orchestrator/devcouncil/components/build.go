@@ -89,15 +89,17 @@ func rustComponents(ids []string) ([]Component, error) {
 	return cs, nil
 }
 
-// installRustFromCheckout builds each component from the checkout's rust/
-// workspace, health-checks every build, and only then installs any of them.
+// stageRustFromCheckout builds each component from the checkout's rust/
+// workspace, health-checks every build, and stages the verified binaries and
+// their aliases into stageBinDir (a new release's bin/ directory).
 //
 // An install that replaces a working component with one that cannot answer
 // is worse than no install: the harness would degrade every gate that
 // component backs, and the operator would have no reason to suspect the
-// binary they just installed. So the check runs first, against the build
-// output, and a failure stops the run with the old binaries still in place.
-func installRustFromCheckout(src, prefix string, ids []string, o Options) ([]string, error) {
+// binary they just installed. So the check runs first, against a private copy
+// of the build output, and a failure stops the run before <prefix>/current
+// is switched.
+func stageRustFromCheckout(src, stageBinDir string, ids []string, o Options) ([]string, error) {
 	profile, err := o.profile()
 	if err != nil {
 		return nil, err
@@ -115,9 +117,9 @@ func installRustFromCheckout(src, prefix string, ids []string, o Options) ([]str
 		}
 	}
 	builtDir := filepath.Join(proc.CargoTargetDir(workspace), profile)
-	// Check a private copy and install that copy. The target directory is
-	// shared: a second cargo build landing between a check of target/ and a
-	// copy out of it would install bytes nobody checked.
+	// Check a private copy and install that copy into the staged release dir.
+	// The target directory is shared: a second cargo build landing between a
+	// check of target/ and a copy out of it would install bytes nobody checked.
 	stage, err := os.MkdirTemp("", "devcouncil-stage-")
 	if err != nil {
 		return nil, err
@@ -137,22 +139,21 @@ func installRustFromCheckout(src, prefix string, ids []string, o Options) ([]str
 		}
 		console.Errorf("  %s: healthy\n", c.ID)
 	}
-	bindir := filepath.Join(prefix, "bin")
-	installed := make([]string, 0, len(cs))
+	stagedIDs := make([]string, 0, len(cs))
 	for _, c := range cs {
-		dest := filepath.Join(bindir, rustBinaryName(c.Binary))
+		dest := filepath.Join(stageBinDir, rustBinaryName(c.Binary))
 		if err := installAtomic(filepath.Join(stage, rustBinaryName(c.Binary)), dest); err != nil {
-			return installed, fmt.Errorf("install %s: %w", c.ID, err)
+			return stagedIDs, fmt.Errorf("install %s: %w", c.ID, err)
 		}
 		for _, alias := range c.Aliases {
-			if err := installComponentLink(bindir, c.Binary, alias); err != nil {
-				return installed, fmt.Errorf("install %s alias %s: %w", c.ID, alias, err)
+			if err := installComponentLink(stageBinDir, c.Binary, alias); err != nil {
+				return stagedIDs, fmt.Errorf("install %s alias %s: %w", c.ID, alias, err)
 			}
 		}
-		console.Errorf("installed %s -> %s\n", c.ID, dest)
-		installed = append(installed, c.ID)
+		console.Errorf("staged %s -> %s\n", c.ID, dest)
+		stagedIDs = append(stagedIDs, c.ID)
 	}
-	return installed, nil
+	return stagedIDs, nil
 }
 
 // healthCheck asks a built binary the questions a harness will ask it.
@@ -353,9 +354,9 @@ func resolutionNotes(bindir string, names []string, lookPath func(string) (strin
 		found, err := lookPath(name)
 		switch {
 		case err != nil:
-			notes = append(notes, fmt.Sprintf("note: %s is not on PATH — add %s to PATH", name, bindir))
+			notes = append(notes, fmt.Sprintf("note: %s is not on PATH — put %s first on PATH (export PATH=\"%s:$PATH\")", name, bindir, bindir))
 		case !samePath(found, want):
-			notes = append(notes, fmt.Sprintf("warning: %s resolves to %s, not %s — an earlier PATH entry shadows this install", name, found, want))
+			notes = append(notes, fmt.Sprintf("warning: %s resolves to %s, not %s — an earlier PATH entry shadows this install (put %s first on PATH or re-run with --clean-legacy)", name, found, want, bindir))
 		}
 	}
 	return notes

@@ -57,6 +57,50 @@ func runInstall(args []string, base Options) int {
 		}
 		return 0
 	}
+	if a.rollback {
+		opts := base
+		opts.Prefix, opts.DryRun = a.prefix, dry
+		res, err := Rollback(opts)
+		if jsonOut {
+			receipt := struct {
+				OK              bool   `json:"ok"`
+				Rollback        bool   `json:"rollback"`
+				DryRun          bool   `json:"dry_run"`
+				PreviousRelease string `json:"previous_release,omitempty"`
+				ActiveRelease   string `json:"active_release,omitempty"`
+				ActiveBinDir    string `json:"active_bin_dir,omitempty"`
+				Error           string `json:"error,omitempty"`
+			}{
+				OK:              err == nil,
+				Rollback:        true,
+				DryRun:          dry,
+				PreviousRelease: res.PreviousRelease,
+				ActiveRelease:   res.ActiveRelease,
+				ActiveBinDir:    res.ActiveBinDir,
+			}
+			if err != nil {
+				receipt.Error = err.Error()
+			}
+			if jerr := console.JSON(receipt); jerr != nil {
+				console.Errorln(jerr)
+				return 1
+			}
+			if err != nil {
+				return 1
+			}
+			return 0
+		}
+		if err != nil {
+			console.Errorf("install --rollback: %v\n", err)
+			return 1
+		}
+		if dry {
+			console.Printf("would roll back %s from %s to %s\n", CurrentLink(opts.prefix()), res.PreviousRelease, res.ActiveRelease)
+		} else {
+			console.Printf("rolled back %s from %s to %s (active bin: %s)\n", CurrentLink(opts.prefix()), res.PreviousRelease, res.ActiveRelease, res.ActiveBinDir)
+		}
+		return 0
+	}
 	cs, err := Resolve(names)
 	if err != nil {
 		console.Errorln(err)
@@ -64,6 +108,9 @@ func runInstall(args []string, base Options) int {
 	}
 	opts := base
 	opts.Prefix, opts.DryRun, opts.Rev = a.prefix, dry, a.rev
+	if a.cleanLegacy {
+		opts.CleanLegacy = true
+	}
 	if a.noRefresh {
 		opts.NoRefresh = true
 	}
@@ -191,6 +238,10 @@ type installArgs struct {
 	strictConsumers bool
 	// noRefresh skips the post-install refresh of managed host assets.
 	noRefresh bool
+	// rollback switches <prefix>/current back to the previous verified release.
+	rollback bool
+	// cleanLegacy removes conflicting legacy copies outside <prefix>/current/bin.
+	cleanLegacy bool
 }
 
 func parseInstallArgs(args []string) (installArgs, error) {
@@ -214,6 +265,10 @@ func parseInstallArgs(args []string) (installArgs, error) {
 			a.strictConsumers = true
 		case "--no-refresh":
 			a.noRefresh = true
+		case "--rollback":
+			a.rollback = true
+		case "--clean-legacy":
+			a.cleanLegacy = true
 		case "--":
 			a.names = append(a.names, args[i+1:]...)
 			return a, nil

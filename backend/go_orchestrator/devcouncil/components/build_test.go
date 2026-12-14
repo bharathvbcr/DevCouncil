@@ -197,7 +197,7 @@ func TestCargoTargetDirIsWhereTheBuildIsReadFrom(t *testing.T) {
 	if err := Install(cs, Options{Prefix: prefix, SourceRoot: src, Runner: &cargoRunner{t: t, src: src}, Prober: healthyProber{}, LookPath: noPath}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(prefix, "bin", rustBinaryName("devmap"))); string(got) != "built devmap" {
+	if got, _ := os.ReadFile(filepath.Join(ActiveBinDir(prefix), rustBinaryName("devmap"))); string(got) != "built devmap" {
 		t.Fatalf("installed %q", got)
 	}
 }
@@ -320,29 +320,39 @@ func TestLocalModelHintSizesTheModelToMemory(t *testing.T) {
 	}
 }
 
-func TestAPartialInstallRecordsWhatItPutOnDisk(t *testing.T) {
-	// dcstore copies; dcverify's destination is a directory, so its rename
-	// fails. The receipt must name dcstore, or uninstall cannot find it.
+func TestAPartialInstallLeavesCurrentUntouchedOnFailure(t *testing.T) {
+	// With versioned release staging, a mid-install failure leaves the prior
+	// active release and receipt untouched instead of activating a half-upgraded set.
 	src := checkout(t)
 	prefix := t.TempDir()
-	blocker := filepath.Join(prefix, "bin", rustBinaryName("dcverify"))
-	if err := os.MkdirAll(blocker, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(blocker, "keep"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	cs, _ := Resolve([]string{"dcstore", "dcverify"})
-	err := Install(cs, Options{Prefix: prefix, SourceRoot: src, Runner: &cargoRunner{t: t, src: src}, Prober: healthyProber{}, LookPath: noPath})
-	if err == nil || !strings.Contains(err.Error(), "install dcverify") {
-		t.Fatalf("err = %v", err)
+	if err := Install(cs, Options{Prefix: prefix, SourceRoot: src, Runner: &cargoRunner{t: t, src: src}, Prober: healthyProber{}, LookPath: noPath}); err != nil {
+		t.Fatal(err)
 	}
-	st, _ := LoadState(prefix)
-	if _, ok := st.Installed["dcstore"]; !ok || len(st.Installed) != 1 {
-		t.Fatalf("receipt = %+v, want exactly dcstore", st.Installed)
+	beforeState, err := LoadState(prefix)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(prefix, "bin", rustBinaryName("dcstore"))); string(got) != "built dcstore" {
-		t.Fatalf("dcstore = %q", got)
+	beforeRelease := beforeState.ActiveRelease
+	if beforeRelease == "" {
+		t.Fatal("expected active release after initial install")
+	}
+
+	err = Install(cs, Options{
+		Prefix: prefix, SourceRoot: src,
+		Runner: &cargoRunner{t: t, src: src},
+		Prober: sickProber{sick: "dcverify", reply: `{"id":"dcverify"}`},
+		LookPath: noPath,
+	})
+	if err == nil {
+		t.Fatal("expected health check failure on dcverify")
+	}
+	afterState, _ := LoadState(prefix)
+	if afterState.ActiveRelease != beforeRelease {
+		t.Fatalf("active release changed on failed upgrade: got %q, want %q", afterState.ActiveRelease, beforeRelease)
+	}
+	if got := CurrentReleaseID(prefix); got != beforeRelease {
+		t.Fatalf("current symlink changed on failed upgrade: got %q, want %q", got, beforeRelease)
 	}
 }
 
@@ -443,7 +453,7 @@ func TestTheInstalledBytesAreTheBytesThatWereChecked(t *testing.T) {
 	if err := Install(cs, Options{Prefix: prefix, SourceRoot: src, Runner: &cargoRunner{t: t, src: src}, Prober: p, LookPath: noPath}); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := os.ReadFile(filepath.Join(prefix, "bin", rustBinaryName("devmap")))
+	got, _ := os.ReadFile(filepath.Join(ActiveBinDir(prefix), rustBinaryName("devmap")))
 	if string(got) != "built devmap" {
 		t.Fatalf("installed %q: not the bytes the health check ran", got)
 	}
