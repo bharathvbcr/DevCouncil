@@ -1787,6 +1787,13 @@ case "$1" in
     echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
     exit 0
     ;;
+  diff-check)
+    # pr-gate runs the #277 range diff-check on every change; a fake without
+    # this arm makes every run fail closed with diff_check_unavailable.
+    since="${2#--since=}"; h=$(git rev-parse HEAD)
+    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
+    exit 0
+    ;;
   blast)
     printf '%s\n' '` + blastJSON + `'
     exit 0
