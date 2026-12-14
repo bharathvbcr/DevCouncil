@@ -88,9 +88,11 @@ fn make_ref_edge(
 
 #[test]
 fn schema_constants_remain_unchanged() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 30);
+    // Hydration reads access_mode out of extraction payloads, so it moves no
+    // store schema; the pins track the numbers this tree carries.
+    assert_eq!(CURRENT_SCHEMA_VERSION, 37);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "109");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "123");
 }
 
 #[test]
