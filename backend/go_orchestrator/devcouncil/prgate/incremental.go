@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
@@ -25,6 +26,9 @@ const (
 	FallbackAncestryCheckFailed     = "ancestry_check_failed"
 	FallbackRangeDiffBaseMissing    = "range_diff_base_unavailable"
 	FallbackRangeDiffFailed         = "range_diff_failed"
+	// FallbackRangeDiffMerges: either rewritten range contains a merge
+	// commit, which `git range-diff` does not compare.
+	FallbackRangeDiffMerges = "range_diff_merges"
 )
 
 // DiffScope captures the resolved commit range and incremental metadata for a
@@ -57,7 +61,8 @@ var rangeDiffHeaderRe = regexp.MustCompile(`^\s*(?:\d+|-):\s+[0-9a-f-]+\s+([=!<>
 //     prefix of rewritten commits is identical (`=`) and no commits were
 //     dropped (`<`), narrows DiffBaseSHA to the last unchanged commit in the
 //     new series; otherwise evaluates merge_base..headSHA safely without ever
-//     reporting a false pass.
+//     reporting a false pass. If either range contains a merge commit
+//     (which range-diff does not compare), falls back to merge_base..headSHA.
 //   - When lastReviewedSHA is missing/unreachable or range-diff fails, falls
 //     back safely to full merge_base..headSHA.
 //   - Fails closed (returns an error) if merge-base(baseSHA, headSHA) itself
@@ -138,6 +143,25 @@ func ResolveDiffScope(ctx context.Context, git *proc.GitSession, baseSHA, headSH
 		}, nil
 	}
 
+	// `git range-diff` ignores merge commits, so an all-`=` comparison says
+	// nothing about tree changes a merge introduces. Only narrow linear ranges.
+	for _, rng := range []string{oldMergeBase + ".." + lastReviewedSHA, mergeBaseSHA + ".." + headSHA} {
+		hasMerges, mErr := rangeHasMerges(ctx, git, rng)
+		if mErr != nil || hasMerges {
+			reason := FallbackRangeDiffMerges
+			if mErr != nil {
+				reason = FallbackRangeDiffFailed
+			}
+			return DiffScope{
+				MergeBaseSHA:    mergeBaseSHA,
+				DiffBaseSHA:     mergeBaseSHA,
+				LastReviewedSHA: lastReviewedSHA,
+				AnalysisMode:    AnalysisModeFullFallback,
+				FallbackReason:  reason,
+			}, nil
+		}
+	}
+
 	diffBase := selectRangeDiffBase(ctx, git, rdOut, oldMergeBase, mergeBaseSHA, headSHA)
 	return DiffScope{
 		MergeBaseSHA:    mergeBaseSHA,
@@ -145,6 +169,20 @@ func ResolveDiffScope(ctx context.Context, git *proc.GitSession, baseSHA, headSH
 		LastReviewedSHA: lastReviewedSHA,
 		AnalysisMode:    AnalysisModeRangeDiff,
 	}, nil
+}
+
+// rangeHasMerges reports whether the commit range rng (already validated as a
+// strict <sha>..<sha> range by the range-diff call) contains a merge commit.
+func rangeHasMerges(ctx context.Context, git *proc.GitSession, rng string) (bool, error) {
+	out, err := gitrev.SessionRunner{Session: git}.Output(ctx, "", "git", "rev-list", "--merges", "--count", rng)
+	if err != nil {
+		return false, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return false, fmt.Errorf("rev-list --merges --count: %w", err)
+	}
+	return n > 0, nil
 }
 
 // selectRangeDiffBase parses `git range-diff` commit summary lines and returns
