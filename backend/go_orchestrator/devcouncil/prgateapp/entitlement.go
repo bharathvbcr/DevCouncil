@@ -193,7 +193,9 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 		AutoFixAllowed       bool   `json:"auto_fix_allowed"`
 		ReviewBudgetNanoUSD  int64  `json:"review_budget_nano_usd"`
 	}
-	_ = json.Unmarshal(body, &parsed)
+	// Codes are optional on error replies, so a decode failure only matters on
+	// a 200, where it fails closed below.
+	decodeErr := json.Unmarshal(body, &parsed)
 
 	tier := sanitizeCode(parsed.Tier)
 	if tier == "" {
@@ -238,6 +240,12 @@ func (c *RelayEntitlementClient) CheckPrivateRepo(ctx context.Context, req Entit
 			Allowed:    false,
 			ReasonCode: code,
 		}, fmt.Errorf("relay entitlement returned HTTP %d", resp.StatusCode)
+	}
+	if decodeErr != nil {
+		return EntitlementResult{
+			Allowed:    false,
+			ReasonCode: "relay_malformed_response",
+		}, fmt.Errorf("relay entitlement response: %w", decodeErr)
 	}
 	if !parsed.Allowed {
 		if code == "" {
