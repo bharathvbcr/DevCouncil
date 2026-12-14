@@ -22,6 +22,7 @@ fn edge(source: &str, target: &str, kind: EdgeKind) -> ResolvedEdge {
         resolution: None,
         evidence: None,
         details: None,
+        access_mode: None,
     }
 }
 

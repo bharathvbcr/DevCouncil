@@ -736,6 +736,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -750,6 +751,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -771,6 +773,7 @@ mod tests {
                 resolution: None,
                 details: None,
                 evidence: None,
+                access_mode: None,
             },
             // Distinct second caller
             call_edge("app/b.py::other", "core/hub.py::hub", 0.8),
