@@ -865,6 +865,7 @@ fn route_index_unbound_reason(indexed_head: Option<&str>, head_sha: &str) -> Opt
 /// `max_head_bytes` in all, and `cancel` is checked before each; a check
 /// stopped early has not verified the binding and says so, rather than
 /// reporting the checkout as bound.
+#[allow(clippy::too_many_arguments)]
 fn route_checkout_unbound_reason(
     root: &Path,
     head_sha: &str,
