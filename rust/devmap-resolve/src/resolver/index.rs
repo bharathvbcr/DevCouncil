@@ -144,29 +144,6 @@ impl Resolver {
                 .max()
                 .unwrap_or(0),
         );
-        self.unique_basename.clear();
-        for ext in extractions {
-            let basename = ext
-                .file_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&ext.file_path)
-                .to_string();
-            match self.unique_basename.entry(basename) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(Some(ext.file_path.clone()));
-                }
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    // Seen twice: poisoned, permanently. Not "the later one
-                    // wins" — the rung that reads this exists to abstain when
-                    // it cannot tell, and a winner picked by input order is
-                    // exactly the confidently-wrong edge it must not produce.
-                    if slot.get().as_deref() != Some(ext.file_path.as_str()) {
-                        slot.insert(None);
-                    }
-                }
-            }
-        }
         // `go_modules` is the one input this method does not own: it arrives
         // through `index_go_modules`, which callers may run before *or* after
         // this. Discard it unless it was supplied for this snapshot, so a

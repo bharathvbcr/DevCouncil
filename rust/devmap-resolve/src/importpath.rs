@@ -43,24 +43,6 @@ pub struct ImportPathRule {
     pub roots: &'static [&'static str],
 }
 
-/// The languages whose imports may bind through the unique-basename stem rung
-/// (`import_path.rs`, the last rung of `resolve_import_path`): a candidate whose
-/// basename names exactly one indexed file.
-///
-/// The rung was written for C includes and Erlang `-include_lib`. For Java it
-/// turned `import lib.Repo` into a binding to a repo `p/Repo.java` although the
-/// package `lib` is a library's, at ImportScoped (1.0), so Java is the one
-/// language that does not take it: a Java import is answered by `(package,
-/// simple name)` (`resolve_jvm_import`), which names the declaring file from the
-/// `package` headers the corpus declares (design note
-/// `cstyle-import-using-lookup-rules.md`, defect 2, Fable ruling Q4).
-///
-/// Kotlin and Scala keep the rung: removing it is ft-2c800986's, and the paused
-/// lane that carried the removal for them is not part of this card.
-pub fn stem_rung_allowed(lang: &str) -> bool {
-    lang != "java"
-}
-
 /// The repository-level source roots a JVM import is probed under: the
 /// conventional Gradle/Maven source sets (`main`, `test`, `androidTest`) in
 /// both Java and Kotlin directories, plus the bare layouts.
@@ -446,8 +428,8 @@ pub fn strip_dart_package_prefix(specifier: &str) -> Option<&str> {
 /// Whether the author wrote this specifier as a path relative to their own
 /// file.
 ///
-/// Load-bearing twice over: it removes the build roots from the candidate
-/// ladder, and it removes the basename rung entirely. `./util.h` is a precise
+/// Load-bearing: it removes the build roots from the candidate ladder.
+/// `./util.h` is a precise
 /// statement of where the file is, so a `util.h` elsewhere in the repository is
 /// **not** the answer — measured: without this, `#include "./util.h"` in
 /// `src/deep/main.c` produced an edge to a root-level `util.h` the author never

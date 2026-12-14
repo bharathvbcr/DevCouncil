@@ -435,26 +435,6 @@ impl Resolver {
                     return Some(candidate.clone());
                 }
             }
-            // Last rung: a candidate's *basename* naming exactly one indexed
-            // file. This is what makes `#include "util.h"` from a target built
-            // with `-Isrc/core` resolve without the resolver knowing the build
-            // system's include path, and `-include_lib("kernel/include/x.hrl")`
-            // resolve without knowing where the application was unpacked.
-            //
-            // Guarded on uniqueness, not on plausibility. Two files named
-            // `util.h` mean this rung abstains — which is the same answer the
-            // ambiguity ladder gives elsewhere in this resolver, and the reason
-            // it can be trusted at all: it never picks a winner.
-            if !crate::importpath::is_relative_specifier(spec)
-                && crate::importpath::stem_rung_allowed(lang)
-            {
-                for candidate in &candidates {
-                    let basename = candidate.rsplit('/').next().unwrap_or(candidate);
-                    if let Some(Some(unique)) = self.unique_basename.get(basename) {
-                        return Some(unique.clone());
-                    }
-                }
-            }
         }
 
         None

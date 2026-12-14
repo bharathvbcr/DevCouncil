@@ -428,8 +428,7 @@ pub struct Resolver {
     /// normalisation is the one assumption: a directory `devmap-store` is the
     /// crate `devmap_store`, which is the convention every crate in this
     /// workspace follows and the only bridge between the two spellings.
-    /// Ambiguity abstains rather than picking, the same rule
-    /// [`Self::unique_basename`] follows.
+    /// Ambiguity abstains rather than picking.
     rust_crate_roots: TrackedMap<String, Option<String>>,
     /// Per-crate dependency root maps keyed by owning manifest directory
     /// (`RustCrateManifest::dir`), mapping each Cargo dependency's local code
@@ -998,17 +997,6 @@ pub struct Resolver {
     /// corpus rather than picked, so it cannot become a cap on what a real
     /// repository is allowed to contain.
     max_indexed_path_depth: TrackedValue<usize>,
-    /// File basename -> the one indexed file with that basename, or `None`
-    /// when two or more share it.
-    ///
-    /// The last rung of `resolve_import_path` needs "is there exactly one file
-    /// called `util.h`". Answering that by scanning `file_symbols` would be one
-    /// pass over every file per import — quadratic in a repository's size, on
-    /// the hot path of every build. The map is built once, in the same walk
-    /// that establishes the file universe, and stores the *answer* rather than
-    /// the candidates: `None` is the ambiguous case, so an ambiguous basename
-    /// costs one entry rather than a growing list.
-    unique_basename: TrackedMap<String, Option<String>>,
     /// Corpus-wide C++ namespace and symbol index for M2/M3 `using` and
     /// namespace lookup (`cpp_using.rs`).
     cpp_index: cpp_using::CppIndex,
@@ -1248,7 +1236,6 @@ impl Resolver {
             rust_deref_targets: TrackedMap::new(TableId::RustDerefTargets),
             rust_blanket_methods: TrackedMap::new(TableId::RustBlanketMethods),
             max_indexed_path_depth: TrackedValue::new(TableId::MaxIndexedPathDepth, 0),
-            unique_basename: TrackedMap::new(TableId::UniqueBasename),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
             php_index: php_namespace::PhpNamespaceIndex::default(),
@@ -1398,7 +1385,6 @@ impl Resolver {
         self.rust_blanket_methods.write_fingerprints(&mut out);
         self.max_indexed_path_depth
             .write_debug_fingerprint(&mut out);
-        self.unique_basename.write_fingerprints(&mut out);
         self.cpp_index.write_fingerprints(&mut out);
         self.csharp_index.write_fingerprints(&mut out);
         self.php_index.write_fingerprints(&mut out);

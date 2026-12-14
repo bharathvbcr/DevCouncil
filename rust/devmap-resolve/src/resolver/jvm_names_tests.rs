@@ -1401,13 +1401,79 @@ fn z3_a_same_package_class_beats_the_default_import() {
 }
 
 #[test]
-fn the_stem_rung_is_removed_for_java_only() {
-    use crate::importpath::stem_rung_allowed;
-    // Kotlin and Scala stay with ft-2c800986 and keep the rung.
-    assert!(!stem_rung_allowed("java"));
-    for other in [
-        "kotlin", "scala", "c", "cpp", "php", "ruby", "dart", "erlang", "go",
-    ] {
-        assert!(stem_rung_allowed(other), "{other}");
+fn no_table_driven_language_resolves_imports_by_unique_basename_alone() {
+    use crate::importpath::IMPORT_PATH_RULES;
+
+    let mut seen_langs = Vec::new();
+    for rule in IMPORT_PATH_RULES {
+        let ext = rule
+            .extensions
+            .iter()
+            .copied()
+            .find(|e| !e.is_empty())
+            .unwrap_or(".h");
+        let spec = if rule.separator == '.' {
+            "external.pkg.UniqueTarget".to_string()
+        } else if rule.separator == '\\' {
+            "External\\Pkg\\UniqueTarget".to_string()
+        } else {
+            format!("external/pkg/UniqueTarget{ext}")
+        };
+        let local_file = format!("unrelated/deep/UniqueTarget{ext}");
+        let importer_file = format!("caller/Main{ext}");
+
+        for &lang in rule.langs {
+            seen_langs.push(lang);
+            let mut ext_local = extract_file(&local_file, "");
+            ext_local.language = lang.to_string();
+            let mut ext_importer = extract_file(&importer_file, "");
+            ext_importer.language = lang.to_string();
+
+            let mut resolver = Resolver::new();
+            resolver.index_extractions(&[ext_importer, ext_local]);
+
+            assert_eq!(
+                resolver.resolve_import_path(&importer_file, lang, &spec),
+                None,
+                "language {lang} must not bind external specifier {spec:?} to {local_file:?} via unique basename"
+            );
+        }
     }
+    assert_eq!(
+        seen_langs.len(),
+        18,
+        "expected all 18 table-driven languages in IMPORT_PATH_RULES"
+    );
+}
+
+#[test]
+fn kotlin_import_reaches_resolve_jvm_import_instead_of_unique_basename() {
+    let k = corpus(&[
+        (
+            "src/main/kotlin/app/App.kt",
+            "package app\n\nimport real.pkg.Helper\nimport external.lib.Other\n\nfun run() {}\n",
+        ),
+        // Unrelated file whose basename matches `Helper.kt` and `Other.kt`.
+        ("unrelated/Helper.kt", "package unrelated\n\nclass Helper\n"),
+        ("unrelated/Other.kt", "package unrelated\n\nclass Other\n"),
+        // Real declaration in a non-matching filename/directory so exact path lookup misses
+        // and only `resolve_jvm_import` (package header lookup) can find it.
+        (
+            "custom/CustomLayout.kt",
+            "package real.pkg\n\nclass Helper\n",
+        ),
+    ]);
+
+    assert_eq!(
+        k.resolver
+            .resolve_import_targets("src/main/kotlin/app/App.kt", "kotlin", "real.pkg.Helper"),
+        vec!["custom/CustomLayout.kt".to_string()],
+        "Kotlin import must fall through to resolve_jvm_import rather than binding unrelated/Helper.kt"
+    );
+    assert!(
+        k.resolver
+            .resolve_import_targets("src/main/kotlin/app/App.kt", "kotlin", "external.lib.Other")
+            .is_empty(),
+        "external Kotlin import must not bind unrelated/Other.kt via basename coincidence"
+    );
 }

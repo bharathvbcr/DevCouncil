@@ -305,7 +305,7 @@ pub(super) enum TableId {
     RustDerefTargets = 97,
     RustBlanketMethods = 98,
     MaxIndexedPathDepth = 99,
-    UniqueBasename = 100,
+    // 100 was UniqueBasename (removed).
     // Sub-index tables
     GoModelPkgs = 101,
     GoModelImports = 102,

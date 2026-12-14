@@ -74,8 +74,7 @@ fn a_c_include_resolves_through_an_include_root() {
     );
 }
 
-/// Two headers of the same name and no path that distinguishes them: the
-/// basename rung abstains rather than picking one.
+/// Two headers of the same name outside any include root produce no edge.
 #[test]
 fn an_ambiguous_header_basename_produces_no_edge() {
     assert_imports(
@@ -643,4 +642,191 @@ fn composer_manifest_discovery_records_psr4_psr0_and_malformed_refusals() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn external_imports_with_unique_local_basename_emit_no_edges_across_table_driven_languages() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "c",
+            &[
+                (
+                    "src/main.c",
+                    "#include \"ext/util.h\"\nint main(void){return 0;}\n",
+                ),
+                ("unrelated/util.h", "int helper(void);\n"),
+            ],
+        ),
+        (
+            "cpp",
+            &[
+                (
+                    "src/main.cpp",
+                    "#include \"ext/widget.hpp\"\nint main(){return 0;}\n",
+                ),
+                ("unrelated/widget.hpp", "void widget();\n"),
+            ],
+        ),
+        (
+            "objc",
+            &[
+                ("src/main.m", "#import \"ext/Helper.h\"\nint main(){return 0;}\n"),
+                ("unrelated/Helper.h", "void helper(void);\n"),
+            ],
+        ),
+        (
+            "cuda",
+            &[
+                (
+                    "src/main.cu",
+                    "#include \"ext/kernel.cuh\"\nint main(){return 0;}\n",
+                ),
+                ("unrelated/kernel.cuh", "__device__ void k();\n"),
+            ],
+        ),
+        (
+            "erlang",
+            &[
+                (
+                    "src/app.erl",
+                    "-module(app).\n-include_lib(\"ext/include/records.hrl\").\nrun() -> ok.\n",
+                ),
+                ("unrelated/records.hrl", "-record(r, {a}).\n"),
+            ],
+        ),
+        (
+            "java",
+            &[
+                (
+                    "src/main/java/app/App.java",
+                    "package app;\nimport ext.lib.Repo;\nclass App {}\n",
+                ),
+                ("unrelated/Repo.java", "package other;\npublic class Repo {}\n"),
+            ],
+        ),
+        (
+            "kotlin",
+            &[
+                (
+                    "src/main/kotlin/app/App.kt",
+                    "package app\nimport ext.lib.Repo\nfun main() {}\n",
+                ),
+                ("unrelated/Repo.kt", "package other\nclass Repo\n"),
+            ],
+        ),
+        (
+            "scala",
+            &[
+                (
+                    "src/main/scala/app/App.scala",
+                    "package app\nimport ext.lib.Repo\nobject App\n",
+                ),
+                ("unrelated/Repo.scala", "package other\nclass Repo\n"),
+            ],
+        ),
+        (
+            "dart",
+            &[
+                (
+                    "lib/app.dart",
+                    "import 'package:ext/sub/helper.dart';\nvoid main() {}\n",
+                ),
+                ("unrelated/helper.dart", "int help() => 1;\n"),
+            ],
+        ),
+        (
+            "php",
+            &[
+                (
+                    "src/App.php",
+                    "<?php\nnamespace App;\nuse Ext\\Lib\\Repo;\nclass App {}\n",
+                ),
+                (
+                    "unrelated/Repo.php",
+                    "<?php\nnamespace Other;\nclass Repo {}\n",
+                ),
+            ],
+        ),
+        (
+            "ruby",
+            &[
+                ("app/main.rb", "require 'ext/helper'\n"),
+                ("unrelated/helper.rb", "def help; 1; end\n"),
+            ],
+        ),
+        (
+            "lua",
+            &[
+                ("src/main.lua", "local u = require(\"ext.util\")\n"),
+                ("unrelated/util.lua", "return { f = function() return 1 end }\n"),
+            ],
+        ),
+        (
+            "luau",
+            &[
+                ("src/main.luau", "local u = require(\"ext.util\")\n"),
+                ("unrelated/util.luau", "return { f = function() return 1 end }\n"),
+            ],
+        ),
+        (
+            "r",
+            &[
+                ("R/main.R", "source(\"ext/helpers.R\")\n"),
+                ("unrelated/helpers.R", "help_fn <- function(x) x\n"),
+            ],
+        ),
+        (
+            "nix",
+            &[
+                ("default.nix", "let x = import <ext/helper.nix>; in x\n"),
+                ("unrelated/helper.nix", "{ x = 1; }\n"),
+            ],
+        ),
+        (
+            "pascal",
+            &[
+                (
+                    "src/App.pas",
+                    "unit App;\ninterface\nuses Ext.Helpers;\nimplementation\nend.\n",
+                ),
+                (
+                    "unrelated/Helpers.pas",
+                    "unit Helpers;\ninterface\nimplementation\nend.\n",
+                ),
+            ],
+        ),
+        (
+            "solidity",
+            &[
+                (
+                    "contracts/Token.sol",
+                    "pragma solidity ^0.8.0;\nimport \"@openzeppelin/contracts/Ownable.sol\";\ncontract Token {}\n",
+                ),
+                (
+                    "unrelated/Ownable.sol",
+                    "pragma solidity ^0.8.0;\ncontract Ownable {}\n",
+                ),
+            ],
+        ),
+        (
+            "cfml",
+            &[
+                ("index.cfm", "<cfinclude template=\"ext/header.cfm\">\n"),
+                ("unrelated/header.cfm", "<cfoutput>hi</cfoutput>\n"),
+            ],
+        ),
+    ];
+
+    assert_eq!(
+        cases.len(),
+        18,
+        "all 18 table-driven languages must be covered"
+    );
+    for (lang, files) in cases {
+        let edges = import_edges(files);
+        assert!(
+            edges.is_empty(),
+            "language {lang} emitted unexpected import edges via basename coincidence: {edges:?}"
+        );
+    }
 }
