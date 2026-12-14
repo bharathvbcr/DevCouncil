@@ -67,9 +67,16 @@ pub fn detect_communities(
     // Sorted node index; ordering is the determinism anchor for everything below.
     let mut names: BTreeSet<String> = BTreeSet::new();
     for ext in extractions {
-        names.insert(ext.file_path.clone());
+        if !devmap_extract::languages::is_test_path(&ext.file_path) {
+            names.insert(ext.file_path.clone());
+        }
     }
     for edge in &resolution.edges {
+        if devmap_extract::languages::is_test_path(&edge.source_file)
+            || devmap_extract::languages::is_test_path(&edge.target_file)
+        {
+            continue;
+        }
         names.insert(edge.source_file.clone());
         names.insert(edge.target_file.clone());
     }
@@ -441,5 +448,107 @@ mod ceiling_tests {
         let (labels, converged) = louvain(&graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
         assert_eq!(labels.len(), 3);
         assert!(converged, "nothing to optimise is a complete answer");
+    }
+
+    fn extraction_for(path: &str) -> Extraction {
+        serde_json::from_value(serde_json::json!({
+            "file_path": path,
+            "language": "rust",
+            "content_hash": 0,
+            "parse_outcome": "Clean",
+            "symbols": [],
+            "imports": [],
+            "calls": []
+        }))
+        .expect("minimal extraction")
+    }
+
+    fn call_edge(source: &str, target: &str) -> ResolvedEdge {
+        ResolvedEdge {
+            source_file: source.to_string(),
+            target_file: target.to_string(),
+            source_symbol: format!("{source}::f"),
+            target_symbol: format!("{target}::g"),
+            edge_kind: EdgeKind::Calls,
+            confidence: Confidence::DETERMINISTIC,
+            resolution: None,
+            details: None,
+            evidence: None,
+        }
+    }
+
+    fn resolution_with_edges(edges: Vec<ResolvedEdge>) -> ResolutionResult {
+        ResolutionResult {
+            edges,
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn detect_communities_excludes_canonical_and_plural_test_paths() {
+        let extractions = vec![
+            extraction_for("src/auth/login.rs"),
+            extraction_for("src/auth/session.rs"),
+            extraction_for("src/billing/invoice.rs"),
+            extraction_for("src/billing/ledger.rs"),
+            extraction_for("tests/integration.rs"),
+            extraction_for("src/auth/login_tests.rs"),
+            extraction_for("src/billing/invoice.tests.ts"),
+            extraction_for("src/billing/ledger-tests.js"),
+        ];
+        let resolution = resolution_with_edges(vec![
+            // Real production edges within two separate subsystems.
+            call_edge("src/auth/login.rs", "src/auth/session.rs"),
+            call_edge("src/billing/invoice.rs", "src/billing/ledger.rs"),
+            // Test files bridging both subsystems — must not enter the graph.
+            call_edge("tests/integration.rs", "src/auth/login.rs"),
+            call_edge("tests/integration.rs", "src/billing/invoice.rs"),
+            call_edge("src/auth/login_tests.rs", "src/auth/login.rs"),
+            call_edge("src/billing/invoice.tests.ts", "src/billing/invoice.rs"),
+            call_edge("src/billing/ledger-tests.js", "src/billing/ledger.rs"),
+        ]);
+
+        let result = detect_communities(&extractions, &resolution);
+        assert!(result.degraded.is_none());
+        let all_members: Vec<&str> = result
+            .communities
+            .iter()
+            .flat_map(|c| c.members.iter().map(String::as_str))
+            .collect();
+        assert!(
+            all_members
+                .iter()
+                .all(|m| !devmap_extract::languages::is_test_path(m)),
+            "test files leaked into communities: {all_members:?}"
+        );
+        assert_eq!(result.communities.len(), 2);
+        assert_eq!(
+            result.communities[0].members,
+            vec![
+                "src/auth/login.rs".to_string(),
+                "src/auth/session.rs".to_string()
+            ]
+        );
+        assert_eq!(
+            result.communities[1].members,
+            vec![
+                "src/billing/invoice.rs".to_string(),
+                "src/billing/ledger.rs".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn detect_communities_on_test_only_corpus_returns_empty() {
+        let extractions = vec![
+            extraction_for("tests/it.rs"),
+            extraction_for("src/foo_tests.rs"),
+        ];
+        let resolution = resolution_with_edges(vec![call_edge("tests/it.rs", "src/foo_tests.rs")]);
+        let result = detect_communities(&extractions, &resolution);
+        assert!(result.communities.is_empty());
+        assert!(result.degraded.is_none());
     }
 }
