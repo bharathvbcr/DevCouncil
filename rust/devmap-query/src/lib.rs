@@ -6,6 +6,7 @@
 #![recursion_limit = "512"]
 
 pub mod api_routes;
+pub mod arch_check;
 pub mod artifacts;
 pub mod ast;
 pub mod block_layout;
@@ -53,6 +54,10 @@ pub mod workspace_answer;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
+pub use arch_check::{
+    arch_check_report, ArchCheckOptions, ArchCheckReport, ArchDiffReport,
+    DEFAULT_BOUNDARIES_CONFIG, DEFAULT_DIFF_EDGE_CAP,
+};
 pub use artifacts::{
     should_regenerate, write_atomic, writer_identity, ArtifactCurrency, ArtifactFingerprint,
     ArtifactRecord, ArtifactStamp,

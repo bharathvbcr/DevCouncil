@@ -545,6 +545,10 @@ pub(crate) enum Commands {
     /// directory prefixes. An empty list is clean only when `walk_incomplete`
     /// is absent. Exit status is 0 even with findings.
     DocDrift(commands::doc_drift::Args),
+    /// Detect subsystem-level dependency cycles, enforce declarative boundary
+    /// rules (`.devcouncil/boundaries.toml`), and diff structural coupling
+    /// across retained generations.
+    ArchCheck(commands::arch_check::Args),
     /// Test files reachable through the inbound blast radius of some targets.
     ///
     /// Ranked nearest-first: a budget-trimmed list keeps the tests closest to
@@ -1074,6 +1078,16 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Version(_)
         | Commands::Logs(_)
         | Commands::Hook(_) => Ok(()),
+        Commands::ArchCheck(commands::arch_check::Args { min_confidence, .. }) => {
+            if let Some(conf) = min_confidence {
+                if !conf.is_finite() || !(0.0..=1.0).contains(conf) {
+                    return Err(format!(
+                        "--min-confidence must be a finite number in 0.0..=1.0, got {conf}"
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1123,6 +1137,7 @@ impl Commands {
             Commands::Explore(_) => "explore",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc_drift",
+            Commands::ArchCheck(_) => "arch_check",
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
             Commands::Clones(_) => "clones",
@@ -1228,6 +1243,7 @@ mod tests {
                 "devmap_literals",
             ),
             (&["devmap", "doc-drift"], "doc_drift", "devmap_doc_drift"),
+            (&["devmap", "arch-check"], "arch_check", "devmap_arch_check"),
             (
                 &["devmap", "affected", "foo"],
                 "affected",

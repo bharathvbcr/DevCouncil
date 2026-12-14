@@ -378,10 +378,12 @@ name = "devmap-analyze"
 version = "0.2.5"
 dependencies = [
  "anyhow",
+ "dc-glob",
  "devmap-extract",
  "devmap-resolve",
  "serde",
  "serde_json",
+ "toml",
  "tree-sitter",
  "tree-sitter-python",
 ]

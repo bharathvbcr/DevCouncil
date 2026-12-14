@@ -1341,6 +1341,7 @@ pub fn build_code_graph_value(
             // `hotspots_computed: false` below says the same in the artifact.
             "god_nodes": intel.god_nodes,
             "circular_imports": intel.circular_imports,
+            "subsystem_cycles": intel.subsystem_cycles,
             // The third panel. `viz.py:521` has read this key since before the
             // cutover and found it absent on every graph the Rust kernel has
             // written, so the Hotspots tab said "(no churn data)" on a
@@ -1413,6 +1414,10 @@ pub fn build_code_graph_value(
                 "circular_imports_shown": intel.circular_imports.len(),
                 "circular_imports_total": intel.circular_imports_total,
                 "circular_imports_truncated": intel.circular_imports_truncated(),
+                "subsystem_cycles_computed": true,
+                "subsystem_cycles_shown": intel.subsystem_cycles.len(),
+                "subsystem_cycles_total": intel.subsystem_cycles_total,
+                "subsystem_cycles_truncated": intel.subsystem_cycles_truncated(),
                 // Churn is repository history, read by one bounded `git log`
                 // in `inventory::churn`. `false` here means that read did not
                 // happen — no repository root, no git, no commits in the
