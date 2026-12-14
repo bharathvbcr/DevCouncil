@@ -137,25 +137,15 @@ fn declared_by_grammar() -> BTreeMap<String, Capabilities> {
 /// blind and is more conservative, where a bit claimed but not delivered is the
 /// exact failure W0.1 exists to prevent — but safe is not the same as
 /// unexamined.
-const UNDER_CLAIMED: &[(&str, Capability, &str)] = &[
-    (
-        "liquid",
-        Capability::Heritage,
-        "the vendored tree-sitter-liquid grammar fragments the template run for many \
-         real script bodies (see `liquid_script_scanner_limits.rs`), so heritage is \
-         recoverable from some `.liquid` files and not from others. Declaring the bit \
-         would claim a coverage the grammar does not reliably deliver; leaving it \
-         clear costs only conservatism.",
-    ),
-    (
-        "hcl",
-        Capability::Calls,
-        "Terraform records function_call sites (lower, merge, file) so the unresolved \
-         ledger can name them, and the Calls bit stays clear: HCL has no user-defined \
-         function syntax, so every callee is a built-in that resolves to nothing. \
-         Declaring the bit would score the language as measured.",
-    ),
-];
+const UNDER_CLAIMED: &[(&str, Capability, &str)] = &[(
+    "liquid",
+    Capability::Heritage,
+    "the vendored tree-sitter-liquid grammar fragments the template run for many \
+     real script bodies (see `liquid_script_scanner_limits.rs`), so heritage is \
+     recoverable from some `.liquid` files and not from others. Declaring the bit \
+     would claim a coverage the grammar does not reliably deliver; leaving it \
+     clear costs only conservatism.",
+)];
 
 fn is_under_claimed(grammar: &str, capability: Capability) -> bool {
     UNDER_CLAIMED
@@ -360,9 +350,9 @@ fn the_call_blind_clean_parsing_languages_are_named() {
         call_blind,
         // `vb` and `cobol` are already charged — VB.NET falls to
         // `scan_declarations` (`Fallback`) and COBOL is refused by
-        // `UNSAFE_GRAMMARS` (`Failed`). `cfml` and `hcl` are the two that parse
-        // `Clean` and escape, which is the whole of W0.2.
-        vec!["vb", "cfml", "cobol", "hcl"],
+        // `UNSAFE_GRAMMARS` (`Failed`). `cfml` is the remaining clean-parsing
+        // registry language deferred to a follow-up.
+        vec!["vb", "cfml", "cobol"],
         "the set of call-blind languages changed; if one gained a call \
          extractor this is the pin to update, and `extraction_coverage` stops \
          charging it"

@@ -20,7 +20,10 @@ use serde_json::{json, Value};
 use crate::cli::Cli;
 
 /// Hard bound on connecting to a live or wedged IPC endpoint. Kept strictly
-/// under 20 ms so cold fallbacks never add noticeable latency.
+/// under 20 ms so cold fallbacks never add noticeable latency. Unix only: a
+/// Windows named pipe opens without a connect step, and the whole exchange is
+/// bounded by the I/O timeout instead.
+#[cfg(unix)]
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(12);
 
 /// Hard bound on the lightweight `handshake` roundtrip. Because `handshake`
@@ -282,6 +285,7 @@ fn maybe_autospawn_daemon(cli: &Cli, root: &Path, db_path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

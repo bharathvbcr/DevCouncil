@@ -1,0 +1,104 @@
+use devmap_query::ResolutionAvailability;
+
+use crate::cli::Cli;
+use crate::output::{emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET};
+
+#[derive(clap::Args)]
+#[group(id = "Intel")]
+pub(crate) struct Args {
+    #[arg(short, long, default_value_t = 2000)]
+    pub(crate) budget: u32,
+    /// Restrict to one intelligence section. All three are reported by default.
+    #[arg(long, value_parser = ["god_nodes", "circular_imports", "hotspots"])]
+    pub(crate) kind: Option<String>,
+    /// Narrow the report to a repository-relative file or directory.
+    #[arg(long)]
+    pub(crate) path: Option<String>,
+}
+
+pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
+    let Args { budget, kind, path } = args;
+    let store = open_for_read(cli)?;
+    let wanted = kind
+        .as_deref()
+        .and_then(devmap_query::parse_graph_intel_kind);
+    let report = store
+        .engine()
+        .graph_intel(*budget, wanted, path.as_deref())?;
+    if cli.json {
+        store.emit_answer(cli, serde_json::to_value(&report)?)?;
+    } else {
+        emit_intel(&report);
+        store.warn_incomplete()?;
+    }
+    Ok(())
+}
+
+fn emit_intel(report: &devmap_query::GraphIntelReport) {
+    if let ResolutionAvailability::Unavailable { reason } = &report.god_nodes.resolution {
+        emit_unavailable(reason);
+        return;
+    }
+    if !report.god_nodes.items.is_empty() {
+        outln!("god nodes:");
+        for node in &report.god_nodes.items {
+            let size = match (node.body_nodes, node.byte_span) {
+                (Some(nodes), Some(bytes)) => format!(" ({nodes} nodes, {bytes} bytes)"),
+                (None, Some(bytes)) => format!(" ({bytes} bytes)"),
+                _ => String::new(),
+            };
+            outln!(
+                "  {}  degree={} (in={}, out={}){size}",
+                node.id,
+                node.degree,
+                node.fan_in,
+                node.fan_out,
+            );
+        }
+        emit_truncation(
+            report.god_nodes.shown,
+            report.god_nodes.hidden,
+            report.god_nodes.total,
+            report.god_nodes.truncated,
+            Some(WIDEN_BUDGET),
+        );
+    }
+    if !report.circular_imports.items.is_empty() {
+        outln!("circular imports:");
+        for cycle in &report.circular_imports.items {
+            outln!("  [{}] {}", cycle.length, cycle.nodes.join(" -> "));
+        }
+        emit_truncation(
+            report.circular_imports.shown,
+            report.circular_imports.hidden,
+            report.circular_imports.total,
+            report.circular_imports.truncated,
+            Some(WIDEN_BUDGET),
+        );
+    }
+    if !report.hotspots.items.is_empty() {
+        outln!("hotspots:");
+        for hotspot in &report.hotspots.items {
+            outln!(
+                "  {}  score={:.2}  churn={}  fan_in={} (calls={})",
+                hotspot.path,
+                hotspot.score,
+                hotspot.churn,
+                hotspot.fan_in,
+                hotspot.call_fan_in,
+            );
+        }
+        emit_truncation(
+            report.hotspots.shown,
+            report.hotspots.hidden,
+            report.hotspots.total,
+            report.hotspots.truncated,
+            Some(WIDEN_BUDGET),
+        );
+    } else if !report.hotspots_computed {
+        outln!(
+            "hotspots: unavailable ({})",
+            report.hotspots_unavailable_reason
+        );
+    }
+}
