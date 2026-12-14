@@ -162,6 +162,9 @@ fn a_worktrees_schema_27_store(label: &str) -> Schema27Store {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V38_TO_V37).unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V37_TO_V36).unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V36_TO_V35).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V35_TO_V34).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();

@@ -13,14 +13,31 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v35's `file_payloads.wiring_json` and `start_line`/`end_line` on
+/// v38's `file_payloads.wiring_json` and `start_line`/`end_line` on
 /// `payload_nodes` and `payload_routes`.
 #[allow(dead_code)]
-pub const REDUCE_V35_TO_V34: &str = "ALTER TABLE file_payloads DROP COLUMN wiring_json;
+pub const REDUCE_V38_TO_V37: &str = "ALTER TABLE file_payloads DROP COLUMN wiring_json;
      ALTER TABLE payload_nodes DROP COLUMN start_line;
      ALTER TABLE payload_nodes DROP COLUMN end_line;
      ALTER TABLE payload_routes DROP COLUMN start_line;
      ALTER TABLE payload_routes DROP COLUMN end_line;";
+
+/// v37's `payload_clone_blocks` table and `payload_nodes.body_sketch` column.
+#[allow(dead_code)]
+pub const REDUCE_V37_TO_V36: &str = "DROP TABLE IF EXISTS payload_clone_blocks;
+     ALTER TABLE payload_nodes DROP COLUMN body_sketch;";
+
+/// v36's normalized generation architecture tables.
+#[allow(dead_code)]
+pub const REDUCE_V36_TO_V35: &str = "DROP TABLE IF EXISTS generation_subsystem_edges;
+     DROP TABLE IF EXISTS generation_file_subsystems;
+     DROP TABLE IF EXISTS generation_subsystems;
+     DROP TABLE IF EXISTS generation_layers;";
+
+/// v35's additive breaking-change cache tables.
+#[allow(dead_code)]
+pub const REDUCE_V35_TO_V34: &str = "DROP TABLE IF EXISTS breaking_range_verdict_cache;
+     DROP TABLE IF EXISTS breaking_file_decl_cache;";
 
 /// v34's `payload_routes` table.
 #[allow(dead_code)]

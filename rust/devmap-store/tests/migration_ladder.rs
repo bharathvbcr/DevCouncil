@@ -189,8 +189,14 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
-        // MIGRATION_V34_TO_V35: `file_payloads.wiring_json` and `start_line`/`end_line`
+        // MIGRATION_V37_TO_V38: `file_payloads.wiring_json` and `start_line`/`end_line`
         // on `payload_nodes` and `payload_routes`.
+        38 => v27_shape::REDUCE_V38_TO_V37,
+        // MIGRATION_V36_TO_V37: `payload_clone_blocks` and `payload_nodes.body_sketch`.
+        37 => v27_shape::REDUCE_V37_TO_V36,
+        // MIGRATION_V35_TO_V36: normalized generation architecture tables.
+        36 => v27_shape::REDUCE_V36_TO_V35,
+        // MIGRATION_V34_TO_V35: additive breaking-change cache tables.
         35 => v27_shape::REDUCE_V35_TO_V34,
         // MIGRATION_V33_TO_V34: `payload_routes`.
         34 => v27_shape::REDUCE_V34_TO_V33,

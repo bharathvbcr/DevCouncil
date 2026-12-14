@@ -405,6 +405,45 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
 
     let unresolved = collect_unresolved_handoffs(graph, &all_candidates, &nodes);
 
+    let god_nodes = graph
+        .pointer("/meta/god_nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let circular_imports = graph
+        .pointer("/meta/circular_imports")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let hotspots = graph
+        .pointer("/meta/hotspots")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let provenance_val = |key: &str| -> Option<&Value> {
+        graph.get("meta").and_then(|meta| {
+            meta.get("devmap_rust")
+                .and_then(|dr| dr.get(key))
+                .or_else(|| meta.get(key))
+        })
+    };
+    let provenance_bool = |key: &str| -> bool {
+        provenance_val(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let provenance_usize = |key: &str, default: usize| -> usize {
+        provenance_val(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(default)
+    };
+    let hotspots_unavailable_reason = provenance_val("hotspots_unavailable_reason")
+        .and_then(Value::as_str)
+        .map(Value::from)
+        .unwrap_or(Value::Null);
+
     json!({
         "level": if options.symbols { "symbol" } else { "file" },
         "nodes": nodes,
@@ -422,12 +461,31 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
         "unresolved_handoffs": unresolved.listed,
         "unresolved_handoffs_total": unresolved.total,
         "unresolved_handoffs_by_subsystem": unresolved.by_subsystem,
-        "meta": {"projection": {
-            "scope": if options.symbols { "symbol relationships" } else { "cross-file dependencies" },
-            "invalid_nodes": invalid_nodes, "invalid_edges": invalid_edges,
-            "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
-            "max_links": MAX_LINKS,
-        }},
+        "god_nodes": god_nodes,
+        "circular_imports": circular_imports,
+        "hotspots": hotspots,
+        "meta": {
+            "projection": {
+                "scope": if options.symbols { "symbol relationships" } else { "cross-file dependencies" },
+                "invalid_nodes": invalid_nodes, "invalid_edges": invalid_edges,
+                "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
+                "max_links": MAX_LINKS,
+            },
+            "god_nodes_computed": provenance_bool("god_nodes_computed"),
+            "god_nodes_shown": provenance_usize("god_nodes_shown", god_nodes.len()),
+            "god_nodes_total": provenance_usize("god_nodes_total", god_nodes.len()),
+            "god_nodes_truncated": provenance_bool("god_nodes_truncated"),
+            "circular_imports_computed": provenance_bool("circular_imports_computed"),
+            "circular_imports_shown": provenance_usize("circular_imports_shown", circular_imports.len()),
+            "circular_imports_total": provenance_usize("circular_imports_total", circular_imports.len()),
+            "circular_imports_truncated": provenance_bool("circular_imports_truncated"),
+            "hotspots_computed": provenance_bool("hotspots_computed"),
+            "hotspots_unavailable_reason": hotspots_unavailable_reason,
+            "hotspots_shown": provenance_usize("hotspots_shown", hotspots.len()),
+            "hotspots_total": provenance_usize("hotspots_total", hotspots.len()),
+            "hotspots_truncated": provenance_bool("hotspots_truncated"),
+            "hotspots_churn_truncated": provenance_bool("hotspots_churn_truncated"),
+        },
         "generation_id": graph.pointer("/meta/generation_id").cloned().unwrap_or(Value::Null),
     })
 }
@@ -600,7 +658,11 @@ pub fn build_payload_from_store(
         .latest_analysis()?
         .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
     let edge_index = store.generation_edges()?;
-    let flags = crate::code_graph::compute_store_file_flags(store, edge_index.as_deref())?;
+    let flags = crate::code_graph::compute_store_file_flags(
+        store,
+        edge_index.as_deref(),
+        analysis.unwired.as_ref(),
+    )?;
     let repo_root = store.latest_repo_root()?;
 
     let mut dead_rows: Vec<&_> = analysis
@@ -986,6 +1048,31 @@ pub fn build_payload_from_store(
 
     let unresolved = crate::map_preview::summarize_unresolved_handoffs(Vec::new());
 
+    // The intel panels `code_graph.json` would carry for this generation, from
+    // the same owner and inputs (every stored edge, the indexed files, the
+    // persisted symbol sizes), so the Intel tab of a store-direct view is not
+    // empty where the artifact's is not.
+    let intel_edges = store
+        .latest_edges(0.0)?
+        .into_iter()
+        .map(crate::resolved_edge_from_stored)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let indexed_files = store
+        .latest_scope_inputs()?
+        .map(|(_, _, files)| files)
+        .unwrap_or_default();
+    let known_files: BTreeSet<&str> = indexed_files
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let (symbol_sizes, _) = store.latest_symbol_sizes()?;
+    let intel = crate::code_graph::artifact_graph_intel(
+        &intel_edges,
+        repo_root.as_deref(),
+        &known_files,
+        &symbol_sizes,
+    );
+
     Ok(json!({
         "level": if options.symbols { "symbol" } else { "file" },
         "nodes": nodes,
@@ -1002,12 +1089,31 @@ pub fn build_payload_from_store(
         "unresolved_handoffs": unresolved.listed,
         "unresolved_handoffs_total": unresolved.total,
         "unresolved_handoffs_by_subsystem": unresolved.by_subsystem,
-        "meta": {"projection": {
-            "scope": if options.symbols { "symbol relationships" } else { "cross-file dependencies" },
-            "invalid_nodes": invalid_nodes, "invalid_edges": invalid_edges,
-            "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
-            "max_links": MAX_LINKS,
-        }},
+        "god_nodes": intel.god_nodes,
+        "circular_imports": intel.circular_imports,
+        "hotspots": intel.hotspots,
+        "meta": {
+            "projection": {
+                "scope": if options.symbols { "symbol relationships" } else { "cross-file dependencies" },
+                "invalid_nodes": invalid_nodes, "invalid_edges": invalid_edges,
+                "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
+                "max_links": MAX_LINKS,
+            },
+            "god_nodes_computed": true,
+            "god_nodes_shown": intel.god_nodes.len(),
+            "god_nodes_total": intel.god_nodes_total,
+            "god_nodes_truncated": intel.god_nodes_truncated(),
+            "circular_imports_computed": true,
+            "circular_imports_shown": intel.circular_imports.len(),
+            "circular_imports_total": intel.circular_imports_total,
+            "circular_imports_truncated": intel.circular_imports_truncated(),
+            "hotspots_computed": intel.hotspots_computed,
+            "hotspots_unavailable_reason": intel.hotspots_unavailable_reason,
+            "hotspots_shown": intel.hotspots.len(),
+            "hotspots_total": intel.hotspots_total,
+            "hotspots_truncated": intel.hotspots_truncated(),
+            "hotspots_churn_truncated": intel.hotspots_churn_truncated,
+        },
         "generation_id": Value::Null,
     }))
 }
@@ -1432,5 +1538,92 @@ mod tests {
             html.contains("100 of 150 listed"),
             "the rendered page prints the capped N of M count"
         );
+    }
+
+    #[test]
+    fn build_payload_forwards_graph_intel_panels_and_provenance() {
+        let mut g = graph();
+        g["meta"] = json!({
+            "generation_id": 42,
+            "god_nodes": [
+                {"id": "a.py", "path": "a.py", "in_degree": 12, "out_degree": 3, "degree": 15}
+            ],
+            "circular_imports": [
+                ["a.py", "b.py", "a.py"]
+            ],
+            "hotspots": [
+                {"path": "a.py", "churn": 24, "coupling": 15, "score": 360.0}
+            ],
+            "devmap_rust": {
+                "god_nodes_computed": true,
+                "god_nodes_shown": 1,
+                "god_nodes_total": 4,
+                "god_nodes_truncated": true,
+                "circular_imports_computed": true,
+                "circular_imports_shown": 1,
+                "circular_imports_total": 2,
+                "circular_imports_truncated": true,
+                "hotspots_computed": true,
+                "hotspots_unavailable_reason": null,
+                "hotspots_shown": 1,
+                "hotspots_total": 3,
+                "hotspots_truncated": true,
+                "hotspots_churn_truncated": true
+            }
+        });
+
+        let payload = build_payload(&g, &VizOptions::default());
+        assert_eq!(payload["god_nodes"], g["meta"]["god_nodes"]);
+        assert_eq!(payload["circular_imports"], g["meta"]["circular_imports"]);
+        assert_eq!(payload["hotspots"], g["meta"]["hotspots"]);
+        assert_eq!(payload["meta"]["god_nodes_computed"], json!(true));
+        assert_eq!(payload["meta"]["god_nodes_shown"], json!(1));
+        assert_eq!(payload["meta"]["god_nodes_total"], json!(4));
+        assert_eq!(payload["meta"]["god_nodes_truncated"], json!(true));
+        assert_eq!(payload["meta"]["circular_imports_computed"], json!(true));
+        assert_eq!(payload["meta"]["circular_imports_shown"], json!(1));
+        assert_eq!(payload["meta"]["circular_imports_total"], json!(2));
+        assert_eq!(payload["meta"]["circular_imports_truncated"], json!(true));
+        assert_eq!(payload["meta"]["hotspots_computed"], json!(true));
+        assert_eq!(payload["meta"]["hotspots_unavailable_reason"], Value::Null);
+        assert_eq!(payload["meta"]["hotspots_shown"], json!(1));
+        assert_eq!(payload["meta"]["hotspots_total"], json!(3));
+        assert_eq!(payload["meta"]["hotspots_truncated"], json!(true));
+        assert_eq!(payload["meta"]["hotspots_churn_truncated"], json!(true));
+
+        // Deterministic serialization across repeated calls.
+        let second = build_payload(&g, &VizOptions::default());
+        assert_eq!(
+            serde_json::to_string(&payload).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+
+        // Absent intel fields stay honest: empty lists with computed = false and reason preserved.
+        let mut unavailable = graph();
+        unavailable["meta"] = json!({
+            "generation_id": 43,
+            "devmap_rust": {
+                "hotspots_computed": false,
+                "hotspots_unavailable_reason": "no git history in window"
+            }
+        });
+        let uncomputed = build_payload(&unavailable, &VizOptions::default());
+        assert_eq!(uncomputed["god_nodes"], json!([]));
+        assert_eq!(uncomputed["circular_imports"], json!([]));
+        assert_eq!(uncomputed["hotspots"], json!([]));
+        assert_eq!(uncomputed["meta"]["god_nodes_computed"], json!(false));
+        assert_eq!(uncomputed["meta"]["god_nodes_shown"], json!(0));
+        assert_eq!(uncomputed["meta"]["god_nodes_total"], json!(0));
+        assert_eq!(uncomputed["meta"]["god_nodes_truncated"], json!(false));
+        assert_eq!(
+            uncomputed["meta"]["circular_imports_computed"],
+            json!(false)
+        );
+        assert_eq!(uncomputed["meta"]["hotspots_computed"], json!(false));
+        assert_eq!(
+            uncomputed["meta"]["hotspots_unavailable_reason"],
+            json!("no git history in window")
+        );
+        assert_eq!(uncomputed["meta"]["hotspots_churn_truncated"], json!(false));
     }
 }

@@ -580,6 +580,10 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         ("devmap_dead_symbols", json!({})),
         ("devmap_skeleton", json!({"file": "core.py"})),
         ("devmap_clones", json!({})),
+        ("devmap_bloat", json!({})),
+        ("devmap_intel", json!({})),
+        ("devmap_diagnostics", json!({"check": "dead_symbols"})),
+        ("devmap_architecture", json!({})),
         (
             "devmap_preview",
             json!({"file": "core.py", "content": "def helper(rows):\n    return 0\n"}),
@@ -615,6 +619,10 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
             ("devmap_blast", json!({"since": base})),
             ("devmap_routes", json!({})),
             ("devmap_api_impact", json!({"route": "/api/items"})),
+            (
+                "devmap_semantic_conflicts",
+                json!({"target_a": base, "target_b": "HEAD"}),
+            ),
         ],
         None => Vec::new(),
     };
@@ -639,7 +647,11 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
             Some(git_store)
                 if matches!(
                     *tool,
-                    "devmap_suspects" | "devmap_blast" | "devmap_routes" | "devmap_api_impact"
+                    "devmap_suspects"
+                        | "devmap_blast"
+                        | "devmap_routes"
+                        | "devmap_api_impact"
+                        | "devmap_semantic_conflicts"
                 ) =>
             {
                 git_store
@@ -765,15 +777,17 @@ async fn the_route_views_and_cypher_answer_over_mcp() {
     );
 }
 
-/// A store whose analysis is the given one, over a corpus holding a private
-/// pair that call only each other — a component nothing outside reaches, which
-/// a one-hop inbound join cannot see because each member has an inbound edge.
+/// A store whose analysis is the given one, over a corpus holding a pair that
+/// call only each other — a component nothing outside reaches, which a one-hop
+/// inbound join cannot see because each member has an inbound edge. The names
+/// carry no `_` prefix: since #300 the shared liveness guards skip
+/// `_`-prefixed symbols, so a `_ping`/`_pong` pair is never a candidate.
 fn dead_cluster_corpus(shape: impl FnOnce(&mut devmap_analyze::AnalysisSummary)) -> Arc<StoreSlot> {
     let files = [
         ("core.py", "def helper(rows):\n    return sum(rows)\n"),
         (
             "orphans.py",
-            "def _ping(n):\n    return _pong(n - 1)\n\n\ndef _pong(n):\n    return _ping(n - 1)\n",
+            "def ping(n):\n    return pong(n - 1)\n\n\ndef pong(n):\n    return ping(n - 1)\n",
         ),
     ];
     let extractions: Vec<_> = files
@@ -823,8 +837,8 @@ async fn the_dead_tool_carries_and_declares_dead_clusters() {
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        members.iter().any(|m| m.ends_with("_ping"))
-            && members.iter().any(|m| m.ends_with("_pong")),
+        members.iter().any(|m| m.ends_with("::ping"))
+            && members.iter().any(|m| m.ends_with("::pong")),
         "the mutually-recursive pair is one dead cluster: {structured}"
     );
     assert!(
@@ -893,6 +907,123 @@ async fn a_refused_component_pass_arrives_as_dead_clusters_incomplete() {
         structured_content_violation("devmap_dead_symbols", &structured),
         None
     );
+}
+
+#[tokio::test]
+async fn the_dead_tool_supports_filters_and_declares_unreachable_and_unwired_fields() {
+    let extractions = vec![
+        devmap_extract::extract_file(
+            "src/billing/unused.py",
+            "def _ping():\n    return _pong()\n\ndef _pong():\n    return _ping()\n\ndef _lonely_fn():\n    return 1\n\nclass Box:\n    def _lonely_method(self):\n        return 2\n",
+        ),
+        devmap_extract::extract_file(
+            "pkg/legacy/old.go",
+            "package legacy\n\nfunc oldHelper() int { return 1 }\n",
+        ),
+    ];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolution");
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().expect("store");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("generation");
+    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::new(store)));
+
+    // Unfiltered call returns unreachable_files, unwired_candidates, unwired_excluded
+    let unfiltered = dead_answer(&slot).await;
+    assert_eq!(
+        structured_content_violation("devmap_dead_symbols", &unfiltered),
+        None
+    );
+    assert!(
+        unfiltered["unreachable_files"].is_array(),
+        "unreachable_files must be present: {unfiltered}"
+    );
+    assert!(
+        unfiltered["unwired_candidates"].is_array(),
+        "unwired_candidates must be present: {unfiltered}"
+    );
+    assert!(
+        unfiltered["unwired_excluded"].is_object(),
+        "unwired_excluded must be present: {unfiltered}"
+    );
+    assert!(
+        unfiltered.get("unwired_incomplete").is_none(),
+        "clean scan must not set unwired_incomplete: {unfiltered}"
+    );
+
+    // Filtered call using path, language, kind, min_confidence
+    let frame = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "devmap_dead_symbols",
+            "arguments": {
+                "path": "src/billing/",
+                "language": "python",
+                "kind": "class",
+                "min_confidence": 0.3
+            }
+        }
+    })
+    .to_string();
+    let response = handle_line(&slot, &frame).await.expect("answered");
+    assert_eq!(response["result"]["isError"], json!(false), "{response}");
+    let filtered = &response["result"]["structuredContent"];
+    assert_eq!(
+        structured_content_violation("devmap_dead_symbols", filtered),
+        None
+    );
+    let items = filtered["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1, "only Box matches: {filtered}");
+    assert_eq!(items[0]["symbol_name"], json!("Box"));
+    assert_eq!(filtered["shown"], json!(1));
+    assert_eq!(filtered["hidden"], json!(0));
+    assert_eq!(filtered["total"], json!(1));
+    let unwired: Vec<&str> = filtered["unwired_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        unwired.iter().all(|p| p.starts_with("src/billing/")),
+        "unwired_candidates must be filtered by path/language: {unwired:?}"
+    );
+
+    // Schema declares the new input and output fields
+    let spec = tool_specs()
+        .into_iter()
+        .find(|spec| spec["name"] == "devmap_dead_symbols")
+        .expect("dead tool declared");
+    let input_props = &spec["inputSchema"]["properties"];
+    for key in [
+        "path",
+        "paths",
+        "language",
+        "languages",
+        "kind",
+        "kinds",
+        "min_confidence",
+    ] {
+        assert!(
+            input_props.get(key).is_some(),
+            "inputSchema must declare {key}: {spec}"
+        );
+    }
+    let output_props = &spec["outputSchema"]["properties"];
+    for key in [
+        "unreachable_files",
+        "unwired_candidates",
+        "unwired_excluded",
+        "unwired_incomplete",
+    ] {
+        assert!(
+            output_props.get(key).is_some(),
+            "outputSchema must declare {key}: {spec}"
+        );
+    }
 }
 
 /// The validator has to be able to fail, or the test above is a tautology.

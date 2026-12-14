@@ -608,12 +608,12 @@ fn streaming_code_graph_preserves_unreadable_source_provenance() {
 }
 
 #[test]
-fn migrated_v34_to_v35_store_matches_fresh_v35_across_all_surfaces() {
-    let f = build_fixture("migrated_v35");
+fn migrated_v37_to_v38_store_matches_fresh_v38_across_all_surfaces() {
+    let f = build_fixture("migrated_v38");
 
     // Checkpoint WAL so the copied single file contains the full database, then
-    // strip v35 columns back to schema 34 and reopen with Store::open to
-    // exercise the real v34 -> v35 migration backfill path end-to-end.
+    // strip v38 columns back to schema 37 and reopen with Store::open to
+    // exercise the real v37 -> v38 migration backfill path end-to-end.
     let src_db = f._dir.join("devmap.sqlite");
     {
         let conn = rusqlite::Connection::open(&src_db).unwrap();
@@ -630,7 +630,7 @@ fn migrated_v34_to_v35_store_matches_fresh_v35_across_all_surfaces() {
              ALTER TABLE payload_nodes DROP COLUMN end_line;
              ALTER TABLE payload_routes DROP COLUMN start_line;
              ALTER TABLE payload_routes DROP COLUMN end_line;
-             PRAGMA user_version = 34;",
+             PRAGMA user_version = 37;",
         )
         .unwrap();
     }

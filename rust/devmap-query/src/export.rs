@@ -355,7 +355,11 @@ pub fn export_graphml_from_store<W: std::io::Write>(
         .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
     let edge_index = store.generation_edges()?;
     let repo_root = store.latest_repo_root()?;
-    let flags = crate::code_graph::compute_store_file_flags(store, edge_index.as_deref())?;
+    let flags = crate::code_graph::compute_store_file_flags(
+        store,
+        edge_index.as_deref(),
+        analysis.unwired.as_ref(),
+    )?;
 
     let dead: std::collections::BTreeSet<String> = analysis
         .dead_symbols
