@@ -71,7 +71,9 @@ struct StatusResponseDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     is_fresh: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    source_freshness: Option<bool>,
+    source_freshness: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_freshness_verified: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     analyzer_freshness: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

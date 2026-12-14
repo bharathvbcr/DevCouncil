@@ -34,7 +34,7 @@ use crate::{DEFAULT_MAX_FILE_BYTES, build_walker, open_for_search, resolve_roots
 // Bumped to 4 with `lexical::store::SCHEMA`, which gained the coverage fields
 // `rank` reports. The pointer is checked first, so a cache written by the
 // previous build is refused here with the remedy, not by `Reader::open`.
-const CACHE_SCHEMA: u32 = 4;
+pub const CACHE_SCHEMA: u32 = 4;
 
 // The slot's number must never fall behind the ranked index's.
 //
@@ -105,7 +105,8 @@ const INDEX_FILES: &[&str] = &[
     "lexical.bin",
 ];
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IndexRequest {
     pub root: PathBuf,
@@ -123,9 +124,11 @@ pub struct IndexRequest {
     pub sparse: Option<PathBuf>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct IndexResponse {
     pub ok: bool,
+    pub schema_version: u32,
     pub engine: &'static str,
     /// Files the walk reached. The trigram index's ceiling does not end the
     /// walk — the ranked index goes on — so this counts past it; only the
@@ -166,7 +169,6 @@ pub struct IndexResponse {
     /// ranking that says `complete: false` can be told why without a second
     /// tool. Counts add up to `lexical_unindexed`; the sample is bounded.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    #[schemars(default)]
     pub lexical_unindexed_by_class: BTreeMap<&'static str, LeftOut>,
     /// The ceiling that stopped the ranked build, if one did: its own
     /// (`lexical_postings`) or the walk's (`files`, `duration`, `input_bytes`).
@@ -187,7 +189,6 @@ pub struct IndexResponse {
     /// is stale, which is otherwise invisible: the build succeeds and the
     /// ranking is simply missing files nobody asked about.
     #[serde(skip_serializing_if = "is_zero")]
-    #[schemars(default)]
     pub lexical_unmatched: usize,
 }
 
@@ -201,7 +202,8 @@ fn is_zero(value: &usize) -> bool {
 const LEFT_OUT_SAMPLE: usize = 50;
 
 /// One cause for leaving an admissible file out of the ranked index.
-#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct LeftOut {
     pub count: usize,
     pub sample: Vec<String>,
@@ -222,7 +224,8 @@ impl IndexResponse {
     }
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct SearchIndex {
     pub status: &'static str,
     pub reason: Option<String>,
@@ -625,6 +628,7 @@ fn build_with_limits(
     let mut evidence = FileEvidence::default();
     let mut response = IndexResponse {
         ok: true,
+        schema_version: crate::SCHEMA_VERSION,
         engine: "tgrep-core",
         files_seen: 0,
         files_indexed: 0,

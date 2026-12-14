@@ -204,37 +204,6 @@
       ],
       "type": "object"
     },
-    "FramingVersionMismatchEnvelope": {
-      "properties": {
-        "client_version": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "code": {
-          "type": "string"
-        },
-        "error": {
-          "type": "string"
-        },
-        "ok": {
-          "type": "boolean"
-        },
-        "server_version": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "ok",
-        "code",
-        "error",
-        "client_version",
-        "server_version"
-      ],
-      "type": "object"
-    },
     "GapHistoryItemDto": {
       "properties": {
         "first_seen_run": {
@@ -1198,6 +1167,25 @@
       ],
       "type": "object"
     },
+    "UnsupportedProtocolVersionEnvelope": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "code",
+        "error"
+      ],
+      "type": "object"
+    },
     "VersionResponse": {
       "properties": {
         "component": {
@@ -1208,6 +1196,11 @@
         },
         "ok": {
           "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "version": {
           "type": "string"
@@ -1222,17 +1215,38 @@
         "id",
         "component",
         "version",
+        "schema_version",
         "workbench_schema"
       ],
       "type": "object"
     },
     "WorkErrorResponse": {
       "properties": {
+        "cap": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "code": {
           "type": "string"
         },
+        "current": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "error": {
           "type": "string"
+        },
+        "limit": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "ok": {
           "type": "boolean"
@@ -1270,9 +1284,6 @@
     },
     "evidence_list": {
       "$ref": "#/$defs/EvidenceListResponse"
-    },
-    "framing_version_mismatch": {
-      "$ref": "#/$defs/FramingVersionMismatchEnvelope"
     },
     "gap_history": {
       "$ref": "#/$defs/GapHistoryResponse"
@@ -1337,6 +1348,9 @@
     "task": {
       "$ref": "#/$defs/TaskResponse"
     },
+    "unsupported_protocol_version": {
+      "$ref": "#/$defs/UnsupportedProtocolVersionEnvelope"
+    },
     "version": {
       "$ref": "#/$defs/VersionResponse"
     },
@@ -1374,7 +1388,7 @@
     "run_get",
     "handoff_get",
     "work_error",
-    "framing_version_mismatch",
+    "unsupported_protocol_version",
     "error_envelope"
   ],
   "title": "DevCouncil dcstore stdio v1 contract",

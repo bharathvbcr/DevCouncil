@@ -1,7 +1,8 @@
 {
   "$comment": "Generated from Rust wire types in rust/dc-grep by stdio_schema_matches_rust_types; regenerate with DC_UPDATE_SCHEMA=1. Additive-only within v1.",
   "$defs": {
-    "ErrorEnvelope": {
+    "ErrorResponse": {
+      "description": "The error envelope emitted on stdout when a command fails (exit code 2).",
       "properties": {
         "error": {
           "type": "string"
@@ -17,7 +18,11 @@
       "type": "object"
     },
     "HealthCapabilities": {
+      "description": "Optional request flags supported by this `dcgrep` binary.",
       "properties": {
+        "exclude_paths": {
+          "type": "boolean"
+        },
         "fixed_strings": {
           "type": "boolean"
         },
@@ -55,11 +60,13 @@
         "precompose_unicode",
         "include_devcouncil",
         "ignore_dot_ignore",
-        "include_git_tracked"
+        "include_git_tracked",
+        "exclude_paths"
       ],
       "type": "object"
     },
     "HealthLimits": {
+      "description": "Ceilings reported by `dcgrep health` so clients do not hard-code stale copies.",
       "properties": {
         "max_list_results": {
           "format": "uint",
@@ -79,6 +86,7 @@
       "type": "object"
     },
     "HealthResponse": {
+      "description": "The answer to `dcgrep health`.",
       "properties": {
         "capabilities": {
           "$ref": "#/$defs/HealthCapabilities"
@@ -293,6 +301,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "traversal_complete": {
           "description": "No ceiling stopped the trigram index; this does not assert every file\nwas indexable. It says nothing of the ranked index, which has its own\n`lexical_limit_reason` — the two ceilings are separate and either can\nbite alone.",
           "type": "boolean"
@@ -305,6 +318,7 @@
       },
       "required": [
         "ok",
+        "schema_version",
         "engine",
         "files_seen",
         "files_indexed",
@@ -436,6 +450,11 @@
           },
           "type": "array"
         },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "skipped": {
           "$ref": "#/$defs/Skipped"
         },
@@ -445,6 +464,7 @@
       },
       "required": [
         "ok",
+        "schema_version",
         "count",
         "paths",
         "skipped",
@@ -574,6 +594,11 @@
         "query": {
           "type": "string"
         },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "stale_files": {
           "description": "Returned files whose indexed copy no longer matches the disk.",
           "format": "uint",
@@ -613,6 +638,7 @@
       },
       "required": [
         "ok",
+        "schema_version",
         "query",
         "count",
         "files",
@@ -636,6 +662,14 @@
           "default": false,
           "description": "Match without regard to case. Off by default, matching the walker this\nreplaced; `(?i)` in the pattern has always worked and still does.",
           "type": "boolean"
+        },
+        "exclude_paths": {
+          "default": [],
+          "description": "Exact repository-relative, forward-slashed file paths to skip before\nopening or counting. Excluded paths are omitted from matches,\n`files_searched`, `files_pruned`, and `skipped`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "fixed_strings": {
           "default": false,
@@ -768,6 +802,11 @@
         "pattern": {
           "type": "string"
         },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "skipped": {
           "$ref": "#/$defs/Skipped"
         },
@@ -778,6 +817,7 @@
       },
       "required": [
         "ok",
+        "schema_version",
         "pattern",
         "count",
         "matches",
@@ -861,6 +901,11 @@
     },
     "VersionResponse": {
       "properties": {
+        "cache_schema": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "component": {
           "type": "string"
         },
@@ -870,6 +915,11 @@
         "ok": {
           "type": "boolean"
         },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "version": {
           "type": "string"
         }
@@ -878,7 +928,9 @@
         "ok",
         "id",
         "component",
-        "version"
+        "version",
+        "schema_version",
+        "cache_schema"
       ],
       "type": "object"
     }
@@ -888,7 +940,7 @@
   "description": "Canonical Draft 2020-12 schema root covering every `dcgrep` stdio\ncommand request and response envelope.",
   "properties": {
     "error_envelope": {
-      "$ref": "#/$defs/ErrorEnvelope"
+      "$ref": "#/$defs/ErrorResponse"
     },
     "files_request": {
       "$ref": "#/$defs/ListRequest"

@@ -28,6 +28,8 @@ mod a_minified_bundle_is_not_parsed;
 mod a_receiver_is_not_its_operator;
 mod a_subprocess_is_bounded_in_time_and_bytes;
 #[cfg(feature = "parse")]
+mod access_mode_extraction;
+#[cfg(feature = "parse")]
 mod adversarial_corpus;
 #[cfg(feature = "parse")]
 mod allow_unwired_and_dynamic_imports;
@@ -59,6 +61,8 @@ mod budget_pathological_through_retry;
 #[cfg(feature = "parse")]
 mod budget_retry;
 #[cfg(feature = "parse")]
+mod buildfiles_extraction;
+#[cfg(feature = "parse")]
 mod c_family;
 mod cache_tag_security;
 #[cfg(feature = "parse")]
@@ -83,6 +87,8 @@ mod extract_all_bench;
 #[cfg(feature = "parse")]
 mod extract_bindings;
 #[cfg(feature = "parse")]
+mod field_symbols_and_private_globals;
+#[cfg(feature = "parse")]
 mod file_liveness_eligibility;
 #[cfg(feature = "parse")]
 mod grammar_matrix;
@@ -105,6 +111,8 @@ mod kotlin_settled_tables;
 mod kotlin_silent_loss;
 #[cfg(feature = "parse")]
 mod langcalls_erlang_pascal;
+#[cfg(feature = "parse")]
+mod langcalls_hcl_proto_powershell;
 #[cfg(feature = "parse")]
 mod langcalls_jvm_dotnet;
 #[cfg(feature = "parse")]
@@ -147,6 +155,8 @@ mod one_ignore_owner;
 mod parse_repair_regressions;
 mod path_policy_and_excludes;
 #[cfg(feature = "parse")]
+mod php_namespace_extract;
+#[cfg(feature = "parse")]
 mod powershell_stays_pattern_recovered;
 #[cfg(feature = "parse")]
 mod python_attack3_fixes;
@@ -166,6 +176,8 @@ mod reliability_source_reads;
 mod retry_phase_deadline_is_a_hard_bound;
 #[cfg(feature = "parse")]
 mod rust_method_impls;
+#[cfg(feature = "parse")]
+mod rust_path_qualifiers;
 #[cfg(feature = "parse")]
 mod rust_prelude_facts;
 #[cfg(feature = "parse")]

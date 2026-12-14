@@ -1865,7 +1865,8 @@
             "null"
           ]
         },
-        "source_freshness": {
+        "source_freshness": true,
+        "source_freshness_verified": {
           "type": [
             "boolean",
             "null"

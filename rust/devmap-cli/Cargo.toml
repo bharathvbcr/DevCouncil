@@ -51,8 +51,10 @@ devmap-resolve = { path = "../devmap-resolve" }
 devmap-analyze = { path = "../devmap-analyze" }
 devmap-store = { path = "../devmap-store" }
 devmap-query = { path = "../devmap-query" }
+devmap-wire-budget = { path = "../devmap-wire-budget" }
 dc-regress = { path = "../dc-regress" }
 dc-regress-store = { path = "../dc-regress-store" }
+dc-breaking-check = { path = "../dc-breaking-check" }
 devmap-serve = { path = "../devmap-serve" }
 toml = { workspace = true, features = ["display"] }
 clap.workspace = true

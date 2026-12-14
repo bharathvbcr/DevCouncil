@@ -12,112 +12,20 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use dc_proc::cli::{collect_args, quote, wants_version};
+use dc_proc::cli::{collect_args, version_object, wants_version};
 use dc_verify::bounded::{MAX_CHECK_BYTES, decode_lossy, read_bounded};
 use dc_verify::rigor::{
     Finding, Severity, Strength, detect_lean_tcb_report_with_root, detect_runner_hijack_with,
     detect_stubs_report, intersect_coverage, scan_secrets,
 };
-use dc_verify::{classify_scope, normalize_candidate, parse_unified};
-use schemars::JsonSchema;
-use serde::Serialize;
+use dc_verify::wire_gen::{
+    BinaryScanDegradedEntry, COMPONENT_ID, CheckResponse, ErrorResponse, HealthResponse, IDENTITY,
+    SCHEMA_VERSION, WireCoverageGap, WireFileSubstance, WireFinding, WireSubstance,
+};
+use dc_verify::{classify_scope, parse_unified};
 
 #[path = "../evidence_cli.rs"]
 mod evidence_cli;
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct ErrorEnvelope<'a> {
-    ok: bool,
-    error: &'a str,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct VersionResponse<'a> {
-    ok: bool,
-    id: &'a str,
-    component: &'a str,
-    version: &'a str,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct HealthResponse<'a> {
-    ok: bool,
-    id: &'a str,
-    component: &'a str,
-    version: &'a str,
-    verifier: &'a str,
-    schema_version: u32,
-    evidence_schema_versions: Vec<u32>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct SubstanceFileDto<'a> {
-    path: &'a str,
-    added_lines: usize,
-    substantive_lines: usize,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct SubstanceDto<'a> {
-    added_lines: usize,
-    substantive_lines: usize,
-    trivial: usize,
-    moved: usize,
-    repeated: usize,
-    generated: usize,
-    judged: bool,
-    low: bool,
-    files: Vec<SubstanceFileDto<'a>>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct FindingDto<'a> {
-    gate: &'static str,
-    severity: &'static str,
-    strength: &'static str,
-    path: &'a str,
-    line: u32,
-    evidence: &'a str,
-    message: &'a str,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct CoverageGapDto<'a> {
-    path: &'a str,
-    added_lines: usize,
-    uncovered_lines: &'a [u32],
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct CheckResponse<'a> {
-    ok: bool,
-    files: usize,
-    stub_ast_parsed_files: usize,
-    runner_hijack_checked: bool,
-    lean_tcb_checked: bool,
-    in_scope: &'a [String],
-    orphans: &'a [String],
-    untouched_planned: &'a [String],
-    findings: Vec<FindingDto<'a>>,
-    coverage_unmeasured: &'a [String],
-    coverage_gaps: Vec<CoverageGapDto<'a>>,
-    coverage_skipped_by_type: &'a [String],
-    substance: SubstanceDto<'a>,
-    stub_ast_degraded: Vec<String>,
-}
-
-fn render_json<T: Serialize>(value: &T) -> Result<String, String> {
-    serde_json::to_string(value)
-        .map_err(|err| format!("result could not be rendered as JSON: {err}"))
-}
-
-fn render_error(message: &str) -> String {
-    serde_json::to_string(&ErrorEnvelope {
-        ok: false,
-        error: message,
-    })
-    .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":{}}}", quote(message)))
-}
 
 /// Replaces the default panic hook, which prints the panic message.
 ///
@@ -150,13 +58,22 @@ fn test_panic() {
 #[cfg(not(debug_assertions))]
 fn test_panic() {}
 
+fn serialize_error(message: &str) -> String {
+    serde_json::to_string(&ErrorResponse {
+        ok: false,
+        error: message.to_string(),
+    })
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"failed to serialize error response"}"#.to_string())
+}
+
 fn main() -> ExitCode {
     install_panic_hook();
     test_panic();
     let args = match collect_args() {
         Ok(args) => args,
         Err(message) => {
-            dc_proc::respond!("{}", render_error(&message));
+            let json = serialize_error(&message);
+            dc_proc::respond!("{json}");
             return ExitCode::from(2);
         }
     };
@@ -166,25 +83,24 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(message) => {
-            dc_proc::respond!("{}", render_error(&message));
+            let json = serialize_error(&message);
+            dc_proc::respond!("{json}");
             ExitCode::from(2)
         }
     }
 }
 
 const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root"];
-const IDENTITY: &str = "dc-verify";
-const COMPONENT_ID: &str = "dcverify";
-const SCHEMA_VERSION: u32 = 1;
 
 fn run(args: &[String]) -> Result<String, String> {
     if wants_version(args) {
-        return render_json(&VersionResponse {
-            ok: true,
-            id: COMPONENT_ID,
-            component: IDENTITY,
-            version: env!("CARGO_PKG_VERSION"),
-        });
+        let schema_version = SCHEMA_VERSION.to_string();
+        return Ok(version_object(
+            COMPONENT_ID,
+            IDENTITY,
+            env!("CARGO_PKG_VERSION"),
+            &[("schema_version", &schema_version)],
+        ));
     }
     if args.first().is_some_and(|arg| arg == "evidence-check") {
         return evidence_cli::run(&args[1..]);
@@ -232,15 +148,16 @@ fn run(args: &[String]) -> Result<String, String> {
     }
 
     match positional.first().copied() {
-        Some("health") => render_json(&HealthResponse {
+        Some("health") => serde_json::to_string(&HealthResponse {
             ok: true,
-            id: COMPONENT_ID,
-            component: IDENTITY,
-            version: env!("CARGO_PKG_VERSION"),
-            verifier: IDENTITY,
+            id: COMPONENT_ID.to_string(),
+            component: IDENTITY.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            verifier: IDENTITY.to_string(),
             schema_version: SCHEMA_VERSION,
-            evidence_schema_versions: vec![1],
-        }),
+            evidence_schema_versions: vec![dc_evidence::SCHEMA_VERSION],
+        })
+        .map_err(|e| format!("serializing health response: {e}")),
         Some("check") | None => check(
             &planned,
             coverage_path.as_deref(),
@@ -335,13 +252,18 @@ fn check(
     let mut lean_checked_files = lean_tcb.checked_files;
     // A binary marker with no hunk carries none of the file's bytes. A text
     // hunk elsewhere in the same diff does not make that path scanned.
-    let mut binary_degraded = Vec::new();
+    let mut stub_degraded: Vec<String> = stubs
+        .unparsed
+        .iter()
+        .map(|u| format!("{}: {}", u.path, u.reason))
+        .collect();
+    let mut binary_degraded: Vec<BinaryScanDegradedEntry> = Vec::new();
     scan_binary_paths(
         &diff,
         &files,
-        &scope.in_scope,
         root,
         &mut findings,
+        &mut stub_degraded,
         &mut binary_degraded,
         &mut lean_checked_files,
     );
@@ -371,18 +293,9 @@ fn check(
     // could not run and therefore no `substance_skipped_reason` to invent.
     let substance = dc_verify::substance::measure(&files);
 
-    // Files the tree could not analyse, which took the weaker substring
-    // checks. Additive: a host that does not read it sees the reply it
-    // always did.
-    let mut degraded: Vec<String> = stubs
-        .unparsed
-        .iter()
-        .map(|u| format!("{}: {}", u.path, u.reason))
-        .collect();
-    degraded.extend(binary_degraded);
-
-    render_json(&CheckResponse {
+    let response = CheckResponse {
         ok: true,
+        schema_version: SCHEMA_VERSION,
         // Changed paths, not diff entries: a rename is two, and scope
         // classification judged both.
         files: dc_verify::changed_paths(&files).count(),
@@ -391,19 +304,24 @@ fn check(
         stub_ast_parsed_files: stubs.parsed_files,
         runner_hijack_checked: true,
         lean_tcb_checked: lean_checked_files > 0,
-        in_scope: &scope.in_scope,
-        orphans: &scope.orphans,
-        untouched_planned: &scope.untouched_planned,
-        findings: build_findings(&findings),
-        coverage_unmeasured: &coverage.unmeasured,
-        coverage_gaps: build_coverage_gaps(&coverage),
+        in_scope: scope.in_scope,
+        orphans: scope.orphans,
+        untouched_planned: scope.untouched_planned,
+        findings: to_wire_findings(&findings),
+        coverage_unmeasured: coverage.unmeasured,
+        coverage_gaps: to_wire_coverage_gaps(&coverage.gaps),
         // Reported even though nothing blocks on it. A file the gate did not
         // ask about used to leave the reply with no trace, which reads exactly
         // like a file that was measured and clean.
-        coverage_skipped_by_type: &coverage.skipped_by_type,
-        substance: build_substance(&substance),
-        stub_ast_degraded: degraded,
-    })
+        coverage_skipped_by_type: coverage.skipped_by_type,
+        substance: to_wire_substance(&substance),
+        // Files the tree could not analyse, which took the weaker substring
+        // checks.
+        stub_ast_degraded: stub_degraded,
+        // Binary files the secret scan could not read from the working tree.
+        binary_scan_degraded: binary_degraded,
+    };
+    serde_json::to_string(&response).map_err(|e| format!("serializing check response: {e}"))
 }
 
 /// Coverage file, bounded by [`MAX_CHECK_BYTES`]. The length of a regular
@@ -451,42 +369,29 @@ fn unbounded_device(kind: &std::fs::FileType) -> bool {
     }
 }
 
-/// What `dcverify` writes between a path and its reason when the secret scan
-/// could not read a binary file's bytes.
-///
-/// `stub_ast_degraded` is the one degradation list on the wire, and the JSON
-/// contract is public, so this kind of entry has no key of its own: the kind is
-/// in the text, and the Go host (`dcverify.BinaryScanSkippedMarker`) reads it
-/// from there. An entry that said only "path: reason" read as a stub-detection
-/// fallback, and an operator could not tell a credential scan had skipped a
-/// file.
-const BINARY_SCAN_SKIPPED: &str = ": secret scan skipped (";
-
-fn binary_scan_skipped(path: &str, reason: &str) -> String {
-    format!("{path}{BINARY_SCAN_SKIPPED}binary file not read: {reason})")
-}
-
-/// Planned paths whose diff section is a binary marker and no hunk.
+/// Non-deleted paths whose diff section is a binary marker and no hunk.
 ///
 /// Their bytes are not in the diff. Read the working-tree file under the
-/// same cap, without following a symlink, and secret-scan it. A path that
-/// cannot be read degrades the verdict instead of scanning clean. A path the
-/// diff deletes has no working-tree file, so there is nothing to read and it
-/// is not asked for.
+/// same cap, without following a symlink, and scan it whether or not the path
+/// is in scope. A path that cannot be read degrades the verdict instead of
+/// scanning clean. A path the diff deletes has no working-tree file, so there
+/// is nothing to read and it is not asked for.
 ///
-/// A file in a language the stub checks parse is also stub-scanned, from the
-/// bytes just read. git marks a source file binary when it holds a NUL byte or
-/// when `.gitattributes` says `-diff`, and then prints no hunk, so the stub
-/// scan the diff feeds would otherwise never see it. The file's lines are all
-/// treated as added: the diff does not say which changed. A file the tree
-/// could not analyse, or too large for it, is reported degraded like any other.
+/// A file in a language the stub checks parse is also stub-, runner-hijack-,
+/// and Lean-TCB-scanned from the bytes just read. git marks a source file
+/// binary when it holds a NUL byte or when `.gitattributes` says `-diff`, and
+/// then prints no hunk, so the diff-fed scans would otherwise never see it.
+/// The file's lines are all treated as added: the diff does not say which
+/// changed. A file the tree could not analyse, or too large for it, is
+/// reported degraded like any other.
+#[allow(clippy::too_many_arguments)]
 fn scan_binary_paths(
     diff: &str,
     files: &[dc_verify::FileDiff],
-    in_scope: &[String],
     root: Option<&std::path::Path>,
     findings: &mut Vec<Finding>,
-    degraded: &mut Vec<String>,
+    stub_degraded: &mut Vec<String>,
+    binary_degraded: &mut Vec<BinaryScanDegradedEntry>,
     lean_checked_files: &mut usize,
 ) {
     for section in binary_sections_without_hunks(diff) {
@@ -494,30 +399,35 @@ fn scan_binary_paths(
         // has already named the file (rename and copy lines included), so the
         // path comes from there and not from re-reading the header.
         let Some(parsed) = files.get(section) else {
-            degraded.push(binary_scan_skipped(
-                "a binary section",
-                "the diff parser did not name it",
-            ));
+            binary_degraded.push(BinaryScanDegradedEntry {
+                path: "a binary section".to_string(),
+                reason: "the diff parser did not name it".to_string(),
+            });
             continue;
         };
-        // Scope membership uses the normalized spelling, which is what planned
-        // paths are stored as. The file that is opened, and the path on the
-        // finding, stay the diff's own spelling: on Unix `assets\blob.bin` is
-        // a different file from `assets/blob.bin`, and normalizing before the
-        // open scanned the slash file and reported it clean.
+        // Keep the diff's own spelling for the open and on findings: on Unix
+        // `assets\blob.bin` is a different file from `assets/blob.bin`, and
+        // normalizing before the open scanned the slash file and reported it
+        // clean.
         let spelled = &parsed.path;
-        let normalized = normalize_candidate(spelled);
-        if !in_scope.iter().any(|p| p == &normalized) {
-            continue;
-        }
         if !parsed.added_lines.is_empty() {
             continue;
         }
         match read_binary_post_image(root, spelled) {
             Ok(text) => {
-                scan_binary_text(root, spelled, &text, findings, degraded, lean_checked_files);
+                scan_binary_text(
+                    root,
+                    spelled,
+                    &text,
+                    findings,
+                    stub_degraded,
+                    lean_checked_files,
+                );
             }
-            Err(reason) => degraded.push(binary_scan_skipped(spelled, &reason)),
+            Err(reason) => binary_degraded.push(BinaryScanDegradedEntry {
+                path: spelled.clone(),
+                reason,
+            }),
         }
     }
 }
@@ -799,7 +709,7 @@ fn read_post_image(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Builds the typed substance measurement DTO.
+/// Converts the substance measurement into its typed v2 wire representation.
 ///
 /// `judged` is on the wire beside the counts rather than left for the caller to
 /// re-derive from `added_lines`. The threshold that decides it is this crate's
@@ -808,8 +718,8 @@ fn read_post_image(
 ///
 /// No ratio: see `SubstanceReport`. The five class counts sum to `added_lines`,
 /// which is what lets a reader check the arithmetic rather than trust it.
-fn build_substance(report: &dc_verify::substance::SubstanceReport) -> SubstanceDto<'_> {
-    SubstanceDto {
+fn to_wire_substance(report: &dc_verify::substance::SubstanceReport) -> WireSubstance {
+    WireSubstance {
         added_lines: report.added_lines,
         substantive_lines: report.substantive_lines,
         trivial: report.trivial,
@@ -821,8 +731,8 @@ fn build_substance(report: &dc_verify::substance::SubstanceReport) -> SubstanceD
         files: report
             .files
             .iter()
-            .map(|f| SubstanceFileDto {
-                path: &f.path,
+            .map(|f| WireFileSubstance {
+                path: f.path.clone(),
                 added_lines: f.added_lines,
                 substantive_lines: f.substantive_lines,
             })
@@ -830,54 +740,149 @@ fn build_substance(report: &dc_verify::substance::SubstanceReport) -> SubstanceD
     }
 }
 
-/// Builds typed finding DTOs, each carrying both axes: how much it matters and
-/// how the gate knows.
-///
-/// `strength` is additive, so `schema_version` stays 1 — the same rule dcgrep's
-/// `index` object followed. A client that does not read the field sees exactly
-/// what it saw before; one that does can stop treating a prefix match and an
-/// executed profile as the same kind of evidence.
-fn build_findings(findings: &[Finding]) -> Vec<FindingDto<'_>> {
+/// Converts findings into their typed v2 wire representation, carrying both
+/// severity and evidence strength.
+fn to_wire_findings(findings: &[Finding]) -> Vec<WireFinding> {
     findings
         .iter()
-        .map(|f| FindingDto {
-            gate: f.gate,
+        .map(|f| WireFinding {
+            gate: f.gate.to_string(),
             severity: match f.severity {
                 Severity::Blocking => "blocking",
                 Severity::Advisory => "advisory",
-            },
-            strength: f.strength.as_str(),
-            path: &f.path,
+            }
+            .to_string(),
+            strength: f.strength.as_str().to_string(),
+            path: f.path.clone(),
             line: f.line,
-            evidence: &f.evidence,
-            message: &f.message,
+            evidence: f.evidence.clone(),
+            message: f.message.clone(),
         })
         .collect()
 }
 
-fn build_coverage_gaps(report: &dc_verify::rigor::CoverageReport) -> Vec<CoverageGapDto<'_>> {
-    report
-        .gaps
-        .iter()
-        .map(|g| CoverageGapDto {
-            path: &g.path,
+fn to_wire_coverage_gaps(gaps: &[dc_verify::rigor::CoverageGap]) -> Vec<WireCoverageGap> {
+    gaps.iter()
+        .map(|g| WireCoverageGap {
+            path: g.path.clone(),
             added_lines: g.added_lines,
-            uncovered_lines: &g.uncovered_lines,
+            uncovered_lines: g.uncovered_lines.clone(),
         })
         .collect()
 }
 
 #[cfg(test)]
 mod stdio_schema_tests {
-    use super::*;
+    use schemars::JsonSchema;
     use std::path::PathBuf;
 
     #[derive(JsonSchema)]
-    #[serde(rename_all = "snake_case")]
+    #[allow(dead_code)]
+    struct ErrorEnvelope {
+        ok: bool,
+        error: String,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct VersionResponse {
+        ok: bool,
+        id: String,
+        component: String,
+        version: String,
+        schema_version: u32,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct HealthResponse {
+        ok: bool,
+        id: String,
+        component: String,
+        version: String,
+        verifier: String,
+        schema_version: u32,
+        evidence_schema_versions: Vec<u32>,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct WireFindingDto {
+        gate: String,
+        severity: String,
+        strength: String,
+        path: String,
+        line: u32,
+        evidence: String,
+        message: String,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct WireCoverageGapDto {
+        path: String,
+        added_lines: usize,
+        uncovered_lines: Vec<u32>,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct WireFileSubstanceDto {
+        path: String,
+        added_lines: usize,
+        substantive_lines: usize,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct WireSubstanceDto {
+        added_lines: usize,
+        substantive_lines: usize,
+        trivial: usize,
+        moved: usize,
+        repeated: usize,
+        generated: usize,
+        judged: bool,
+        low: bool,
+        files: Vec<WireFileSubstanceDto>,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct BinaryScanDegradedEntryDto {
+        path: String,
+        reason: String,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct CheckResponseDto {
+        ok: bool,
+        schema_version: u32,
+        files: usize,
+        stub_ast_parsed_files: usize,
+        runner_hijack_checked: bool,
+        lean_tcb_checked: bool,
+        in_scope: Vec<String>,
+        orphans: Vec<String>,
+        untouched_planned: Vec<String>,
+        findings: Vec<WireFindingDto>,
+        coverage_unmeasured: Vec<String>,
+        coverage_gaps: Vec<WireCoverageGapDto>,
+        coverage_skipped_by_type: Vec<String>,
+        substance: WireSubstanceDto,
+        stub_ast_degraded: Vec<String>,
+        binary_scan_degraded: Vec<BinaryScanDegradedEntryDto>,
+    }
+
+    #[derive(JsonSchema)]
     #[allow(dead_code)]
     enum EvidenceVerdictDto {
+        #[schemars(rename = "passed")]
         Passed,
+        #[schemars(rename = "failed")]
         Failed,
+        #[schemars(rename = "incomplete")]
         Incomplete,
     }
 
@@ -915,11 +920,11 @@ mod stdio_schema_tests {
     #[derive(JsonSchema)]
     #[allow(dead_code)]
     struct DcverifyStdioV1Contract {
-        health: HealthResponse<'static>,
-        version: VersionResponse<'static>,
-        check: CheckResponse<'static>,
+        health: HealthResponse,
+        version: VersionResponse,
+        check: CheckResponseDto,
         evidence_check: EvidenceCheckResponseDto,
-        error_envelope: ErrorEnvelope<'static>,
+        error_envelope: ErrorEnvelope,
     }
 
     fn sort_json(value: serde_json::Value) -> serde_json::Value {

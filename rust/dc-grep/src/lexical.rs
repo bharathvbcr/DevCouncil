@@ -111,7 +111,8 @@ pub const MAX_QUERY_BYTES: usize = 1_024;
 pub const MAX_QUERY_TERMS: usize = 64;
 
 /// One ranked search.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct RankedRequest {
     /// The words to rank by. Not a regular expression: it is tokenised by the
     /// same tokeniser that built the index, because a query split differently
@@ -128,7 +129,8 @@ pub struct RankedRequest {
 }
 
 /// One ranked file.
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct RankedHit {
     pub path: String,
     /// Higher is a better answer. Scores are comparable within one response
@@ -143,19 +145,19 @@ pub struct RankedHit {
     /// is still returned — it was about the query when it was read — but a
     /// caller quoting it without reading it first would be quoting history.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    #[schemars(default)]
     pub stale: bool,
 }
 
 /// The answer to one `RankedRequest`.
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 pub struct RankedResponse {
     pub ok: bool,
+    pub schema_version: u32,
     pub query: String,
     pub count: usize,
     pub files: Vec<RankedHit>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    #[schemars(default)]
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
@@ -208,7 +210,6 @@ pub struct RankedResponse {
     pub terms_total: usize,
     /// Query terms past `MAX_QUERY_TERMS`, which were not used.
     #[serde(skip_serializing_if = "crate::is_zero_usize")]
-    #[schemars(default)]
     pub terms_dropped: usize,
     /// Returned files whose indexed copy no longer matches the disk.
     pub stale_files: usize,
@@ -401,6 +402,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
 
     Ok(RankedResponse {
         ok: true,
+        schema_version: crate::SCHEMA_VERSION,
         query: request.query.clone(),
         count: files.len(),
         files,

@@ -42,12 +42,10 @@ struct ErrorEnvelope<'a> {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-struct FramingVersionMismatchEnvelope<'a> {
+struct UnsupportedProtocolVersionEnvelope<'a> {
     ok: bool,
     code: &'a str,
     error: String,
-    client_version: u32,
-    server_version: u32,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -56,6 +54,7 @@ struct VersionResponse<'a> {
     id: &'a str,
     component: &'a str,
     version: &'a str,
+    schema_version: u32,
     workbench_schema: i64,
 }
 
@@ -64,6 +63,12 @@ struct WorkErrorResponse<'a> {
     ok: bool,
     code: &'a str,
     error: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cap: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<i64>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -532,6 +537,9 @@ const KNOWN_FLAGS: &[&str] = &[
     "wire",
     // `ready`'s ordering: how a blocked task is treated, by gate mode.
     "mode",
+    // `acquire`: worktree binding for the lease.
+    "worktree-path",
+    "worktree-id",
 ];
 
 /// The identity a caller checks to confirm it is talking to this store and not
@@ -555,6 +563,7 @@ fn version_object() -> Result<String, Failure> {
         id: COMPONENT_ID,
         component: STORE_IDENTITY,
         version: env!("CARGO_PKG_VERSION"),
+        schema_version: dc_store::SCHEMA_VERSION,
         workbench_schema: dc_store::workbench::WORKBENCH_SCHEMA,
     })
 }
@@ -630,21 +639,23 @@ fn parse(args: &[String]) -> Result<Parsed, Failure> {
     })
 }
 
+fn is_readonly_command(command: &str) -> bool {
+    matches!(
+        command,
+        "health" | "ready" | "runs" | "run-get" | "handoff-get"
+    )
+}
+
 /// Opens the store the way `command` is permitted to open it.
 ///
-/// health is the one command that must not bring a store into existence.
-/// Every other command is doing work that implies the store — acquiring,
-/// releasing, widening — but health is the question the Go client asks
-/// *before* it will call the store reachable, and `Connection::open` creates
-/// the file when it is absent. A mistyped --db therefore answered
-/// "healthy, zero leases" from a private empty database nobody else was
-/// using, which is exactly the confident zero Available() promises never to
-/// report. A store that is not there is now an answer, not a side effect.
-fn open_for(command: &str, db: &str, for_serve: bool) -> Result<Store, Failure> {
-    match command {
-        "runs" | "run-get" | "handoff-get" if !for_serve => Store::open_readonly(db),
-        "health" | "runs" | "run-get" | "handoff-get" => Store::open_existing(db),
-        _ => Store::open(db),
+/// Read probes (`health`, `ready`, `runs`, `run-get`, `handoff-get`) open via
+/// `Store::open_readonly` so they never create a missing database, never run
+/// `schema::migrate`, and never modify WAL state or file mtime.
+fn open_for(command: &str, db: &str, _for_serve: bool) -> Result<Store, Failure> {
+    if is_readonly_command(command) {
+        Store::open_readonly(db)
+    } else {
+        Store::open(db)
     }
     .map_err(|e| Failure::Fatal(e.to_string()))
 }
@@ -706,6 +717,9 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
                 ok: false,
                 code: error.code,
                 error: &error.message,
+                cap: error.cap.as_ref().map(|c| c.cap),
+                limit: error.cap.as_ref().map(|c| c.limit),
+                current: error.cap.as_ref().map(|c| c.current),
             }),
         },
         "acquire" => {
@@ -1496,13 +1510,11 @@ fn read_header(reader: &mut impl BufRead) -> Result<Option<String>, String> {
         .map_err(|_| "header is not UTF-8".to_string())
 }
 
-/// Framing protocol version spoken by `dcstore serve`.
-const SERVE_FRAMING_VERSION: u32 = 1;
+/// Framing protocol prefix and current version for `dcstore serve`.
+const SERVE_PROTOCOL_PREFIX: &str = "dcstore-serve/v";
+const SERVE_PROTOCOL_VERSION: &str = "dcstore-serve/v1";
 
-/// Line prefix for the `dcstore serve` framing version handshake.
-const SERVE_VERSION_PREFIX: &str = "dcstore-serve/";
-
-/// Parses an already-read header line as a bounded count.
+/// Parses a length header as a bounded count.
 fn parse_bounded_len(header: &str, limit: usize, what: &str) -> Result<usize, String> {
     let value: usize = header
         .trim()
@@ -1526,16 +1538,6 @@ fn read_bounded_len(
     parse_bounded_len(&header, limit, what).map(Some)
 }
 
-/// Reads the body of a framed request whose argument-count header was already
-/// read (used for backward compatibility with pre-handshake clients).
-fn read_request_with_first_header(
-    reader: &mut impl BufRead,
-    first_header: &str,
-) -> Result<Vec<String>, String> {
-    let count = parse_bounded_len(first_header, MAX_SERVE_ARGS, "argument count")?;
-    read_request_args(reader, count)
-}
-
 /// Reads one framed request: an argument count, then that many
 /// length-prefixed arguments.
 ///
@@ -1544,13 +1546,19 @@ fn read_request_with_first_header(
 /// in raw, and it may legally contain newlines; a wire that split on them would
 /// silently cut such a request in half and run the front of it as a command.
 fn read_request(reader: &mut impl BufRead) -> Result<Option<Vec<String>>, String> {
-    let Some(count) = read_bounded_len(reader, MAX_SERVE_ARGS, "argument count")? else {
+    let Some(header) = read_header(reader)? else {
         return Ok(None);
     };
-    read_request_args(reader, count).map(Some)
+    read_request_with_count_header(reader, &header).map(Some)
 }
 
-fn read_request_args(reader: &mut impl BufRead, count: usize) -> Result<Vec<String>, String> {
+/// Reads the body of one framed request whose argument count header has already
+/// been read (used when a pre-handshake client opens directly with `<argc>\n`).
+fn read_request_with_count_header(
+    reader: &mut impl BufRead,
+    count_header: &str,
+) -> Result<Vec<String>, String> {
+    let count = parse_bounded_len(count_header, MAX_SERVE_ARGS, "argument count")?;
     let mut args = Vec::with_capacity(count);
     let mut declared_total = 0usize;
     for index in 0..count {
@@ -1606,15 +1614,13 @@ fn fatal_object(message: &str) -> String {
     .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":{}}}", quote(message)))
 }
 
-fn framing_mismatch_object(client_version: u32) -> String {
-    let envelope = FramingVersionMismatchEnvelope {
+fn unsupported_protocol_version_object(received: &str) -> String {
+    let envelope = UnsupportedProtocolVersionEnvelope {
         ok: false,
-        code: "framing_version_mismatch",
+        code: "unsupported_protocol_version",
         error: format!(
-            "dcstore serve framing version mismatch: client requested v{client_version}, server supports v{SERVE_FRAMING_VERSION}"
+            "serve: unsupported framing version {received:?} (supported: {SERVE_PROTOCOL_VERSION})"
         ),
-        client_version,
-        server_version: SERVE_FRAMING_VERSION,
     };
     serde_json::to_string(&envelope).unwrap_or_else(|_| fatal_object(&envelope.error))
 }
@@ -1623,7 +1629,7 @@ fn framing_mismatch_object(client_version: u32) -> String {
 enum HandshakeResult {
     /// Stream closed cleanly before any header arrived.
     Eof,
-    /// Client completed the versioned framing handshake (`dcstore-serve/1`).
+    /// Client completed the versioned framing handshake (`dcstore-serve/v1`).
     Negotiated,
     /// Pre-handshake client sent a raw argument-count header as its first line.
     LegacyFirstRequest(Vec<String>),
@@ -1631,7 +1637,7 @@ enum HandshakeResult {
     Rejected,
 }
 
-/// Negotiates the optional `dcstore-serve/<N>` framing version header on a new
+/// Negotiates the optional `dcstore-serve/v<N>` framing version header on a new
 /// serve stream. Pre-handshake clients that send `<argc>\n` directly are still
 /// accepted transparently.
 fn negotiate_serve_handshake(
@@ -1642,30 +1648,17 @@ fn negotiate_serve_handshake(
         return Ok(HandshakeResult::Eof);
     };
     let trimmed = first_header.trim();
-    if let Some(raw_version) = trimmed.strip_prefix(SERVE_VERSION_PREFIX) {
-        let client_version = match raw_version.parse::<u32>() {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = write_reply(
-                    writer,
-                    "err",
-                    &fatal_object(&format!(
-                        "serve: invalid framing version header {trimmed:?}; expected {SERVE_VERSION_PREFIX}{SERVE_FRAMING_VERSION}"
-                    )),
-                );
-                return Ok(HandshakeResult::Rejected);
-            }
-        };
-        if client_version != SERVE_FRAMING_VERSION {
-            let _ = write_reply(writer, "err", &framing_mismatch_object(client_version));
+    if trimmed.starts_with(SERVE_PROTOCOL_PREFIX) {
+        if trimmed != SERVE_PROTOCOL_VERSION {
+            let _ = write_reply(writer, "err", &unsupported_protocol_version_object(trimmed));
             return Ok(HandshakeResult::Rejected);
         }
-        writeln!(writer, "{SERVE_VERSION_PREFIX}{SERVE_FRAMING_VERSION}")
+        writeln!(writer, "{SERVE_PROTOCOL_VERSION}")
             .and_then(|()| writer.flush())
             .map_err(|e| format!("writing handshake acknowledgement: {e}"))?;
         return Ok(HandshakeResult::Negotiated);
     }
-    let args = read_request_with_first_header(reader, &first_header)?;
+    let args = read_request_with_count_header(reader, &first_header)?;
     Ok(HandshakeResult::LegacyFirstRequest(args))
 }
 
@@ -1679,15 +1672,24 @@ fn failure_reply(failure: Failure) -> (&'static str, String) {
     }
 }
 
+struct ServeStore {
+    store: Store,
+    readonly: bool,
+}
+
 /// Answers one served request against the session's store, opening it on first
 /// use.
 ///
 /// The open is lazy, and keyed on the first request's command, so that the
-/// health rule survives being served: a session whose first request is
-/// `health` must not bring the database into existence in order to answer it.
-/// Opening eagerly at startup would have made every served health check report
-/// a healthy empty store for a path nobody meant to type.
-fn serve_one(store: &mut Option<Store>, db: &str, args: &[String]) -> (&'static str, String) {
+/// read-only probe rule survives being served: a session whose requests are
+/// read-only (`health`, `ready`, etc.) opens with `SQLITE_OPEN_READ_ONLY` and
+/// never mutates the file. If a later request in the same session needs write
+/// access, the handle is transparently reopened read-write.
+fn serve_one(
+    session: &mut Option<ServeStore>,
+    db: &str,
+    args: &[String],
+) -> (&'static str, String) {
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
         Err(failure) => return failure_reply(failure),
@@ -1708,13 +1710,27 @@ fn serve_one(store: &mut Option<Store>, db: &str, args: &[String]) -> (&'static 
     if command == "serve" {
         return ("err", fatal_object("serve cannot be nested"));
     }
-    if store.is_none() {
+    let needs_write = !is_readonly_command(&command);
+    let reopen = match session {
+        None => true,
+        Some(existing) => existing.readonly && needs_write,
+    };
+    if reopen {
+        *session = None;
         match open_for(&command, db, true) {
-            Ok(opened) => *store = Some(opened),
+            Ok(opened) => {
+                *session = Some(ServeStore {
+                    store: opened,
+                    readonly: !needs_write,
+                });
+            }
             Err(failure) => return failure_reply(failure),
         }
     }
-    let opened = store.as_ref().expect("the store was opened directly above");
+    let opened = &session
+        .as_ref()
+        .expect("the store was opened directly above")
+        .store;
     match dispatch(opened, &command, &parsed.flags) {
         Ok(json) => ("ok", json),
         Err(failure) => failure_reply(failure),
@@ -1731,7 +1747,7 @@ fn serve(parsed: &Parsed) -> ExitCode {
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
     let mut writer = std::io::BufWriter::new(stdout.lock());
-    let mut store: Option<Store> = None;
+    let mut store: Option<ServeStore> = None;
 
     match negotiate_serve_handshake(&mut reader, &mut writer) {
         Ok(HandshakeResult::Eof) => return ExitCode::SUCCESS,
@@ -2238,7 +2254,7 @@ mod serve_frame_tests {
     #[test]
     fn handshake_acknowledges_matching_version_and_reads_next_request() {
         let mut reader = Scripted::new(vec![
-            raw("dcstore-serve/1\n"),
+            raw("dcstore-serve/v1\n"),
             header(1),
             header(6),
             raw("health"),
@@ -2246,7 +2262,7 @@ mod serve_frame_tests {
         let mut out = Vec::new();
         let res = negotiate_serve_handshake(&mut reader, &mut out).expect("handshake succeeds");
         assert!(matches!(res, HandshakeResult::Negotiated));
-        assert_eq!(String::from_utf8(out).unwrap(), "dcstore-serve/1\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "dcstore-serve/v1\n");
         let next = read_request(&mut reader)
             .expect("request follows handshake")
             .expect("a request");
@@ -2255,7 +2271,7 @@ mod serve_frame_tests {
 
     #[test]
     fn handshake_rejects_mismatched_version_with_structured_error() {
-        let mut reader = Scripted::new(vec![raw("dcstore-serve/99\n"), Seg::Tripwire]);
+        let mut reader = Scripted::new(vec![raw("dcstore-serve/v99\n"), Seg::Tripwire]);
         let mut out = Vec::new();
         let res = negotiate_serve_handshake(&mut reader, &mut out).expect("handled mismatch");
         assert!(matches!(res, HandshakeResult::Rejected));
@@ -2266,9 +2282,7 @@ mod serve_frame_tests {
         assert_eq!(len.parse::<usize>().unwrap(), body.len());
         let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(parsed["ok"], false);
-        assert_eq!(parsed["code"], "framing_version_mismatch");
-        assert_eq!(parsed["client_version"], 99);
-        assert_eq!(parsed["server_version"], SERVE_FRAMING_VERSION);
+        assert_eq!(parsed["code"], "unsupported_protocol_version");
     }
 
     #[test]
@@ -2325,7 +2339,7 @@ mod stdio_schema_tests {
         run_get: RunGetResponse<'static>,
         handoff_get: HandoffGetResponse<'static>,
         work_error: WorkErrorResponse<'static>,
-        framing_version_mismatch: FramingVersionMismatchEnvelope<'static>,
+        unsupported_protocol_version: UnsupportedProtocolVersionEnvelope<'static>,
         error_envelope: ErrorEnvelope<'static>,
     }
 
@@ -2416,5 +2430,114 @@ mod stdio_schema_tests {
                 target.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod flag_parity_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Extracts every string literal passed to `flag("...")` or `required("...")`
+    /// in the production portion of `dcstore.rs` (before `#[cfg(test)]`).
+    fn extract_dispatch_flags(source: &str) -> BTreeSet<String> {
+        let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let bytes = prod.as_bytes();
+        let mut found = BTreeSet::new();
+        for needle in ["flag(\"", "required(\""] {
+            let mut offset = 0;
+            while let Some(rel) = prod[offset..].find(needle) {
+                let start = offset + rel;
+                let prev_ok = start == 0
+                    || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let lit_start = start + needle.len();
+                if prev_ok && let Some(end_rel) = prod[lit_start..].find('"') {
+                    let name = &prod[lit_start..lit_start + end_rel];
+                    if !name.is_empty()
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        found.insert(name.to_string());
+                    }
+                    offset = lit_start + end_rel + 1;
+                    continue;
+                }
+                offset = lit_start;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_flag_read_in_dispatch_is_in_known_flags() {
+        let source = include_str!("dcstore.rs");
+        let used = extract_dispatch_flags(source);
+        assert!(
+            used.len() >= 30,
+            "expected to find dispatch flags in dcstore.rs, only found {used:?}"
+        );
+        let missing: Vec<&String> = used
+            .iter()
+            .filter(|name| !KNOWN_FLAGS.contains(&name.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "dcstore.rs reads flags not listed in KNOWN_FLAGS: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn parse_accepts_worktree_flags_and_rejects_unknown() {
+        let args: Vec<String> = [
+            "acquire",
+            "--db",
+            "/tmp/state.sqlite",
+            "--task",
+            "T-1",
+            "--owner",
+            "builder",
+            "--worktree-path",
+            "/tmp/wt-1",
+            "--worktree-id",
+            "wt-1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = match parse(&args) {
+            Ok(parsed) => parsed,
+            Err(Failure::Fatal(msg) | Failure::Conflict(msg)) => {
+                panic!("acquire with worktree flags must parse: {msg}")
+            }
+        };
+        assert_eq!(parsed.command.as_deref(), Some("acquire"));
+        assert!(
+            parsed
+                .flags
+                .iter()
+                .any(|(k, v)| k == "worktree-path" && v == "/tmp/wt-1")
+        );
+        assert!(
+            parsed
+                .flags
+                .iter()
+                .any(|(k, v)| k == "worktree-id" && v == "wt-1")
+        );
+
+        let bad_args: Vec<String> = [
+            "acquire",
+            "--db",
+            "/tmp/state.sqlite",
+            "--worktree-bogus",
+            "x",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let err = match parse(&bad_args) {
+            Ok(_) => panic!("unknown flag must be rejected"),
+            Err(Failure::Fatal(msg)) => msg,
+            Err(Failure::Conflict(msg)) => panic!("expected fatal error, got conflict: {msg}"),
+        };
+        assert!(err.contains("unknown flag --worktree-bogus"), "{err}");
     }
 }

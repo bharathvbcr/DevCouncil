@@ -26,8 +26,9 @@ cited DevCouncil path to a file that exists.
 | Ledger event | **GitPulse** — `GitPulse/src-tauri/src/ledger/mod.rs`; it owns the resident watcher and the UI | `event.schema.json` |
 | Task + lease store | **DevCouncil** — `rust/dc-store/src/schema.rs` owns the DDL; `rust/dc-store/src/bin/dcstore.rs` owns the stdio wire contract; Manvi builds it through a symlink | `lease.schema.md`, `dcstore.stdio.v1.schema.json` |
 | Code graph | **DevCouncil** — `rust/devmap-store/src/schema.rs` (`MIN_READER_SCHEMA_VERSION`), `rust/devmap-cli/src/stdio_schema_tests.rs` | `devmap.stdio.v1.schema.json` |
-| Verification gates | **DevCouncil** — `rust/dc-verify/src/lib.rs`, `rust/dc-verify/src/bin/dcverify.rs`; Manvi runs it | `dcverify.stdio.v1.schema.json` |
-| Code search | **DevCouncil** — `rust/dc-grep/src/lib.rs`, `rust/dc-grep/src/bin/dcgrep.rs` | `dcgrep.stdio.v1.schema.json` |
+| DevMap MCP tools | **DevCouncil** — `rust/devmap-serve/src/mcp.rs`, `rust/devmap-serve/src/protocol.rs` | `devmap.mcp.schema.json` |
+| Verification gates | **DevCouncil** — `rust/dc-verify/src/lib.rs`, `rust/dc-verify/src/bin/dcverify.rs`; Manvi runs it | `protocols/dcverify/stdio.v1.json`, `dcverify.stdio.v1.schema.json` |
+| Code search | **DevCouncil** — `rust/dc-grep/src/lib.rs`, `rust/dc-grep/src/bin/dcgrep.rs` | `dcgrep.schema.json`, `dcgrep.stdio.v1.schema.json` |
 
 Owning an artifact means: the owner's source is authoritative, the owner's
 change lands first, and every consumer's copy is checked against it by a test
@@ -94,9 +95,11 @@ contracts/
   verdict.cases.json               generated parity fixture, 65 cases
   event.schema.json                the ledger event
   lease.schema.md                  state.sqlite tables, as implemented
+  dcgrep.schema.json               canonical wire schema for dcgrep codegen
   dcgrep.stdio.v1.schema.json      Draft 2020-12 stdio wire contract for dcgrep
-  dcstore.stdio.v1.schema.json     Draft 2020-12 stdio wire contract for dcstore (incl. serve framing mismatch)
+  dcstore.stdio.v1.schema.json     Draft 2020-12 stdio wire contract for dcstore (incl. serve framing errors)
   dcverify.stdio.v1.schema.json    Draft 2020-12 stdio wire contract for dcverify
+  devmap.mcp.schema.json           DevMap MCP tool schemas and status fields
   devmap.stdio.v1.schema.json      Draft 2020-12 stdio wire contract for devmap --json
   CHECKSUMS                        sha256 of each contract file
   tools/
