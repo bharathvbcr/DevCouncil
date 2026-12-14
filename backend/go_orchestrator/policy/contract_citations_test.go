@@ -23,7 +23,7 @@ import (
 // (`GitPulse/…`, `Manvi/…`) belongs to that repository and is checked there,
 // not here; it is named explicitly so it cannot be mistaken for a local one.
 
-var citedSource = regexp.MustCompile(`[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:go|rs|py|ts|mjs|sql)\b`)
+var citedSource = regexp.MustCompile(`[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:go|rs|py|ts|mjs|sql|json)\b`)
 
 // foreignRepos are the repositories a contract may cite by prefix.
 var foreignRepos = []string{"GitPulse/", "Manvi/"}
@@ -143,6 +143,7 @@ func TestAStaleCitationIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := "Owner: `rust/dc-store/src/schema.rs`. Old owner: `manvi/gate/gate.go`.\n" +
+		"Stale contract: `protocols/dcverify/stdio.v99.json`.\n" +
 		"Foreign: `GitPulse/src-tauri/src/ledger/mod.rs`.\n"
 	if err := os.WriteFile(filepath.Join(contracts, "README.md"), []byte(doc), 0o644); err != nil {
 		t.Fatal(err)
@@ -155,7 +156,9 @@ func TestAStaleCitationIsReported(t *testing.T) {
 		t.Fatal("a path qualified with another repository must not be checked here")
 	}
 	missing := missingCitations(root, cited)
-	if len(missing) != 1 || !strings.HasPrefix(missing[0], "manvi/gate/gate.go") {
-		t.Fatalf("want exactly the stale manvi/gate/gate.go reported, got %v", missing)
+	if len(missing) != 2 ||
+		!strings.HasPrefix(missing[0], "manvi/gate/gate.go") ||
+		!strings.HasPrefix(missing[1], "protocols/dcverify/stdio.v99.json") {
+		t.Fatalf("want exactly the stale manvi/gate/gate.go and protocols/dcverify/stdio.v99.json reported, got %v", missing)
 	}
 }
