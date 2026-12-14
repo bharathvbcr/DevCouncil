@@ -2208,18 +2208,15 @@ async fn stacked_worktree_mcp_blast_suspects_use_delta_and_routes_answer_from_la
     )
     .await;
     assert_eq!(blast["result"]["isError"], json!(false), "{blast}");
-    // Since #284 the committed, synced delta file attributes cleanly against
-    // the worktree HEAD blob, so delta_symptom (added by c3) is a seed of the
-    // range rather than only an impacted caller; either way the blast reaches it.
+    // `delta_symptom` is added by c3, inside `c1..HEAD`, and its synced delta
+    // bytes match the blob at the worktree HEAD (#284), so blast places it as
+    // a seed. Seeds are reported in `seeds` and left out of `impacted`.
     let blast_answer = structured(&blast);
     assert!(
         blast_answer["seeds"]
             .to_string()
-            .contains("src/delta_caller.rs::delta_symptom")
-            || blast_answer["impacted"]
-                .to_string()
-                .contains("src/delta_caller.rs::delta_symptom"),
-        "stacked MCP devmap_blast must reach delta_symptom: {blast}"
+            .contains("src/delta_caller.rs::delta_symptom"),
+        "stacked MCP devmap_blast must seed delta_symptom: {blast}"
     );
 
     // MCP devmap_suspects uses StoreGraph::from_stacked and blames c2 for delta_symptom.
