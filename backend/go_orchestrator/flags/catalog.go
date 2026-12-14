@@ -94,6 +94,7 @@ const (
 	LLMLocalAssumePrefill     = "llm.local.assume_reasoning_prefill"
 	LLMLocalCoreToolsOnly     = "llm.local.core_tools_only"
 	LLMLocalDynamicTools      = "llm.local.dynamic_tools"
+	LLMLocalToolSurface       = "llm.local.tool_surface"
 	LLMLocalGuidanceRouter    = "llm.local.guidance_router"
 
 	// LLMEffort is the reasoning tier sent with every request, in each
@@ -124,6 +125,13 @@ const (
 	ModeEnforce  = "enforce"
 	ModeAdvisory = "advisory"
 	ModeOff      = "off"
+)
+
+// Tool surface modes shared by llm.local.tool_surface and harness.tool_surface.
+const (
+	ToolSurfaceFull     = "full"
+	ToolSurfaceDynamic  = "dynamic"
+	ToolSurfaceCoreOnly = "core_only"
 )
 
 // Postures are the three ways the harness can be run.
@@ -478,12 +486,18 @@ func DefineHarnessFlags(r *Registry) error {
 			Description: "Abandon a stream that produces no bytes for this long. Bounds the gap between tokens, not the length of the response, because legitimate first-token latency on a large local model can exceed a hosted model's entire reply. Unset uses the adapter default of 5m; 0, 0s, 'off' or 'none' disable it entirely. A negative value is refused — use one of those spellings to switch it off.",
 		},
 		{
+			Key: LLMLocalToolSurface, Kind: KindEnum, Default: ToolSurfaceDynamic,
+			Values:      []string{ToolSurfaceFull, ToolSurfaceDynamic, ToolSurfaceCoreOnly},
+			Mutable:     HumanOnly,
+			Description: "Tool surface mode for local models: full (offer every registered tool), dynamic (start with a lean core working set and load extended tools on demand via devcouncil_search_tools / devcouncil_activate_tools), or core_only (offer only core edit-loop tools, omitting discovery and extended tools). Replaces the deprecated llm.local.core_tools_only and llm.local.dynamic_tools booleans.",
+		},
+		{
 			Key: LLMLocalCoreToolsOnly, Kind: KindBool, Default: "false", Mutable: HumanOnly,
-			Description: "Offer only the core edit-loop tools to a local model, omitting task lifecycle, code-graph and sub-agent tools. Measured on Qwen3.8-27B over 240 paired trials: selection accuracy on tasks both surfaces can answer was 87.5% full vs 90.9% reduced, which is not statistically detectable (McNemar p=0.25) — though the reduced surface was never worse on any pair, and it removed the one observed distractor capture, where devcouncil_next_task answered \"delete this file\" 3 times in 8. The cost is not small and not safe: on tasks needing an omitted tool the reduced surface scored 0/32 and never once declined, substituting a confident wrong call every time (\"which task next?\" answered with list_dir). It saves 1,124 prompt tokens per request, but those sit in the cached prefix. Off by default because a measured 3.4pp that does not reach significance does not buy a silent 0%.",
+			Description: "Deprecated: use llm.local.tool_surface=core_only instead. Offer only the core edit-loop tools to a local model, omitting task lifecycle, code-graph and sub-agent tools. Takes precedence over llm.local.dynamic_tools and harness.dynamic_tools: when enabled, dynamic on-demand tool loading and its discovery/activation tools are disabled. Measured on Qwen3.8-27B over 240 paired trials: selection accuracy on tasks both surfaces can answer was 87.5% full vs 90.9% reduced, which is not statistically detectable (McNemar p=0.25) — though the reduced surface was never worse on any pair, and it removed the one observed distractor capture, where devcouncil_next_task answered \"delete this file\" 3 times in 8. The cost is not small and not safe: on tasks needing an omitted tool the reduced surface scored 0/32 and never once declined, substituting a confident wrong call every time (\"which task next?\" answered with list_dir). It saves 1,124 prompt tokens per request, but those sit in the cached prefix. Off by default because a measured 3.4pp that does not reach significance does not buy a silent 0%.",
 		},
 		{
 			Key: LLMLocalDynamicTools, Kind: KindBool, Default: "false", Mutable: HumanOnly,
-			Description: "Enable dynamic on-demand tool loading for local models. Off by default: declaring the full tool set up front keeps request.Tools byte-identical across steps and turns, avoiding mid-turn and cross-turn KV cache invalidations that trigger multi-minute re-prefills on local servers (measured at 120s for a 14.7k-token prompt on a 27B 4-bit model). Turn this on for small-context local servers (e.g. 8k tokens) to start with a lean core working set and load extended tools (subagents, devmap navigation, MCP, artifacts) on demand via devcouncil_search_tools / devcouncil_activate_tools, saving ~2,657 estimated schema tokens per request at the cost of KV cache prefix invalidation when tools are activated.",
+			Description: "Deprecated: use llm.local.tool_surface=dynamic (or full to disable) instead. Enable dynamic on-demand tool loading for local models. Off by default: declaring the full tool set up front keeps request.Tools byte-identical across steps and turns, avoiding mid-turn and cross-turn KV cache invalidations that trigger multi-minute re-prefills on local servers (measured at 120s for a 14.7k-token prompt on a 27B 4-bit model). Turn this on for small-context local servers (e.g. 8k tokens) to start with a lean core working set and load extended tools (subagents, devmap navigation, MCP, artifacts) on demand via devcouncil_search_tools / devcouncil_activate_tools, saving ~2,657 estimated schema tokens per request at the cost of KV cache prefix invalidation when tools are activated. llm.local.core_tools_only and harness.core_tools_only take precedence over this setting and disable dynamic loading when enabled.",
 		},
 		{
 			Key: LLMLocalGuidanceRouter, Kind: KindBool, Default: "true", Mutable: HumanOnly,
@@ -883,6 +897,14 @@ func refuseRetiredConfig(path string) error {
 // there may only be tightened, and a line that would loosen one fails the build
 // of the registry, naming the file, line and key. The environment is operator
 // scope and keeps full authority.
+//
+// The environment is loaded here, before the caller holds the registry, so it
+// is checked against this catalogue and the runtime names in runtimeenv.go
+// only. A consumer that defines flags of its own on the returned registry, or
+// reads MANVI_* variables directly, names their variables with
+// DeclareRuntimeEnv before calling this — otherwise a legal setting of one is
+// refused here as unknown — and calls LoadEnv again after its Define, which is
+// what reads those flags and checks the environment against the full set.
 func NewHarnessRegistry(configPath string) (*Registry, error) {
 	r := New()
 	if err := DefineHarnessFlags(r); err != nil {

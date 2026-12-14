@@ -1,0 +1,10 @@
+# Normalized expected edges for C accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+c.C01	C01	src/main.c::run_service	src/math_util.c::math_add	edge	must		cross-file function call via header include
+c.C02	C02	src/math_util.c::math_add	src/math_util.c::math_scale	edge	must		same-file static helper call
+c.C03	C03	src/main.c::run_service	src/store.c::store_fetch	edge	must		cross-file function call
+c.C03.other	C03	src/main.c::run_service	src/other.c::decoy_fetch	forbid_any_tier	must		unrelated static function in another translation unit
+c.C04	C04	src/store.c::store_fetch	src/store.c::normalize_id	edge	must		same-file static helper call
+c.C05	C05	src/main.c::main	src/main.c::run_service	edge	must		entry point calling static service helper
+c.C06	C06	src/main.c	include/math_util.h	import	must		relative header include
+c.C07	C07	src/main.c	include/store.h	import	must		relative header include
