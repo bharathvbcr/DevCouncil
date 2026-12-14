@@ -34,11 +34,13 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
-const usage = "Usage: go -C backend/go_orchestrator run ./cmd/dcrelease [--tag vX.Y.Z [--tag-at-head]] [--artifacts DIR] [--root DIR]"
+const usage = "Usage: go -C backend/go_orchestrator run ./cmd/dcrelease [--tag vX.Y.Z [--tag-at-head]] [--artifacts DIR] [--compat PATH] [--generate-compat PATH --commit SHA] [--root DIR]"
 
 type args struct {
-	tag, artifacts, root string
-	tagAtHead, help      bool
+	tag, artifacts, root       string
+	compat, generateCompat     string
+	commit                     string
+	tagAtHead, help            bool
 }
 
 func parseArgs(argv []string) (args, error) {
@@ -59,6 +61,12 @@ func parseArgs(argv []string) (args, error) {
 			out.tag, err = value(&i, arg)
 		case "--artifacts":
 			out.artifacts, err = value(&i, arg)
+		case "--compat":
+			out.compat, err = value(&i, arg)
+		case "--generate-compat":
+			out.generateCompat, err = value(&i, arg)
+		case "--commit":
+			out.commit, err = value(&i, arg)
 		case "--root":
 			out.root, err = value(&i, arg)
 		case "--tag-at-head":
@@ -72,6 +80,14 @@ func parseArgs(argv []string) (args, error) {
 	}
 	if out.tagAtHead && out.tag == "" {
 		return args{}, errors.New("--tag-at-head needs --tag")
+	}
+	if out.generateCompat != "" {
+		if out.tag == "" {
+			return args{}, errors.New("--generate-compat needs --tag")
+		}
+		if out.artifacts == "" {
+			return args{}, errors.New("--generate-compat needs --artifacts")
+		}
 	}
 	// `go -C` has already moved the working directory into the module, so a
 	// relative root names a directory the caller did not mean.
@@ -250,6 +266,24 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "dcrelease: %v\n", err)
 		return 2
 	}
+	compatPath, err := artifactsWithinCheckout(root, a.compat)
+	if err != nil {
+		if errors.Is(err, errArtifactsOutside) {
+			fmt.Fprintf(stderr, "FAIL: --compat is outside the checkout\n")
+			return 1
+		}
+		fmt.Fprintf(stderr, "dcrelease: %v\n", err)
+		return 2
+	}
+	generateCompatPath, err := artifactsWithinCheckout(root, a.generateCompat)
+	if err != nil {
+		if errors.Is(err, errArtifactsOutside) {
+			fmt.Fprintf(stderr, "FAIL: --generate-compat is outside the checkout\n")
+			return 1
+		}
+		fmt.Fprintf(stderr, "dcrelease: %v\n", err)
+		return 2
+	}
 	if a.tagAtHead {
 		head, err := revParse(root, "HEAD")
 		if err == nil && head == "" {
@@ -269,7 +303,32 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "OK: %s would publish the notes at HEAD\n", a.tag)
 	}
-	result := release.Inspect(release.DefaultSources(root), release.Options{Tag: a.tag, ArtifactsDir: artifacts})
+	src := release.DefaultSources(root)
+	if generateCompatPath != "" {
+		commit := a.commit
+		if commit == "" {
+			var cerr error
+			commit, cerr = revParse(root, "HEAD")
+			if cerr != nil || commit == "" {
+				fmt.Fprintf(stderr, "dcrelease: could not determine commit SHA (pass --commit): %v\n", cerr)
+				return 2
+			}
+		}
+		manifest, merr := release.GenerateCompatManifest(src, a.tag, commit, artifacts)
+		if merr != nil {
+			fmt.Fprintf(stderr, "FAIL: %v\n", merr)
+			return 1
+		}
+		if werr := release.WriteCompatManifest(generateCompatPath, manifest); werr != nil {
+			fmt.Fprintf(stderr, "dcrelease: write compat manifest: %v\n", werr)
+			return 2
+		}
+		if compatPath == "" {
+			compatPath = generateCompatPath
+		}
+		fmt.Fprintf(stdout, "OK: wrote %s for %s (%s)\n", generateCompatPath, a.tag, commit[:12])
+	}
+	result := release.Inspect(src, release.Options{Tag: a.tag, ArtifactsDir: artifacts, CompatPath: compatPath})
 	if len(result.Errors) > 0 {
 		for _, e := range result.Errors {
 			fmt.Fprintf(stderr, "FAIL: %s\n", e)

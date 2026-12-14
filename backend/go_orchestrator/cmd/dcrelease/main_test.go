@@ -418,3 +418,69 @@ func TestDanglingLinkThroughAnOutsideLinkIsRefused(t *testing.T) {
 	symlink(t, "s"+string(filepath.Separator)+".."+string(filepath.Separator)+"x", filepath.Join(root, "link"))
 	assertArtifactsRefused(t, root, "link")
 }
+
+func TestGenerateAndVerifyCompatManifestCLI(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := filepath.Join(root, "rust", "target", "dcrelease-compat-test-"+filepath.Base(t.TempDir()))
+	if err := os.MkdirAll(art, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(art) })
+
+	for _, name := range []string{
+		"devmap-cli-x86_64-unknown-linux-gnu.tar.xz",
+		"devmap-cli-aarch64-apple-darwin.tar.xz",
+		"devmap-cli-x86_64-apple-darwin.tar.xz",
+		"devmap-cli-x86_64-pc-windows-msvc.zip",
+		"devmap-cli-installer.sh",
+		"devmap-cli-installer.ps1",
+	} {
+		if err := os.WriteFile(filepath.Join(art, name), []byte("payload:"+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Read the current repo product version from package.json via a quick identity check.
+	code, stdout, stderr := runArgs("--root", root)
+	if code != 0 {
+		t.Fatalf("baseline identity failed: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	fields := strings.Fields(stdout)
+	tag := "v" + fields[3]
+	relArt, err := filepath.Rel(root, art)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relCompat := filepath.Join(relArt, "release-compat.json")
+	const commit = "1d82b1cf63bbdeef76866bcbe1dace41d69eba58"
+
+	code, stdout, stderr = runArgs(
+		"--root", root,
+		"--tag", tag,
+		"--commit", commit,
+		"--artifacts", relArt,
+		"--generate-compat", relCompat,
+	)
+	if code != 0 || !strings.Contains(stdout, "OK: wrote") {
+		t.Fatalf("generate-compat failed: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+
+	// Tampering with an archive must cause --compat verification to fail with exit 1.
+	tampered := filepath.Join(art, "devmap-cli-x86_64-unknown-linux-gnu.tar.xz")
+	if err := os.WriteFile(tampered, []byte("corrupted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runArgs(
+		"--root", root,
+		"--tag", tag,
+		"--artifacts", relArt,
+		"--compat", relCompat,
+	)
+	if code != 1 || !strings.Contains(stderr, "sha256 mismatch") {
+		t.Fatalf("expected exit 1 sha256 mismatch, got exit %d\nstderr: %s", code, stderr)
+	}
+}
+

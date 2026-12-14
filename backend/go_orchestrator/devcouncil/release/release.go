@@ -817,6 +817,7 @@ type Sources struct {
 	NpmPublishPath      string
 	ReleaseWorkflowPath string
 	NotesDir            string
+	SchemaVersionsPath  string
 }
 
 // DefaultSources is where the gate reads from in a checkout rooted at root.
@@ -841,6 +842,7 @@ func DefaultSources(root string) Sources {
 		NpmPublishPath:      filepath.Join(root, ".github", "workflows", "npm-publish.yml"),
 		ReleaseWorkflowPath: filepath.Join(root, ".github", "workflows", "release.yml"),
 		NotesDir:            filepath.Join(root, "docs", "releases"),
+		SchemaVersionsPath:  filepath.Join(root, "protocols", "schema-versions", "v1.json"),
 	}
 }
 
@@ -848,6 +850,7 @@ func DefaultSources(root string) Sources {
 type Options struct {
 	Tag           string
 	ArtifactsDir  string
+	CompatPath    string
 	SkipWorkflows bool
 }
 
@@ -1071,6 +1074,17 @@ func Inspect(src Sources, opts Options) Result {
 		if missing := MissingArchives(opts.ArtifactsDir, required); len(missing) > 0 {
 			errs = append(errs, "required release installers missing: "+strings.Join(missing, ", "))
 		}
+	}
+
+	compatPath := opts.CompatPath
+	if compatPath == "" && opts.ArtifactsDir != "" {
+		candidate := filepath.Join(opts.ArtifactsDir, CompatManifestName)
+		if exists(candidate) {
+			compatPath = candidate
+		}
+	}
+	if compatPath != "" {
+		errs = append(errs, ValidateCompatManifest(src, compatPath, opts.ArtifactsDir, opts.Tag, identity)...)
 	}
 
 	return Result{Version: identity, Errors: errs}

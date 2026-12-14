@@ -32,9 +32,12 @@ if ! command -v go >/dev/null 2>&1; then
       'const Version = "'*'"') tag="${line#const Version = \"}"; tag="v${tag%\"}" ;;
     esac
   done < "$script_dir/../backend/go_orchestrator/devcouncil/version/version.go" || :
+  installer_url="https://github.com/bharathvbcr/DevCouncil/releases/download/${tag}/devmap-cli-installer.sh"
+  compat_url="https://github.com/bharathvbcr/DevCouncil/releases/download/${tag}/release-compat.json"
   echo "go is required: this script builds the DevCouncil host, and the host is the installer." >&2
-  echo "Without Go, install prebuilt devmap (no toolchain): curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.sh | sh" >&2
-  echo "Or build devmap alone with Cargo: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag $tag --locked --root ~/.local devmap-cli" >&2
+  echo "Without Go, install prebuilt devmap for ${tag} (no toolchain): curl --proto '=https' --tlsv1.2 -LsSf ${installer_url} | sh" >&2
+  echo "Verify checksums against ${compat_url} before running the installer." >&2
+  echo "Or build devmap alone with Cargo (tag-pinned fallback): cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag ${tag} --locked --root ~/.local devmap-cli" >&2
   exit 1
 fi
 

@@ -1,0 +1,164 @@
+name: Release Train
+
+# Fail closed: top-level permissions are read-only. Only the PR-preparation job
+# requests write access to create a release-train branch and pull request (never
+# pushes directly to protected main).
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "protocols/schema-versions/v1.json"
+  schedule:
+    # Weekly release-train check every Monday at 09:00 UTC.
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump kind (auto, patch, minor, major)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      force:
+        description: "Prepare a release-train PR even if commit lag and schema diff are below threshold"
+        required: false
+        default: false
+        type: boolean
+      max_commits:
+        description: "Commit lag threshold since the last vX.Y.Z tag"
+        required: false
+        default: "50"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release-train:
+    name: Prepare release-train PR
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go_orchestrator/go.mod
+          cache: false
+
+      - name: Evaluate release train
+        id: eval
+        shell: bash
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+          INPUT_FORCE: ${{ inputs.force && 'true' || 'false' }}
+          INPUT_MAX_COMMITS: ${{ inputs.max_commits || '50' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          args=(--check --bump "$INPUT_BUMP" --max-commits "$INPUT_MAX_COMMITS")
+          if [ "$INPUT_FORCE" = "true" ] || [ "$EVENT_NAME" = "push" ]; then
+            args+=(--force)
+          fi
+          plan="$(node scripts/release-train.mjs "${args[@]}")"
+          printf '%s\n' "$plan"
+          should_release="$(jq -r '.shouldRelease' <<<"$plan")"
+          next_tag="$(jq -r '.nextTag' <<<"$plan")"
+          next_version="$(jq -r '.nextVersion' <<<"$plan")"
+          reasons="$(jq -r '.reasons | join("; ")' <<<"$plan")"
+          {
+            echo "should_release=${should_release}"
+            echo "next_tag=${next_tag}"
+            echo "next_version=${next_version}"
+            echo "reasons=${reasons}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare version bumps and release notes
+        if: ${{ steps.eval.outputs.should_release == 'true' }}
+        shell: bash
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+          INPUT_FORCE: ${{ inputs.force && 'true' || 'false' }}
+          INPUT_MAX_COMMITS: ${{ inputs.max_commits || '50' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          args=(--prepare --bump "$INPUT_BUMP" --max-commits "$INPUT_MAX_COMMITS")
+          if [ "$INPUT_FORCE" = "true" ] || [ "$EVENT_NAME" = "push" ]; then
+            args+=(--force)
+          fi
+          node scripts/release-train.mjs "${args[@]}"
+          if command -v cargo >/dev/null 2>&1; then
+            (cd rust && cargo update --workspace --offline || true)
+            if [ -f rust/gusset-engine/Cargo.lock ]; then
+              (cd rust/gusset-engine && cargo update -p dc-glob --offline || true)
+            fi
+          fi
+          node --test scripts/release-train.test.mjs scripts/install-script.test.mjs
+
+      - name: Open or update release-train pull request
+        if: ${{ steps.eval.outputs.should_release == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT_TAG: ${{ steps.eval.outputs.next_tag }}
+          NEXT_VERSION: ${{ steps.eval.outputs.next_version }}
+          REASONS: ${{ steps.eval.outputs.reasons }}
+        run: |
+          set -euo pipefail
+          case "$NEXT_TAG" in
+            *[!A-Za-z0-9._+-]*|"")
+              printf '%s\n' "refusing release tag with unexpected characters" >&2
+              exit 1
+              ;;
+          esac
+          branch="release-train/${NEXT_TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add rust/Cargo.toml rust/Cargo.lock package.json package-lock.json \
+            backend/go_orchestrator/devcouncil/version/version.go \
+            "docs/releases/${NEXT_TAG}.md"
+          if [ -f rust/gusset-engine/Cargo.lock ]; then
+            git add rust/gusset-engine/Cargo.lock
+          fi
+          if git diff --cached --quiet; then
+            echo "No release-train file changes to commit."
+            exit 0
+          fi
+          git commit -s -m "chore(release): prepare ${NEXT_TAG}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          body=$(cat <<EOF
+          Automated release-train preparation for **${NEXT_TAG}** (${NEXT_VERSION}).
+
+          - Trigger reasons: ${REASONS}
+          - Updated version stamps in \`rust/Cargo.toml\`, \`package.json\`, \`package-lock.json\`, and \`backend/go_orchestrator/devcouncil/version/version.go\`
+          - Drafted release notes in \`docs/releases/${NEXT_TAG}.md\`
+
+          After CI passes and this PR merges to \`main\`, cut and push the \`${NEXT_TAG}\` tag to publish the GitHub Release and \`release-compat.json\`.
+          EOF
+          )
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --title "chore(release): prepare ${NEXT_TAG}" --body "$body"
+          else
+            gh pr create --base main --head "$branch" --title "chore(release): prepare ${NEXT_TAG}" --body "$body"
+          fi

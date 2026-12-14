@@ -542,9 +542,9 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-gusset
-      - name: Build release devmap, dcverify, and dcredact (schema 30)
+      - name: Build release devmap, dcstore, dcverify, dcgrep, and dcredact
         working-directory: rust
-        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact
+        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-store --bin dcstore -p dc-verify --bin dcverify -p dc-grep --bin dcgrep -p dc-redact-cli --bin dcredact
       - name: Build devcouncil and package verified standalone tarball + sha256
         shell: bash
         env:
@@ -560,12 +560,13 @@ jobs:
               exit 1
               ;;
           esac
+          EXPECTED_SCHEMA="$(jq -r '.devmap_store.current_schema_version' protocols/schema-versions/v1.json)"
           DEVMAP_VER="$(./rust/target/release/devmap --version)"
-          printf 'Built %s\n' "$DEVMAP_VER"
+          printf 'Built %s (expected store schema %s)\n' "$DEVMAP_VER" "$EXPECTED_SCHEMA"
           case "$DEVMAP_VER" in
-            *"store schema 30"*) ;;
+            *"store schema ${EXPECTED_SCHEMA}"*) ;;
             *)
-              printf 'ERROR: expected devmap store schema 30, got: %s\n' "$DEVMAP_VER" >&2
+              printf 'ERROR: expected devmap store schema %s, got: %s\n' "$EXPECTED_SCHEMA" "$DEVMAP_VER" >&2
               exit 1
               ;;
           esac
@@ -577,12 +578,14 @@ jobs:
 
           (cd backend/go_orchestrator && go build -o "${STAGE_DIR}/devcouncil" ./cmd/devcouncil)
           cp rust/target/release/devmap "${STAGE_DIR}/devmap"
+          cp rust/target/release/dcstore "${STAGE_DIR}/dcstore"
           cp rust/target/release/dcverify "${STAGE_DIR}/dcverify"
+          cp rust/target/release/dcgrep "${STAGE_DIR}/dcgrep"
           cp rust/target/release/dcredact "${STAGE_DIR}/dcredact"
-          chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcredact"
+          chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcstore" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcgrep" "${STAGE_DIR}/dcredact"
 
           ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
-          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcverify dcredact
+          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcstore dcverify dcgrep dcredact
           (
             cd "$OUT_DIR"
             if command -v sha256sum >/dev/null 2>&1; then
@@ -680,6 +683,31 @@ jobs:
         # Second look, after the flattened download. A missing zip must
         # fail the release loudly — never publish a partial set of platforms.
         run: go -C backend/go_orchestrator run ./cmd/dcrelease --artifacts artifacts
+      - name: Generate and verify release-compat.json
+        # Generate the compatibility manifest from protocols/schema-versions/v1.json
+        # and every verified artifact in artifacts/, then validate digest and
+        # schema parity before uploading the GitHub Release.
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            *[!A-Za-z0-9._+-]*|"")
+              printf '%s\n' "refusing release tag with shell metacharacters" >&2
+              exit 1
+              ;;
+          esac
+          go -C backend/go_orchestrator run ./cmd/dcrelease \
+            --tag "$RELEASE_TAG" \
+            --commit "$RELEASE_COMMIT" \
+            --artifacts artifacts \
+            --generate-compat artifacts/release-compat.json
+          go -C backend/go_orchestrator run ./cmd/dcrelease \
+            --tag "$RELEASE_TAG" \
+            --artifacts artifacts \
+            --compat artifacts/release-compat.json
       - name: Publish GitHub Release notes and archives
         # Notes come from docs/releases/vX.Y.Z.md via --notes-file. They must
         # not travel through GITHUB_ENV (48 KB cap). cargo-dist's
@@ -804,3 +832,29 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Notify downstream consumers (Waylode and Manvi)
+        # Least-privilege cross-repo trigger scoped to repository_dispatch.
+        # Skipped cleanly when CONSUMER_DISPATCH_TOKEN is unset (e.g. forks).
+        env:
+          DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${DISPATCH_TOKEN:-}" ]; then
+            echo "CONSUMER_DISPATCH_TOKEN not configured; skipping consumer pin-sync dispatch."
+            exit 0
+          fi
+          case "$RELEASE_TAG" in
+            *[!A-Za-z0-9._+-]*|"")
+              printf '%s\n' "refusing release tag with shell metacharacters" >&2
+              exit 1
+              ;;
+          esac
+          for repo in bharathvbcr/GitPulse bharathvbcr/Manvi; do
+            GH_TOKEN="$DISPATCH_TOKEN" gh api "repos/${repo}/dispatches" \
+              -f event_type="devcouncil-release" \
+              -f "client_payload[tag]=${RELEASE_TAG}" \
+              -f "client_payload[commit]=${RELEASE_COMMIT}"
+          done
