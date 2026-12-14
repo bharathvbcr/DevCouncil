@@ -873,7 +873,14 @@ fn a_constructed_value_binds_its_local_name_so_the_receiver_can_be_typed() {
 
 #[test]
 fn java_and_csharp_emit_structured_receiver_chains_separating_fields_from_qualifiers() {
-    use devmap_extract::model::{ReceiverChain, ReceiverChainKind};
+    use devmap_extract::model::{
+        ReceiverChain, ReceiverChainKind, ReceiverChainStep, ReceiverChainStepKind,
+    };
+
+    let step = |kind, name: &str| ReceiverChainStep {
+        kind,
+        name: name.to_string(),
+    };
 
     let java_src = r#"
 package com.example;
@@ -903,6 +910,10 @@ class App {
         Some(ReceiverChain {
             kind: ReceiverChainKind::ValueChain,
             segments: vec!["ctx".into(), "engine".into()],
+            steps: vec![
+                step(ReceiverChainStepKind::Root, "ctx"),
+                step(ReceiverChainStepKind::Field, "engine"),
+            ],
         })
     );
 
@@ -913,6 +924,11 @@ class App {
         Some(ReceiverChain {
             kind: ReceiverChainKind::ValueChain,
             segments: vec!["this".into(), "engine".into(), "clock".into()],
+            steps: vec![
+                step(ReceiverChainStepKind::Root, "this"),
+                step(ReceiverChainStepKind::Field, "engine"),
+                step(ReceiverChainStepKind::Field, "clock"),
+            ],
         })
     );
 
@@ -923,6 +939,7 @@ class App {
         Some(ReceiverChain {
             kind: ReceiverChainKind::TypeQualifier,
             segments: vec!["java".into(), "util".into(), "Collections".into()],
+            steps: vec![],
         })
     );
 
@@ -933,6 +950,7 @@ class App {
         Some(ReceiverChain {
             kind: ReceiverChainKind::TypeQualifier,
             segments: vec!["com".into(), "example".into(), "Util".into()],
+            steps: vec![],
         })
     );
 
@@ -964,6 +982,10 @@ namespace AppNs {
         Some(ReceiverChain {
             kind: ReceiverChainKind::ValueChain,
             segments: vec!["ctx".into(), "Engine".into()],
+            steps: vec![
+                step(ReceiverChainStepKind::Root, "ctx"),
+                step(ReceiverChainStepKind::Field, "Engine"),
+            ],
         })
     );
 
@@ -974,6 +996,11 @@ namespace AppNs {
         Some(ReceiverChain {
             kind: ReceiverChainKind::ValueChain,
             segments: vec!["this".into(), "Engine".into(), "Clock".into()],
+            steps: vec![
+                step(ReceiverChainStepKind::Root, "this"),
+                step(ReceiverChainStepKind::Field, "Engine"),
+                step(ReceiverChainStepKind::Field, "Clock"),
+            ],
         })
     );
 
@@ -984,6 +1011,7 @@ namespace AppNs {
         Some(ReceiverChain {
             kind: ReceiverChainKind::TypeQualifier,
             segments: vec!["System".into(), "Console".into()],
+            steps: vec![],
         })
     );
 
@@ -994,6 +1022,281 @@ namespace AppNs {
         Some(ReceiverChain {
             kind: ReceiverChainKind::TypeQualifier,
             segments: vec!["MyNs".into(), "Util".into()],
+            steps: vec![],
         })
+    );
+}
+
+#[test]
+fn receiver_chain_serialization_round_trip_and_legacy_defaults() {
+    use devmap_extract::cache::{CacheKey, EXTRACTION_SCHEMA_VERSION};
+    use devmap_extract::model::{
+        ReceiverChain, ReceiverChainKind, ReceiverChainStep, ReceiverChainStepKind,
+    };
+
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "119");
+    let key = CacheKey::for_source("java", "class A {}");
+    assert!(key.analyzer_version.ends_with(":extract-v119"));
+
+    let value_chain = ReceiverChain::value_chain(vec![
+        ReceiverChainStep {
+            kind: ReceiverChainStepKind::Constructor,
+            name: "ServiceBuilder".into(),
+        },
+        ReceiverChainStep {
+            kind: ReceiverChainStepKind::Field,
+            name: "client".into(),
+        },
+        ReceiverChainStep {
+            kind: ReceiverChainStepKind::MethodCall,
+            name: "getStore".into(),
+        },
+    ]);
+    let json = serde_json::to_string(&value_chain).expect("serialize value_chain");
+    let decoded: ReceiverChain = serde_json::from_str(&json).expect("deserialize value_chain");
+    assert_eq!(decoded, value_chain);
+
+    let qualifier =
+        ReceiverChain::type_qualifier(vec!["java".into(), "util".into(), "List".into()]);
+    let q_json = serde_json::to_string(&qualifier).expect("serialize qualifier");
+    assert!(
+        !q_json.contains("\"steps\""),
+        "empty steps should be omitted from TypeQualifier JSON: {q_json}"
+    );
+    let q_decoded: ReceiverChain = serde_json::from_str(&q_json).expect("deserialize qualifier");
+    assert_eq!(q_decoded, qualifier);
+
+    // Legacy v116-v118 payload without `steps` field deserializes cleanly with empty steps.
+    let legacy_json = r#"{"kind":"ValueChain","segments":["ctx","engine"]}"#;
+    let legacy: ReceiverChain = serde_json::from_str(legacy_json).expect("deserialize legacy");
+    assert_eq!(legacy.kind, ReceiverChainKind::ValueChain);
+    assert_eq!(legacy.segments, vec!["ctx", "engine"]);
+    assert!(legacy.steps.is_empty());
+}
+
+#[test]
+fn java_csharp_kotlin_dart_emit_typed_steps_for_mixed_chains_and_enforce_depth_bound() {
+    use devmap_extract::model::{
+        ReceiverChain, ReceiverChainKind, ReceiverChainStep, ReceiverChainStepKind,
+    };
+
+    let step = |kind, name: &str| ReceiverChainStep {
+        kind,
+        name: name.to_string(),
+    };
+
+    // Java: method chain, constructor + field + method chain, bare call chain, >16 bound
+    let java_deep = format!(
+        "a.{}.leaf();",
+        (0..17)
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>()
+            .join(".")
+    );
+    let java_src = format!(
+        r#"
+class App {{
+    void run(Service service) {{
+        service.getStore().save();
+        new ServiceBuilder().client.getStore().commit();
+        new ServiceBuilder().build();
+        {java_deep}
+    }}
+}}
+"#
+    );
+    let java_ext = extract_file("App.java", &java_src);
+    let find_java = |name: &str| {
+        java_ext
+            .calls
+            .iter()
+            .find(|c| c.callee_name == name)
+            .unwrap_or_else(|| panic!("missing Java call `{name}`"))
+    };
+
+    let j_save = find_java("save");
+    assert_eq!(j_save.receiver_expr.as_deref(), Some("service.getStore()"));
+    assert_eq!(
+        j_save.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "service"),
+            step(ReceiverChainStepKind::MethodCall, "getStore"),
+        ]))
+    );
+
+    let j_commit = find_java("commit");
+    assert_eq!(
+        j_commit.receiver_expr.as_deref(),
+        Some("new ServiceBuilder().client.getStore()")
+    );
+    assert_eq!(
+        j_commit.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Constructor, "ServiceBuilder"),
+            step(ReceiverChainStepKind::Field, "client"),
+            step(ReceiverChainStepKind::MethodCall, "getStore"),
+        ]))
+    );
+
+    let j_build = find_java("build");
+    assert_eq!(
+        j_build.receiver_expr.as_deref(),
+        Some("new ServiceBuilder()")
+    );
+    assert_eq!(
+        j_build.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![step(
+            ReceiverChainStepKind::Constructor,
+            "ServiceBuilder"
+        )]))
+    );
+
+    let j_leaf = find_java("leaf");
+    assert_eq!(
+        j_leaf.receiver_chain, None,
+        "chains exceeding 16 segments must not emit ReceiverChain"
+    );
+
+    // C#: method chain, constructor + field + method chain, null-conditional chain
+    let csharp_src = r#"
+class App {
+    void Run(Service service) {
+        service.GetStore().Save();
+        new ServiceBuilder().Client.GetStore().Commit();
+        service?.Client?.GetStore()?.Flush();
+    }
+}
+"#;
+    let cs_ext = extract_file("App.cs", csharp_src);
+    let find_cs = |name: &str| {
+        cs_ext
+            .calls
+            .iter()
+            .find(|c| c.callee_name == name)
+            .unwrap_or_else(|| panic!("missing C# call `{name}`"))
+    };
+
+    assert_eq!(
+        find_cs("Save").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "service"),
+            step(ReceiverChainStepKind::MethodCall, "GetStore"),
+        ]))
+    );
+    assert_eq!(
+        find_cs("Commit").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Constructor, "ServiceBuilder"),
+            step(ReceiverChainStepKind::Field, "Client"),
+            step(ReceiverChainStepKind::MethodCall, "GetStore"),
+        ]))
+    );
+    assert_eq!(
+        find_cs("Flush").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "service"),
+            step(ReceiverChainStepKind::Field, "Client"),
+            step(ReceiverChainStepKind::MethodCall, "GetStore"),
+        ]))
+    );
+
+    // Kotlin: field chain, method chain, constructor + field + method chain, TypeQualifier
+    let kotlin_src = r#"
+class App {
+    fun run(service: Service, ctx: Context) {
+        ctx.engine.clock.tick()
+        service.getStore().save()
+        ServiceBuilder().client.getStore().commit()
+        com.example.Util.helper()
+    }
+}
+"#;
+    let kt_ext = extract_file("App.kt", kotlin_src);
+    let find_kt = |name: &str| {
+        kt_ext
+            .calls
+            .iter()
+            .find(|c| c.callee_name == name)
+            .unwrap_or_else(|| panic!("missing Kotlin call `{name}`"))
+    };
+
+    assert_eq!(
+        find_kt("tick").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "ctx"),
+            step(ReceiverChainStepKind::Field, "engine"),
+            step(ReceiverChainStepKind::Field, "clock"),
+        ]))
+    );
+    assert_eq!(
+        find_kt("save").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "service"),
+            step(ReceiverChainStepKind::MethodCall, "getStore"),
+        ]))
+    );
+    assert_eq!(
+        find_kt("commit").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Constructor, "ServiceBuilder"),
+            step(ReceiverChainStepKind::Field, "client"),
+            step(ReceiverChainStepKind::MethodCall, "getStore"),
+        ]))
+    );
+    let kt_helper = find_kt("helper");
+    assert_eq!(kt_helper.receiver_expr.as_deref(), Some("Util"));
+    assert_eq!(
+        kt_helper.receiver_chain.as_ref().map(|c| c.kind),
+        Some(ReceiverChainKind::TypeQualifier)
+    );
+
+    // Dart: field chain, method chain, `new` and keyword-less constructor chains
+    let dart_src = r#"
+void run(Service service, Context ctx) {
+    ctx.engine.clock.tick();
+    service.getStore().save();
+    new ServiceBuilder().client.getStore().commit();
+    ServiceBuilder().client.getStore().flush();
+}
+"#;
+    let dart_ext = extract_file("app.dart", dart_src);
+    let find_dart = |name: &str| {
+        dart_ext
+            .calls
+            .iter()
+            .find(|c| c.callee_name == name)
+            .unwrap_or_else(|| panic!("missing Dart call `{name}`"))
+    };
+
+    assert_eq!(
+        find_dart("tick").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "ctx"),
+            step(ReceiverChainStepKind::Field, "engine"),
+            step(ReceiverChainStepKind::Field, "clock"),
+        ]))
+    );
+    assert_eq!(
+        find_dart("save").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "service"),
+            step(ReceiverChainStepKind::MethodCall, "getStore"),
+        ]))
+    );
+    assert_eq!(
+        find_dart("commit").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Constructor, "ServiceBuilder"),
+            step(ReceiverChainStepKind::Field, "client"),
+            step(ReceiverChainStepKind::MethodCall, "getStore"),
+        ]))
+    );
+    assert_eq!(
+        find_dart("flush").receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Constructor, "ServiceBuilder"),
+            step(ReceiverChainStepKind::Field, "client"),
+            step(ReceiverChainStepKind::MethodCall, "getStore"),
+        ]))
     );
 }

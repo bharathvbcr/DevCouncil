@@ -728,3 +728,264 @@ end
         "cross-file Ruby field chain must resolve to Engine.tick: {app_edges:?}"
     );
 }
+
+#[test]
+fn structured_receiver_chains_resolve_mixed_constructor_field_method_chains_and_disambiguate_same_name(
+) {
+    // Java: mixed `new ServiceBuilder().client.getStore().save()` plus
+    // same-named field `store` (StoreA) vs method `store()` (StoreB).
+    let java_types = r#"
+package com.example;
+
+public class StoreA {
+    public void save() {}
+}
+
+public class StoreB {
+    public void save() {}
+}
+
+public class Client {
+    public StoreB getStore() { return new StoreB(); }
+}
+
+public class ServiceBuilder {
+    public Client client;
+    public static ServiceBuilder create() { return new ServiceBuilder(); }
+}
+
+public class Service {
+    public StoreA store;
+    public StoreB store() { return new StoreB(); }
+}
+"#;
+    let java_app = r#"
+package com.example;
+
+public class App {
+    void run(Service service) {
+        new ServiceBuilder().client.getStore().save();
+        ServiceBuilder.create().client.getStore().save();
+    }
+
+    void disambiguateField(Service service) {
+        service.store.save();
+    }
+
+    void disambiguateMethod(Service service) {
+        service.store().save();
+    }
+}
+"#;
+    let (java_edges, _) = resolve(&[("src/Types.java", java_types), ("src/App.java", java_app)]);
+    let edges_from = |edges: &[devmap_resolve::ResolvedEdge], caller: &str| -> Vec<String> {
+        edges
+            .iter()
+            .filter(|e| e.source_symbol == caller)
+            .map(|e| e.target_symbol.clone())
+            .collect()
+    };
+
+    let run_targets = edges_from(&java_edges, "src/App.java::App.run");
+    assert!(
+        run_targets.contains(&"src/Types.java::StoreB.save".to_string()),
+        "Java mixed constructor/field/method chain must resolve to StoreB.save: {run_targets:?}"
+    );
+    let field_targets = edges_from(&java_edges, "src/App.java::App.disambiguateField");
+    assert!(
+        field_targets.contains(&"src/Types.java::StoreA.save".to_string())
+            && !field_targets.contains(&"src/Types.java::StoreB.save".to_string()),
+        "Java field hop `service.store.save()` must resolve ONLY to StoreA.save: {field_targets:?}"
+    );
+    let method_targets = edges_from(&java_edges, "src/App.java::App.disambiguateMethod");
+    assert!(
+        method_targets.contains(&"src/Types.java::StoreB.save".to_string())
+            && !method_targets.contains(&"src/Types.java::StoreA.save".to_string()),
+        "Java method hop `service.store().save()` must resolve ONLY to StoreB.save: {method_targets:?}"
+    );
+
+    // C#: mixed constructor + field + method chain
+    let cs_types = r#"
+namespace Demo {
+    public class Store {
+        public void Save() {}
+    }
+    public class Client {
+        public Store GetStore() { return new Store(); }
+    }
+    public class ServiceBuilder {
+        public Client Client;
+    }
+}
+"#;
+    let cs_app = r#"
+namespace Demo {
+    public class App {
+        public void Run() {
+            new ServiceBuilder().Client.GetStore().Save();
+        }
+    }
+}
+"#;
+    let (cs_edges, _) = resolve(&[("src/Types.cs", cs_types), ("src/App.cs", cs_app)]);
+    let cs_targets = call_targets(&cs_edges, "src/App.cs");
+    assert!(
+        cs_targets.contains(&("src/Types.cs::Store.Save".to_string(), "ReceiverType")),
+        "C# mixed constructor/field/method chain must resolve to Store.Save: {cs_targets:?}"
+    );
+
+    // Kotlin: mixed constructor + field + method chain
+    let kt_src = r#"
+class Store {
+    fun save() {}
+}
+class Client {
+    fun getStore(): Store = Store()
+}
+class ServiceBuilder {
+    val client: Client = Client()
+}
+class App {
+    fun run() {
+        ServiceBuilder().client.getStore().save()
+    }
+}
+"#;
+    let (kt_edges, _) = resolve(&[("src/App.kt", kt_src)]);
+    let kt_targets = call_targets(&kt_edges, "src/App.kt");
+    assert!(
+        kt_targets.contains(&("src/App.kt::Store.save".to_string(), "ReceiverType")),
+        "Kotlin mixed constructor/field/method chain must resolve to Store.save: {kt_targets:?}"
+    );
+
+    // PHP: mixed `(new ServiceBuilder())->client->getStore()->save()` and
+    // same-named property `$store` (StoreA) vs method `store()` (StoreB).
+    let php_types = r#"<?php
+class StoreA {
+    public function save() {}
+}
+class StoreB {
+    public function save() {}
+}
+class Client {
+    public function getStore(): StoreB { return new StoreB(); }
+}
+class ServiceBuilder {
+    public Client $client;
+}
+class Service {
+    public StoreA $store;
+    public function store(): StoreB { return new StoreB(); }
+}
+"#;
+    let php_app = r#"<?php
+class App {
+    public function run() {
+        (new ServiceBuilder())->client->getStore()->save();
+    }
+    public function disambiguateField(Service $service) {
+        $service->store->save();
+    }
+    public function disambiguateMethod(Service $service) {
+        $service->store()->save();
+    }
+}
+"#;
+    let (php_edges, _) = resolve(&[("src/Types.php", php_types), ("src/App.php", php_app)]);
+    let php_run = edges_from(&php_edges, "src/App.php::App.run");
+    assert!(
+        php_run.contains(&"src/Types.php::StoreB.save".to_string()),
+        "PHP mixed constructor/field/method chain must resolve to StoreB.save: {php_run:?}"
+    );
+    let php_field = edges_from(&php_edges, "src/App.php::App.disambiguateField");
+    assert!(
+        php_field.contains(&"src/Types.php::StoreA.save".to_string())
+            && !php_field.contains(&"src/Types.php::StoreB.save".to_string()),
+        "PHP field hop `$service->store->save()` must resolve ONLY to StoreA.save: {php_field:?}"
+    );
+    let php_method = edges_from(&php_edges, "src/App.php::App.disambiguateMethod");
+    assert!(
+        php_method.contains(&"src/Types.php::StoreB.save".to_string())
+            && !php_method.contains(&"src/Types.php::StoreA.save".to_string()),
+        "PHP method hop `$service->store()->save()` must resolve ONLY to StoreB.save: {php_method:?}"
+    );
+
+    // Ruby: `ServiceBuilder.new.client.store().save` and same-named `@store` vs `def store`
+    let ruby_types = r#"
+class StoreA
+  def save
+    1
+  end
+end
+
+class StoreB
+  def save
+    2
+  end
+end
+
+class Service
+  def initialize
+    @store = StoreA.new
+  end
+
+  def store
+    StoreB.new
+  end
+end
+
+class ServiceBuilder
+  def initialize
+    @client = Service.new
+  end
+end
+"#;
+    let ruby_app = r#"
+def run_chain
+  ServiceBuilder.new.client.store().save
+end
+
+def disambiguate_field
+  svc = Service.new
+  svc.store.save
+end
+
+def disambiguate_method
+  svc = Service.new
+  svc.store().save
+end
+"#;
+    let mut ruby_extractions = vec![
+        extract_file("lib/types.rb", ruby_types),
+        extract_file("lib/app.rb", ruby_app),
+    ];
+    // Ruby has no built-in return-type syntax; attach RBS/Sorbet-style return_type on `Service.store`.
+    if let Some(types_ext) = ruby_extractions.first_mut() {
+        for sym in &mut types_ext.symbols {
+            if sym.qualified_name == "lib/types.rb::Service.store" {
+                sym.return_type = Some("StoreB".to_string());
+            }
+        }
+    }
+    let mut ruby_resolver = Resolver::new();
+    ruby_resolver.index_extractions(&ruby_extractions);
+    let ruby_edges = ruby_resolver.resolve_all(&ruby_extractions).unwrap().edges;
+
+    let rb_chain = edges_from(&ruby_edges, "lib/app.rb::run_chain");
+    assert!(
+        rb_chain.contains(&"lib/types.rb::StoreB.save".to_string()),
+        "Ruby mixed constructor/field/method chain must resolve to StoreB.save: {rb_chain:?}"
+    );
+    let rb_field = edges_from(&ruby_edges, "lib/app.rb::disambiguate_field");
+    assert!(
+        rb_field.contains(&"lib/types.rb::StoreA.save".to_string())
+            && !rb_field.contains(&"lib/types.rb::StoreB.save".to_string()),
+        "Ruby field hop `svc.store.save` must resolve ONLY to StoreA.save: {rb_field:?}"
+    );
+    let rb_method = edges_from(&ruby_edges, "lib/app.rb::disambiguate_method");
+    assert!(
+        rb_method.contains(&"lib/types.rb::StoreB.save".to_string())
+            && !rb_method.contains(&"lib/types.rb::StoreA.save".to_string()),
+        "Ruby method hop `svc.store().save` must resolve ONLY to StoreB.save: {rb_method:?}"
+    );
+}

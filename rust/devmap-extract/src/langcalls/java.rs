@@ -9,9 +9,10 @@
 //! answering from nothing.
 
 use super::jvm_dotnet::{receiver_of, record, CallSite};
-use super::scope::{clamp_receiver, receiver_from};
+use super::scope::{clamp_receiver, receiver_from, MAX_CHAIN_SEGMENTS};
 use crate::model::{
-    ExtractedCall, ExtractedReference, ReceiverChain, ReceiverChainKind, ReferenceKind,
+    ExtractedCall, ExtractedReference, ReceiverChain, ReceiverChainStep, ReceiverChainStepKind,
+    ReferenceKind,
 };
 use crate::treesitter::get_node_text;
 use tree_sitter::Node;
@@ -85,72 +86,84 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
 }
 
 /// The receiver of a Java method invocation, paired with structured chain
-/// metadata when the object is a dotted `field_access` chain.
+/// metadata when the object is a chained field access, method call, or
+/// constructor expression.
 ///
-/// A `field_access` ending in a capitalized type (`java.util.Collections`,
-/// `Outer.Inner`) is tagged `ReceiverChainKind::TypeQualifier` while keeping
-/// its last segment as `receiver_expr` (`Collections`) for direct target
-/// lookup. A `field_access` rooted at `this` or ending in a lowercase field
-/// (`ctx.engine`, `this.engine.clock`) is tagged `ReceiverChainKind::ValueChain`
-/// with the full dotted chain preserved so cross-file `field_type_through` can
-/// walk every segment.
+/// A pure `field_access` chain ending in a capitalized type
+/// (`java.util.Collections`, `Outer.Inner`) is tagged
+/// `ReceiverChainKind::TypeQualifier` while keeping its last segment as
+/// `receiver_expr` (`Collections`) for direct target lookup. A value chain
+/// (`ctx.engine`, `this.engine.clock`, `new ServiceBuilder().client.getStore()`)
+/// is tagged `ReceiverChainKind::ValueChain` with typed steps so the resolver
+/// walks fields, method returns, and constructors without string re-parsing.
 fn java_receiver(object: Node, source: &str) -> (Option<String>, Option<ReceiverChain>) {
-    match object.kind() {
-        // A Kotlin `object` is reached from Java as `pkg.Type.INSTANCE` (or
-        // `.Companion`): the qualified path is the only evidence of which
-        // package's `Type` it is, and the accessor says it is Kotlin's.
-        "field_access"
-            if object.child_by_field_name("field").is_some_and(|field| {
-                matches!(
-                    get_node_text(field, source).as_str(),
-                    "INSTANCE" | "Companion"
-                )
-            }) =>
-        {
-            (receiver_from(object, source), None)
-        }
-        "field_access" => {
-            if let Some(segments) = collect_java_field_chain(object, source) {
-                let is_type_qualifier = segments[0] != "this"
-                    && segments
-                        .last()
-                        .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase()));
-                if is_type_qualifier {
-                    let receiver = segments.last().cloned();
-                    return (
-                        receiver,
-                        Some(ReceiverChain {
-                            kind: ReceiverChainKind::TypeQualifier,
-                            segments,
-                        }),
-                    );
-                }
-                let receiver = clamp_receiver(&segments.join("."));
-                return (
-                    receiver,
-                    Some(ReceiverChain {
-                        kind: ReceiverChainKind::ValueChain,
-                        segments,
-                    }),
-                );
-            }
-            let receiver = object
-                .child_by_field_name("field")
-                .and_then(|field| receiver_from(field, source))
-                .or_else(|| receiver_from(object, source));
-            (receiver, None)
-        }
-        _ => (receiver_of(object, source, "this"), None),
+    // A Kotlin `object` is reached from Java as `pkg.Type.INSTANCE` (or
+    // `.Companion`): the qualified path is the only evidence of which
+    // package's `Type` it is, and the accessor says it is Kotlin's.
+    if object.kind() == "field_access"
+        && object.child_by_field_name("field").is_some_and(|field| {
+            matches!(
+                get_node_text(field, source).as_str(),
+                "INSTANCE" | "Companion"
+            )
+        })
+    {
+        return (receiver_from(object, source), None);
     }
+
+    if let Some(steps) = collect_java_receiver_chain(object, source) {
+        let is_pure_field_chain = steps.len() >= 2
+            && steps[0].kind == ReceiverChainStepKind::Root
+            && steps[1..]
+                .iter()
+                .all(|step| step.kind == ReceiverChainStepKind::Field);
+        let is_type_qualifier = is_pure_field_chain
+            && steps[0].name != "this"
+            && steps
+                .last()
+                .is_some_and(|last| last.name.starts_with(|c: char| c.is_ascii_uppercase()));
+        if is_type_qualifier {
+            let segments: Vec<String> = steps.into_iter().map(|step| step.name).collect();
+            let receiver = segments.last().cloned();
+            return (receiver, Some(ReceiverChain::type_qualifier(segments)));
+        }
+        let chain = ReceiverChain::value_chain(steps);
+        let receiver = if is_pure_field_chain {
+            clamp_receiver(&chain.segments.join("."))
+        } else {
+            receiver_of(object, source, "this")
+        };
+        return (receiver, Some(chain));
+    }
+
+    if object.kind() == "field_access" {
+        let receiver = object
+            .child_by_field_name("field")
+            .and_then(|field| receiver_from(field, source))
+            .or_else(|| receiver_from(object, source));
+        return (receiver, None);
+    }
+
+    (receiver_of(object, source, "this"), None)
 }
 
-/// Collects plain identifier (or leading `this`) segments of a nested Java
-/// `field_access` chain, outermost to innermost, returned in root-to-leaf order.
-fn collect_java_field_chain(mut node: Node, source: &str) -> Option<Vec<String>> {
-    const MAX_CHAIN_SEGMENTS: usize = 16;
+/// Collects typed steps of a Java receiver chain (`field_access`,
+/// `method_invocation`, `object_creation_expression`, leading `this` or
+/// `identifier`) in root-to-leaf order, bounded to [`MAX_CHAIN_SEGMENTS`].
+fn collect_java_receiver_chain(mut node: Node, source: &str) -> Option<Vec<ReceiverChainStep>> {
+    const MAX_WALK_ITERATIONS: usize = MAX_CHAIN_SEGMENTS * 2;
     let mut reversed = Vec::new();
-    for _ in 0..MAX_CHAIN_SEGMENTS {
+    for _ in 0..MAX_WALK_ITERATIONS {
+        if reversed.len() >= MAX_CHAIN_SEGMENTS {
+            return None;
+        }
         match node.kind() {
+            "parenthesized_expression" => {
+                if node.named_child_count() != 1 {
+                    return None;
+                }
+                node = node.named_child(0)?;
+            }
             "field_access" => {
                 let field = node.child_by_field_name("field")?;
                 if field.kind() != "identifier" {
@@ -160,20 +173,64 @@ fn collect_java_field_chain(mut node: Node, source: &str) -> Option<Vec<String>>
                 if name.is_empty() {
                     return None;
                 }
-                reversed.push(name);
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Field,
+                    name,
+                });
                 node = node.child_by_field_name("object")?;
+            }
+            "method_invocation" => {
+                let name_node = node.child_by_field_name("name")?;
+                if name_node.kind() != "identifier" {
+                    return None;
+                }
+                let name = get_node_text(name_node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::MethodCall,
+                    name,
+                });
+                match node.child_by_field_name("object") {
+                    Some(obj) if obj.kind() == "super" => return None,
+                    Some(obj) => node = obj,
+                    None => {
+                        reversed.reverse();
+                        return Some(reversed);
+                    }
+                }
+            }
+            "object_creation_expression" => {
+                let (name_node, _) = java_type_target(node.child_by_field_name("type")?)?;
+                let name = get_node_text(name_node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Constructor,
+                    name,
+                });
+                reversed.reverse();
+                return Some(reversed);
             }
             "identifier" => {
                 let name = get_node_text(node, source);
                 if name.is_empty() {
                     return None;
                 }
-                reversed.push(name);
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name,
+                });
                 reversed.reverse();
                 return (reversed.len() >= 2).then_some(reversed);
             }
             "this" => {
-                reversed.push("this".to_string());
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name: "this".to_string(),
+                });
                 reversed.reverse();
                 return (reversed.len() >= 2).then_some(reversed);
             }

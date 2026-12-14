@@ -1152,8 +1152,10 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v118 adds PHP namespace facts (`php_uses`, `php_namespace_scopes`,
     // `ExtractedSymbol::php_namespace`) for the namespace index (unbumped on
     // its branch).
+    // v119 extends `ReceiverChain` with typed `steps` (`Root`, `Field`,
+    // `MethodCall`, `Constructor`) across Java, C#, Kotlin, Dart, PHP, and Ruby.
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "118",
+        EXTRACTION_SCHEMA_VERSION, "119",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

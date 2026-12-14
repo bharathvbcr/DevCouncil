@@ -1031,7 +1031,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// constructor parameter beside its class-scoped field ref. A v117 row carries
 /// none of the namespace facts, so the index would treat every PHP class as
 /// global. (Its branch did not bump; the merge takes 118.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "118";
+///
+/// v119 extends `ReceiverChain` with typed `steps` (`Root`, `Field`,
+/// `MethodCall`, `Constructor`) and populates structured receiver chains for
+/// chained field, method, and constructor receivers across Java, C#, Kotlin,
+/// Dart, PHP, and Ruby. A v118 row carries no typed `steps` and no structured
+/// receiver chains for method calls, constructors, Kotlin, Dart, PHP, or Ruby.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "119";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
