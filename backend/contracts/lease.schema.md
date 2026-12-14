@@ -259,7 +259,7 @@ upgrade runs only on a write, after the `VACUUM INTO` backup
 
 ---
 
-## Workbench profile schemas 14–19: scopes, CI signals, backlog merge, cross-repo queue, assignee identity, and continuation receipts
+## Workbench profile schemas 14–20: scopes, CI signals, backlog merge, cross-repo queue, assignee identity, agent workbench RPCs, and continuation receipts
 
 - **Schema 14 (task scope authority):** No table changes. Stored task items (`work_items`) gain a validated `scope` (`planned files`, `forbidden changes`, `allowed commands`, `expected tests`, `requirement links`), acting as the single authority passed to the gate. Older hosts would strip `scope` when rewriting items and therefore refuse schema 14 profiles with `schema_unsupported`.
 - **Schema 15 (CI signal attention rows):** No table changes. `signals.record` writes attention rows of kind `run_ci_passed`, `run_ci_failed`, and `run_ci_cancelled` carrying `body.signal`, judged by branch key rather than revision. Sources are `github`, `gitlab`, `bitbucket` and `ci_local`; the CI auto-fix kinds `ci_autofix_dispatched`, `ci_autofix_skipped` and `ci_autofix_exhausted` are stored as `run_ci_autofix_dispatched`, `run_ci_autofix_skipped` and `run_ci_autofix_exhausted`. Auto-fix retry state lives in the core table `ci_playbook_retries` (below), which every writable open creates without a schema version bump.
@@ -271,7 +271,8 @@ upgrade runs only on a write, after the `VACUUM INTO` backup
   - `work_outbox`: opt-in confirmed (`confirmed = 1`) durable delivery ledger keyed by unique `idempotency_key` with `payload_digest`.
   Adds `items.readiness`, `queue.*` (`enqueue`, `acquire`, `member.update`, `verify`, `sweep`, `cancel`, `get`, `list`), `github_sync.*` (`link`, `observe`, `accept`, `dismiss`, `get`, `list`), and `outbox.*` (`preview`, `enqueue`, `claim`, `sweep_restart`, `mark_unknown`, `preflight`, `complete`, `fail`, `cancel`, `get`, `list`) workbench operations. Older schema 16 hosts refuse schema 17 profiles with `schema_unsupported`.
 - **Schema 18 (structured assignee identity):** No table changes. Task items gain an optional `owner_account_id` (`gh:<digits>`, `g:<sub>` or `oidc:<sub>`) beside the plain-text `owner`. Older hosts that rewrite item bodies without preserving `owner_account_id` refuse schema 18 profiles with `schema_unsupported`.
-- **Schema 19 (durable continuation receipts):** Adds `work_run_continue_receipts` (`continue_receipts.sql`), keyed by `(run_id, request_id)` with the request `digest`, `turn`, `max_turns`, `state` in `delivered | unresolved | error` and the recorded error, so an idempotent managed-run continue retry returns its prior outcome after a job sweep or daemon restart. Written and read through the host-internal `runs.continue_receipt.put` / `runs.continue_receipt.get` operations. Older schema 18 hosts refuse schema 19 profiles with `schema_unsupported`.
+- **Schema 19 (agent workbench RPCs):** No table changes. Adds the store-native agent workbench operations `agent.propose_item` and `agent.update_item`, which enforce field bounds, per-task budgets, per-repository caps and replay detection, and append to the agent log region, atomically. Older schema 18 hosts do not know these event kinds and refuse schema 19 profiles with `schema_unsupported`.
+- **Schema 20 (durable continuation receipts):** Adds `work_run_continue_receipts` (`continue_receipts.sql`), keyed by `(run_id, request_id)` with the request `digest`, `turn`, `max_turns`, `state` in `delivered | unresolved | error` and the recorded error, so an idempotent managed-run continue retry returns its prior outcome after a job sweep or daemon restart. Written and read through the host-internal `runs.continue_receipt.put` / `runs.continue_receipt.get` operations. Older schema 19 hosts refuse schema 20 profiles with `schema_unsupported`.
 
 ---
 
@@ -396,7 +397,7 @@ CREATE INDEX IF NOT EXISTS ix_ci_playbook_retries_repo ON ci_playbook_retries (r
 
 ---
 
-## Workbench tables (schema 19)
+## Workbench tables (schema 20)
 
 ```sql
 CREATE TABLE work_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
