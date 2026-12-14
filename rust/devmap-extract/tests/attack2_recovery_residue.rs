@@ -247,7 +247,8 @@ const COUNTED: &[&str] = &[
     "func f() {\n    _ = (b as? T ?? (c as? U ?? .x()).y())\n}\n",
     "func f() {\n    _ = b as? T ?? (c as? U ?? .x()).y()\n}\n",
     "func f() {\n    _ = (c as? U ?? .x()).y()\n}\n",
-    "func f() {\n    _ = (b as? (c as? T).U)\n}\n",
+    // `(b as? (c as? T).U)` moved to `COUNTED_QUALIFIED_CAST`: under the
+    // tree-sitter 0.26 runtime it is the qualified-type trigger.
     "func f() {\n    _ = (b as? T).u ?? (c as? V).w\n}\n",
     // two bare casts in one expression, each with its own member
     "func f() {\n    _ = [b as? T ?? .x(), c as? U ?? .y()]\n}\n",
@@ -297,8 +298,36 @@ fn every_refused_member_is_one_note_in_the_shapes_the_move_could_disturb() {
         "only {twinned} of {} probes had a cast to parenthesise",
         COUNTED.len()
     );
+    for source in COUNTED_QUALIFIED_CAST {
+        let e = ex("a.swift", source);
+        let got = note_count(&e);
+        if got != 1 {
+            failures.push(format!(
+                "{source:?}: one member is refused, yet counted {got}: {}",
+                describe(&e)
+            ));
+        }
+        if has_call(&e, "U") || has_ref(&e, "U") {
+            failures.push(format!("{source:?}: published U: {}", describe(&e)));
+        }
+        for leak in leaks(&e) {
+            failures.push(format!("{source:?}: leaked {leak}"));
+        }
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Nested casts that the tree-sitter 0.26 runtime reads as a cast to a
+/// QUALIFIED type, the live trigger in the module header. `b as? (c as? T).U`
+/// is not well-formed Swift (`(c as? T).U` is not a type), so the grammar
+/// reads it with an error either way and only the recovery differs: 0.25
+/// closed the tuple type early (a missing `)` after `c`) and hung `.U` off the
+/// parenthesised `(b as? (c as? T)`, while 0.26 (whose parser restarts
+/// recovery when a token is invalid in the error state) keeps `(c as? T)` as
+/// the tuple type and reads `navigation(as_expression "b as? (c as? T)", U)`.
+/// The member is then one refused member of a bare cast: one note, `U`
+/// unpublished, no cast text as a receiver.
+const COUNTED_QUALIFIED_CAST: &[&str] = &["func f() {\n    _ = (b as? (c as? T).U)\n}\n"];
 
 // ------------------------------------------------------------- ATTACK 2 (meta)
 

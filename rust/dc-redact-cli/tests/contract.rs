@@ -139,11 +139,11 @@ fn counts_every_span_and_names_every_kind_on_one_line() {
     );
 }
 
-/// A chain of JWTs joined by `-` hides one credential behind the next, so each
-/// redaction pass can only reach the last. Past the library's pass cap the line
-/// is redacted whole, and the span count is then a lower bound on what it held.
+/// A chain of JWTs joined by `-` is scanned across every segment window in
+/// one pass, so all 20 overlapping tokens merge and redact on pass 1 without
+/// leaking any token or falling back to whole-line redaction.
 #[test]
-fn a_line_redacted_whole_after_the_pass_cap_counts_the_pass_spans_and_the_whole_line() {
+fn a_chain_of_hyphen_joined_jwts_redacts_in_a_single_pass() {
     let jwt = format!(
         "{}{}.{}.{}",
         "ey",
@@ -157,19 +157,21 @@ fn a_line_redacted_whole_after_the_pass_cap_counts_the_pass_spans_and_the_whole_
     assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
     let out = run.json["text"].as_str().expect("text");
     assert!(!out.contains("JhbGci"), "a token survived: {out:?}");
+    assert!(out.starts_with("seen "), "prefix preserved: {out:?}");
     assert_eq!(
         out.matches("chars)").count(),
         1,
-        "one whole-line marker: {out:?}"
+        "one merged chain marker: {out:?}"
     );
     assert_eq!(run.json["redacted_lines"], 1);
     assert_eq!(
-        run.json["redacted_spans"], 17,
-        "16 pass spans plus the whole-line replacement: {}",
+        run.json["redacted_spans"], 1,
+        "merged chain redacts on pass 1: {}",
         run.stdout
     );
-    assert!(
-        !run.json["kinds"].as_array().expect("kinds").is_empty(),
+    assert_eq!(
+        run.json["kinds"],
+        serde_json::json!(["json web token"]),
         "{}",
         run.stdout
     );

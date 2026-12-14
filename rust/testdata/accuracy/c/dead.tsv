@@ -1,0 +1,6 @@
+# Dead-code truth for C accuracy fixture.
+# verdict	symbol_id	why
+truly_dead	src/math_util.c::unused_c_helper	static function, uncalled
+truly_dead	src/store.c::dead_store_reset	static function, uncalled
+truly_dead	src/other.c::decoy_fetch	static function, uncalled
+exempt	src/main.c::main	entry point

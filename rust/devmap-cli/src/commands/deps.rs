@@ -1,14 +1,18 @@
 use devmap_query::Request;
 
 use crate::cli::Cli;
-use crate::output::{emit_edges, open_for_read};
+use crate::daemon_client::{try_query, DaemonQueryOutcome};
+use crate::output::{emit_daemon_answer, emit_edges, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "Deps")]
 pub(crate) struct Args {
+    /// Repository-relative file path or symbol to inspect.
     pub(crate) file: String,
+    /// Maximum token budget for the response.
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Minimum edge confidence threshold (0.0 to 1.0).
     #[arg(long, default_value_t = 0.0)]
     pub(crate) min_confidence: f32,
     /// Keep only edges at or above a named rung on the resolution ladder:
@@ -41,6 +45,34 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } else {
         Some(devmap_query::parse_access_modes(access_modes).map_err(anyhow::Error::msg)?)
     };
+    match try_query(
+        cli,
+        serde_json::json!({
+            "version": devmap_serve::PROTOCOL_VERSION,
+            "cmd": "deps",
+            "target": file,
+            "budget": *budget,
+            "min_confidence": *min_confidence,
+            "min_rung": min_rung,
+            "access_modes": (!access_modes.is_empty()).then_some(access_modes),
+        }),
+    ) {
+        DaemonQueryOutcome::Answered(value) => {
+            if cli.json {
+                emit_daemon_answer(cli, &cli.db(), value)?;
+                return Ok(());
+            }
+            if let Ok(resp) = serde_json::from_value::<
+                devmap_query::Response<devmap_resolve::ResolvedEdge>,
+            >(value)
+            {
+                emit_edges(&resp, cli.verbose);
+                return Ok(());
+            }
+        }
+        DaemonQueryOutcome::Rejected(err) => return Err(err),
+        DaemonQueryOutcome::Fallback => {}
+    }
     let store = open_for_read(cli)?;
     let engine = store.engine();
     // Both floors apply, at different places: `min_confidence` goes to
