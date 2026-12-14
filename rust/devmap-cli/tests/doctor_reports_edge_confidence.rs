@@ -43,7 +43,18 @@ fn fixture(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    root.canonicalize().unwrap()
+    without_verbatim_prefix(root.canonicalize().unwrap())
+}
+
+/// On Windows `canonicalize` returns a `\\?\` verbatim path, and `git worktree
+/// add` cannot create directories under one ("Invalid argument"). The drive
+/// form names the same directory.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        return PathBuf::from(plain);
+    }
+    path
 }
 
 #[test]
