@@ -1102,11 +1102,7 @@ impl GenerationEdges {
 
     /// Ids of the edges originating in `path`, ascending.
     pub fn from_source_file(&self, path: &str) -> &[u32] {
-        match self
-            .text
-            .files
-            .binary_search_by(|f| f.as_ref().cmp(path))
-        {
+        match self.text.files.binary_search_by(|f| f.as_ref().cmp(path)) {
             Ok(rank) => self.by_source_file.run(rank as u32),
             Err(_) => &self.empty,
         }
@@ -1114,11 +1110,7 @@ impl GenerationEdges {
 
     /// Ids of the edges targeting `path`, ascending.
     pub fn into_target_file(&self, path: &str) -> &[u32] {
-        match self
-            .text
-            .files
-            .binary_search_by(|f| f.as_ref().cmp(path))
-        {
+        match self.text.files.binary_search_by(|f| f.as_ref().cmp(path)) {
             Ok(rank) => self.by_target_file.run(rank as u32),
             Err(_) => &self.empty,
         }
@@ -1353,7 +1345,11 @@ impl GenerationEdges {
                     .then_with(|| self.resolution[a].cmp(&self.resolution[b]))
                     .then_with(|| self.source_file[a].cmp(&self.source_file[b]))
                     .then_with(|| self.target_file[a].cmp(&self.target_file[b]))
-                    .then_with(|| self.confidence[a].to_bits().cmp(&self.confidence[b].to_bits()))
+                    .then_with(|| {
+                        self.confidence[a]
+                            .to_bits()
+                            .cmp(&self.confidence[b].to_bits())
+                    })
             });
 
             let u_file = symbol_file[u];

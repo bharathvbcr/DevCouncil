@@ -925,7 +925,8 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
                        FROM payload_nodes
                       ORDER BY payload_id, ord_in_file",
                 )?;
-                let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                let mapped =
+                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
                 mapped.collect::<rusqlite::Result<Vec<_>>>()?
             };
             let mut ins = tx.prepare(

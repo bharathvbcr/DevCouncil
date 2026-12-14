@@ -1285,7 +1285,9 @@ fn edges_by_generation_from_snapshots(conn: &Connection) -> BTreeMap<i64, Vec<St
         .unwrap();
     let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
         .unwrap();
     for row in rows {
         let (gen_id, blob) = row.unwrap();

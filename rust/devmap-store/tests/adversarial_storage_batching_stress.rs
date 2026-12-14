@@ -1134,7 +1134,7 @@ fn test_unresolved_statement_cache_churn_across_sizes() {
 
                         package_manifests: None,
                         verify_every_row: false,
-                compact_sketch_16bit: false,
+                        compact_sketch_16bit: false,
                     },
                 )
                 .unwrap()
@@ -1368,7 +1368,7 @@ fn test_parse_failure_30_generation_fuzz_oracle() {
 
                     package_manifests: None,
                     verify_every_row: false,
-                compact_sketch_16bit: false,
+                    compact_sketch_16bit: false,
                 },
             )
             .unwrap();

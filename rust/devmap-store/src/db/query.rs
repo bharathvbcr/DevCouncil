@@ -3,9 +3,9 @@ use super::{
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsPage,
     CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, IndexedFiles, KeywordNarrowing,
-    LiteralPage, SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile,
-    StoredLiteral, StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL,
-    FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    LiteralPage, SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile, StoredLiteral,
+    StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL,
+    FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
@@ -1370,12 +1370,7 @@ impl Store {
         Ok(Some(FileEdges {
             generation,
             file,
-            edges: Self::edges_for_file_in_index(
-                &index,
-                path,
-                min_confidence,
-                EdgeSide::Outbound,
-            ),
+            edges: Self::edges_for_file_in_index(&index, path, min_confidence, EdgeSide::Outbound),
             inbound_edges: Self::inbound_edge_count_in_index(&index, path, min_confidence),
             analysis: Self::analysis_disclosure_in(&snapshot, generation)?,
         }))
@@ -3028,7 +3023,13 @@ impl Store {
                     .map(
                         |(
                             idx,
-                            (symbol, name_tokens, qualified_name_tokens, docstring_tokens, fts_score),
+                            (
+                                symbol,
+                                name_tokens,
+                                qualified_name_tokens,
+                                docstring_tokens,
+                                fts_score,
+                            ),
                         )| {
                             let col_score = bm25_score_columns(
                                 query_terms,
@@ -3039,7 +3040,11 @@ impl Store {
                                 avg_doc_len,
                                 &doc_freqs,
                             );
-                            let score = if col_score > 0.0 { col_score } else { fts_score };
+                            let score = if col_score > 0.0 {
+                                col_score
+                            } else {
+                                fts_score
+                            };
                             (
                                 idx,
                                 AskFtsCandidate {

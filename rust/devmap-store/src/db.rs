@@ -3220,7 +3220,10 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         ],
     ),
     ("store_metadata", &["key", "value"]),
-    ("literal_symbols", &["symbol_id", "qualified_name", "symbol_name"]),
+    (
+        "literal_symbols",
+        &["symbol_id", "qualified_name", "symbol_name"],
+    ),
     (
         "payload_literals_norm",
         &["payload_id", "line", "span_start", "value", "symbol_id"],
