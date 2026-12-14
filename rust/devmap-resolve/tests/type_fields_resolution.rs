@@ -170,3 +170,59 @@ fn bare_calls_never_target_fields_in_rust_go_ts_or_python() {
         .iter()
         .any(|t| t.ends_with("unique_field_py")));
 }
+
+/// A warm build reuses an unchanged reader only while every index bucket it
+/// read still has the fingerprint it had. A field lookup reads `type_fields`,
+/// so a derived type declaring a field it used to inherit must invalidate the
+/// reader that resolved the inherited one: the warm edge has to move to the
+/// derived field, as a cold build's does.
+#[test]
+fn a_warm_build_moves_an_inherited_field_edge_when_the_derived_type_declares_it() {
+    use devmap_resolve::resolver::{ResolveReuse, ReusedFileResolution};
+    use devmap_resolve::ResolutionLimits;
+    use std::collections::BTreeMap;
+
+    fn build(
+        files: &[(&str, &str)],
+        reused: BTreeMap<String, ReusedFileResolution>,
+    ) -> ResolveReuse {
+        let extractions: Vec<_> = files
+            .iter()
+            .map(|(path, src)| extract_file(path, src))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        resolver
+            .resolve_all_with_limits_reusing(&extractions, ResolutionLimits::default(), reused)
+            .expect("resolve")
+    }
+
+    let reader = "package p\nfunc Use(c *Child) int { return c.X }\n";
+    let before = "package p\ntype Base struct { X int }\ntype Child struct { Base }\n";
+    let after = "package p\ntype Base struct { X int }\ntype Child struct { Base\n X int }\n";
+
+    let cold_v1 = build(
+        &[("p/models.go", before), ("p/reader.go", reader)],
+        BTreeMap::new(),
+    );
+    assert!(
+        ref_targets(&cold_v1.result, "p/reader.go::Use")
+            .contains(&"p/models.go::Base.X".to_string()),
+        "precondition: the cold build resolves c.X to the promoted field: {:?}",
+        ref_targets(&cold_v1.result, "p/reader.go::Use")
+    );
+
+    let v2 = [("p/models.go", after), ("p/reader.go", reader)];
+    let cold_targets = ref_targets(&build(&v2, BTreeMap::new()).result, "p/reader.go::Use");
+    assert!(
+        cold_targets.contains(&"p/models.go::Child.X".to_string()),
+        "precondition: the cold build resolves c.X to the declared field: {cold_targets:?}"
+    );
+
+    let warm_v2 = build(&v2, cold_v1.produced);
+    assert_eq!(
+        ref_targets(&warm_v2.result, "p/reader.go::Use"),
+        cold_targets,
+        "the warm build must not keep the stale promoted-field edge"
+    );
+}
