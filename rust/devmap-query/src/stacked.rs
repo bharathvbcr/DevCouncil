@@ -6248,6 +6248,7 @@ fn collect_target_dirty_nodes(
     repo_root: &Path,
     store: &Store,
     lookup: &crate::overlay::CsrDigestLookup,
+    indexed_hashes: &BTreeMap<String, u64>,
     base_ref: &str,
     target: &str,
     cancel: &crate::cancel::Cancel,
@@ -6333,6 +6334,15 @@ fn collect_target_dirty_nodes(
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
             continue;
         };
+        // The symbol spans were measured over the indexed content. Hunks in
+        // any other base text (an older `base_ref`, or an index built from an
+        // uncommitted tree) would land on the wrong symbols.
+        if indexed_hashes.get(&rel_path).copied()
+            != Some(devmap_extract::source_identity_bytes(&blob_bytes))
+        {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        }
 
         cancel.check()?;
         let diff_bytes = if is_worktree {
@@ -6460,10 +6470,25 @@ pub fn query_semantic_conflicts(
     };
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
-    let (bits_a, syms_a, trunc_a) =
-        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a, cancel)?;
-    let (bits_b, syms_b, trunc_b) =
-        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b, cancel)?;
+    let indexed_hashes = store.latest_file_hashes()?;
+    let (bits_a, syms_a, trunc_a) = collect_target_dirty_nodes(
+        repo_root,
+        store,
+        &lookup,
+        &indexed_hashes,
+        &base_sha,
+        target_a,
+        cancel,
+    )?;
+    let (bits_b, syms_b, trunc_b) = collect_target_dirty_nodes(
+        repo_root,
+        store,
+        &lookup,
+        &indexed_hashes,
+        &base_sha,
+        target_b,
+        cancel,
+    )?;
 
     Ok(crate::overlay::compare_dirty_bitmaps_with_csr(
         target_a,
@@ -13854,6 +13879,84 @@ pub fn entry() -> i32 {
         )
         .unwrap();
         assert!(report.direct_dirty_node_overlap >= 1, "{report:?}");
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// An explicit base older than the indexed commit must not resolve hunks
+    /// against the indexed spans: the indexed commit inserted `gamma` above
+    /// `alpha`, so the spans would land the base hunks on the wrong symbol.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_base_older_than_the_index_does_not_misplace_hunks() {
+        let root = temp_repo_dir("sem-stale-base");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let old_src = "\
+pub fn alpha() -> i32 {
+    let a = 1;
+    let b = 2;
+    a + b
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        fs::write(anchor.join("src/shared.rs"), old_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "c1"]);
+        let c1 = git_head(&anchor);
+
+        // Both lanes branch from C1 and edit alpha.
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            old_src.replace("let a = 1;", "let a = 10;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha a"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            old_src.replace("let b = 2;", "let b = 20;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha b"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        // C2 inserts a long function above alpha, and the index is built there.
+        let new_src = format!(
+            "pub fn gamma() -> i32 {{\n    let g1 = 1;\n    let g2 = 2;\n    let g3 = 3;\n    \
+             let g4 = 4;\n    let g5 = 5;\n    let g6 = 6;\n    g1 + g2 + g3 + g4 + g5 + g6\n}}\n\n{old_src}"
+        );
+        fs::write(anchor.join("src/shared.rs"), new_src).unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "c2"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "branch-a",
+            "branch-b",
+            Some(&c1),
+            16,
+            &crate::Cancel::new(),
+        )
+        .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert!(
+            report
+                .direct_symbols
+                .iter()
+                .any(|s| s.qualified_name.ends_with("alpha")),
+            "both lanes edit alpha; the overlap must include it: {report:?}"
+        );
 
         let _ = remove_readonly_tree(&root);
     }
