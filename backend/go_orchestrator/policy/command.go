@@ -1100,7 +1100,17 @@ var gitPushValuedOptions = []string{"--repo", "--receive-pack", "--exec", "--pus
 // itself parses: a `#` comment, the value of -o/--push-option/--repo/
 // --receive-pack/--exec, and anything after `--` do not count, and the last
 // of --dry-run/-n and --no-dry-run wins.
+//
+// A command substitution is cut out of the line first: the words inside
+// `$(git push --dry-run)` or a backtick span around `echo -n` are arguments of the command in
+// the span, not of the push around it, and that span is judged by its own
+// gate call (judgeSubstitutions). A line whose substitutions cannot be
+// bounded is not a dry run.
 func everyGitPushIsDryRun(text string) bool {
+	text, ok := withoutSubstitutions(text)
+	if !ok {
+		return false
+	}
 	found := false
 	for _, segment := range commandSegments(text) {
 		words := shellWords(segment)
@@ -1173,6 +1183,65 @@ func gitPushArgsDryRun(args []shellWord) bool {
 		}
 	}
 	return dryRun
+}
+
+// withoutSubstitutions returns text with every live substitution span that
+// liveSubstitutions reports — $( … ), $(( … )), a backtick span, <( … ) and
+// >( … ) — replaced by the inert word `_`, delimiters included. It reports
+// false when a span cannot be bounded.
+func withoutSubstitutions(text string) (string, bool) {
+	if _, err := liveSubstitutions(text); err != nil {
+		return "", false
+	}
+	runes := []rune(text)
+	n := len(runes)
+	var out strings.Builder
+	quote := rune(0)
+	i := 0
+	for i < n {
+		if next, nq, handled := shellQuoteStep(runes, i, quote); handled {
+			out.WriteString(string(runes[i:next]))
+			quote = nq
+			i = next
+			continue
+		}
+		r := runes[i]
+		next := -1
+		switch {
+		case r == '`':
+			_, end, err := scanBacktickSpan(runes, i)
+			if err != nil {
+				return "", false
+			}
+			next = end
+		case r == '$' && i+2 < n && runes[i+1] == '(' && runes[i+2] == '(':
+			_, end, ok := scanArithmetic(runes, i)
+			if !ok {
+				return "", false
+			}
+			next = end
+		case r == '$' && i+1 < n && runes[i+1] == '(':
+			_, end, err := scanParenSpan(runes, i+1)
+			if err != nil {
+				return "", false
+			}
+			next = end
+		case quote == 0 && (r == '<' || r == '>') && i+1 < n && runes[i+1] == '(':
+			_, end, err := scanParenSpan(runes, i+1)
+			if err != nil {
+				return "", false
+			}
+			next = end
+		}
+		if next < 0 {
+			out.WriteRune(r)
+			i++
+			continue
+		}
+		out.WriteString("_")
+		i = next
+	}
+	return out.String(), true
 }
 
 func (g CommandGate) noteHardRules(d Decision) Decision {

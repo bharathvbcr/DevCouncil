@@ -302,3 +302,47 @@ func TestRemotePushDryRunIsReadFromThePushArguments(t *testing.T) {
 		}
 	}
 }
+
+// TestRemotePushDryRunIsNotReadFromASubstitution pins that a --dry-run or -n
+// written inside a command substitution is an argument of the command in the
+// span, not of the git push around it. The span is judged by its own gate
+// call; the outer push is a real push and needs a grant.
+func TestRemotePushDryRunIsNotReadFromASubstitution(t *testing.T) {
+	permissive := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"git *", "echo *"}}
+	gate := CommandGate{HardRules: true}
+
+	for _, pushCmd := range []string{
+		"git push origin feat $(git push --dry-run origin feat)",
+		"git push origin feat $(git push -n origin feat)",
+		"git push origin feat `git push --dry-run origin feat`",
+		"git push origin feat `git push -n origin feat`",
+		`git push origin feat "$(git push --dry-run origin feat)"`,
+		"git push origin feat \"`git push -n origin feat`\"",
+		"git push origin feat $(echo -n)",
+		"git push origin feat `echo -n`",
+		"git push origin feat$(echo -n)",
+		"git push origin feat $(echo --dry-run x)",
+		"git push origin feat $(echo -- --dry-run x)",
+		"git push origin feat $(git push origin feat -- -n x)",
+		"git push origin feat <(echo --dry-run x)",
+		"git push origin feat $(( $(echo --dry-run x) ))",
+		"git push origin feat '$(echo --dry-run x)'",
+	} {
+		d := gate.EvaluateCommand(pushCmd, permissive)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePush || d.Severity != Soft {
+			t.Errorf("%q pushes for real and must be soft-denied under %s, got %s (%s/%s)", pushCmd, RuleCommandRemotePush, d.Action, d.Rule, d.Severity)
+		}
+	}
+
+	for _, pushCmd := range []string{
+		"git push --dry-run origin feat",
+		"git push -n origin feat",
+		"git push --dry-run origin $(echo feat)",
+		`git push -n origin "$(echo feat)"`,
+		"git push origin `echo feat` --dry-run",
+	} {
+		if d := gate.EvaluateCommand(pushCmd, permissive); d.Blocked() {
+			t.Errorf("%q is a dry run and must not be denied, got %s (%s)", pushCmd, d.Action, d.Rule)
+		}
+	}
+}
