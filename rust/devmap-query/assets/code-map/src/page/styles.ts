@@ -160,6 +160,7 @@ ul { padding: 0; list-style: none; }
 .cm-caption { display: block; font-size: 12px; font-weight: 500; color: var(--cm-muted); }
 .cm-title { font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .cm-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 3px; font-size: 12px; color: var(--cm-muted); }
+.cm-stream-status { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; background: var(--cm-accent-soft); color: var(--cm-accent); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .cm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .cm-search { display: flex; align-items: center; min-width: 0; }
 .cm-search-input { width: 200px; }
