@@ -558,7 +558,9 @@ func (s *Server) processJob(job prGateJob) {
 				s.cancelSupersededCheckRun(installToken, job, checkRunID)
 				return
 			}
-			_, _ = publishFinal(*deniedCheck)
+			if _, err := publishFinal(*deniedCheck); err != nil && job.isSuperseded() {
+				s.cancelSupersededCheckRun(installToken, job, checkRunID)
+			}
 			return
 		}
 	}
@@ -598,6 +600,12 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	finalCheckRunID, postErr := publishFinal(checkReq)
+	if postErr != nil && job.isSuperseded() {
+		// Superseded while the verdict was in flight: that update failed on
+		// the cancelled job context, so the run would stay in_progress.
+		s.cancelSupersededCheckRun(installToken, job, checkRunID)
+		return
+	}
 
 	if intent != nil && s.cfg.Notifier != nil {
 		// Best-effort relay notification: never fail Check Run delivery if the
