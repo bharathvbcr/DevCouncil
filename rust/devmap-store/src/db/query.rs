@@ -2366,7 +2366,13 @@ impl Store {
                 Some((d, _)) => d,
                 None => "",
             };
-            let prefix = format!("package:{dir}/%");
+            // The resolver names the repository root's package `package:./<pkg>`
+            // (`parent_dir` of a root file is `.`), never `package:/<pkg>`.
+            let prefix = if dir.is_empty() {
+                "package:./%".to_string()
+            } else {
+                format!("package:{dir}/%")
+            };
             let pkg_count: i64 = snapshot.query_row(
                 "SELECT COUNT(*)
                  FROM generation_edges e

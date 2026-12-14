@@ -342,16 +342,18 @@ pub(crate) fn compute_store_file_flags(
     store.for_each_latest_file_wiring_until(
         &mut || false,
         |path, language, parse_outcome, engine, wiring| {
-            let is_test = wiring.iter().any(|w| w.kind == WiringKind::TestFile);
-            if wiring.iter().any(|w| {
+            // A test, vendored or generated file's dynamic import is no more
+            // production wiring than its static one (#303).
+            let non_authoring = wiring.iter().any(|w| {
                 matches!(
                     w.kind,
                     WiringKind::TestFile | WiringKind::Vendored | WiringKind::GeneratedFile
                 )
-            }) {
+            });
+            if non_authoring {
                 non_authoring_importers.insert(path.to_string());
             }
-            if !is_test {
+            if !non_authoring {
                 for w in wiring {
                     if w.kind == WiringKind::DynamicImport {
                         dynamic_forms.insert(w.target_symbol.clone());
@@ -423,9 +425,14 @@ pub(crate) fn compute_store_file_flags(
                 continue;
             }
             if let Some(package_node) = dst_file.strip_prefix("package:") {
-                if let Some((directory, _)) = package_node.rsplit_once('/') {
-                    imported_go_packages.insert(directory.to_string());
-                }
+                // `package:./pkg` and a slashless `package:pkg` are the
+                // repository root, whose files have directory `""` below (see
+                // `devmap_analyze::unwired`).
+                let directory = match package_node.rsplit_once('/') {
+                    Some((".", _)) | None => "",
+                    Some((directory, _)) => directory,
+                };
+                imported_go_packages.insert(directory.to_string());
                 continue;
             }
             if dst_file.starts_with("module:") {

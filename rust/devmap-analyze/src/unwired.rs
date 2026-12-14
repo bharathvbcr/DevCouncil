@@ -223,18 +223,13 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
         })
         .map(|ext| ext.file_path.as_str())
         .collect();
-    // Kept under its old name for the dynamic-import read that means exactly
-    // "a test", so widening `non_authoring_importers` does not silently widen it.
-    let test_files: BTreeSet<&str> = extractions
-        .iter()
-        .filter(|ext| ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile))
-        .map(|ext| ext.file_path.as_str())
-        .collect();
-
     // W3.3: files a *dynamic* reference reaches, which no import edge records.
+    // Filtered by `non_authoring_importers` (tests, vendored bundles and
+    // generated files) for the same reason static edges are: a dynamic import
+    // from one of those is not production wiring (#303).
     let dynamic_forms: BTreeSet<&str> = extractions
         .iter()
-        .filter(|ext| !test_files.contains(ext.file_path.as_str()))
+        .filter(|ext| !non_authoring_importers.contains(ext.file_path.as_str()))
         .flat_map(|ext| ext.wiring.iter())
         .filter(|wiring| wiring.kind == WiringKind::DynamicImport)
         .map(|wiring| wiring.target_symbol.as_str())
@@ -313,13 +308,20 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
         if let Some(package_node) = edge.target_file.strip_prefix("package:") {
             // `package:<dir>/<pkg>` — expand to every Go file in `<dir>` so
             // Go package imports participate in both peeling and cycle checks.
-            if let Some((directory, _package)) = package_node.rsplit_once('/') {
-                if let Some(go_targets) = go_files_by_dir.get(directory) {
-                    for &target_id in go_targets {
-                        if target_id != source_id {
-                            out_adj[source_id as usize].push(target_id);
-                            in_adj[target_id as usize].push(source_id);
-                        }
+            // The resolver spells the repository root `.` (`package:./pkg`,
+            // from `parent_dir`), and a slashless `package:pkg` names it too; a
+            // root file's directory is keyed `""` above. Without this a root Go
+            // package imported by name has no inbound edge and is reported
+            // unwired.
+            let directory = match package_node.rsplit_once('/') {
+                Some((".", _)) | None => "",
+                Some((directory, _package)) => directory,
+            };
+            if let Some(go_targets) = go_files_by_dir.get(directory) {
+                for &target_id in go_targets {
+                    if target_id != source_id {
+                        out_adj[source_id as usize].push(target_id);
+                        in_adj[target_id as usize].push(source_id);
                     }
                 }
             }
@@ -554,7 +556,17 @@ mod tests {
     fn root_go_package_imported_via_dot_slash_is_not_unwired() {
         let extractions = vec![
             synthetic_extraction("util.go", "go", vec![]),
-            synthetic_extraction("cmd/app/main.go", "go", vec![]),
+            // An entry point: since #300 an importer that is itself unwired
+            // strands what it imports, so the importer has to be live.
+            synthetic_extraction(
+                "cmd/app/main.go",
+                "go",
+                vec![WiringAnnotation {
+                    kind: WiringKind::RuntimeEntryPoint,
+                    target_symbol: "main".to_string(),
+                    details: "func main".to_string(),
+                }],
+            ),
         ];
         let edges = vec![import_edge("cmd/app/main.go", "package:./rootpkg")];
         let scan = unwired_candidates(&extractions, &edges);
@@ -569,7 +581,17 @@ mod tests {
     fn root_go_package_imported_via_slashless_package_node_is_not_unwired() {
         let extractions = vec![
             synthetic_extraction("util.go", "go", vec![]),
-            synthetic_extraction("cmd/app/main.go", "go", vec![]),
+            // An entry point: since #300 an importer that is itself unwired
+            // strands what it imports, so the importer has to be live.
+            synthetic_extraction(
+                "cmd/app/main.go",
+                "go",
+                vec![WiringAnnotation {
+                    kind: WiringKind::RuntimeEntryPoint,
+                    target_symbol: "main".to_string(),
+                    details: "func main".to_string(),
+                }],
+            ),
         ];
         let edges = vec![import_edge("cmd/app/main.go", "package:rootpkg")];
         let scan = unwired_candidates(&extractions, &edges);
