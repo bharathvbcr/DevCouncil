@@ -56,7 +56,8 @@ var pathWritingCommands = map[string]bool{
 // and `KEY=value` words, and every string a JSON object or array among them
 // carries (see jsonOperandCandidates). A word carrying an expansion is not
 // judged here (the substitution rungs own those), nor is a URL, a stream
-// device or text with whitespace in it, which is prose rather than a path.
+// device or prose with internal whitespace that lacks path structure and does
+// not match a protected or prompt-input path.
 func unverifiableOperand(clause, root string, mt matching) string {
 	if isBoundedShellCompoundFraming(clause) {
 		return ""
@@ -227,10 +228,19 @@ func collectJSONStrings(v any, depth int, out *[]string) bool {
 // protectedOperand describes why an operand is a path the hard rules refuse to
 // let a write reach, or "".
 func protectedOperand(operand, root string, mt matching) string {
+	operand = strings.TrimFunc(operand, isSpace)
 	if operand == "" || operand == "-" || operand == "--" || hasExpansion(operand) ||
-		strings.Contains(operand, "://") || strings.IndexFunc(operand, isSpace) >= 0 ||
-		IsStreamDevice(operand) {
+		strings.Contains(operand, "://") || IsStreamDevice(operand) {
 		return ""
+	}
+	if strings.IndexFunc(operand, isSpace) >= 0 {
+		folded := winFold(strings.TrimPrefix(normalizeSlashes(foldPrompt(operand)), "./"))
+		if !hasPathPrefix(operand) &&
+			!matchesRestricted(mt, folded) &&
+			!IsPromptInput(operand) &&
+			!lexicalPromptInput(root, operand) {
+			return ""
+		}
 	}
 	// Go's package pattern `./...` is a wildcard, not a path component that
 	// ends in dots (which the path rules refuse); judge the directory it hangs
@@ -256,12 +266,39 @@ func protectedOperand(operand, root string, mt matching) string {
 	switch {
 	case outside:
 		return fmt.Sprintf("a path outside the repository (`%s`)", operand)
-	case matchesRestricted(mt, strings.TrimPrefix(normalizeSlashes(normalized), "./")):
+	case matchesRestricted(mt, winFold(strings.TrimPrefix(normalizeSlashes(foldPrompt(normalized)), "./"))):
 		return fmt.Sprintf("a protected repository path (`%s`)", operand)
 	case IsPromptInput(normalized) || lexicalPromptInput(root, operand):
 		return fmt.Sprintf("a prompt input, a project instruction, skill or MCP declaration file (`%s`)", operand)
 	}
 	return ""
+}
+
+// hasPathPrefix reports whether s opens with a path prefix rather than prose:
+// a root or relative prefix (`/`, `./`, `../`, `~/`, `\`), a Windows drive
+// prefix (`C:\`, `C:/`, `C:path`), or a Windows extended-length/device prefix
+// (`\\?\`, `//?/`, `\\.\`, `//./`).
+func hasPathPrefix(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, `\`) {
+		return true
+	}
+	slashed := normalizeSlashes(s)
+	if strings.HasPrefix(slashed, "/") ||
+		strings.HasPrefix(slashed, "./") ||
+		strings.HasPrefix(slashed, "../") ||
+		strings.HasPrefix(slashed, "~/") {
+		return true
+	}
+	// A Windows drive prefix (`C:\...`, `C:/...`, or `C:rel...`). Require a
+	// non-space character after the colon so prose such as "Q: what is this"
+	// stays prose.
+	if len(slashed) >= 3 && isWindowsDriveComponent(slashed[:2]) && !isSpace(rune(slashed[2])) {
+		return true
+	}
+	return false
 }
 
 func isSpace(r rune) bool { return r == ' ' || r == '\t' || r == '\n' || r == '\r' }
