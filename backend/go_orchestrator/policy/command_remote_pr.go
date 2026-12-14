@@ -121,14 +121,7 @@ func remotePrMutationInCommand(words []shellWord, depth int) (RemotePrMutation, 
 }
 
 func inspectGhArgs(args []shellWord) (RemotePrMutation, bool) {
-	if len(args) == 0 {
-		return RemotePrMutation{}, false
-	}
-	// Step over any leading global gh flags (none currently take a separate arg except --help/-h).
-	idx := 0
-	for idx < len(args) && strings.HasPrefix(args[idx].text, "-") {
-		idx++
-	}
+	idx := skipGhFlags(args, 0)
 	if idx >= len(args) {
 		return RemotePrMutation{}, false
 	}
@@ -136,7 +129,9 @@ func inspectGhArgs(args []shellWord) (RemotePrMutation, bool) {
 	rest := args[idx+1:]
 	switch sub {
 	case "pr":
-		return inspectGhPrArgs(rest)
+		// The flags before `pr` (gh takes the persistent -R/--repo there
+		// too) stay with the words after it.
+		return inspectGhPrArgs(append(append([]shellWord(nil), args[:idx]...), rest...))
 	case "api":
 		return inspectGhApiArgs(rest)
 	default:
@@ -144,32 +139,62 @@ func inspectGhArgs(args []shellWord) (RemotePrMutation, bool) {
 	}
 }
 
-func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
-	if len(args) == 0 {
-		return RemotePrMutation{}, false
-	}
-	idx := 0
-	for idx < len(args) && strings.HasPrefix(args[idx].text, "-") {
-		// -R/--repo is a persistent flag of `gh pr` and may precede the
-		// verb; its value is not the verb.
-		if tok := args[idx].text; tok == "-R" || tok == "--repo" {
-			idx++
+// ghBoolFlags are the gh flags that may precede a subcommand and take no
+// value. gh resolves its subcommand the way cobra does: any other flag
+// written without '=' (`--repo acme/app`, `-R acme/app`) consumes the next
+// word as its value, so that word is never the subcommand.
+var ghBoolFlags = map[string]bool{"-h": true, "--help": true, "--version": true}
+
+// skipGhFlags returns the index of the first word at or after i that is not
+// a flag or a flag's value. "--" ends the flags and is returned as the word.
+func skipGhFlags(args []shellWord, i int) int {
+	for i < len(args) {
+		tok := args[i].text
+		if tok == "--" || !strings.HasPrefix(tok, "-") || tok == "-" {
+			return i
 		}
-		idx++
+		i++
+		if strings.Contains(tok, "=") || ghBoolFlags[tok] {
+			continue
+		}
+		if strings.HasPrefix(tok, "--") || len(tok) == 2 {
+			i++
+		}
 	}
+	return i
+}
+
+// ghPrNonMutatingVerbs are the gh pr subcommands (and their aliases) that do
+// not merge, close or reopen a pull request. A verb in neither this set nor
+// merge/close/reopen is treated as a mutation: the gate cannot tell what it
+// runs.
+var ghPrNonMutatingVerbs = map[string]bool{
+	"create": true, "new": true, "edit": true, "comment": true, "review": true,
+	"ready": true, "checkout": true, "co": true, "checks": true, "diff": true,
+	"list": true, "ls": true, "status": true, "view": true, "lock": true,
+	"unlock": true, "update-branch": true, "revert": true,
+}
+
+func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
+	idx := skipGhFlags(args, 0)
 	if idx >= len(args) {
 		return RemotePrMutation{}, false
 	}
 	verb := strings.ToLower(args[idx].text)
-	switch verb {
-	case "merge", "close", "reopen":
+	switch {
+	case verb == "merge" || verb == "close" || verb == "reopen":
 		flags := append(append([]shellWord(nil), args[:idx]...), args[idx+1:]...)
 		m := extractGhPrArgs(flags)
 		m.Action = verb
 		m.Reason = "Remote pull-request mutation (`gh pr " + verb + "`) requires a valid, single-use signed approval ticket."
 		return m, true
-	default:
+	case ghPrNonMutatingVerbs[verb]:
 		return RemotePrMutation{}, false
+	default:
+		return RemotePrMutation{
+			Action: "api_mutation",
+			Reason: "`gh pr " + args[idx].text + "` is not a gh pr subcommand the gate can read, so it may merge, close or reopen a pull request; it requires a valid, single-use signed approval ticket.",
+		}, true
 	}
 }
 

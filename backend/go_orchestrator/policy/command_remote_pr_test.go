@@ -397,3 +397,61 @@ func TestApprovalTicketBindsRepository(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandGateFindsTheGhPrVerbAfterFlags(t *testing.T) {
+	gate := CommandGate{HardRules: true, GlobalAllowedCommands: []string{"gh *"}}
+	task := &dc.Task{ID: "T-1", AllowedCommands: []string{"gh *"}}
+
+	blocked := []string{
+		"gh pr --repo acme/app merge 42",
+		"gh pr -R acme/app close 1",
+		"gh pr --repo=acme/app merge 42",
+		"gh pr -Racme/app reopen 3",
+		// gh accepts the persistent -R/--repo before `pr` too.
+		"gh -R acme/app pr merge 42",
+		"gh --repo acme/app pr close 42",
+		// A word the gate cannot place in a known verb position fails closed.
+		"gh pr --unknown merge 42",
+		"gh pr acme/app merge 42",
+		"gh pr frobnicate 42",
+		"gh pr -- merge 42",
+	}
+	for _, cmd := range blocked {
+		d := gate.EvaluateCommand(cmd, task)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandRemotePrMutation {
+			t.Errorf("EvaluateCommand(%q) = %s/%s/%s, want deny/hard/%s",
+				cmd, d.Action, d.Severity, d.Rule, RuleCommandRemotePrMutation)
+		}
+	}
+
+	allowed := []string{
+		"gh pr --repo a/b view 1",
+		"gh pr --repo a/b create --title x --body y",
+		"gh pr -R a/b list",
+		"gh -R a/b pr view 1",
+		"gh pr create --fill",
+		"gh pr new --fill",
+		"gh pr ls",
+		"gh pr edit 1 --title x",
+		"gh pr comment 1 --body x",
+		"gh pr review 1 --approve",
+		"gh pr ready 1",
+		"gh pr checkout 1",
+		"gh pr co 1",
+		"gh pr checks 1",
+		"gh pr diff 1",
+		"gh pr status",
+		"gh pr lock 1",
+		"gh pr unlock 1",
+		"gh pr update-branch 1",
+		"gh pr revert 1",
+		"gh pr",
+		"gh pr --help",
+	}
+	for _, cmd := range allowed {
+		d := gate.EvaluateCommand(cmd, task)
+		if d.Action == Deny && d.Rule == RuleCommandRemotePrMutation {
+			t.Errorf("EvaluateCommand(%q) unexpectedly fired %s: %s", cmd, d.Rule, d.Reason)
+		}
+	}
+}
