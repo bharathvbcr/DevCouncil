@@ -587,6 +587,185 @@ fn a_store_whose_search_fails_is_recorded_in_unavailable_not_aborting_healthy_re
 }
 
 #[test]
+fn cli_federate_clones_and_dead_emit_json_and_human_output() {
+    let base = scratch("cli-federate-clones-dead");
+    let lib = base.join("lib-repo");
+    let app = base.join("app-repo");
+
+    let shared_body = r#"export function sharedClone(nums: number[], scale: number): number {
+    let acc = 0;
+    for (let i = 0; i < nums.length; i++) {
+        if (nums[i] > 0) {
+            acc += nums[i] * scale + 1;
+        }
+    }
+    return acc;
+}
+"#;
+    build_repo(
+        &lib,
+        &[
+            (
+                "package.json",
+                r#"{"name": "@cli/lib", "main": "./src/billing.ts"}"#,
+            ),
+            (
+                "src/billing.ts",
+                &format!(
+                    "{shared_body}\n\
+                     export function usedByApp(): number {{ return 1; }}\n\
+                     export function unusedExport(): number {{ return 2; }}\n"
+                ),
+            ),
+        ],
+    );
+    build_repo(
+        &app,
+        &[
+            ("package.json", r#"{"name": "@cli/app"}"#),
+            (
+                "main.ts",
+                &format!(
+                    "import {{ usedByApp }} from '@cli/lib';\n\
+                     {shared_body}\n\
+                     function run(): number {{ return usedByApp() + sharedClone([1, 2], 3); }}\n\
+                     run();\n"
+                ),
+            ),
+        ],
+    );
+
+    let ws_path = base.join("workspace.json");
+    std::fs::write(
+        &ws_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "repos": [
+                {"name": "lib-repo", "root": lib},
+                {"name": "app-repo", "root": app},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+
+    // 1. `devmap federate clones --json --cross-repo-only`
+    let clones_json = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run devmap federate clones --json");
+    assert!(
+        clones_json.status.success(),
+        "clones --json failed: {}",
+        String::from_utf8_lossy(&clones_json.stderr)
+    );
+    let parsed_clones: serde_json::Value =
+        serde_json::from_slice(&clones_json.stdout).expect("valid clones json");
+    assert_eq!(parsed_clones["repos_queried"], serde_json::json!(2));
+    assert!(
+        parsed_clones["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["cross_repo"] == serde_json::json!(true)),
+        "expected cross-repo clone group: {parsed_clones}"
+    );
+
+    // 2. `devmap federate clones` human-readable
+    let clones_human = std::process::Command::new(bin)
+        .args([
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run devmap federate clones");
+    assert!(clones_human.status.success());
+    let human_stdout = String::from_utf8_lossy(&clones_human.stdout);
+    assert!(
+        human_stdout.contains("repos_queried=2/2") && human_stdout.contains("sharedClone"),
+        "unexpected human clones output: {human_stdout}"
+    );
+
+    // 3. `devmap federate dead --json --source-repo lib-repo`
+    let dead_json = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "dead",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--source-repo",
+            "lib-repo",
+        ])
+        .output()
+        .expect("run devmap federate dead --json");
+    assert!(
+        dead_json.status.success(),
+        "dead --json failed: {}",
+        String::from_utf8_lossy(&dead_json.stderr)
+    );
+    let parsed_dead: serde_json::Value =
+        serde_json::from_slice(&dead_json.stdout).expect("valid dead json");
+    assert_eq!(parsed_dead["coverage_complete"], serde_json::json!(true));
+    assert!(
+        parsed_dead["unused_exports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol_name"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("unusedExport")
+                && s["confirmed_dead"] == serde_json::json!(true)),
+        "expected confirmed_dead unusedExport: {parsed_dead}"
+    );
+    assert!(
+        parsed_dead["active_exports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol_name"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("usedByApp")),
+        "expected active usedByApp: {parsed_dead}"
+    );
+
+    // 4. `devmap federate dead` human-readable
+    let dead_human = std::process::Command::new(bin)
+        .args([
+            "federate",
+            "dead",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--source-repo",
+            "lib-repo",
+        ])
+        .output()
+        .expect("run devmap federate dead");
+    assert!(dead_human.status.success());
+    let dead_stdout = String::from_utf8_lossy(&dead_human.stdout);
+    assert!(
+        dead_stdout.contains("coverage_complete=true") && dead_stdout.contains("unusedExport"),
+        "unexpected human dead output: {dead_stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn cli_workspace_sync_and_check_freshness_flags() {
     use std::process::Command;
 
