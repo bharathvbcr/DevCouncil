@@ -187,6 +187,13 @@ type Result struct {
 	// When non-empty, Loop.recordPolicy records one session.PolicyDenied event
 	// per entry instead of falling back to the single Blocked scalar.
 	Denials []Denial
+	// CancelledBeforeRun reports that the registry refused the call because
+	// its context was already cancelled at admission, execution or dispatch,
+	// so the tool's handler was never invoked. Only the registry sets it, and
+	// only on its own "tool cancelled before ..." refusals. A container that
+	// counts the calls whose handlers ran (the agent loop's batch) reads it
+	// instead of matching the refusal text.
+	CancelledBeforeRun bool
 	// OnShown is a side effect the handler defers until the answer has reached
 	// the model whole. A handler running under a View (a batch that keeps only
 	// part of every answer) cannot know whether its answer survives the cut, so
@@ -1491,6 +1498,14 @@ func stagePanic(stage string, panicked any) Result {
 	}
 }
 
+// cancelledBeforeRun is the refusal for a call whose context was cancelled
+// before its handler was invoked, at the named stage.
+func cancelledBeforeRun(stage string, err error) Result {
+	res := Errorf("tool cancelled before %s: %v", stage, err)
+	res.CancelledBeforeRun = true
+	return res
+}
+
 // Run executes one call through the full pipeline.
 func (r *Registry) Run(ctx context.Context, call Call) Result {
 	return r.run(ctx, call, nil)
@@ -1575,7 +1590,7 @@ func (r *Registry) run(ctx context.Context, call Call, override Handler) (result
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return Errorf("tool cancelled before admission: %v", err)
+		return cancelledBeforeRun("admission", err)
 	}
 
 	pre, err := r.preExecute(ctx, call)
@@ -1589,7 +1604,7 @@ func (r *Registry) run(ctx context.Context, call Call, override Handler) (result
 	// clamp — so the rewritten form is what runs and what post-execute sees.
 	call = pre.Call
 	if err := ctx.Err(); err != nil {
-		return Errorf("tool cancelled before execution: %v", err)
+		return cancelledBeforeRun("execution", err)
 	}
 
 	if pre.Decided != nil {
@@ -1704,7 +1719,7 @@ func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
 
 func (r *Registry) dispatch(ctx context.Context, call Call, override Handler) Result {
 	if err := ctx.Err(); err != nil {
-		return Errorf("tool cancelled before dispatch: %v", err)
+		return cancelledBeforeRun("dispatch", err)
 	}
 	r.mu.RLock()
 	tool, ok := r.tools[call.Name]
