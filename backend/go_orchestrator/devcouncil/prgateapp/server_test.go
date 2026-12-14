@@ -12,9 +12,11 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +35,8 @@ const (
 type fakeGitHub struct {
 	mu            sync.Mutex
 	tokenCalls    int
+	tokensIssued  []string
+	updateTokens  []string
 	createCalls   []CheckRunRequest
 	updateCalls   []CheckRunRequest
 	tokenToReturn string
@@ -47,10 +51,12 @@ func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ strin
 	if f.tokenErr != nil {
 		return "", f.tokenErr
 	}
-	if f.tokenToReturn != "" {
-		return f.tokenToReturn, nil
+	tok := f.tokenToReturn
+	if tok == "" {
+		tok = fmt.Sprintf("ghs_test_installation_token_%d", f.tokenCalls)
 	}
-	return "ghs_test_installation_token", nil
+	f.tokensIssued = append(f.tokensIssued, tok)
+	return tok, nil
 }
 
 func (f *fakeGitHub) CreateCheckRun(_ context.Context, _, _, _ string, req CheckRunRequest) (*CheckRunResponse, error) {
@@ -63,12 +69,13 @@ func (f *fakeGitHub) CreateCheckRun(_ context.Context, _, _, _ string, req Check
 	return &CheckRunResponse{ID: int64(100 + len(f.createCalls))}, nil
 }
 
-func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64, req CheckRunRequest) (*CheckRunResponse, error) {
+func (f *fakeGitHub) UpdateCheckRun(_ context.Context, token, _, _ string, id int64, req CheckRunRequest) (*CheckRunResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.checkErr != nil {
 		return nil, f.checkErr
 	}
+	f.updateTokens = append(f.updateTokens, token)
 	f.updateCalls = append(f.updateCalls, req)
 	return &CheckRunResponse{ID: id}, nil
 }
@@ -776,5 +783,400 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	}
 	if created.ID != 55501 || updated.ID != 55501 || gotCreate.Status != "in_progress" || gotUpdate.Conclusion != "success" {
 		t.Fatalf("unexpected check run exchange: created=%+v updated=%+v create=%+v update=%+v", created, updated, gotCreate, gotUpdate)
+	}
+}
+
+type fakeReviewClient struct {
+	mu           sync.Mutex
+	flexCalls    []ReviewRequest
+	submitCalls  []ReviewRequest
+	pollCalls    []string
+	flexOutcome  ReviewOutcome
+	flexErr      error
+	submitErr    error
+	pollResults  map[string]ReviewPollResult
+	nextJobSeq   int
+}
+
+func newFakeReviewClient() *fakeReviewClient {
+	return &fakeReviewClient{
+		flexOutcome: ReviewOutcome{OK: true, Summary: "Flex review OK", InferenceTier: ReviewTierFlex},
+		pollResults: make(map[string]ReviewPollResult),
+	}
+}
+
+func (f *fakeReviewClient) ReviewFlex(_ context.Context, req ReviewRequest) (ReviewOutcome, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.flexCalls = append(f.flexCalls, req)
+	return f.flexOutcome, f.flexErr
+}
+
+func (f *fakeReviewClient) SubmitBatchReview(_ context.Context, req ReviewRequest) (ReviewSubmitResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.submitCalls = append(f.submitCalls, req)
+	if f.submitErr != nil {
+		return ReviewSubmitResult{}, f.submitErr
+	}
+	f.nextJobSeq++
+	arn := fmt.Sprintf("arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/pr-%d-%d", req.PullNumber, f.nextJobSeq)
+	if _, exists := f.pollResults[arn]; !exists {
+		f.pollResults[arn] = ReviewPollResult{JobARN: arn, Status: "InProgress", Done: false}
+	}
+	return ReviewSubmitResult{JobARN: arn, JobName: fmt.Sprintf("pr-%d-%d", req.PullNumber, f.nextJobSeq), Status: "Submitted"}, nil
+}
+
+func (f *fakeReviewClient) PollBatchReview(_ context.Context, jobARN string) (ReviewPollResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pollCalls = append(f.pollCalls, jobARN)
+	if res, ok := f.pollResults[jobARN]; ok {
+		return res, nil
+	}
+	return ReviewPollResult{JobARN: jobARN, Status: "InProgress", Done: false}, nil
+}
+
+func (f *fakeReviewClient) setPollResult(jobARN string, res ReviewPollResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pollResults[jobARN] = res
+}
+
+func makeCustomPRPayload(t *testing.T, action, headSHA string, prNum int, draft bool, changedFiles int, labels ...string) []byte {
+	t.Helper()
+	var lbls []PullRequestLabel
+	for _, l := range labels {
+		lbls = append(lbls, PullRequestLabel{Name: l})
+	}
+	ev := PullRequestEvent{
+		Action: action,
+		Number: prNum,
+		PullRequest: PullRequestBody{
+			Number:       prNum,
+			State:        "open",
+			Draft:        draft,
+			ChangedFiles: changedFiles,
+			Labels:       lbls,
+			Base:         GitCommitRef{SHA: testBaseSHA},
+			Head:         GitCommitRef{SHA: headSHA},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner:      AccountOwner{ID: 1001, Login: "acme", Type: "Organization"},
+		},
+		Installation: InstallationRef{ID: 777},
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal custom payload: %v", err)
+	}
+	return b
+}
+
+func TestDualTierRoutingSmallReadyUsesFlexAndDraftOrLargeUsesBatch(t *testing.T) {
+	gh := &fakeGitHub{}
+	runner := &fakeRunner{report: passingReport()}
+	reviewer := newFakeReviewClient()
+	stateDir := filepath.Join(t.TempDir(), "batch-state")
+
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		Reviewer:      reviewer,
+		ReviewPolicy: ReviewPolicy{
+			BatchEnabled:          true,
+			BatchOnDraft:          true,
+			ChangedFilesThreshold: 10,
+			DiffBytesThreshold:    16 << 10,
+		},
+		BatchStateDir:     stateDir,
+		BatchPollInterval: 15 * time.Millisecond,
+	})
+	defer srv.Shutdown(context.Background())
+
+	// 1. Small ready PR -> synchronous flex tier.
+	smallBody := makeCustomPRPayload(t, "opened", testHeadSHA, 10, false, 2)
+	rec := postWebhook(srv.Handler(), smallBody, ComputeWebhookSignature(testSecret, smallBody), "deliv-small", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	reviewer.mu.Lock()
+	flexCount := len(reviewer.flexCalls)
+	submitCount := len(reviewer.submitCalls)
+	reviewer.mu.Unlock()
+	if flexCount != 1 || submitCount != 0 {
+		t.Fatalf("small ready PR: flex=%d batch=%d, want flex=1 batch=0", flexCount, submitCount)
+	}
+
+	// 2. Large PR with "urgent" label -> synchronous flex tier.
+	urgentBody := makeCustomPRPayload(t, "opened", testHeadSHA, 11, false, 25, "urgent")
+	rec = postWebhook(srv.Handler(), urgentBody, ComputeWebhookSignature(testSecret, urgentBody), "deliv-urgent", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	reviewer.mu.Lock()
+	flexCount = len(reviewer.flexCalls)
+	submitCount = len(reviewer.submitCalls)
+	reviewer.mu.Unlock()
+	if flexCount != 2 || submitCount != 0 {
+		t.Fatalf("urgent large PR: flex=%d batch=%d, want flex=2 batch=0", flexCount, submitCount)
+	}
+
+	// 3. Draft PR -> asynchronous batch tier; Check Run stays in_progress until poll completes with a freshly minted token.
+	draftBody := makeCustomPRPayload(t, "opened", testHeadSHA, 12, true, 2)
+	rec = postWebhook(srv.Handler(), draftBody, ComputeWebhookSignature(testSecret, draftBody), "deliv-draft", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	reviewer.mu.Lock()
+	submitCount = len(reviewer.submitCalls)
+	reviewer.mu.Unlock()
+	if submitCount != 1 {
+		t.Fatalf("draft PR: expected 1 batch submit, got %d", submitCount)
+	}
+
+	// Confirm the Check Run for PR #12 is still in_progress before batch completes.
+	gh.mu.Lock()
+	inProgressUpdateCount := len(gh.updateCalls)
+	lastUpdate := gh.updateCalls[inProgressUpdateCount-1]
+	tokensBeforePoll := gh.tokenCalls
+	gh.mu.Unlock()
+	if lastUpdate.Status != "in_progress" {
+		t.Fatalf("expected Check Run to remain in_progress while batch is pending, got %+v", lastUpdate)
+	}
+
+	// Complete the Bedrock Batch job and wait for background poller to update Check Run.
+	arn := "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/pr-12-1"
+	reviewer.setPollResult(arn, ReviewPollResult{
+		JobARN: arn,
+		Status: "Completed",
+		Done:   true,
+		Outcome: &ReviewOutcome{
+			OK:            true,
+			Summary:       "Batch multi-persona review passed",
+			InferenceTier: ReviewTierBatch,
+		},
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		gh.mu.Lock()
+		n := len(gh.updateCalls)
+		gh.mu.Unlock()
+		if n > inProgressUpdateCount {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	gh.mu.Lock()
+	finalUpdate := gh.updateCalls[len(gh.updateCalls)-1]
+	finalUpdateToken := gh.updateTokens[len(gh.updateTokens)-1]
+	inProgressToken := gh.updateTokens[inProgressUpdateCount-1]
+	tokensAfterPoll := gh.tokenCalls
+	gh.mu.Unlock()
+
+	if finalUpdate.Status != "completed" || finalUpdate.Conclusion != "success" {
+		t.Fatalf("expected completed/success after batch poll, got %+v", finalUpdate)
+	}
+	if tokensAfterPoll <= tokensBeforePoll || finalUpdateToken == inProgressToken {
+		t.Fatalf("expected freshly minted installation token for batch completion update (before=%d after=%d tok1=%q tok2=%q)",
+			tokensBeforePoll, tokensAfterPoll, inProgressToken, finalUpdateToken)
+	}
+}
+
+func TestBatchDegradedFailureConcludesAsFailureNeverNeutral(t *testing.T) {
+	gh := &fakeGitHub{}
+	runner := &fakeRunner{report: passingReport()}
+	reviewer := newFakeReviewClient()
+
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		Reviewer:      reviewer,
+		ReviewPolicy: ReviewPolicy{
+			BatchEnabled:          true,
+			BatchOnDraft:          true,
+			ChangedFilesThreshold: 10,
+		},
+		BatchPollInterval: time.Hour, // we will drive PollBatchOnce deterministically
+	})
+	defer srv.Shutdown(context.Background())
+
+	largeBody := makeCustomPRPayload(t, "opened", testHeadSHA, 20, false, 15)
+	rec := postWebhook(srv.Handler(), largeBody, ComputeWebhookSignature(testSecret, largeBody), "deliv-large-fail", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	arn := "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/pr-20-1"
+	reviewer.setPollResult(arn, ReviewPollResult{
+		JobARN:  arn,
+		Status:  "Failed",
+		Done:    true,
+		Message: "bedrock batch job failed",
+		Outcome: &ReviewOutcome{
+			OK:              false,
+			Degraded:        true,
+			DegradedMessage: "Bedrock batch job failed",
+			InferenceTier:   ReviewTierBatch,
+		},
+	})
+	srv.PollBatchOnce(context.Background())
+
+	updates := gh.finalCheckRuns()
+	last := updates[len(updates)-1]
+	if last.Status != "completed" || last.Conclusion != "failure" {
+		t.Fatalf("degraded batch review must conclude as failure (never neutral), got %+v", last)
+	}
+}
+
+func TestBatchStaleSHASupersedingIgnoresObsoleteResult(t *testing.T) {
+	gh := &fakeGitHub{}
+	runner := &fakeRunner{report: passingReport()}
+	reviewer := newFakeReviewClient()
+
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		Reviewer:      reviewer,
+		ReviewPolicy: ReviewPolicy{
+			BatchEnabled: true,
+			BatchOnDraft: true,
+		},
+		BatchPollInterval: time.Hour,
+	})
+	defer srv.Shutdown(context.Background())
+
+	sha1 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sha2 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	body1 := makeCustomPRPayload(t, "opened", sha1, 30, true, 5)
+	rec := postWebhook(srv.Handler(), body1, ComputeWebhookSignature(testSecret, body1), "deliv-sha1", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	// Synchronize webhook arrives with sha2 -> supersedes sha1's in-flight batch job.
+	body2 := makeCustomPRPayload(t, "synchronize", sha2, 30, true, 5)
+	rec = postWebhook(srv.Handler(), body2, ComputeWebhookSignature(testSecret, body2), "deliv-sha2", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	updatesBefore := len(gh.finalCheckRuns())
+
+	// Obsolete sha1 job finishes -> must be dropped without updating GitHub Check Run!
+	arn1 := "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/pr-30-1"
+	reviewer.setPollResult(arn1, ReviewPollResult{
+		JobARN: arn1,
+		Status: "Completed",
+		Done:   true,
+		Outcome: &ReviewOutcome{
+			OK:            true,
+			Summary:       "stale sha1 result",
+			InferenceTier: ReviewTierBatch,
+		},
+	})
+	srv.PollBatchOnce(context.Background())
+
+	updatesAfter := gh.finalCheckRuns()
+	if len(updatesAfter) != updatesBefore {
+		t.Fatalf("stale sha1 batch completion must not update GitHub Check Run (before=%d after=%d)", updatesBefore, len(updatesAfter))
+	}
+}
+
+func TestBatchCrashRecoveryResumesPendingCheckpointsOnRestart(t *testing.T) {
+	gh := &fakeGitHub{}
+	runner := &fakeRunner{report: passingReport()}
+	reviewer := newFakeReviewClient()
+	stateDir := filepath.Join(t.TempDir(), "crash-recovery-state")
+
+	// Server 1 submits draft PR batch job and shuts down before completion.
+	srv1 := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		Reviewer:      reviewer,
+		ReviewPolicy: ReviewPolicy{
+			BatchEnabled: true,
+			BatchOnDraft: true,
+		},
+		BatchStateDir:     stateDir,
+		BatchPollInterval: time.Hour,
+	})
+	body := makeCustomPRPayload(t, "opened", testHeadSHA, 40, true, 3)
+	rec := postWebhook(srv1.Handler(), body, ComputeWebhookSignature(testSecret, body), "deliv-crash", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	waitIdle(t, srv1)
+	if err := srv1.Shutdown(context.Background()); err != nil {
+		t.Fatalf("srv1.Shutdown: %v", err)
+	}
+
+	updatesBeforeRestart := len(gh.finalCheckRuns())
+
+	// AWS completes the batch job while devcouncil-app is restarted.
+	arn := "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/pr-40-1"
+	reviewer.setPollResult(arn, ReviewPollResult{
+		JobARN: arn,
+		Status: "Completed",
+		Done:   true,
+		Outcome: &ReviewOutcome{
+			OK:            true,
+			Summary:       "Recovered after restart",
+			InferenceTier: ReviewTierBatch,
+		},
+	})
+
+	// Server 2 starts fresh pointing at the same BatchStateDir.
+	srv2 := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        runner,
+		Reviewer:      reviewer,
+		ReviewPolicy: ReviewPolicy{
+			BatchEnabled: true,
+			BatchOnDraft: true,
+		},
+		BatchStateDir:     stateDir,
+		BatchPollInterval: 15 * time.Millisecond,
+	})
+	defer srv2.Shutdown(context.Background())
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(gh.finalCheckRuns()) > updatesBeforeRestart {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	updatesAfterRestart := gh.finalCheckRuns()
+	if len(updatesAfterRestart) != updatesBeforeRestart+1 {
+		t.Fatalf("expected exactly 1 recovered Check Run completion after restart, got %d -> %d",
+			updatesBeforeRestart, len(updatesAfterRestart))
+	}
+	last := updatesAfterRestart[len(updatesAfterRestart)-1]
+	if last.Status != "completed" || last.Conclusion != "success" {
+		t.Fatalf("expected completed/success after crash recovery, got %+v", last)
 	}
 }

@@ -62,4 +62,20 @@ func TestBuildServerLoadsKeyAndServesHealthz(t *testing.T) {
 	if payload["ok"] != true || payload["webhook_configured"] != true {
 		t.Fatalf("unexpected healthz payload: %+v", payload)
 	}
+
+	// Verify server also starts cleanly with batch flags configured.
+	srvBatch, err := buildServerFromEnv(appConfig{
+		appID:             "999",
+		privateKeyFile:    keyPath,
+		manviBin:          "/usr/local/bin/manvi",
+		batchS3Bucket:     "devcouncil-batch-bucket",
+		batchRoleARN:      "arn:aws:iam::123456789012:role/BedrockBatchRole",
+		batchStateDir:     filepath.Join(t.TempDir(), "batch-state"),
+		batchChangedFiles: 10,
+		batchDiffBytes:    16384,
+	})
+	if err != nil {
+		t.Fatalf("buildServerFromEnv with batch flags: %v", err)
+	}
+	defer srvBatch.Shutdown(t.Context())
 }

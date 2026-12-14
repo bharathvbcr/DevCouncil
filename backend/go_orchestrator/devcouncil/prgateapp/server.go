@@ -28,17 +28,22 @@ const (
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
-	WebhookSecret      string
-	GitHub             GitHubClient
-	Entitlements       EntitlementChecker
-	Runner             Runner
-	Scrubber           *redact.Scrubber
-	Deliveries         *DeliveryCache
-	RateLimiter        *KeyedRateLimiter
-	WorkerCount        int
-	QueueCapacity      int
-	JobTimeout         time.Duration
-	RateLimitPerMinute int
+	WebhookSecret         string
+	GitHub                GitHubClient
+	Entitlements          EntitlementChecker
+	Runner                Runner
+	Reviewer              ReviewClient
+	ReviewPolicy          ReviewPolicy
+	BatchStateDir         string
+	BatchPollInterval     time.Duration
+	ReviewMaxSpendNanoUSD int64
+	Scrubber              *redact.Scrubber
+	Deliveries            *DeliveryCache
+	RateLimiter           *KeyedRateLimiter
+	WorkerCount           int
+	QueueCapacity         int
+	JobTimeout            time.Duration
+	RateLimitPerMinute    int
 }
 
 type prGateJob struct {
@@ -51,18 +56,23 @@ type prGateJob struct {
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
 // a bounded worker pool so webhook responses always beat GitHub's 10s timeout.
 type Server struct {
-	cfg        ServerConfig
-	deliveries *DeliveryCache
-	limiter    *KeyedRateLimiter
-	jobTimeout time.Duration
+	cfg               ServerConfig
+	deliveries        *DeliveryCache
+	limiter           *KeyedRateLimiter
+	jobTimeout        time.Duration
+	batchStore        *BatchStateStore
+	batchPollInterval time.Duration
 
-	mu       sync.RWMutex
-	closed   bool
-	jobs     chan prGateJob
-	wg       sync.WaitGroup
-	inFlight sync.WaitGroup
-	baseCtx  context.Context
-	cancel   context.CancelFunc
+	mu          sync.RWMutex
+	closed      bool
+	jobs        chan prGateJob
+	pollerStop  chan struct{}
+	wg          sync.WaitGroup
+	inFlight    sync.WaitGroup
+	baseCtx     context.Context
+	cancel      context.CancelFunc
+	prSHAMu     sync.RWMutex
+	latestPRSHA map[string]string
 }
 
 // NewServer constructs a Server and starts its bounded worker pool.
@@ -92,20 +102,36 @@ func NewServer(cfg ServerConfig) *Server {
 	if jobTimeout <= 0 {
 		jobTimeout = DefaultJobTimeout
 	}
+	pollInterval := cfg.BatchPollInterval
+	if pollInterval <= 0 {
+		pollInterval = DefaultBatchPollInterval
+	}
+	batchStore, _ := NewBatchStateStore(cfg.BatchStateDir)
+	if batchStore == nil {
+		batchStore, _ = NewBatchStateStore("")
+	}
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:        cfg,
-		deliveries: deliveries,
-		limiter:    limiter,
-		jobTimeout: jobTimeout,
-		jobs:       make(chan prGateJob, queueCap),
-		baseCtx:    baseCtx,
-		cancel:     cancel,
+		cfg:               cfg,
+		deliveries:        deliveries,
+		limiter:           limiter,
+		jobTimeout:        jobTimeout,
+		batchStore:        batchStore,
+		batchPollInterval: pollInterval,
+		jobs:              make(chan prGateJob, queueCap),
+		pollerStop:        make(chan struct{}),
+		baseCtx:           baseCtx,
+		cancel:            cancel,
+		latestPRSHA:       make(map[string]string),
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
 		go s.workerLoop()
+	}
+	if cfg.Reviewer != nil {
+		s.wg.Add(1)
+		go s.batchPollerLoop()
 	}
 	return s
 }
@@ -133,6 +159,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if !s.closed {
 		s.closed = true
 		close(s.jobs)
+		close(s.pollerStop)
 	}
 	s.mu.Unlock()
 
@@ -283,6 +310,12 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	s.recordLatestPRSHA(owner, repoName, prNum, ev.PullRequest.Head.SHA)
+
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":      "accepted",
 		"delivery_id": deliveryID,
@@ -364,37 +397,283 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
-	// Dispatch pluggable PR Gate runner.
-	var checkReq CheckRunRequest
-	if s.cfg.Runner == nil {
-		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
-	} else {
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
-		}
-		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
-		if cloneURL == "" {
-			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
-		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-			Owner:        job.owner,
-			Repo:         job.repoName,
-			CloneURL:     cloneURL,
-			InstallToken: installToken,
-			BaseSHA:      ev.PullRequest.Base.SHA,
-			HeadSHA:      ev.PullRequest.Head.SHA,
-			PullNumber:   prNum,
-			Private:      !ev.Repository.IsPublic(),
-		})
-		if runErr != nil {
-			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
-		} else {
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
-		}
+	// Dispatch pluggable PR Gate runner (deterministic static checks first).
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 	}
 
-	publishFinal(checkReq)
+	if s.cfg.Runner == nil {
+		publishFinal(buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured"))
+		return
+	}
+
+	report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
+		Owner:        job.owner,
+		Repo:         job.repoName,
+		CloneURL:     cloneURL,
+		InstallToken: installToken,
+		BaseSHA:      ev.PullRequest.Base.SHA,
+		HeadSHA:      ev.PullRequest.Head.SHA,
+		PullNumber:   prNum,
+		Private:      !ev.Repository.IsPublic(),
+	})
+	if runErr != nil {
+		publishFinal(buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed"))
+		return
+	}
+
+	staticCheck := s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
+	if s.cfg.Reviewer == nil || staticCheck.Conclusion != "success" {
+		publishFinal(staticCheck)
+		return
+	}
+
+	// Skip stale-SHA AI review if a newer commit already superseded this PR.
+	if s.isPRSHASuperseded(job.owner, job.repoName, prNum, ev.PullRequest.Head.SHA) {
+		return
+	}
+
+	tier := SelectReviewTier(s.cfg.ReviewPolicy, ev, report, 0)
+	isFork := ev.PullRequest.Head.Repo != nil &&
+		ev.PullRequest.Head.Repo.FullName != "" &&
+		!strings.EqualFold(ev.PullRequest.Head.Repo.FullName, job.owner+"/"+job.repoName)
+	maxSpend := s.cfg.ReviewMaxSpendNanoUSD
+	if maxSpend <= 0 {
+		maxSpend = DefaultReviewMaxSpendNanoUSD
+	}
+	reviewReq := ReviewRequest{
+		Owner:           job.owner,
+		Repo:            job.repoName,
+		CloneURL:        cloneURL,
+		InstallToken:    installToken,
+		BaseSHA:         ev.PullRequest.Base.SHA,
+		HeadSHA:         ev.PullRequest.Head.SHA,
+		PullNumber:      prNum,
+		Private:         !ev.Repository.IsPublic(),
+		Draft:           ev.PullRequest.Draft,
+		IsFork:          isFork,
+		InferenceTier:   tier,
+		MaxSpendNanoUSD: maxSpend,
+	}
+
+	if tier == ReviewTierBatch {
+		subRes, subErr := s.cfg.Reviewer.SubmitBatchReview(ctx, reviewReq)
+		if subErr != nil {
+			publishFinal(buildDegradedCheckRun(ev.PullRequest.Head.SHA, "AWS Bedrock Batch PR review submission failed; failing closed"))
+			return
+		}
+		if s.isPRSHASuperseded(job.owner, job.repoName, prNum, ev.PullRequest.Head.SHA) {
+			return
+		}
+		pending := PendingBatchJob{
+			JobARN:            subRes.JobARN,
+			JobName:           subRes.JobName,
+			Owner:             job.owner,
+			Repo:              job.repoName,
+			PullNumber:        prNum,
+			InstallationID:    ev.Installation.ID,
+			BaseSHA:           ev.PullRequest.Base.SHA,
+			HeadSHA:           ev.PullRequest.Head.SHA,
+			CheckRunID:        checkRunID,
+			StaticSummary:     staticCheck.Output.Summary,
+			StaticAnnotations: staticCheck.Output.Annotations,
+			DeliveryID:        job.deliveryID,
+			CreatedAt:         time.Now().UTC(),
+		}
+		if err := s.batchStore.Save(pending); err != nil {
+			publishFinal(buildDegradedCheckRun(ev.PullRequest.Head.SHA, "Failed to persist pending batch review checkpoint; failing closed"))
+			return
+		}
+		// Keep GitHub Check Run in `in_progress` state while AWS Bedrock Batch executes.
+		if checkRunID > 0 {
+			_, _ = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, CheckRunRequest{
+				Name:    CheckRunName,
+				HeadSHA: ev.PullRequest.Head.SHA,
+				Status:  "in_progress",
+				Output: CheckRunOutput{
+					Title:   "DevCouncil PR Gate: Bedrock Batch review in progress",
+					Summary: fmt.Sprintf("Static verification passed. Multi-persona AI review submitted to AWS Bedrock Batch (`%s`).", subRes.JobARN),
+				},
+			})
+		}
+		return
+	}
+
+	// Synchronous Bedrock Flex review.
+	outcome, flexErr := s.cfg.Reviewer.ReviewFlex(ctx, reviewReq)
+	if s.isPRSHASuperseded(job.owner, job.repoName, prNum, ev.PullRequest.Head.SHA) {
+		return
+	}
+	if flexErr != nil {
+		publishFinal(buildDegradedCheckRun(ev.PullRequest.Head.SHA, "AWS Bedrock Flex PR review failed to complete cleanly; failing closed"))
+		return
+	}
+	publishFinal(mergeReviewCheckRun(ev.PullRequest.Head.SHA, staticCheck.Output.Summary, staticCheck.Output.Annotations, outcome))
+}
+
+func (s *Server) recordLatestPRSHA(owner, repo string, pullNumber int, headSHA string) {
+	if pullNumber <= 0 {
+		return
+	}
+	key := prKey(owner, repo, pullNumber)
+	s.prSHAMu.Lock()
+	s.latestPRSHA[key] = headSHA
+	s.prSHAMu.Unlock()
+	if s.batchStore != nil {
+		s.batchStore.MarkSuperseded(owner, repo, pullNumber, headSHA)
+	}
+}
+
+func (s *Server) isPRSHASuperseded(owner, repo string, pullNumber int, headSHA string) bool {
+	if pullNumber <= 0 {
+		return false
+	}
+	key := prKey(owner, repo, pullNumber)
+	s.prSHAMu.RLock()
+	latest, ok := s.latestPRSHA[key]
+	s.prSHAMu.RUnlock()
+	return ok && latest != "" && latest != headSHA
+}
+
+func (s *Server) batchPollerLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.batchPollInterval)
+	defer ticker.Stop()
+	// Run an immediate recovery pass on startup for persisted checkpoints.
+	s.PollBatchOnce(s.baseCtx)
+	for {
+		select {
+		case <-s.pollerStop:
+			return
+		case <-s.baseCtx.Done():
+			return
+		case <-ticker.C:
+			s.PollBatchOnce(s.baseCtx)
+		}
+	}
+}
+
+// PollBatchOnce polls every pending Bedrock Batch job once, mints a fresh
+// GitHub installation token upon completion, and updates the GitHub Check Run.
+func (s *Server) PollBatchOnce(ctx context.Context) {
+	if s.cfg.Reviewer == nil || s.cfg.GitHub == nil || s.batchStore == nil {
+		return
+	}
+	pending := s.batchStore.List()
+	for _, job := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, s.jobTimeout)
+		res, err := s.cfg.Reviewer.PollBatchReview(pollCtx, job.JobARN)
+		if err != nil || !res.Done {
+			cancel()
+			continue
+		}
+
+		// Stale-SHA superseding: never overwrite a newer commit's Check Run.
+		if job.Superseded || s.isPRSHASuperseded(job.Owner, job.Repo, job.PullNumber, job.HeadSHA) {
+			_ = s.batchStore.Delete(job.JobARN)
+			cancel()
+			continue
+		}
+
+		// Mint a fresh GitHub installation token because tokens expire after 1 hour.
+		freshToken, tokErr := s.cfg.GitHub.CreateInstallationToken(pollCtx, job.InstallationID, job.Repo)
+		if tokErr != nil {
+			cancel()
+			continue
+		}
+
+		var finalReq CheckRunRequest
+		if res.Outcome == nil {
+			finalReq = buildDegradedCheckRun(job.HeadSHA, fmt.Sprintf("AWS Bedrock Batch review job %s completed without a review outcome; failing closed", res.Status))
+		} else {
+			finalReq = mergeReviewCheckRun(job.HeadSHA, job.StaticSummary, job.StaticAnnotations, *res.Outcome)
+		}
+
+		var postErr error
+		if job.CheckRunID > 0 {
+			_, postErr = s.cfg.GitHub.UpdateCheckRun(pollCtx, freshToken, job.Owner, job.Repo, job.CheckRunID, finalReq)
+		} else {
+			_, postErr = s.cfg.GitHub.CreateCheckRun(pollCtx, freshToken, job.Owner, job.Repo, finalReq)
+		}
+		if postErr == nil {
+			_ = s.batchStore.Delete(job.JobARN)
+		}
+		cancel()
+	}
+}
+
+func mergeReviewCheckRun(headSHA, staticSummary string, staticAnnotations []CheckRunAnnotation, outcome ReviewOutcome) CheckRunRequest {
+	// CRITICAL INVARIANT: Degraded or failed batch/flex reviews ALWAYS conclude
+	// as `failure`, NEVER `neutral`.
+	if outcome.Degraded || !outcome.OK {
+		msg := strings.TrimSpace(outcome.DegradedMessage)
+		if msg == "" {
+			msg = strings.TrimSpace(outcome.Summary)
+		}
+		if msg == "" {
+			msg = "Multi-persona AI PR review failed to complete cleanly; failing closed."
+		}
+		return buildDegradedCheckRun(headSHA, msg)
+	}
+
+	conclusion := "success"
+	tierLabel := outcome.InferenceTier
+	if tierLabel == "" {
+		tierLabel = ReviewTierFlex
+	}
+	title := fmt.Sprintf("DevCouncil PR Gate: passed (AI review %s)", tierLabel)
+	if outcome.BlockingCount > 0 {
+		conclusion = "failure"
+		title = fmt.Sprintf("DevCouncil PR Gate: blocked (%d blocking AI review finding(s))", outcome.BlockingCount)
+	}
+
+	var b strings.Builder
+	if strings.TrimSpace(staticSummary) != "" {
+		b.WriteString(strings.TrimSpace(staticSummary))
+		b.WriteString("\n\n---\n\n")
+	}
+	fmt.Fprintf(&b, "### Multi-Persona AI Review (`%s` tier)\n\n", tierLabel)
+	if strings.TrimSpace(outcome.Summary) != "" {
+		b.WriteString(strings.TrimSpace(outcome.Summary))
+	}
+	summary := b.String()
+	if len(summary) > MaxCheckRunSummaryBytes {
+		summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
+	}
+
+	annotations := make([]CheckRunAnnotation, 0, min(MaxCheckRunAnnotations, len(staticAnnotations)+len(outcome.Annotations)))
+	for _, a := range staticAnnotations {
+		if len(annotations) >= MaxCheckRunAnnotations {
+			break
+		}
+		annotations = append(annotations, a)
+	}
+	for _, a := range outcome.Annotations {
+		if len(annotations) >= MaxCheckRunAnnotations {
+			break
+		}
+		annotations = append(annotations, a)
+	}
+
+	return CheckRunRequest{
+		Name:       CheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: conclusion,
+		Output: CheckRunOutput{
+			Title:       title,
+			Summary:     summary,
+			Annotations: annotations,
+		},
+	}
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {

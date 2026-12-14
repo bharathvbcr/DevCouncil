@@ -36,9 +36,18 @@ type appConfig struct {
 	dcredactBin        string
 	buildIndex         bool
 	gateTimeout        time.Duration
-	workers            int
-	queueCapacity      int
-	rateLimitPerMinute int
+	workers                int
+	queueCapacity          int
+	rateLimitPerMinute     int
+	manviBin               string
+	batchS3Bucket          string
+	batchRoleARN           string
+	batchStateDir          string
+	batchRegion            string
+	batchPollInterval      time.Duration
+	batchChangedFiles      int
+	batchDiffBytes         int
+	reviewMaxSpendNanoUSD  int64
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -98,16 +107,45 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	batchEnabled := strings.TrimSpace(cfg.batchS3Bucket) != "" &&
+		strings.TrimSpace(cfg.batchRoleARN) != "" &&
+		strings.TrimSpace(cfg.batchStateDir) != ""
+
+	var reviewer prgateapp.ReviewClient
+	if strings.TrimSpace(cfg.manviBin) != "" {
+		reviewer = &prgateapp.ManviReviewClient{
+			ManviBin:        strings.TrimSpace(cfg.manviBin),
+			BatchBucket:     strings.TrimSpace(cfg.batchS3Bucket),
+			BatchRoleARN:    strings.TrimSpace(cfg.batchRoleARN),
+			BatchStateDir:   strings.TrimSpace(cfg.batchStateDir),
+			BatchRegion:     strings.TrimSpace(cfg.batchRegion),
+			Timeout:         cfg.gateTimeout,
+			MaxSpendNanoUSD: cfg.reviewMaxSpendNanoUSD,
+		}
+	}
+
+	reviewPolicy := prgateapp.ReviewPolicy{
+		BatchEnabled:          batchEnabled,
+		BatchOnDraft:          batchEnabled,
+		ChangedFilesThreshold: cfg.batchChangedFiles,
+		DiffBytesThreshold:    cfg.batchDiffBytes,
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
-		WebhookSecret:      webhookSecret,
-		GitHub:             ghClient,
-		Entitlements:       entChecker,
-		Runner:             runner,
-		Scrubber:           scrubber,
-		WorkerCount:        cfg.workers,
-		QueueCapacity:      cfg.queueCapacity,
-		JobTimeout:         cfg.gateTimeout,
-		RateLimitPerMinute: cfg.rateLimitPerMinute,
+		WebhookSecret:         webhookSecret,
+		GitHub:                ghClient,
+		Entitlements:          entChecker,
+		Runner:                runner,
+		Reviewer:              reviewer,
+		ReviewPolicy:          reviewPolicy,
+		BatchStateDir:         strings.TrimSpace(cfg.batchStateDir),
+		BatchPollInterval:     cfg.batchPollInterval,
+		ReviewMaxSpendNanoUSD: cfg.reviewMaxSpendNanoUSD,
+		Scrubber:              scrubber,
+		WorkerCount:           cfg.workers,
+		QueueCapacity:         cfg.queueCapacity,
+		JobTimeout:            cfg.gateTimeout,
+		RateLimitPerMinute:    cfg.rateLimitPerMinute,
 	}), nil
 }
 
@@ -128,6 +166,15 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.StringVar(&cfg.manviBin, "manvi-bin", os.Getenv("MANVI_BIN"), "Optional path to pinned manvi binary for multi-persona AI PR reviews")
+	fs.StringVar(&cfg.batchS3Bucket, "batch-s3-bucket", os.Getenv("DEVCOUNCIL_BATCH_S3_BUCKET"), "Optional S3 bucket to enable AWS Bedrock Batch PR reviews")
+	fs.StringVar(&cfg.batchRoleARN, "batch-role-arn", os.Getenv("DEVCOUNCIL_BATCH_ROLE_ARN"), "Optional IAM role ARN for AWS Bedrock Batch PR reviews")
+	fs.StringVar(&cfg.batchStateDir, "batch-state-dir", os.Getenv("DEVCOUNCIL_BATCH_STATE_DIR"), "Optional durable state directory for pending Bedrock Batch PR reviews")
+	fs.StringVar(&cfg.batchRegion, "batch-region", os.Getenv("DEVCOUNCIL_BATCH_REGION"), "Optional AWS region override for Bedrock Batch PR reviews")
+	fs.DurationVar(&cfg.batchPollInterval, "batch-poll-interval", prgateapp.DefaultBatchPollInterval, "Background polling interval for pending Bedrock Batch PR reviews")
+	fs.IntVar(&cfg.batchChangedFiles, "batch-changed-files-threshold", prgateapp.DefaultBatchChangedFilesThreshold, "Minimum changed files to route non-urgent PRs to Bedrock Batch tier")
+	fs.IntVar(&cfg.batchDiffBytes, "batch-diff-bytes-threshold", prgateapp.DefaultBatchDiffBytesThreshold, "Minimum estimated diff bytes to route non-urgent PRs to Bedrock Batch tier")
+	fs.Int64Var(&cfg.reviewMaxSpendNanoUSD, "review-max-spend-nano-usd", prgateapp.DefaultReviewMaxSpendNanoUSD, "Hard per-PR AI review budget ceiling in nano-USD")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

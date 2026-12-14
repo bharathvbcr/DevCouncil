@@ -48,12 +48,22 @@ type PullRequestEvent struct {
 	Installation InstallationRef `json:"installation"`
 }
 
-// PullRequestBody carries the PR base and head commits.
+// PullRequestLabel carries a GitHub PR label name.
+type PullRequestLabel struct {
+	Name string `json:"name"`
+}
+
+// PullRequestBody carries the PR base and head commits and routing metadata.
 type PullRequestBody struct {
-	Number int          `json:"number"`
-	State  string       `json:"state"`
-	Base   GitCommitRef `json:"base"`
-	Head   GitCommitRef `json:"head"`
+	Number       int                `json:"number"`
+	State        string             `json:"state"`
+	Draft        bool               `json:"draft,omitempty"`
+	ChangedFiles int                `json:"changed_files,omitempty"`
+	Additions    int                `json:"additions,omitempty"`
+	Deletions    int                `json:"deletions,omitempty"`
+	Labels       []PullRequestLabel `json:"labels,omitempty"`
+	Base         GitCommitRef       `json:"base"`
+	Head         GitCommitRef       `json:"head"`
 }
 
 // GitCommitRef identifies a commit SHA and its repository.
