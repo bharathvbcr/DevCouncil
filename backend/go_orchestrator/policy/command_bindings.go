@@ -624,17 +624,23 @@ func renderBindings(command string, segments []bindingSegment, values map[string
 			rest /= len(values[name])
 		}
 		var b strings.Builder
+		oversized := false
 		for _, s := range segments {
-			if s.name == "" {
-				b.WriteString(s.text)
-			} else {
-				b.WriteString(values[s.name][choice[index[s.name]]])
+			piece := s.text
+			if s.name != "" {
+				piece = values[s.name][choice[index[s.name]]]
 			}
+			if b.Len()+len(piece) > maxCommandBytes {
+				oversized = true
+				truncated = true
+				break
+			}
+			b.WriteString(piece)
+		}
+		if oversized {
+			continue
 		}
 		line := b.String()
-		if len(line) > maxCommandBytes {
-			line = command
-		}
 		if !seen[line] {
 			seen[line] = true
 			readings = append(readings, line)

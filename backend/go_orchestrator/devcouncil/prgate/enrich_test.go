@@ -24,12 +24,48 @@ func TestEnrichWarmMCPHelperProcess(t *testing.T) {
 	spawnFile := os.Getenv("ENRICH_HELPER_SPAWN_FILE")
 	mode := os.Getenv("ENRICH_HELPER_MODE")
 
+	// Identify the invoked devmap subcommand (after "--") so CLI `status`
+	// requests (routed to CLI rather than warm MCP) are answered cleanly and
+	// tracked separately from warm `mcp` spawns.
+	subcmd := ""
+	for i, arg := range os.Args {
+		if arg == "--" {
+			rest := os.Args[i+1:]
+			for j := 0; j < len(rest); j++ {
+				if rest[j] == "--root" && j+1 < len(rest) {
+					j++
+					continue
+				}
+				if strings.HasPrefix(rest[j], "-") {
+					continue
+				}
+				subcmd = rest[j]
+				break
+			}
+			break
+		}
+	}
+
 	if spawnFile != "" {
 		f, err := os.OpenFile(spawnFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err == nil {
-			_, _ = fmt.Fprintf(f, "spawn:%d\n", os.Getpid())
+			_, _ = fmt.Fprintf(f, "%s:%d\n", subcmd, os.Getpid())
 			_ = f.Close()
 		}
+	}
+
+	if subcmd == "status" {
+		statusPayload, _ := json.Marshal(map[string]any{
+			"db_path":       filepath.Join(repoRoot, "db.sqlite"),
+			"is_fresh":      true,
+			"generation_id": 1,
+			"node_count":    10,
+			"edge_count":    5,
+			"reader_ready":  true,
+			"query_ready":   true,
+		})
+		_, _ = fmt.Fprintf(os.Stdout, "%s\n", statusPayload)
+		os.Exit(0)
 	}
 
 	scanner := bufio.NewScanner(os.Stdin)
@@ -233,14 +269,30 @@ func TestEnrichGraphWarmSessionPathsModeAndPrivacy(t *testing.T) {
 		},
 	})
 
-	// Verify ONE warm process was spawned for Neighbors + Deps + Dead + Preview.
+	// Verify ONE warm `mcp` process was spawned for Neighbors + Deps + Dead +
+	// Preview, and at most ONE memoized CLI `status` process via devmap.WithCall.
 	rawSpawns, err := os.ReadFile(spawnFile)
 	if err != nil {
 		t.Fatalf("read spawn file: %v", err)
 	}
 	spawns := strings.Split(strings.TrimSpace(string(rawSpawns)), "\n")
-	if len(spawns) != 1 {
-		t.Fatalf("expected 1 warm devmap process spawn, got %d: %v", len(spawns), spawns)
+	mcpSpawns := 0
+	statusSpawns := 0
+	for _, s := range spawns {
+		switch {
+		case strings.HasPrefix(s, "mcp:"):
+			mcpSpawns++
+		case strings.HasPrefix(s, "status:"):
+			statusSpawns++
+		default:
+			t.Fatalf("unexpected devmap CLI spawn %q in %v", s, spawns)
+		}
+	}
+	if mcpSpawns != 1 {
+		t.Fatalf("expected 1 warm devmap mcp process spawn, got %d: %v", mcpSpawns, spawns)
+	}
+	if statusSpawns > 1 {
+		t.Fatalf("expected at most 1 memoized devmap status CLI spawn, got %d: %v", statusSpawns, spawns)
 	}
 
 	// Verify top-16 cap on Neighbors.

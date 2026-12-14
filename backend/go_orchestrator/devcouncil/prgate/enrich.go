@@ -83,7 +83,7 @@ func EnrichGraph(ctx context.Context, in EnrichInput) *GraphEnrichment {
 	if timeout <= 0 {
 		timeout = DefaultGraphEnrichTimeout
 	}
-	enrichCtx, cancel := context.WithTimeout(ctx, timeout)
+	enrichCtx, cancel := context.WithTimeout(devmap.WithCall(ctx), timeout)
 	defer cancel()
 
 	// Configure a scoped client sharing the warm session with the enrichment

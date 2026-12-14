@@ -41,10 +41,16 @@ func installSigner(t *testing.T, root, keyID string, priv ed25519.PrivateKey) {
 
 func linkCriterion(t *testing.T, db, taskID, method string) {
 	t.Helper()
+	linkCriterionProvedBy(t, db, taskID, method, "true")
+}
+
+// linkCriterionProvedBy is linkCriterion with the task's expected test named.
+func linkCriterionProvedBy(t *testing.T, db, taskID, method, expectedTest string) {
+	t.Helper()
 	testsupport.MergeTaskScope(t, db, taskID, map[string]any{
 		"requirement_ids":          []string{"REQ-1"},
 		"acceptance_criterion_ids": []string{"AC-1"},
-		"expected_tests":           []string{"true"},
+		"expected_tests":           []string{expectedTest},
 	})
 	sql := "INSERT INTO requirements (id,title,description,priority,source,acceptance_criteria_json) " +
 		"VALUES ('REQ-1','r','','high','user','[{\"id\":\"AC-1\",\"description\":\"d\"," +
@@ -57,25 +63,39 @@ func linkCriterion(t *testing.T, db, taskID, method string) {
 func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 	useBuiltDCVerify(t)
 	cases := []struct {
+		name        string
 		method      string
+		goSuite     bool
 		wantStatus  string
 		wantGapType string
 	}{
-		{"manual", "blocked", "unsupported_verification_method"},
-		{"unit_test", "verified", "coarse_acceptance_proof"},
+		{"manual", "manual", false, "blocked", "unsupported_verification_method"},
+		// `true` exits 0 but is not a test runner: it cannot discharge a
+		// unit_test criterion.
+		{"unit_test", "unit_test", false, "blocked", "acceptance_criteria_unproven"},
+		// An attested runner that reports a passing package discharges it,
+		// and enforce mode names the proof as coarse rather than verifying.
+		{"unit_test_attested_runner", "unit_test", true, "degraded", "coarse_acceptance_proof"},
 		// A passing expected test is not a review: with none recorded, an
 		// llm_review criterion blocks.
-		{"llm_review", "blocked", "llm_review_unproven"},
+		{"llm_review", "llm_review", false, "blocked", "llm_review_unproven"},
 		// Not a method: the row cannot be read, which blocks rather than
 		// verifying a criterion nobody checked.
-		{"vibe_check", "blocked", "acceptance_criteria_unproven"},
+		{"vibe_check", "vibe_check", false, "blocked", "acceptance_criteria_unproven"},
 	}
 	for _, tc := range cases {
-		t.Run(tc.method, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			root := repoWithWorkingTreeChange(t, "src/app.go", "package app\n")
 			client := newStore(t)
 			plantTask(t, client, "TASK-AC", "src/app.go")
-			linkCriterion(t, client.DB, "TASK-AC", tc.method)
+			if tc.goSuite {
+				commitFile(t, root, "go.mod", "module example.invalid/app\n\ngo 1.21\n")
+				commitFile(t, root, "src/app_test.go",
+					"package app\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) {}\n")
+				linkCriterionProvedBy(t, client.DB, "TASK-AC", tc.method, "go test ./...")
+			} else {
+				linkCriterion(t, client.DB, "TASK-AC", tc.method)
+			}
 
 			out := stopgate.Run(context.Background(), stopgate.Input{
 				Root: root, Store: client, TaskID: "TASK-AC", GateMode: "enforce",
