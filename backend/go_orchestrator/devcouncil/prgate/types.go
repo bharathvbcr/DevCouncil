@@ -232,6 +232,11 @@ type BlastQualification struct {
 	DeletionOnlySeeds    int                       `json:"deletion_only_seeds,omitempty"`
 	AffectedSubsystems   []SubsystemBlast          `json:"affected_subsystems,omitempty"`
 	AffectedLayers       []string                  `json:"affected_layers,omitempty"`
+
+	// allAffectedTests is every distinct raw (unredacted) affected-test path,
+	// sorted. Attestation coverage is checked against it; AffectedTests is the
+	// redacted, display-capped copy rendered in the report.
+	allAffectedTests []string
 }
 
 // GraphBrokenCaller records a caller affected by a removed or signature-changed

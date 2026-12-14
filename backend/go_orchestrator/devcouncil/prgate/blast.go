@@ -235,7 +235,12 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 
 	// Deduplicate affected tests by redacted path, keeping the shortest distance.
 	testDist := make(map[string]int, len(blast.Tests))
+	rawTests := make(map[string]struct{}, len(blast.Tests))
 	for _, t := range blast.Tests {
+		if _, seen := rawTests[t.Path]; !seen {
+			rawTests[t.Path] = struct{}{}
+			q.allAffectedTests = append(q.allAffectedTests, t.Path)
+		}
 		p := redactSecretPath(t.Path)
 		if prev, exists := testDist[p]; !exists || t.Distance < prev {
 			testDist[p] = t.Distance
@@ -247,6 +252,7 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 		testDetails = append(testDetails, BlastTestItem{Path: p, Distance: d})
 	}
 	sort.Strings(q.AffectedTests)
+	sort.Strings(q.allAffectedTests)
 	if len(q.AffectedTests) > MaxMarkdownRows {
 		q.AffectedTests = q.AffectedTests[:MaxMarkdownRows]
 	}
