@@ -3055,7 +3055,7 @@ mod tests {
             make_edge("tests/e2e.go", "pkg/alpha/a.go", EdgeKind::Calls),
         ];
 
-        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges);
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges, None);
         assert_eq!(coupling.unresolved_endpoints, 0);
         assert_eq!(
             coupling
@@ -3110,7 +3110,7 @@ mod tests {
             ["backend/dc/devmap/devmap.go", "rust/devmap-cli/src/main.rs"]
                 .into_iter()
                 .collect();
-        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges);
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges, None);
         assert_eq!(
             coupling
                 .adjacency
@@ -3700,7 +3700,7 @@ mod tests {
             ),
         ];
 
-        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges);
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges, None);
         assert_eq!(coupling.unresolved_endpoints, 0);
         assert!(
             coupling.adjacency["backend/go_orchestrator/dc/example"]
@@ -3794,6 +3794,7 @@ mod tests {
                 cohesion_score: 1.0,
                 dominant_area: None,
                 member_centrality: Vec::new(),
+                ..Default::default()
             },
             CommunityReport {
                 community_id: 1,
@@ -3802,6 +3803,7 @@ mod tests {
                 cohesion_score: 1.0,
                 dominant_area: None,
                 member_centrality: Vec::new(),
+                ..Default::default()
             },
         ];
 
