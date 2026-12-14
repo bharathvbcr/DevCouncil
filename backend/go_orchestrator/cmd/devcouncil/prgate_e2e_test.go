@@ -1174,6 +1174,67 @@ func makeFakeBinDirForPRGateAction(t *testing.T, baseSHA, headSHA, dcverifyReply
 	return binDir
 }
 
+// TestPRGateE2EActionSubcommandWithoutAttestationFailsClosed pins that
+// `pr-gate action` keeps #286's fail-closed default: a clean run whose blast
+// names an affected test, with no --test-attestation, ends attestation_missing
+// (exit 2) exactly as plain pr-gate does.
+func TestPRGateE2EActionSubcommandWithoutAttestationFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	// The fake blast names app_test.go as an affected test.
+	binDir := makeFakeBinDirForPRGateAction(t, base, head, e2eCleanDCVerify)
+	outDir := t.TempDir()
+	ghOutput := filepath.Join(t.TempDir(), "github_output.txt")
+	t.Setenv("GITHUB_OUTPUT", ghOutput)
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", binDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", outDir,
+		"--post-comment", "false",
+		"--post-status", "false",
+	})
+	restoreErr()
+	restoreOut()
+
+	if code != prgate.ExitError {
+		t.Fatalf("action without attestation exit=%d want 2\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
+	}
+	var rep prgate.Report
+	if err := json.Unmarshal([]byte(mustReadFile(t, filepath.Join(outDir, "pr-gate.json"))), &rep); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	if rep.Outcome != prgate.OutcomeError || rep.ErrorCode != "attestation_missing" {
+		t.Fatalf("outcome=%q error_code=%q want error/attestation_missing: %+v", rep.Outcome, rep.ErrorCode, rep)
+	}
+	if rep.TestAttestation.Provided || rep.Summary.AffectedTestsMissing != 1 {
+		t.Fatalf("unexpected attestation summary: %+v / %+v", rep.TestAttestation, rep.Summary)
+	}
+	if !strings.Contains(mustReadFile(t, ghOutput), "exit_code=2\n") {
+		t.Fatalf("expected exit_code=2 in GITHUB_OUTPUT:\n%s", mustReadFile(t, ghOutput))
+	}
+}
+
 func TestPRGateE2EActionSubcommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fakes require unix")
@@ -1190,6 +1251,15 @@ func TestPRGateE2EActionSubcommand(t *testing.T) {
 	head := git("rev-parse", "HEAD")
 
 	binDir := makeFakeBinDirForPRGateAction(t, base, head, e2eCleanDCVerify)
+	// Precondition, not a behaviour change: the fake blast names app_test.go,
+	// and since #286 an enforce-mode run with affected tests passes only with a
+	// passing attestation bound to the head commit. The success runs below
+	// supply one through `pr-gate action --test-attestation`, the same option
+	// and code path as plain pr-gate (see a56fc0b0 for the same fix there).
+	logSHA, _, _ := verify.HashTestLogs("PASS", "")
+	attPath := writeTestAttestationForPRGate(t, t.TempDir(), head, []verify.TestTargetAttestation{
+		{Target: "app_test.go", Status: verify.TestTargetPassed, ExitCode: 0, LogSHA256: logSHA},
+	})
 
 	var oidcHits, relayHits, statusPosts, commentPosts int
 	oidcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1247,6 +1317,7 @@ func TestPRGateE2EActionSubcommand(t *testing.T) {
 		"--base", base,
 		"--head", head,
 		"--out-dir", outDir,
+		"--test-attestation", attPath,
 		"--relay-url", relaySrv.URL,
 		"--repo-visibility", "private",
 		"--github-repository", "octo/repo",
@@ -1294,6 +1365,7 @@ func TestPRGateE2EActionSubcommand(t *testing.T) {
 		"--base", base,
 		"--head", head,
 		"--out-dir", t.TempDir(),
+		"--test-attestation", attPath,
 		"--relay-url", relaySrv.URL,
 		"--repo-visibility", "public",
 		"--github-repository", "octo/repo",

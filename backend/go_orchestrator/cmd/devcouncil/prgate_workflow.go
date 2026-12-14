@@ -347,6 +347,7 @@ func runPRGateAction(args []string) int {
 		binDirFlag       string
 		dcredactFlag     string
 		coverageFlag     string
+		testAttestFlag   string
 		baseFlag         string
 		headFlag         string
 		buildIndexFlag   string
@@ -373,6 +374,7 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and optional dcredact")
 	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path outside workspace/repo")
 	fs.StringVar(&coverageFlag, "coverage", "", "optional coverage profile path")
+	fs.StringVar(&testAttestFlag, "test-attestation", "", "optional Go test attestation JSON path bound to --head")
 	fs.StringVar(&baseFlag, "base", "", "PR base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "PR head commit SHA (40-hex)")
 	fs.StringVar(&buildIndexFlag, "build-index", "true", "whether to run devmap build before blast (true|false)")
@@ -592,7 +594,13 @@ func runPRGateAction(args []string) int {
 		SARIFOut:     sarifOut,
 		BuildIndex:   buildIndex,
 		CoveragePath: coverageReal,
-		Timeout:      timeout,
+		// Same option and code path as plain `pr-gate --test-attestation`:
+		// evaluateAndEmitPRGate loads it with verify.LoadTestAttestation and
+		// prgate.Evaluate applies the head binding and affected-test checks.
+		// An empty path means no attestation, which stays fail-closed
+		// (attestation_missing) when the blast names affected tests.
+		TestAttestationPath: testAttestFlag,
+		Timeout:             timeout,
 	})
 
 	outcome := rep.Outcome

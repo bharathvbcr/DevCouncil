@@ -35,6 +35,10 @@ inputs:
     description: "Optional path to Go coverprofile (mode: set/count/atomic) or LCOV coverage file for diff coverage verification"
     required: false
     default: ""
+  test-attestation:
+    description: "Optional path to a Go test attestation JSON bound to head-sha (passed to pr-gate --test-attestation); when the blast names affected tests and this is empty, the gate ends attestation_missing"
+    required: false
+    default: ""
   base-sha:
     description: "PR base commit SHA (40-hex; defaults to pull_request.base.sha)"
     required: false
@@ -225,6 +229,7 @@ runs:
         REPO_DIR: ${{ inputs.repo }}
         DCREDACT_IN: ${{ inputs.dcredact }}
         COVERAGE_IN: ${{ inputs.coverage }}
+        TEST_ATTESTATION_IN: ${{ inputs.test-attestation }}
         BASE_SHA: ${{ inputs.base-sha }}
         HEAD_SHA: ${{ inputs.head-sha }}
         BUILD_INDEX: ${{ inputs.build-index }}
@@ -252,6 +257,7 @@ runs:
           --bin-dir "$BIN_DIR" \
           --dcredact "$DCREDACT_IN" \
           --coverage "$COVERAGE_IN" \
+          --test-attestation "$TEST_ATTESTATION_IN" \
           --base "$BASE_SHA" \
           --head "$HEAD_SHA" \
           --build-index "$BUILD_INDEX" \
