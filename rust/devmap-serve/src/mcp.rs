@@ -2258,24 +2258,44 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
             }),
         ),
         "diagnostics" => (
-            "Unified structural health facade: dead symbols (with dead clusters and exclusions), \
-filtered clones, or `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`, \
-and provenance flags). Select one check via `check`. Clone-only parameters (`kind`, `min_nodes`, \
-`path`) are accepted only when `check` is `clones` and rejected otherwise. Always pass `repo_path`.",
+            "Live, generation-consistent structural diagnostics over SQLite: omit `check` or pass \
+`check: \"all\"` for a single snapshot covering dead symbols, unwired files, clones, live graph \
+intelligence (`god_nodes`, `circular_imports`, `hotspots`), and bloat (`oversized_symbols`, \
+`god_files`) with torn-read detection. Or set `check` to `dead_symbols`, `clones`, `graph_health`, \
+`unwired`, or `bloat` to run a single live check. Supports `path`/`paths` scoping on every check \
+and Wave 2 filters for dead symbols, clones, and bloat. Always pass `repo_path`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "check": {"type": "string", "enum": ["dead_symbols", "clones", "graph_health"],
-                        "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`."},
+                    "check": {"type": "string", "enum": ["all", "dead_symbols", "clones", "graph_health", "unwired", "bloat"],
+                        "description": "Which diagnostic check to run. Omit or pass `all` for a unified single-generation snapshot; or select `dead_symbols`, `clones`, `graph_health`, `unwired`, or `bloat`."},
                     "budget": budget_prop(2000),
-                    "kind": {"type": "string", "enum": ["exact", "structural"],
-                        "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`."},
+                    "path": singular_filter_prop(
+                        "One repository-relative file or directory (or absolute path under the indexed root) to scope findings. Same as a single entry of `paths`."),
+                    "paths": scope_paths_prop("the diagnostics query"),
+                    "no_churn": {"type": "boolean",
+                        "description": "Skip git-log churn computation (`hotspots_computed` will be false; defaults to false). Accepted for `all` and `graph_health`."},
+                    "language": singular_filter_prop(
+                        "Dead-symbol filter: one language, as the index labels it. Same as a single entry of `languages`. Accepted for `all` and `dead_symbols`."),
+                    "languages": scope_languages_prop("dead-symbol diagnostics (`all` and `dead_symbols`)"),
+                    "kinds": scope_kinds_prop(),
+                    "min_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0,
+                        "description": "Dead-symbol filter: minimum confidence in [0.0, 1.0] (defaults to 0.0). Accepted for `all` and `dead_symbols`."},
+                    "kind": {"type": "string", "enum": ["exact", "structural", "near"],
+                        "description": "Clone filter: restrict to one clone kind. Accepted for `all` and `clones`."},
                     "min_nodes": {"type": "integer", "minimum": 1,
-                        "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`."},
-                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`."}
+                        "description": "Minimum AST node count threshold. Accepted for `all`, `clones`, and `bloat`."},
+                    "include_tests": {"type": "boolean",
+                        "description": "Clone filter: include test files and test fixtures (defaults to false). Accepted for `all` and `clones`."},
+                    "cross_file_only": {"type": "boolean",
+                        "description": "Clone filter: return only clone groups spanning at least two distinct files (defaults to false). Accepted for `all` and `clones`."},
+                    "min_similarity": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0,
+                        "description": "Clone filter: minimum AST shingle Jaccard similarity in (0.0, 1.0] for Type-3 `near` clones. Accepted for `all` and `clones`."},
+                    "granularity": {"type": "string", "enum": ["symbols", "blocks", "all"],
+                        "description": "Clone filter: report whole-symbol groups (`symbols`, default), sub-function block groups (`blocks`), or both (`all`). Accepted for `all` and `clones`."},
+                    "min_bytes": {"type": "integer", "minimum": 1,
+                        "description": "Bloat filter: override the minimum byte-span threshold for oversized symbols. Accepted for `all` and `bloat`."}
                 },
-                "required": ["check"],
                 "additionalProperties": false
             }),
         ),
@@ -2959,47 +2979,95 @@ Candidate list to verify, not a delete list.",
             "required": ["layers", "subsystems", "edges", "shown", "hidden", "total", "truncated", "source_freshness"],
             "additionalProperties": true
         }),
-        "diagnostics" => json!({
-            "type": "object",
-            "properties": {
-                "check": {"type": "string",
-                    "description": "Which diagnostic check ran: `dead_symbols`, `clones`, or `graph_health`."},
-                "items": {"type": "array",
-                    "description": "Dead-symbol rows when `check` is `dead_symbols`."},
-                "dead_clusters": {"type": "array",
-                    "description": "Strongly connected dead clusters when `check` is `dead_symbols`."},
-                "dead_clusters_truncated": {"type": "integer"},
-                "dead_clusters_incomplete": {"type": "string"},
-                "excluded": {"type": "object"},
-                "groups": {"type": "object",
-                    "description": "Budgeted clone-group envelope when `check` is `clones`."},
-                "signed_symbols": {"type": "integer"},
-                "unsigned_symbols": {"type": "integer"},
-                "available": {"type": "boolean",
-                    "description": "Whether `code_graph.json` health panels were loaded when `check` is `graph_health`."},
-                "reason": {"type": ["string", "null"]},
-                "path": {"type": ["string", "null"]},
-                "god_nodes": {"type": "array"},
-                "god_nodes_computed": {"type": "boolean"},
-                "god_nodes_shown": {"type": "integer"},
-                "god_nodes_total": {"type": "integer"},
-                "god_nodes_truncated": {"type": "boolean"},
-                "circular_imports": {"type": "array"},
-                "circular_imports_computed": {"type": "boolean"},
-                "circular_imports_shown": {"type": "integer"},
-                "circular_imports_total": {"type": "integer"},
-                "circular_imports_truncated": {"type": "boolean"},
-                "hotspots": {"type": "array"},
-                "hotspots_computed": {"type": "boolean"},
-                "hotspots_unavailable_reason": {"type": "string"},
-                "hotspots_shown": {"type": "integer"},
-                "hotspots_total": {"type": "integer"},
-                "hotspots_truncated": {"type": "boolean"},
-                "hotspots_churn_truncated": {"type": "boolean"}
-            },
-            "required": ["check"],
-            "additionalProperties": true
-        }),
+        "diagnostics" => {
+            let mut props = Map::new();
+            for group in [
+                json!({
+                    "check": {"type": "string",
+                        "description": "Which diagnostic check ran: `all`, `dead_symbols`, `clones`, `graph_health`, `unwired`, or `bloat`."},
+                    "schema_version": {"type": "integer",
+                        "description": "DiagnosticsReport schema version when `check` is `all`."},
+                    "generation_id": {"type": ["integer", "null"],
+                        "description": "SQLite generation id read for `all` or `graph_health`."},
+                    "source_freshness": {"type": "object"},
+                    "resolution": {"type": ["string", "object"]},
+                    "scoped_paths": {"type": "array"},
+                    "dead": {"type": "object",
+                        "description": "Dead-symbol section when `check` is `all`."},
+                    "unwired": {"type": "object",
+                        "description": "Unwired-file section when `check` is `all`."},
+                    "clones": {"type": "object",
+                        "description": "Clone-group section when `check` is `all`."},
+                    "graph_intel": {"type": "object",
+                        "description": "Live graph-intelligence section when `check` is `all`."},
+                    "bloat": {"type": "object",
+                        "description": "Live bloat section when `check` is `all`."}
+                }),
+                json!({
+                    "items": {"type": "array",
+                        "description": "Dead-symbol rows when `check` is `dead_symbols`."},
+                    "dead_clusters": {"type": "array",
+                        "description": "Strongly connected dead clusters when `check` is `dead_symbols`."},
+                    "dead_clusters_truncated": {"type": "integer"},
+                    "dead_clusters_incomplete": {"type": "string"},
+                    "excluded": {"type": "object"},
+                    "groups": {"type": "object",
+                        "description": "Budgeted clone-group envelope when `check` is `clones`."},
+                    "signed_symbols": {"type": "integer"},
+                    "unsigned_symbols": {"type": "integer"},
+                    "paths": {"type": "array",
+                        "description": "Unwired candidate paths when `check` is `unwired`."},
+                    "total": {"type": "integer"},
+                    "excluded_coverage_loss": {"type": "integer"},
+                    "excluded_import_blind": {"type": "integer"},
+                    "excluded_not_code": {"type": "integer"},
+                    "excluded_exempt": {"type": "integer"},
+                    "incomplete_reason": {"type": ["string", "null"]}
+                }),
+                json!({
+                    "oversized_symbols": {"type": "object",
+                        "description": "Budgeted oversized-symbol envelope when `check` is `bloat`."},
+                    "god_files": {"type": "object",
+                        "description": "Budgeted god-file envelope when `check` is `bloat`."},
+                    "total_symbols": {"type": "integer"},
+                    "measured_symbols": {"type": "integer"},
+                    "unmeasured_symbols": {"type": "integer"},
+                    "total_files": {"type": "integer"},
+                    "unmeasured_files": {"type": "integer"},
+                    "available": {"type": "boolean",
+                        "description": "Whether live graph-health panels were computed from SQLite when `check` is `graph_health`."},
+                    "reason": {"type": ["string", "null"]},
+                    "path": {"type": ["string", "null"]},
+                    "god_nodes": {"type": "array"},
+                    "god_nodes_computed": {"type": "boolean"},
+                    "god_nodes_shown": {"type": "integer"},
+                    "god_nodes_total": {"type": "integer"},
+                    "god_nodes_truncated": {"type": "boolean"},
+                    "circular_imports": {"type": "array"},
+                    "circular_imports_computed": {"type": "boolean"},
+                    "circular_imports_shown": {"type": "integer"},
+                    "circular_imports_total": {"type": "integer"},
+                    "circular_imports_truncated": {"type": "boolean"},
+                    "hotspots": {"type": "array"},
+                    "hotspots_computed": {"type": "boolean"},
+                    "hotspots_unavailable_reason": {"type": "string"},
+                    "hotspots_shown": {"type": "integer"},
+                    "hotspots_total": {"type": "integer"},
+                    "hotspots_truncated": {"type": "boolean"},
+                    "hotspots_churn_truncated": {"type": "boolean"}
+                }),
+            ] {
+                if let Value::Object(map) = group {
+                    props.extend(map);
+                }
+            }
+            json!({
+                "type": "object",
+                "properties": Value::Object(props),
+                "required": ["check"],
+                "additionalProperties": true
+            })
+        }
         "bloat" => json!({
             "type": "object",
             "properties": {
@@ -3848,7 +3916,7 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
-    } else if matches!(cmd, "ask" | "ask_evidence") {
+    } else if matches!(cmd, "ask" | "ask_evidence" | "diagnostics") {
         if let Err(reason) = fold_one_alias(&mut object, "path", "paths")
             .and_then(|()| fold_one_alias(&mut object, "language", "languages"))
         {
@@ -4194,7 +4262,7 @@ tabs).\n\
 Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
 (symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
 (tests), devmap_architecture (layers, subsystems), devmap_dead_symbols (unused code), \
-devmap_clones (duplicate bodies), devmap_diagnostics (dead code, clones, graph health).\n\
+devmap_clones (duplicate bodies), devmap_diagnostics (unified live dead/unwired/clones/graph_health/bloat snapshot or single check).\n\
 Check truncated and walk_incomplete before treating empty results as absence; if answers are \
 empty or missing, inspect devmap_status and read source files directly.";
 

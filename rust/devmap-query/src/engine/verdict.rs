@@ -217,15 +217,23 @@ impl StoreVerdict for crate::architecture::ArchitectureReport {
     fn stamp_index_health(&mut self, _state: IndexState, _recovery: Option<&RecoveryAction>) {}
 }
 
+impl StoreVerdict for crate::model::UnwiredReport {
+    fn stamp(&mut self, _verdict: &SourceFreshness) {}
+
+    fn stamp_index_health(&mut self, _state: IndexState, _recovery: Option<&RecoveryAction>) {}
+}
+
 impl StoreVerdict for crate::model::DiagnosticsReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.source_freshness = verdict.clone();
         self.dead.stamp(verdict);
         self.clones.stamp(verdict);
+        self.bloat.stamp(verdict);
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
         self.dead.stamp_index_health(state, recovery);
         self.clones.stamp_index_health(state, recovery);
+        self.bloat.stamp_index_health(state, recovery);
     }
 }

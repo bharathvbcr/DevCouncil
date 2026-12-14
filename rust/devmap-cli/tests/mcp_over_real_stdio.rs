@@ -591,9 +591,232 @@ def compute_score(items, scale, offset):
         "{health_sc}"
     );
 
-    // 4. Strict validation: clone-only filters rejected when check != "clones".
-    let bad_reply = server.request(
-        json!(5),
+    // 4. Unified snapshot: omitted check and explicit check="all" return full DiagnosticsReport.
+    for (req_id, args, label) in [
+        (
+            5,
+            json!({"budget": 2000, "no_churn": true}),
+            "devmap_diagnostics omitted check",
+        ),
+        (
+            6,
+            json!({"check": "all", "budget": 2000, "paths": ["src/dup_a.py", "src/dup_b.py"], "no_churn": true}),
+            "devmap_diagnostics check=all with paths",
+        ),
+    ] {
+        let reply = server.request(
+            json!(req_id),
+            "tools/call",
+            json!({
+                "name": "devmap_diagnostics",
+                "arguments": args
+            }),
+            label,
+        );
+        assert_eq!(reply["result"]["isError"], json!(false), "{label}: {reply}");
+        let sc = &reply["result"]["structuredContent"];
+        assert_eq!(sc["check"], json!("all"), "{label}: {sc}");
+        assert!(sc["generation_id"].is_u64(), "{label}: {sc}");
+        assert!(sc["source_freshness"].is_object(), "{label}: {sc}");
+        assert!(sc["dead"]["items"].is_array(), "{label}: {sc}");
+        assert!(sc["unwired"]["paths"].is_array(), "{label}: {sc}");
+        assert!(sc["clones"]["groups"]["items"].is_array(), "{label}: {sc}");
+        assert!(sc["graph_intel"]["god_nodes"].is_array(), "{label}: {sc}");
+        assert!(
+            sc["bloat"]["oversized_symbols"]["items"].is_array(),
+            "{label}: {sc}"
+        );
+        assert!(
+            sc["bloat"]["god_files"]["items"].is_array(),
+            "{label}: {sc}"
+        );
+        assert!(
+            devmap_serve::mcp::structured_content_violation("devmap_diagnostics", sc).is_none(),
+            "{label}: {sc}"
+        );
+    }
+
+    // 5. graph_health with path scoping succeeds live from SQLite even when
+    // `.devmap/code_graph.json` does not exist on disk.
+    let code_graph = devmap_query::paths::code_graph_path(&dir);
+    if code_graph.exists() {
+        std::fs::remove_file(&code_graph).expect("remove code_graph.json");
+    }
+    assert!(
+        !code_graph.exists(),
+        "code_graph.json must be absent to prove live SQLite computation"
+    );
+    let scoped_health = server.request(
+        json!(7),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {"check": "graph_health", "path": "src/dup_a.py", "no_churn": true}
+        }),
+        "devmap_diagnostics live graph_health without code_graph.json",
+    );
+    assert_eq!(
+        scoped_health["result"]["isError"],
+        json!(false),
+        "{scoped_health}"
+    );
+    let scoped_health_sc = &scoped_health["result"]["structuredContent"];
+    assert_eq!(
+        scoped_health_sc["check"],
+        json!("graph_health"),
+        "{scoped_health_sc}"
+    );
+    assert_eq!(
+        scoped_health_sc["available"],
+        json!(true),
+        "{scoped_health_sc}"
+    );
+    assert_eq!(
+        scoped_health_sc["path"],
+        json!("src/dup_a.py"),
+        "{scoped_health_sc}"
+    );
+    assert!(
+        devmap_serve::mcp::structured_content_violation("devmap_diagnostics", scoped_health_sc)
+            .is_none(),
+        "{scoped_health_sc}"
+    );
+
+    // 6. Single-check unwired and bloat with path/paths and Wave 2 filters.
+    let unwired_reply = server.request(
+        json!(8),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {"check": "unwired", "paths": ["src/dup_a.py", "src/dup_b.py"]}
+        }),
+        "devmap_diagnostics unwired with paths",
+    );
+    assert_eq!(
+        unwired_reply["result"]["isError"],
+        json!(false),
+        "{unwired_reply}"
+    );
+    let unwired_sc = &unwired_reply["result"]["structuredContent"];
+    assert_eq!(unwired_sc["check"], json!("unwired"), "{unwired_sc}");
+    assert!(unwired_sc["paths"].is_array(), "{unwired_sc}");
+    assert!(
+        devmap_serve::mcp::structured_content_violation("devmap_diagnostics", unwired_sc).is_none(),
+        "{unwired_sc}"
+    );
+
+    let bloat_reply = server.request(
+        json!(9),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {"check": "bloat", "path": "src/dup_a.py", "min_bytes": 1, "min_nodes": 1}
+        }),
+        "devmap_diagnostics bloat with path and thresholds",
+    );
+    assert_eq!(
+        bloat_reply["result"]["isError"],
+        json!(false),
+        "{bloat_reply}"
+    );
+    let bloat_sc = &bloat_reply["result"]["structuredContent"];
+    assert_eq!(bloat_sc["check"], json!("bloat"), "{bloat_sc}");
+    assert!(
+        bloat_sc["oversized_symbols"]["items"].is_array(),
+        "{bloat_sc}"
+    );
+    assert!(bloat_sc["god_files"]["items"].is_array(), "{bloat_sc}");
+    assert!(
+        devmap_serve::mcp::structured_content_violation("devmap_diagnostics", bloat_sc).is_none(),
+        "{bloat_sc}"
+    );
+
+    // 7. Wave 2 filters on dead_symbols and clones match dedicated tools.
+    let diag_dead_filtered = server.request(
+        json!(10),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {
+                "check": "dead_symbols",
+                "paths": ["src/dup_a.py"],
+                "languages": ["python"],
+                "kinds": ["function"],
+                "min_confidence": 0.4
+            }
+        }),
+        "devmap_diagnostics dead_symbols with Wave 2 filters",
+    );
+    assert_eq!(
+        diag_dead_filtered["result"]["isError"],
+        json!(false),
+        "{diag_dead_filtered}"
+    );
+    let direct_dead_filtered = server.request(
+        json!(11),
+        "tools/call",
+        json!({
+            "name": "devmap_dead_symbols",
+            "arguments": {
+                "paths": ["src/dup_a.py"],
+                "languages": ["python"],
+                "kinds": ["function"],
+                "min_confidence": 0.4
+            }
+        }),
+        "devmap_dead_symbols parity",
+    );
+    assert_eq!(
+        diag_dead_filtered["result"]["structuredContent"]["items"],
+        direct_dead_filtered["result"]["structuredContent"]["items"],
+        "devmap_diagnostics dead_symbols Wave 2 filters must match devmap_dead_symbols"
+    );
+
+    let diag_clones_wave2 = server.request(
+        json!(12),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {
+                "check": "clones",
+                "kind": "near",
+                "include_tests": true,
+                "cross_file_only": true,
+                "min_similarity": 0.5,
+                "granularity": "all"
+            }
+        }),
+        "devmap_diagnostics clones with Wave 2 filters",
+    );
+    assert_eq!(
+        diag_clones_wave2["result"]["isError"],
+        json!(false),
+        "{diag_clones_wave2}"
+    );
+    let direct_clones_wave2 = server.request(
+        json!(13),
+        "tools/call",
+        json!({
+            "name": "devmap_clones",
+            "arguments": {
+                "kind": "near",
+                "include_tests": true,
+                "cross_file_only": true,
+                "min_similarity": 0.5,
+                "granularity": "all"
+            }
+        }),
+        "devmap_clones parity",
+    );
+    assert_eq!(
+        diag_clones_wave2["result"]["structuredContent"]["groups"]["items"],
+        direct_clones_wave2["result"]["structuredContent"]["groups"]["items"],
+        "devmap_diagnostics clones Wave 2 filters must match devmap_clones"
+    );
+
+    // 8. Strict validation: truly invalid parameter combinations rejected.
+    let bad_dead = server.request(
+        json!(14),
         "tools/call",
         json!({
             "name": "devmap_diagnostics",
@@ -601,16 +824,27 @@ def compute_score(items, scale, offset):
         }),
         "devmap_diagnostics rejects clone-only params for dead_symbols",
     );
-    assert_eq!(bad_reply["result"]["isError"], json!(true), "{bad_reply}");
+    assert_eq!(bad_dead["result"]["isError"], json!(true), "{bad_dead}");
 
-    let bad_health = server.request(
-        json!(6),
+    let bad_bloat = server.request(
+        json!(15),
         "tools/call",
         json!({
             "name": "devmap_diagnostics",
-            "arguments": {"check": "graph_health", "path": "src/dup_a.py"}
+            "arguments": {"check": "bloat", "min_similarity": 0.8}
         }),
-        "devmap_diagnostics rejects clone-only params for graph_health",
+        "devmap_diagnostics rejects min_similarity for bloat",
+    );
+    assert_eq!(bad_bloat["result"]["isError"], json!(true), "{bad_bloat}");
+
+    let bad_health = server.request(
+        json!(16),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {"check": "graph_health", "min_bytes": 100}
+        }),
+        "devmap_diagnostics rejects min_bytes for graph_health",
     );
     assert_eq!(bad_health["result"]["isError"], json!(true), "{bad_health}");
 

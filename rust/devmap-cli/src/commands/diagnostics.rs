@@ -137,4 +137,20 @@ fn emit_diagnostics(report: &devmap_query::DiagnosticsReport, verbose: bool) {
     if let Some(reason) = gi.incomplete_reason.as_ref() {
         outln!("  graph intel incomplete: {reason}");
     }
+
+    // Bloat
+    let bloat = &report.bloat;
+    outln!(
+        "\nbloat: {} oversized symbol(s) shown (total {}), {} god file(s) shown (total {}) [measured {}/{} symbols, {} files]",
+        bloat.oversized_symbols.shown,
+        bloat.oversized_symbols.total,
+        bloat.god_files.shown,
+        bloat.god_files.total,
+        bloat.measured_symbols,
+        bloat.total_symbols,
+        bloat.total_files,
+    );
+    if let Some(reason) = bloat.oversized_symbols.walk_incomplete.as_ref() {
+        emit_walk_incomplete(reason, verbose);
+    }
 }

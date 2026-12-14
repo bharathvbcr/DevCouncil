@@ -194,3 +194,56 @@ fn interactive_graph_intel_matches_code_graph_json_rankings() {
     assert!(scoped_gods.circular_imports.items.is_empty());
     assert!(scoped_gods.hotspots.items.is_empty());
 }
+
+#[test]
+fn unified_diagnostics_includes_live_bloat_and_wave2_filters() {
+    let (store, _extractions, _resolution, _analysis) = build_fixture();
+    let engine = StoreQueryEngine::new(&store);
+
+    let report = engine
+        .diagnostics_with_options(
+            8000,
+            &devmap_query::DiagnosticsOptions {
+                include_churn: false,
+                bloat_min_nodes: Some(1),
+                bloat_min_bytes: Some(1),
+                ..devmap_query::DiagnosticsOptions::default()
+            },
+        )
+        .expect("diagnostics_with_options");
+    assert_eq!(report.generation_id, Some(1));
+    assert!(report.bloat.total_symbols > 0);
+    assert!(
+        !report.bloat.oversized_symbols.items.is_empty(),
+        "bloat section should populate oversized_symbols with min_nodes=1, min_bytes=1"
+    );
+    assert_eq!(report.graph_intel.circular_imports.len(), 1);
+    assert!(!report.graph_intel.hotspots_computed);
+
+    // Multi-path scoping narrows bloat, graph_intel, and unwired cleanly.
+    let paths = vec!["src/core".to_string(), "src/cyc/a.py".to_string()];
+    let scoped = engine
+        .diagnostics_with_options(
+            8000,
+            &devmap_query::DiagnosticsOptions {
+                paths: &paths,
+                include_churn: false,
+                bloat_min_nodes: Some(1),
+                bloat_min_bytes: Some(1),
+                ..devmap_query::DiagnosticsOptions::default()
+            },
+        )
+        .expect("scoped diagnostics_with_options");
+    assert_eq!(scoped.scoped_paths, vec!["src/core", "src/cyc/a.py"]);
+    assert!(scoped
+        .bloat
+        .oversized_symbols
+        .items
+        .iter()
+        .all(|s| s.file_path.starts_with("src/core/") || s.file_path == "src/cyc/a.py"));
+    assert!(scoped
+        .dead
+        .items
+        .iter()
+        .all(|d| d.file_path.starts_with("src/core/") || d.file_path == "src/cyc/a.py"));
+}

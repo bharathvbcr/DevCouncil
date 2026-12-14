@@ -113,9 +113,9 @@
     {
       "name": "devmap_diagnostics",
       "ipc_cmd": "diagnostics",
-      "cli": "devmap dead | devmap clones | devmap intel",
+      "cli": "devmap diagnostics",
       "profiles": ["all", "core"],
-      "key_params": ["check", "budget", "kind", "min_nodes", "path"]
+      "key_params": ["check", "budget", "path", "paths", "no_churn", "languages", "kinds", "min_confidence", "kind", "min_nodes", "include_tests", "cross_file_only", "min_similarity", "granularity", "min_bytes"]
     },
     {
       "name": "devmap_preview",

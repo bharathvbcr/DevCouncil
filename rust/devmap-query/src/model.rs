@@ -795,6 +795,7 @@ pub struct DiagnosticsReport {
     pub unwired: UnwiredReport,
     pub clones: CloneReport,
     pub graph_intel: DiagnosticsGraphIntel,
+    pub bloat: BloatReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

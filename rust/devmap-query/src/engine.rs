@@ -3588,6 +3588,109 @@ impl<'a> StoreQueryEngine<'a> {
         })
     }
 
+    /// Variant of [`Self::clones_with_options`] that accepts repeatable `paths`
+    /// scope prefixes. When `paths` has at most one element, delegates directly
+    /// to [`Self::clones_with_options`] to preserve exact single-path semantics.
+    pub fn clones_with_options_scoped(
+        &self,
+        token_budget: u32,
+        options: &CloneQueryOptions<'_>,
+        paths: &[String],
+    ) -> anyhow::Result<CloneReport> {
+        if paths.is_empty() {
+            return self.clones_with_options(token_budget, options);
+        }
+        if paths.len() == 1 {
+            let mut single = *options;
+            single.under = Some(paths[0].as_str());
+            return self.clones_with_options(token_budget, &single);
+        }
+        self.exit(|| {
+            if !options.min_similarity.is_finite()
+                || options.min_similarity <= 0.0
+                || options.min_similarity > 1.0
+            {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: format!(
+                        "clone min_similarity must be a finite number in (0.0, 1.0], got {}",
+                        options.min_similarity
+                    ),
+                }));
+            }
+            if self.store.latest_generation_id()?.is_none() {
+                return Ok(CloneReport {
+                    groups: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }),
+                    signed_symbols: 0,
+                    unsigned_symbols: 0,
+                });
+            }
+            let repo_root = self.latest_repo_root()?;
+            let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
+            self.cancel.check()?;
+            let (mut candidates, unsigned) = if let Some(stacked) = self.stacked {
+                stacked.latest_clone_candidates()?
+            } else {
+                self.store.latest_clone_candidates()?
+            };
+            if matches!(
+                options.granularity,
+                devmap_analyze::CloneGranularity::Blocks | devmap_analyze::CloneGranularity::All
+            ) {
+                self.cancel.check()?;
+                let blocks = if let Some(stacked) = self.stacked {
+                    stacked.latest_clone_block_candidates()?
+                } else {
+                    self.store.latest_clone_block_candidates()?
+                };
+                candidates.extend(blocks);
+            }
+            if !options.include_tests {
+                candidates.retain(|candidate| {
+                    !devmap_extract::languages::is_test_path(&candidate.file_path)
+                });
+            }
+            self.cancel.check()?;
+            let include_near =
+                options.kind.is_none() || options.kind == Some(devmap_analyze::CloneKind::Near);
+            let summary = devmap_analyze::group_clones_with_options(
+                &candidates,
+                unsigned,
+                devmap_analyze::CloneGroupOptions {
+                    min_similarity: options.min_similarity,
+                    include_near,
+                    cross_file_only: options.cross_file_only,
+                    under: None,
+                },
+            );
+            let matching: Vec<_> = summary
+                .groups
+                .into_iter()
+                .filter(|group| {
+                    scoped_paths.is_empty()
+                        || group.members.iter().any(|member| {
+                            scoped_paths.iter().any(|scope| {
+                                devmap_analyze::path_is_under(&member.file_path, scope)
+                            })
+                        })
+                })
+                .filter(|group| options.kind.is_none_or(|wanted| group.kind == wanted))
+                .filter(|group| group.min_nodes >= options.min_nodes)
+                .filter(|group| match options.granularity {
+                    devmap_analyze::CloneGranularity::Symbols => !group.is_block,
+                    devmap_analyze::CloneGranularity::Blocks => group.is_block,
+                    devmap_analyze::CloneGranularity::All => true,
+                })
+                .collect();
+            Ok(CloneReport {
+                groups: budget_take(matching, token_budget, clone_group_tokens),
+                signed_symbols: summary.signed_symbols,
+                unsigned_symbols: summary.unsigned_symbols,
+            })
+        })
+    }
+
     /// Store-backed bloat diagnostics: oversized symbols and god files.
     ///
     /// Reads symbol spans, `body_nodes`, kinds, and export flags directly from
@@ -3661,6 +3764,103 @@ impl<'a> StoreQueryEngine<'a> {
                     records.retain(|rec| devmap_analyze::path_is_under(&rec.file_path, &scope));
                     0
                 }
+            };
+
+            let mut thresholds = devmap_analyze::BloatThresholds::default();
+            if let Some(nodes) = min_nodes {
+                thresholds.min_body_nodes = nodes;
+            }
+            if let Some(bytes) = min_bytes {
+                thresholds.min_symbol_bytes = bytes;
+            }
+            let summary = devmap_analyze::analyze_bloat(&records, scoped_unrecognized, &thresholds);
+
+            let (symbol_budget, file_budget) = if summary.god_files.is_empty() {
+                (token_budget, 1)
+            } else if summary.oversized_symbols.is_empty() {
+                (1, token_budget)
+            } else {
+                let sym = ((u64::from(token_budget) * 60) / 100).max(1) as u32;
+                let file = token_budget.saturating_sub(sym).max(1);
+                (sym, file)
+            };
+
+            Ok(BloatReport {
+                oversized_symbols: budget_take(
+                    summary.oversized_symbols,
+                    symbol_budget,
+                    oversized_symbol_tokens,
+                ),
+                god_files: budget_take(summary.god_files, file_budget, god_file_tokens),
+                total_symbols: summary.total_symbols,
+                measured_symbols: summary.measured_symbols,
+                unmeasured_symbols: summary.unmeasured_symbols,
+                total_files: summary.total_files,
+                unmeasured_files: summary.unmeasured_files,
+            })
+        })
+    }
+
+    /// Variant of [`Self::bloat`] that accepts repeatable `paths` scope prefixes.
+    /// Delegates to [`Self::bloat`] when `paths` has at most one element.
+    pub fn bloat_scoped(
+        &self,
+        token_budget: u32,
+        min_nodes: Option<u32>,
+        min_bytes: Option<usize>,
+        paths: &[String],
+    ) -> anyhow::Result<BloatReport> {
+        if paths.is_empty() {
+            return self.bloat(token_budget, min_nodes, min_bytes, None);
+        }
+        if paths.len() == 1 {
+            return self.bloat(token_budget, min_nodes, min_bytes, Some(paths[0].as_str()));
+        }
+        self.exit(|| {
+            if min_nodes == Some(0) {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "min_nodes must be at least 1".to_string(),
+                }));
+            }
+            if min_bytes == Some(0) {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "min_bytes must be at least 1".to_string(),
+                }));
+            }
+            if self.store.latest_generation_id()?.is_none() {
+                let reason = "no persisted generation is available";
+                return Ok(BloatReport {
+                    oversized_symbols: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    god_files: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    total_symbols: 0,
+                    measured_symbols: 0,
+                    unmeasured_symbols: 0,
+                    total_files: 0,
+                    unmeasured_files: 0,
+                });
+            }
+            let repo_root = self.latest_repo_root()?;
+            let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
+            self.cancel.check()?;
+            let (mut records, unrecognized) = if let Some(stacked) = self.stacked {
+                stacked.latest_symbol_sizes()?
+            } else {
+                self.store.latest_symbol_sizes()?
+            };
+            self.cancel.check()?;
+            let scoped_unrecognized = if scoped_paths.is_empty() {
+                unrecognized
+            } else {
+                records.retain(|rec| {
+                    scoped_paths
+                        .iter()
+                        .any(|scope| devmap_analyze::path_is_under(&rec.file_path, scope))
+                });
+                0
             };
 
             let mut thresholds = devmap_analyze::BloatThresholds::default();
@@ -3883,12 +4083,226 @@ impl<'a> StoreQueryEngine<'a> {
         })
     }
 
+    /// Variant of [`Self::graph_intel`] supporting repeatable `paths` scoping
+    /// and optional `include_churn` suppression.
+    pub fn graph_intel_scoped(
+        &self,
+        token_budget: u32,
+        kind: Option<GraphIntelKind>,
+        paths: &[String],
+        include_churn: bool,
+    ) -> anyhow::Result<GraphIntelReport> {
+        if include_churn && paths.len() <= 1 {
+            return self.graph_intel(token_budget, kind, paths.first().map(String::as_str));
+        }
+        self.exit(|| {
+            let Some((_, repo_root, files)) = self.latest_scope_inputs()? else {
+                let reason = "no persisted generation is available";
+                return Ok(GraphIntelReport {
+                    god_nodes: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    circular_imports: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    hotspots: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.to_string(),
+                    }),
+                    hotspots_computed: false,
+                    hotspots_unavailable_reason: reason.to_string(),
+                    hotspots_churn_truncated: false,
+                });
+            };
+            self.cancel.check()?;
+
+            let known_files: std::collections::BTreeSet<&str> =
+                files.iter().map(|(path, _)| path.as_str()).collect();
+            let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
+            let in_scope = |file_path: &str| -> bool {
+                scoped_paths.is_empty()
+                    || scoped_paths
+                        .iter()
+                        .any(|scope| devmap_analyze::path_is_under(file_path, scope))
+            };
+
+            let mut edges = Vec::new();
+            if let Some((_, index)) = self.generation_edges_with_id()? {
+                for id in 0..index.len() as u32 {
+                    if id & 4095 == 0 {
+                        self.cancel.check()?;
+                    }
+                    if !index.admits(id, 0.4) {
+                        continue;
+                    }
+                    edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
+                }
+            }
+            self.cancel.check()?;
+
+            let (symbol_sizes, _) = if let Some(stacked) = self.stacked {
+                stacked.latest_symbol_sizes()?
+            } else {
+                self.store.latest_symbol_sizes()?
+            };
+            self.cancel.check()?;
+
+            let churn = if !include_churn {
+                devmap_analyze::FileChurn::unavailable("churn skipped by caller (--no-churn)")
+            } else {
+                match kind {
+                    Some(GraphIntelKind::GodNodes) => devmap_analyze::FileChurn::unavailable(
+                        "not requested (filtered to god_nodes)",
+                    ),
+                    Some(GraphIntelKind::CircularImports) => devmap_analyze::FileChurn::unavailable(
+                        "not requested (filtered to circular_imports)",
+                    ),
+                    None | Some(GraphIntelKind::Hotspots) => match repo_root.as_deref() {
+                        Some(root) => crate::inventory::churn(std::path::Path::new(root)),
+                        None => devmap_analyze::FileChurn::unavailable(
+                            "no repository root was recorded for this generation, so no history was read",
+                        ),
+                    },
+                }
+            };
+
+            let intel = devmap_analyze::graph_intel_with_options(
+                &edges,
+                &churn,
+                &known_files,
+                &symbol_sizes,
+                devmap_analyze::GraphIntelCaps::UNCAPPED,
+            );
+
+            let want_gods = matches!(kind, None | Some(GraphIntelKind::GodNodes));
+            let want_cycles = matches!(kind, None | Some(GraphIntelKind::CircularImports));
+            let want_hotspots = matches!(kind, None | Some(GraphIntelKind::Hotspots));
+
+            let god_nodes: Vec<_> = if want_gods {
+                intel
+                    .god_nodes
+                    .into_iter()
+                    .filter(|node| in_scope(&node.path))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let circular_imports: Vec<_> = if want_cycles {
+                intel
+                    .circular_imports
+                    .into_iter()
+                    .filter(|cycle| {
+                        scoped_paths.is_empty() || cycle.nodes.iter().any(|path| in_scope(path))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hotspots: Vec<_> = if want_hotspots {
+                intel
+                    .hotspots
+                    .into_iter()
+                    .filter(|h| in_scope(&h.path))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let (god_budget, cycle_budget, hotspot_budget) = match kind {
+                Some(GraphIntelKind::GodNodes) => (token_budget, 1, 1),
+                Some(GraphIntelKind::CircularImports) => (1, token_budget, 1),
+                Some(GraphIntelKind::Hotspots) => (1, 1, token_budget),
+                None => {
+                    let active = usize::from(!god_nodes.is_empty())
+                        + usize::from(!circular_imports.is_empty())
+                        + usize::from(!hotspots.is_empty());
+                    if active <= 1 {
+                        (token_budget, token_budget, token_budget)
+                    } else {
+                        let share = (token_budget / active as u32).max(1);
+                        let remainder = token_budget.saturating_sub(share * active as u32);
+                        let g = if god_nodes.is_empty() {
+                            1
+                        } else {
+                            share.saturating_add(remainder)
+                        };
+                        let c = if circular_imports.is_empty() { 1 } else { share };
+                        let h = if hotspots.is_empty() { 1 } else { share };
+                        (g, c, h)
+                    }
+                }
+            };
+
+            Ok(GraphIntelReport {
+                god_nodes: budget_take(god_nodes, god_budget, god_node_tokens),
+                circular_imports: budget_take(circular_imports, cycle_budget, import_cycle_tokens),
+                hotspots: budget_take(hotspots, hotspot_budget, hotspot_tokens),
+                hotspots_computed: intel.hotspots_computed,
+                hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
+                hotspots_churn_truncated: intel.hotspots_churn_truncated,
+            })
+        })
+    }
+
+    /// Live unwired-file candidates computed from SQLite extractions and edges,
+    /// optionally scoped to repeatable `paths`.
+    pub fn unwired(&self, paths: &[String]) -> anyhow::Result<UnwiredReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            if self.store.latest_generation_id()?.is_none() {
+                return Ok(UnwiredReport {
+                    incomplete_reason: Some("no persisted generation is available".to_string()),
+                    ..UnwiredReport::default()
+                });
+            }
+            let repo_root = self.latest_repo_root()?;
+            let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
+            let in_scope = |file_path: &str| -> bool {
+                scoped_paths.is_empty()
+                    || scoped_paths
+                        .iter()
+                        .any(|scope| devmap_analyze::path_is_under(file_path, scope))
+            };
+            self.cancel.check()?;
+            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            self.cancel.check()?;
+            let edges = self
+                .store
+                .latest_edges(0.0)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, edge)| {
+                    self.cancel.check_every(index + 1)?;
+                    resolved_edge_from_stored(edge)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            self.cancel.check()?;
+
+            let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
+            let unwired_total = unwired_scan.paths.len();
+            let unwired_paths: Vec<String> = unwired_scan
+                .paths
+                .into_iter()
+                .filter(|path| in_scope(path))
+                .collect();
+            Ok(UnwiredReport {
+                paths: unwired_paths,
+                total: unwired_total,
+                excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
+                excluded_import_blind: unwired_scan.excluded_import_blind,
+                excluded_not_code: unwired_scan.excluded_not_code,
+                excluded_exempt: unwired_scan.excluded_exempt,
+                incomplete_reason: None,
+            })
+        })
+    }
+
     /// Unified, diff-scoped structural diagnostics over a single index
     /// generation.
     ///
     /// Combines dead symbols (with abandoned cycles and exclusion metadata),
-    /// unwired candidates, duplicate bodies (`clones`), and graph intelligence
-    /// (`god_nodes`, `hotspots`, `circular_imports`) in one versioned envelope.
+    /// unwired candidates, duplicate bodies (`clones`), graph intelligence
+    /// (`god_nodes`, `hotspots`, `circular_imports`), and bloat diagnostics
+    /// (`oversized_symbols`, `god_files`) in one versioned envelope.
     /// When `paths` is non-empty, findings are scoped to those repository-
     /// relative files or directory prefixes while preserving all cluster,
     /// exclusion, truncation, and incomplete-walk metadata.
@@ -3898,8 +4312,47 @@ impl<'a> StoreQueryEngine<'a> {
         paths: &[String],
         include_churn: bool,
     ) -> anyhow::Result<DiagnosticsReport> {
+        let options = DiagnosticsOptions {
+            paths,
+            include_churn,
+            ..DiagnosticsOptions::default()
+        };
+        self.diagnostics_with_options(token_budget, &options)
+    }
+
+    /// Extended unified structural diagnostics supporting Wave 2 dead-symbol,
+    /// clone, and bloat filters over a single SQLite generation with torn-read
+    /// detection.
+    pub fn diagnostics_with_options(
+        &self,
+        token_budget: u32,
+        options: &DiagnosticsOptions<'_>,
+    ) -> anyhow::Result<DiagnosticsReport> {
         self.exit(|| {
             self.cancel.check()?;
+            devmap_store::checked_min_confidence(options.min_confidence)?;
+            if !options.min_similarity.is_finite()
+                || options.min_similarity <= 0.0
+                || options.min_similarity > 1.0
+            {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: format!(
+                        "clone min_similarity must be a finite number in (0.0, 1.0], got {}",
+                        options.min_similarity
+                    ),
+                }));
+            }
+            if options.bloat_min_nodes == Some(0) {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "min_nodes must be at least 1".to_string(),
+                }));
+            }
+            if options.bloat_min_bytes == Some(0) {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "min_bytes must be at least 1".to_string(),
+                }));
+            }
+
             let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
                 stacked.delta_source_freshness()
             } else {
@@ -3932,14 +4385,29 @@ impl<'a> StoreQueryEngine<'a> {
                     graph_intel: DiagnosticsGraphIntel {
                         hotspots_computed: false,
                         hotspots_unavailable_reason: reason.clone(),
-                        incomplete_reason: Some(reason),
+                        incomplete_reason: Some(reason.clone()),
                         ..DiagnosticsGraphIntel::default()
+                    },
+                    bloat: BloatReport {
+                        oversized_symbols: unavailable_response(
+                            ResolutionAvailability::Unavailable {
+                                reason: reason.clone(),
+                            },
+                        ),
+                        god_files: unavailable_response(ResolutionAvailability::Unavailable {
+                            reason,
+                        }),
+                        total_symbols: 0,
+                        measured_symbols: 0,
+                        unmeasured_symbols: 0,
+                        total_files: 0,
+                        unmeasured_files: 0,
                     },
                 });
             };
 
             let repo_root = self.latest_repo_root()?;
-            let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
+            let scoped_paths = normalize_diagnostic_scopes(options.paths, repo_root.as_deref())?;
             let in_scope = |file_path: &str| -> bool {
                 scoped_paths.is_empty()
                     || scoped_paths
@@ -3947,60 +4415,71 @@ impl<'a> StoreQueryEngine<'a> {
                         .any(|scope| devmap_analyze::path_is_under(file_path, scope))
             };
 
-            // Split token budget across dead symbols and clones so neither
-            // starves the other.
-            let dead_budget = (token_budget / 2).max(DEAD_SYMBOL_TOKENS);
-            let clone_budget = token_budget.saturating_sub(dead_budget).max(128);
+            // Split token budget across dead symbols, clones, and bloat so no
+            // section starves the others.
+            let dead_budget =
+                ((u64::from(token_budget) * 40) / 100).max(u64::from(DEAD_SYMBOL_TOKENS)) as u32;
+            let clone_budget = ((u64::from(token_budget) * 35) / 100).max(128) as u32;
+            let bloat_budget = token_budget
+                .saturating_sub(dead_budget)
+                .saturating_sub(clone_budget)
+                .max(128);
 
             // 1. Dead symbols + abandoned clusters + excluded population.
-            // When scoped, read a generous page before filtering so legacy
-            // dead symbols outside the diff do not starve changed files.
-            let dead_limit = if scoped_paths.is_empty() {
-                (dead_budget / DEAD_SYMBOL_TOKENS) as usize + 1
+            let dead_filter = if !scoped_paths.is_empty()
+                || !options.languages.is_empty()
+                || !options.kinds.is_empty()
+                || options.min_confidence > 0.0
+            {
+                let name_filter = crate::scope::NameQueryFilter::new(
+                    &scoped_paths,
+                    options.languages,
+                    options.kinds,
+                )
+                .map_err(|err| {
+                    anyhow::Error::new(InvalidParameter {
+                        message: err.to_string(),
+                    })
+                })?;
+                Some(devmap_store::DeadFilter {
+                    paths: scoped_paths.clone(),
+                    languages: name_filter
+                        .as_ref()
+                        .map(|f| f.languages().to_vec())
+                        .unwrap_or_default(),
+                    kinds: name_filter
+                        .as_ref()
+                        .map(|f| f.kinds().to_vec())
+                        .unwrap_or_default(),
+                    min_confidence: options.min_confidence,
+                })
             } else {
-                ((dead_budget / DEAD_SYMBOL_TOKENS) as usize)
-                    .saturating_mul(16)
-                    .clamp(512, 8192)
+                None
             };
+            let dead_limit = (dead_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
             self.cancel.check()?;
             let dead_page = if let Some(stacked) = self.stacked {
-                stacked.dead_page(dead_limit, &self.cancel)?
+                stacked.dead_page_filtered(dead_limit, dead_filter.as_ref(), &self.cancel)?
             } else {
-                self.store.dead_page(dead_limit)?
+                self.store
+                    .dead_page_filtered(dead_limit, dead_filter.as_ref())?
             };
             let mut dead = match dead_page {
                 None => unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "no persisted generation is available".to_string(),
                 }),
                 Some(page) => {
-                    let page_truncated_before_scope =
-                        !scoped_paths.is_empty() && page.total_non_exempt > page.rows.len();
-                    let mut rows: Vec<_> = page
-                        .rows
-                        .into_iter()
-                        .filter(|row| in_scope(&row.file_path))
-                        .collect();
+                    let mut rows = page.rows;
                     self.locate_dead_evidence(&mut rows)?;
                     let mut response = budget_take(rows, dead_budget, |_| DEAD_SYMBOL_TOKENS);
                     response.source_freshness = freshness.clone();
                     response.excluded = Some(page.excluded);
-                    if scoped_paths.is_empty() {
-                        response.total = u32::try_from(page.total_non_exempt)
-                            .unwrap_or(u32::MAX)
-                            .max(response.shown);
-                        response.hidden = response.total.saturating_sub(response.shown);
-                        response.truncated = response.hidden > 0;
-                    }
+                    response.total = u32::try_from(page.total_non_exempt)
+                        .unwrap_or(u32::MAX)
+                        .max(response.shown);
+                    response.hidden = response.total.saturating_sub(response.shown);
+                    response.truncated = response.hidden > 0;
                     response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
-                    if page_truncated_before_scope {
-                        response.walk_incomplete = devmap_analyze::combine_reasons(
-                            response.walk_incomplete.take(),
-                            Some(format!(
-                                "dead symbol scan capped at {} of {} generation rows before path scoping",
-                                dead_limit, page.total_non_exempt
-                            )),
-                        );
-                    }
                     self.note_failed_parses(&mut response)?;
                     if let Some(scan) = page.dead_clusters {
                         if scan.refused_oversized_graph {
@@ -4029,16 +4508,44 @@ impl<'a> StoreQueryEngine<'a> {
                 }
             };
 
-            // 2. Clones (scoped to groups touching any scoped path, keeping
-            // every member of matching groups so the duplicate location is visible).
+            // 2. Clones (with Wave 2 options and path scoping, keeping every
+            // member of matching groups so duplicate locations stay visible).
             self.cancel.check()?;
-            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
+            let (mut candidates, unsigned) = if let Some(stacked) = self.stacked {
                 stacked.latest_clone_candidates()?
             } else {
                 self.store.latest_clone_candidates()?
             };
+            if matches!(
+                options.granularity,
+                devmap_analyze::CloneGranularity::Blocks | devmap_analyze::CloneGranularity::All
+            ) {
+                self.cancel.check()?;
+                let blocks = if let Some(stacked) = self.stacked {
+                    stacked.latest_clone_block_candidates()?
+                } else {
+                    self.store.latest_clone_block_candidates()?
+                };
+                candidates.extend(blocks);
+            }
+            if !options.include_tests {
+                candidates.retain(|candidate| {
+                    !devmap_extract::languages::is_test_path(&candidate.file_path)
+                });
+            }
             self.cancel.check()?;
-            let summary = devmap_analyze::group_clones(&candidates, unsigned);
+            let include_near = options.clone_kind.is_none()
+                || options.clone_kind == Some(devmap_analyze::CloneKind::Near);
+            let summary = devmap_analyze::group_clones_with_options(
+                &candidates,
+                unsigned,
+                devmap_analyze::CloneGroupOptions {
+                    min_similarity: options.min_similarity,
+                    include_near,
+                    cross_file_only: options.cross_file_only,
+                    under: None,
+                },
+            );
             let matching_clones: Vec<_> = summary
                 .groups
                 .into_iter()
@@ -4046,16 +4553,86 @@ impl<'a> StoreQueryEngine<'a> {
                     scoped_paths.is_empty()
                         || group.members.iter().any(|member| in_scope(&member.file_path))
                 })
+                .filter(|group| {
+                    options
+                        .clone_kind
+                        .is_none_or(|wanted| group.kind == wanted)
+                })
+                .filter(|group| group.min_nodes >= options.min_nodes)
+                .filter(|group| match options.granularity {
+                    devmap_analyze::CloneGranularity::Symbols => !group.is_block,
+                    devmap_analyze::CloneGranularity::Blocks => group.is_block,
+                    devmap_analyze::CloneGranularity::All => true,
+                })
                 .collect();
             let mut clone_groups = budget_take(matching_clones, clone_budget, clone_group_tokens);
             clone_groups.source_freshness = freshness.clone();
-            let clones = CloneReport {
+            let mut clones = CloneReport {
                 groups: clone_groups,
                 signed_symbols: summary.signed_symbols,
                 unsigned_symbols: summary.unsigned_symbols,
             };
 
-            // 3. Extractions + edges for unwired_candidates and graph_intel.
+            // 3. Symbol sizes for bloat and graph_intel.
+            self.cancel.check()?;
+            let (symbol_sizes, unrecognized_sizes) = if let Some(stacked) = self.stacked {
+                stacked.latest_symbol_sizes()?
+            } else {
+                self.store.latest_symbol_sizes()?
+            };
+            self.cancel.check()?;
+            let (bloat_records, scoped_unrecognized): (Vec<_>, usize) = if scoped_paths.is_empty() {
+                (symbol_sizes.clone(), unrecognized_sizes)
+            } else {
+                (
+                    symbol_sizes
+                        .iter()
+                        .filter(|rec| in_scope(&rec.file_path))
+                        .cloned()
+                        .collect(),
+                    0,
+                )
+            };
+            let mut bloat_thresholds = devmap_analyze::BloatThresholds::default();
+            if let Some(nodes) = options.bloat_min_nodes {
+                bloat_thresholds.min_body_nodes = nodes;
+            }
+            if let Some(bytes) = options.bloat_min_bytes {
+                bloat_thresholds.min_symbol_bytes = bytes;
+            }
+            let bloat_summary = devmap_analyze::analyze_bloat(
+                &bloat_records,
+                scoped_unrecognized,
+                &bloat_thresholds,
+            );
+            let (sym_budget, file_budget) = if bloat_summary.god_files.is_empty() {
+                (bloat_budget, 1)
+            } else if bloat_summary.oversized_symbols.is_empty() {
+                (1, bloat_budget)
+            } else {
+                let sym = ((u64::from(bloat_budget) * 60) / 100).max(1) as u32;
+                let file = bloat_budget.saturating_sub(sym).max(1);
+                (sym, file)
+            };
+            let mut oversized_symbols = budget_take(
+                bloat_summary.oversized_symbols,
+                sym_budget,
+                oversized_symbol_tokens,
+            );
+            oversized_symbols.source_freshness = freshness.clone();
+            let mut god_files = budget_take(bloat_summary.god_files, file_budget, god_file_tokens);
+            god_files.source_freshness = freshness.clone();
+            let mut bloat = BloatReport {
+                oversized_symbols,
+                god_files,
+                total_symbols: bloat_summary.total_symbols,
+                measured_symbols: bloat_summary.measured_symbols,
+                unmeasured_symbols: bloat_summary.unmeasured_symbols,
+                total_files: bloat_summary.total_files,
+                unmeasured_files: bloat_summary.unmeasured_files,
+            };
+
+            // 4. Extractions + edges for unwired_candidates and graph_intel.
             self.cancel.check()?;
             let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
             self.cancel.check()?;
@@ -4092,7 +4669,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .iter()
                 .map(|ext| ext.file_path.as_str())
                 .collect();
-            let churn = if !include_churn {
+            let churn = if !options.include_churn {
                 devmap_analyze::FileChurn::unavailable("churn skipped by caller (--no-churn)")
             } else {
                 match repo_root.as_deref() {
@@ -4102,7 +4679,13 @@ impl<'a> StoreQueryEngine<'a> {
                     ),
                 }
             };
-            let intel = devmap_analyze::graph_intel(&edges, &churn, &known_files);
+            let intel = devmap_analyze::graph_intel_with_options(
+                &edges,
+                &churn,
+                &known_files,
+                &symbol_sizes,
+                devmap_analyze::GraphIntelCaps::CODE_GRAPH,
+            );
             let god_nodes_truncated = intel.god_nodes_truncated();
             let circular_imports_truncated = intel.circular_imports_truncated();
             let hotspots_truncated = intel.hotspots_truncated();
@@ -4147,7 +4730,19 @@ impl<'a> StoreQueryEngine<'a> {
                 dead.walk_incomplete =
                     devmap_analyze::combine_reasons(dead.walk_incomplete.take(), Some(torn.clone()));
                 unwired.incomplete_reason = Some(torn.clone());
-                graph_intel.incomplete_reason = Some(torn);
+                clones.groups.walk_incomplete = devmap_analyze::combine_reasons(
+                    clones.groups.walk_incomplete.take(),
+                    Some(torn.clone()),
+                );
+                graph_intel.incomplete_reason = Some(torn.clone());
+                bloat.oversized_symbols.walk_incomplete = devmap_analyze::combine_reasons(
+                    bloat.oversized_symbols.walk_incomplete.take(),
+                    Some(torn.clone()),
+                );
+                bloat.god_files.walk_incomplete = devmap_analyze::combine_reasons(
+                    bloat.god_files.walk_incomplete.take(),
+                    Some(torn),
+                );
             }
 
             Ok(DiagnosticsReport {
@@ -4160,6 +4755,7 @@ impl<'a> StoreQueryEngine<'a> {
                 unwired,
                 clones,
                 graph_intel,
+                bloat,
             })
         })
     }
@@ -5863,6 +6459,44 @@ impl Default for CloneQueryOptions<'_> {
             cross_file_only: false,
             min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
             granularity: devmap_analyze::CloneGranularity::Symbols,
+        }
+    }
+}
+
+/// Options for [`StoreQueryEngine::diagnostics_with_options`].
+#[derive(Debug, Clone)]
+pub struct DiagnosticsOptions<'a> {
+    pub paths: &'a [String],
+    pub include_churn: bool,
+    pub languages: &'a [String],
+    pub kinds: &'a [String],
+    pub min_confidence: f32,
+    pub clone_kind: Option<devmap_analyze::CloneKind>,
+    pub min_nodes: u32,
+    pub include_tests: bool,
+    pub cross_file_only: bool,
+    pub min_similarity: f32,
+    pub granularity: devmap_analyze::CloneGranularity,
+    pub bloat_min_nodes: Option<u32>,
+    pub bloat_min_bytes: Option<usize>,
+}
+
+impl Default for DiagnosticsOptions<'_> {
+    fn default() -> Self {
+        Self {
+            paths: &[],
+            include_churn: true,
+            languages: &[],
+            kinds: &[],
+            min_confidence: 0.0,
+            clone_kind: None,
+            min_nodes: 0,
+            include_tests: false,
+            cross_file_only: false,
+            min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+            granularity: devmap_analyze::CloneGranularity::Symbols,
+            bloat_min_nodes: None,
+            bloat_min_bytes: None,
         }
     }
 }
