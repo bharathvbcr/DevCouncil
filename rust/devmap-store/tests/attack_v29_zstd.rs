@@ -124,6 +124,11 @@ fn reduce_to_v28(db: &Path) {
     }
     conn.execute_batch(
         "ALTER TABLE payload_nodes DROP COLUMN body_sketch;
+         DROP INDEX IF EXISTS idx_file_payloads_unconverted;
+         DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
+         DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
+         DROP TABLE IF EXISTS generation_edge_snapshots;
+         DROP TABLE IF EXISTS generation_status_summary;
          ALTER TABLE generations DROP COLUMN policy_rule_set;
          ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;
          UPDATE reader_compat SET min_reader_schema = 28;
