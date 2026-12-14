@@ -85,6 +85,79 @@ type InstallationRef struct {
 	ID int64 `json:"id"`
 }
 
+// IssueCommentEvent is the subset of GitHub's `issue_comment` webhook payload
+// consumed for interactive `/review` slash commands on pull requests.
+type IssueCommentEvent struct {
+	Action       string          `json:"action"`
+	Issue        IssueBody       `json:"issue"`
+	Comment      CommentBody     `json:"comment"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// IssueBody identifies the issue or pull request receiving a comment.
+type IssueBody struct {
+	Number      int         `json:"number"`
+	State       string      `json:"state"`
+	PullRequest *IssuePRRef `json:"pull_request,omitempty"`
+}
+
+// IssuePRRef is non-nil on `issue_comment` events targeting a pull request.
+type IssuePRRef struct {
+	URL string `json:"url,omitempty"`
+}
+
+// CommentBody carries the comment text and commenter association.
+type CommentBody struct {
+	ID                int64       `json:"id"`
+	Body              string      `json:"body"`
+	AuthorAssociation string      `json:"author_association"`
+	User              CommentUser `json:"user"`
+}
+
+// CommentUser identifies the GitHub account that authored a comment.
+type CommentUser struct {
+	ID    int64  `json:"id"`
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+
+// ParseSlashCommand extracts a leading slash command (e.g. `/review`) from the
+// first non-empty line of a PR comment body.
+func ParseSlashCommand(body string) (cmd string, args string, ok bool) {
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "/") {
+			return "", "", false
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) == 0 {
+			return "", "", false
+		}
+		cmd = strings.ToLower(fields[0])
+		if len(fields) > 1 {
+			args = strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0]))
+		}
+		return cmd, args, true
+	}
+	return "", "", false
+}
+
+// IsAuthorizedReviewerAssociation reports whether a GitHub `author_association`
+// is authorized to trigger interactive `/review` runs on a repository.
+// Fail-closed: only OWNER, MEMBER, and COLLABORATOR are permitted.
+func IsAuthorizedReviewerAssociation(assoc string) bool {
+	switch strings.ToUpper(strings.TrimSpace(assoc)) {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsPublic reports whether the repository is unambiguously public.
 // Fail-closed: any repository marked `private: true` or with non-public
 // visibility (e.g. `private` or `internal`) returns false.

@@ -72,6 +72,12 @@ type GitHubClient interface {
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
 }
 
+// PullRequestFetcher is an optional extension implemented by HTTPGitHubClient
+// to resolve base/head commit SHAs for `issue_comment` `/review` commands.
+type PullRequestFetcher interface {
+	GetPullRequest(ctx context.Context, token, owner, repo string, number int) (*PullRequestBody, error)
+}
+
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
 // (`PRIVATE KEY`) PEM-encoded RSA private key.
 func ParseRSAPrivateKeyPEM(pemBytes []byte) (*rsa.PrivateKey, error) {
@@ -231,6 +237,45 @@ func (c *HTTPGitHubClient) UpdateCheckRun(ctx context.Context, token, owner, rep
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/check-runs/%d", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), checkRunID)
 	return c.doCheckRunRequest(ctx, http.MethodPatch, endpoint, token, owner, repo, check)
+}
+
+// GetPullRequest fetches pull request metadata (including base and head SHAs)
+// for `owner/repo#number` using a scoped installation access token.
+func (c *HTTPGitHubClient) GetPullRequest(ctx context.Context, token, owner, repo string, number int) (*PullRequestBody, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" || number <= 0 {
+		return nil, errors.New("owner, repo, and positive pull number are required")
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("get pull request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read pull request response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github get pull request failed (HTTP %d)", resp.StatusCode)
+	}
+	var pr PullRequestBody
+	if err := json.Unmarshal(body, &pr); err != nil {
+		return nil, fmt.Errorf("decode pull request response: %w", err)
+	}
+	return &pr, nil
 }
 
 func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoint, token, owner, repo string, check CheckRunRequest) (*CheckRunResponse, error) {

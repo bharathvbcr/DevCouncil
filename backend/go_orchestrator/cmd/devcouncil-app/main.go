@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -39,6 +40,15 @@ type appConfig struct {
 	workers            int
 	queueCapacity      int
 	rateLimitPerMinute int
+	manviBin           string
+	batchFlushInterval time.Duration
+	batchMaxRecords    int
+	batchPollInterval  time.Duration
+	batchStateDir      string
+	batchS3Bucket      string
+	batchRoleARN       string
+	batchRegion        string
+	batchModel         string
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -98,12 +108,53 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	var (
+		manviClient *prgateapp.ManviServeClient
+		batchAgg    *prgateapp.BatchAggregator
+	)
+	if strings.TrimSpace(cfg.manviBin) != "" {
+		manviClient = &prgateapp.ManviServeClient{
+			ManviBin: strings.TrimSpace(cfg.manviBin),
+			Timeout:  cfg.gateTimeout,
+		}
+	}
+	if strings.TrimSpace(cfg.batchStateDir) != "" {
+		var reviewer prgateapp.BatchReviewer
+		if manviClient != nil {
+			reviewer = manviClient
+		}
+		agg, err := prgateapp.NewBatchAggregator(prgateapp.BatchAggregatorConfig{
+			StateDir:      strings.TrimSpace(cfg.batchStateDir),
+			FlushInterval: cfg.batchFlushInterval,
+			MaxRecords:    cfg.batchMaxRecords,
+			PollInterval:  cfg.batchPollInterval,
+			Region:        strings.TrimSpace(cfg.batchRegion),
+			Bucket:        strings.TrimSpace(cfg.batchS3Bucket),
+			RoleARN:       strings.TrimSpace(cfg.batchRoleARN),
+			DefaultModel:  strings.TrimSpace(cfg.batchModel),
+			GitHub:        ghClient,
+			Reviewer:      reviewer,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init batch aggregator: %w", err)
+		}
+		batchAgg = agg
+	}
+
+	var flexReviewer prgateapp.FlexReviewer
+	if manviClient != nil {
+		flexReviewer = manviClient
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
 		Runner:             runner,
 		Scrubber:           scrubber,
+		BatchAggregator:    batchAgg,
+		FlexReviewer:       flexReviewer,
+		DefaultModel:       strings.TrimSpace(cfg.batchModel),
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
 		JobTimeout:         cfg.gateTimeout,
@@ -128,6 +179,15 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.StringVar(&cfg.manviBin, "manvi-bin", os.Getenv("MANVI_BIN"), "Optional path to pinned manvi binary for Bedrock Batch and Flex PR reviews")
+	fs.DurationVar(&cfg.batchFlushInterval, "batch-flush-interval", envDurationOr("DEVCOUNCIL_BATCH_FLUSH_INTERVAL", prgateapp.DefaultBatchFlushInterval), "Coalescing window before flushing queued PR prompts to Bedrock Batch")
+	fs.IntVar(&cfg.batchMaxRecords, "batch-max-records", envIntOr("DEVCOUNCIL_BATCH_MAX_RECORDS", prgateapp.DefaultBatchMaxRecords), "Maximum persona records per coalesced Bedrock Batch job")
+	fs.DurationVar(&cfg.batchPollInterval, "batch-poll-interval", envDurationOr("DEVCOUNCIL_BATCH_POLL_INTERVAL", prgateapp.DefaultBatchPollInterval), "Polling interval for active Bedrock Batch jobs")
+	fs.StringVar(&cfg.batchStateDir, "batch-state-dir", os.Getenv("DEVCOUNCIL_BATCH_STATE_DIR"), "Durable state directory for unflushed batch queue entries and active job manifests")
+	fs.StringVar(&cfg.batchS3Bucket, "batch-s3-bucket", os.Getenv("DEVCOUNCIL_BATCH_S3_BUCKET"), "S3 bucket for staging Bedrock Batch JSONL input/output files")
+	fs.StringVar(&cfg.batchRoleARN, "batch-role-arn", os.Getenv("DEVCOUNCIL_BATCH_ROLE_ARN"), "AWS IAM role ARN for Bedrock CreateModelInvocationJob")
+	fs.StringVar(&cfg.batchRegion, "batch-region", envOr("DEVCOUNCIL_BATCH_REGION", os.Getenv("AWS_REGION")), "AWS region for Bedrock Batch jobs")
+	fs.StringVar(&cfg.batchModel, "batch-model", envOr("DEVCOUNCIL_BATCH_MODEL", prgateapp.DefaultBatchModel), "Default AWS Bedrock model ID for agentic PR reviews")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -155,6 +215,8 @@ func run(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	srv.StartBatchAggregator(ctx)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -185,6 +247,24 @@ func run(args []string) int {
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envDurationOr(key string, fallback time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
+
+func envIntOr(key string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
 	}
 	return fallback
 }

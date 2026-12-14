@@ -28,24 +28,30 @@ const (
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
-	WebhookSecret      string
-	GitHub             GitHubClient
-	Entitlements       EntitlementChecker
-	Runner             Runner
-	Scrubber           *redact.Scrubber
-	Deliveries         *DeliveryCache
-	RateLimiter        *KeyedRateLimiter
-	WorkerCount        int
-	QueueCapacity      int
-	JobTimeout         time.Duration
-	RateLimitPerMinute int
+	WebhookSecret        string
+	GitHub               GitHubClient
+	Entitlements         EntitlementChecker
+	Runner               Runner
+	Scrubber             *redact.Scrubber
+	Deliveries           *DeliveryCache
+	RateLimiter          *KeyedRateLimiter
+	BatchAggregator      *BatchAggregator
+	FlexReviewer         FlexReviewer
+	DefaultModel         string
+	DefaultBudgetNanoUSD int64
+	WorkerCount          int
+	QueueCapacity        int
+	JobTimeout           time.Duration
+	RateLimitPerMinute   int
 }
 
 type prGateJob struct {
-	deliveryID string
-	event      PullRequestEvent
-	owner      string
-	repoName   string
+	deliveryID    string
+	isSlashReview bool
+	event         PullRequestEvent
+	commentEvent  IssueCommentEvent
+	owner         string
+	repoName      string
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -110,6 +116,15 @@ func NewServer(cfg ServerConfig) *Server {
 	return s
 }
 
+// StartBatchAggregator starts background flush and poll loops for the
+// configured BatchAggregator (and resumes any persisted in-flight jobs).
+// No-op when BatchAggregator is nil.
+func (s *Server) StartBatchAggregator(ctx context.Context) {
+	if s.cfg.BatchAggregator != nil {
+		s.cfg.BatchAggregator.Start(ctx)
+	}
+}
+
 // WaitIdle blocks until all currently queued and running PR Gate jobs finish,
 // or until ctx expires. Useful for deterministic tests and graceful draining.
 func (s *Server) WaitIdle(ctx context.Context) error {
@@ -135,6 +150,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		close(s.jobs)
 	}
 	s.mu.Unlock()
+
+	if s.cfg.BatchAggregator != nil {
+		s.cfg.BatchAggregator.Stop()
+	}
 
 	done := make(chan struct{})
 	go func() {
@@ -207,6 +226,10 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	eventType := strings.TrimSpace(r.Header.Get("X-GitHub-Event"))
 	if eventType == "ping" {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "pong"})
+		return
+	}
+	if eventType == "issue_comment" {
+		s.handleIssueCommentWebhook(w, deliveryID, body)
 		return
 	}
 	if eventType != "pull_request" {
@@ -289,6 +312,90 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleIssueCommentWebhook(w http.ResponseWriter, deliveryID string, body []byte) {
+	var ev IssueCommentEvent
+	if err := json.Unmarshal(body, &ev); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+		return
+	}
+	if ev.Action != "created" {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+		return
+	}
+	if ev.Issue.PullRequest == nil {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_non_pr_issue"})
+		return
+	}
+	cmd, _, ok := ParseSlashCommand(ev.Comment.Body)
+	if !ok || cmd != "/review" {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_comment"})
+		return
+	}
+	if !IsAuthorizedReviewerAssociation(ev.Comment.AuthorAssociation) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_unauthorized"})
+		return
+	}
+
+	owner, repoName, ok := splitOwnerRepo(ev.Repository.FullName)
+	if !ok {
+		owner = strings.TrimSpace(ev.Repository.Owner.Login)
+		repoName = strings.TrimSpace(ev.Repository.Name)
+	}
+	if owner == "" || repoName == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_repository"})
+		return
+	}
+	if ev.Installation.ID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_installation_id"})
+		return
+	}
+	if ev.Issue.Number <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_pull_number"})
+		return
+	}
+	if s.cfg.GitHub == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github_client_unconfigured"})
+		return
+	}
+
+	if s.deliveries.SeenOrRecord(deliveryID) {
+		w.Header().Set("X-DevCouncil-Duplicate", "true")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":      "duplicate_ignored",
+			"duplicate":   true,
+			"delivery_id": deliveryID,
+		})
+		return
+	}
+
+	rateKey := fmt.Sprintf("%d:%s/%s", ev.Installation.ID, owner, repoName)
+	if !s.limiter.Allow(rateKey) {
+		s.deliveries.Remove(deliveryID)
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
+
+	if !s.enqueue(prGateJob{
+		deliveryID:    deliveryID,
+		isSlashReview: true,
+		commentEvent:  ev,
+		owner:         owner,
+		repoName:      repoName,
+	}) {
+		s.deliveries.Remove(deliveryID)
+		w.Header().Set("Retry-After", "30")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker_queue_full"})
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":      "accepted",
+		"mode":        "flex",
+		"delivery_id": deliveryID,
+	})
+}
+
 func (s *Server) enqueue(job prGateJob) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -316,6 +423,11 @@ func (s *Server) workerLoop() {
 func (s *Server) processJob(job prGateJob) {
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
+
+	if job.isSlashReview {
+		s.processSlashReviewJob(ctx, job)
+		return
+	}
 
 	ev := job.event
 	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
@@ -394,7 +506,176 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
+	// When the Bedrock Batch aggregator is configured and deterministic static
+	// checks succeeded, buffer the agentic review prompts into the durable
+	// model/tenant-grouped batch queue and keep the Check Run in_progress until
+	// the coalesced batch job completes (or /review overrides it on flex tier).
+	if s.cfg.BatchAggregator != nil && checkReq.Conclusion == "success" {
+		prNum := ev.PullRequest.Number
+		if prNum == 0 {
+			prNum = ev.Number
+		}
+		budgetNano := s.cfg.DefaultBudgetNanoUSD
+		if budgetNano <= 0 {
+			budgetNano = DefaultBatchBudgetNanoUSD
+		}
+		model := strings.TrimSpace(s.cfg.DefaultModel)
+		if model == "" {
+			model = DefaultBatchModel
+		}
+		_, enqErr := s.cfg.BatchAggregator.Enqueue(ctx, BatchQueueEntry{
+			Owner:           job.owner,
+			Repo:            job.repoName,
+			PullNumber:      prNum,
+			BaseSHA:         ev.PullRequest.Base.SHA,
+			HeadSHA:         ev.PullRequest.Head.SHA,
+			InstallationID:  ev.Installation.ID,
+			CheckRunID:      checkRunID,
+			Model:           model,
+			MaxSpendNanoUSD: budgetNano,
+			Private:         !ev.Repository.IsPublic(),
+		})
+		if enqErr != nil {
+			publishFinal(buildDegradedCheckRun(ev.PullRequest.Head.SHA, "Failed to enqueue PR into Bedrock Batch aggregator; failing closed"))
+			return
+		}
+		return
+	}
+
 	publishFinal(checkReq)
+}
+
+func (s *Server) processSlashReviewJob(ctx context.Context, job prGateJob) {
+	ev := job.commentEvent
+	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, ev.Installation.ID, job.repoName)
+	if err != nil {
+		s.deliveries.Remove(job.deliveryID)
+		return
+	}
+
+	fetcher, ok := s.cfg.GitHub.(PullRequestFetcher)
+	if !ok {
+		s.deliveries.Remove(job.deliveryID)
+		return
+	}
+	pr, err := fetcher.GetPullRequest(ctx, installToken, job.owner, job.repoName, ev.Issue.Number)
+	if err != nil || pr == nil || !gitrev.IsSHA40(pr.Base.SHA) || !gitrev.IsSHA40(pr.Head.SHA) {
+		s.deliveries.Remove(job.deliveryID)
+		return
+	}
+
+	var checkRunID int64
+	if initialResp, initErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, CheckRunRequest{
+		Name:    CheckRunName,
+		HeadSHA: pr.Head.SHA,
+		Status:  "in_progress",
+		Output: CheckRunOutput{
+			Title:   "DevCouncil PR Gate: running interactive /review (flex)",
+			Summary: "Interactive `/review` command received; bypassing batch queue and executing synchronous Bedrock flex review.",
+		},
+	}); initErr == nil && initialResp != nil {
+		checkRunID = initialResp.ID
+	}
+
+	publishFinal := func(req CheckRunRequest) {
+		var postErr error
+		if checkRunID > 0 {
+			_, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
+		} else {
+			_, postErr = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req)
+		}
+		if postErr != nil {
+			s.deliveries.Remove(job.deliveryID)
+		}
+	}
+
+	// Private repositories still enforce server-side relay entitlement on /review.
+	if !ev.Repository.IsPublic() {
+		synth := PullRequestEvent{
+			Number:       ev.Issue.Number,
+			PullRequest:  *pr,
+			Repository:   ev.Repository,
+			Installation: ev.Installation,
+		}
+		if deniedCheck := s.checkPrivateEntitlement(ctx, synth, job.owner, job.repoName); deniedCheck != nil {
+			publishFinal(*deniedCheck)
+			return
+		}
+	}
+
+	// Dequeue or supersede any pending/in-flight batch entry for this PR/head SHA
+	// so the coalesced batch job never overwrites this interactive flex review.
+	if s.cfg.BatchAggregator != nil {
+		_ = s.cfg.BatchAggregator.Supersede(job.owner, job.repoName, ev.Issue.Number, pr.Head.SHA)
+	}
+
+	// Run deterministic static checks first when a Runner is configured.
+	if s.cfg.Runner != nil {
+		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+		if cloneURL == "" {
+			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+		}
+		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
+			Owner:        job.owner,
+			Repo:         job.repoName,
+			CloneURL:     cloneURL,
+			InstallToken: installToken,
+			BaseSHA:      pr.Base.SHA,
+			HeadSHA:      pr.Head.SHA,
+			PullNumber:   ev.Issue.Number,
+			Private:      !ev.Repository.IsPublic(),
+		})
+		if runErr != nil {
+			publishFinal(buildDegradedCheckRun(pr.Head.SHA, "PR Gate static verification failed during /review; failing closed"))
+			return
+		}
+		staticCheck := s.buildReportCheckRun(ctx, pr.Head.SHA, report)
+		if staticCheck.Conclusion != "success" {
+			publishFinal(staticCheck)
+			return
+		}
+	}
+
+	if s.cfg.FlexReviewer == nil {
+		publishFinal(buildDegradedCheckRun(pr.Head.SHA, "Interactive /review flex reviewer is not configured; failing closed"))
+		return
+	}
+
+	budgetNano := s.cfg.DefaultBudgetNanoUSD
+	if budgetNano <= 0 {
+		budgetNano = DefaultBatchBudgetNanoUSD
+	}
+	model := strings.TrimSpace(s.cfg.DefaultModel)
+	if model == "" {
+		model = DefaultBatchModel
+	}
+
+	reviewRes, reviewErr := s.cfg.FlexReviewer.ReviewPRFlex(ctx, FlexReviewRequest{
+		Owner:           job.owner,
+		Repo:            job.repoName,
+		PullNumber:      ev.Issue.Number,
+		BaseSHA:         pr.Base.SHA,
+		HeadSHA:         pr.Head.SHA,
+		Model:           model,
+		MaxSpendNanoUSD: budgetNano,
+	})
+	if reviewErr != nil {
+		publishFinal(buildAgenticCheckRun(pr.Head.SHA, PRBatchOutcome{
+			Repository: job.owner + "/" + job.repoName,
+			PullNumber: ev.Issue.Number,
+			HeadSHA:    pr.Head.SHA,
+			OK:         false,
+			Error:      reviewErr.Error(),
+		}, "flex"))
+		return
+	}
+	publishFinal(buildAgenticCheckRun(pr.Head.SHA, PRBatchOutcome{
+		Repository: job.owner + "/" + job.repoName,
+		PullNumber: ev.Issue.Number,
+		HeadSHA:    pr.Head.SHA,
+		OK:         reviewRes.OK,
+		Result:     &reviewRes,
+	}, "flex"))
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {

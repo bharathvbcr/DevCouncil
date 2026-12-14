@@ -63,3 +63,38 @@ func TestBuildServerLoadsKeyAndServesHealthz(t *testing.T) {
 		t.Fatalf("unexpected healthz payload: %+v", payload)
 	}
 }
+
+func TestBuildServerConfiguresBatchAggregatorFromFlags(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "app.pem")
+	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	stateDir := filepath.Join(dir, "batch-state")
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_batch_test")
+
+	srv, err := buildServerFromEnv(appConfig{
+		appID:           "999",
+		privateKeyFile:  keyPath,
+		batchStateDir:   stateDir,
+		batchS3Bucket:   "devcouncil-batch",
+		batchRoleARN:    "arn:aws:iam::123456789012:role/BedrockBatchRole",
+		batchMaxRecords: 50,
+	})
+	if err != nil {
+		t.Fatalf("buildServerFromEnv with batch config: %v", err)
+	}
+	defer srv.Shutdown(t.Context())
+
+	if _, err := os.Stat(stateDir); err != nil {
+		t.Fatalf("expected batch state dir to be initialized at %s: %v", stateDir, err)
+	}
+}
