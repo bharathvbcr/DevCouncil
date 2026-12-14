@@ -214,8 +214,8 @@ var severities = map[RuleID]Severity{
 	// negotiable. The three git-safety rules protect the verification gates
 	// themselves: an unsigned commit or a force push can erase the evidence
 	// the whole system reasons about, and no scope decision authorises that.
-	// (--no-verify, which skips the repository's own hooks, is allowed by owner
-	// decision; see gitSafetyVariant.)
+	// --no-verify (and -n on commit), which skips the repository's own hooks,
+	// is refused with them as a hard bypass_flag (#238; see gitSafetyVariant).
 	RuleCommandEmpty:                Hard,
 	RuleCommandBypassFlag:           Hard,
 	RuleCommandForcePush:            Hard,
