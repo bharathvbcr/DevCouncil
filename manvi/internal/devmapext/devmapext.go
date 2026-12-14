@@ -441,18 +441,24 @@ var (
 
 // probeKeyFor names the file a probe of binary run from dir executes. It
 // resolves binary the way exec.Cmd does (a bare name through PATH, a path
-// as given) rather than with a lookup of its own, and a relative result is
+// as given), and a relative result is
 // taken from dir, since the probe and the query run with Dir set to the
 // repository root: keying on the process's working directory instead would
 // cache one file's answer under another file's identity, and a change to the
 // binary that runs would then never invalidate it.
 func probeKeyFor(binary, dir, subcmd string) (probeCacheKey, bool) {
-	// #nosec G204 -- never started: only its resolved Path is read.
-	resolver := exec.Command(binary)
-	if resolver.Err != nil {
-		return probeCacheKey{}, false
+	resolved := binary
+	if !strings.ContainsRune(binary, filepath.Separator) && !strings.ContainsRune(binary, '/') {
+		// A bare name goes through PATH exactly as exec.Cmd resolves it
+		// (including its refusal of a relative PATH entry). A path with a
+		// separator is used as given, as exec.Cmd does, and is not checked
+		// against this process's working directory.
+		found, err := exec.LookPath(binary)
+		if err != nil {
+			return probeCacheKey{}, false
+		}
+		resolved = found
 	}
-	resolved := resolver.Path
 	if !filepath.IsAbs(resolved) {
 		resolved = filepath.Join(dir, resolved)
 	}
