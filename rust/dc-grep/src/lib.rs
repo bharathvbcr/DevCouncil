@@ -3613,6 +3613,7 @@ mod tests {
             .unwrap();
         }
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut exclude = vec![
             ".env".to_string(),
             "cfg/.env".to_string(),
