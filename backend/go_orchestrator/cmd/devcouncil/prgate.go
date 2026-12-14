@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -50,7 +51,8 @@ func runPRGate(args []string) int {
                      [--access-provenance=true|false]
                      [--strict-unattributed] [--full-suite-verified SHA]
                      [--check-collisions=true|false]
-                     [--coverage PATH] [--timeout 5m]
+                     [--coverage PATH] [--enforce-coverage] [--min-coverage-ratio RATIO]
+                     [--timeout 5m]
   devcouncil pr-gate action [flags]
   devcouncil pr-gate resolve-pr [flags]
   devcouncil pr-gate post [flags]
@@ -83,6 +85,8 @@ Exit codes:
 		fullSuiteVerifiedFlag string
 		checkCollisions       bool
 		coveragePath          string
+		enforceCoverage       bool
+		minCoverageRatio      float64
 		timeout               time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
@@ -104,6 +108,8 @@ Exit codes:
 	fs.BoolVar(&checkCollisions, "check-collisions", true, "check current PR devmap blast Seeds against refs/notes/waylode-claims on active remote branches")
 	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
+	fs.BoolVar(&enforceCoverage, "enforce-coverage", false, "require diff coverage measurement and block on uncovered added lines (never read from PR tree)")
+	fs.Float64Var(&minCoverageRatio, "min-coverage-ratio", 0.0, "minimum added-line coverage ratio in [0.0, 1.0] when --enforce-coverage is set")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 
 	if err := fs.Parse(args); err != nil {
@@ -128,6 +134,10 @@ Exit codes:
 	case "json", "markdown", "sarif", "annotations":
 	default:
 		console.Errorf("pr-gate: invalid --format %q (expected json, markdown, sarif, or annotations)\n", formatFlag)
+		return prgate.ExitUsage
+	}
+	if math.IsNaN(minCoverageRatio) || math.IsInf(minCoverageRatio, 0) || minCoverageRatio < 0.0 || minCoverageRatio > 1.0 {
+		console.Errorf("pr-gate: --min-coverage-ratio must be in [0.0, 1.0] (got %v)\n", minCoverageRatio)
 		return prgate.ExitUsage
 	}
 
@@ -201,6 +211,8 @@ Exit codes:
 		StrictUnattributed:   strictUnattributed,
 		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
 		CheckCollisions:      checkCollisions,
+		EnforceCoverage:      enforceCoverage,
+		MinCoverageRatio:     minCoverageRatio,
 	})
 	return exitCode
 }

@@ -113,11 +113,20 @@ func Run(ctx context.Context, in Input) Outcome {
 	} else if gateMode == "" {
 		gateMode = "off"
 	}
+	coveragePath := in.CoveragePath
+	if coveragePath == "" && in.Root != "" {
+		verifyCfg := verify.LoadVerificationConfig(in.Root)
+		if verifyCfg.Err == "" && verifyCfg.DiffCoverage.ProfilePath != "" {
+			if resolved, _, ok := verify.ResolveConfiguredCoveragePath(in.Root, verifyCfg.DiffCoverage.ProfilePath); ok {
+				coveragePath = resolved
+			}
+		}
+	}
 	// Passed through as asked. VerifyTask refuses an isolation it cannot
 	// provide, which lands below as a skipped, non-allowing decision.
 	mcp, gaps, err := verify.VerifyTask(ctx, in.Root, in.Store, in.TaskID, verify.GateState{
 		Mode: gateMode, Origin: in.GateOrigin, ConfigPath: in.GateConfigPath, Error: in.GateConfigError,
-	}, in.Sandbox, in.CoveragePath)
+	}, in.Sandbox, coveragePath)
 	if err != nil {
 		return Outcome{Decision: Result{
 			OK: false, Allow: false, StopDecision: "CONTINUE", Skipped: true,

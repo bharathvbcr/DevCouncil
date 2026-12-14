@@ -16,7 +16,7 @@ use dc_proc::cli::{collect_args, version_object, wants_version};
 use dc_verify::bounded::{MAX_CHECK_BYTES, decode_lossy, read_bounded};
 use dc_verify::rigor::{
     Finding, Severity, Strength, detect_lean_tcb_report_with_root, detect_runner_hijack_with,
-    detect_stubs_report, intersect_coverage, scan_secrets,
+    detect_stubs_report, intersect_coverage_strict, scan_secrets,
 };
 use dc_verify::wire_gen::{
     BinaryScanDegradedEntry, COMPONENT_ID, CheckResponse, ErrorResponse, HealthResponse, IDENTITY,
@@ -90,7 +90,7 @@ fn main() -> ExitCode {
     }
 }
 
-const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root"];
+const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root", "strict-coverage"];
 
 fn run(args: &[String]) -> Result<String, String> {
     if wants_version(args) {
@@ -107,6 +107,7 @@ fn run(args: &[String]) -> Result<String, String> {
     }
     let mut planned: Vec<String> = Vec::new();
     let mut coverage_path: Option<String> = None;
+    let mut strict_coverage = false;
     let mut root: Option<String> = None;
     let mut positional: Vec<&str> = Vec::new();
 
@@ -119,6 +120,11 @@ fn run(args: &[String]) -> Result<String, String> {
                     "unknown flag --{name} (known: {})",
                     KNOWN_FLAGS.join(", ")
                 ));
+            }
+            if name == "strict-coverage" {
+                strict_coverage = true;
+                i += 1;
+                continue;
             }
             let value = args
                 .get(i + 1)
@@ -161,6 +167,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("check") | None => check(
             &planned,
             coverage_path.as_deref(),
+            strict_coverage,
             root.as_deref().map(std::path::Path::new),
         ),
         Some(other) => Err(format!(
@@ -172,6 +179,7 @@ fn run(args: &[String]) -> Result<String, String> {
 fn check(
     planned: &[String],
     coverage_path: Option<&str>,
+    strict_coverage: bool,
     root: Option<&std::path::Path>,
 ) -> Result<String, String> {
     // Read as bytes and decode lossily, rather than requiring UTF-8.
@@ -278,16 +286,21 @@ fn check(
     // longer matches lands in coverage_unmeasured. Past the cap is an error,
     // and that error is named before the file is parsed — a parse error would
     // quote the body.
-    let measurements = match coverage_path {
-        None => Vec::new(),
+    let parsed_coverage = match coverage_path {
+        None => dc_verify::coverage::ParsedCoverage::default(),
         Some(path) => {
             let raw = read_capped_file(path)?;
             let text = decode_lossy(&raw);
-            dc_verify::coverage::parse_with_root(&text, root)
+            dc_verify::coverage::parse_with_root_report(&text, root)
                 .map_err(|e| format!("parsing the coverage file {path}: {e}"))?
         }
     };
-    let coverage = intersect_coverage(&files, &measurements);
+    let mut coverage = intersect_coverage_strict(
+        &files,
+        &parsed_coverage.files,
+        strict_coverage && coverage_path.is_some(),
+    );
+    coverage.warnings = parsed_coverage.warnings;
     // Unconditional, and never skipped: the measurement needs nothing but the
     // diff every other gate already read, so there is no state in which it
     // could not run and therefore no `substance_skipped_reason` to invent.
@@ -314,6 +327,7 @@ fn check(
         // ask about used to leave the reply with no trace, which reads exactly
         // like a file that was measured and clean.
         coverage_skipped_by_type: coverage.skipped_by_type,
+        coverage_warnings: coverage.warnings,
         substance: to_wire_substance(&substance),
         // Files the tree could not analyse, which took the weaker substring
         // checks.

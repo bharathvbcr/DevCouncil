@@ -85,6 +85,8 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case verify.DegradedCoverageNotMeasured:
+		return "Diff coverage enforcement is enabled, but coverage was not measured."
 	case DegradedCollisionCheckIncomplete:
 		return "Cross-branch symbol collision check could not complete; claims in refs/notes/waylode-claims were not fully verified."
 	case "store_schema_mismatch", "breaking_store_schema_mismatch":

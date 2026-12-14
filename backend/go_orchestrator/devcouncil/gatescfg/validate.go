@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // EnvAllowKey is the config.yaml key that extends the verification command
@@ -18,6 +19,7 @@ var allowedVerificationKeys = map[string]struct{}{
 	"verification.diff_coverage.enforce":                  {},
 	"verification.diff_coverage.measure":                  {},
 	"verification.diff_coverage.min_ratio":                {},
+	"verification.diff_coverage.profile_path":             {},
 	"verification.rigor.enabled":                          {},
 	"verification.rigor.coarse_acceptance_proof":          {},
 	"verification.rigor.effort_heuristics":                {},
@@ -54,6 +56,10 @@ type ParsedVerificationLayer struct {
 	DiffCoverageMeasureSet  bool
 	DiffCoverageMinRatio    float64
 	DiffCoverageMinRatioSet bool
+	// DiffCoverageProfilePath is a repository-relative coverage profile path
+	// validated to stay inside the repository root.
+	DiffCoverageProfilePath    string
+	DiffCoverageProfilePathSet bool
 
 	RigorEnabled                        bool
 	RigorEnabledSet                     bool
@@ -280,6 +286,18 @@ func ParseVerificationLayer(path string, layer flags.ConfigLayer) (ParsedVerific
 	} else if ok {
 		out.DiffCoverageMinRatio = v
 		out.DiffCoverageMinRatioSet = true
+	}
+	if raw, hasVal := layer.Values["verification.diff_coverage.profile_path"]; hasVal || layer.Lines["verification.diff_coverage.profile_path"] > 0 {
+		line := layer.Lines["verification.diff_coverage.profile_path"]
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			return out, fmt.Errorf("%s:%d: verification.diff_coverage.profile_path must be a non-empty repository-relative path", path, line)
+		}
+		if err := safefile.ValidRepoPath(val); err != nil {
+			return out, fmt.Errorf("%s:%d: verification.diff_coverage.profile_path must resolve inside the repository root: %v", path, line, err)
+		}
+		out.DiffCoverageProfilePath = val
+		out.DiffCoverageProfilePathSet = true
 	}
 
 	if v, ok, err := parseBoolKey("verification.rigor.enabled"); err != nil {

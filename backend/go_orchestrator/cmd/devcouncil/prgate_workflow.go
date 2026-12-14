@@ -46,6 +46,11 @@ type prGateEvalOptions struct {
 	StrictUnattributed   bool
 	FullSuiteVerifiedSHA string
 
+	// EnforceCoverage and MinCoverageRatio come from trusted CLI flags (never
+	// the PR tree) and turn on strict diff-coverage enforcement.
+	EnforceCoverage  bool
+	MinCoverageRatio float64
+
 	// CheckCollisions compares blast seeds against branch symbol claims in
 	// refs/notes/waylode-claims on local remote-tracking heads.
 	CheckCollisions bool
@@ -153,14 +158,16 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	}
 
 	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:         opts.Root,
-		BaseSHA:      mergeBaseSHA,
-		HeadSHA:      headSHA,
-		GateMode:     opts.Mode,
-		State:        state,
-		GitErr:       rangeGitErr,
-		Rigor:        rigorClient,
-		CoveragePath: opts.CoveragePath,
+		Root:             opts.Root,
+		BaseSHA:          mergeBaseSHA,
+		HeadSHA:          headSHA,
+		GateMode:         opts.Mode,
+		State:            state,
+		GitErr:           rangeGitErr,
+		Rigor:            rigorClient,
+		CoveragePath:     opts.CoveragePath,
+		EnforceCoverage:  opts.EnforceCoverage,
+		MinCoverageRatio: opts.MinCoverageRatio,
 	})
 	if dcverifyErr != nil && rangeRes.RigorError {
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
