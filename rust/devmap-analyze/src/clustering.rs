@@ -14,6 +14,7 @@
 
 use crate::model::*;
 use devmap_extract::model::*;
+use devmap_extract::{PackageBoundary, PackageManifestSet};
 use devmap_resolve::model::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +26,11 @@ const MAX_LOCAL_ROUNDS: usize = 50;
 /// Modularity gains below this are treated as noise rather than improvements,
 /// so float jitter cannot flip a tie and break determinism.
 const MIN_GAIN: f64 = 1e-12;
+/// Minimum indexed file count inside one declared package before bounded
+/// internal Louvain sub-clustering is emitted on its [`CommunityReport`].
+const LARGE_PACKAGE_SUBCLUSTER_THRESHOLD: usize = 32;
+/// Maximum internal sub-clusters retained per large package.
+const SUB_CLUSTER_CAP: usize = 12;
 
 /// Undirected weighted graph over dense node indices.
 ///
@@ -63,6 +69,24 @@ pub struct CommunityDetection {
 pub fn detect_communities(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
+) -> CommunityDetection {
+    detect_communities_with_packages(extractions, resolution, None)
+}
+
+/// Detect communities anchored to declared non-root package boundaries when
+/// `packages` is supplied.
+///
+/// Every non-root package that owns at least one file becomes one primary
+/// community (preventing single-crate / single-module fragmentation across
+/// leaf directories). Packages at or above [`LARGE_PACKAGE_SUBCLUSTER_THRESHOLD`]
+/// files run bounded Louvain sub-clustering on their induced subgraph to expose
+/// internal structure without consuming extra top-level slots. Files outside
+/// any non-root package fall back to standard Louvain + connectivity
+/// partitioning on their induced subgraph.
+pub fn detect_communities_with_packages(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    packages: Option<&PackageManifestSet>,
 ) -> CommunityDetection {
     // Sorted node index; ordering is the determinism anchor for everything below.
     let mut names: BTreeSet<String> = BTreeSet::new();
@@ -111,11 +135,110 @@ pub fn detect_communities(
     }
     let base = Graph { adj };
 
-    let (partition, converged) = louvain(&base, MAX_PASSES, MAX_LOCAL_ROUNDS);
-    let partition = split_disconnected(&base, &partition);
+    let Some(pkg_set) = packages.filter(|set| set.has_non_root_packages()) else {
+        let (partition, converged) = louvain(&base, MAX_PASSES, MAX_LOCAL_ROUNDS);
+        let partition = split_disconnected(&base, &partition);
+        return CommunityDetection {
+            communities: emit(&names, &base, &partition),
+            degraded: (!converged).then(|| {
+                format!(
+                    "community detection stopped at its iteration ceiling \
+                     ({MAX_PASSES} passes / {MAX_LOCAL_ROUNDS} local rounds) before the \
+                     partition settled; communities are best-effort"
+                )
+            }),
+        };
+    };
+
+    let mut owned: BTreeMap<String, (&PackageBoundary, Vec<usize>)> = BTreeMap::new();
+    let mut unowned: Vec<usize> = Vec::new();
+    for (node_id, path) in names.iter().enumerate() {
+        if let Some(pkg) = pkg_set.owner_of(path) {
+            owned
+                .entry(pkg.package_id.clone())
+                .or_insert_with(|| (pkg, Vec::new()))
+                .1
+                .push(node_id);
+        } else {
+            unowned.push(node_id);
+        }
+    }
+
+    let mut all_converged = true;
+    let mut reports: Vec<CommunityReport> = Vec::new();
+
+    for (pkg, node_ids) in owned.into_values() {
+        let members: Vec<String> = node_ids.iter().map(|&id| names[id].clone()).collect();
+        let ids: BTreeSet<usize> = node_ids.iter().copied().collect();
+        let cohesion_score = compute_cohesion(&base, &ids);
+
+        let sub_clusters = if node_ids.len() >= LARGE_PACKAGE_SUBCLUSTER_THRESHOLD {
+            let sub_graph = induced_subgraph(&base, &node_ids);
+            let (sub_part, sub_converged) = louvain(&sub_graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
+            all_converged &= sub_converged;
+            let sub_part = split_disconnected(&sub_graph, &sub_part);
+            build_sub_clusters(&names, &node_ids, &sub_graph, &sub_part)
+        } else {
+            Vec::new()
+        };
+
+        reports.push(CommunityReport {
+            community_id: 0,
+            name: pkg.name.clone(),
+            members,
+            cohesion_score,
+            package_root: Some(pkg.root_dir.clone()),
+            package_id: Some(pkg.package_id.clone()),
+            ecosystem: Some(pkg.ecosystem.clone()),
+            sub_clusters,
+        });
+    }
+
+    if !unowned.is_empty() {
+        let sub_graph = induced_subgraph(&base, &unowned);
+        let (sub_part, sub_converged) = louvain(&sub_graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
+        all_converged &= sub_converged;
+        let sub_part = split_disconnected(&sub_graph, &sub_part);
+
+        let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (local_idx, &comm) in sub_part.iter().enumerate() {
+            grouped.entry(comm).or_default().push(unowned[local_idx]);
+        }
+        for group_nodes in grouped.into_values() {
+            let members: Vec<String> = group_nodes.iter().map(|&id| names[id].clone()).collect();
+            let ids: BTreeSet<usize> = group_nodes.iter().copied().collect();
+            let cohesion_score = compute_cohesion(&base, &ids);
+            reports.push(CommunityReport {
+                community_id: 0,
+                name: String::new(),
+                members,
+                cohesion_score,
+                package_root: None,
+                package_id: None,
+                ecosystem: None,
+                sub_clusters: Vec::new(),
+            });
+        }
+    }
+
+    // Deterministic canonical ordering across all communities (R4).
+    reports.sort_by(|a, b| {
+        a.members
+            .cmp(&b.members)
+            .then_with(|| a.package_id.cmp(&b.package_id))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    for (i, report) in reports.iter_mut().enumerate() {
+        let id = (i + 1) as u32;
+        report.community_id = id;
+        if report.name.is_empty() {
+            report.name = format!("community-{id}");
+        }
+    }
+
     CommunityDetection {
-        communities: emit(&names, &base, &partition),
-        degraded: (!converged).then(|| {
+        communities: reports,
+        degraded: (!all_converged).then(|| {
             format!(
                 "community detection stopped at its iteration ceiling \
                  ({MAX_PASSES} passes / {MAX_LOCAL_ROUNDS} local rounds) before the \
@@ -123,6 +246,125 @@ pub fn detect_communities(
             )
         }),
     }
+}
+
+fn induced_subgraph(base: &Graph, nodes: &[usize]) -> Graph {
+    let mut local_index: BTreeMap<usize, usize> = BTreeMap::new();
+    for (local, &global) in nodes.iter().enumerate() {
+        local_index.insert(global, local);
+    }
+    let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nodes.len()];
+    for (local_a, &global_a) in nodes.iter().enumerate() {
+        for (&global_b, &w) in &base.adj[global_a] {
+            if let Some(&local_b) = local_index.get(&global_b) {
+                if local_a != local_b {
+                    adj[local_a].insert(local_b, w);
+                }
+            }
+        }
+    }
+    Graph { adj }
+}
+
+fn compute_cohesion(graph: &Graph, ids: &BTreeSet<usize>) -> f32 {
+    let mut internal = 0.0f64;
+    let mut external = 0.0f64;
+    for &node in ids {
+        for (&other, &w) in &graph.adj[node] {
+            if other == node {
+                continue;
+            }
+            if ids.contains(&other) {
+                internal += w;
+            } else {
+                external += w;
+            }
+        }
+    }
+    internal /= 2.0;
+    let denominator = internal + external;
+    if denominator > 0.0 {
+        ((internal / denominator) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn common_parent_area(members: &[String]) -> String {
+    let parents: Vec<Vec<&str>> = members
+        .iter()
+        .map(|path| {
+            let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            if parent.is_empty() {
+                Vec::new()
+            } else {
+                parent.split('/').collect()
+            }
+        })
+        .collect();
+    let Some(first) = parents.first() else {
+        return ".".to_string();
+    };
+    let mut shared = first.clone();
+    for parts in parents.iter().skip(1) {
+        let n = shared
+            .iter()
+            .zip(parts.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        shared.truncate(n);
+        if shared.is_empty() {
+            return ".".to_string();
+        }
+    }
+    if shared.is_empty() {
+        ".".to_string()
+    } else {
+        shared.join("/")
+    }
+}
+
+fn build_sub_clusters(
+    names: &[String],
+    node_ids: &[usize],
+    sub_graph: &Graph,
+    sub_part: &[usize],
+) -> Vec<SubClusterReport> {
+    let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (local_idx, &comm) in sub_part.iter().enumerate() {
+        grouped.entry(comm).or_default().push(local_idx);
+    }
+    let mut clusters: Vec<SubClusterReport> = grouped
+        .into_values()
+        .filter(|locals| locals.len() >= 2)
+        .map(|locals| {
+            let members: Vec<String> = locals
+                .iter()
+                .map(|&local| names[node_ids[local]].clone())
+                .collect();
+            let local_set: BTreeSet<usize> = locals.into_iter().collect();
+            let cohesion_score = compute_cohesion(sub_graph, &local_set);
+            let area = common_parent_area(&members);
+            SubClusterReport {
+                name: String::new(),
+                area,
+                members,
+                cohesion_score,
+            }
+        })
+        .collect();
+    clusters.sort_by(|a, b| {
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| a.area.cmp(&b.area))
+            .then_with(|| a.members.cmp(&b.members))
+    });
+    clusters.truncate(SUB_CLUSTER_CAP);
+    for (idx, cluster) in clusters.iter_mut().enumerate() {
+        cluster.name = format!("subcluster-{}", idx + 1);
+    }
+    clusters
 }
 
 /// Multi-level Louvain. Returns a community label per node of `graph`, and
@@ -376,6 +618,10 @@ fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityRe
                 name: format!("community-{}", id),
                 members,
                 cohesion_score: cohesion_score.clamp(0.0, 1.0),
+                package_root: None,
+                package_id: None,
+                ecosystem: None,
+                sub_clusters: Vec::new(),
             }
         })
         .collect()

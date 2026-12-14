@@ -190,6 +190,8 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V38_TO_V39: generation-scoped package boundary tables.
+        39 => v27_shape::REDUCE_V39_TO_V38,
         // MIGRATION_V37_TO_V38: rowid-backed `payload_literals` with `symbol_ord`.
         38 => v27_shape::REDUCE_V38_TO_V37,
         // MIGRATION_V36_TO_V37: `payload_clone_blocks` and `payload_nodes.body_sketch`.

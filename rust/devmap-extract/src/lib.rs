@@ -55,6 +55,7 @@ pub mod agent_text;
 // Where state lives. Below the `parse` gate on purpose: a query-only consumer
 // needs to find the store and the artifacts without linking a single grammar.
 mod git_metadata;
+pub mod packages;
 pub mod paths;
 #[cfg(windows)]
 pub mod process;
@@ -156,6 +157,7 @@ pub use languages::{
     INDEX_EXCLUDES_ENV,
 };
 pub use model::*;
+pub use packages::{PackageBoundary, PackageDependency, PackageManifestSet};
 pub use paths::{
     code_graph_path, compact_code_graph_path, content_cache_path, csr_path_for_store,
     find_legacy_base_store_ref, main_checkout_of, plugin_dir, registered_common_git_dir,

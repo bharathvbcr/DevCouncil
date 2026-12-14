@@ -13,6 +13,12 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
+
 /// v38 normalized `payload_literals` to a rowid-backed table with `symbol_ord`.
 /// Restore the v28/v30 `WITHOUT ROWID` shape with `qualified_name` and
 /// `symbol_name` materialised from `payload_nodes`, and restore the v28/v30

@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use devmap_query::freshness::InventoryLimits;
 use devmap_query::{
-    freshness, generate_manifest_with_edges, resolve_manifest_output, resolved_edge_from_stored,
-    write_code_graph_atomically, write_manifest_atomically, write_verbose_code_graph_atomically,
-    ArtifactStamp, FreshnessInfo, StampedFreshness, CODE_GRAPH_SCHEMA_VERSION,
+    freshness, generate_manifest_with_edges_and_packages, resolve_manifest_output,
+    resolved_edge_from_stored, write_code_graph_atomically, write_manifest_atomically,
+    write_verbose_code_graph_atomically, ArtifactStamp, FreshnessInfo, StampedFreshness,
+    CODE_GRAPH_SCHEMA_VERSION,
 };
 use devmap_store::Store;
 
@@ -207,6 +208,7 @@ fn write_guides_if_requested(
         .into_iter()
         .map(resolved_edge_from_stored)
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let package_manifests = store.latest_package_manifests()?;
     // Stamps the guide never reads. Passing the real ones would mean computing
     // the digests first, which is the ordering this whole function exists to
     // avoid; passing placeholders is safe precisely because `guides.rs` reads
@@ -217,8 +219,15 @@ fn write_guides_if_requested(
         pending_count: 0,
         stamped: StampedFreshness::default(),
     };
-    let (_manifest, json_str) =
-        generate_manifest_with_edges(&extractions, &analysis, placeholder, &edges, Some(tree));
+    let (_manifest, json_str) = generate_manifest_with_edges_and_packages(
+        &extractions,
+        &analysis,
+        placeholder,
+        &edges,
+        Some(tree),
+        None,
+        Some(&package_manifests),
+    );
     let map: serde_json::Value = serde_json::from_str(&json_str)?;
 
     let relative = |absolute: &std::path::Path| -> String {
@@ -421,18 +430,20 @@ pub(crate) fn write_consumer_artifacts(
         });
     }
 
-    let (extractions, analysis, edges) = phase(request.progress, "artifacts:load", || {
-        let extractions = store.latest_extractions()?;
-        let analysis = store.latest_analysis()?.ok_or_else(|| {
-            anyhow::anyhow!("manifest unavailable: build a persisted generation first")
+    let (extractions, analysis, edges, package_manifests) =
+        phase(request.progress, "artifacts:load", || {
+            let extractions = store.latest_extractions()?;
+            let analysis = store.latest_analysis()?.ok_or_else(|| {
+                anyhow::anyhow!("manifest unavailable: build a persisted generation first")
+            })?;
+            let edges = store
+                .latest_edges(0.0)?
+                .into_iter()
+                .map(resolved_edge_from_stored)
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let package_manifests = store.latest_package_manifests()?;
+            Ok((extractions, analysis, edges, package_manifests))
         })?;
-        let edges = store
-            .latest_edges(0.0)?
-            .into_iter()
-            .map(resolved_edge_from_stored)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok((extractions, analysis, edges))
-    })?;
     // One freshness identity for both artifacts: a map and a graph stamped from
     // different generations is the drift the single command exists to prevent.
     let freshness = FreshnessInfo {
@@ -443,15 +454,15 @@ pub(crate) fn write_consumer_artifacts(
     };
     let (json_str, graph_json, compact_graph_json) =
         phase(request.progress, "artifacts:render", || {
-            let (_manifest, json_str) =
-                devmap_query::manifest::generate_manifest_with_edges_and_inventory_cap(
-                    &extractions,
-                    &analysis,
-                    freshness.clone(),
-                    &edges,
-                    Some(tree.as_path()),
-                    inventory_capped_from,
-                );
+            let (_manifest, json_str) = generate_manifest_with_edges_and_packages(
+                &extractions,
+                &analysis,
+                freshness.clone(),
+                &edges,
+                Some(tree.as_path()),
+                inventory_capped_from,
+                Some(&package_manifests),
+            );
             let (graph_json, compact_graph_json) = if request.include_code_graph {
                 let (graph, compact) =
                     devmap_query::code_graph::generate_code_graph_encodings_with_inventory_cap(

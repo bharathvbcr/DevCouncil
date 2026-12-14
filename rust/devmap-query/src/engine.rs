@@ -208,6 +208,38 @@ impl<'a> StoreQueryEngine<'a> {
         self
     }
 
+    /// Read the latest generation's normalized package boundaries directly from
+    /// SQLite without touching the repository filesystem.
+    pub fn package_manifests(&self) -> anyhow::Result<devmap_extract::PackageManifestSet> {
+        Ok(self.store.latest_package_manifests()?)
+    }
+
+    /// Resolve which declared non-root package owns `file_path` directly from
+    /// SQLite, returning `None` when the file sits outside any non-root
+    /// manifest. Works even when `repo_root` is unavailable.
+    pub fn package_for_file(
+        &self,
+        file_path: &str,
+    ) -> anyhow::Result<Option<devmap_extract::PackageBoundary>> {
+        let manifests = self.store.latest_package_manifests()?;
+        Ok(manifests.owner_of(file_path).cloned())
+    }
+
+    /// Return all internal packages in the latest generation that declare a
+    /// dependency on `package_id`, sorted deterministically by `package_id`.
+    /// Works even when `repo_root` is unavailable.
+    pub fn package_dependents(
+        &self,
+        package_id: &str,
+    ) -> anyhow::Result<Vec<devmap_extract::PackageBoundary>> {
+        let manifests = self.store.latest_package_manifests()?;
+        Ok(manifests
+            .dependents_of(package_id)
+            .into_iter()
+            .cloned()
+            .collect())
+    }
+
     pub(super) fn latest_file(
         &self,
         path: &str,

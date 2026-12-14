@@ -3246,6 +3246,47 @@ impl Store {
             )?;
         }
 
+        if let Some(manifests) = opts.package_manifests.as_ref() {
+            let mut insert_pkg = tx.prepare(
+                "INSERT INTO generation_packages
+                 (generation_id, package_id, name, ecosystem, root_dir, manifest_path, is_root)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut insert_member = tx.prepare(
+                "INSERT INTO generation_package_members
+                 (generation_id, package_id, member_prefix)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            let mut insert_dep = tx.prepare(
+                "INSERT INTO generation_package_deps
+                 (generation_id, package_id, target_name, target_package_id, dep_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for pkg in &manifests.packages {
+                insert_pkg.execute(params![
+                    gen_id,
+                    pkg.package_id,
+                    pkg.name,
+                    pkg.ecosystem,
+                    pkg.root_dir,
+                    pkg.manifest_path,
+                    i32::from(pkg.is_root),
+                ])?;
+                for prefix in &pkg.member_prefixes {
+                    insert_member.execute(params![gen_id, pkg.package_id, prefix])?;
+                }
+                for dep in &pkg.dependencies {
+                    insert_dep.execute(params![
+                        gen_id,
+                        pkg.package_id,
+                        dep.target_name,
+                        dep.target_package_id,
+                        dep.kind,
+                    ])?;
+                }
+            }
+        }
+
         {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;

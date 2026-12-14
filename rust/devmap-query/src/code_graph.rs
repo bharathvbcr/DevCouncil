@@ -2141,6 +2141,7 @@ mod tests {
                 name: "beta".to_string(),
                 members: (0..20).map(|i| format!("mod{i:03}.py")).collect(),
                 cohesion_score: 0.5,
+                ..Default::default()
             },
             // Overlapping membership: the winner must be chosen by sorted name,
             // not by iteration order.
@@ -2149,6 +2150,7 @@ mod tests {
                 name: "alpha".to_string(),
                 members: (0..40).map(|i| format!("mod{i:03}.py")).collect(),
                 cohesion_score: 0.5,
+                ..Default::default()
             },
         ];
         let summary = analysis(Vec::new(), communities);
