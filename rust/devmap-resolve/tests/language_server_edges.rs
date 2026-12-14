@@ -32,6 +32,7 @@ fn symbol(file: &str, name: &str, start: usize, end: usize) -> ExtractedSymbol {
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     }
 }
 
@@ -41,9 +42,9 @@ fn unresolved_site(file: &str, caller: &str, callee: &str) -> UnresolvedReferenc
         source_symbol: caller.to_string(),
         callee_name: callee.to_string(),
         kind: UnresolvedKind::Call,
-        resolution: Resolution::Unresolved {
+        resolution: std::sync::Arc::new(Resolution::Unresolved {
             reason: "no declaration".into(),
-        },
+        }),
         class: UnresolvedClass::Unresolved,
         receiver: None,
         site: None,
