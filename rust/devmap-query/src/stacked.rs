@@ -6250,6 +6250,7 @@ fn collect_target_dirty_nodes(
     lookup: &crate::overlay::CsrDigestLookup,
     base_ref: &str,
     target: &str,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<(
     RoaringBitmap,
     HashMap<u32, crate::overlay::SemanticSymbolRef>,
@@ -6260,6 +6261,7 @@ fn collect_target_dirty_nodes(
     let git_dir = if is_worktree { target_path } else { repo_root };
 
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
+    cancel.check()?;
     if is_worktree {
         let diff_out = run_git_bytes(git_dir, &["diff", "--name-status", "-z", base_ref, "--"])?;
         for (p, k) in parse_nul_name_status(&diff_out) {
@@ -6308,6 +6310,9 @@ fn collect_target_dirty_nodes(
     let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
 
     for (rel_path, kind) in deltas {
+        // Up to two git processes per file: a caller that stopped waiting
+        // stops the loop before the next one starts.
+        cancel.check()?;
         let rows = store
             .latest_symbols_for_file(&rel_path)
             .ok()
@@ -6329,6 +6334,7 @@ fn collect_target_dirty_nodes(
             continue;
         };
 
+        cancel.check()?;
         let diff_bytes = if is_worktree {
             run_git_bytes(
                 git_dir,
@@ -6403,6 +6409,9 @@ fn collect_target_dirty_nodes(
 /// (or explicit `base_ref`), intersects `--unified=0` diff hunks with innermost indexed
 /// symbol spans (falling back to file-wide marking only for deleted files or hunks outside
 /// indexed symbols), and checks direct overlap plus 1-hop CSR caller/callee adjacency.
+///
+/// `cancel` is checked before every git process the collection starts, so a
+/// caller that timed out stops the per-file loop rather than leaving it running.
 pub fn query_semantic_conflicts(
     repo_root: &Path,
     store: &Store,
@@ -6410,7 +6419,9 @@ pub fn query_semantic_conflicts(
     target_b: &str,
     base_ref: Option<&str>,
     limit: usize,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<crate::overlay::SemanticConflictsReport> {
+    cancel.check()?;
     let resolved_base = base_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -6450,9 +6461,9 @@ pub fn query_semantic_conflicts(
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
     let (bits_a, syms_a, trunc_a) =
-        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
+        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a, cancel)?;
     let (bits_b, syms_b, trunc_b) =
-        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
+        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b, cancel)?;
 
     Ok(crate::overlay::compare_dirty_bitmaps_with_csr(
         target_a,
@@ -13554,9 +13565,16 @@ pub fn beta() -> i32 {
         run_git_ok(&anchor, &["checkout", "main"]);
 
         let store = Store::open(store_path(&anchor)).unwrap();
-        let report =
-            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
-                .unwrap();
+        let report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "branch-a",
+            "branch-b",
+            Some("main"),
+            16,
+            &crate::Cancel::new(),
+        )
+        .unwrap();
 
         assert!(report.csr_graph_available, "CSR sidecar should be loaded");
         assert_eq!(
@@ -13614,9 +13632,16 @@ pub fn alpha() -> i32 {
         run_git_ok(&anchor, &["checkout", "main"]);
 
         let store = Store::open(store_path(&anchor)).unwrap();
-        let report =
-            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
-                .unwrap();
+        let report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "branch-a",
+            "branch-b",
+            Some("main"),
+            16,
+            &crate::Cancel::new(),
+        )
+        .unwrap();
 
         assert!(report.csr_graph_available);
         assert!(
@@ -13683,9 +13708,16 @@ pub fn entry() -> i32 {
         run_git_ok(&anchor, &["checkout", "main"]);
 
         let store = Store::open(store_path(&anchor)).unwrap();
-        let branch_report =
-            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
-                .unwrap();
+        let branch_report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "branch-a",
+            "branch-b",
+            Some("main"),
+            16,
+            &crate::Cancel::new(),
+        )
+        .unwrap();
 
         assert!(branch_report.csr_graph_available);
         assert_eq!(branch_report.direct_dirty_node_overlap, 0);
@@ -13727,6 +13759,7 @@ pub fn entry() -> i32 {
             lane_b.to_str().unwrap(),
             None,
             16,
+            &crate::Cancel::new(),
         )
         .unwrap();
 
@@ -13741,6 +13774,86 @@ pub fn entry() -> i32 {
             }),
             "expected entry -> helper link for worktrees, got: {wt_report:?}"
         );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A caller that stops waiting stops the per-file git loop: the query
+    /// returns `QueryCancelled` after the check that saw the cancel, instead of
+    /// starting git for every remaining changed file.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn semantic_conflicts_stop_collecting_when_the_caller_cancels() {
+        let root = temp_repo_dir("sem-cancel");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let rels: Vec<String> = (0..20).map(|i| format!("src/f{i:02}.rs")).collect();
+        for (i, rel) in rels.iter().enumerate() {
+            fs::write(
+                anchor.join(rel),
+                format!("pub fn f{i:02}() -> i32 {{\n    {i}\n}}\n"),
+            )
+            .unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+        index_tree(&anchor, &rel_refs);
+
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        for (i, rel) in rels.iter().enumerate() {
+            fs::write(
+                anchor.join(rel),
+                format!("pub fn f{i:02}() -> i32 {{\n    {}\n}}\n", i + 100),
+            )
+            .unwrap();
+        }
+        run_git_ok(&anchor, &["commit", "-am", "edit all"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/f00.rs"),
+            "pub fn f00() -> i32 {\n    7\n}\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit f00"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let (cancel, checks) = counting_cancel(Some(5));
+        let err = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "branch-a",
+            "branch-b",
+            Some("main"),
+            16,
+            &cancel,
+        )
+        .expect_err("a cancelled conflict query must fail");
+        assert!(
+            err.downcast_ref::<crate::cancel::QueryCancelled>()
+                .is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+        assert_eq!(
+            checks.load(std::sync::atomic::Ordering::SeqCst),
+            5,
+            "the loop must stop at the check that saw the cancel"
+        );
+
+        let report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "branch-a",
+            "branch-b",
+            Some("main"),
+            16,
+            &crate::Cancel::new(),
+        )
+        .unwrap();
+        assert!(report.direct_dirty_node_overlap >= 1, "{report:?}");
 
         let _ = remove_readonly_tree(&root);
     }

@@ -2597,6 +2597,7 @@ pub(crate) fn dispatch_with_stacked(
                 &target_b,
                 base_ref.as_deref(),
                 limit,
+                cancel,
             )?;
             cancel.check()?;
             Ok(serde_json::to_value(report)?)
