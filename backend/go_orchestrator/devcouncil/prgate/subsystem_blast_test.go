@@ -106,7 +106,7 @@ func TestArchitectureDriftFixedPrivacySafeMessage(t *testing.T) {
 	}}
 	rep := Evaluate(EvalInput{
 		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
-		Range: rng, Blast: cleanBlast(),
+		Range: rng, Blast: cleanBlast(), Attestation: cleanAttestation(),
 	})
 	if rep.Outcome != OutcomeSuccess || rep.Summary.AdvisoryFindings != 1 {
 		t.Fatalf("advisory drift report = outcome=%q advisory=%d", rep.Outcome, rep.Summary.AdvisoryFindings)

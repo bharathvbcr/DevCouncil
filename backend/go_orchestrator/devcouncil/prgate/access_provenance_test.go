@@ -53,6 +53,7 @@ exit 2
 		MergeBaseSHA:     testBase,
 		Range:            cleanRange(),
 		Blast:            cleanBlast(),
+		Attestation:      cleanAttestation(),
 		AccessProvenance: summary,
 	})
 	if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass || len(rep.Degraded) != 0 {
@@ -133,6 +134,7 @@ esac
 		MergeBaseSHA:     testBase,
 		Range:            cleanRange(),
 		Blast:            cleanBlast(),
+		Attestation:      cleanAttestation(),
 		AccessProvenance: summary,
 	})
 	if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass {

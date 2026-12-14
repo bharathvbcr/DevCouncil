@@ -19,6 +19,9 @@ func TestEvaluateStructuralAdvisoryAndPrivacySafety(t *testing.T) {
 		MergeBaseSHA: testBase,
 		Range:        cleanRange(),
 		Blast:        cleanBlast(),
+		// cleanBlast names an affected test; since #286 enforce mode needs a
+		// passing attestation for it to reach success.
+		Attestation: cleanAttestation(),
 		StructuralGaps: []verify.Gap{
 			{
 				ID:             "GAP-UNWIRED-1",

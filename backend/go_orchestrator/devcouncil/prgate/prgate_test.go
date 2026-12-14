@@ -355,7 +355,7 @@ func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 	bOwnersOnly.Unavailable = []devmap.BlastUnavailable{{Kind: "owners_unavailable"}}
 	repOwnersOnly := Evaluate(EvalInput{
 		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
-		Range: cleanRange(), Blast: bOwnersOnly,
+		Range: cleanRange(), Blast: bOwnersOnly, Attestation: cleanAttestation(),
 	})
 	if repOwnersOnly.Outcome != OutcomeSuccess || repOwnersOnly.ExitCode != ExitPass || repOwnersOnly.StatusState != "success" {
 		t.Fatalf("owners_unavailable with complete blast yielded %+v", repOwnersOnly)
@@ -379,7 +379,7 @@ func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 	}
 	repWaived := Evaluate(EvalInput{
 		Mode: "enforce", AllowIncompleteBlast: true, BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
-		Range: cleanRange(), Blast: bWaived,
+		Range: cleanRange(), Blast: bWaived, Attestation: cleanAttestation(),
 	})
 	if repWaived.Outcome != OutcomeSuccess || repWaived.ExitCode != ExitPass || repWaived.StatusState != "success" {
 		t.Fatalf("waived incomplete blast report = %+v", repWaived)

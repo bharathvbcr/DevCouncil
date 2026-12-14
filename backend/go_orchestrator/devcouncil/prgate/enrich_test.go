@@ -283,6 +283,7 @@ func TestEnrichGraphWarmSessionPathsModeAndPrivacy(t *testing.T) {
 	rep := Evaluate(EvalInput{
 		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
 		Range: rng, Blast: b, BlastDetail: BlastDetailPaths, Enrichment: enrich,
+		Attestation: cleanAttestation(),
 	})
 	if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass {
 		t.Fatalf("enrichment notices must not degrade verdict: outcome=%s exit=%d degraded=%+v", rep.Outcome, rep.ExitCode, rep.Degraded)
@@ -447,6 +448,7 @@ func TestEnrichFailuresAndTimeoutsNeverWeakenFailClosedVerdict(t *testing.T) {
 	repClean := Evaluate(EvalInput{
 		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
 		Range: rng, Blast: b, Enrichment: enrichSlow,
+		Attestation: cleanAttestation(),
 	})
 	if repClean.Outcome != OutcomeSuccess || repClean.ExitCode != ExitPass || len(repClean.Degraded) != 0 {
 		t.Fatalf("timed-out enrichment must not degrade clean PR: outcome=%s exit=%d degraded=%+v", repClean.Outcome, repClean.ExitCode, repClean.Degraded)
