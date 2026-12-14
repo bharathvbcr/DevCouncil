@@ -1,0 +1,60 @@
+{
+  "contract": "dcgrep-stdio/v1",
+  "schema_version": 1,
+  "about": "What `dcgrep` writes on stdout for every command. Every invocation reads a single JSON request on stdin (except `health` and `--version`) and prints exactly one JSON object carrying `ok`. A failed search or invalid request exits 2 with `{\"ok\":false,\"error\":\"...\"}` and never mimics an empty match list. Additive-only within v1: a producer may add optional fields, never remove or retype required ones.",
+  "documents": {
+    "version": {
+      "command": "dcgrep --version",
+      "stdin": "none",
+      "required": {"ok": "boolean", "id": "string", "component": "string", "version": "string"},
+      "exit": "0"
+    },
+    "health": {
+      "command": "dcgrep health",
+      "stdin": "none",
+      "required": {"ok": "boolean", "id": "string", "component": "string", "version": "string", "searcher": "string", "schema_version": "number", "engine": "string", "index_engine": "string", "ranked_engines": "array", "ranked_vocabularies": "array", "limits": "object", "capabilities": "object"},
+      "nested": {
+        "limits": {"max_results": "number", "max_list_results": "number"},
+        "capabilities": {"fixed_strings": "boolean", "include_hidden": "boolean", "preserve_whitespace": "boolean", "include_oversized": "boolean", "include_symlinks": "boolean", "precompose_unicode": "boolean", "include_devcouncil": "boolean", "ignore_dot_ignore": "boolean", "include_git_tracked": "boolean"}
+      },
+      "exit": "0"
+    },
+    "search": {
+      "command": "dcgrep [search]",
+      "stdin": "{\"pattern\":string,\"root\":string,\"path\"?:string,\"max_results\"?:number,\"include_ignored\"?:boolean,\"case_insensitive\"?:boolean}",
+      "required": {"ok": "boolean", "pattern": "string", "count": "number", "matches": "array", "files_searched": "number", "index": "object", "skipped": "object", "ignore_rules_applied": "boolean"},
+      "nested": {
+        "index": {"status": "string", "files_indexed": "number", "files_filtered": "number", "files_stale": "number"},
+        "skipped": {"too_large": "number", "binary": "number", "unreadable": "number", "unrepresentable_name": "number"}
+      },
+      "exit": "0 when search ran; 2 with error_envelope on invalid request or pattern"
+    },
+    "files": {
+      "command": "dcgrep files",
+      "stdin": "{\"root\":string,\"path\"?:string,\"max_results\"?:number,\"include_ignored\"?:boolean}",
+      "required": {"ok": "boolean", "count": "number", "paths": "array", "skipped": "object", "ignore_rules_applied": "boolean"},
+      "nested": {
+        "skipped": {"too_large": "number", "binary": "number", "unreadable": "number", "unrepresentable_name": "number"}
+      },
+      "exit": "0 when listing ran; 2 with error_envelope on invalid request"
+    },
+    "index": {
+      "command": "dcgrep index",
+      "stdin": "{\"root\":string,\"max_files\"?:number,\"sparse\"?:string}",
+      "required": {"ok": "boolean", "engine": "string", "files_seen": "number", "files_indexed": "number", "files_unindexed": "number", "walk_errors": "number", "traversal_complete": "boolean", "input_bytes": "number", "postings": "number", "lexical_files": "number", "lexical_postings": "number", "lexical_unindexed": "number", "lexical_vocabulary": "string"},
+      "exit": "0 when index build completed; 2 with error_envelope on failure"
+    },
+    "rank": {
+      "command": "dcgrep rank",
+      "stdin": "{\"query\":string,\"root\":string,\"path\"?:string,\"max_results\"?:number}",
+      "required": {"ok": "boolean", "query": "string", "count": "number", "files": "array", "vocabulary": "string", "files_indexed": "number", "files_seen": "number", "complete": "boolean", "walk_errors": "number", "lexical_unindexed": "number", "index_postings": "number", "terms_unknown": "number", "terms_total": "number", "stale_files": "number"},
+      "exit": "0 when ranked search completed; 2 with error_envelope on failure"
+    },
+    "error_envelope": {
+      "command": "any dcgrep command that fails (unknown command, empty/malformed stdin, invalid regex)",
+      "stdin": "optional",
+      "required": {"ok": "boolean", "error": "string"},
+      "exit": "2 with ok === false and non-empty error"
+    }
+  }
+}
