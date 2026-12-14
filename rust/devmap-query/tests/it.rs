@@ -121,6 +121,8 @@ mod neighbors_adversarial;
 #[cfg(feature = "parse")]
 mod neighbors_composition;
 #[cfg(feature = "parse")]
+mod package_anchored_subsystems;
+#[cfg(feature = "parse")]
 mod paired_reads_are_one_generation;
 #[cfg(feature = "parse")]
 mod persisted_engine_answers;

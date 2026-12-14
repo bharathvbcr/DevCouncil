@@ -41,7 +41,7 @@ pub use clones::{
     CloneCoverage, CloneGranularity, CloneGroup, CloneGroupOptions, CloneKind, CloneMember,
     CloneSummary, DEFAULT_NEAR_MIN_SIMILARITY,
 };
-pub use clustering::{detect_communities, CommunityDetection};
+pub use clustering::{detect_communities, detect_communities_with_packages, CommunityDetection};
 pub use dead_clusters::{
     dead_clusters, DeadClusterReport, DeadClusterScan, DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE,
     DEAD_CLUSTER_MEMBER_CAP, DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
@@ -94,11 +94,23 @@ pub fn analyze_with_discovery(
     resolution: &ResolutionResult,
     discovery: DiscoveryCoverage,
 ) -> AnalysisSummary {
+    analyze_with_packages(extractions, resolution, discovery, None)
+}
+
+/// Analyse a corpus with discovery coverage and optional normalized package
+/// boundaries so community detection anchors primary subsystems to declared
+/// packages rather than leaf directories.
+pub fn analyze_with_packages(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    discovery: DiscoveryCoverage,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> AnalysisSummary {
     let discovery_refused_files = discovery.refused_files();
     let over_limit_files = discovery.over_limit_files();
     let liveness = analyze_liveness_with_coverage(extractions, resolution, discovery);
     let dead_symbols = liveness.reports;
-    let detection = detect_communities(extractions, resolution);
+    let detection = detect_communities_with_packages(extractions, resolution, packages);
     let clone_coverage = clone_coverage(extractions);
     let budget_reason = resolution_budget_reason(resolution);
     let corpus_wide = detection.degraded.is_some() || budget_reason.is_some();

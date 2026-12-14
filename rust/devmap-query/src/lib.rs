@@ -133,7 +133,7 @@ pub use lean_tcb::{
 pub use linguist::{palette, swatch, Swatch, LINGUIST_VERSION, NEUTRAL_COLOR};
 pub use manifest::{
     generate_lean_manifest_json, generate_manifest, generate_manifest_with_edges,
-    resolve_manifest_output, write_manifest_atomically,
+    generate_manifest_with_edges_and_packages, resolve_manifest_output, write_manifest_atomically,
 };
 pub use map_preview::{
     build_preview_payload, fingerprint_for, render_map_preview_html, write_map_preview,

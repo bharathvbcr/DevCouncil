@@ -2200,6 +2200,9 @@ pub struct GenerationWriteOpts {
     /// digests, and every row of the relation being replaced, there is nothing
     /// to scope by — so callers of that path need not also set it.
     pub verify_every_row: bool,
+    /// Normalized package boundaries, member prefixes, and declared inter-package
+    /// dependencies to persist for this generation.
+    pub package_manifests: Option<devmap_extract::PackageManifestSet>,
 }
 
 /// What one generation write spent, charged to the relation that spent it.
@@ -3277,6 +3280,32 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "sample_edges_json",
         ],
     ),
+    (
+        "generation_packages",
+        &[
+            "generation_id",
+            "package_id",
+            "name",
+            "ecosystem",
+            "root_dir",
+            "manifest_path",
+            "is_root",
+        ],
+    ),
+    (
+        "generation_package_members",
+        &["generation_id", "package_id", "member_prefix"],
+    ),
+    (
+        "generation_package_deps",
+        &[
+            "generation_id",
+            "package_id",
+            "target_name",
+            "target_package_id",
+            "dep_kind",
+        ],
+    ),
     // v28's base tables, listed for the reason `edge_rows` is: the views above
     // are checked through `PRAGMA table_info`, which says nothing about what
     // they are views over, and a store whose payload tables had lost a column
@@ -3317,12 +3346,12 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     (
         "payload_literals",
         &[
+            "id",
             "payload_id",
             "line",
             "span_start",
             "value",
-            "qualified_name",
-            "symbol_name",
+            "symbol_ord",
         ],
     ),
     (

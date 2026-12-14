@@ -145,6 +145,15 @@ pub struct CommunityMemberCentrality {
     pub cross_community_inbound_degree: u32,
 }
 
+/// One bounded internal Louvain sub-cluster within a large declared package.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubClusterReport {
+    pub name: String,
+    pub area: String,
+    pub members: Vec<String>,
+    pub cohesion_score: f32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommunityReport {
     pub community_id: u32,
@@ -160,6 +169,18 @@ pub struct CommunityReport {
     /// degree descending, then internal degree descending, then path ascending.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_centrality: Vec<CommunityMemberCentrality>,
+    /// Declared package root directory when anchored to a non-root manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_root: Option<String>,
+    /// Stable package identifier when anchored to a non-root manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<String>,
+    /// Ecosystem of the owning package manifest (`rust`, `go`, `ts_workspace`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<String>,
+    /// Bounded internal Louvain sub-clusters for large packages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_clusters: Vec<SubClusterReport>,
 }
 
 /// The scalar half of [`AnalysisSummary`]: what a coverage disclosure needs.

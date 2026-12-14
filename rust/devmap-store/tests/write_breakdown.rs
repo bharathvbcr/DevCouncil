@@ -539,7 +539,7 @@ fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
     assert_integrity_ok(&inspect);
 
     let plan: Vec<String> = inspect
-        .prepare("EXPLAIN QUERY PLAN SELECT symbol_name FROM payload_literals WHERE value = ?1")
+        .prepare("EXPLAIN QUERY PLAN SELECT symbol_ord FROM payload_literals WHERE value = ?1")
         .unwrap()
         .query_map(["value-0-0"], |row| row.get::<_, String>(3))
         .unwrap()
