@@ -304,7 +304,7 @@ fn lift_member_access_expr(node: Node) -> Node {
         let count = parent.named_child_count();
         if count >= 2
             && parent
-                .named_child(count - 1)
+                .named_child(u32::try_from(count - 1).unwrap_or(u32::MAX))
                 .is_some_and(|member| member.id() == node.id())
         {
             return parent;

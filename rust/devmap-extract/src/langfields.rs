@@ -209,6 +209,7 @@ pub(crate) fn extract_field_type(
                 enclosing_symbol: Some(callable),
                 assigned_to: Some(field.name.clone()),
                 receiver_expr: None,
+                access_mode: None,
             });
         }
     }

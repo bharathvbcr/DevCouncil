@@ -1000,6 +1000,7 @@ pub(super) fn extract_node(
                                 enclosing_symbol: Some(qualified_name.clone()),
                                 assigned_to: None,
                                 receiver_expr: None,
+                                access_mode: None,
                             });
                         }
                     }
@@ -1142,6 +1143,7 @@ pub(super) fn extract_node(
                                 enclosing_symbol: Some(qualified_name.clone()),
                                 assigned_to: None,
                                 receiver_expr: None,
+                                access_mode: None,
                             });
                         }
                     }
@@ -1324,6 +1326,7 @@ pub(super) fn extract_node(
                             ),
                             assigned_to: binding,
                             receiver_expr: None,
+                            access_mode: None,
                         });
                     }
                 }
