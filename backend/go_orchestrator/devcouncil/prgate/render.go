@@ -136,6 +136,12 @@ func RenderMarkdown(r Report) string {
 		fmt.Fprintf(&b, "| Callers updated in diff | %d |\n", r.Summary.BreakingUpdatedCallers)
 		fmt.Fprintf(&b, "| API route contract mismatches | %d |\n", r.Summary.BreakingRouteMismatches)
 	}
+	if r.Summary.MutatingSeeds > 0 {
+		fmt.Fprintf(&b, "| Mutating seeds (advisory) | %d |\n", r.Summary.MutatingSeeds)
+	}
+	if r.Summary.UnrecordedSites > 0 {
+		fmt.Fprintf(&b, "| Unrecorded access sites (advisory) | %d |\n", r.Summary.UnrecordedSites)
+	}
 
 	if len(r.Blast.AffectedSubsystems) > 0 {
 		b.WriteString("\n#### Affected Subsystems\n\n")

@@ -540,6 +540,15 @@ func Evaluate(in EvalInput) Report {
 			DegradedCodes:    degradedCodes,
 		}
 	}
+	if in.AccessProvenance != nil {
+		for _, n := range ClassifyAccessProvenance(in.AccessProvenance) {
+			notices = append(notices, NoticeItem{
+				Code:    n.Code,
+				Path:    redactSecretPath(n.Path),
+				Message: n.Message,
+			})
+		}
+	}
 	notices = sortNoticeItems(notices)
 
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
@@ -567,6 +576,13 @@ func Evaluate(in EvalInput) Report {
 	cov := CoverageSummary{Measured: in.Range.CoverageMeasured, Status: "not measured"}
 	if in.Range.CoverageMeasured {
 		cov.Status = "measured"
+	}
+
+	var mutatingSeeds, readOnlySeeds, unrecordedSites int
+	if in.AccessProvenance != nil && in.AccessProvenance.Available {
+		mutatingSeeds = in.AccessProvenance.MutatingSeeds
+		readOnlySeeds = in.AccessProvenance.ReadOnlySeeds
+		unrecordedSites = in.AccessProvenance.UnrecordedSites
 	}
 
 	rep := Report{
@@ -605,6 +621,9 @@ func Evaluate(in EvalInput) Report {
 			BreakingBrokenCallers:   breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.BrokenCallersCount + b.TransitiveBrokenCallersCount }),
 			BreakingUpdatedCallers:  breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.UpdatedCallersCount }),
 			BreakingRouteMismatches: breakingCountField(breakingQ, func(b *BreakingQualification) int { return b.RouteMismatchesCount }),
+			MutatingSeeds:           mutatingSeeds,
+			ReadOnlySeeds:           readOnlySeeds,
+			UnrecordedSites:         unrecordedSites,
 		},
 	}
 
