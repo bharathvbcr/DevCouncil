@@ -3574,7 +3574,7 @@ impl StackedStore {
             let lang_ok = f.languages.is_empty()
                 || cached.languages_by_path.get(path).is_some_and(|lang| {
                     let lang = lang.to_lowercase();
-                    f.languages.iter().any(|wanted| *wanted == lang)
+                    f.languages.contains(&lang)
                 });
             path_ok && lang_ok
         };
@@ -6280,24 +6280,6 @@ enum ConflictDeltaKind {
     Deleted,
 }
 
-fn run_git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to spawn git {args:?} in {}", dir.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "git {:?} failed (status {}): {}",
-            args,
-            output.status,
-            stderr.trim()
-        );
-    }
-    Ok(output.stdout)
-}
-
 fn parse_nul_name_status(stdout: &[u8]) -> Vec<(String, ConflictDeltaKind)> {
     let mut out = Vec::new();
     let mut iter = stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
@@ -6406,11 +6388,11 @@ fn collect_target_dirty_nodes(
 
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
     if is_worktree {
-        let diff_out = run_git_bytes(git_dir, &["diff", "--name-status", "-z", base_ref, "--"])?;
+        let diff_out = run_git_checked(git_dir, &["diff", "--name-status", "-z", base_ref, "--"])?;
         for (p, k) in parse_nul_name_status(&diff_out) {
             delta_map.insert(p, k);
         }
-        if let Ok(untracked) = run_git_bytes(
+        if let Ok(untracked) = run_git_checked(
             git_dir,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         ) {
@@ -6423,9 +6405,9 @@ fn collect_target_dirty_nodes(
     } else {
         // Verify branch/rev exists before diffing.
         let verify_spec = format!("{target}^{{commit}}");
-        run_git_bytes(repo_root, &["rev-parse", "--verify", &verify_spec])
+        run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
             .with_context(|| format!("target revision or worktree not found: {target}"))?;
-        let diff_out = run_git_bytes(
+        let diff_out = run_git_checked(
             repo_root,
             &["diff", "--name-status", "-z", base_ref, target, "--"],
         )?;
@@ -6465,7 +6447,7 @@ fn collect_target_dirty_nodes(
         }
 
         let spec = format!("{base_ref}:{rel_path}");
-        let Ok(blob_bytes) = run_git_bytes(git_dir, &["show", &spec]) else {
+        let Ok(blob_bytes) = run_git_checked(git_dir, &["show", &spec]) else {
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
             continue;
         };
@@ -6475,7 +6457,7 @@ fn collect_target_dirty_nodes(
         };
 
         let diff_bytes = if is_worktree {
-            run_git_bytes(
+            run_git_checked(
                 git_dir,
                 &[
                     "diff",
@@ -6487,7 +6469,7 @@ fn collect_target_dirty_nodes(
                 ],
             )
         } else {
-            run_git_bytes(
+            run_git_checked(
                 repo_root,
                 &[
                     "diff",
@@ -6568,7 +6550,7 @@ pub fn query_semantic_conflicts(
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| {
-            run_git_bytes(repo_root, &["rev-parse", "HEAD"])
+            run_git_checked(repo_root, &["rev-parse", "HEAD"])
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok())
                 .map(|s| s.trim().to_string())
@@ -13683,7 +13665,7 @@ pub fn beta() -> i32 {
         run_git_ok(&anchor, &["commit", "-am", "edit beta"]);
         run_git_ok(&anchor, &["checkout", "main"]);
 
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
@@ -13743,7 +13725,7 @@ pub fn alpha() -> i32 {
         run_git_ok(&anchor, &["commit", "-am", "edit alpha"]);
         run_git_ok(&anchor, &["checkout", "main"]);
 
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
@@ -13812,7 +13794,7 @@ pub fn entry() -> i32 {
         run_git_ok(&anchor, &["commit", "-am", "edit entry"]);
         run_git_ok(&anchor, &["checkout", "main"]);
 
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let branch_report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
