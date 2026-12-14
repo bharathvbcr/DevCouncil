@@ -33,6 +33,7 @@ type ServerConfig struct {
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
 	Runner             Runner
+	Notifier           RelayNotifier
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -53,6 +54,10 @@ type prGateJob struct {
 	installation InstallationRef
 	owner        string
 	repoName     string
+	// headRef and crossRepository describe the pull request head branch for
+	// auto-fix intents; both are zero for merge_group jobs.
+	headRef         string
+	crossRepository bool
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -218,12 +223,14 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		baseRef      string
-		baseSHA      string
-		headSHA      string
-		pullNumber   int
-		repository   RepositoryBody
-		installation InstallationRef
+		baseRef         string
+		baseSHA         string
+		headSHA         string
+		pullNumber      int
+		headRef         string
+		crossRepository bool
+		repository      RepositoryBody
+		installation    InstallationRef
 	)
 
 	switch eventType {
@@ -246,6 +253,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		if pullNumber == 0 {
 			pullNumber = ev.Number
 		}
+		headRef = strings.TrimSpace(ev.PullRequest.Head.Ref)
+		crossRepository = ev.IsCrossRepository()
 		repository = ev.Repository
 		installation = ev.Installation
 
@@ -315,16 +324,18 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
 	if !s.enqueue(prGateJob{
-		deliveryID:   deliveryID,
-		eventType:    eventType,
-		baseRef:      baseRef,
-		baseSHA:      baseSHA,
-		headSHA:      headSHA,
-		pullNumber:   pullNumber,
-		repository:   repository,
-		installation: installation,
-		owner:        owner,
-		repoName:     repoName,
+		deliveryID:      deliveryID,
+		eventType:       eventType,
+		baseRef:         baseRef,
+		baseSHA:         baseSHA,
+		headSHA:         headSHA,
+		pullNumber:      pullNumber,
+		repository:      repository,
+		installation:    installation,
+		owner:           owner,
+		repoName:        repoName,
+		headRef:         headRef,
+		crossRepository: crossRepository,
 	}) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
@@ -429,6 +440,7 @@ func (s *Server) processJob(job prGateJob) {
 		dedupReq  CheckRunRequest
 	)
 
+	var runReport *prgate.Report
 	if s.cfg.Runner == nil {
 		prGateReq = buildDegradedCheckRun(job.headSHA, "DevCouncil PR Gate runner is not configured")
 		verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "DevCouncil Manvi verification runner is not configured")
@@ -464,6 +476,8 @@ func (s *Server) processJob(job prGateJob) {
 				if suite.PRGateErr != nil {
 					prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 				} else {
+					suiteReport := suite.PRGate
+					runReport = &suiteReport
 					prGateReq = s.buildReportCheckRun(ctx, job.headSHA, suite.PRGate)
 				}
 				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
@@ -475,6 +489,8 @@ func (s *Server) processJob(job prGateJob) {
 				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
 			} else {
+				reportCopy := report
+				runReport = &reportCopy
 				prGateReq = s.buildReportCheckRun(ctx, job.headSHA, report)
 				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report))
 			}
@@ -499,9 +515,26 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
+	// Structured auto-fix intent for failing pull_request Check Runs. Merge-group
+	// runs have no pull request branch to fix, so they never emit an intent.
+	var intent *AutoFixIntent
+	if job.eventType == "pull_request" && prGateReq.Conclusion == "failure" {
+		built := BuildAutoFixIntent(job, prGateReq, runReport, time.Now())
+		prGateReq.Output.Summary = AppendAutoFixIntentSummary(prGateReq.Output.Summary, built)
+		intent = &built
+	}
+
 	publishPRGateFinal(prGateReq)
 	publishAuxiliaryCheckRun(verifyReq)
 	publishAuxiliaryCheckRun(dedupReq)
+
+	if intent != nil && s.cfg.Notifier != nil {
+		// Best-effort relay notification: never fail Check Run delivery if the
+		// optional notification hook is unavailable.
+		notifyCtx, notifyCancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
+		notifyCancel()
+	}
 }
 
 func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGateJob) ([]SiblingPR, int, []string) {
