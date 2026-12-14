@@ -1087,6 +1087,10 @@ func TestTieredBlastSummaryPathsModeDefault(t *testing.T) {
 	rep := Evaluate(EvalInput{
 		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
 		Range: rng, Blast: richBlast(), Attestation: richBlastAttestation(),
+		// richBlast reports impact_incomplete. Since #334 an incomplete blast
+		// fails closed unless the waiver is set, and under the waiver the gap
+		// is the blast_impact_incomplete notice this test renders.
+		AllowIncompleteBlast: true,
 	})
 	if rep.Outcome != OutcomeSuccess {
 		t.Fatalf("outcome = %q, want success (%+v)", rep.Outcome, rep)
@@ -1176,6 +1180,9 @@ func TestTieredBlastSummarySymbolsModeOptInAndEscaping(t *testing.T) {
 		Mode: "enforce", BlastDetail: BlastDetailSymbols,
 		BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
 		Range: rng, Blast: b, Attestation: richBlastAttestation(),
+		// See TestTieredBlastSummaryPathsModeDefault: the waiver keeps #334's
+		// fail-closed default and lets impact_incomplete render as a notice.
+		AllowIncompleteBlast: true,
 	})
 	if rep.Outcome != OutcomeSuccess {
 		t.Fatalf("outcome = %q, want success", rep.Outcome)
