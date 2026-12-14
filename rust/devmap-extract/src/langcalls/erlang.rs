@@ -102,6 +102,7 @@ pub fn extract_erlang_call(
         caller_symbol,
         callee_name: site.callee,
         receiver_expr: site.receiver,
+        receiver_chain: None,
         span: node_span(site.span),
     });
 }

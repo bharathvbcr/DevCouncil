@@ -20,6 +20,8 @@
 //
 //   - A binary speaking a different schema is refused rather than decoded
 //     through the wrong shape.
+//go:generate go run ./gen
+
 package dcgrep
 
 import (
@@ -31,6 +33,7 @@ import (
 	"math"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -41,10 +44,6 @@ import (
 // it. It is declared here rather than at the call site so the message that
 // names the remedy and the code that reads it cannot drift apart.
 const BinaryEnv = "MANVI_GREP_BINARY"
-
-// SchemaVersion must match dcgrep's. A mismatch is refused rather than decoded
-// through the wrong shape.
-const SchemaVersion = 1
 
 // identity is how the binary names itself to a health probe. A binary that
 // answers with anything else is some other program that happens to sit at the
@@ -106,6 +105,17 @@ type Client struct {
 	maxOutput     int
 	maxListOutput int
 	maxStderr     int
+
+	// capsMu caches the binary's health-reported capabilities so callers do not
+	// pay a `health` probe on every search. Keyed by capsBinary so replacing
+	// Binary on a Client invalidates the cached probe.
+	capsMu               sync.Mutex
+	capsLoaded           bool
+	capsBinary           string
+	supportsExcludePaths bool
+
+	healthMu sync.Mutex
+	health   *HealthResult
 }
 
 // New builds a client with defaults.
@@ -114,45 +124,6 @@ func New(binary, root string) *Client {
 		Binary: binary, Root: root, Timeout: defaultTimeout,
 		maxOutput: maxOutput, maxListOutput: maxListOutput, maxStderr: maxStderr,
 	}
-}
-
-// Request is one search.
-type Request struct {
-	// Pattern is the regular expression to find.
-	Pattern string `json:"pattern"`
-	// Root is the repository. Set by Search from the client.
-	Root string `json:"root"`
-	// Path scopes the search under Root. Empty means the whole repository.
-	Path string `json:"path,omitempty"`
-	// MaxResults bounds the match list. Zero means the searcher's default.
-	MaxResults int `json:"max_results,omitempty"`
-	// IncludeIgnored searches files the ignore rules would exclude.
-	IncludeIgnored bool `json:"include_ignored,omitempty"`
-	// CaseInsensitive matches without regard to case.
-	CaseInsensitive bool `json:"case_insensitive,omitempty"`
-}
-
-// Match is one matching line.
-type Match struct {
-	Path       string `json:"path"`
-	LineNumber int    `json:"line_number"`
-	Line       string `json:"line"`
-	// LineTruncated marks a line the searcher clipped. A clipped line must
-	// never read as the whole line.
-	LineTruncated bool `json:"line_truncated,omitempty"`
-}
-
-// Skipped counts what the walk could not look inside. Every field is a hole in
-// the answer's coverage, reported so a caller never infers completeness from
-// the absence of a complaint.
-type Skipped struct {
-	TooLarge   int `json:"too_large"`
-	Binary     int `json:"binary"`
-	Unreadable int `json:"unreadable"`
-	// UnrepresentableName counts files whose names are not valid UTF-8, so a
-	// match is never reported under a path that names no file. Reachable on
-	// Linux, where filenames are bytes; not on macOS, which rejects them.
-	UnrepresentableName int `json:"unrepresentable_name"`
 }
 
 // Total is how many files went unsearched for any reason.
@@ -164,34 +135,13 @@ func (s Skipped) Total() int {
 	return s.TooLarge + s.Binary + s.Unreadable + s.UnrepresentableName
 }
 
-// Result is what the searcher returned.
-type Result struct {
-	OK      bool    `json:"ok"`
-	Error   string  `json:"error"`
-	Pattern string  `json:"pattern"`
-	Count   int     `json:"count"`
-	Matches []Match `json:"matches"`
-	// Truncated reports that the match limit stopped the walk early.
-	Truncated bool `json:"truncated"`
-	// Limit is the bound that did the stopping, present when Truncated is.
-	Limit         int `json:"limit"`
-	FilesSearched int `json:"files_searched"`
-	// FilesPruned counts files the searcher proved could not change the
-	// answer and so never opened. It is only ever set alongside Truncated.
-	//
-	// Carried separately from FilesSearched, and deliberately not added into
-	// Skipped.Total: a pruned file is not a hole in the coverage. Folding it
-	// into either number would make a caller report missing coverage that was
-	// proved absent, and leaving it out entirely would make FilesSearched look
-	// like the searcher had gone blind over most of the tree.
-	FilesPruned        int     `json:"files_pruned"`
-	Skipped            Skipped `json:"skipped"`
-	IgnoreRulesApplied bool    `json:"ignore_rules_applied"`
-}
-
 // ErrNoBinary is returned when no searcher is configured or none can be found.
 // Callers turn it into a message naming the remedy rather than an empty result.
 var ErrNoBinary = errors.New("no dcgrep binary configured")
+
+// ErrExcludePathsUnsupported is returned when a search requests ExcludePaths
+// against an older dcgrep binary that does not advertise exclude_paths support.
+var ErrExcludePathsUnsupported = errors.New("dcgrep binary does not support exclude_paths")
 
 func call[Req, Resp any](
 	ctx context.Context,
@@ -217,6 +167,15 @@ func call[Req, Resp any](
 // Every error here names a fault, and none of them is reachable by a search
 // that simply found nothing: that is a Result with Count zero.
 func (c *Client) Search(ctx context.Context, req Request) (*Result, error) {
+	if len(req.ExcludePaths) > 0 && !c.SupportsExcludePaths(ctx) {
+		if c == nil || c.Binary == "" {
+			return nil, ErrNoBinary
+		}
+		return nil, ErrExcludePathsUnsupported
+	}
+	if err := c.enforceSearchHealth(ctx, req); err != nil {
+		return nil, err
+	}
 	return call[Request, Result](ctx, c, "search", req, func(r *Request, root string) {
 		r.Root = root
 	})
@@ -318,6 +277,9 @@ func (c *Client) run(ctx context.Context, command string, req any, out any) erro
 func validate(out any) error {
 	switch reply := out.(type) {
 	case *Result:
+		if err := validSchemaVersion(reply.SchemaVersion); err != nil {
+			return err
+		}
 		if reply.Count != len(reply.Matches) {
 			return fmt.Errorf("searcher reported %d matches and sent %d", reply.Count, len(reply.Matches))
 		}
@@ -335,6 +297,9 @@ func validate(out any) error {
 		}
 		return validSkipped(reply.Skipped, reply.FilesSearched)
 	case *RankedResult:
+		if err := validSchemaVersion(reply.SchemaVersion); err != nil {
+			return err
+		}
 		if reply.Count != len(reply.Files) {
 			return fmt.Errorf("searcher reported %d ranked files and sent %d",
 				reply.Count, len(reply.Files))
@@ -429,6 +394,9 @@ func validate(out any) error {
 		}
 		return nil
 	case *IndexResult:
+		if err := validSchemaVersion(reply.SchemaVersion); err != nil {
+			return err
+		}
 		if reply.FilesIndexed > reply.FilesSeen {
 			return fmt.Errorf("index reported %d files indexed of %d seen",
 				reply.FilesIndexed, reply.FilesSeen)
@@ -489,6 +457,9 @@ func validate(out any) error {
 		}
 		return validLeftOut(reply.LexicalUnindexed, reply.LexicalUnindexedByClass)
 	case *ListResult:
+		if err := validSchemaVersion(reply.SchemaVersion); err != nil {
+			return err
+		}
 		if reply.Count != len(reply.Paths) {
 			return fmt.Errorf("searcher reported %d paths and sent %d", reply.Count, len(reply.Paths))
 		}
@@ -635,6 +606,13 @@ func validSkipped(skipped Skipped, filesSearched int) error {
 	return nil
 }
 
+func validSchemaVersion(version int) error {
+	if version != 0 && version != SchemaVersion {
+		return fmt.Errorf("searcher replied with schema %d, this harness speaks %d", version, SchemaVersion)
+	}
+	return nil
+}
+
 // okOf reads the ok flag and error text off whichever reply shape was decoded.
 //
 // A type switch rather than reflection or an interface on the wire structs:
@@ -673,30 +651,6 @@ func okOf(out any) (bool, string) {
 // inferring one from a tree it would have to be enormous to detect.
 const MaxListResults = 200000
 
-// ListRequest is one file listing.
-type ListRequest struct {
-	// Root is the repository. Set by List from the client.
-	Root string `json:"root"`
-	// Path scopes the listing under Root. Empty means the whole repository.
-	Path string `json:"path,omitempty"`
-	// MaxResults bounds the path list. Zero means the searcher's default.
-	MaxResults int `json:"max_results,omitempty"`
-	// IncludeIgnored lists files the ignore rules would exclude.
-	IncludeIgnored bool `json:"include_ignored,omitempty"`
-}
-
-// ListResult is the set of files a search would open.
-type ListResult struct {
-	OK                 bool     `json:"ok"`
-	Error              string   `json:"error"`
-	Count              int      `json:"count"`
-	Paths              []string `json:"paths"`
-	Truncated          bool     `json:"truncated"`
-	Limit              int      `json:"limit"`
-	Skipped            Skipped  `json:"skipped"`
-	IgnoreRulesApplied bool     `json:"ignore_rules_applied"`
-}
-
 // List enumerates the files a search would open.
 //
 // It exists so the harness has one answer to "what files are in this
@@ -705,136 +659,12 @@ type ListResult struct {
 // two readers of one repository, disagreeing, with no way for the agent
 // holding both answers to tell which was about the tree it was editing.
 func (c *Client) List(ctx context.Context, req ListRequest) (*ListResult, error) {
+	if err := c.enforceListHealth(ctx, req); err != nil {
+		return nil, err
+	}
 	return call[ListRequest, ListResult](ctx, c, "files", req, func(r *ListRequest, root string) {
 		r.Root = root
 	})
-}
-
-// IndexRequest builds the cached indexes for a repository.
-//
-// One request builds both: the trigram index the exact searcher uses to skip
-// files, and the ranked index Rank scores against. They are one artifact in
-// one published slot, so there is no way to hold a fresh one and a stale one.
-type IndexRequest struct {
-	// Root is the repository. Set by Index from the client.
-	Root string `json:"root"`
-	// MaxFiles bounds the build. Zero means the searcher's ceiling.
-	MaxFiles int `json:"max_files,omitempty"`
-	// Sparse is the output of a learned sparse encoder run offline against
-	// this repository. dc-sparse-encode writes it, on Apple silicon. Empty
-	// means the ranked index is built from the searcher's own tokeniser and
-	// BM25, which needs no model.
-	//
-	// The searcher never loads a model either way: a learned index carries
-	// the token and weight tables a query is scored against, so this path is
-	// read at build time and never again.
-	Sparse string `json:"sparse,omitempty"`
-}
-
-// IndexResult is what one index build did, including what it could not do.
-type IndexResult struct {
-	OK                 bool   `json:"ok"`
-	Error              string `json:"error"`
-	Engine             string `json:"engine"`
-	FilesSeen          int    `json:"files_seen"`
-	FilesIndexed       int    `json:"files_indexed"`
-	FilesUnindexed     int    `json:"files_unindexed"`
-	WalkErrors         int    `json:"walk_errors"`
-	TraversalComplete  bool   `json:"traversal_complete"`
-	LimitReason        string `json:"limit_reason"`
-	InputBytes         int64  `json:"input_bytes"`
-	Postings           int    `json:"postings"`
-	CacheWarning       string `json:"cache_warning"`
-	LexicalFiles       int    `json:"lexical_files"`
-	LexicalPostings    int    `json:"lexical_postings"`
-	LexicalUnindexed   int    `json:"lexical_unindexed"`
-	LexicalLimitReason string `json:"lexical_limit_reason"`
-	LexicalVocabulary  string `json:"lexical_vocabulary"`
-	// LexicalModel names the encoder whose weights were imported, and is
-	// empty when the searcher computed them itself.
-	LexicalModel string `json:"lexical_model"`
-	// LexicalUnmatched counts documents the encoding described that the walk
-	// never reached — deleted, ignored, or never in this repository. They are
-	// dropped rather than indexed, so a large number means the encoding is
-	// stale and the ranking covers less than the caller expects.
-	LexicalUnmatched int `json:"lexical_unmatched"`
-	// LexicalUnindexedByClass explains LexicalUnindexed by cause, with the first
-	// paths of each. Empty from a searcher that predates it.
-	LexicalUnindexedByClass map[string]LeftOut `json:"lexical_unindexed_by_class"`
-}
-
-// LeftOut is one cause for an admissible file being absent from the ranked
-// index: how many, and the first few by repository-relative path.
-type LeftOut struct {
-	Count  int      `json:"count"`
-	Sample []string `json:"sample"`
-}
-
-// RankedRequest asks which files are about something.
-type RankedRequest struct {
-	// Query is words, not a regular expression.
-	Query string `json:"query"`
-	// Root is the repository. Set by Rank from the client.
-	Root string `json:"root"`
-	// Path scopes the ranking under Root.
-	Path string `json:"path,omitempty"`
-	// MaxResults bounds the file list. Zero means the searcher's default.
-	MaxResults int `json:"max_results,omitempty"`
-}
-
-// RankedFile is one file and how much it is about the query.
-type RankedFile struct {
-	Path  string  `json:"path"`
-	Score float64 `json:"score"`
-	// TermsPresent is how many of the query's terms this file holds.
-	TermsPresent int `json:"terms_present"`
-	// Stale marks a file whose indexed copy is no longer what is on disk.
-	// The file is still ranked — it was about the query when it was read —
-	// but quoting it without reading it first quotes history.
-	Stale bool `json:"stale"`
-}
-
-// RankedResult is one ranking.
-type RankedResult struct {
-	OK        bool         `json:"ok"`
-	Error     string       `json:"error"`
-	Query     string       `json:"query"`
-	Count     int          `json:"count"`
-	Files     []RankedFile `json:"files"`
-	Truncated bool         `json:"truncated"`
-	Limit     int          `json:"limit"`
-	// Vocabulary names the term space the ranking used, so a caller can tell
-	// a BM25 ranking from a learned one without asking a second question.
-	Vocabulary string `json:"vocabulary"`
-	// FilesIndexed is the documents the ranking drew on.
-	FilesIndexed int `json:"files_indexed"`
-	// FilesSeen is the files the build that wrote the index reached, indexable
-	// or not. Zero when the searcher predates the field.
-	FilesSeen int `json:"files_seen"`
-	// Complete is true only when the searcher said so: no ceiling stopped the
-	// build that wrote this index, the walk read everything it was shown, and no
-	// admissible file was left out. "Admissible" is the searcher's own rule —
-	// text, so a binary or non-UTF-8 file is not a shortfall. A reply that omits
-	// the field decodes to false, which is the safe reading — a ranking over part
-	// of the repository must never be mistaken for one over all of it because an
-	// older searcher had no way to say otherwise.
-	Complete bool `json:"complete"`
-	// LexicalLimitReason names the ceiling that ended the build when Complete is
-	// false: "lexical_postings" or "lexical_bytes" for the ranked index's own,
-	// or "files", "duration" or "input_bytes" for the walk's. Empty does not mean
-	// complete; read Complete.
-	LexicalLimitReason string `json:"lexical_limit_reason"`
-	// WalkErrors is the directory entries the build's walk could not read.
-	// Whatever was under one is absent from the ranking and from FilesSeen.
-	WalkErrors int `json:"walk_errors"`
-	// LexicalUnindexed is the admissible files the walk reached and the ranking
-	// does not contain: unreadable, over the read bound, changed mid-read, over
-	// the per-document term cap, or missing from an imported encoding.
-	LexicalUnindexed int `json:"lexical_unindexed"`
-	TermsUnknown     int `json:"terms_unknown"`
-	TermsTotal       int `json:"terms_total"`
-	TermsDropped     int `json:"terms_dropped"`
-	StaleFiles       int `json:"stale_files"`
 }
 
 // Partial says, in a sentence a caller can put in front of a reader, that the
@@ -898,43 +728,230 @@ func (c *Client) Rank(ctx context.Context, req RankedRequest) (*RankedResult, er
 	})
 }
 
-// Available reports whether the searcher can be reached, by asking it to
-// identify itself rather than by the absence of an error.
-func (c *Client) Available(ctx context.Context) error {
+// Health probes the searcher's identity, wire schema version, limits, and
+// advertised capabilities, caching the verified result on the client.
+func (c *Client) Health(ctx context.Context) (*HealthResult, error) {
 	if c == nil || c.Binary == "" {
-		return ErrNoBinary
+		return nil, ErrNoBinary
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	// #nosec G204 -- the configured binary and a literal subcommand.
-	cmd := exec.CommandContext(ctx, c.Binary, "health")
+	cmd := exec.CommandContext(probeCtx, c.Binary, "health")
 	proc.ConfigureGroup(cmd)
 	stdout := &proc.CappedBuffer{Limit: c.stderrBound()}
 	cmd.Stdout = stdout
 	cmd.WaitDelay = waitDelay
-	if runErr, timedOut := proc.RunBounded(ctx, cmd.Run); timedOut {
-		return errors.New("health probe timed out")
+	if runErr, timedOut := proc.RunBounded(probeCtx, cmd.Run); timedOut {
+		return nil, errors.New("health probe timed out")
 	} else if runErr != nil {
-		return runErr
+		return nil, runErr
 	}
 
-	var health struct {
-		OK            bool   `json:"ok"`
-		Searcher      string `json:"searcher"`
-		SchemaVersion int    `json:"schema_version"`
-	}
+	var health HealthResult
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &health); err != nil {
-		return fmt.Errorf("unparseable health reply: %w", err)
+		return nil, fmt.Errorf("unparseable health reply: %w", err)
 	}
 	if !health.OK || health.Searcher != identity {
-		return fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Searcher, identity)
+		return nil, fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Searcher, identity)
 	}
 	if health.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
+		return nil, fmt.Errorf("%s speaks schema %d, this harness speaks %d",
 			c.Binary, health.SchemaVersion, SchemaVersion)
 	}
+	if health.Limits.MaxResults < 0 || health.Limits.MaxListResults < 0 {
+		return nil, fmt.Errorf("%s reported negative limits (max_results=%d, max_list_results=%d)",
+			c.Binary, health.Limits.MaxResults, health.Limits.MaxListResults)
+	}
+	if health.Limits.MaxResults > 0 && health.Limits.MaxListResults > 0 &&
+		health.Limits.MaxListResults <= health.Limits.MaxResults {
+		return nil, fmt.Errorf("%s reported max_list_results=%d <= max_results=%d",
+			c.Binary, health.Limits.MaxListResults, health.Limits.MaxResults)
+	}
+
+	c.healthMu.Lock()
+	c.health = &health
+	c.healthMu.Unlock()
+	return &health, nil
+}
+
+// Available reports whether the searcher can be reached, by asking it to
+// identify itself rather than by the absence of an error.
+func (c *Client) Available(ctx context.Context) error {
+	health, err := c.Health(ctx)
+	if err != nil {
+		return err
+	}
+	c.capsMu.Lock()
+	c.capsLoaded = true
+	c.capsBinary = c.Binary
+	c.supportsExcludePaths = health.Capabilities.ExcludePaths
+	c.capsMu.Unlock()
 	return nil
+}
+
+func (c *Client) cachedHealth() *HealthResult {
+	if c == nil {
+		return nil
+	}
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	return c.health
+}
+
+func requestNeedsSearchCapabilities(req Request) bool {
+	return req.FixedStrings ||
+		req.IncludeHidden ||
+		req.PreserveWhitespace ||
+		req.PrecomposeUnicode ||
+		req.IncludeDevcouncil ||
+		req.IgnoreDotIgnore ||
+		req.IncludeGitTracked
+}
+
+func requestNeedsListCapabilities(req ListRequest) bool {
+	return req.IncludeHidden ||
+		req.IncludeOversized ||
+		req.IncludeSymlinks ||
+		req.PrecomposeUnicode ||
+		req.IncludeDevcouncil ||
+		req.IgnoreDotIgnore
+}
+
+func (c *Client) enforceSearchHealth(ctx context.Context, req Request) error {
+	h := c.cachedHealth()
+	if h == nil && requestNeedsSearchCapabilities(req) {
+		var err error
+		h, err = c.Health(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if h == nil {
+		return nil
+	}
+	return h.CheckSearchRequest(req)
+}
+
+func (c *Client) enforceListHealth(ctx context.Context, req ListRequest) error {
+	h := c.cachedHealth()
+	if h == nil && requestNeedsListCapabilities(req) {
+		var err error
+		h, err = c.Health(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if h == nil {
+		return nil
+	}
+	return h.CheckListRequest(req)
+}
+
+// CheckSearchRequest verifies that a search request does not exceed the
+// binary's reported max_results ceiling or use capabilities it does not advertise.
+func (h *HealthResult) CheckSearchRequest(req Request) error {
+	if h == nil {
+		return nil
+	}
+	if h.Limits.MaxResults > 0 && req.MaxResults > h.Limits.MaxResults {
+		return fmt.Errorf("requested max_results %d exceeds searcher limit %d",
+			req.MaxResults, h.Limits.MaxResults)
+	}
+	checks := []struct {
+		used      bool
+		supported bool
+		name      string
+	}{
+		{req.FixedStrings, h.Capabilities.FixedStrings, "fixed_strings"},
+		{req.IncludeHidden, h.Capabilities.IncludeHidden, "include_hidden"},
+		{req.PreserveWhitespace, h.Capabilities.PreserveWhitespace, "preserve_whitespace"},
+		{req.PrecomposeUnicode, h.Capabilities.PrecomposeUnicode, "precompose_unicode"},
+		{req.IncludeDevcouncil, h.Capabilities.IncludeDevcouncil, "include_devcouncil"},
+		{req.IgnoreDotIgnore, h.Capabilities.IgnoreDotIgnore, "ignore_dot_ignore"},
+		{req.IncludeGitTracked, h.Capabilities.IncludeGitTracked, "include_git_tracked"},
+		{len(req.ExcludePaths) > 0, h.Capabilities.ExcludePaths, "exclude_paths"},
+	}
+	for _, check := range checks {
+		if check.used && !check.supported {
+			return fmt.Errorf("searcher does not advertise capability %q", check.name)
+		}
+	}
+	return nil
+}
+
+// CheckListRequest verifies that a files listing request does not exceed the
+// binary's reported max_list_results ceiling or use capabilities it does not advertise.
+func (h *HealthResult) CheckListRequest(req ListRequest) error {
+	if h == nil {
+		return nil
+	}
+	if h.Limits.MaxListResults > 0 && req.MaxResults > h.Limits.MaxListResults {
+		return fmt.Errorf("requested max_results %d exceeds searcher list limit %d",
+			req.MaxResults, h.Limits.MaxListResults)
+	}
+	checks := []struct {
+		used      bool
+		supported bool
+		name      string
+	}{
+		{req.IncludeHidden, h.Capabilities.IncludeHidden, "include_hidden"},
+		{req.IncludeOversized, h.Capabilities.IncludeOversized, "include_oversized"},
+		{req.IncludeSymlinks, h.Capabilities.IncludeSymlinks, "include_symlinks"},
+		{req.PrecomposeUnicode, h.Capabilities.PrecomposeUnicode, "precompose_unicode"},
+		{req.IncludeDevcouncil, h.Capabilities.IncludeDevcouncil, "include_devcouncil"},
+		{req.IgnoreDotIgnore, h.Capabilities.IgnoreDotIgnore, "ignore_dot_ignore"},
+	}
+	for _, check := range checks {
+		if check.used && !check.supported {
+			return fmt.Errorf("searcher does not advertise capability %q", check.name)
+		}
+	}
+	return nil
+}
+
+// SupportsExcludePaths reports whether the configured dcgrep binary advertises
+// the exclude_paths capability in its health response. The probe result is
+// cached per (Client, Binary) so repeated searches do not re-exec `health`.
+func (c *Client) SupportsExcludePaths(ctx context.Context) bool {
+	if c == nil || c.Binary == "" {
+		return false
+	}
+	binary := c.Binary
+	c.capsMu.Lock()
+	if c.capsLoaded && c.capsBinary == binary {
+		supported := c.supportsExcludePaths
+		c.capsMu.Unlock()
+		return supported
+	}
+	c.capsMu.Unlock()
+
+	health, err := c.Health(ctx)
+	if err != nil {
+		// Do not cache a transient caller cancellation as permanent lack of support.
+		if ctx.Err() != nil {
+			return false
+		}
+		c.capsMu.Lock()
+		if c.Binary == binary {
+			c.capsLoaded = true
+			c.capsBinary = binary
+			c.supportsExcludePaths = false
+		}
+		c.capsMu.Unlock()
+		return false
+	}
+
+	supported := health.Capabilities.ExcludePaths
+	c.capsMu.Lock()
+	if c.Binary == binary {
+		c.capsLoaded = true
+		c.capsBinary = binary
+		c.supportsExcludePaths = supported
+	}
+	c.capsMu.Unlock()
+	return supported
 }
 
 // outputBound, listOutputBound and stderrBound resolve the per-invocation

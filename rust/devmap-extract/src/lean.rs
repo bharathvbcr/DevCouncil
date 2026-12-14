@@ -318,6 +318,7 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                     body_signature: None,
                     declaration_hash: None,
                     return_type: None,
+                    php_namespace: None,
                 });
             } else {
                 truncated += 1;
@@ -444,6 +445,7 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                                             caller_symbol: Some(qualified_name.clone()),
                                             callee_name: bare_str,
                                             receiver_expr,
+                                            receiver_chain: None,
                                             span: Span {
                                                 start_byte: tt.start,
                                                 end_byte: tt.end,
@@ -499,6 +501,7 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                                     caller_symbol: Some(qualified_name.clone()),
                                     callee_name: callee_bare,
                                     receiver_expr,
+                                    receiver_chain: None,
                                     span: Span {
                                         start_byte: bt.start,
                                         end_byte: bt.end,
