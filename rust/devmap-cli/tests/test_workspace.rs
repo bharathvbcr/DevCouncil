@@ -926,3 +926,297 @@ fn cli_workspace_sync_and_check_freshness_flags() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cli_federate_clones_supports_near_blocks_include_tests_and_validates_args() {
+    let base = scratch("cli-federate-clones-near");
+    let repo_a = base.join("repo-a");
+    let repo_b = base.join("repo-b");
+
+    let near_a = r#"export function aggregateA(items: number[], factor: number, offset: number): number {
+    let sum = 0;
+    let count = 0;
+    let peak = 0;
+    for (let i = 0; i < items.length; i++) {
+        const current = items[i] * factor + offset;
+        if (current > 10) {
+            sum += current;
+            count += 1;
+            if (current > peak) {
+                peak = current;
+            }
+        } else if (current > 0) {
+            sum += current * 2;
+        }
+    }
+    if (count === 0) {
+        return 0;
+    }
+    return sum / count + peak;
+}
+"#;
+    let near_b = r#"export function aggregateB(items: number[], factor: number, offset: number): number {
+    let sum = 0;
+    let count = 0;
+    let peak = 0;
+    for (let i = 0; i < items.length; i++) {
+        const current = items[i] * factor + offset;
+        if (current > 10) {
+            sum += current;
+            count += 1;
+            if (current > peak) {
+                peak = current;
+            }
+        } else if (current > 0) {
+            sum += current * 2;
+            count += 0;
+        }
+    }
+    if (count === 0) {
+        return 0;
+    }
+    return sum / count + peak;
+}
+"#;
+    let shared_loop = r#"    for (let idx = 0; idx < records.length; idx++) {
+        const entry = records[idx] * 2 + 1;
+        if (entry > 25) {
+            acc += entry * 3 - 2;
+            hits += 1;
+            if (entry > maxSeen) {
+                maxSeen = entry;
+            }
+        } else if (entry < -15) {
+            acc -= entry * 2 + 1;
+            misses += 1;
+        } else if (entry > 0) {
+            acc += entry + 4;
+        } else {
+            acc -= 1;
+        }
+    }"#;
+    let block_a = format!(
+        "export function runAlpha(records: number[]): number {{\n\
+         let acc = 10;\n\
+         let hits = 0;\n\
+         let misses = 0;\n\
+         let maxSeen = 0;\n\
+         {shared_loop}\n\
+         return acc + hits - misses + maxSeen + 1;\n\
+         }}\n"
+    );
+    let block_b = format!(
+        "export function runBeta(records: number[], tag: string): string {{\n\
+         let acc = 0;\n\
+         let hits = 0;\n\
+         let misses = 0;\n\
+         let maxSeen = 0;\n\
+         const prefix = tag.trim();\n\
+         {shared_loop}\n\
+         return prefix + ':' + String(acc * 2 + hits + misses + maxSeen);\n\
+         }}\n"
+    );
+    let test_dup = r#"export function testHelper(items: number[]): number {
+    let acc = 0;
+    for (let i = 0; i < items.length; i++) {
+        if (items[i] % 2 === 0) {
+            acc += items[i] * 7 + 3;
+        } else {
+            acc -= items[i] * 5;
+        }
+    }
+    return acc;
+}
+"#;
+
+    build_repo(
+        &repo_a,
+        &[
+            ("src/core.ts", &format!("{near_a}\n{block_a}\n")),
+            ("tests/helper.test.ts", test_dup),
+        ],
+    );
+    build_repo(
+        &repo_b,
+        &[
+            ("src/core.ts", &format!("{near_b}\n{block_b}\n")),
+            ("tests/helper.test.ts", test_dup),
+        ],
+    );
+
+    let ws_path = base.join("workspace.json");
+    std::fs::write(
+        &ws_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "repos": [
+                {"name": "repo-a", "root": repo_a},
+                {"name": "repo-b", "root": repo_b},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+
+    // 1. `--kind near --cross-repo-only` returns real near-clone group with similarity.
+    let near_out = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--kind",
+            "near",
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run federate clones --kind near");
+    assert!(
+        near_out.status.success(),
+        "near clones failed: {}",
+        String::from_utf8_lossy(&near_out.stderr)
+    );
+    let near_json: serde_json::Value = serde_json::from_slice(&near_out.stdout).unwrap();
+    assert!(
+        near_json["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["kind"] == "Near"
+                && g["cross_repo"] == true
+                && g["repo_count"] == 2
+                && g["similarity"].as_f64().is_some_and(|s| s >= 0.80)),
+        "expected cross-repo near group: {near_json:#}"
+    );
+
+    // 2. `--granularity blocks --cross-repo-only` returns cross-repo block clones.
+    let blocks_out = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--granularity",
+            "blocks",
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run federate clones --granularity blocks");
+    assert!(blocks_out.status.success());
+    let blocks_json: serde_json::Value = serde_json::from_slice(&blocks_out.stdout).unwrap();
+    assert!(
+        blocks_json["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["is_block"] == true
+                && g["cross_repo"] == true
+                && g["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|m| m["is_block"] == true && m["block_kind"].is_string())),
+        "expected cross-repo block group: {blocks_json:#}"
+    );
+
+    // 3. Test paths excluded by default and included with `--include-tests`.
+    let default_out = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run federate clones default");
+    assert!(default_out.status.success());
+    let default_json: serde_json::Value = serde_json::from_slice(&default_out.stdout).unwrap();
+    assert!(default_json["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|g| g["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["symbol_name"] != "testHelper")));
+
+    let include_tests_out = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--cross-repo-only",
+            "--include-tests",
+        ])
+        .output()
+        .expect("run federate clones --include-tests");
+    assert!(include_tests_out.status.success());
+    let include_tests_json: serde_json::Value =
+        serde_json::from_slice(&include_tests_out.stdout).unwrap();
+    assert!(include_tests_json["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["symbol_name"] == "testHelper")));
+
+    // 4. Invalid --kind, --granularity, and --min-similarity are rejected.
+    for bad_args in [
+        vec![
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--kind",
+            "bogus",
+        ],
+        vec![
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--granularity",
+            "lines",
+        ],
+        vec![
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--min-similarity",
+            "0.0",
+        ],
+        vec![
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--min-similarity",
+            "1.5",
+        ],
+    ] {
+        let out = std::process::Command::new(bin)
+            .args(&bad_args)
+            .output()
+            .expect("run invalid federate clones");
+        assert!(
+            !out.status.success(),
+            "expected failure for {bad_args:?}, got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

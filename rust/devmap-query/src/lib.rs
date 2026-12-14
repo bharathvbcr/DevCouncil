@@ -116,12 +116,13 @@ pub use federate::{
     federate_clones, federate_clones_in, federate_clones_with_opts, federate_dead,
     federate_dead_in, federate_dead_with_opts, federate_impact, federate_impact_in,
     federate_impact_with_opts, federate_status, federate_status_in, federate_status_with_opts,
-    FederateOptions, FederatedCloneGroup, FederatedCloneMember, FederatedCloneReport,
-    FederatedConsumerKind, FederatedDeadConsumer, FederatedDeadReport, FederatedDefinition,
-    FederatedDegradedRepo, FederatedExportLiveness, FederatedExportedSymbol, FederatedHitKind,
-    FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec, FederatedRepoStatus,
-    FederatedStatusReport, FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement,
-    WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_REEXPORT_HOPS,
+    FederateOptions, FederatedCloneGroup, FederatedCloneMember, FederatedCloneOptions,
+    FederatedCloneReport, FederatedConsumerKind, FederatedDeadConsumer, FederatedDeadReport,
+    FederatedDefinition, FederatedDegradedRepo, FederatedExportLiveness, FederatedExportedSymbol,
+    FederatedHitKind, FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec,
+    FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest, Freshness,
+    OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT,
+    MAX_REEXPORT_HOPS,
 };
 pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
 pub use lean_tcb::{

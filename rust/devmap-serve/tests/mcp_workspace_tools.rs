@@ -313,3 +313,201 @@ async fn a_pinned_server_reads_other_repositories_only_when_opted_in() {
         assert_eq!(result["isError"], json!(false), "{tool}: {result}");
     }
 }
+
+#[tokio::test]
+async fn workspace_clones_supports_near_blocks_include_tests_and_rejects_invalid_params() {
+    let ws = fixture("clones-near-blocks");
+    let near_a = r#"export function aggregateA(items: number[], factor: number, offset: number): number {
+    let sum = 0;
+    let count = 0;
+    let peak = 0;
+    for (let i = 0; i < items.length; i++) {
+        const current = items[i] * factor + offset;
+        if (current > 10) {
+            sum += current;
+            count += 1;
+            if (current > peak) {
+                peak = current;
+            }
+        } else if (current > 0) {
+            sum += current * 2;
+        }
+    }
+    if (count === 0) {
+        return 0;
+    }
+    return sum / count + peak;
+}
+"#;
+    let near_b = r#"export function aggregateB(items: number[], factor: number, offset: number): number {
+    let sum = 0;
+    let count = 0;
+    let peak = 0;
+    for (let i = 0; i < items.length; i++) {
+        const current = items[i] * factor + offset;
+        if (current > 10) {
+            sum += current;
+            count += 1;
+            if (current > peak) {
+                peak = current;
+            }
+        } else if (current > 0) {
+            sum += current * 2;
+            count += 0;
+        }
+    }
+    if (count === 0) {
+        return 0;
+    }
+    return sum / count + peak;
+}
+"#;
+    let shared_loop = r#"    for (let idx = 0; idx < records.length; idx++) {
+        const entry = records[idx] * 2 + 1;
+        if (entry > 25) {
+            acc += entry * 3 - 2;
+            hits += 1;
+            if (entry > maxSeen) {
+                maxSeen = entry;
+            }
+        } else if (entry < -15) {
+            acc -= entry * 2 + 1;
+            misses += 1;
+        } else if (entry > 0) {
+            acc += entry + 4;
+        } else {
+            acc -= 1;
+        }
+    }"#;
+    let block_a = format!(
+        "export function runAlpha(records: number[]): number {{\n\
+         let acc = 10;\n\
+         let hits = 0;\n\
+         let misses = 0;\n\
+         let maxSeen = 0;\n\
+         {shared_loop}\n\
+         return acc + hits - misses + maxSeen + 1;\n\
+         }}\n"
+    );
+    let block_b = format!(
+        "export function runBeta(records: number[], tag: string): string {{\n\
+         let acc = 0;\n\
+         let hits = 0;\n\
+         let misses = 0;\n\
+         let maxSeen = 0;\n\
+         const prefix = tag.trim();\n\
+         {shared_loop}\n\
+         return prefix + ':' + String(acc * 2 + hits + misses + maxSeen);\n\
+         }}\n"
+    );
+    let test_dup = r#"export function testHelper(items: number[]): number {
+    let acc = 0;
+    for (let i = 0; i < items.length; i++) {
+        if (items[i] % 2 === 0) {
+            acc += items[i] * 7 + 3;
+        } else {
+            acc -= items[i] * 5;
+        }
+    }
+    return acc;
+}
+"#;
+
+    workspace_fixture::index(
+        &ws.app,
+        &[
+            ("src/core.ts", &format!("{near_a}\n{block_a}\n")),
+            ("tests/helper.test.ts", test_dup),
+        ],
+    );
+    workspace_fixture::index(
+        &ws.lib,
+        &[
+            ("src/core.ts", &format!("{near_b}\n{block_b}\n")),
+            ("tests/helper.test.ts", test_dup),
+        ],
+    );
+
+    let app = ws.app.display().to_string();
+
+    // 1. kind: "near" returns cross-repo near-clone with similarity populated.
+    let near = call(
+        "devmap_workspace_clones",
+        json!({"repo_path": app, "kind": "near", "cross_repo_only": true}),
+    )
+    .await;
+    let near = ok(&near);
+    assert!(
+        near["groups"].as_array().unwrap().iter().any(|g| {
+            g["kind"] == "Near"
+                && g["cross_repo"] == true
+                && g["repo_count"] == 2
+                && g["similarity"].as_f64().is_some_and(|s| s >= 0.80)
+        }),
+        "expected cross-repo near group via MCP: {near}"
+    );
+
+    // 2. granularity: "blocks" returns block clones.
+    let blocks = call(
+        "devmap_workspace_clones",
+        json!({"repo_path": app, "granularity": "blocks", "cross_repo_only": true}),
+    )
+    .await;
+    let blocks = ok(&blocks);
+    assert!(
+        blocks["groups"].as_array().unwrap().iter().any(|g| {
+            g["is_block"] == true
+                && g["cross_repo"] == true
+                && g["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|m| m["is_block"] == true && m["block_kind"].is_string())
+        }),
+        "expected cross-repo block group via MCP: {blocks}"
+    );
+
+    // 3. Test paths excluded by default and included with include_tests: true.
+    let no_tests = call(
+        "devmap_workspace_clones",
+        json!({"repo_path": app, "cross_repo_only": true}),
+    )
+    .await;
+    let no_tests = ok(&no_tests);
+    assert!(no_tests["groups"].as_array().unwrap().iter().all(|g| {
+        g["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["symbol_name"] != "testHelper")
+    }));
+
+    let with_tests = call(
+        "devmap_workspace_clones",
+        json!({"repo_path": app, "cross_repo_only": true, "include_tests": true}),
+    )
+    .await;
+    let with_tests = ok(&with_tests);
+    assert!(with_tests["groups"].as_array().unwrap().iter().any(|g| {
+        g["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["symbol_name"] == "testHelper")
+    }));
+
+    // 4. Invalid kind, granularity, and min_similarity are rejected.
+    for bad in [
+        json!({"repo_path": app, "kind": "bogus"}),
+        json!({"repo_path": app, "granularity": "lines"}),
+        json!({"repo_path": app, "min_similarity": 0.0}),
+        json!({"repo_path": app, "min_similarity": 1.2}),
+    ] {
+        let res = call("devmap_workspace_clones", bad.clone()).await;
+        assert_eq!(
+            res["isError"],
+            json!(true),
+            "expected error for {bad}: {res}"
+        );
+    }
+}
