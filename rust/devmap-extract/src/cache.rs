@@ -1031,7 +1031,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// constructor parameter beside its class-scoped field ref. A v117 row carries
 /// none of the namespace facts, so the index would treat every PHP class as
 /// global. (Its branch did not bump; the merge takes 118.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "118";
+/// v119 adds optional C++ template metadata (`cpp_template_fn_facts`,
+/// `cpp_call_type_args`) for propagating call-site template type arguments into
+/// factory resolution, and emits `ReferenceKind::Constructor` and `ExtractedCall`
+/// for C++ `compound_literal_expression` (`Service{1}`) and stack direct/brace
+/// initializers (`Service s(1)`, `Service s{1}`). A v118 row carries empty C++
+/// template facts and no RAII/brace constructor edges.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "119";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

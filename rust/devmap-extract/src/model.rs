@@ -1205,6 +1205,25 @@ pub struct KotlinCallTypeArg {
     pub class_arg_types: Vec<(usize, String)>,
 }
 
+/// Structured template type-parameter list for a C++ template function or
+/// method declaration (`template <typename T, class U> ...`), keyed by its
+/// qualified symbol name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CppTemplateFnFact {
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
+}
+
+/// Explicit template type arguments (`fn<T>()`, `std::make_unique<Service>(1)`)
+/// recorded at a C++ call site, keyed by the call expression's `start_byte`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CppCallTypeArg {
+    pub start_byte: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_args: Vec<String>,
+}
+
 /// Whether a dotted receiver chain represents a value/field traversal
 /// (`ctx.engine`) or a package/namespace type qualifier
 /// (`java.util.Collections`, `System.Console`).
@@ -2243,6 +2262,12 @@ pub struct Extraction {
     /// Explicit type arguments and `T::class.java` arguments at Kotlin call sites.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kotlin_call_type_args: Vec<KotlinCallTypeArg>,
+    /// Structured template type-parameter lists for C++ template functions and methods.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpp_template_fn_facts: Vec<CppTemplateFnFact>,
+    /// Explicit template type arguments recorded at C++ call sites (`fn<T>()`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpp_call_type_args: Vec<CppCallTypeArg>,
     /// Structured `typealias` records a Swift file declares, sorted. A member
     /// alias (`extension Depot { typealias Stock = Lot }`) stores its owning
     /// type (`Depot`) and target (`Lot`) so the resolver resolves it inside

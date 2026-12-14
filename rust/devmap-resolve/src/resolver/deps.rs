@@ -350,6 +350,8 @@ pub(super) enum TableId {
     PhpFqnTypes = 141,
     PhpFqnFunctions = 142,
     PhpTypeMembers = 143,
+    CppTemplateFnFacts = 144,
+    CppBindingTypeArgs = 145,
 }
 
 #[inline]
