@@ -40,16 +40,17 @@ pub use csr::{
     FastBitSet, IncrementalDigestEngine, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
 pub use db::{
-    checked_min_confidence, current_git_head, AskFtsCandidate, AskFtsPage, BuildHistoryRow,
-    CallersPage, DeadFilter, DeadPage, FileEdges, FileSymbolsPage, GenerationWriteOpts,
-    KeywordNarrowing, LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage,
-    PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede,
-    PendingWatermark, QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing,
-    SearchPage, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredGraphNode,
-    StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan, StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow,
-    UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode,
-    WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS,
-    RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
+    checked_min_confidence, current_git_head, AskFtsCandidate, AskFtsOptions, AskFtsPage,
+    BuildHistoryRow, CallersPage, DeadFilter, DeadPage, FileEdges, FileSymbolsPage,
+    GenerationKindStats, GenerationWriteOpts, KeywordNarrowing, LiteralPage,
+    MissingDeclaredIndexes, MultiFileSymbolsPage, PageSizeConversion, PendingClaim,
+    PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
+    QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
+    SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredGraphNode,
+    StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan, StoredSymbol,
+    StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema,
+    VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult, WriteBreakdown,
+    WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

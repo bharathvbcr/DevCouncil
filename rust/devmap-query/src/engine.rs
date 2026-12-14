@@ -4377,45 +4377,58 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<SymbolHit>> {
         self.exit(|| {
             self.cancel.check()?;
-            let Some((mut snapshot, resolved)) = self.ranking_corpus(scope)? else {
-                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "no persisted generation is available".to_string(),
-                }));
+            let wt_root = self
+                .stacked
+                .map(|s| s.worktree_root().to_string_lossy().into_owned());
+
+            let resolved = if let Some(symbol_scope) = scope {
+                let files_opt =
+                    if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                        stacked.latest_merged_files()?
+                    } else {
+                        self.store.latest_generation_files()?
+                    };
+                let Some((_, base_root, files)) = files_opt else {
+                    return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }));
+                };
+                let root = wt_root.as_deref().or(base_root.as_deref());
+                Some(symbol_scope.resolve(&files, root)?)
+            } else {
+                None
             };
-            let mut report = resolved.map(|resolved| resolved.report);
-            if !kinds.is_empty() {
-                let present: BTreeSet<String> =
-                    snapshot.rows.iter().map(|row| row.kind.clone()).collect();
+
+            let allowed_paths = resolved.as_ref().map(|r| r.files());
+            let kind_set: Option<std::collections::HashSet<String>> =
+                (!kinds.is_empty()).then(|| kinds.iter().cloned().collect());
+            let mut report = resolved.as_ref().map(|r| r.report.clone());
+
+            if let Some(ref allowed_kinds) = kind_set {
+                let stats_opt =
+                    if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                        stacked.generation_kind_stats(allowed_paths, Some(allowed_kinds))?
+                    } else {
+                        self.store
+                            .generation_kind_stats(allowed_paths, Some(allowed_kinds))?
+                    };
+                let Some(stats) = stats_opt else {
+                    return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }));
+                };
                 let missing: Vec<String> = kinds
                     .iter()
-                    .filter(|kind| !present.contains(kind.as_str()))
+                    .filter(|kind| !stats.present_kinds.contains(kind.as_str()))
                     .cloned()
                     .collect();
                 if !missing.is_empty() {
                     anyhow::bail!(crate::scope::missing_kind_message(
                         &missing,
-                        &present,
+                        &stats.present_kinds,
                         scope.is_some()
                     ));
                 }
-                let loaded = snapshot.rows.len();
-                let loaded_paths = snapshot
-                    .rows
-                    .iter()
-                    .map(|row| row.path.as_str())
-                    .collect::<BTreeSet<_>>()
-                    .len();
-                snapshot
-                    .rows
-                    .retain(|row| kinds.iter().any(|kind| kind == &row.kind));
-                let kind_symbols = u32::try_from(snapshot.rows.len()).unwrap_or(u32::MAX);
-                snapshot.total = kind_symbols;
-                let kind_files = snapshot
-                    .rows
-                    .iter()
-                    .map(|row| row.path.as_str())
-                    .collect::<BTreeSet<_>>()
-                    .len();
                 let mut built = report.unwrap_or_else(|| crate::scope::ScopeReport {
                     paths: Vec::new(),
                     languages: Vec::new(),
@@ -4427,34 +4440,78 @@ impl<'a> StoreQueryEngine<'a> {
                     related_tests_outside_scope: 0,
                 });
                 built.kinds = kinds.to_vec();
-                built.symbols = kind_symbols;
+                built.symbols = stats.scoped_symbols;
                 if scope.is_none() {
-                    built.files = u32::try_from(kind_files).unwrap_or(u32::MAX);
-                    built.corpus_files = match snapshot.analysis.as_ref() {
+                    built.files = stats.scoped_kind_files;
+                    built.corpus_files = match stats.analysis.as_ref() {
                         Some(disclosure) if disclosure.total_files > 0 => {
                             u32::try_from(disclosure.total_files).unwrap_or(u32::MAX)
                         }
-                        _ => u32::try_from(loaded_paths).unwrap_or(u32::MAX),
+                        _ => stats.total_symbol_files,
                     };
-                    built.corpus_symbols = match snapshot.analysis.as_ref() {
+                    built.corpus_symbols = match stats.analysis.as_ref() {
                         Some(disclosure) if disclosure.total_symbols > 0 => {
                             u32::try_from(disclosure.total_symbols).unwrap_or(u32::MAX)
                         }
-                        _ => u32::try_from(loaded).unwrap_or(u32::MAX),
+                        _ => stats.total_symbols,
                     };
-                } else if let Some(disclosure) = snapshot.analysis.as_ref() {
-                    if disclosure.total_files > 0 {
-                        built.corpus_files =
-                            u32::try_from(disclosure.total_files).unwrap_or(u32::MAX);
-                    }
-                    if disclosure.total_symbols > 0 {
-                        built.corpus_symbols =
-                            u32::try_from(disclosure.total_symbols).unwrap_or(u32::MAX);
+                } else {
+                    built.corpus_symbols = match stats.analysis.as_ref() {
+                        Some(disclosure) if disclosure.total_symbols > 0 => {
+                            u32::try_from(disclosure.total_symbols).unwrap_or(u32::MAX)
+                        }
+                        _ => stats.total_symbols,
+                    };
+                    if let Some(disclosure) = stats.analysis.as_ref() {
+                        if disclosure.total_files > 0 {
+                            built.corpus_files =
+                                u32::try_from(disclosure.total_files).unwrap_or(u32::MAX);
+                        }
                     }
                 }
                 report = Some(built);
             }
-            let mut response = self.search_semantic_over(query, token_budget, snapshot)?;
+
+            let query_terms = crate::semantic::tokenize(query);
+            let probe_terms = crate::semantic::coverage_note_terms(query);
+            let candidate_limit = search_page_size(token_budget).max(crate::ask::ASK_COVERAGE_HEAD);
+            let opts = devmap_store::AskFtsOptions {
+                allowed_paths,
+                allowed_kinds: kind_set.as_ref(),
+                names_only: true,
+                need_bm25_stats: false,
+            };
+
+            let page_opt = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                stacked.ask_fts_candidates(&query_terms, &probe_terms, candidate_limit, opts)?
+            } else {
+                let mut page = self.store.ask_fts_candidates(
+                    &query_terms,
+                    &probe_terms,
+                    candidate_limit,
+                    opts,
+                )?;
+                if let (Some(ref mut p), Some(root)) = (&mut page, wt_root) {
+                    p.repo_root = Some(root);
+                }
+                page
+            };
+
+            let Some(page) = page_opt else {
+                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: "no persisted generation is available".to_string(),
+                }));
+            };
+
+            if kinds.is_empty() {
+                if let Some(ref mut r) = report {
+                    r.symbols = page.scoped_symbols;
+                    r.corpus_symbols = page.corpus_symbols;
+                }
+            }
+
+            let mut response =
+                self.search_semantic_over(query, token_budget, page, &probe_terms)?;
             response.scope = report;
             Ok(response)
         })
@@ -4605,60 +4662,15 @@ impl<'a> StoreQueryEngine<'a> {
         crate::arch_check::arch_check_report(self.store, opts)
     }
 
-    /// The symbol rows a ranking runs over: the whole latest generation, or
-    /// the part of it `scope` admits, with the scope checked against the files
-    /// that same generation indexed.
-    ///
-    /// Filtered here, before any index is built, so the term weights and the
-    /// call subgraph a scoped ranking uses are the scope's own. `None` when
-    /// the store holds no generation.
-    fn ranking_corpus(
-        &self,
-        scope: Option<&crate::scope::SymbolScope>,
-    ) -> anyhow::Result<
-        Option<(
-            devmap_store::SearchPage,
-            Option<crate::scope::ResolvedScope>,
-        )>,
-    > {
-        if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-            return stacked.ranking_corpus(scope);
-        }
-        let wt_root = self
-            .stacked
-            .map(|s| s.worktree_root().to_string_lossy().into_owned());
-        let Some(scope) = scope else {
-            return Ok(self.store.all_symbols_page()?.map(|mut page| {
-                if let Some(root) = wt_root {
-                    page.repo_root = Some(root);
-                }
-                (page, None)
-            }));
-        };
-        let Some((mut page, files)) = self.store.all_symbols_page_with_files()? else {
-            return Ok(None);
-        };
-        if let Some(root) = wt_root {
-            page.repo_root = Some(root);
-        }
-        let mut resolved = scope.resolve(&files, page.repo_root.as_deref())?;
-        let corpus_symbols = page.rows.len();
-        page.rows.retain(|row| resolved.contains(&row.path));
-        resolved.report.symbols = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
-        resolved.report.corpus_symbols = u32::try_from(corpus_symbols).unwrap_or(u32::MAX);
-        page.total = resolved.report.symbols;
-        Ok(Some((page, Some(resolved))))
-    }
-
     fn search_semantic_over(
         &self,
         query: &str,
         token_budget: u32,
-        snapshot: devmap_store::SearchPage,
+        page: devmap_store::AskFtsPage,
+        probe_terms: &[String],
     ) -> anyhow::Result<Response<SymbolHit>> {
-        let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
-        let symbols = snapshot.rows;
-        if symbols.is_empty() || query.trim().is_empty() {
+        let coverage_gap = search_coverage_gap(analysis_status_gap(page.analysis.as_ref()));
+        if page.scoped_symbols == 0 || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             if let Some(gap) = coverage_gap {
                 response.add_honesty_caveat(crate::honesty::HonestyCaveat::CoverageGap {
@@ -4674,43 +4686,65 @@ impl<'a> StoreQueryEngine<'a> {
             }
             return Ok(response);
         }
-        // Both names, so a query can match either the bare symbol or the path
-        // and type it sits under. Drop the temporary text buffers as soon as
-        // `SemanticIndex::build` finishes so they never stay resident alongside
-        // scoring and hit formatting.
-        let index = {
-            let texts: Vec<String> = symbols
+
+        self.cancel.check()?;
+        let total = page.total_matches;
+        let repo_root = page.repo_root;
+
+        // Compute `coverage_note` from FTS5 term-presence probes (`page.present_terms`)
+        // and the pre-tokenized `name` and `qualified_name` columns of the top
+        // `ASK_COVERAGE_HEAD` candidates (names-only, excluding docstrings).
+        let coverage_note = if page.candidates.is_empty() || probe_terms.is_empty() {
+            None
+        } else {
+            let (present, absent): (Vec<&String>, Vec<&String>) = probe_terms
                 .iter()
-                .map(|s| format!("{} {}", s.name, s.qualified_name))
-                .collect();
-            crate::semantic::SemanticIndex::build(&texts, &self.cancel)?
+                .partition(|term| page.present_terms.contains(term.as_str()));
+            let head_len = page.candidates.len().min(crate::ask::ASK_COVERAGE_HEAD);
+            let best = page
+                .candidates
+                .iter()
+                .take(head_len)
+                .map(|cand| {
+                    let mut doc_terms: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for col in [&cand.name_tokens, &cand.qualified_name_tokens] {
+                        for tok in col.split_whitespace() {
+                            doc_terms.insert(tok);
+                        }
+                    }
+                    present
+                        .iter()
+                        .filter(|term| doc_terms.contains(term.as_str()))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            crate::semantic::coverage_note_from_parts(
+                probe_terms,
+                &present,
+                &absent,
+                best,
+                head_len,
+            )
         };
 
-        let repo_root = snapshot.repo_root;
-        let scored = index.score(query, &self.cancel)?;
-        let total = u32::try_from(scored.len()).unwrap_or(u32::MAX);
-        let head: Vec<usize> = scored
-            .iter()
-            .take(crate::ask::ASK_COVERAGE_HEAD)
-            .map(|(position, _)| *position)
-            .collect();
         // Materialise only as far down the ranking as the budget could reach.
-        // Every scored symbol used to be turned into a `SymbolHit` first — one
-        // `read_to_string` each — and budgeted afterwards, so a query matching
-        // a common term opened every file it matched in order to discard almost
-        // all of them. The ranking is already sorted, so the page bound is the
-        // same one keyword search uses.
         let mut hits = Vec::new();
-        for (position, score) in scored.into_iter().take(search_page_size(token_budget)) {
+        for cand in page
+            .candidates
+            .into_iter()
+            .take(search_page_size(token_budget))
+        {
             self.cancel.check()?;
             hits.push(hit_from_stored(
-                symbols[position].clone(),
+                cand.symbol,
                 repo_root.as_deref(),
                 token_budget,
-                score,
+                cand.score,
             ));
         }
-        // `total` is the whole ranked corpus, not the page: budgeting a page
+        // `total` is the whole ranked match count, not the page: budgeting a page
         // and reporting its length as the total is how a capped sample comes
         // back labelled complete.
         let mut response = budget_take(hits, token_budget, search_hit_tokens);
@@ -4736,14 +4770,12 @@ impl<'a> StoreQueryEngine<'a> {
                 gap,
             ));
         }
-        if !head.is_empty() {
-            if let Some(note) = index.coverage_note(query, &head) {
-                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
-                    crate::honesty::HonestyCategory::SearchScope,
-                    None,
-                    note,
-                ));
-            }
+        if let Some(note) = coverage_note {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::SearchScope,
+                None,
+                note,
+            ));
         }
         let note = empty_single_term_semantic_note(response.total, query);
         attach_component_note(&mut response, note);
@@ -5038,21 +5070,18 @@ impl<'a> StoreQueryEngine<'a> {
         // Check cancellation before querying `ask_fts` so a caller that has
         // already gone does not pay for the store's FTS5 read.
         self.cancel.check()?;
+        let opts = devmap_store::AskFtsOptions {
+            allowed_paths,
+            allowed_kinds: None,
+            names_only: false,
+            need_bm25_stats: false,
+        };
         let page_opt = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-            stacked.ask_fts_candidates(
-                &query_terms,
-                &probe_terms,
-                candidate_limit,
-                allowed_paths,
-            )?
+            stacked.ask_fts_candidates(&query_terms, &probe_terms, candidate_limit, opts)?
         } else {
-            let mut page = self.store.ask_fts_candidates(
-                &query_terms,
-                &probe_terms,
-                candidate_limit,
-                allowed_paths,
-                false,
-            )?;
+            let mut page =
+                self.store
+                    .ask_fts_candidates(&query_terms, &probe_terms, candidate_limit, opts)?;
             if let (Some(ref mut p), Some(root)) = (&mut page, wt_root) {
                 p.repo_root = Some(root);
             }

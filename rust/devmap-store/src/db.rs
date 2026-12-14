@@ -2681,6 +2681,43 @@ pub(crate) const ASK_FTS_PAYLOAD_SQL: &str = "(ask_fts.rowid >> 24)";
 /// The symbol's place in its payload for `ask_fts`, as SQL.
 pub(crate) const ASK_FTS_ORD_SQL: &str = "(ask_fts.rowid & 16777215)";
 
+/// Options controlling `Store::ask_fts_candidates`.
+#[derive(Debug, Clone, Default)]
+pub struct AskFtsOptions<'a> {
+    /// When `Some`, restricts candidates, BM25 IDF scoring, and term-presence
+    /// probes to symbols in the given repository-relative paths.
+    pub allowed_paths: Option<&'a std::collections::HashSet<String>>,
+    /// When `Some`, restricts candidates, `total_matches`, `scoped_symbols`,
+    /// term-presence probes, and `doc_freqs` to symbols whose `kind` is in the set.
+    pub allowed_kinds: Option<&'a std::collections::HashSet<String>>,
+    /// When `true`, restricts FTS5 matching, BM25 scoring, and term-presence
+    /// probes to `name` and `qualified_name` columns (ignoring `docstring`).
+    pub names_only: bool,
+    /// When `true` (stacked worktree delta merging), populates `doc_freqs` and
+    /// `avg_doc_len` so delta candidates can be scored on the same BM25 scale.
+    pub need_bm25_stats: bool,
+}
+
+/// Lightweight per-generation kind summary used to validate requested kinds
+/// and populate `ScopeReport` counts without loading symbol rows.
+#[derive(Debug, Clone)]
+pub struct GenerationKindStats {
+    /// Distinct symbol kinds present in the path/language scope (or whole
+    /// generation when `allowed_paths` is `None`).
+    pub present_kinds: BTreeSet<String>,
+    /// Total symbol count across the whole generation.
+    pub total_symbols: u32,
+    /// Distinct files with at least one symbol across the whole generation.
+    pub total_symbol_files: u32,
+    /// Symbol count matching both `allowed_paths` (if any) and `allowed_kinds` (if any).
+    pub scoped_symbols: u32,
+    /// Distinct files containing at least one symbol matching both
+    /// `allowed_paths` (if any) and `allowed_kinds` (if any).
+    pub scoped_kind_files: u32,
+    /// Analysis disclosure for the generation, if available.
+    pub analysis: Option<AnalysisDisclosure>,
+}
+
 /// One candidate symbol returned by `ask_fts` BM25 seeding.
 #[derive(Debug, Clone)]
 pub struct AskFtsCandidate {

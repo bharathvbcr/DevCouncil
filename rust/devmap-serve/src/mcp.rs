@@ -4813,7 +4813,7 @@ async fn recover_from_full_text_damage(
 type DispatchOutcome =
     Result<Result<anyhow::Result<Value>, tokio::task::JoinError>, tokio::time::error::Elapsed>;
 
-/// Commands that build a full-corpus `SemanticIndex` in memory.
+/// Commands that run graph-ranking queries over the call graph.
 ///
 /// Running these on Tokio's general blocking pool spreads large transient
 /// allocations across multiple worker threads; on glibc each worker retains
@@ -4823,9 +4823,7 @@ type DispatchOutcome =
 fn is_heavy_command(command: &IpcCommand) -> bool {
     matches!(
         command,
-        IpcCommand::Ask { .. }
-            | IpcCommand::AskEvidence { .. }
-            | IpcCommand::Search { semantic: true, .. }
+        IpcCommand::Ask { .. } | IpcCommand::AskEvidence { .. }
     )
 }
 
@@ -7167,7 +7165,7 @@ mod cache_open_stat_and_poison_tests {
             paths: vec![],
             languages: vec![],
         }));
-        assert!(super::is_heavy_command(&IpcCommand::Search {
+        assert!(!super::is_heavy_command(&IpcCommand::Search {
             query: "q".into(),
             budget: 1000,
             semantic: true,
