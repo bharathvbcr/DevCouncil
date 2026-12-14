@@ -59,6 +59,27 @@ func chunkFrame(t *testing.T, event string) []byte {
 
 func streamFrames(t *testing.T, frames ...[]byte) llm.Stream {
 	t.Helper()
+	stream, err := frameAdapter(t, frames...).Stream(context.Background(), testRequest())
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	return stream
+}
+
+func testRequest() llm.Request {
+	return llm.Request{
+		Model: DefaultModel,
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}},
+		},
+	}
+}
+
+// frameAdapter returns an adapter whose endpoint answers every request with
+// frames and then ends the body.
+func frameAdapter(t *testing.T, frames ...[]byte) *Adapter {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
 		for _, f := range frames {
@@ -66,24 +87,13 @@ func streamFrames(t *testing.T, frames ...[]byte) llm.Stream {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	adapter := New(Config{
+	return New(Config{
 		Region:          "us-east-1",
 		Endpoint:        srv.URL,
 		AccessKeyID:     "AKIAEXAMPLE",
 		SecretAccessKey: "secret-example-key",
 		HTTPClient:      srv.Client(),
 	}, nil)
-	stream, err := adapter.Stream(context.Background(), llm.Request{
-		Model: DefaultModel,
-		Messages: []llm.Message{
-			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Stream failed: %v", err)
-	}
-	t.Cleanup(func() { _ = stream.Close() })
-	return stream
 }
 
 // drain reads until Next returns an error and returns that error.

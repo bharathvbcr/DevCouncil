@@ -635,14 +635,18 @@ type eventStream struct {
 
 func (s *eventStream) Next() (llm.Chunk, error) {
 	if s.done {
+		if s.err != nil {
+			return llm.Chunk{}, s.err
+		}
 		return llm.Chunk{}, io.EOF
 	}
 	for {
 		headers, payload, err := readEventStreamFrame(s.body)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				s.done = true
-				return llm.Chunk{}, io.EOF
+				// The body ended cleanly between frames, but only message_stop
+				// ends a response: anything before it is incomplete.
+				err = transport.TruncatedStream(Name, "message_stop")
 			}
 			s.err = err
 			s.done = true
@@ -973,6 +977,10 @@ func readEventStreamFrame(r io.Reader) (map[string]string, []byte, error) {
 	}
 	rest := make([]byte, totalLen-12)
 	if _, err := io.ReadFull(r, rest); err != nil {
+		if errors.Is(err, io.EOF) {
+			// The prelude was read, so the body ended inside this frame.
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, nil, err
 	}
 	payloadEnd := len(rest) - 4
