@@ -40,6 +40,12 @@
 //! counts only when it starts in one literal and ends in a later one. A split
 //! across lines and a headerless PEM body stay misses.
 
+mod contextual;
+
+pub use contextual::{
+    SECRET_FIELD_NAMES, SECRET_FIELD_SUFFIXES, SECRET_KEY_ASSIGNMENT_NAMES, redact_contextual,
+};
+
 /// A credential shape worth stopping a commit for.
 struct SecretPattern {
     name: &'static str,
@@ -125,7 +131,8 @@ impl SecretPattern {
                     return None;
                 }
                 let end = if pem {
-                    pem_private_header_end(content, start + self.prefix.len())?
+                    let header_end = pem_private_header_end(content, start + self.prefix.len())?;
+                    first_pem_private_footer_end(content, header_end).unwrap_or(header_end)
                 } else {
                     // Reuse the token boundary when rejected prefixes occur in
                     // one long token, avoiding repeated scans of the same suffix.
@@ -1075,6 +1082,11 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
         spans: auth_scheme_spans,
     },
     ContextPattern {
+        name: "http cookie credential",
+        keep: 0,
+        spans: cookie_header_spans,
+    },
+    ContextPattern {
         name: "password in a url",
         keep: 0,
         spans: url_password_spans,
@@ -2018,15 +2030,21 @@ fn json_parse_number(bytes: &[u8], i: &mut usize) -> bool {
     true
 }
 
-/// An HTTP authorization credential: `Bearer <token>` or `Token <token>`
-/// whose token is a literal — long, with both a letter and a digit, so
-/// `Bearer ${TOKEN}` and prose do not match — or `Basic <base64>` whose value
-/// decodes to `user:password`.
+/// An HTTP authorization credential: `Bearer <token>`, `Token <token>`,
+/// `Negotiate <token>`, `Digest ...response="<hex>"`, `AWS4-HMAC-SHA256 ...`,
+/// or `Basic <base64>` whose value decodes to `user:password`.
 fn auth_scheme_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
     let lowered = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
-    for scheme in ["bearer", "token", "basic"] {
+    for scheme in [
+        "bearer",
+        "token",
+        "basic",
+        "negotiate",
+        "digest",
+        "aws4-hmac-sha256",
+    ] {
         for (at, word) in lowered.match_indices(scheme) {
             if !starts_a_token(line, at) {
                 continue;
@@ -2038,6 +2056,47 @@ fn auth_scheme_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::
             let mut start = after + 1;
             while matches!(bytes.get(start), Some(b' ' | b'\t')) {
                 start += 1;
+            }
+            if scheme == "digest" {
+                let end = line[start..]
+                    .find(['\r', '\n', '"', '\''])
+                    .map_or(line.len(), |n| start + n);
+                // Digest params often include quoted fields (`username="...", response="..."`),
+                // so scan to EOL/closing header quote if `response=` is present.
+                let line_end = line[start..]
+                    .find(['\r', '\n'])
+                    .map_or(line.len(), |n| start + n);
+                let rest = &lowered[start..line_end];
+                if let Some(resp_rel) = rest.find("response=") {
+                    let vstart = start + resp_rel + "response=".len();
+                    let quoted = bytes.get(vstart) == Some(&b'"');
+                    let val_from = if quoted { vstart + 1 } else { vstart };
+                    let vlen = line[val_from..line_end]
+                        .find(|c: char| !c.is_ascii_hexdigit())
+                        .unwrap_or(line_end - val_from);
+                    if vlen >= 16 {
+                        spans.push(val_from..val_from + vlen);
+                    }
+                } else {
+                    let _ = end;
+                }
+                continue;
+            }
+            if scheme == "aws4-hmac-sha256" {
+                let line_end = line[start..]
+                    .find(['\r', '\n'])
+                    .map_or(line.len(), |n| start + n);
+                let rest = &lowered[start..line_end];
+                if let Some(sig_rel) = rest.find("signature=") {
+                    let vstart = start + sig_rel + "signature=".len();
+                    let vlen = line[vstart..line_end]
+                        .find(|c: char| !c.is_ascii_hexdigit())
+                        .unwrap_or(line_end - vstart);
+                    if vlen >= 16 {
+                        spans.push(vstart..vstart + vlen);
+                    }
+                }
+                continue;
             }
             let len = line[start..]
                 .find(|c: char| !(c.is_ascii_alphanumeric() || "-._~+/=".contains(c)))
@@ -2054,6 +2113,104 @@ fn auth_scheme_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::
                 spans.push(start..start + len);
             }
         }
+    }
+    spans
+}
+
+/// An HTTP `Cookie:` or `Set-Cookie:` header carrying a literal credential
+/// value (e.g. `Cookie: session=a8f9c2e1b4d7093f` or `Set-Cookie: sid=...; HttpOnly`).
+///
+/// Requires a concrete non-placeholder value containing both a letter and a
+/// digit (or >= 16 chars of token characters) so type annotations, boolean
+/// flags, and example docs do not false-positive.
+fn cookie_header_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+) -> Vec<std::ops::Range<usize>> {
+    let lowered = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = lowered[cursor..].find("cookie") {
+        let at = cursor + rel;
+        let name_start = if at >= 4 && &lowered.as_bytes()[at - 4..at] == b"set-" {
+            at - 4
+        } else {
+            at
+        };
+        if !starts_a_token(line, name_start) {
+            cursor = at + 6;
+            continue;
+        }
+        let after_name = at + 6;
+        // Skip optional closing quote around header name (`"Cookie": ...`).
+        let mut p = after_name;
+        if matches!(bytes.get(p), Some(b'"' | b'\'')) {
+            p += 1;
+        }
+        while matches!(bytes.get(p), Some(b' ' | b'\t')) {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b':') {
+            cursor = after_name;
+            continue;
+        }
+        p += 1;
+        while matches!(bytes.get(p), Some(b' ' | b'\t')) {
+            p += 1;
+        }
+        // Optional opening quote around header value.
+        let quote = bytes.get(p).copied().filter(|b| matches!(b, b'"' | b'\''));
+        let val_start = if quote.is_some() { p + 1 } else { p };
+        let val_end = match quote {
+            Some(q) => line[val_start..]
+                .find(|c: char| c as u8 == q || c == '\r' || c == '\n')
+                .map_or(line.len(), |n| val_start + n),
+            None => line[val_start..]
+                .find(['\r', '\n'])
+                .map_or(line.len(), |n| val_start + n),
+        };
+        let raw_val = line[val_start..val_end].trim_end();
+        if raw_val.is_empty() || raw_val == "<redacted>" || is_placeholder(raw_val) {
+            cursor = val_end;
+            continue;
+        }
+        // Inspect `;`-separated pairs; skip Set-Cookie metadata attributes.
+        let mut seg_offset = 0usize;
+        for part in raw_val.split(';') {
+            let trimmed = part.trim();
+            let lead_ws = part.len() - part.trim_start().len();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let is_attr = matches!(
+                    k_low.as_str(),
+                    "path" | "domain" | "expires" | "max-age" | "samesite" | "priority"
+                );
+                let v = v.trim();
+                if !is_attr
+                    && v.len() >= MIN_LITERAL_LEN
+                    && !is_placeholder(v)
+                    && v != "<redacted>"
+                    && !v.contains("${")
+                    && !v.contains("{{")
+                    && v.bytes().any(|b| b.is_ascii_digit())
+                    && v.bytes().any(|b| b.is_ascii_alphabetic())
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=%".contains(&b))
+                {
+                    let eq_pos = trimmed.find('=').unwrap_or(0);
+                    let after_eq = &trimmed[eq_pos + 1..];
+                    let v_ws = after_eq.len() - after_eq.trim_start().len();
+                    let span_start = val_start + seg_offset + lead_ws + eq_pos + 1 + v_ws;
+                    let span_end = span_start + v.len();
+                    if span_end <= line.len() {
+                        spans.push(span_start..span_end);
+                    }
+                }
+            }
+            seg_offset += part.len() + 1;
+        }
+        cursor = val_end;
     }
     spans
 }
@@ -2411,6 +2568,9 @@ fn names_a_credential(key: &str) -> bool {
         ("account", "key"),
         ("signing", "key"),
         ("encryption", "key"),
+        ("master", "key"),
+        ("jwt", "key"),
+        ("secret", "key"),
     ];
     // A last word that makes the key a fact *about* a credential.
     const ABOUT: &[&str] = &[
@@ -2952,6 +3112,40 @@ fn annotates_a_type(line: &str, colon: usize) -> bool {
         && ty.starts_with(|c: char| c.is_ascii_uppercase())
         && reads_as_words(ty, 1);
     assigned || named_type
+}
+
+/// Controls how aggressively secrets are detected and redacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RedactionMode {
+    /// High-confidence vendor and contextual detection (low false-positive
+    /// rate; safe for source-code secret gates like `dc-verify` and
+    /// `leak_scan`).
+    #[default]
+    HighConfidence,
+    /// Full contextual redaction for logs, command lines, headers, and ledger
+    /// records: strips PEM private key bodies, `Authorization` and
+    /// `Cookie`/`Set-Cookie` headers, URL passwords/userinfo tokens, named
+    /// credential assignments, and shell secret flags in addition to vendor
+    /// tokens.
+    Full,
+}
+
+/// Redacts credentials in `text` according to `mode`.
+pub fn redact_secrets_with_mode(text: &str, mode: RedactionMode) -> String {
+    match mode {
+        RedactionMode::HighConfidence => redact_secrets(text),
+        RedactionMode::Full => redact_contextual(text),
+    }
+}
+
+/// Searches `line` for a credential according to `mode`.
+pub fn find_secret_with_mode(line: &str, mode: RedactionMode) -> Option<SecretMatch> {
+    match mode {
+        RedactionMode::HighConfidence => find_secret(line),
+        RedactionMode::Full => {
+            find_secret(line).or_else(|| contextual::find_contextual_secret(line))
+        }
+    }
 }
 
 /// A credential found on a line: which shape it has, and the token rendered
@@ -5070,6 +5264,125 @@ mod redaction_tests {
             fixture("Authorization: Bas¦ic\tnot_base64"),
         ] {
             assert!(!contains_secret(line), "flagged: {line}");
+        }
+    }
+
+    #[test]
+    fn generic_cookie_and_set_cookie_headers_are_detected_and_redacted() {
+        let cookie_line = fixture("Coo¦kie: session=a8f9c2e1b4d7093f; theme=dark");
+        assert!(contains_secret(cookie_line), "missed: {cookie_line}");
+        let found = find_secret(cookie_line).expect("cookie detected");
+        assert_eq!(found.name, "http cookie credential");
+        let redacted = redact_secrets(cookie_line);
+        assert!(!redacted.contains("a8f9c2e1b4d7093f"), "{redacted}");
+        assert!(redacted.contains("theme=dark"), "{redacted}");
+
+        let set_cookie =
+            fixture("Set-Coo¦kie: sid=Xy98Zw76Vu54Ts32; Path=/; HttpOnly; SameSite=Strict");
+        assert!(contains_secret(set_cookie), "missed: {set_cookie}");
+        let redacted_sc = redact_secrets(set_cookie);
+        assert!(!redacted_sc.contains("Xy98Zw76Vu54Ts32"), "{redacted_sc}");
+        assert!(redacted_sc.contains("HttpOnly"), "{redacted_sc}");
+
+        // Benign / non-secret lines must not trigger high-confidence mode.
+        for benign in [
+            "cookie: string",
+            "Cookie: theme=dark",
+            "Set-Cookie: lang=en; Path=/; HttpOnly",
+            "Cookie: <redacted>",
+        ] {
+            assert!(!contains_secret(benign), "false positive on: {benign}");
+        }
+    }
+
+    #[test]
+    fn single_line_pem_block_body_is_redacted() {
+        let pem = format!(
+            "{}MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj{}",
+            concat!("-----BEGIN RSA PRIVATE", " KEY-----"),
+            concat!("-----END RSA PRIVATE", " KEY-----"),
+        );
+        assert!(contains_secret(&pem));
+        let redacted = redact_secrets(&pem);
+        assert!(!redacted.contains("MIIEvQIBADAN"), "{redacted}");
+        assert!(!contains_secret(&redacted), "{redacted}");
+    }
+
+    #[test]
+    fn extended_auth_schemes_and_key_names_are_detected() {
+        let negotiate = fixture("Authorization: Nego¦tiate YIIF1QYGKwYBBQUCoIIFyTCCBcWg");
+        assert!(contains_secret(negotiate));
+        assert!(!redact_secrets(negotiate).contains("YIIF1QYGKwYBBQUCoIIFyTCCBcWg"));
+
+        let aws4 = fixture(
+            "Authorization: AWS4-HMAC-SHA¦256 Credential=x/2026/us-east-1/s3/aws4_request, Signature=0123456789abcdef0123456789abcdef",
+        );
+        assert!(contains_secret(aws4));
+        assert!(!redact_secrets(aws4).contains("0123456789abcdef0123456789abcdef"));
+
+        let master = fixture("master_¦key = \"K9mP4xQ7vL2nR8wT\"");
+        assert!(contains_secret(master));
+        let jwt_k = fixture("jwt_¦key = \"J8nR4xM2qW9pL5vT\"");
+        assert!(contains_secret(jwt_k));
+    }
+
+    #[test]
+    fn full_contextual_mode_handles_pem_headers_urls_and_cli_flags() {
+        let pem = format!(
+            "{}\nMIIEvQIBADANBgkqhkiG9w0\n{}",
+            concat!("-----BEGIN PRIVATE", " KEY-----"),
+            concat!("-----END PRIVATE", " KEY-----"),
+        );
+        assert_eq!(
+            redact_secrets_with_mode(&pem, RedactionMode::Full),
+            "<private key redacted>"
+        );
+
+        let auth = fixture("Author¦ization: Bearer shorttok");
+        assert_eq!(
+            redact_secrets_with_mode(auth, RedactionMode::Full),
+            "Authorization: Bearer <redacted>"
+        );
+        assert!(find_secret_with_mode(auth, RedactionMode::HighConfidence).is_none());
+        assert!(find_secret_with_mode(auth, RedactionMode::Full).is_some());
+
+        let cookie = fixture("Coo¦kie: sid=abc");
+        assert_eq!(
+            redact_secrets_with_mode(cookie, RedactionMode::Full),
+            "Cookie: <redacted>"
+        );
+
+        let url = fixture("https:/¦/alice:s3cret@example.com/repo.git");
+        assert_eq!(
+            redact_secrets_with_mode(url, RedactionMode::Full),
+            "https://alice:<redacted>@example.com/repo.git"
+        );
+        assert_eq!(
+            redact_contextual("https://registry.example.com:8443/@scope/pkg"),
+            "https://registry.example.com:8443/@scope/pkg"
+        );
+
+        let cli = fixture("curl --tok¦en mytok -u alice:pw123 https://api.example.com");
+        assert_eq!(
+            redact_contextual(cli),
+            "curl --token <redacted> -u <redacted> https://api.example.com"
+        );
+
+        // Non-ASCII bytes immediately preceding "cookie" must not panic on char boundaries.
+        let rtl = "\u{202e}\\cookie=";
+        assert!(!contains_secret(rtl));
+        assert_eq!(redact_secrets(rtl), rtl);
+
+        // Unicode simple case folding (Kelvin sign U+212A -> k, long s U+017F -> s).
+        for folded in [
+            "api_\u{212a}ey=opaque-value",
+            "pa\u{17f}\u{17f}word=opaque-value",
+            "\u{17f}ecret=opaque-value",
+        ] {
+            assert!(
+                !redact_contextual(folded).contains("opaque-value"),
+                "{folded:?}"
+            );
         }
     }
 }
