@@ -37,7 +37,7 @@ fn emit_skeleton(report: &devmap_query::SkeletonReport) {
     match report.presence {
         SkeletonPresence::NotInIndex => {
             outln!("{}: not in the index", report.file);
-            emit_recovery(report.recovery.as_ref());
+            emit_recovery(report.recovery.as_ref(), None);
             return;
         }
         SkeletonPresence::Empty => {

@@ -61,5 +61,5 @@ fn emit_literals(report: &devmap_query::LiteralReport, verbose: bool) {
     if let Some(reason) = &report.walk_incomplete {
         emit_walk_incomplete(reason, verbose);
     }
-    emit_recovery(report.recovery.as_ref());
+    emit_recovery(report.recovery.as_ref(), None);
 }

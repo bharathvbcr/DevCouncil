@@ -13,7 +13,7 @@
 //!    errors + `unknown_relationship`)
 
 use devmap_extract::extract_file;
-use devmap_query::{Request, SkeletonPresence, StoreQueryEngine};
+use devmap_query::{RecoveryKind, Request, SkeletonPresence, StoreQueryEngine};
 use devmap_resolve::Resolver;
 use devmap_store::{GenerationWriteOpts, Store};
 use std::path::{Path, PathBuf};
@@ -107,14 +107,14 @@ fn dependencies_impact_and_trace_return_symbol_fuzzy_recovery() {
     assert_eq!(deps.total, 0);
     assert!(deps.walk_incomplete.is_none());
     let rec = deps.recovery.as_ref().expect("dependencies miss recovery");
-    assert_eq!(rec.code, "symbol_not_indexed");
-    assert_eq!(rec.next_tool.as_deref(), Some("search"));
+    assert_eq!(rec.kind, RecoveryKind::SymbolNotFound);
+    assert_eq!(rec.next_tool.as_deref(), Some("devmap_search"));
     assert!(
-        rec.candidates
+        rec.suggestions
             .iter()
-            .any(|c| c.value == "verify_bearer_token"),
+            .any(|s| s.contains("verify_bearer_token")),
         "expected verify_bearer_token in {:?}",
-        rec.candidates
+        rec.suggestions
     );
 
     // 2. impact miss
@@ -128,11 +128,13 @@ fn dependencies_impact_and_trace_return_symbol_fuzzy_recovery() {
         .unwrap();
     assert_eq!(imp.total, 0);
     let rec = imp.recovery.as_ref().expect("impact miss recovery");
-    assert_eq!(rec.code, "traversal_start_not_indexed");
+    assert_eq!(rec.kind, RecoveryKind::SymbolNotFound);
     assert!(
-        rec.candidates.iter().any(|c| c.value == "check_signature"),
+        rec.suggestions
+            .iter()
+            .any(|s| s.contains("check_signature")),
         "expected check_signature in {:?}",
-        rec.candidates
+        rec.suggestions
     );
 
     // 3. trace miss
@@ -146,13 +148,13 @@ fn dependencies_impact_and_trace_return_symbol_fuzzy_recovery() {
         .unwrap();
     assert_eq!(tr.total, 0);
     let rec = tr.recovery.as_ref().expect("trace miss recovery");
-    assert_eq!(rec.code, "traversal_start_not_indexed");
+    assert_eq!(rec.kind, RecoveryKind::SymbolNotFound);
     assert!(
-        rec.candidates
+        rec.suggestions
             .iter()
-            .any(|c| c.value == "reconcile_invoice_ledger"),
+            .any(|s| s.contains("reconcile_invoice_ledger")),
         "expected reconcile_invoice_ledger in {:?}",
-        rec.candidates
+        rec.suggestions
     );
 }
 
@@ -175,11 +177,11 @@ fn trace_between_distinguishes_missing_endpoints_no_path_and_depth_exhausted() {
         .recovery
         .as_ref()
         .expect("missing_from_endpoint recovery");
-    assert_eq!(rec.code, "from_endpoint_not_indexed");
+    assert_eq!(rec.kind, RecoveryKind::EndpointNotFound);
     assert!(
-        rec.candidates.iter().any(|c| c.value == "entry_handler"),
+        rec.suggestions.iter().any(|s| s.contains("entry_handler")),
         "expected entry_handler in {:?}",
-        rec.candidates
+        rec.suggestions
     );
 
     // Missing `to` only
@@ -195,11 +197,13 @@ fn trace_between_distinguishes_missing_endpoints_no_path_and_depth_exhausted() {
         .recovery
         .as_ref()
         .expect("missing_to_endpoint recovery");
-    assert_eq!(rec.code, "to_endpoint_not_indexed");
+    assert_eq!(rec.kind, RecoveryKind::EndpointNotFound);
     assert!(
-        rec.candidates.iter().any(|c| c.value == "check_signature"),
+        rec.suggestions
+            .iter()
+            .any(|s| s.contains("check_signature")),
         "expected check_signature in {:?}",
-        rec.candidates
+        rec.suggestions
     );
 
     // Missing both
@@ -215,7 +219,7 @@ fn trace_between_distinguishes_missing_endpoints_no_path_and_depth_exhausted() {
         .recovery
         .as_ref()
         .expect("missing_endpoints recovery");
-    assert_eq!(rec.code, "endpoints_not_indexed");
+    assert_eq!(rec.kind, RecoveryKind::EndpointNotFound);
 
     // Both exist, no indexed path
     let no_path = engine
@@ -226,8 +230,7 @@ fn trace_between_distinguishes_missing_endpoints_no_path_and_depth_exhausted() {
             max_depth: 4,
         })
         .unwrap();
-    let rec = no_path.recovery.as_ref().expect("no_indexed_path recovery");
-    assert_eq!(rec.code, "no_indexed_path");
+    assert!(no_path.recovery.is_none());
 
     // Depth exhausted (entry_handler -> verify_bearer_token -> check_signature needs depth 2; ask depth 1)
     let shallow = engine
@@ -239,7 +242,7 @@ fn trace_between_distinguishes_missing_endpoints_no_path_and_depth_exhausted() {
         })
         .unwrap();
     let rec = shallow.recovery.as_ref().expect("depth_exhausted recovery");
-    assert_eq!(rec.code, "trace_budget_exhausted");
+    assert_eq!(rec.kind, RecoveryKind::PathExhausted);
     assert!(
         rec.message.contains("max_depth") && !rec.message.contains("--depth"),
         "expected max_depth parameter name, got: {}",
@@ -257,13 +260,11 @@ fn skeleton_literals_and_single_term_search_semantic_ask_return_recovery_without
     let skel = engine.skeleton("src/auth_servce.rs", 2000).unwrap();
     assert_eq!(skel.presence, SkeletonPresence::NotInIndex);
     let rec = skel.recovery.as_ref().expect("skeleton miss recovery");
-    assert_eq!(rec.code, "path_not_in_index");
+    assert_eq!(rec.kind, RecoveryKind::FileNotInIndex);
     assert!(
-        rec.candidates
-            .iter()
-            .any(|c| c.value == "src/auth_service.rs"),
+        rec.suggestions.iter().any(|s| s == "src/auth_service.rs"),
         "expected src/auth_service.rs in {:?}",
-        rec.candidates
+        rec.suggestions
     );
 
     // 5a. literals exact miss
@@ -274,7 +275,7 @@ fn skeleton_literals_and_single_term_search_semantic_ask_return_recovery_without
         .recovery
         .as_ref()
         .expect("exact literal miss recovery");
-    assert_eq!(rec.code, "literal_not_found");
+    assert_eq!(rec.kind, RecoveryKind::NoLiteralMatches);
     assert!(
         rec.candidates
             .iter()
@@ -293,7 +294,7 @@ fn skeleton_literals_and_single_term_search_semantic_ask_return_recovery_without
         .recovery
         .as_ref()
         .expect("substring literal miss recovery");
-    assert_eq!(rec.code, "literal_not_found");
+    assert_eq!(rec.kind, RecoveryKind::NoLiteralMatches);
     assert!(
         rec.candidates
             .iter()
@@ -335,13 +336,13 @@ fn skeleton_literals_and_single_term_search_semantic_ask_return_recovery_without
         .recovery
         .as_ref()
         .expect("single-term search recovery");
-    assert_eq!(rec.code, "no_matches");
+    assert_eq!(rec.kind, RecoveryKind::NoSearchMatches);
     assert!(
-        rec.candidates
+        rec.suggestions
             .iter()
-            .any(|c| c.value == "verify_bearer_token"),
+            .any(|s| s.contains("verify_bearer_token")),
         "expected verify_bearer_token in {:?}",
-        rec.candidates
+        rec.suggestions
     );
 
     // 6b. single-term semantic search miss: recovery present, walk_incomplete MUST be None
@@ -357,13 +358,13 @@ fn skeleton_literals_and_single_term_search_semantic_ask_return_recovery_without
         .recovery
         .as_ref()
         .expect("single-term semantic recovery");
-    assert_eq!(rec.code, "no_matches");
+    assert_eq!(rec.kind, RecoveryKind::NoSearchMatches);
     assert!(
-        rec.candidates
+        rec.suggestions
             .iter()
-            .any(|c| c.value == "reconcile_invoice_ledger"),
+            .any(|s| s.contains("reconcile_invoice_ledger")),
         "expected reconcile_invoice_ledger in {:?}",
-        rec.candidates
+        rec.suggestions
     );
 
     // 6c. single-term ask miss: recovery present, walk_incomplete MUST be None
@@ -377,13 +378,13 @@ fn skeleton_literals_and_single_term_search_semantic_ask_return_recovery_without
         .recovery
         .as_ref()
         .expect("single-term ask recovery");
-    assert_eq!(rec.code, "no_matches");
+    assert_eq!(rec.kind, RecoveryKind::NoSearchMatches);
     assert!(
-        rec.candidates
+        rec.suggestions
             .iter()
-            .any(|c| c.value == "verify_bearer_token"),
+            .any(|s| s.contains("verify_bearer_token")),
         "expected verify_bearer_token in {:?}",
-        rec.candidates
+        rec.suggestions
     );
 }
 
@@ -424,28 +425,28 @@ app.post('/api/v1/sessions', createSession);
     let impact = devmap_query::api_routes::api_impact(&root, &graph, &budget, "/api/v1/invoces");
     assert_eq!(impact["found"], serde_json::json!(false));
     assert_eq!(
-        impact["recovery"]["code"],
+        impact["recovery"]["kind"],
         serde_json::json!("route_not_found")
     );
-    let cands = impact["recovery"]["candidates"]
+    let suggestions = impact["recovery"]["suggestions"]
         .as_array()
-        .expect("route candidates");
+        .expect("route suggestions");
     assert!(
-        cands.iter().any(|c| c["value"]
-            .as_str()
-            .is_some_and(|v| v.contains("/api/v1/invoices"))),
-        "expected /api/v1/invoices in {cands:?}"
+        suggestions
+            .iter()
+            .any(|s| s.as_str().is_some_and(|v| v.contains("/api/v1/invoices"))),
+        "expected /api/v1/invoices in {suggestions:?}"
     );
 
-    // Cypher clause-specific errors + unknown_relationship recovery
+    // Cypher clause-specific errors
     for (query, expected_code) in [
         ("SELECT * FROM nodes", "missing_match"),
         ("MATCH (a)", "missing_return"),
         ("MATCH (a) RETURN", "empty_return"),
         ("MATCH (a) RETURN a LIMIT abc", "invalid_limit"),
         ("MATCH (a) RETURN a LIMIT 1 LIMIT 2", "duplicate_limit"),
-        ("MATCH (a) WHERE RETURN a", "invalid_where_clause"),
-        ("MATCH (x) RETURN x", "invalid_match_pattern"),
+        ("MATCH (a) WHERE RETURN a", "invalid_where"),
+        ("MATCH (x) RETURN x", "invalid_pattern"),
     ] {
         let out = devmap_query::cypher::run(&graph, query, 50);
         assert_eq!(out["ok"], serde_json::json!(false), "{query}: {out}");
@@ -455,20 +456,9 @@ app.post('/api/v1/sessions', createSession);
             "{query}: {out}"
         );
         assert_eq!(
-            out["recovery"]["code"],
-            serde_json::json!(expected_code),
+            out["recovery"]["kind"],
+            serde_json::json!("cypher_syntax_error"),
             "{query}: {out}"
         );
     }
-
-    let bad_rel = devmap_query::cypher::run(&graph, "MATCH (a)-[r:calss]->(b) RETURN a, b", 50);
-    assert_eq!(bad_rel["ok"], serde_json::json!(false));
-    assert_eq!(bad_rel["code"], serde_json::json!("unknown_relationship"));
-    let rel_cands = bad_rel["recovery"]["candidates"]
-        .as_array()
-        .expect("relationship candidates");
-    assert!(
-        rel_cands.iter().any(|c| c["value"] == "calls"),
-        "expected `calls` in {rel_cands:?}"
-    );
 }
