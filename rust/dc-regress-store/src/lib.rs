@@ -1516,14 +1516,16 @@ mod tests {
                 suspect_report
             );
 
+            // `lane_caller` is added by c3, inside `c1..c3`, and its synced delta
+            // bytes match the blob at the worktree HEAD, so blast places it as a
+            // seed. Seeds are reported in `seeds` and left out of `impacted`.
             let blast_report = dc_regress::blast(&lane, &graph, &c1, &until, 3);
             assert!(
                 blast_report
-                    .impacted
+                    .seeds
                     .iter()
                     .any(|s| s.qualified_name == "src/lane_caller.rs::lane_caller"),
-                "blast at worktree HEAD should include lane_caller: {:?}",
-                blast_report.impacted
+                "blast at worktree HEAD should seed lane_caller: {blast_report:?}"
             );
 
             drop(graph);

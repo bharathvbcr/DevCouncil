@@ -238,6 +238,28 @@ fn carried(value: &Value, tokens: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Paths of every string, under any key, that holds `tokens`. A failure
+/// message names where secret text surfaced by path rather than printing the
+/// answer, because the answer is exactly what would carry that text.
+fn token_paths(value: &Value, tokens: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    strings(value, "", "$", &mut found);
+    found
+        .into_iter()
+        .filter(|(_, _, text)| tokens.iter().any(|token| text.contains(token)))
+        .map(|(path, _, _)| path)
+        .collect()
+}
+
+/// The keys an answer object carries, for failure messages that must not print
+/// the values of a secret-path answer.
+fn keys_of(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .map(|map| map.keys().map(String::as_str).collect())
+        .unwrap_or_default()
+}
+
 const ALL_TOKENS: &[&str] = &[
     BODY_TOKEN,
     LITERAL_TOKEN,
@@ -351,18 +373,27 @@ fn file_text_appears_only_under_published_content_keys() {
     let open_vault = secret_symbols
         .iter()
         .find(|sym| sym["symbol_name"] == "OpenVault")
-        .unwrap_or_else(|| panic!("no OpenVault symbol in secret preview: {secret_preview}"));
+        .unwrap_or_else(|| {
+            panic!(
+                "no OpenVault symbol among {} secret preview symbols",
+                secret_symbols.len()
+            )
+        });
     assert!(
         open_vault.get("was").is_none(),
-        "secret preview must withhold on-disk `was`: {open_vault}"
+        "secret preview must withhold on-disk `was`; symbol keys: {:?}",
+        keys_of(open_vault)
     );
     assert_eq!(
-        open_vault["withheld"], "secret_path",
-        "secret preview must mark withheld=secret_path: {open_vault}"
+        open_vault["withheld"],
+        "secret_path",
+        "secret preview must mark withheld=secret_path; symbol keys: {:?}",
+        keys_of(open_vault)
     );
     assert!(
         !secret_preview.to_string().contains(SECRET_TOKEN),
-        "secret text reached preview answer: {secret_preview}"
+        "secret text reached preview answer at {:?}",
+        token_paths(secret_preview, &[SECRET_TOKEN])
     );
     // A receiver is file text and is published as such.
     assert_eq!(
@@ -427,8 +458,13 @@ fn a_secret_path_definition_carries_the_withheld_marker_and_a_normal_one_does_no
     let units = evidence["files"][0]["units"].as_array().unwrap();
     assert!(!units.is_empty());
     for unit in units {
-        assert_eq!(unit["source_span"], "", "{unit}");
-        assert_eq!(unit["withheld"], "secret_path", "{unit}");
+        assert_eq!(unit["source_span"], "", "unit keys: {:?}", keys_of(unit));
+        assert_eq!(
+            unit["withheld"],
+            "secret_path",
+            "unit keys: {:?}",
+            keys_of(unit)
+        );
     }
     let normal = json(&root, &["ask", "--evidence", "load config"]);
     for file in normal["files"].as_array().unwrap() {
@@ -456,9 +492,24 @@ fn a_secret_path_receiver_is_withheld_and_an_ordinary_one_is_published() {
     let withheld_site = sites
         .iter()
         .find(|site| site["source_file"] == "secrets/keys.rs")
-        .unwrap_or_else(|| panic!("no unresolved site in secrets/keys.rs: {impact}"));
-    assert_eq!(withheld_site["receiver"], "", "{withheld_site}");
-    assert_eq!(withheld_site["withheld"], "secret_path", "{withheld_site}");
+        .unwrap_or_else(|| {
+            panic!(
+                "no unresolved site in secrets/keys.rs among {} sites",
+                sites.len()
+            )
+        });
+    assert_eq!(
+        withheld_site["receiver"],
+        "",
+        "site keys: {:?}",
+        keys_of(withheld_site)
+    );
+    assert_eq!(
+        withheld_site["withheld"],
+        "secret_path",
+        "site keys: {:?}",
+        keys_of(withheld_site)
+    );
     let plain = sites
         .iter()
         .find(|site| site["source_file"] == "src/recv.rs")
@@ -475,7 +526,8 @@ fn a_secret_path_receiver_is_withheld_and_an_ordinary_one_is_published() {
     ] {
         assert!(
             !answer.to_string().contains(SECRET_RECEIVER_TOKEN),
-            "secret receiver text reached the answer: {answer}"
+            "secret receiver text reached the answer at {:?}",
+            token_paths(answer, &[SECRET_RECEIVER_TOKEN])
         );
     }
 }
@@ -520,18 +572,31 @@ fn a_secret_path_preview_withholds_was_and_an_ordinary_one_does_not() {
     let symbols = secret_preview["symbols"].as_array().unwrap();
     assert!(
         !symbols.is_empty(),
-        "expected symbol delta: {secret_preview}"
+        "expected symbol delta; secret preview keys: {:?}",
+        keys_of(&secret_preview)
     );
     let sym = &symbols[0];
-    assert_eq!(sym["file_path"], "secrets/vault.go", "{sym}");
+    assert_eq!(
+        sym["file_path"],
+        "secrets/vault.go",
+        "symbol keys: {:?}",
+        keys_of(sym)
+    );
     assert!(
         sym.get("was").is_none(),
-        "secret preview must withhold on-disk `was`: {sym}"
+        "secret preview must withhold on-disk `was`; symbol keys: {:?}",
+        keys_of(sym)
     );
-    assert_eq!(sym["withheld"], "secret_path", "{sym}");
+    assert_eq!(
+        sym["withheld"],
+        "secret_path",
+        "symbol keys: {:?}",
+        keys_of(sym)
+    );
     assert!(
         !secret_preview.to_string().contains(SECRET_TOKEN),
-        "secret text reached preview answer: {secret_preview}"
+        "secret text reached preview answer at {:?}",
+        token_paths(&secret_preview, &[SECRET_TOKEN])
     );
 
     let plain_preview = json_with_stdin(
@@ -562,7 +627,7 @@ fn a_secret_path_preview_withholds_was_and_an_ordinary_one_does_not() {
 fn status_publishes_content_bearing_keys_and_path_keys() {
     let root = fixture();
     let status = json(&root, &["status"]);
-    assert_eq!(status["host_contract_version"], 1, "{status}");
+    assert_eq!(status["host_contract_version"], 2, "{status}");
     let published_content: Vec<&str> = status["content_bearing_keys"]
         .as_array()
         .expect("content_bearing_keys array in status")

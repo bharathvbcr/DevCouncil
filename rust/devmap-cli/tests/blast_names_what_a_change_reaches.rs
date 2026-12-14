@@ -521,12 +521,15 @@ fn stacked_worktree_blast_suspects_and_route_commands_answer_from_the_lane() {
     let (ok, out, err) = devmap(&lane, &["seed", "--sync-delta"]);
     assert!(ok, "seed --sync-delta failed: {out}{err}");
 
-    // CLI blast succeeds on stacked worktree and includes the delta caller.
+    // CLI blast succeeds on stacked worktree and places the delta caller. Its
+    // commit is inside `--since base` and its synced delta bytes match the
+    // blob at the lane's HEAD, so it is a seed; seeds are reported in `seeds`
+    // and left out of `impacted`.
     let blast = blast_json(&lane, &["--since", &base]);
-    let impacted = names(&blast, "impacted", "qualified_name");
+    let seeds = names(&blast, "seeds", "qualified_name");
     assert!(
-        impacted.iter().any(|s| s.ends_with("::lane_caller")),
-        "stacked CLI blast must include delta caller: {impacted:?}\n{blast:#}"
+        seeds.iter().any(|s| s.ends_with("::lane_caller")),
+        "stacked CLI blast must seed delta caller: {seeds:?}\n{blast:#}"
     );
 
     // CLI suspects succeeds on stacked worktree for the delta caller.
