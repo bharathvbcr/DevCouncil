@@ -1,0 +1,1403 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T19:35:32.435632+00:00",
+  "tool_versions": {
+    "devmap": "devmap 0.2.5 (store schema 39, code graph schema 2, extract schema 123, stack lease format 2, resolution reuse epoch 17, build 4292ef7fbb25)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "go": "go version go1.24.3 linux/amd64",
+    "node": "v22.23.5",
+    "cargo_nextest": "cargo-nextest 0.9.152 (26ebeda79 2026-11-13)"
+  },
+  "hardware": {
+    "os": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu_count": 4,
+    "ram_gib": 7.77
+  },
+  "trial_config": {
+    "warmup": 1,
+    "repeats": 5
+  },
+  "aggregate": {
+    "total_breaking_cases": 112,
+    "total_scoped_runs": 8,
+    "total_fallbacks": 104,
+    "fallback_rate": 0.9286,
+    "fallback_breakdown": {
+      "fail_closed_graph": 104
+    },
+    "total_escaped": 0,
+    "escape_rate": 0.0,
+    "median_wall_time_savings_pct": 49.49
+  },
+  "gates": {
+    "min_cases_passed": true,
+    "escape_gate_passed": true,
+    "fallback_gate_passed": false,
+    "wall_time_gate_passed": true
+  },
+  "replay_repos": [
+    {
+      "name": "bytes",
+      "repo_url": "https://github.com/tokio-rs/bytes",
+      "commit": "67edc2b999d669eb4f471aff576e213dbcb58871",
+      "language": "rust",
+      "breaking_cases": 36,
+      "scoped_runs": 0,
+      "fallback_runs": 36,
+      "fallback_rate": 1.0,
+      "fallback_breakdown": {
+        "fail_closed_graph": 36
+      },
+      "escaped_defects": 0,
+      "escape_rate": 0.0,
+      "cases": [
+        {
+          "file": "src/buf/buf_impl.rs",
+          "line": 17,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_impl.rs",
+          "line": 89,
+          "rule": "lte_to_gt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_impl.rs",
+          "line": 90,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_impl.rs",
+          "line": 322,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_impl.rs",
+          "line": 350,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_impl.rs",
+          "line": 2367,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_impl.rs",
+          "line": 2908,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_impl.rs",
+          "line": 2920,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_impl.rs",
+          "line": 2953,
+          "rule": "gt_to_lte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_mut.rs",
+          "line": 247,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_mut.rs",
+          "line": 1498,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_mut.rs",
+          "line": 1512,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_mut.rs",
+          "line": 1526,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_mut.rs",
+          "line": 1554,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_mut.rs",
+          "line": 1568,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_mut.rs",
+          "line": 1584,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/buf_mut.rs",
+          "line": 1611,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/chain.rs",
+          "line": 150,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/chain.rs",
+          "line": 151,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/chain.rs",
+          "line": 168,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/chain.rs",
+          "line": 175,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/chain.rs",
+          "line": 183,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/chain.rs",
+          "line": 185,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/chain.rs",
+          "line": 189,
+          "rule": "lte_to_gt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/chain.rs",
+          "line": 222,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/chain.rs",
+          "line": 223,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/limit.rs",
+          "line": 71,
+          "rule": "lte_to_gt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/take.rs",
+          "line": 146,
+          "rule": "lte_to_gt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/take.rs",
+          "line": 152,
+          "rule": "lte_to_gt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/take.rs",
+          "line": 161,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/take.rs",
+          "line": 177,
+          "rule": "plus_one_to_two",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/vec_deque.rs",
+          "line": 29,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/buf/writer.rs",
+          "line": 93,
+          "rule": "lte_to_gt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/bytes.rs",
+          "line": 319,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/bytes.rs",
+          "line": 376,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/bytes.rs",
+          "line": 430,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        }
+      ]
+    },
+    {
+      "name": "zustand",
+      "repo_url": "https://github.com/pmndrs/zustand",
+      "commit": "e76346b36c1e29e4de747996748fda3b22cda6d9",
+      "language": "frontend",
+      "breaking_cases": 12,
+      "scoped_runs": 7,
+      "fallback_runs": 5,
+      "fallback_rate": 0.4167,
+      "fallback_breakdown": {
+        "fail_closed_graph": 5
+      },
+      "escaped_defects": 0,
+      "escape_rate": 0.0,
+      "cases": [
+        {
+          "file": "src/middleware/devtools.ts",
+          "line": 184,
+          "rule": "gt_to_lte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/middleware/devtools.ts",
+          "line": 229,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/middleware/devtools.ts",
+          "line": 230,
+          "rule": "plus_one_to_two",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/middleware/devtools.ts",
+          "line": 641,
+          "rule": "plus_one_to_two",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/middleware/devtools.ts",
+          "line": 653,
+          "rule": "minus_one_to_two",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/shallow.ts",
+          "line": 19,
+          "rule": "false_to_true",
+          "scoped": true,
+          "fallback_reason": null,
+          "affected_test_count": 2,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/shallow.ts",
+          "line": 23,
+          "rule": "false_to_true",
+          "scoped": true,
+          "fallback_reason": null,
+          "affected_test_count": 2,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/shallow.ts",
+          "line": 26,
+          "rule": "true_to_false",
+          "scoped": true,
+          "fallback_reason": null,
+          "affected_test_count": 2,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/shallow.ts",
+          "line": 40,
+          "rule": "false_to_true",
+          "scoped": true,
+          "fallback_reason": null,
+          "affected_test_count": 2,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/shallow.ts",
+          "line": 50,
+          "rule": "true_to_false",
+          "scoped": true,
+          "fallback_reason": null,
+          "affected_test_count": 2,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/shallow.ts",
+          "line": 58,
+          "rule": "false_to_true",
+          "scoped": true,
+          "fallback_reason": null,
+          "affected_test_count": 2,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/shallow.ts",
+          "line": 61,
+          "rule": "false_to_true",
+          "scoped": true,
+          "fallback_reason": null,
+          "affected_test_count": 2,
+          "caught": true,
+          "escaped": false
+        }
+      ]
+    },
+    {
+      "name": "jotai",
+      "repo_url": "https://github.com/pmndrs/jotai",
+      "commit": "cee57633e01e301cf5a60226f073f9de37544d39",
+      "language": "frontend",
+      "breaking_cases": 12,
+      "scoped_runs": 0,
+      "fallback_runs": 12,
+      "fallback_rate": 1.0,
+      "fallback_breakdown": {
+        "fail_closed_graph": 12
+      },
+      "escaped_defects": 0,
+      "escape_rate": 0.0,
+      "cases": [
+        {
+          "file": "src/vanilla/internals.ts",
+          "line": 364,
+          "rule": "false_to_true",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/internals.ts",
+          "line": 652,
+          "rule": "minus_one_to_two",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/internals.ts",
+          "line": 691,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/utils/splitAtom.ts",
+          "line": 89,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/utils/splitAtom.ts",
+          "line": 108,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/utils/splitAtom.ts",
+          "line": 118,
+          "rule": "plus_one_to_two",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/utils/splitAtom.ts",
+          "line": 159,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/utils/splitAtom.ts",
+          "line": 163,
+          "rule": "plus_one_to_two",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/utils/splitAtom.ts",
+          "line": 172,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/utils/splitAtom.ts",
+          "line": 187,
+          "rule": "gte_to_lt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/utils/splitAtom.ts",
+          "line": 189,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "src/vanilla/utils/splitAtom.ts",
+          "line": 192,
+          "rule": "plus_one_to_two",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        }
+      ]
+    },
+    {
+      "name": "cobra",
+      "repo_url": "https://github.com/spf13/cobra",
+      "commit": "27be41434d8149d6d08273b751ec070ad9bf6479",
+      "language": "go",
+      "breaking_cases": 36,
+      "scoped_runs": 0,
+      "fallback_runs": 36,
+      "fallback_rate": 1.0,
+      "fallback_breakdown": {
+        "fail_closed_graph": 36
+      },
+      "escaped_defects": 0,
+      "escape_rate": 0.0,
+      "cases": [
+        {
+          "file": "active_help.go",
+          "line": 49,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "args.go",
+          "line": 35,
+          "rule": "gt_to_lte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "args.go",
+          "line": 43,
+          "rule": "gt_to_lte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "args.go",
+          "line": 52,
+          "rule": "gt_to_lte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "args.go",
+          "line": 89,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "args.go",
+          "line": 99,
+          "rule": "gt_to_lte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "args.go",
+          "line": 109,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "args.go",
+          "line": 119,
+          "rule": "gt_to_lte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "args.go",
+          "line": 130,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "bash_completions.go",
+          "line": 450,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "bash_completions.go",
+          "line": 466,
+          "rule": "gt_to_lte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "cobra.go",
+          "line": 206,
+          "rule": "lte_to_gt",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "cobra.go",
+          "line": 207,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "cobra.go",
+          "line": 211,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "cobra.go",
+          "line": 214,
+          "rule": "lt_to_gte",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "cobra.go",
+          "line": 217,
+          "rule": "plus_one_to_two",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "cobra.go",
+          "line": 227,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "cobra.go",
+          "line": 228,
+          "rule": "true_to_false",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "cobra.go",
+          "line": 231,
+          "rule": "false_to_true",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "cobra.go",
+          "line": 236,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 319,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 344,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 359,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 368,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 413,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 423,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 433,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 445,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 455,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 465,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 485,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 497,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 506,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "command.go",
+          "line": 548,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "completions.go",
+          "line": 172,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "completions.go",
+          "line": 188,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        }
+      ]
+    },
+    {
+      "name": "viper",
+      "repo_url": "https://github.com/spf13/viper",
+      "commit": "e4b6dba70383c830df1845d05e5b3b24303cd227",
+      "language": "go",
+      "breaking_cases": 16,
+      "scoped_runs": 1,
+      "fallback_runs": 15,
+      "fallback_rate": 0.9375,
+      "fallback_breakdown": {
+        "fail_closed_graph": 15
+      },
+      "escaped_defects": 0,
+      "escape_rate": 0.0,
+      "cases": [
+        {
+          "file": "encoding.go",
+          "line": 159,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "file.go",
+          "line": 38,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "file.go",
+          "line": 47,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "file.go",
+          "line": 51,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "file.go",
+          "line": 67,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "file.go",
+          "line": 84,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "file.go",
+          "line": 96,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "file.go",
+          "line": 100,
+          "rule": "false_to_true",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "finder.go",
+          "line": 12,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "finder.go",
+          "line": 41,
+          "rule": "eq_to_ne",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "finder.go",
+          "line": 46,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "internal/encoding/dotenv/codec.go",
+          "line": 36,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "internal/encoding/dotenv/codec.go",
+          "line": 49,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "internal/encoding/dotenv/codec.go",
+          "line": 54,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "internal/encoding/dotenv/map_utils.go",
+          "line": 22,
+          "rule": "ne_to_eq",
+          "scoped": false,
+          "fallback_reason": "fail_closed_graph",
+          "affected_test_count": 0,
+          "caught": true,
+          "escaped": false
+        },
+        {
+          "file": "internal/testutil/filepath.go",
+          "line": 13,
+          "rule": "ne_to_eq",
+          "scoped": true,
+          "fallback_reason": null,
+          "affected_test_count": 1,
+          "caught": true,
+          "escaped": false
+        }
+      ]
+    }
+  ],
+  "wall_time_trials": [
+    {
+      "repo": "bytes",
+      "language": "rust",
+      "commit": "67edc2b999d669eb4f471aff576e213dbcb58871",
+      "seed_file": "src/buf/limit.rs",
+      "scoped": false,
+      "fallback_reason": "fail_closed_graph",
+      "full_suite": {
+        "n": 5,
+        "samples_ms": [
+          28821.3,
+          27129.2,
+          28243.9,
+          28007.0,
+          27427.2
+        ],
+        "median_ms": 28007.0,
+        "mean_ms": 27925.7,
+        "stdev_ms": 669.5,
+        "iqr_ms": 816.7,
+        "noise_floor_iqr_pct": 2.92
+      },
+      "native_incremental": {
+        "tool": "cargo nextest run",
+        "stats": {
+          "n": 5,
+          "samples_ms": [
+            52226.6,
+            51307.5,
+            47844.9,
+            80254.5,
+            36860.6
+          ],
+          "median_ms": 51307.5,
+          "mean_ms": 53698.8,
+          "stdev_ms": 16053.7,
+          "iqr_ms": 4381.7,
+          "noise_floor_iqr_pct": 8.54
+        }
+      },
+      "scoped_ci_local": {
+        "n": 5,
+        "samples_ms": [
+          28821.3,
+          27129.2,
+          28243.9,
+          28007.0,
+          27427.2
+        ],
+        "median_ms": 28007.0,
+        "mean_ms": 27925.7,
+        "stdev_ms": 669.5,
+        "iqr_ms": 816.7,
+        "noise_floor_iqr_pct": 2.92
+      },
+      "savings_vs_full_pct": 0.0
+    },
+    {
+      "repo": "zustand",
+      "language": "typescript",
+      "commit": "e76346b36c1e29e4de747996748fda3b22cda6d9",
+      "seed_file": "src/vanilla/shallow.ts",
+      "scoped": true,
+      "fallback_reason": null,
+      "full_suite": {
+        "n": 5,
+        "samples_ms": [
+          8005.1,
+          7957.2,
+          7753.6,
+          7797.8,
+          7983.5
+        ],
+        "median_ms": 7957.2,
+        "mean_ms": 7899.4,
+        "stdev_ms": 115.3,
+        "iqr_ms": 185.7,
+        "noise_floor_iqr_pct": 2.33
+      },
+      "native_incremental": {
+        "tool": "vitest run --changed",
+        "stats": {
+          "n": 5,
+          "samples_ms": [
+            2456.1,
+            2459.0,
+            2402.5,
+            2449.8,
+            2494.8
+          ],
+          "median_ms": 2456.1,
+          "mean_ms": 2452.4,
+          "stdev_ms": 33.0,
+          "iqr_ms": 9.2,
+          "noise_floor_iqr_pct": 0.38
+        }
+      },
+      "scoped_ci_local": {
+        "n": 5,
+        "samples_ms": [
+          2417.3,
+          2446.6,
+          2395.5,
+          2400.2,
+          2324.9
+        ],
+        "median_ms": 2400.2,
+        "mean_ms": 2396.9,
+        "stdev_ms": 44.9,
+        "iqr_ms": 21.8,
+        "noise_floor_iqr_pct": 0.91
+      },
+      "savings_vs_full_pct": 69.84
+    },
+    {
+      "repo": "cobra",
+      "language": "go",
+      "commit": "27be41434d8149d6d08273b751ec070ad9bf6479",
+      "seed_file": "doc/md_docs.go",
+      "scoped": true,
+      "fallback_reason": null,
+      "full_suite": {
+        "n": 5,
+        "samples_ms": [
+          924.1,
+          915.4,
+          945.3,
+          1000.5,
+          948.7
+        ],
+        "median_ms": 945.3,
+        "mean_ms": 946.8,
+        "stdev_ms": 33.1,
+        "iqr_ms": 24.5,
+        "noise_floor_iqr_pct": 2.6
+      },
+      "native_incremental": null,
+      "scoped_ci_local": {
+        "n": 5,
+        "samples_ms": [
+          454.4,
+          497.9,
+          477.3,
+          490.5,
+          477.5
+        ],
+        "median_ms": 477.5,
+        "mean_ms": 479.5,
+        "stdev_ms": 16.6,
+        "iqr_ms": 13.2,
+        "noise_floor_iqr_pct": 2.77
+      },
+      "savings_vs_full_pct": 49.49
+    }
+  ]
+}

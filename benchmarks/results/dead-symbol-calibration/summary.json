@@ -1,0 +1,910 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-14T18:48:51.036710+00:00",
+  "breakage_gate_max_rate": 0.05,
+  "tool_versions": {
+    "devmap": "devmap 0.2.5 (store schema 39, code graph schema 2, extract schema 123, stack lease format 2, resolution reuse epoch 17, build 4292ef7fbb25)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "go": "go version go1.24.3 linux/amd64",
+    "node": "v22.23.5",
+    "python": "Python 3.12.16",
+    "go_deadcode": "/home/jules/go/bin/deadcode"
+  },
+  "hardware": {
+    "os": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu_count": 4,
+    "ram_gib": 7.77
+  },
+  "language_summary": {
+    "go": {
+      "rows": 5,
+      "verified_dead": 5,
+      "false_positive": 0,
+      "breakage_rate": 0.0,
+      "precision": 1.0,
+      "gate_passed": true
+    },
+    "rust": {
+      "rows": 32,
+      "verified_dead": 12,
+      "false_positive": 20,
+      "breakage_rate": 0.625,
+      "precision": 0.375,
+      "gate_passed": false
+    },
+    "typescript": {
+      "rows": 6,
+      "verified_dead": 5,
+      "false_positive": 1,
+      "breakage_rate": 0.1667,
+      "precision": 0.8333,
+      "gate_passed": false
+    },
+    "tsx": {
+      "rows": 0,
+      "verified_dead": 0,
+      "false_positive": 0,
+      "breakage_rate": 0.0,
+      "precision": null,
+      "gate_passed": false
+    }
+  },
+  "repos": [
+    {
+      "name": "GitPulse",
+      "repo_url": "https://github.com/bharathvbcr/GitPulse",
+      "commit": "0cbecaf59962430e44ab7f47fb831b8d2c5a460f",
+      "check_kind": "rust",
+      "check_subdir": "crates/waylode-worktree",
+      "path_prefixes": [
+        "crates/waylode-worktree/"
+      ],
+      "devmap_build_ms": 90083.9,
+      "devmap_dead_truncated": true,
+      "baseline_check_clean": true,
+      "languages": {
+        "rust": {
+          "rows": 3,
+          "verified_dead": 2,
+          "false_positive": 1,
+          "breakage_rate": 0.3333,
+          "precision": 0.6667
+        }
+      },
+      "baseline_tool": {
+        "tool": "rustc -W dead_code",
+        "dead_count": 0,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": [
+        {
+          "file_path": "crates/waylode-worktree/src/build_cache.rs",
+          "symbol_name": "StagedBlob.dst",
+          "symbol_hash": "h:774db6a99012",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": " fields are: `tmp`, `is_cow`\n\nerror[E0609]: no field `dst` on type `&StagedBlob`\n    --> src/build_cache.rs:2991:20\n     |\n2991 |                 st.dst.display()\n     |                    ^^^ unknown field\n     |\n     = note: available fields are: `tmp`, `is_cow`\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `waylode-worktree` (lib) due to 3 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `waylode-worktree` (lib test) due to 3 previous errors\n"
+        },
+        {
+          "file_path": "crates/waylode-worktree/src/campaign_formal.rs",
+          "symbol_name": "kani_ct_eq_32_is_exact",
+          "symbol_hash": "h:b8b4198147e0",
+          "language": "rust",
+          "kind": "Function",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "crates/waylode-worktree/src/campaign_formal.rs",
+          "symbol_name": "kani_scopes_overlap_is_symmetric",
+          "symbol_hash": "h:0415e5c43569",
+          "language": "rust",
+          "kind": "Function",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        }
+      ]
+    },
+    {
+      "name": "bytes",
+      "repo_url": "https://github.com/tokio-rs/bytes",
+      "commit": "67edc2b999d669eb4f471aff576e213dbcb58871",
+      "check_kind": "rust",
+      "check_subdir": ".",
+      "path_prefixes": [],
+      "devmap_build_ms": 655.3,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "rust": {
+          "rows": 4,
+          "verified_dead": 1,
+          "false_positive": 3,
+          "breakage_rate": 0.75,
+          "precision": 0.25
+        }
+      },
+      "baseline_tool": {
+        "tool": "rustc -W dead_code",
+        "dead_count": 0,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": [
+        {
+          "file_path": "benches/buf.rs",
+          "symbol_name": "TestBufC.reset",
+          "symbol_hash": "h:3cdde810fe04",
+          "language": "rust",
+          "kind": "Method",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "src/bytes.rs",
+          "symbol_name": "Owned.owner",
+          "symbol_hash": "h:b4b85c8d04fb",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": " already assigned\n\nerror[E0609]: no field `owner` on type `&bytes::Owned<_>`\n   --> src/bytes.rs:285:38\n    |\n285 |         let buf = unsafe { &*owned }.owner.as_ref();\n    |                                      ^^^^^ unknown field\n    |\n    = note: available field is: `ref_cnt`\n\nSome errors have detailed explanations: E0392, E0560, E0609.\nFor more information about an error, try `rustc --explain E0392`.\nerror: could not compile `bytes` (lib) due to 3 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `bytes` (lib test) due to 3 previous errors\n"
+        },
+        {
+          "file_path": "src/bytes.rs",
+          "symbol_name": "Owned.ref_cnt",
+          "symbol_hash": "h:2e8778a5ceb2",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "    Checking bytes v1.12.2 (/tmp/devmap-calib-bytes-n_a4tnd3/wt)\nerror[E0560]: struct `bytes::Owned<_>` has no field named `ref_cnt`\n   --> src/bytes.rs:274:13\n    |\n274 |             ref_cnt: AtomicUsize::new(1),\n    |             ^^^^^^^ `bytes::Owned<_>` does not have this field\n    |\n    = note: all struct fields are already assigned\n\nFor more information about this error, try `rustc --explain E0560`.\nerror: could not compile `bytes` (lib) due to 1 previous error\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `bytes` (lib test) due to 1 previous error\n"
+        },
+        {
+          "file_path": "src/bytes_mut.rs",
+          "symbol_name": "Shared.original_capacity_repr",
+          "symbol_hash": "h:ed01aa2f0d74",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "ared` has no field named `original_capacity_repr`\n    --> src/bytes_mut.rs:1137:17\n     |\n1137 |                 original_capacity_repr,\n     |                 ^^^^^^^^^^^^^^^^^^^^^^ `bytes_mut::Shared` does not have this field\n     |\n     = note: all struct fields are already assigned\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `bytes` (lib) due to 2 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `bytes` (lib test) due to 2 previous errors\n"
+        }
+      ]
+    },
+    {
+      "name": "hyperfine",
+      "repo_url": "https://github.com/sharkdp/hyperfine",
+      "commit": "c5161524980522320c7d3425e714cc0965a869a5",
+      "check_kind": "rust",
+      "check_subdir": ".",
+      "path_prefixes": [],
+      "devmap_build_ms": 575.9,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "rust": {
+          "rows": 0,
+          "verified_dead": 0,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": null
+        }
+      },
+      "baseline_tool": {
+        "tool": "rustc -W dead_code",
+        "dead_count": 0,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": []
+    },
+    {
+      "name": "DevCouncil-rust",
+      "repo_url": "https://github.com/bharathvbcr/DevCouncil",
+      "commit": "4292ef7fbb25dab2c3f3cb41c8ca216035bef95b",
+      "check_kind": "rust",
+      "check_subdir": "rust",
+      "path_prefixes": [
+        "rust/devmap-analyze/",
+        "rust/devmap-extract/",
+        "rust/devmap-resolve/",
+        "rust/devmap-query/",
+        "rust/devmap-cli/"
+      ],
+      "devmap_build_ms": 43632.1,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "rust": {
+          "rows": 25,
+          "verified_dead": 9,
+          "false_positive": 16,
+          "breakage_rate": 0.64,
+          "precision": 0.36
+        }
+      },
+      "baseline_tool": {
+        "tool": "rustc -W dead_code",
+        "dead_count": 0,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": [
+        {
+          "file_path": "rust/devmap-analyze/src/dead_clusters.rs",
+          "symbol_name": "PendingCluster.member_names",
+          "symbol_hash": "h:3ed0188d2b8f",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "`PendingCluster`\n   --> devmap-analyze/src/dead_clusters.rs:578:30\n    |\n578 |             members: pending.member_names.into_iter().take(shown).collect(),\n    |                              ^^^^^^^^^^^^ unknown field\n    |\n    = note: available field is: `cluster_id`\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-analyze` (lib) due to 9 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `devmap-analyze` (lib test) due to 9 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-analyze/src/liveness.rs",
+          "symbol_name": "PeelCandidate.is_ambiguously_called",
+          "symbol_hash": "h:a03b501b25e7",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "                 let report = if cand.is_ambiguously_called && !cand.sym.is_exported {\n     |                                      ^^^^^^^^^^^^^^^^^^^^^ unknown field\n     |\n     = note: available fields are: `ext`, `sym`, `identity`, `own_file_note`, `module_private`\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-analyze` (lib) due to 2 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `devmap-analyze` (lib test) due to 2 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-analyze/src/liveness.rs",
+          "symbol_name": "PeelCandidate.module_private",
+          "symbol_hash": "h:05f8facd4718",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "|\n4498 |                 } else if let Some(proof) = cand.module_private {\n     |                                                  ^^^^^^^^^^^^^^ unknown field\n     |\n     = note: available fields are: `ext`, `sym`, `identity`, `own_file_note`, `is_ambiguously_called`\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-analyze` (lib) due to 2 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `devmap-analyze` (lib test) due to 2 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-analyze/src/liveness.rs",
+          "symbol_name": "PeelCandidate.own_file_note",
+          "symbol_hash": "h:b7bbade980af",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "OSS_REASON.to_string(), &cand.own_file_note)\n     |                                                                                ^^^^^^^^^^^^^ unknown field\n     |\n     = note: available fields are: `ext`, `sym`, `identity`, `is_ambiguously_called`, `module_private`\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-analyze` (lib) due to 2 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `devmap-analyze` (lib test) due to 2 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-cli/src/commands/doctor.rs",
+          "symbol_name": "DoctorStoreProbe.missing_indexes",
+          "symbol_hash": "h:fe2b2fd9c2e8",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "6]: variant `DoctorStoreProbe::Unreadable` does not have a field named `missing_indexes`\n   --> devmap-cli/src/commands/doctor.rs:399:13\n    |\n399 |             missing_indexes,\n    |             ^^^^^^^^^^^^^^^\n    |             |\n    |             variant `DoctorStoreProbe::Unreadable` does not have this field\n    |             help: `DoctorStoreProbe::Unreadable` has a field named `reason`\n\nSome errors have detailed explanations: E0026, E0559.\nFor more information about an error, try `rustc --explain E0026`.\nerror: could not compile `devmap-cli` (bin \"devmap\" test) due to 2 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-cli/src/commands/doctor.rs",
+          "symbol_name": "DoctorStoreProbe.store_index_warning",
+          "symbol_hash": "h:810248dc2292",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "`DoctorStoreProbe::Unreadable` does not have a field named `store_index_warning`\n   --> devmap-cli/src/commands/doctor.rs:400:13\n    |\n400 |             store_index_warning,\n    |             ^^^^^^^^^^^^^^^^^^^\n    |             |\n    |             variant `DoctorStoreProbe::Unreadable` does not have this field\n    |             help: `DoctorStoreProbe::Unreadable` has a field named `reason`\n\nSome errors have detailed explanations: E0026, E0559.\nFor more information about an error, try `rustc --explain E0026`.\nerror: could not compile `devmap-cli` (bin \"devmap\" test) due to 2 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-cli/src/hook.rs",
+          "symbol_name": "INSIDE_REPO_REMEDY",
+          "symbol_hash": "h:4d69ef84047f",
+          "language": "rust",
+          "kind": "Variable",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "SIDE_REPO_REMEDY}\",\n     |                                                                                               ^^^^^^^^^^^^^^^^^^ not found in this scope\n\nerror[E0425]: cannot find value `INSIDE_REPO_REMEDY` in this scope\n    --> devmap-cli/src/hook.rs:4257:128\n     |\n4257 | ... which is inside repository {} (top {}). {INSIDE_REPO_REMEDY}\",\n     |                                              ^^^^^^^^^^^^^^^^^^ not found in this scope\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `devmap-cli` (bin \"devmap\" test) due to 5 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-cli/src/installation.rs",
+          "symbol_name": "DetectedProvider.pinned",
+          "symbol_hash": "h:8202af060e8d",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "^^^^ `DetectedProvider` does not have this field\n     |\n     = note: all struct fields are already assigned\n\nerror[E0609]: no field `pinned` on type `DetectedProvider`\n    --> devmap-cli/src/installation.rs:2004:32\n     |\n2004 |             } else if provider.pinned {\n     |                                ^^^^^^ unknown field\n     |\n     = note: available fields are: `server_name`, `embedded`\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-cli` (bin \"devmap\" test) due to 7 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-cli/src/installation.rs",
+          "symbol_name": "McpConfigSite.plugin",
+          "symbol_hash": "h:416a4f9c1771",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "le fields are: `label`, `path`, `format`, `host`, `claude_project_mcp` ... and 2 others\n\nerror[E0560]: struct `installation::McpConfigSite` has no field named `plugin`\n    --> devmap-cli/src/installation.rs:2816:13\n     |\n2816 |             plugin: false,\n     |             ^^^^^^ `installation::McpConfigSite` does not have this field\n     |\n     = note: all struct fields are already assigned\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-cli` (bin \"devmap\" test) due to 6 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-cli/src/installation.rs",
+          "symbol_name": "PluginHealth.issues",
+          "symbol_hash": "h:411a0af2eb6a",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "                              ^^^^^^ unknown field\n     |\n     = note: available field is: `cleanup`\n\nerror[E0560]: struct `PluginHealth` has no field named `issues`\n    --> devmap-cli/src/installation.rs:2721:20\n     |\n2721 |     PluginHealth { issues, cleanup }\n     |                    ^^^^^^ `PluginHealth` does not have this field\n     |\n     = note: all struct fields are already assigned\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-cli` (bin \"devmap\" test) due to 2 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-cli/src/integrate.rs",
+          "symbol_name": "DRIVE",
+          "symbol_hash": "h:dee69c06f935",
+          "language": "rust",
+          "kind": "Variable",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "scope\n\nerror[E0425]: cannot find value `DRIVE` in this scope\n    --> devmap-cli/src/integrate.rs:3959:16\n     |\n3959 |             \"'{DRIVE}/opt/devmap' hook session-start\"\n     |                ^^^^^ not found in this scope\n\nerror[E0425]: cannot find value `DRIVE` in this scope\n    --> devmap-cli/src/integrate.rs:3962:16\n     |\n3962 |             \"'{DRIVE}/opt/devmap.exe' hook session-start\"\n     |                ^^^^^ not found in this scope\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `devmap-cli` (bin \"devmap\" test) due to 4 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-cli/src/process_inspect.rs",
+          "symbol_name": "ProcessEntry32W.cnt_threads",
+          "symbol_hash": "h:65d931e5698c",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "rust/devmap-cli/src/process_inspect.rs",
+          "symbol_name": "ProcessEntry32W.cnt_usage",
+          "symbol_hash": "h:794b05f82850",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "rust/devmap-cli/src/process_inspect.rs",
+          "symbol_name": "ProcessEntry32W.dw_flags",
+          "symbol_hash": "h:dfd2c464a951",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "rust/devmap-cli/src/process_inspect.rs",
+          "symbol_name": "ProcessEntry32W.dw_size",
+          "symbol_hash": "h:942aea027eb4",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "rust/devmap-cli/src/process_inspect.rs",
+          "symbol_name": "ProcessEntry32W.pc_pri_class_base",
+          "symbol_hash": "h:3979acaccf1e",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "rust/devmap-cli/src/process_inspect.rs",
+          "symbol_name": "ProcessEntry32W.th32_default_heap_id",
+          "symbol_hash": "h:fa9384b5e14f",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "rust/devmap-cli/src/process_inspect.rs",
+          "symbol_name": "ProcessEntry32W.th32_module_id",
+          "symbol_hash": "h:9d67337d210d",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "rust/devmap-cli/src/process_inspect.rs",
+          "symbol_name": "ProcessEntry32W.th32_parent_process_id",
+          "symbol_hash": "h:0376f91a17f9",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "rust/devmap-cli/src/process_inspect.rs",
+          "symbol_name": "UnicodeString.maximum_length",
+          "symbol_hash": "h:b7157198f3cb",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "rust/devmap-extract/src/buildfiles.rs",
+          "symbol_name": "ActiveJob.field_indent",
+          "symbol_hash": "h:3aa9047cc7db",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "tiveJob`\n   --> devmap-extract/src/buildfiles.rs:951:33\n    |\n951 | ...                   job.field_indent = Some(indent);\n    |                           ^^^^^^^^^^^^ unknown field\n    |\n    = note: available fields are: `id`, `start_byte`, `end_byte`, `display_name`\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-extract` (lib) due to 3 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `devmap-extract` (lib test) due to 3 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-extract/src/cmacro.rs",
+          "symbol_name": "Stamp.entry_reason",
+          "symbol_hash": "h:6314deabc35e",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "extract/src/cmacro.rs:180:37\n    |\n180 |         if let Some(reason) = stamp.entry_reason {\n    |                                     ^^^^^^^^^^^^ unknown field\n    |\n    = note: available fields are: `macro_name`, `span`, `name`, `is_exported`, `is_tu_private_static`\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-extract` (lib) due to 2 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `devmap-extract` (lib test) due to 2 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-extract/src/cmacro.rs",
+          "symbol_name": "Stamp.is_tu_private_static",
+          "symbol_hash": "h:65f6152388b0",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "on type `Stamp`\n   --> devmap-extract/src/cmacro.rs:177:18\n    |\n177 |         if stamp.is_tu_private_static {\n    |                  ^^^^^^^^^^^^^^^^^^^^ unknown field\n    |\n    = note: available fields are: `macro_name`, `span`, `name`, `is_exported`, `entry_reason`\n\nSome errors have detailed explanations: E0560, E0609.\nFor more information about an error, try `rustc --explain E0560`.\nerror: could not compile `devmap-extract` (lib) due to 2 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `devmap-extract` (lib test) due to 2 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-extract/src/embedded.rs",
+          "symbol_name": "EachHeader.collection",
+          "symbol_hash": "h:0e8be0c41739",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "has no field named `collection`\n    --> devmap-extract/src/embedded.rs:1847:9\n     |\n1847 |         collection: trimmed_expression(header, base),\n     |         ^^^^^^^^^^ `EachHeader` does not have this field\n     |\n     = note: all struct fields are already assigned\n\nSome errors have detailed explanations: E0026, E0560.\nFor more information about an error, try `rustc --explain E0026`.\nerror: could not compile `devmap-extract` (lib) due to 6 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `devmap-extract` (lib test) due to 6 previous errors\n"
+        },
+        {
+          "file_path": "rust/devmap-extract/src/embedded.rs",
+          "symbol_name": "EachHeader.parameter",
+          "symbol_hash": "h:b0d523bce87d",
+          "language": "rust",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "0]: struct `EachHeader` has no field named `parameter`\n    --> devmap-extract/src/embedded.rs:1848:9\n     |\n1848 |         parameter: None,\n     |         ^^^^^^^^^ `EachHeader` does not have this field\n     |\n     = note: all struct fields are already assigned\n\nSome errors have detailed explanations: E0026, E0277, E0560.\nFor more information about an error, try `rustc --explain E0026`.\nerror: could not compile `devmap-extract` (lib) due to 7 previous errors\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `devmap-extract` (lib test) due to 7 previous errors\n"
+        }
+      ]
+    },
+    {
+      "name": "testify",
+      "repo_url": "https://github.com/stretchr/testify",
+      "commit": "87a7b9d57689f6579db2da795ab8deeab29cb724",
+      "check_kind": "go",
+      "check_subdir": ".",
+      "path_prefixes": [],
+      "devmap_build_ms": 1201.3,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "go": {
+          "rows": 3,
+          "verified_dead": 3,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": 1.0
+        }
+      },
+      "baseline_tool": {
+        "tool": "deadcode -test",
+        "dead_count": 12,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": [
+        {
+          "file_path": "_codegen/internal/imports/imports.go",
+          "symbol_name": "imports.imp",
+          "symbol_hash": "h:f00a6fd85780",
+          "language": "go",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "_codegen/main.go",
+          "symbol_name": "funcTemplate",
+          "symbol_hash": "h:d43f9b7cfc41",
+          "language": "go",
+          "kind": "Variable",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "internal/spew/bypass.go",
+          "symbol_name": "ptrSize",
+          "symbol_hash": "h:3695db4e3405",
+          "language": "go",
+          "kind": "Variable",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        }
+      ]
+    },
+    {
+      "name": "cobra",
+      "repo_url": "https://github.com/spf13/cobra",
+      "commit": "27be41434d8149d6d08273b751ec070ad9bf6479",
+      "check_kind": "go",
+      "check_subdir": ".",
+      "path_prefixes": [],
+      "devmap_build_ms": 692.9,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "go": {
+          "rows": 0,
+          "verified_dead": 0,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": null
+        }
+      },
+      "baseline_tool": {
+        "tool": "deadcode -test",
+        "dead_count": 5,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": []
+    },
+    {
+      "name": "viper",
+      "repo_url": "https://github.com/spf13/viper",
+      "commit": "e4b6dba70383c830df1845d05e5b3b24303cd227",
+      "check_kind": "go",
+      "check_subdir": ".",
+      "path_prefixes": [],
+      "devmap_build_ms": 464.6,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "go": {
+          "rows": 0,
+          "verified_dead": 0,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": null
+        }
+      },
+      "baseline_tool": {
+        "tool": "deadcode -test",
+        "dead_count": 71,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": []
+    },
+    {
+      "name": "DevCouncil-go",
+      "repo_url": "https://github.com/bharathvbcr/DevCouncil",
+      "commit": "4292ef7fbb25dab2c3f3cb41c8ca216035bef95b",
+      "check_kind": "go",
+      "check_subdir": "backend/go_orchestrator",
+      "path_prefixes": [
+        "backend/go_orchestrator/cmd/dctestselect/",
+        "backend/go_orchestrator/devcouncil/gitrev/"
+      ],
+      "devmap_build_ms": 41995.1,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "go": {
+          "rows": 2,
+          "verified_dead": 2,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": 1.0
+        }
+      },
+      "baseline_tool": {
+        "tool": "deadcode -test",
+        "dead_count": 0,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": [
+        {
+          "file_path": "backend/go_orchestrator/cmd/dctestselect/plan.go",
+          "symbol_name": "RustTarget.isLib",
+          "symbol_hash": "h:fe86728f9011",
+          "language": "go",
+          "kind": "Method",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "backend/go_orchestrator/cmd/dctestselect/run.go",
+          "symbol_name": "goJSONTee.show",
+          "symbol_hash": "h:a0d18d0a69be",
+          "language": "go",
+          "kind": "Method",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        }
+      ]
+    },
+    {
+      "name": "jotai",
+      "repo_url": "https://github.com/pmndrs/jotai",
+      "commit": "cee57633e01e301cf5a60226f073f9de37544d39",
+      "check_kind": "ts",
+      "check_subdir": ".",
+      "path_prefixes": [],
+      "devmap_build_ms": 795.0,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "typescript": {
+          "rows": 1,
+          "verified_dead": 0,
+          "false_positive": 1,
+          "breakage_rate": 1.0,
+          "precision": 0.0
+        },
+        "tsx": {
+          "rows": 0,
+          "verified_dead": 0,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": null
+        }
+      },
+      "baseline_tool": {
+        "tool": "knip --reporter json",
+        "dead_count": 28,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": [
+        {
+          "file_path": "src/vanilla/store.ts",
+          "symbol_name": "defaultStore",
+          "symbol_hash": "h:8ae0c207796a",
+          "language": "typescript",
+          "kind": "Variable",
+          "confidence": 0.9,
+          "status": "broken_build",
+          "compiles_after_deletion": false,
+          "verdict": "dead_false",
+          "compiler_error": "src/vanilla/store.ts(*,*): error TS1214: Identifier expected. 'let' is a reserved word in strict mode. Modules are automatically in strict mode.\nsrc/vanilla/store.ts(*,*): error TS2304: Cannot find name 'let'.\nsrc/vanilla/store.ts(*,*): error TS2552: Cannot find name 'defaultStore'. Did you mean 'getDefaultStore'?"
+        }
+      ]
+    },
+    {
+      "name": "zustand",
+      "repo_url": "https://github.com/pmndrs/zustand",
+      "commit": "e76346b36c1e29e4de747996748fda3b22cda6d9",
+      "check_kind": "ts",
+      "check_subdir": ".",
+      "path_prefixes": [],
+      "devmap_build_ms": 518.5,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "typescript": {
+          "rows": 0,
+          "verified_dead": 0,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": null
+        },
+        "tsx": {
+          "rows": 0,
+          "verified_dead": 0,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": null
+        }
+      },
+      "baseline_tool": {
+        "tool": "knip --reporter json",
+        "dead_count": 11,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": []
+    },
+    {
+      "name": "zod",
+      "repo_url": "https://github.com/colinhacks/zod",
+      "commit": "3202cedf255f9cb1df1b790ae481b8aa04009813",
+      "check_kind": "ts",
+      "check_subdir": "packages/zod",
+      "path_prefixes": [
+        "packages/zod/"
+      ],
+      "devmap_build_ms": 4220.2,
+      "devmap_dead_truncated": false,
+      "baseline_check_clean": true,
+      "languages": {
+        "typescript": {
+          "rows": 5,
+          "verified_dead": 5,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": 1.0
+        },
+        "tsx": {
+          "rows": 0,
+          "verified_dead": 0,
+          "false_positive": 0,
+          "breakage_rate": 0.0,
+          "precision": null
+        }
+      },
+      "baseline_tool": {
+        "tool": "knip --reporter json",
+        "dead_count": 5,
+        "overlap_with_devmap_verified": 0,
+        "overlap_symbols": []
+      },
+      "verifications": [
+        {
+          "file_path": "packages/zod/src/v3/types.ts",
+          "symbol_name": "emojiRegex",
+          "symbol_hash": "h:1be13695bec1",
+          "language": "typescript",
+          "kind": "Variable",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "packages/zod/src/v4/core/memoizer.ts",
+          "symbol_name": "State.buckets",
+          "symbol_hash": "h:e3dfa94b82a5",
+          "language": "typescript",
+          "kind": "Field",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "packages/zod/src/v4/core/memoizer.ts",
+          "symbol_name": "handoff",
+          "symbol_hash": "h:ac1c08f335f7",
+          "language": "typescript",
+          "kind": "Variable",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "packages/zod/src/v4/core/util.ts",
+          "symbol_name": "broke",
+          "symbol_hash": "h:952662bdd2fc",
+          "language": "typescript",
+          "kind": "Variable",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        },
+        {
+          "file_path": "packages/zod/src/v4/core/util.ts",
+          "symbol_name": "installing",
+          "symbol_hash": "h:4468989e3b9e",
+          "language": "typescript",
+          "kind": "Variable",
+          "confidence": 0.9,
+          "status": "verified_dead",
+          "compiles_after_deletion": true,
+          "verdict": "dead_true",
+          "compiler_error": ""
+        }
+      ]
+    }
+  ]
+}

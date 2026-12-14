@@ -1316,26 +1316,27 @@ pub const COVERAGE_LOSS_REASON: &str =
 /// that tier is the one to act on.
 ///
 /// **What listing rests on today, stated so nobody reads more into it.**
-/// (2026-10-10.) Each listed language has zero confident-tier false positives
-/// on its committed fixture, every fixture `truly_dead` marker in the confident
-/// branch, at least one labelled row in the corpus record, and at most 5% false
-/// on every corpus of it (`testdata/accuracy/record.json`: 21 corpora
-/// (17 pinned by `commit`, 4 by `corpus_commit`), every language each holds listed — `rows: 0` where its
-/// confident branch was empty). Measured there: Go 0/17 (all from one corpus),
-/// TypeScript 0/29, TSX 0/14, Rust 0/3.
+/// (2026-12-14 public compiler-verified deletion calibration; see
+/// `benchmarks/results/dead-symbol-calibration/REPORT.md` and
+/// `testdata/accuracy/record.json`.) Each listed language must have zero
+/// confident-tier false positives on its committed fixture, every fixture
+/// `truly_dead` marker in the confident branch, at least 5 compiler-verified
+/// public corpus rows (`public: true`, `compiler_verified: true`), and at most
+/// 5% false positives / broken builds on every corpus of it.
 ///
-/// Off the list: **Kotlin**, whose only corpus proof was nine ChronosFlow rows
-/// (0/9, all coverage-capped at 0.66) scored on 2026-10-15 (26c5139b). Their
-/// dead labels are lost, so the rows are carried and unverified in
-/// `record.json` (`carried_dead_evidence`) and no longer count; re-labelling
-/// is tracked by ft-8ed75897. **Swift**, measured on ten corpora with no confident-branch
-/// row on any — its examined population is `private` members something
-/// reaches — so nothing beyond one fixture row has ever tested it; **Python**,
-/// 17 of 58 corpus rows false (string dispatch, an aliased import, module
-/// constants read from other files, calls through a Protocol), causes the
-/// L-Python and interface-dispatch cards own. Each comes back when the record
-/// says so.
-pub const CONFIDENT_TIER_ELIGIBLE: &[&str] = &["go", "rust", "tsx", "typescript"];
+/// Eligible today: **Go** — 0/5 broken builds (0.00%, 100.00% precision) across
+/// public compiler-verified repos (`testify`, `cobra`, `viper`, `DevCouncil-go`)
+/// plus 0/17 on prior labelled corpora.
+///
+/// Demoted to `0.4` by the 2026-12-14 public compiler-verified calibration:
+/// **Rust** — 20/32 broken builds (62.50% breakage across `GitPulse` 1/3,
+/// `bytes` 3/4, `DevCouncil-rust` 16/25, dominated by live struct `Field` and
+/// module `const` false positives); **TypeScript** — 1/6 broken builds (16.67%
+/// breakage across `jotai` 1/1, `zod` 0/5, `zustand` 0/0); **TSX** — 0 measured
+/// public compiler-verified rows. **Kotlin**, **Swift**, and **Python** also
+/// remain off the list. Each language returns when compiler-verified public
+/// deletion checks meet `<= 5%` breakage with at least 5 measured public rows.
+pub const CONFIDENT_TIER_ELIGIBLE: &[&str] = &["go"];
 
 /// Whether `language` may publish dead rows in the confident tier.
 pub fn confident_tier_eligible(language: &str) -> bool {

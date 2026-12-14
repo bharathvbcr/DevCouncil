@@ -5530,8 +5530,11 @@ fn promotion_readiness_gate_tracks_all_call_capable_languages() {
         .as_array()
         .expect("record.json has corpora array");
 
-    let mut by_language: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+    const MIN_PUBLIC_COMPILER_VERIFIED_ROWS: u64 = 5;
+    let mut by_language: BTreeMap<String, Vec<(u64, u64, bool)>> = BTreeMap::new();
     for corpus in corpora {
+        let public_compiler_verified = corpus["public"].as_bool().unwrap_or(false)
+            && corpus["compiler_verified"].as_bool().unwrap_or(false);
         let languages = corpus["languages"]
             .as_object()
             .expect("corpus has languages object");
@@ -5557,22 +5560,30 @@ fn promotion_readiness_gate_tracks_all_call_capable_languages() {
             by_language
                 .entry(lang.clone())
                 .or_default()
-                .push((fp, rows));
+                .push((fp, rows, public_compiler_verified));
         }
     }
 
     for &lang in &call_capable {
         let has_fixture = fixture_languages.contains(lang);
         let measurements = by_language.get(lang).map(Vec::as_slice).unwrap_or_default();
-        let corpus_rows: u64 = measurements.iter().map(|(_, rows)| *rows).sum();
-        let corpus_clean = measurements
+        let corpus_rows: u64 = measurements.iter().map(|(_, rows, _)| *rows).sum();
+        let public_rows: u64 = measurements
             .iter()
-            .all(|(fp, rows)| *rows == 0 || (*fp as f64 / *rows as f64) <= DEAD_FP_CEILING + 1e-12);
+            .filter(|(_, _, is_pub)| *is_pub)
+            .map(|(_, rows, _)| *rows)
+            .sum();
+        let corpus_clean = measurements.iter().all(|(fp, rows, _)| {
+            *rows == 0 || (*fp as f64 / *rows as f64) <= DEAD_FP_CEILING + 1e-12
+        });
         let eligible = devmap_analyze::CONFIDENT_TIER_ELIGIBLE.contains(&lang);
-        let ready = has_fixture && corpus_rows > 0 && corpus_clean;
+        let ready = has_fixture
+            && corpus_rows > 0
+            && public_rows >= MIN_PUBLIC_COMPILER_VERIFIED_ROWS
+            && corpus_clean;
         assert_eq!(
             eligible, ready,
-            "promotion-readiness mismatch for {lang}: eligible={eligible}, has_fixture={has_fixture}, corpus_rows={corpus_rows}, corpus_clean={corpus_clean}"
+            "promotion-readiness mismatch for {lang}: eligible={eligible}, has_fixture={has_fixture}, corpus_rows={corpus_rows}, public_rows={public_rows}, corpus_clean={corpus_clean}"
         );
     }
 }

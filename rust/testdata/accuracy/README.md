@@ -781,6 +781,11 @@ labeller's prose lives beside the corpus with the labels. The tokens:
 * `spot_check_upstream_shadow` - the verdict rests on upstream library source
   outside the corpus (`unsure`).
 * `spot_check_comment_only` - the only use sits inside a comment.
+* `compiler_deletion_verified` - deleting the symbol in an isolated worktree
+  passes the native compiler/test check (`cargo check --tests`, `go test ./...`,
+  or `tsc --noEmit`) (`dead_true`).
+* `compiler_deletion_broken` - deleting the symbol in an isolated worktree
+  breaks the native compiler/test check (`dead_false`).
 
 `devmap-cli/tests/record_names_no_private_identity.rs` fails on a path-like or
 `::`-qualified `symbol`/`evidence`, a `symbol` that is not a hash token, a prose

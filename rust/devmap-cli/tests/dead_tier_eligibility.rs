@@ -251,8 +251,21 @@ impl LanguageScore {
     }
 }
 
-/// Per language: `(corpus, false_positive, rows)` for each corpus that measured it.
-type CorpusRates = BTreeMap<String, Vec<(String, u64, u64)>>;
+/// Minimum number of compiler-verified public corpus rows required before a
+/// language may enter `CONFIDENT_TIER_ELIGIBLE`.
+const MIN_PUBLIC_COMPILER_VERIFIED_ROWS: u64 = 5;
+
+/// One corpus's 0.9-tier measurement for a language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CorpusMeasurement {
+    name: String,
+    false_positive: u64,
+    rows: u64,
+    public_compiler_verified: bool,
+}
+
+/// Per language: every corpus measurement recorded in `record.json`.
+type CorpusRates = BTreeMap<String, Vec<CorpusMeasurement>>;
 
 /// Corpus 0.9-tier false-positive counts from the accuracy harness's record,
 /// by language.
@@ -290,6 +303,9 @@ fn corpus_rates(record: &serde_json::Value, origin: &str) -> CorpusRates {
             .as_str()
             .unwrap_or_else(|| panic!("{origin}: a corpus without a `name`: {corpus}"))
             .to_string();
+        let is_public = corpus["public"].as_bool().unwrap_or(false);
+        let is_compiler_verified = corpus["compiler_verified"].as_bool().unwrap_or(false);
+        let public_compiler_verified = is_public && is_compiler_verified;
         let languages = corpus["languages"]
             .as_object()
             .unwrap_or_else(|| panic!("{origin}: {name} has no `languages` object"));
@@ -345,22 +361,32 @@ fn corpus_rates(record: &serde_json::Value, origin: &str) -> CorpusRates {
             by_language
                 .entry(language.clone())
                 .or_default()
-                .push((name.clone(), fp, rows));
+                .push(CorpusMeasurement {
+                    name: name.clone(),
+                    false_positive: fp,
+                    rows,
+                    public_compiler_verified,
+                });
         }
     }
     by_language
 }
 
-/// What a language's corpus rows add up to: the labelled confident rows across
-/// every corpus that measured it, and whether each corpus is at or under 5%
-/// false positives. Rows are the proof; a corpus with 0 rows is clean and proves
-/// nothing, so the caller still requires `rows > 0`.
-fn corpus_proof(corpora: &[(String, u64, u64)]) -> (u64, bool) {
-    let rows = corpora.iter().map(|(_, _, rows)| rows).sum();
+/// What a language's corpus rows add up to: `(total_rows, public_compiler_verified_rows, clean)`.
+/// Every measured corpus (private or public) must be at or under 5% false positives,
+/// and `public_compiler_verified_rows` must meet `MIN_PUBLIC_COMPILER_VERIFIED_ROWS`
+/// before a language may publish in `CONFIDENT_TIER_ELIGIBLE`.
+fn corpus_proof(corpora: &[CorpusMeasurement]) -> (u64, u64, bool) {
+    let rows = corpora.iter().map(|m| m.rows).sum();
+    let public_rows = corpora
+        .iter()
+        .filter(|m| m.public_compiler_verified)
+        .map(|m| m.rows)
+        .sum();
     let clean = corpora
         .iter()
-        .all(|(_, fp, rows)| fp.saturating_mul(20) <= *rows);
-    (rows, clean)
+        .all(|m| m.false_positive.saturating_mul(20) <= m.rows);
+    (rows, public_rows, clean)
 }
 
 /// The committed 0.4-tier record: language → `(rows, false_positive)`.
@@ -577,18 +603,38 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
     }
 
     let record = corpus_record();
+    // Ensure the open `GitPulse: rust` gate is measured by a public compiler-verified row.
+    let gitpulse_rust_rows: u64 = record
+        .get("rust")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| m.public_compiler_verified && m.name.contains("GitPulse"))
+        .map(|m| m.rows)
+        .sum();
+    if gitpulse_rust_rows == 0 {
+        violations.push(
+            "GitPulse: rust has zero public compiler-verified rows in record.json — \
+             the unmeasured GitPulse: rust gate must remain closed"
+                .to_string(),
+        );
+    }
     for (language, score) in &scores {
         let listed = CONFIDENT_TIER_ELIGIBLE.contains(language);
         let corpora = record.get(*language).map(Vec::as_slice).unwrap_or_default();
-        let (corpus_rows, corpus_clean) = corpus_proof(corpora);
-        // Measured, not merely unrefuted: zero labelled rows is a check that
-        // never ran, and passing it would list a language on its fixture alone.
-        let proven = score.proven() && corpus_rows > 0 && corpus_clean;
+        let (corpus_rows, public_rows, corpus_clean) = corpus_proof(corpora);
+        // Measured on compiler-verified public repos, not private labels alone:
+        // zero or insufficient public compiler-verified rows never earn 0.9.
+        let proven = score.proven()
+            && corpus_rows > 0
+            && public_rows >= MIN_PUBLIC_COMPILER_VERIFIED_ROWS
+            && corpus_clean;
         if listed && !proven {
             violations.push(format!(
                 "{language} is in CONFIDENT_TIER_ELIGIBLE but its record is not clean: \
                  {} confident fixture row(s), false positives {:?}, truly-dead markers \
-                 outside the confident branch {:?}, {corpus_rows} labelled corpus row(s) \
+                 outside the confident branch {:?}, {corpus_rows} total corpus row(s), \
+                 {public_rows} public compiler-verified row(s) (min {MIN_PUBLIC_COMPILER_VERIFIED_ROWS}) \
                  over {} corpora, every corpus within 5%: {corpus_clean}",
                 score.confident_rows,
                 score.false_positives,
@@ -598,8 +644,8 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
         }
         if !listed && proven {
             violations.push(format!(
-                "{language} earned the confident tier ({} confident row(s), all truly dead) \
-                 but is not in CONFIDENT_TIER_ELIGIBLE — list it",
+                "{language} earned the confident tier ({} confident row(s), {public_rows} public \
+                 compiler-verified row(s), all within 5%) but is not in CONFIDENT_TIER_ELIGIBLE — list it",
                 score.confident_rows
             ));
         }
@@ -692,12 +738,17 @@ fn a_language_measured_with_no_confident_rows_reads_as_zero_rows() {
     );
     assert_eq!(
         rates["lang"],
-        vec![("corpus".to_string(), 0, 0)],
+        vec![CorpusMeasurement {
+            name: "corpus".to_string(),
+            false_positive: 0,
+            rows: 0,
+            public_compiler_verified: false,
+        }],
         "an empty tier is a measurement of nothing, not a missing one"
     );
     // ... and nothing, however clean, can prove a language eligible.
-    let (rows, clean) = corpus_proof(&rates["lang"]);
-    assert_eq!((rows, clean), (0, true));
+    let (rows, public_rows, clean) = corpus_proof(&rates["lang"]);
+    assert_eq!((rows, public_rows, clean), (0, 0, true));
     assert!(
         rows == 0,
         "the proof gate is `rows > 0`; an all-empty language must fail it"
@@ -719,10 +770,15 @@ fn a_row_with_unlabelled_or_malformed_dead_rows_is_not_proof() {
         );
         assert_eq!(
             rates["lang"],
-            vec![("corpus".to_string(), 0, 0)],
+            vec![CorpusMeasurement {
+                name: "corpus".to_string(),
+                false_positive: 0,
+                rows: 0,
+                public_compiler_verified: false,
+            }],
             "{unmeasured}: a rate over the labelled subset is not a measurement"
         );
-        let (rows, _) = corpus_proof(&rates["lang"]);
+        let (rows, _, _) = corpus_proof(&rates["lang"]);
         assert_eq!(rows, 0, "the proof gate is `rows > 0`; it must fail");
     }
     // Nothing unmeasured: the same row is proof, as before.
@@ -733,7 +789,15 @@ fn a_row_with_unlabelled_or_malformed_dead_rows_is_not_proof() {
         })),
         "test record",
     );
-    assert_eq!(rates["lang"], vec![("corpus".to_string(), 0, 40)]);
+    assert_eq!(
+        rates["lang"],
+        vec![CorpusMeasurement {
+            name: "corpus".to_string(),
+            false_positive: 0,
+            rows: 40,
+            public_compiler_verified: false,
+        }]
+    );
 }
 
 #[test]
@@ -745,7 +809,15 @@ fn an_unverifiable_row_carries_stale_numbers_and_is_not_proof() {
         })),
         "test record",
     );
-    assert_eq!(rates["lang"], vec![("corpus".to_string(), 0, 0)]);
+    assert_eq!(
+        rates["lang"],
+        vec![CorpusMeasurement {
+            name: "corpus".to_string(),
+            false_positive: 0,
+            rows: 0,
+            public_compiler_verified: false,
+        }]
+    );
     assert_eq!(corpus_proof(&rates["lang"]).0, 0);
 }
 
@@ -763,13 +835,68 @@ fn a_dead_unmeasured_block_that_is_not_numbers_still_fails() {
 
 #[test]
 fn empty_rows_beside_a_corpus_with_rows_leave_the_proof_to_that_corpus() {
-    let rates = [("empty".to_string(), 0, 0), ("measured".to_string(), 1, 40)];
-    assert_eq!(corpus_proof(&rates), (40, true));
-    let dirty = [("empty".to_string(), 0, 0), ("measured".to_string(), 3, 40)];
+    let rates = [
+        CorpusMeasurement {
+            name: "empty".to_string(),
+            false_positive: 0,
+            rows: 0,
+            public_compiler_verified: true,
+        },
+        CorpusMeasurement {
+            name: "measured".to_string(),
+            false_positive: 1,
+            rows: 40,
+            public_compiler_verified: true,
+        },
+    ];
+    assert_eq!(corpus_proof(&rates), (40, 40, true));
+    let dirty = [
+        CorpusMeasurement {
+            name: "empty".to_string(),
+            false_positive: 0,
+            rows: 0,
+            public_compiler_verified: true,
+        },
+        CorpusMeasurement {
+            name: "measured".to_string(),
+            false_positive: 3,
+            rows: 40,
+            public_compiler_verified: true,
+        },
+    ];
     assert_eq!(
         corpus_proof(&dirty),
-        (40, false),
+        (40, 40, false),
         "an empty corpus never excuses a dirty one"
+    );
+}
+
+#[test]
+fn private_rows_alone_do_not_satisfy_public_compiler_verified_gate() {
+    let record = serde_json::json!({
+        "corpora": [
+            {
+                "name": "private_manual",
+                "languages": {
+                    "lang": { "dead_fp_by_tier": { "0.9": { "false_positive": 0, "rows": 50 } } }
+                }
+            },
+            {
+                "name": "public_unverified",
+                "public": true,
+                "compiler_verified": false,
+                "languages": {
+                    "lang": { "dead_fp_by_tier": { "0.9": { "false_positive": 0, "rows": 10 } } }
+                }
+            }
+        ]
+    });
+    let rates = corpus_rates(&record, "test record");
+    let (total_rows, public_rows, clean) = corpus_proof(&rates["lang"]);
+    assert_eq!((total_rows, public_rows, clean), (60, 0, true));
+    assert!(
+        public_rows < MIN_PUBLIC_COMPILER_VERIFIED_ROWS,
+        "private or non-compiler-verified rows must not satisfy the public calibration gate"
     );
 }
 
@@ -928,6 +1055,7 @@ struct PromotionReadiness {
     language: &'static str,
     has_dead_fixture: bool,
     corpus_rows: u64,
+    public_compiler_verified_rows: u64,
     corpus_clean: bool,
     eligible: bool,
     blockers: Vec<&'static str>,
@@ -999,7 +1127,7 @@ fn promotion_readiness_summary_evaluates_every_call_capable_language() {
     for &lang in &call_capable {
         let has_dead_fixture = fixture_languages.contains(lang);
         let corpora = record.get(lang).map(Vec::as_slice).unwrap_or_default();
-        let (corpus_rows, corpus_clean) = corpus_proof(corpora);
+        let (corpus_rows, public_compiler_verified_rows, corpus_clean) = corpus_proof(corpora);
         let eligible = CONFIDENT_TIER_ELIGIBLE.contains(&lang);
         let mut blockers = Vec::new();
         if !has_dead_fixture {
@@ -1008,6 +1136,9 @@ fn promotion_readiness_summary_evaluates_every_call_capable_language() {
         if corpus_rows == 0 {
             blockers.push("unmeasured_in_corpus_record");
         }
+        if public_compiler_verified_rows < MIN_PUBLIC_COMPILER_VERIFIED_ROWS {
+            blockers.push("insufficient_public_compiler_verified_rows");
+        }
         if !corpus_clean {
             blockers.push("corpus_fp_above_5pct");
         }
@@ -1015,6 +1146,7 @@ fn promotion_readiness_summary_evaluates_every_call_capable_language() {
             language: lang,
             has_dead_fixture,
             corpus_rows,
+            public_compiler_verified_rows,
             corpus_clean,
             eligible,
             blockers,
