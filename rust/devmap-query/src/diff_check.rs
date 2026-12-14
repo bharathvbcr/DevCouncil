@@ -21,7 +21,7 @@ use devmap_extract::model::{ExtractedSymbol, ParseOutcome};
 use devmap_store::Store;
 use serde::{Deserialize, Serialize};
 
-use crate::api_routes::{route_map, shape_check_over, ScanBudget};
+use crate::api_routes::{route_map, shape_check_over, text_may_consume_mapped_route, ScanBudget};
 use crate::cancel::Cancel;
 use crate::engine::{graph_core_for_store_cancellable, PREVIEW_CALLER_MIN_CONFIDENCE};
 use crate::model::PreviewCaller;
@@ -844,11 +844,16 @@ fn route_index_unbound_reason(indexed_head: Option<&str>, head_sha: &str) -> Opt
 /// Why the route sources read from the checkout may not be the post-image at
 /// `head_sha`, or `None` when they are: the checkout must be at `head_sha` and
 /// none of `route_paths` (the declaration, handler and consumer files the pass
-/// reads) may have changed in it since.
+/// reads) may have changed in it since. Nor may an indexed file
+/// (`graph_paths`) whose content at `head_sha` consumes a route in `mapped`:
+/// an edit that drops its call, or deletes it, takes it out of the consumer
+/// set read from the checkout although it is a consumer at `head_sha`.
 fn route_checkout_unbound_reason(
     root: &Path,
     head_sha: &str,
     route_paths: &BTreeSet<&str>,
+    graph_paths: &BTreeSet<&str>,
+    mapped: &serde_json::Value,
 ) -> Option<String> {
     let checkout_head = match git_rev_parse(root, "HEAD") {
         Ok(sha) => sha,
@@ -897,6 +902,20 @@ fn route_checkout_unbound_reason(
                 return Some(format!(
                     "route file `{candidate}` has uncommitted changes in the checkout; route \
                      sources are read from the checkout, not from {head_sha}"
+                ));
+            }
+            if !graph_paths.contains(candidate.as_str()) {
+                continue;
+            }
+            let head_consumer = match git_read_blob(root, head_sha, &candidate) {
+                BlobRead::Content(text) => text_may_consume_mapped_route(&text, mapped),
+                // Unread at the head, it may have been a consumer there.
+                BlobRead::TooLarge { .. } | BlobRead::Unreadable(_) => true,
+            };
+            if head_consumer {
+                return Some(format!(
+                    "`{candidate}` calls a mapped route at {head_sha} and has uncommitted \
+                     changes in the checkout; route consumers are read from the checkout"
                 ));
             }
         }
@@ -998,7 +1017,16 @@ fn run_route_shape_checks(
     if index_unbound.is_none() {
         let route_paths: BTreeSet<&str> =
             route_files.values().flatten().map(String::as_str).collect();
-        if let Some(reason) = route_checkout_unbound_reason(root, head_sha, &route_paths) {
+        let graph_paths: BTreeSet<&str> = graph["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| node["path"].as_str())
+            .filter(|path| !path.is_empty())
+            .collect();
+        if let Some(reason) =
+            route_checkout_unbound_reason(root, head_sha, &route_paths, &graph_paths, &mapped)
+        {
             degraded.push(DiffCheckDegraded {
                 code: "route_inputs_unbound".to_string(),
                 path: None,
@@ -1382,6 +1410,65 @@ mod tests {
             "degraded: {:?}",
             dirty.degraded
         );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A file that consumed a route at `head_sha` is a route input even when
+    /// the checkout's uncommitted edit removed the call or deleted the file:
+    /// the consumer set read from the checkout no longer describes the head,
+    /// so a head mismatch could vanish while the report claims completeness.
+    #[test]
+    fn a_dirty_checkout_that_drops_a_head_consumer_marks_the_report_incomplete() {
+        let (repo, _) = init_repo();
+        let base_sha = write_and_commit(
+            &repo,
+            &[
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            "base",
+        );
+        let server = route_server("meShort");
+        let head_sha = write_and_commit(&repo, &[("server.ts", &server)], "add route");
+        let store = build_store(
+            &repo,
+            &[
+                ("server.ts", &server),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            &head_sha,
+        );
+        let clean =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        assert!(clean.complete, "degraded: {:?}", clean.degraded);
+        assert_eq!(api_shape_findings(&clean).len(), 1, "{:?}", clean.findings);
+
+        let assert_unbound = |report: &DiffCheckReport| {
+            assert!(!report.complete, "report: {report:?}");
+            assert!(
+                report
+                    .degraded
+                    .iter()
+                    .any(|d| d.code == "route_inputs_unbound" && d.reason.contains("web/app.ts")),
+                "degraded: {:?}",
+                report.degraded
+            );
+        };
+
+        // The edit removes the fetch: the file is no longer a consumer in the
+        // checkout, but it was one at the head.
+        fs::write(repo.join("web/app.ts"), "show('static');\n").unwrap();
+        let dropped =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        assert_unbound(&dropped);
+
+        // The file is deleted outright.
+        fs::remove_file(repo.join("web/app.ts")).unwrap();
+        let deleted =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        assert_unbound(&deleted);
 
         let _ = fs::remove_dir_all(&repo);
     }

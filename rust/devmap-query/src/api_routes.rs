@@ -414,39 +414,7 @@ fn scan_sites_for_files(
             if !line.contains('(') {
                 continue;
             }
-            let mut found: Vec<(String, String)> = Vec::new();
-            let mut unreadable = 0usize;
-            for open in pat.fetch_open.find_iter(line) {
-                let call = call_text(&lines, index, open.end());
-                match first_string_argument(&call) {
-                    Some((url, rest)) => {
-                        found.push((url, fetch_verb(&rest)));
-                    }
-                    None => unreadable += 1,
-                }
-            }
-            for caps in pat.verbed.captures_iter(line) {
-                found.push((caps[2].to_string(), caps[1].to_ascii_uppercase()));
-            }
-            for caps in pat.wrapper_open.captures_iter(line) {
-                let whole = caps.get(0).expect("group 0");
-                if pat.verbed.is_match(&line[whole.start()..]) {
-                    // Already read as axios / requests / httpx above.
-                    continue;
-                }
-                let call = call_text(&lines, index, whole.end());
-                match first_string_argument(&call) {
-                    // Only a URL-shaped literal is a request: `config.get('timeout')`
-                    // on a receiver that merely contains `api` is not one.
-                    Some((url, _))
-                        if url.starts_with('/') || url.contains("://") || url.starts_with("${") =>
-                    {
-                        found.push((url, caps[2].to_ascii_uppercase()));
-                    }
-                    Some(_) => {}
-                    None => unreadable += 1,
-                }
-            }
+            let (found, unreadable) = line_call_sites(pat, &lines, index);
             if unreadable > 0 {
                 report.sites_unreadable_shape += unreadable;
                 if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
@@ -469,6 +437,81 @@ fn scan_sites_for_files(
         }
     }
     (sites, report, sources)
+}
+
+/// The client calls on line `index` of `lines`: each readable call as its URL
+/// and verb, and the number whose URL could not be read.
+fn line_call_sites(
+    pat: &SitePatterns,
+    lines: &[&str],
+    index: usize,
+) -> (Vec<(String, String)>, usize) {
+    let line = lines[index];
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut unreadable = 0usize;
+    for open in pat.fetch_open.find_iter(line) {
+        let call = call_text(lines, index, open.end());
+        match first_string_argument(&call) {
+            Some((url, rest)) => {
+                found.push((url, fetch_verb(&rest)));
+            }
+            None => unreadable += 1,
+        }
+    }
+    for caps in pat.verbed.captures_iter(line) {
+        found.push((caps[2].to_string(), caps[1].to_ascii_uppercase()));
+    }
+    for caps in pat.wrapper_open.captures_iter(line) {
+        let whole = caps.get(0).expect("group 0");
+        if pat.verbed.is_match(&line[whole.start()..]) {
+            // Already read as axios / requests / httpx above.
+            continue;
+        }
+        let call = call_text(lines, index, whole.end());
+        match first_string_argument(&call) {
+            // Only a URL-shaped literal is a request: `config.get('timeout')`
+            // on a receiver that merely contains `api` is not one.
+            Some((url, _))
+                if url.starts_with('/') || url.contains("://") || url.starts_with("${") =>
+            {
+                found.push((url, caps[2].to_ascii_uppercase()));
+            }
+            Some(_) => {}
+            None => unreadable += 1,
+        }
+    }
+    (found, unreadable)
+}
+
+/// Whether `text` holds a client call that a route in `mapped` (a
+/// [`route_map`] answer) would count among its consumers, or a call whose URL
+/// cannot be read and so might be one.
+pub(crate) fn text_may_consume_mapped_route(text: &str, mapped: &Value) -> bool {
+    let pat = patterns();
+    let lines: Vec<&str> = text.lines().collect();
+    let routes: Vec<(&str, &str)> = mapped["routes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|route| {
+            (
+                route["path"].as_str().unwrap_or_default(),
+                route["verb"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    (0..lines.len()).any(|index| {
+        if !lines[index].contains('(') {
+            return false;
+        }
+        let (found, unreadable) = line_call_sites(pat, &lines, index);
+        unreadable > 0
+            || found.iter().any(|(url, verb)| {
+                routes
+                    .iter()
+                    .any(|(path, rv)| paths_match(path, url) && verbs_compatible(rv, verb))
+            })
+    })
 }
 
 /// Longest a call's text is followed: lines and bytes. A request's arguments
