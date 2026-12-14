@@ -13,14 +13,26 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v38's `file_payloads.wiring_json` and `start_line`/`end_line` on
+/// v40's `file_payloads.wiring_json` and `start_line`/`end_line` on
 /// `payload_nodes` and `payload_routes`.
 #[allow(dead_code)]
-pub const REDUCE_V38_TO_V37: &str = "ALTER TABLE file_payloads DROP COLUMN wiring_json;
+pub const REDUCE_V40_TO_V39: &str = "ALTER TABLE file_payloads DROP COLUMN wiring_json;
      ALTER TABLE payload_nodes DROP COLUMN start_line;
      ALTER TABLE payload_nodes DROP COLUMN end_line;
      ALTER TABLE payload_routes DROP COLUMN start_line;
      ALTER TABLE payload_routes DROP COLUMN end_line;";
+
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
+
+/// v38's `build_history` structural summary columns.
+#[allow(dead_code)]
+pub const REDUCE_V38_TO_V37: &str = "ALTER TABLE build_history DROP COLUMN subsystem_cycles;
+     ALTER TABLE build_history DROP COLUMN boundary_violations;
+     ALTER TABLE build_history DROP COLUMN cross_subsystem_edges;";
 
 /// v37's `payload_clone_blocks` table and `payload_nodes.body_sketch` column.
 #[allow(dead_code)]

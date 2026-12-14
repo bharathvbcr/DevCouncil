@@ -79,7 +79,7 @@ fn every_declared_tool_maps_to_a_command() {
     let specs = tool_specs();
     assert_eq!(
         specs.len(),
-        29,
+        32,
         "the tool surface changed; update this count"
     );
     for spec in &specs {
@@ -105,6 +105,7 @@ fn every_declared_tool_maps_to_a_command() {
             "devmap_explore" => json!({"query": "helper"}),
             "devmap_literals" => json!({"query": "session."}),
             "devmap_doc_drift" => json!({}),
+            "devmap_arch_check" => json!({}),
             "devmap_affected_tests" => json!({"targets": ["helper"]}),
             "devmap_suspects" => json!({"symptom": "helper", "since": "HEAD~1"}),
             // `since` rather than no arguments: this test proves a declared
@@ -119,6 +120,8 @@ fn every_declared_tool_maps_to_a_command() {
             "devmap_workspace_links" => json!({}),
             "devmap_federate_impact" => json!({"symbol": "helper"}),
             "devmap_semantic_conflicts" => json!({"target_a": "main", "target_b": "HEAD"}),
+            "devmap_workspace_clones" => json!({}),
+            "devmap_workspace_dead" => json!({}),
             other => panic!("tool {other} has no argument fixture in this test"),
         };
         to_ipc_command(name, Some(&arguments))

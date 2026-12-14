@@ -21,6 +21,12 @@ const DEPENDENTS_CAP: usize = 1_024;
 const ENTRY_ROOT_CAP: usize = 20;
 /// Subsystems the lean manifest carries.
 const SUBSYSTEM_CAP: usize = 20;
+/// Verified executable entry roots emitted per subsystem.
+const SUBSYSTEM_ENTRY_POINT_CAP: usize = 6;
+/// Cross-area boundary surfaces emitted per subsystem.
+const SUBSYSTEM_BOUNDARY_SURFACE_CAP: usize = 6;
+/// High-centrality critical files emitted per subsystem.
+const SUBSYSTEM_CRITICAL_FILE_CAP: usize = 5;
 /// Subsystems the consumer manifest (`repo_map.json`) carries after
 /// production-file ranking and duplicate/root-area backfill.
 pub const CONSUMER_SUBSYSTEM_CAP: usize = 64;
@@ -98,6 +104,30 @@ pub fn generate_manifest_with_edges_and_inventory_cap(
     repo_root: Option<&Path>,
     inventory_capped_from: Option<usize>,
 ) -> (Manifest, String) {
+    generate_manifest_with_edges_and_packages(
+        extractions,
+        analysis,
+        freshness,
+        edges,
+        repo_root,
+        inventory_capped_from,
+        None,
+    )
+}
+
+/// Like [`generate_manifest_with_edges_and_inventory_cap`], using persisted
+/// [`devmap_extract::PackageManifestSet`] boundaries to anchor subsystem areas,
+/// file ownership, and inter-subsystem coupling while falling back cleanly to
+/// directory-based grouping for unowned files.
+pub fn generate_manifest_with_edges_and_packages(
+    extractions: &[Extraction],
+    analysis: &AnalysisSummary,
+    freshness: FreshnessInfo,
+    edges: &[ResolvedEdge],
+    repo_root: Option<&Path>,
+    inventory_capped_from: Option<usize>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> (Manifest, String) {
     let (lean, _) = generate_manifest(extractions, analysis, freshness.clone());
     let inventory = match repo_root {
         Some(root) => crate::inventory::scan(root),
@@ -115,6 +145,7 @@ pub fn generate_manifest_with_edges_and_inventory_cap(
         edges,
         &inventory,
         inventory_capped_from,
+        packages,
     );
     (lean, json)
 }
@@ -144,6 +175,30 @@ pub fn generate_manifest_from_store_with_inventory_cap(
     repo_root: Option<&Path>,
     inventory_capped_from: Option<usize>,
 ) -> anyhow::Result<(Manifest, String)> {
+    generate_manifest_from_store_with_packages(
+        store,
+        analysis,
+        edge_index,
+        freshness,
+        repo_root,
+        inventory_capped_from,
+        None,
+    )
+}
+
+/// Like [`generate_manifest_from_store_with_inventory_cap`], using persisted
+/// package manifests (`PackageManifestSet`) for canonical subsystem boundaries,
+/// file ownership, and inter-subsystem coupling while falling back cleanly to
+/// directory-based grouping for unowned files.
+pub fn generate_manifest_from_store_with_packages(
+    store: &devmap_store::Store,
+    analysis: &AnalysisSummary,
+    edge_index: Option<&devmap_store::GenerationEdges>,
+    freshness: FreshnessInfo,
+    repo_root: Option<&Path>,
+    inventory_capped_from: Option<usize>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> anyhow::Result<(Manifest, String)> {
     let flags =
         crate::code_graph::compute_store_file_flags(store, edge_index, analysis.unwired.as_ref())?;
     generate_manifest_from_store_with_flags(
@@ -154,9 +209,11 @@ pub fn generate_manifest_from_store_with_inventory_cap(
         freshness,
         repo_root,
         inventory_capped_from,
+        packages,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_manifest_from_store_with_flags(
     store: &devmap_store::Store,
     analysis: &AnalysisSummary,
@@ -165,6 +222,7 @@ pub(crate) fn generate_manifest_from_store_with_flags(
     freshness: FreshnessInfo,
     repo_root: Option<&Path>,
     inventory_capped_from: Option<usize>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> anyhow::Result<(Manifest, String)> {
     let mut lean = lean_manifest_from_flags(flags, analysis, freshness.clone());
     let max_json_bytes = Budget::MANIFEST as usize * 4;
@@ -198,6 +256,7 @@ pub(crate) fn generate_manifest_from_store_with_flags(
         edge_index,
         &inventory,
         inventory_capped_from,
+        packages,
     );
     Ok((lean, json))
 }
@@ -282,11 +341,16 @@ fn important_file_paths(extractions: &[Extraction]) -> Vec<String> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
+fn path_in_area(path: &str, area: &str) -> bool {
+    path.len() > area.len() && path.as_bytes()[area.len()] == b'/' && path.starts_with(area)
+}
+
 /// Deterministic dominant-directory projection of a Louvain community.
 struct CommunitySelection<'a> {
     community: &'a CommunityReport,
     area: String,
     representative_path: String,
+    #[allow(dead_code)]
     entry_points: Vec<String>,
     prod_member_count: usize,
     total_member_count: usize,
@@ -324,18 +388,40 @@ fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySe
     }
 
     let has_non_root = by_area.keys().any(|area| area != ".");
-    let (area, dominant_members) = by_area
-        .into_iter()
-        .filter(|(area, _)| !has_non_root || area != ".")
-        .min_by(|(left_area, left_members), (right_area, right_members)| {
-            right_members
-                .len()
-                .cmp(&left_members.len())
-                .then_with(|| left_area.len().cmp(&right_area.len()))
-                .then_with(|| left_area.cmp(right_area))
-        })?;
+    let (area, dominant_members) = if let Some(explicit) = comm
+        .dominant_area
+        .as_deref()
+        .filter(|a| !a.is_empty() && *a != ".")
+    {
+        let members = by_area.remove(explicit).unwrap_or_default();
+        (explicit.to_string(), members)
+    } else {
+        by_area
+            .into_iter()
+            .filter(|(area, _)| !has_non_root || area != ".")
+            .min_by(|(left_area, left_members), (right_area, right_members)| {
+                right_members
+                    .len()
+                    .cmp(&left_members.len())
+                    .then_with(|| left_area.len().cmp(&right_area.len()))
+                    .then_with(|| left_area.cmp(right_area))
+            })?
+    };
 
-    let representative_path = (*dominant_members.iter().next()?).to_string();
+    let representative_path = comm
+        .member_centrality
+        .iter()
+        .map(|item| item.path.as_str())
+        .find(|path| path_in_area(path, &area) && !devmap_extract::languages::is_test_path(path))
+        .or_else(|| dominant_members.iter().next().copied())
+        .or_else(|| {
+            comm.members
+                .iter()
+                .map(String::as_str)
+                .find(|path| path_in_area(path, &area))
+        })
+        .or_else(|| comm.members.first().map(String::as_str))?
+        .to_string();
     let entry_points = dominant_members
         .into_iter()
         .take(2)
@@ -381,7 +467,9 @@ fn lean_manifest(
     let mut entry_roots = Vec::new();
     let mut important_files = Vec::new();
 
-    entry_roots.extend(entry_root_paths(extractions));
+    let all_entry_roots = entry_root_paths(extractions);
+    let entry_root_set: BTreeSet<&str> = all_entry_roots.iter().map(String::as_str).collect();
+    entry_roots.extend(all_entry_roots.clone());
     important_files.extend(important_file_paths(extractions));
 
     entry_roots.truncate(ENTRY_ROOT_CAP);
@@ -391,10 +479,47 @@ fn lean_manifest(
         .into_iter()
         .take(SUBSYSTEM_CAP)
     {
+        let comm = selection.community;
+        let area =
+            (!selection.area.is_empty() && selection.area != ".").then_some(selection.area.clone());
+        let centrality_rank: BTreeMap<&str, usize> = comm
+            .member_centrality
+            .iter()
+            .enumerate()
+            .map(|(rank, item)| (item.path.as_str(), rank))
+            .collect();
+        let mut verified_entries: Vec<String> = match area.as_deref() {
+            Some(dir) => extractions
+                .iter()
+                .map(|ext| ext.file_path.as_str())
+                .filter(|path| {
+                    path_in_area(path, dir)
+                        && !devmap_extract::languages::is_test_path(path)
+                        && entry_root_set.contains(path)
+                })
+                .map(str::to_string)
+                .collect(),
+            None => Vec::new(),
+        };
+        verified_entries.sort_by(|a, b| {
+            let rank_a = centrality_rank
+                .get(a.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let rank_b = centrality_rank
+                .get(b.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            rank_a.cmp(&rank_b).then_with(|| a.cmp(b))
+        });
+        verified_entries.dedup();
+        verified_entries.truncate(SUBSYSTEM_ENTRY_POINT_CAP);
+
         subsystems.push(SubsystemEntry {
-            name: selection.community.name.clone(),
+            name: comm.name.clone(),
             path: selection.representative_path,
-            entry_points: selection.entry_points,
+            area,
+            entry_points: verified_entries,
         });
     }
 
@@ -428,6 +553,7 @@ fn confidence_histogram<'a>(
     counts
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consumer_manifest_json(
     extractions: &[Extraction],
     analysis: &AnalysisSummary,
@@ -436,6 +562,7 @@ fn consumer_manifest_json(
     edges: &[ResolvedEdge],
     inventory: &crate::inventory::RepoInventory,
     inventory_capped_from: Option<usize>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> String {
     let mut languages: BTreeSet<String> = BTreeSet::new();
     // Frameworks, from the routes that prove them.
@@ -453,6 +580,17 @@ fn consumer_manifest_json(
     // two renderings of one generation (R4).
     let mut frameworks: BTreeSet<String> = BTreeSet::new();
     let mut files = Vec::new();
+    let community_roots: Vec<String> = {
+        let mut roots: BTreeSet<String> = BTreeSet::new();
+        for comm in &analysis.communities {
+            if let Some(root) = comm.package_root.as_deref().filter(|r| !r.is_empty()) {
+                roots.insert(root.to_string());
+            }
+        }
+        let mut list: Vec<String> = roots.into_iter().collect();
+        list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        list
+    };
     for ext in extractions {
         let lang = if ext.language == "c" {
             devmap_extract::model::code_language_of(&ext.language, &ext.engine)
@@ -467,6 +605,7 @@ fn consumer_manifest_json(
                 frameworks.insert(route.framework.clone());
             }
         }
+        let area = file_owner_area(&ext.file_path, packages, &community_roots);
         // No `summary` key. It was emitted as a constant `""` on every one of
         // these entries — 1,306 of them on this repository — and nothing reads
         // it: not the Python consumers, not the agent guides, not the visualizer
@@ -475,7 +614,7 @@ fn consumer_manifest_json(
         // bytes in a file agents are told to open, and nothing else.
         files.push(json!({
             "path": ext.file_path,
-            "area": file_area(&ext.file_path),
+            "area": area,
             "kind": file_kind(&ext.file_path, lang),
             "language": lang,
         }));
@@ -536,38 +675,75 @@ fn consumer_manifest_json(
         .iter()
         .map(|ext| ext.file_path.as_str())
         .collect();
+    let entry_root_set: BTreeSet<&str> = extractions
+        .iter()
+        .filter(|ext| is_entry_root(ext))
+        .map(|ext| ext.file_path.as_str())
+        .collect();
+    let public_symbol_counts: BTreeMap<&str, usize> = extractions
+        .iter()
+        .map(|ext| {
+            let count = ext
+                .symbols
+                .iter()
+                .filter(|sym| {
+                    sym.kind != SymbolKind::File && crate::snapshots::is_public_symbol(sym, ext)
+                })
+                .count();
+            (ext.file_path.as_str(), count)
+        })
+        .collect();
     let mut seen_areas: BTreeSet<String> = BTreeSet::new();
-    let mut kept: Vec<CommunitySelection<'_>> = Vec::new();
+    let mut kept: Vec<(CommunitySelection<'_>, String)> = Vec::new();
     let mut subsystems_dropped_no_area = 0usize;
     for selection in ranked_communities(&analysis.communities) {
         if kept.len() >= CONSUMER_SUBSYSTEM_CAP {
             break;
         }
-        if selection.area == "." {
+        let area = selection
+            .community
+            .package_root
+            .as_deref()
+            .filter(|root| !root.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                packages
+                    .and_then(|pkgs| pkgs.owner_of(&selection.representative_path))
+                    .filter(|pkg| !pkg.root_dir.is_empty())
+                    .map(|pkg| pkg.root_dir.clone())
+            })
+            .unwrap_or_else(|| selection.area.clone());
+        if area == "." {
             subsystems_dropped_no_area += 1;
             continue;
         }
-        let prefix = format!("{}/", selection.area);
+        let prefix = format!("{area}/");
         let has_indexed_files = file_paths
             .range(prefix.as_str()..)
             .next()
-            .is_some_and(|path| path.starts_with(&prefix));
+            .is_some_and(|path| path.starts_with(&prefix))
+            || packages
+                .and_then(|pkgs| pkgs.package_by_root(&area))
+                .is_some_and(|_| {
+                    file_paths.iter().any(|path| {
+                        packages
+                            .and_then(|pkgs| pkgs.owner_of(path))
+                            .is_some_and(|pkg| pkg.root_dir == area)
+                    })
+                });
         if !has_indexed_files {
             subsystems_dropped_no_area += 1;
             continue;
         }
-        if !seen_areas.insert(selection.area.clone()) {
+        if !seen_areas.insert(area.clone()) {
             continue;
         }
-        kept.push(selection);
+        kept.push((selection, area));
     }
     // The areas a consumer can resolve a path to, longest first — the order
     // `subsystem_map.area_for_path` matches in, so adjacency is computed in the
     // vocabulary the lookup will use rather than in a second one beside it.
-    let mut lookup_areas: Vec<String> = kept
-        .iter()
-        .map(|selection| selection.area.clone())
-        .collect();
+    let mut lookup_areas: Vec<String> = kept.iter().map(|(_, area)| area.clone()).collect();
     lookup_areas.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     let AreaCoupling {
         adjacency,
@@ -575,8 +751,11 @@ fn consumer_manifest_json(
         depended_by,
         handoffs,
         external_call_areas,
+        contract_handoffs,
+        cross_area_inbound,
+        inbound_callers,
         unresolved_endpoints,
-    } = area_adjacency(&lookup_areas, &file_paths, edges);
+    } = area_adjacency(&lookup_areas, &file_paths, edges, packages);
     let extractions_by_path: BTreeMap<&str, &Extraction> = extractions
         .iter()
         .map(|ext| (ext.file_path.as_str(), ext))
@@ -585,8 +764,18 @@ fn consumer_manifest_json(
     let mut neighbors_total = 0usize;
     let mut handoff_paths_shown = 0usize;
     let mut handoff_paths_total = 0usize;
+    let mut boundary_surfaces_shown = 0usize;
+    let mut boundary_surfaces_total = 0usize;
     let mut role_files_shown = 0usize;
     let mut role_files_total = 0usize;
+    let dependents_count_of = |path: &str| -> usize {
+        dependents_total
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| dependents.get(path).map_or(0, Vec::len))
+    };
+    let inbound_caller_count_of =
+        |path: &str| -> usize { inbound_callers.get(path).map_or(0, BTreeSet::len) };
     // `/`-prefixed and lowercased once per file, for the role rules below. The
     // leading slash is what lets a token like `/tests/` anchor on a segment
     // boundary rather than matching `mytests/`.
@@ -602,8 +791,8 @@ fn consumer_manifest_json(
         .collect();
     let subsystems: Vec<Value> = kept
         .iter()
-        .map(|selection| {
-            let area = &selection.area;
+        .map(|(selection, area)| {
+            let comm = Some(selection.community);
             let coupled = adjacency.get(area);
             let total = coupled.map_or(0, BTreeMap::len);
             // Ranked by how many coupling edges run between the two areas, then
@@ -627,12 +816,25 @@ fn consumer_manifest_json(
             // agent to follow. Ranked and tie-broken by the same rule, so the
             // strongest flow survives the cap and the order is not hash order.
             let crossings = handoffs.get(area);
+            let contract_crossings = contract_handoffs.get(area);
             let handoff_total = crossings.map_or(0, BTreeMap::len);
             let mut ranked_handoffs: Vec<(&(&str, &str), &usize)> = crossings
                 .map(|map| map.iter().collect())
                 .unwrap_or_default();
-            ranked_handoffs
-                .sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+            // Contract-mediated handoffs represent explicit cross-boundary
+            // protocol/schema couplings (often across languages) whose edge
+            // count is small (1 per shared contract) compared to intra-language
+            // call volume. Prioritize them ahead of lower-level call pairs so
+            // they survive `SUBSYSTEM_HANDOFF_CAP` while keeping deterministic
+            // count + lexical tie-breaking.
+            ranked_handoffs.sort_by(|left, right| {
+                let left_contract = contract_crossings.is_some_and(|set| set.contains(left.0));
+                let right_contract = contract_crossings.is_some_and(|set| set.contains(right.0));
+                right_contract
+                    .cmp(&left_contract)
+                    .then_with(|| right.1.cmp(left.1))
+                    .then_with(|| left.0.cmp(right.0))
+            });
             let handoff_paths: Vec<String> = ranked_handoffs
                 .iter()
                 .take(SUBSYSTEM_HANDOFF_CAP)
@@ -643,12 +845,104 @@ fn consumer_manifest_json(
             // The subsystem's own files, in the map's sorted order so the
             // buckets are deterministic (R4). `kept` guarantees at least one,
             // so every subsystem gets a non-empty answer.
-            let prefix = format!("{area}/");
             let area_files: Vec<&str> = file_paths
                 .iter()
                 .copied()
-                .filter(|path| path.starts_with(&prefix))
+                .filter(|path| resolved_area_with_packages(path, &lookup_areas, packages) == *area)
                 .collect();
+            let prod_files: Vec<&str> = area_files
+                .iter()
+                .copied()
+                .filter(|path| !devmap_extract::languages::is_test_path(path))
+                .collect();
+            let candidate_files: &[&str] = if prod_files.is_empty() {
+                &area_files
+            } else {
+                &prod_files
+            };
+
+            // Verified executable entry roots: strictly in-area production files
+            // matching `is_entry_root`, ranked by inbound callers then path.
+            let mut verified_entry_points: Vec<(&str, usize)> = prod_files
+                .iter()
+                .copied()
+                .filter(|path| entry_root_set.contains(path))
+                .map(|path| {
+                    let inbound = dependents_count_of(path).max(inbound_caller_count_of(path));
+                    (path, inbound)
+                })
+                .collect();
+            verified_entry_points.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let entry_points: Vec<&str> = verified_entry_points
+                .into_iter()
+                .take(SUBSYSTEM_ENTRY_POINT_CAP)
+                .map(|(path, _)| path)
+                .collect();
+
+            // Cross-area boundary surfaces: in-area production files with at
+            // least one cross-area inbound caller, ranked by cross-area caller
+            // count, public symbol count, and path.
+            let area_cross_inbound = cross_area_inbound.get(area);
+            let mut ranked_boundaries: Vec<(&str, usize, usize)> = prod_files
+                .iter()
+                .copied()
+                .filter_map(|path| {
+                    let callers = area_cross_inbound
+                        .and_then(|map| map.get(path))
+                        .map_or(0, BTreeSet::len);
+                    if callers == 0 {
+                        return None;
+                    }
+                    let pub_syms = public_symbol_counts.get(path).copied().unwrap_or(0);
+                    Some((path, callers, pub_syms))
+                })
+                .collect();
+            ranked_boundaries.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            boundary_surfaces_total += ranked_boundaries.len();
+            let boundary_surfaces: Vec<Value> = ranked_boundaries
+                .into_iter()
+                .take(SUBSYSTEM_BOUNDARY_SURFACE_CAP)
+                .map(|(path, cross_area_callers, public_symbols)| {
+                    json!({
+                        "path": path,
+                        "cross_area_callers": cross_area_callers,
+                        "public_symbols": public_symbols,
+                    })
+                })
+                .collect();
+            boundary_surfaces_shown += boundary_surfaces.len();
+
+            // Critical files: in-area production files (or all area files when
+            // no production files exist) ranked by `build_dependents` inbound
+            // centrality, then total coupling callers, public symbols, and path.
+            let mut ranked_critical: Vec<(&str, usize, usize, usize)> = candidate_files
+                .iter()
+                .copied()
+                .map(|path| {
+                    (
+                        path,
+                        dependents_count_of(path),
+                        inbound_caller_count_of(path),
+                        public_symbol_counts.get(path).copied().unwrap_or(0),
+                    )
+                })
+                .collect();
+            ranked_critical.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            let critical_files: Vec<&str> = ranked_critical
+                .into_iter()
+                .take(SUBSYSTEM_CRITICAL_FILE_CAP)
+                .map(|(path, _, _, _)| path)
+                .collect();
+
             let (buckets, bucket_counts) = role_buckets(
                 &area_files,
                 &lowered_paths,
@@ -668,7 +962,7 @@ fn consumer_manifest_json(
                 });
             let layer = subsystem_layer(has_entry_root, fan_in, fan_out);
             let key_exports = subsystem_key_exports(&area_files, &extractions_by_path);
-            json!({
+            let mut obj = json!({
                 "area": area,
                 "layer": layer,
                 "summary": subsystem_summary(
@@ -681,8 +975,9 @@ fn consumer_manifest_json(
                     fan_in,
                     &extractions_by_path,
                 ),
-                "entry_points": selection.entry_points,
-                "critical_files": [selection.representative_path],
+                "entry_points": entry_points,
+                "boundary_surfaces": boundary_surfaces,
+                "critical_files": critical_files,
                 "neighbors": names,
                 "depends_on": depends_on_names,
                 "depended_by": depended_by_names,
@@ -694,7 +989,53 @@ fn consumer_manifest_json(
                 // subsystem has four tests" to every consumer that does not
                 // know about the cap.
                 "role_file_counts": bucket_counts,
-            })
+            });
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(pkg) = packages.and_then(|pkgs| pkgs.package_by_root(area)) {
+                    let internal_deps: Vec<&str> = pkg
+                        .dependencies
+                        .iter()
+                        .filter_map(|dep| {
+                            dep.target_package_id
+                                .as_deref()
+                                .and_then(|id| packages.and_then(|p| p.package_by_id(id)))
+                                .filter(|target| !target.root_dir.is_empty())
+                                .map(|target| target.root_dir.as_str())
+                        })
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    map.insert(
+                        "package".to_string(),
+                        json!({
+                            "package_id": pkg.package_id,
+                            "name": pkg.name,
+                            "ecosystem": pkg.ecosystem,
+                            "manifest_path": pkg.manifest_path,
+                            "internal_dependencies": internal_deps,
+                        }),
+                    );
+                }
+                if let Some(c) = comm {
+                    if !c.sub_clusters.is_empty() {
+                        let nested: Vec<Value> = c
+                            .sub_clusters
+                            .iter()
+                            .map(|sub| {
+                                json!({
+                                    "name": sub.name,
+                                    "area": sub.area,
+                                    "file_count": sub.members.len(),
+                                    "cohesion_score": sub.cohesion_score,
+                                    "sample_files": sub.members.iter().take(4).collect::<Vec<_>>(),
+                                })
+                            })
+                            .collect();
+                        map.insert("sub_clusters".to_string(), Value::Array(nested));
+                    }
+                }
+            }
+            obj
         })
         .collect();
     // Two independent narrowings, reported as two numbers. `CONSUMER_SUBSYSTEM_CAP`
@@ -942,6 +1283,9 @@ fn consumer_manifest_json(
                 "handoff_paths_shown": handoff_paths_shown,
                 "handoff_paths_total": handoff_paths_total,
                 "handoff_paths_truncated": handoff_paths_total > handoff_paths_shown,
+                "boundary_surfaces_shown": boundary_surfaces_shown,
+                "boundary_surfaces_total": boundary_surfaces_total,
+                "boundary_surfaces_truncated": boundary_surfaces_total > boundary_surfaces_shown,
                 // And for the role buckets, which are capped per role rather
                 // than per subsystem. `role_file_counts` on each subsystem says
                 // which role was cut; this pair says how much was cut overall,
@@ -1032,6 +1376,7 @@ fn consumer_manifest_json(
             "devmap_rust": {
                 "neighbors_computed": true,
                 "handoff_paths_computed": true,
+                "boundary_surfaces_computed": true,
                 // `role_files` was `{}` for every subsystem and `files[].kind`
                 // was the constant `"code"`, so both carried the same defect:
                 // a consumer could not tell an answer from an unimplemented
@@ -1135,10 +1480,48 @@ fn lean_manifest_from_flags(
         .into_iter()
         .take(SUBSYSTEM_CAP)
     {
+        let comm = selection.community;
+        let area =
+            (!selection.area.is_empty() && selection.area != ".").then_some(selection.area.clone());
+        let centrality_rank: BTreeMap<&str, usize> = comm
+            .member_centrality
+            .iter()
+            .enumerate()
+            .map(|(rank, item)| (item.path.as_str(), rank))
+            .collect();
+        let mut verified_entries: Vec<String> = match area.as_deref() {
+            Some(dir) => flags
+                .files
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .filter(|path| {
+                    path_in_area(path, dir)
+                        && !devmap_extract::languages::is_test_path(path)
+                        && flags.entry_roots.contains(*path)
+                })
+                .map(str::to_string)
+                .collect(),
+            None => Vec::new(),
+        };
+        verified_entries.sort_by(|a, b| {
+            let rank_a = centrality_rank
+                .get(a.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let rank_b = centrality_rank
+                .get(b.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            rank_a.cmp(&rank_b).then_with(|| a.cmp(b))
+        });
+        verified_entries.dedup();
+        verified_entries.truncate(SUBSYSTEM_ENTRY_POINT_CAP);
+
         subsystems.push(SubsystemEntry {
-            name: selection.community.name.clone(),
+            name: comm.name.clone(),
             path: selection.representative_path,
-            entry_points: selection.entry_points,
+            area,
+            entry_points: verified_entries,
         });
     }
 
@@ -1152,6 +1535,7 @@ fn lean_manifest_from_flags(
 
 #[derive(Default)]
 struct StoreFileRoleSignals {
+    reported_lang: String,
     is_test_or_fixture: bool,
     has_entry_wiring: bool,
     has_framework_decorator: bool,
@@ -1161,6 +1545,7 @@ struct StoreFileRoleSignals {
     type_count: usize,
     callable_count: usize,
     exports_callable: bool,
+    public_symbol_count: usize,
     key_export_candidates: Vec<(u8, bool, String)>,
 }
 
@@ -1171,8 +1556,13 @@ fn load_store_role_signals(
     let mut never_stop = || false;
     store.for_each_latest_file_wiring_until(
         &mut never_stop,
-        |path, _lang, _parse_outcome, _engine, wiring| {
+        |path, lang, _parse_outcome, engine, wiring| {
             let entry = signals.entry(path.to_string()).or_default();
+            entry.reported_lang = if lang == "c" {
+                devmap_extract::model::code_language_of(lang, engine).to_string()
+            } else {
+                lang.to_string()
+            };
             for w in wiring {
                 match w.kind {
                     WiringKind::TestFile | WiringKind::Fixture => {
@@ -1209,6 +1599,15 @@ fn load_store_role_signals(
         .unwrap_or_default()
     {
         let entry = signals.entry(node.path).or_default();
+        if node.kind != "File"
+            && crate::snapshots::is_public_symbol_parts(
+                &entry.reported_lang,
+                &node.name,
+                node.is_exported,
+            )
+        {
+            entry.public_symbol_count += 1;
+        }
         match node.kind.as_str() {
             "Route" | "Endpoint" | "EventSubscriber" => {
                 entry.has_api_symbol = true;
@@ -1414,18 +1813,31 @@ fn consumer_manifest_json_from_flags(
     edge_index: Option<&devmap_store::GenerationEdges>,
     inventory: &crate::inventory::RepoInventory,
     inventory_capped_from: Option<usize>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> String {
     let mut languages: BTreeSet<String> = BTreeSet::new();
     let mut files = Vec::with_capacity(flags.files.len());
     let mut lang_by_path: BTreeMap<&str, &str> = BTreeMap::new();
+    let community_roots: Vec<String> = {
+        let mut roots: BTreeSet<String> = BTreeSet::new();
+        for comm in &analysis.communities {
+            if let Some(root) = comm.package_root.as_deref().filter(|r| !r.is_empty()) {
+                roots.insert(root.to_string());
+            }
+        }
+        let mut list: Vec<String> = roots.into_iter().collect();
+        list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        list
+    };
     for (path, lang) in &flags.files {
         if !lang.is_empty() && lang != "unknown" {
             languages.insert(lang.clone());
         }
         lang_by_path.insert(path.as_str(), lang.as_str());
+        let area = file_owner_area(path, packages, &community_roots);
         files.push(json!({
             "path": path,
-            "area": file_area(path),
+            "area": area,
             "kind": file_kind(path, lang),
             "language": lang,
         }));
@@ -1462,35 +1874,54 @@ fn consumer_manifest_json_from_flags(
 
     let file_paths: BTreeSet<&str> = flags.files.iter().map(|(p, _)| p.as_str()).collect();
     let mut seen_areas: BTreeSet<String> = BTreeSet::new();
-    let mut kept: Vec<CommunitySelection<'_>> = Vec::new();
+    let mut kept: Vec<(CommunitySelection<'_>, String)> = Vec::new();
     let mut subsystems_dropped_no_area = 0usize;
     for selection in ranked_communities(&analysis.communities) {
         if kept.len() >= CONSUMER_SUBSYSTEM_CAP {
             break;
         }
-        if selection.area == "." {
+        let area = selection
+            .community
+            .package_root
+            .as_deref()
+            .filter(|root| !root.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                packages
+                    .and_then(|pkgs| pkgs.owner_of(&selection.representative_path))
+                    .filter(|pkg| !pkg.root_dir.is_empty())
+                    .map(|pkg| pkg.root_dir.clone())
+            })
+            .unwrap_or_else(|| selection.area.clone());
+        if area == "." {
             subsystems_dropped_no_area += 1;
             continue;
         }
-        let prefix = format!("{}/", selection.area);
+        let prefix = format!("{area}/");
         let has_indexed_files = file_paths
             .range(prefix.as_str()..)
             .next()
-            .is_some_and(|path| path.starts_with(&prefix));
+            .is_some_and(|path| path.starts_with(&prefix))
+            || packages
+                .and_then(|pkgs| pkgs.package_by_root(&area))
+                .is_some_and(|_| {
+                    file_paths.iter().any(|path| {
+                        packages
+                            .and_then(|pkgs| pkgs.owner_of(path))
+                            .is_some_and(|pkg| pkg.root_dir == area)
+                    })
+                });
         if !has_indexed_files {
             subsystems_dropped_no_area += 1;
             continue;
         }
-        if !seen_areas.insert(selection.area.clone()) {
+        if !seen_areas.insert(area.clone()) {
             continue;
         }
-        kept.push(selection);
+        kept.push((selection, area));
     }
 
-    let mut lookup_areas: Vec<String> = kept
-        .iter()
-        .map(|selection| selection.area.clone())
-        .collect();
+    let mut lookup_areas: Vec<String> = kept.iter().map(|(_, area)| area.clone()).collect();
     lookup_areas.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     let AreaCoupling {
         adjacency,
@@ -1498,15 +1929,28 @@ fn consumer_manifest_json_from_flags(
         depended_by,
         handoffs,
         external_call_areas,
+        contract_handoffs,
+        cross_area_inbound,
+        inbound_callers,
         unresolved_endpoints,
-    } = area_adjacency_from_edge_index(&lookup_areas, &file_paths, edge_index);
+    } = area_adjacency_from_edge_index(&lookup_areas, &file_paths, edge_index, packages);
 
     let mut neighbors_shown = 0usize;
     let mut neighbors_total = 0usize;
     let mut handoff_paths_shown = 0usize;
     let mut handoff_paths_total = 0usize;
+    let mut boundary_surfaces_shown = 0usize;
+    let mut boundary_surfaces_total = 0usize;
     let mut role_files_shown = 0usize;
     let mut role_files_total = 0usize;
+    let dependents_count_of = |path: &str| -> usize {
+        dependents_total
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| dependents.get(path).map_or(0, Vec::len))
+    };
+    let inbound_caller_count_of =
+        |path: &str| -> usize { inbound_callers.get(path).map_or(0, BTreeSet::len) };
     let lowered_paths: BTreeMap<&str, String> = file_paths
         .iter()
         .map(|path| {
@@ -1519,8 +1963,8 @@ fn consumer_manifest_json_from_flags(
         .collect();
     let subsystems: Vec<Value> = kept
         .iter()
-        .map(|selection| {
-            let area = &selection.area;
+        .map(|(selection, area)| {
+            let comm = Some(selection.community);
             let coupled = adjacency.get(area);
             let total = coupled.map_or(0, BTreeMap::len);
             let names = ranked_area_names(coupled, SUBSYSTEM_NEIGHBOR_CAP);
@@ -1534,12 +1978,19 @@ fn consumer_manifest_json_from_flags(
             let depended_by_names = ranked_area_names(incoming, SUBSYSTEM_NEIGHBOR_CAP);
 
             let crossings = handoffs.get(area);
+            let contract_crossings = contract_handoffs.get(area);
             let handoff_total = crossings.map_or(0, BTreeMap::len);
             let mut ranked_handoffs: Vec<(&(&str, &str), &usize)> = crossings
                 .map(|map| map.iter().collect())
                 .unwrap_or_default();
-            ranked_handoffs
-                .sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+            ranked_handoffs.sort_by(|left, right| {
+                let left_contract = contract_crossings.is_some_and(|set| set.contains(left.0));
+                let right_contract = contract_crossings.is_some_and(|set| set.contains(right.0));
+                right_contract
+                    .cmp(&left_contract)
+                    .then_with(|| right.1.cmp(left.1))
+                    .then_with(|| left.0.cmp(right.0))
+            });
             let handoff_paths: Vec<String> = ranked_handoffs
                 .iter()
                 .take(SUBSYSTEM_HANDOFF_CAP)
@@ -1548,12 +1999,100 @@ fn consumer_manifest_json_from_flags(
             handoff_paths_shown += handoff_paths.len();
             handoff_paths_total += handoff_total;
 
-            let prefix = format!("{area}/");
             let area_files: Vec<&str> = file_paths
                 .iter()
                 .copied()
-                .filter(|path| path.starts_with(&prefix))
+                .filter(|path| resolved_area_with_packages(path, &lookup_areas, packages) == *area)
                 .collect();
+            let prod_files: Vec<&str> = area_files
+                .iter()
+                .copied()
+                .filter(|path| !devmap_extract::languages::is_test_path(path))
+                .collect();
+            let candidate_files: &[&str] = if prod_files.is_empty() {
+                &area_files
+            } else {
+                &prod_files
+            };
+
+            let mut verified_entry_points: Vec<(&str, usize)> = prod_files
+                .iter()
+                .copied()
+                .filter(|path| flags.entry_roots.contains(*path))
+                .map(|path| {
+                    let inbound = dependents_count_of(path).max(inbound_caller_count_of(path));
+                    (path, inbound)
+                })
+                .collect();
+            verified_entry_points.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let entry_points: Vec<&str> = verified_entry_points
+                .into_iter()
+                .take(SUBSYSTEM_ENTRY_POINT_CAP)
+                .map(|(path, _)| path)
+                .collect();
+
+            let area_cross_inbound = cross_area_inbound.get(area);
+            let mut ranked_boundaries: Vec<(&str, usize, usize)> = prod_files
+                .iter()
+                .copied()
+                .filter_map(|path| {
+                    let callers = area_cross_inbound
+                        .and_then(|map| map.get(path))
+                        .map_or(0, BTreeSet::len);
+                    if callers == 0 {
+                        return None;
+                    }
+                    let pub_syms = file_signals
+                        .get(path)
+                        .map_or(0, |sig| sig.public_symbol_count);
+                    Some((path, callers, pub_syms))
+                })
+                .collect();
+            ranked_boundaries.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            boundary_surfaces_total += ranked_boundaries.len();
+            let boundary_surfaces: Vec<Value> = ranked_boundaries
+                .into_iter()
+                .take(SUBSYSTEM_BOUNDARY_SURFACE_CAP)
+                .map(|(path, cross_area_callers, public_symbols)| {
+                    json!({
+                        "path": path,
+                        "cross_area_callers": cross_area_callers,
+                        "public_symbols": public_symbols,
+                    })
+                })
+                .collect();
+            boundary_surfaces_shown += boundary_surfaces.len();
+
+            let mut ranked_critical: Vec<(&str, usize, usize, usize)> = candidate_files
+                .iter()
+                .copied()
+                .map(|path| {
+                    (
+                        path,
+                        dependents_count_of(path),
+                        inbound_caller_count_of(path),
+                        file_signals
+                            .get(path)
+                            .map_or(0, |sig| sig.public_symbol_count),
+                    )
+                })
+                .collect();
+            ranked_critical.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            let critical_files: Vec<&str> = ranked_critical
+                .into_iter()
+                .take(SUBSYSTEM_CRITICAL_FILE_CAP)
+                .map(|(path, _, _, _)| path)
+                .collect();
+
             let (buckets, bucket_counts) = role_buckets_from_store(
                 &area_files,
                 &lowered_paths,
@@ -1573,7 +2112,7 @@ fn consumer_manifest_json_from_flags(
                 });
             let layer = subsystem_layer(has_entry_root, fan_in, fan_out);
             let key_exports = subsystem_key_exports_from_store(&area_files, file_signals);
-            json!({
+            let mut obj = json!({
                 "area": area,
                 "layer": layer,
                 "summary": subsystem_summary_from_langs(
@@ -1586,8 +2125,9 @@ fn consumer_manifest_json_from_flags(
                     fan_in,
                     &lang_by_path,
                 ),
-                "entry_points": selection.entry_points,
-                "critical_files": [selection.representative_path],
+                "entry_points": entry_points,
+                "boundary_surfaces": boundary_surfaces,
+                "critical_files": critical_files,
                 "neighbors": names,
                 "depends_on": depends_on_names,
                 "depended_by": depended_by_names,
@@ -1595,7 +2135,53 @@ fn consumer_manifest_json_from_flags(
                 "handoff_paths": handoff_paths,
                 "role_files": buckets,
                 "role_file_counts": bucket_counts,
-            })
+            });
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(pkg) = packages.and_then(|pkgs| pkgs.package_by_root(area)) {
+                    let internal_deps: Vec<&str> = pkg
+                        .dependencies
+                        .iter()
+                        .filter_map(|dep| {
+                            dep.target_package_id
+                                .as_deref()
+                                .and_then(|id| packages.and_then(|p| p.package_by_id(id)))
+                                .filter(|target| !target.root_dir.is_empty())
+                                .map(|target| target.root_dir.as_str())
+                        })
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    map.insert(
+                        "package".to_string(),
+                        json!({
+                            "package_id": pkg.package_id,
+                            "name": pkg.name,
+                            "ecosystem": pkg.ecosystem,
+                            "manifest_path": pkg.manifest_path,
+                            "internal_dependencies": internal_deps,
+                        }),
+                    );
+                }
+                if let Some(c) = comm {
+                    if !c.sub_clusters.is_empty() {
+                        let nested: Vec<Value> = c
+                            .sub_clusters
+                            .iter()
+                            .map(|sub| {
+                                json!({
+                                    "name": sub.name,
+                                    "area": sub.area,
+                                    "file_count": sub.members.len(),
+                                    "cohesion_score": sub.cohesion_score,
+                                    "sample_files": sub.members.iter().take(4).collect::<Vec<_>>(),
+                                })
+                            })
+                            .collect();
+                        map.insert("sub_clusters".to_string(), Value::Array(nested));
+                    }
+                }
+            }
+            obj
         })
         .collect();
 
@@ -1718,6 +2304,9 @@ fn consumer_manifest_json_from_flags(
                 "handoff_paths_shown": handoff_paths_shown,
                 "handoff_paths_total": handoff_paths_total,
                 "handoff_paths_truncated": handoff_paths_total > handoff_paths_shown,
+                "boundary_surfaces_shown": boundary_surfaces_shown,
+                "boundary_surfaces_total": boundary_surfaces_total,
+                "boundary_surfaces_truncated": boundary_surfaces_total > boundary_surfaces_shown,
                 "role_files_shown": role_files_shown,
                 "role_files_total": role_files_total,
                 "role_files_truncated": role_files_total > role_files_shown,
@@ -1757,6 +2346,7 @@ fn consumer_manifest_json_from_flags(
                 "file_kinds_computed": true,
                 "frameworks_computed": true,
                 "subsystem_summaries_computed": true,
+                "boundary_surfaces_computed": true,
                 "package_managers_computed": inventory.computed,
                 "test_commands_computed": inventory.computed,
                 "inventory_refused_oversize": inventory.refused_oversize,
@@ -2525,6 +3115,13 @@ struct AreaCoupling<'edges> {
     handoffs: BTreeMap<String, BTreeMap<(&'edges str, &'edges str), usize>>,
     /// source file -> distinct external target areas called via `EdgeKind::Calls`.
     external_call_areas: BTreeMap<&'edges str, BTreeSet<String>>,
+    /// Subset of `handoffs` pairs that were projected through a shared
+    /// synthetic contract boundary node, prioritized when capping handoffs.
+    contract_handoffs: BTreeMap<String, BTreeSet<(&'edges str, &'edges str)>>,
+    /// target area -> target file -> distinct external caller files.
+    cross_area_inbound: BTreeMap<String, BTreeMap<&'edges str, BTreeSet<&'edges str>>>,
+    /// target file -> distinct inbound coupling caller files (internal + external).
+    inbound_callers: BTreeMap<&'edges str, BTreeSet<&'edges str>>,
     /// Coupling edges with an endpoint this generation could place in no area.
     unresolved_endpoints: usize,
 }
@@ -2560,11 +3157,14 @@ struct AreaCoupling<'edges> {
 /// more honest.
 ///
 /// The remaining kinds are deliberately not listed. `Instantiates`,
-/// `SubscribesTo`, `Registers`, `WiredTo`, `DependsOn` and `TaintFlow` are each
+/// `SubscribesTo`, `Registers`, `DependsOn` and `TaintFlow` are each
 /// arguably a coupling, but this relation is read by a write gate to *widen* what a task
 /// may touch, and each one needs its own evidence that it is a dependency and
-/// not a coincidence before it earns that. They are a separate question, not
-/// an oversight.
+/// not a coincidence before it earns that. `WiredTo` carries deterministic
+/// cross-language seam edges (process spawns, embedded asset bundles, and
+/// static HTTP route-to-client bindings) and is admitted at `extracted`
+/// confidence so polyglot subsystems connect in `neighbors` and
+/// `handoff_paths`.
 pub(crate) fn is_area_coupling(kind: EdgeKind) -> bool {
     matches!(
         kind,
@@ -2574,7 +3174,20 @@ pub(crate) fn is_area_coupling(kind: EdgeKind) -> bool {
             | EdgeKind::Extends
             | EdgeKind::Implements
             | EdgeKind::HandlesRoute
+            | EdgeKind::WiredTo
     )
+}
+
+fn is_contract_node(endpoint: &str) -> bool {
+    endpoint.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+}
+
+/// Whether `edge` is a coupling edge admitted into area adjacency:
+/// standard code-coupling edges from [`is_area_coupling`], plus
+/// `EdgeKind::DependsOn` edges targeting a synthetic contract boundary node.
+fn is_area_coupling_edge(edge: &ResolvedEdge) -> bool {
+    is_area_coupling(edge.edge_kind)
+        || (edge.edge_kind == EdgeKind::DependsOn && is_contract_node(&edge.target_file))
 }
 
 /// Which areas are coupled, and how strongly, from the generation's own edges.
@@ -2610,6 +3223,7 @@ fn area_adjacency<'edges>(
     lookup_areas: &[String],
     file_paths: &BTreeSet<&str>,
     edges: &'edges [ResolvedEdge],
+    packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> AreaCoupling<'edges> {
     // Not every endpoint is a file. The resolver emits a synthetic node for
     // each Go package (`package:<dir>/<pkg>`) and points the package's imports
@@ -2624,6 +3238,13 @@ fn area_adjacency<'edges>(
     // the node's own area is the area of any member. A generation this reads
     // holds those edges by construction.
     let mut member_file: BTreeMap<&str, &str> = BTreeMap::new();
+    // Synthetic contract boundary nodes (`contract:<repo-relative-path>`)
+    // connect producers and consumers across languages via two-hop paths:
+    // `file_a --DependsOn--> contract:<path> <--DependsOn-- file_b`.
+    // Collect concrete indexed member files per contract node so we can
+    // project two-hop couplings onto real areas and concrete `handoff_paths`
+    // without ever exposing raw `contract:` prefixes in `neighbors`.
+    let mut contract_members: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for edge in edges {
         if edge.edge_kind == EdgeKind::MemberOf
             && !file_paths.contains(edge.target_file.as_str())
@@ -2631,7 +3252,26 @@ fn area_adjacency<'edges>(
         {
             member_file
                 .entry(edge.target_file.as_str())
+                .and_modify(|existing| {
+                    // Prefer a production member over a test member when a
+                    // package contains both, so production imports of the
+                    // package are neither dropped nor attributed to a test file.
+                    if devmap_extract::languages::is_test_path(existing)
+                        && !devmap_extract::languages::is_test_path(edge.source_file.as_str())
+                    {
+                        *existing = edge.source_file.as_str();
+                    }
+                })
                 .or_insert(edge.source_file.as_str());
+        } else if edge.edge_kind == EdgeKind::DependsOn
+            && is_contract_node(&edge.target_file)
+            && crate::code_graph::confidence_label(edge.confidence.0) == "extracted"
+            && file_paths.contains(edge.source_file.as_str())
+        {
+            contract_members
+                .entry(edge.target_file.as_str())
+                .or_default()
+                .insert(edge.source_file.as_str());
         }
     }
     // One memo for the sweep. A generation has thousands of files and hundreds
@@ -2645,9 +3285,12 @@ fn area_adjacency<'edges>(
     let mut depended_by: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut handoffs: BTreeMap<String, BTreeMap<(&str, &str), usize>> = BTreeMap::new();
     let mut external_call_areas: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut contract_handoffs: BTreeMap<String, BTreeSet<(&str, &str)>> = BTreeMap::new();
+    let mut cross_area_inbound: BTreeMap<String, BTreeMap<&str, BTreeSet<&str>>> = BTreeMap::new();
+    let mut inbound_callers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut unresolved = 0usize;
     for edge in edges {
-        if !is_area_coupling(edge.edge_kind) {
+        if !is_area_coupling_edge(edge) {
             continue;
         }
         if crate::code_graph::confidence_label(edge.confidence.0) != "extracted" {
@@ -2656,12 +3299,33 @@ fn area_adjacency<'edges>(
         if edge.source_file == edge.target_file {
             continue;
         }
+        // Contract-node edges are projected as two-hop paths below rather than
+        // directly, so synthetic `contract:` prefixes never appear as areas or
+        // unresolved endpoints.
+        if is_contract_node(&edge.source_file) || is_contract_node(&edge.target_file) {
+            continue;
+        }
+        let source_file = endpoint_file(&edge.source_file, file_paths, &member_file);
+        let target_file = endpoint_file(&edge.target_file, file_paths, &member_file);
+        if source_file.is_some_and(devmap_extract::languages::is_test_path)
+            || target_file.is_some_and(devmap_extract::languages::is_test_path)
+            || devmap_extract::languages::is_test_path(&edge.source_file)
+            || devmap_extract::languages::is_test_path(&edge.target_file)
+        {
+            continue;
+        }
+        if let (Some(source), Some(target)) = (source_file, target_file) {
+            if source != target {
+                inbound_callers.entry(target).or_default().insert(source);
+            }
+        }
         let (Some(from), Some(to)) = (
             endpoint_area(
                 &edge.source_file,
                 lookup_areas,
                 file_paths,
                 &member_file,
+                packages,
                 &mut area_of,
             ),
             endpoint_area(
@@ -2669,6 +3333,7 @@ fn area_adjacency<'edges>(
                 lookup_areas,
                 file_paths,
                 &member_file,
+                packages,
                 &mut area_of,
             ),
         ) else {
@@ -2687,10 +3352,7 @@ fn area_adjacency<'edges>(
         // same reason it is replaced in the neighbour list: `package:<dir>/<pkg>`
         // is a vocabulary no consumer can match, and both Python readers of
         // this field assert that each half is an indexed path.
-        if let (Some(source), Some(target)) = (
-            endpoint_file(&edge.source_file, file_paths, &member_file),
-            endpoint_file(&edge.target_file, file_paths, &member_file),
-        ) {
+        if let (Some(source), Some(target)) = (source_file, target_file) {
             *handoffs
                 .entry(from.clone())
                 .or_default()
@@ -2701,6 +3363,14 @@ fn area_adjacency<'edges>(
                     .entry(source)
                     .or_default()
                     .insert(to.clone());
+            }
+            if source != target {
+                cross_area_inbound
+                    .entry(to.clone())
+                    .or_default()
+                    .entry(target)
+                    .or_default()
+                    .insert(source);
             }
         }
         *depends_on
@@ -2720,12 +3390,63 @@ fn area_adjacency<'edges>(
             .or_default() += 1;
         *adjacency.entry(to).or_default().entry(from).or_default() += 1;
     }
+
+    // Two-hop projection through synthetic contract nodes: every pair of
+    // distinct areas whose concrete files bind to the same contract node
+    // becomes symmetric neighbors with concrete member-file handoffs.
+    for members in contract_members.values() {
+        let mut by_area: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for &file in members {
+            let area = resolved_area(file, lookup_areas);
+            by_area.entry(area).or_default().push(file);
+        }
+        let area_entries: Vec<(String, Vec<&str>)> = by_area.into_iter().collect();
+        for i in 0..area_entries.len() {
+            let (ref area_a, ref files_a) = area_entries[i];
+            let rep_a = files_a[0];
+            for (area_b, files_b) in area_entries.iter().skip(i + 1) {
+                let rep_b = files_b[0];
+                *handoffs
+                    .entry(area_a.clone())
+                    .or_default()
+                    .entry((rep_a, rep_b))
+                    .or_default() += 1;
+                contract_handoffs
+                    .entry(area_a.clone())
+                    .or_default()
+                    .insert((rep_a, rep_b));
+                *handoffs
+                    .entry(area_b.clone())
+                    .or_default()
+                    .entry((rep_b, rep_a))
+                    .or_default() += 1;
+                contract_handoffs
+                    .entry(area_b.clone())
+                    .or_default()
+                    .insert((rep_b, rep_a));
+                *adjacency
+                    .entry(area_a.clone())
+                    .or_default()
+                    .entry(area_b.clone())
+                    .or_default() += 1;
+                *adjacency
+                    .entry(area_b.clone())
+                    .or_default()
+                    .entry(area_a.clone())
+                    .or_default() += 1;
+            }
+        }
+    }
+
     AreaCoupling {
         adjacency,
         depends_on,
         depended_by,
         handoffs,
         external_call_areas,
+        contract_handoffs,
+        cross_area_inbound,
+        inbound_callers,
         unresolved_endpoints: unresolved,
     }
 }
@@ -2734,6 +3455,7 @@ fn area_adjacency_from_edge_index<'edges>(
     lookup_areas: &[String],
     file_paths: &BTreeSet<&str>,
     edge_index: Option<&'edges devmap_store::GenerationEdges>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> AreaCoupling<'edges> {
     let Some(edge_index) = edge_index else {
         return AreaCoupling {
@@ -2742,17 +3464,35 @@ fn area_adjacency_from_edge_index<'edges>(
             depended_by: BTreeMap::new(),
             handoffs: BTreeMap::new(),
             external_call_areas: BTreeMap::new(),
+            contract_handoffs: BTreeMap::new(),
+            cross_area_inbound: BTreeMap::new(),
+            inbound_callers: BTreeMap::new(),
             unresolved_endpoints: 0,
         };
     };
     let mut member_file: BTreeMap<&'edges str, &'edges str> = BTreeMap::new();
+    let mut contract_members: BTreeMap<&'edges str, BTreeSet<&'edges str>> = BTreeMap::new();
     for eid in 0..edge_index.len() as u32 {
-        if edge_index.kind(eid) == EdgeKind::MemberOf {
-            let src = edge_index.source_file(eid);
-            let dst = edge_index.target_file(eid);
-            if !file_paths.contains(dst) && file_paths.contains(src) {
-                member_file.entry(dst).or_insert(src);
-            }
+        let kind = edge_index.kind(eid);
+        let src = edge_index.source_file(eid);
+        let dst = edge_index.target_file(eid);
+        if kind == EdgeKind::MemberOf && !file_paths.contains(dst) && file_paths.contains(src) {
+            member_file
+                .entry(dst)
+                .and_modify(|existing| {
+                    if devmap_extract::languages::is_test_path(existing)
+                        && !devmap_extract::languages::is_test_path(src)
+                    {
+                        *existing = src;
+                    }
+                })
+                .or_insert(src);
+        } else if kind == EdgeKind::DependsOn
+            && is_contract_node(dst)
+            && crate::code_graph::confidence_label(edge_index.confidence(eid)) == "extracted"
+            && file_paths.contains(src)
+        {
+            contract_members.entry(dst).or_default().insert(src);
         }
     }
     let mut area_of: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -2762,6 +3502,11 @@ fn area_adjacency_from_edge_index<'edges>(
     let mut handoffs: BTreeMap<String, BTreeMap<(&'edges str, &'edges str), usize>> =
         BTreeMap::new();
     let mut external_call_areas: BTreeMap<&'edges str, BTreeSet<String>> = BTreeMap::new();
+    let mut contract_handoffs: BTreeMap<String, BTreeSet<(&'edges str, &'edges str)>> =
+        BTreeMap::new();
+    let mut cross_area_inbound: BTreeMap<String, BTreeMap<&'edges str, BTreeSet<&'edges str>>> =
+        BTreeMap::new();
+    let mut inbound_callers: BTreeMap<&'edges str, BTreeSet<&'edges str>> = BTreeMap::new();
     let mut unresolved = 0usize;
     for eid in 0..edge_index.len() as u32 {
         let kind = edge_index.kind(eid);
@@ -2776,12 +3521,30 @@ fn area_adjacency_from_edge_index<'edges>(
         if src_file == dst_file {
             continue;
         }
+        if is_contract_node(src_file) || is_contract_node(dst_file) {
+            continue;
+        }
+        let source_file = endpoint_file(src_file, file_paths, &member_file);
+        let target_file = endpoint_file(dst_file, file_paths, &member_file);
+        if source_file.is_some_and(devmap_extract::languages::is_test_path)
+            || target_file.is_some_and(devmap_extract::languages::is_test_path)
+            || devmap_extract::languages::is_test_path(src_file)
+            || devmap_extract::languages::is_test_path(dst_file)
+        {
+            continue;
+        }
+        if let (Some(source), Some(target)) = (source_file, target_file) {
+            if source != target {
+                inbound_callers.entry(target).or_default().insert(source);
+            }
+        }
         let (Some(from), Some(to)) = (
             endpoint_area(
                 src_file,
                 lookup_areas,
                 file_paths,
                 &member_file,
+                packages,
                 &mut area_of,
             ),
             endpoint_area(
@@ -2789,6 +3552,7 @@ fn area_adjacency_from_edge_index<'edges>(
                 lookup_areas,
                 file_paths,
                 &member_file,
+                packages,
                 &mut area_of,
             ),
         ) else {
@@ -2798,10 +3562,7 @@ fn area_adjacency_from_edge_index<'edges>(
         if from == to {
             continue;
         }
-        if let (Some(source), Some(target)) = (
-            endpoint_file(src_file, file_paths, &member_file),
-            endpoint_file(dst_file, file_paths, &member_file),
-        ) {
+        if let (Some(source), Some(target)) = (source_file, target_file) {
             *handoffs
                 .entry(from.clone())
                 .or_default()
@@ -2812,6 +3573,14 @@ fn area_adjacency_from_edge_index<'edges>(
                     .entry(source)
                     .or_default()
                     .insert(to.clone());
+            }
+            if source != target {
+                cross_area_inbound
+                    .entry(to.clone())
+                    .or_default()
+                    .entry(target)
+                    .or_default()
+                    .insert(source);
             }
         }
         *depends_on
@@ -2831,12 +3600,60 @@ fn area_adjacency_from_edge_index<'edges>(
             .or_default() += 1;
         *adjacency.entry(to).or_default().entry(from).or_default() += 1;
     }
+
+    for members in contract_members.values() {
+        let mut by_area: BTreeMap<String, Vec<&'edges str>> = BTreeMap::new();
+        for &file in members {
+            let area = resolved_area(file, lookup_areas);
+            by_area.entry(area).or_default().push(file);
+        }
+        let area_entries: Vec<(String, Vec<&'edges str>)> = by_area.into_iter().collect();
+        for i in 0..area_entries.len() {
+            let (ref area_a, ref files_a) = area_entries[i];
+            let rep_a = files_a[0];
+            for (area_b, files_b) in area_entries.iter().skip(i + 1) {
+                let rep_b = files_b[0];
+                *handoffs
+                    .entry(area_a.clone())
+                    .or_default()
+                    .entry((rep_a, rep_b))
+                    .or_default() += 1;
+                contract_handoffs
+                    .entry(area_a.clone())
+                    .or_default()
+                    .insert((rep_a, rep_b));
+                *handoffs
+                    .entry(area_b.clone())
+                    .or_default()
+                    .entry((rep_b, rep_a))
+                    .or_default() += 1;
+                contract_handoffs
+                    .entry(area_b.clone())
+                    .or_default()
+                    .insert((rep_b, rep_a));
+                *adjacency
+                    .entry(area_a.clone())
+                    .or_default()
+                    .entry(area_b.clone())
+                    .or_default() += 1;
+                *adjacency
+                    .entry(area_b.clone())
+                    .or_default()
+                    .entry(area_a.clone())
+                    .or_default() += 1;
+            }
+        }
+    }
+
     AreaCoupling {
         adjacency,
         depends_on,
         depended_by,
         handoffs,
         external_call_areas,
+        contract_handoffs,
+        cross_area_inbound,
+        inbound_callers,
         unresolved_endpoints: unresolved,
     }
 }
@@ -2867,20 +3684,60 @@ fn endpoint_area(
     lookup_areas: &[String],
     file_paths: &BTreeSet<&str>,
     member_file: &BTreeMap<&str, &str>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
     memo: &mut BTreeMap<String, Option<String>>,
 ) -> Option<String> {
     if let Some(known) = memo.get(endpoint) {
         return known.clone();
     }
     let answer = if file_paths.contains(endpoint) {
-        Some(resolved_area(endpoint, lookup_areas))
+        Some(resolved_area_with_packages(
+            endpoint,
+            lookup_areas,
+            packages,
+        ))
     } else {
         member_file
             .get(endpoint)
-            .map(|file| resolved_area(file, lookup_areas))
+            .map(|file| resolved_area_with_packages(file, lookup_areas, packages))
     };
     memo.insert(endpoint.to_string(), answer.clone());
     answer
+}
+
+fn file_owner_area(
+    path: &str,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+    community_roots: &[String],
+) -> String {
+    if let Some(pkg) = packages.and_then(|pkgs| pkgs.owner_of(path)) {
+        if !pkg.root_dir.is_empty() {
+            return pkg.root_dir.clone();
+        }
+    }
+    for root in community_roots {
+        if path == root
+            || (path.len() > root.len()
+                && path.as_bytes()[root.len()] == b'/'
+                && path.starts_with(root.as_str()))
+        {
+            return root.clone();
+        }
+    }
+    file_area(path)
+}
+
+fn resolved_area_with_packages(
+    path: &str,
+    lookup_areas: &[String],
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> String {
+    if let Some(pkg) = packages.and_then(|pkgs| pkgs.owner_of(path)) {
+        if !pkg.root_dir.is_empty() {
+            return pkg.root_dir.clone();
+        }
+    }
+    resolved_area(path, lookup_areas)
 }
 
 /// `subsystem_map.area_for_path`, in this kernel: the longest declared
@@ -2904,7 +3761,7 @@ fn build_dependents(
 ) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, usize>) {
     let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for edge in edges {
-        if edge.edge_kind != EdgeKind::Imports {
+        if !matches!(edge.edge_kind, EdgeKind::Imports | EdgeKind::WiredTo) {
             continue;
         }
         if edge.source_file == edge.target_file {
@@ -2936,7 +3793,7 @@ fn build_dependents_from_edge_index(
     };
     let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for eid in 0..edge_index.len() as u32 {
-        if edge_index.kind(eid) != EdgeKind::Imports {
+        if !matches!(edge_index.kind(eid), EdgeKind::Imports | EdgeKind::WiredTo) {
             continue;
         }
         let src = edge_index.source_file(eid);
@@ -3103,6 +3960,7 @@ mod tests {
                 &[],
                 &crate::inventory::RepoInventory::unavailable("fixture: no tree"),
                 None,
+                None,
             )
         };
         let value: Value = serde_json::from_str(&json).expect("consumer manifest parses");
@@ -3142,6 +4000,7 @@ mod tests {
             &lean,
             edges,
             &crate::inventory::RepoInventory::unavailable("fixture: no tree"),
+            None,
             None,
         );
         serde_json::from_str(&json).expect("consumer manifest parses")
@@ -3331,6 +4190,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -3466,12 +4326,161 @@ mod tests {
         }
     }
 
+    #[test]
+    fn area_adjacency_excludes_test_endpoints_and_test_only_packages() {
+        let lookup_areas = vec![
+            "pkg/alpha".to_string(),
+            "pkg/beta".to_string(),
+            "pkg/gamma".to_string(),
+        ];
+        let file_paths: BTreeSet<&str> = [
+            "pkg/alpha/a.go",
+            "pkg/alpha/a_test.go",
+            "pkg/beta/a_test.go",
+            "pkg/beta/z.go",
+            "pkg/gamma/g_tests.rs",
+            "tests/e2e.go",
+        ]
+        .into_iter()
+        .collect();
+        let make_edge = |src: &str, tgt: &str, kind: EdgeKind| ResolvedEdge {
+            source_file: src.to_string(),
+            target_file: tgt.to_string(),
+            source_symbol: src.to_string(),
+            target_symbol: tgt.to_string(),
+            edge_kind: kind,
+            confidence: devmap_extract::model::Confidence::DETERMINISTIC,
+            resolution: None,
+            details: None,
+            evidence: None,
+            access_mode: None,
+        };
+        let edges = vec![
+            // Mixed Go package where the test file appears before the production file.
+            make_edge(
+                "pkg/beta/a_test.go",
+                "package:pkg/beta/beta",
+                EdgeKind::MemberOf,
+            ),
+            make_edge("pkg/beta/z.go", "package:pkg/beta/beta", EdgeKind::MemberOf),
+            // Test-only package.
+            make_edge(
+                "pkg/gamma/g_tests.rs",
+                "package:pkg/gamma/gamma_test",
+                EdgeKind::MemberOf,
+            ),
+            // Production-to-production via synthetic package: must be kept with production member.
+            make_edge("pkg/alpha/a.go", "package:pkg/beta/beta", EdgeKind::Imports),
+            // Production-to-test-only package: must be dropped.
+            make_edge(
+                "pkg/alpha/a.go",
+                "package:pkg/gamma/gamma_test",
+                EdgeKind::Imports,
+            ),
+            // Test-to-production edges: must be dropped.
+            make_edge(
+                "pkg/alpha/a_test.go",
+                "pkg/gamma/g_tests.rs",
+                EdgeKind::Calls,
+            ),
+            make_edge("tests/e2e.go", "pkg/alpha/a.go", EdgeKind::Calls),
+        ];
+
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges, None);
+        assert_eq!(coupling.unresolved_endpoints, 0);
+        assert_eq!(
+            coupling
+                .adjacency
+                .get("pkg/alpha")
+                .map(|m| m.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["pkg/beta".to_string()])
+        );
+        assert!(
+            !coupling.adjacency.contains_key("pkg/gamma"),
+            "test-only area must not appear in adjacency: {:?}",
+            coupling.adjacency
+        );
+        assert_eq!(
+            coupling
+                .handoffs
+                .get("pkg/alpha")
+                .map(|m| m.keys().copied().collect::<Vec<_>>()),
+            Some(vec![("pkg/alpha/a.go", "pkg/beta/z.go")])
+        );
+    }
+
+    #[test]
+    fn wired_to_seam_edges_couple_subsystems_neighbors_handoffs_and_dependents() {
+        assert!(is_area_coupling(EdgeKind::WiredTo));
+
+        let edges = vec![devmap_resolve::model::ResolvedEdge::resolved(
+            "backend/dc/devmap/devmap.go".into(),
+            "rust/devmap-cli/src/main.rs".into(),
+            "backend/dc/devmap/devmap.go::Invoke".into(),
+            "rust/devmap-cli/src/main.rs".into(),
+            EdgeKind::WiredTo,
+            std::sync::Arc::new(devmap_resolve::model::Resolution::UniqueNamespaced {
+                target_symbol: "rust/devmap-cli/src/main.rs".into(),
+                target_file: "rust/devmap-cli/src/main.rs".into(),
+            }),
+            Some("process_invocation:devmap".into()),
+        )];
+
+        let (deps, _) = build_dependents(&edges);
+        assert_eq!(
+            deps.get("rust/devmap-cli/src/main.rs"),
+            Some(&vec!["backend/dc/devmap/devmap.go".to_string()]),
+            "build_dependents must include EdgeKind::WiredTo callers"
+        );
+
+        let lookup_areas = vec![
+            "backend/dc/devmap".to_string(),
+            "rust/devmap-cli/src".to_string(),
+        ];
+        let file_paths: BTreeSet<&str> =
+            ["backend/dc/devmap/devmap.go", "rust/devmap-cli/src/main.rs"]
+                .into_iter()
+                .collect();
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges, None);
+        assert_eq!(
+            coupling
+                .adjacency
+                .get("backend/dc/devmap")
+                .and_then(|m| m.get("rust/devmap-cli/src"))
+                .copied(),
+            Some(1),
+            "WiredTo seam edge must couple Go and Rust areas symmetrically: {:?}",
+            coupling.adjacency
+        );
+        assert_eq!(
+            coupling
+                .adjacency
+                .get("rust/devmap-cli/src")
+                .and_then(|m| m.get("backend/dc/devmap"))
+                .copied(),
+            Some(1),
+            "WiredTo seam edge must couple Rust and Go areas symmetrically: {:?}",
+            coupling.adjacency
+        );
+        assert_eq!(
+            coupling
+                .handoffs
+                .get("backend/dc/devmap")
+                .and_then(|m| m.get(&("backend/dc/devmap/devmap.go", "rust/devmap-cli/src/main.rs")))
+                .copied(),
+            Some(1),
+            "WiredTo seam edge must record directed file handoff: {:?}",
+            coupling.handoffs
+        );
+    }
+
     fn community(id: u32, members: &[&str]) -> CommunityReport {
         CommunityReport {
             community_id: id,
             name: format!("community-{id}"),
             members: members.iter().map(|s| (*s).to_string()).collect(),
             cohesion_score: 0.5,
+            ..Default::default()
         }
     }
 
@@ -3551,13 +4560,13 @@ mod tests {
         assert_eq!(subs.len(), 2);
         assert_eq!(subs[0]["area"], "core");
         assert_eq!(subs[0]["critical_files"], json!(["core/app.py"]));
-        assert_eq!(subs[0]["entry_points"], json!(["core/app.py"]));
+        assert_eq!(subs[0]["entry_points"], json!([]));
         assert_eq!(subs[1]["area"], "tests");
-        assert_eq!(subs[1]["critical_files"], json!(["tests/t1.py"]));
         assert_eq!(
-            subs[1]["entry_points"],
-            json!(["tests/t1.py", "tests/t2.py"])
+            subs[1]["critical_files"],
+            json!(["tests/t1.py", "tests/t2.py", "tests/t3.py", "tests/t4.py"])
         );
+        assert_eq!(subs[1]["entry_points"], json!([]));
     }
 
     #[test]
@@ -3595,6 +4604,7 @@ mod tests {
                 name: format!("community-{}", i + 2),
                 members: vec![a, b],
                 cohesion_score: 0.5,
+                ..Default::default()
             });
         }
 
@@ -3661,6 +4671,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -3856,30 +4867,35 @@ mod tests {
                 name: "c0".into(),
                 members: vec!["cli/main.py".into()],
                 cohesion_score: 1.0,
+                ..Default::default()
             },
             CommunityReport {
                 community_id: 1,
                 name: "c1".into(),
                 members: vec!["orch/runner.py".into()],
                 cohesion_score: 1.0,
+                ..Default::default()
             },
             CommunityReport {
                 community_id: 2,
                 name: "c2".into(),
                 members: vec!["domain/order.py".into()],
                 cohesion_score: 1.0,
+                ..Default::default()
             },
             CommunityReport {
                 community_id: 3,
                 name: "c3".into(),
                 members: vec!["foundation/store.py".into()],
                 cohesion_score: 1.0,
+                ..Default::default()
             },
             CommunityReport {
                 community_id: 4,
                 name: "c4".into(),
                 members: vec!["isolated/notes.md".into()],
                 cohesion_score: 1.0,
+                ..Default::default()
             },
         ];
         let mut analysis = empty_analysis();
@@ -3896,6 +4912,7 @@ mod tests {
             &edges,
             &crate::inventory::RepoInventory::unavailable("fixture"),
             None,
+            None,
         );
         let second_json = consumer_manifest_json(
             &extractions,
@@ -3904,6 +4921,7 @@ mod tests {
             &lean,
             &edges,
             &crate::inventory::RepoInventory::unavailable("fixture"),
+            None,
             None,
         );
         assert_eq!(
@@ -3958,5 +4976,185 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("depends on 0, depended on by 0"));
+    }
+
+    #[test]
+    fn area_adjacency_projects_two_hop_contract_couplings_without_raw_prefixes() {
+        use devmap_resolve::model::Resolution;
+        use std::sync::Arc;
+
+        let go_file = "backend/go_orchestrator/dc/example/wire_contract_test.go";
+        let rust_file = "rust/example-cli/tests/cli_json_contract.rs";
+        let contract = "contract:protocols/example/wire.v1.json";
+
+        let lookup_areas = vec![
+            "backend/go_orchestrator/dc/example".to_string(),
+            "rust/example-cli".to_string(),
+        ];
+        let file_paths: BTreeSet<&str> = [go_file, rust_file].into_iter().collect();
+        let edges = vec![
+            ResolvedEdge::resolved(
+                contract.to_string(),
+                contract.to_string(),
+                contract.to_string(),
+                contract.to_string(),
+                EdgeKind::Defines,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+            ResolvedEdge::resolved(
+                go_file.to_string(),
+                contract.to_string(),
+                go_file.to_string(),
+                contract.to_string(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+            ResolvedEdge::resolved(
+                rust_file.to_string(),
+                contract.to_string(),
+                rust_file.to_string(),
+                contract.to_string(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+        ];
+
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges, None);
+        assert_eq!(coupling.unresolved_endpoints, 0);
+        assert!(
+            coupling.adjacency["backend/go_orchestrator/dc/example"]
+                .contains_key("rust/example-cli"),
+            "Go area must list Rust area as neighbor: {:?}",
+            coupling.adjacency
+        );
+        assert!(
+            coupling.adjacency["rust/example-cli"]
+                .contains_key("backend/go_orchestrator/dc/example"),
+            "Rust area must list Go area as neighbor: {:?}",
+            coupling.adjacency
+        );
+        for (area, neighbors) in &coupling.adjacency {
+            assert!(!area.starts_with("contract:"), "raw prefix leaked: {area}");
+            for n in neighbors.keys() {
+                assert!(!n.starts_with("contract:"), "raw prefix leaked: {n}");
+            }
+        }
+        assert!(
+            coupling.handoffs["backend/go_orchestrator/dc/example"]
+                .contains_key(&(go_file, rust_file)),
+            "handoff must project to concrete indexed member files: {:?}",
+            coupling.handoffs
+        );
+        assert!(
+            coupling.handoffs["rust/example-cli"].contains_key(&(rust_file, go_file)),
+            "symmetric handoff must project to concrete indexed member files: {:?}",
+            coupling.handoffs
+        );
+        assert!(
+            coupling.contract_handoffs["backend/go_orchestrator/dc/example"]
+                .contains(&(go_file, rust_file)),
+            "contract handoff must be recorded for prioritization"
+        );
+    }
+
+    #[test]
+    fn contract_handoff_survives_subsystem_handoff_cap() {
+        use devmap_resolve::model::Resolution;
+        use std::sync::Arc;
+
+        let mut extractions = vec![
+            extract_file("go/svc/main.go", "package svc\nfunc Main() {}\n"),
+            extract_file("rust/cli/main.rs", "fn main() {}\n"),
+        ];
+        let mut edges = Vec::new();
+        // Add more than SUBSYSTEM_HANDOFF_CAP high-weight intra-language handoffs
+        // leaving `go/svc` to `go/util`.
+        for i in 0..(SUBSYSTEM_HANDOFF_CAP + 4) {
+            let target = format!("go/util/helper_{i:02}.go");
+            extractions.push(extract_file(&target, "package util\nfunc H() {}\n"));
+            for _ in 0..5 {
+                edges.push(ResolvedEdge::resolved(
+                    "go/svc/main.go".to_string(),
+                    target.clone(),
+                    "go/svc/main.go".to_string(),
+                    target.clone(),
+                    EdgeKind::Calls,
+                    Arc::new(Resolution::Structural {
+                        target_symbol: target.clone(),
+                        target_file: target.clone(),
+                    }),
+                    None,
+                ));
+            }
+        }
+        // Add a single shared contract connecting `go/svc/main.go` and `rust/cli/main.rs`.
+        let contract = "contract:protocols/example/wire.v1.json".to_string();
+        for endpoint in ["go/svc/main.go", "rust/cli/main.rs"] {
+            edges.push(ResolvedEdge::resolved(
+                endpoint.to_string(),
+                contract.clone(),
+                endpoint.to_string(),
+                contract.clone(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.clone(),
+                    target_file: contract.clone(),
+                }),
+                None,
+            ));
+        }
+
+        let mut analysis = empty_analysis();
+        analysis.communities = vec![
+            CommunityReport {
+                community_id: 0,
+                name: "go-svc".to_string(),
+                members: vec!["go/svc/main.go".to_string()],
+                cohesion_score: 1.0,
+                dominant_area: None,
+                member_centrality: Vec::new(),
+                ..Default::default()
+            },
+            CommunityReport {
+                community_id: 1,
+                name: "rust-cli".to_string(),
+                members: vec!["rust/cli/main.rs".to_string()],
+                cohesion_score: 1.0,
+                dominant_area: None,
+                member_centrality: Vec::new(),
+                ..Default::default()
+            },
+        ];
+
+        let value = consumer_json(&extractions, &analysis, &edges);
+        let go_sub = value["subsystems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["area"] == "go/svc")
+            .expect("go/svc subsystem");
+        let handoffs: Vec<&str> = go_sub["handoff_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(handoffs.len(), SUBSYSTEM_HANDOFF_CAP);
+        assert!(
+            handoffs.contains(&"go/svc/main.go -> rust/cli/main.rs"),
+            "contract-mediated handoff must survive SUBSYSTEM_HANDOFF_CAP: {handoffs:?}"
+        );
     }
 }

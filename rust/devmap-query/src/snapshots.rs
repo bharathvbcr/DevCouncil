@@ -62,7 +62,7 @@ fn reported_language(ext: &Extraction) -> &str {
     reported_language_parts(&ext.language, &ext.engine)
 }
 
-fn is_public_symbol_parts(reported_lang: &str, name: &str, is_exported: bool) -> bool {
+pub(crate) fn is_public_symbol_parts(reported_lang: &str, name: &str, is_exported: bool) -> bool {
     match reported_lang {
         "python" => !name.starts_with('_'),
         "rust" => is_exported,
@@ -72,7 +72,7 @@ fn is_public_symbol_parts(reported_lang: &str, name: &str, is_exported: bool) ->
     }
 }
 
-fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
+pub(crate) fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
     is_public_symbol_parts(reported_language(ext), &sym.name, sym.is_exported)
 }
 
@@ -208,6 +208,7 @@ pub fn semantic_snapshots_from_store(
         note: None,
         scope: None,
         recovery: None,
+        access_accounting: None,
     })
 }
 
@@ -265,6 +266,7 @@ pub fn semantic_snapshots(
         note: None,
         scope: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 

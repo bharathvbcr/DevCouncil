@@ -263,6 +263,21 @@ pub(crate) fn confidence_label(value: f32) -> &'static str {
     }
 }
 
+fn contract_language(rel_path: &str) -> &'static str {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".json") {
+        "json"
+    } else if lower.ends_with(".md") {
+        "markdown"
+    } else if lower.ends_with(".proto") {
+        "proto"
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        "yaml"
+    } else {
+        "contract"
+    }
+}
+
 /// Bucket label for a file, shared with `repo_map.json`'s `files[].area`.
 /// A symbol's identity relative to its own file: `MyClass.execute`.
 ///
@@ -479,7 +494,11 @@ pub(crate) fn compute_store_file_flags(
                 imported_go_packages.insert(directory.to_string());
                 continue;
             }
-            if dst_file.starts_with("module:") {
+            // A synthetic `contract:<path>` boundary node is not a file a
+            // production importer depends on; its member files carry the wiring.
+            if dst_file.starts_with("module:")
+                || dst_file.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+            {
                 continue;
             }
             depended_on_by_production.insert(dst_file.to_string());
@@ -588,6 +607,10 @@ struct GraphProvenance {
     /// cannot find them by kind, because a symbol of kind Route or Endpoint is
     /// labelled `route` too.
     route_nodes: usize,
+    /// Synthetic contract boundary nodes (`contract:<repo-relative-path>`)
+    /// written from resolved contract edges. Like `route_nodes`, they are not
+    /// symbols in the index.
+    contract_nodes: usize,
     /// The part of `duplicate_node_ids_dropped` that was route ids, for the same
     /// comparison: only a dropped symbol is a symbol the index holds and the
     /// artifact does not.
@@ -931,6 +954,66 @@ fn graph_core(
                 "extras": Value::Object(extras),
             }));
         }
+    }
+
+    // Synthetic structural contract boundary nodes (`contract:<repo-relative-path>`).
+    let mut contract_ids: BTreeSet<&str> = BTreeSet::new();
+    for edge in edges {
+        if edge
+            .source_file
+            .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
+            contract_ids.insert(edge.source_file.as_str());
+        }
+        if edge
+            .target_file
+            .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
+            contract_ids.insert(edge.target_file.as_str());
+        }
+    }
+    if !contract_ids.is_empty() {
+        for contract_id in contract_ids {
+            if node_index.contains_key(contract_id) {
+                continue;
+            }
+            let rel_path = contract_id
+                .strip_prefix(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                .unwrap_or(contract_id);
+            let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            let area = file_area(rel_path);
+            let community = communities.get(contract_id).copied().unwrap_or_default();
+            let language = contract_language(rel_path);
+            let kind = node_kind_label(SymbolKind::Interface);
+            let mut extras = Map::new();
+            extras.insert("contract".to_string(), Value::Bool(true));
+            extras.insert("synthetic".to_string(), Value::Bool(true));
+            extras.insert(
+                "contract_path".to_string(),
+                Value::String(rel_path.to_string()),
+            );
+            node_index.insert(contract_id.to_string(), (0, kind));
+            provenance.contract_nodes += 1;
+            nodes.push(json!({
+                "id": contract_id,
+                "kind": kind,
+                "path": rel_path,
+                "name": name,
+                "line": 0,
+                "end_line": 0,
+                "area": area,
+                "language": language,
+                "exported": true,
+                "community": community,
+                "extras": Value::Object(extras),
+            }));
+        }
+        // Keep `nodes` in sorted `id` order (pinned by artifact ordering tests).
+        nodes.sort_by(|left, right| {
+            let l = left.get("id").and_then(Value::as_str).unwrap_or("");
+            let r = right.get("id").and_then(Value::as_str).unwrap_or("");
+            l.cmp(r)
+        });
     }
 
     // (source, target, kind, confidence, resolution, resolution_source) —
@@ -1281,6 +1364,7 @@ pub fn build_code_graph_value(
             // `hotspots_computed: false` below says the same in the artifact.
             "god_nodes": intel.god_nodes,
             "circular_imports": intel.circular_imports,
+            "subsystem_cycles": intel.subsystem_cycles,
             // The third panel. `viz.py:521` has read this key since before the
             // cutover and found it absent on every graph the Rust kernel has
             // written, so the Hotspots tab said "(no churn data)" on a
@@ -1299,6 +1383,7 @@ pub fn build_code_graph_value(
                 // that this artifact and the index describe the same tree
                 // (repomap.DisagreementsWith) compares symbols with symbols.
                 "route_nodes": provenance.route_nodes,
+                "contract_nodes": provenance.contract_nodes,
                 "duplicate_route_ids_dropped": provenance.duplicate_route_ids_dropped,
                 "duplicate_edges_dropped": provenance.duplicate_edges_dropped,
                 "edge_endpoints_without_node": provenance.edge_endpoints_without_node,
@@ -1353,6 +1438,10 @@ pub fn build_code_graph_value(
                 "circular_imports_shown": intel.circular_imports.len(),
                 "circular_imports_total": intel.circular_imports_total,
                 "circular_imports_truncated": intel.circular_imports_truncated(),
+                "subsystem_cycles_computed": true,
+                "subsystem_cycles_shown": intel.subsystem_cycles.len(),
+                "subsystem_cycles_total": intel.subsystem_cycles_total,
+                "subsystem_cycles_truncated": intel.subsystem_cycles_truncated(),
                 // Churn is repository history, read by one bounded `git log`
                 // in `inventory::churn`. `false` here means that read did not
                 // happen — no repository root, no git, no commits in the
@@ -1955,6 +2044,13 @@ struct StreamRouteExtras<'a> {
 }
 
 #[derive(serde::Serialize)]
+struct StreamContractExtras<'a> {
+    contract: bool,
+    contract_path: &'a str,
+    synthetic: bool,
+}
+
+#[derive(serde::Serialize)]
 struct StreamNode<'a, E: serde::Serialize> {
     area: &'a str,
     community: &'a str,
@@ -2107,7 +2203,21 @@ pub(crate) fn write_code_graph_from_store_with_flags_and_limit(
         let raw_routes = store
             .latest_routes_until(&mut || false)?
             .unwrap_or_default();
-        node_index.reserve(raw_nodes.len() + raw_routes.len());
+        let mut contract_ids: BTreeSet<&str> = BTreeSet::new();
+        if let Some(edge_index) = edge_index {
+            for eid in 0..edge_index.len() as u32 {
+                let src = edge_index.source_file(eid);
+                if src.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX) {
+                    contract_ids.insert(src);
+                }
+                let dst = edge_index.target_file(eid);
+                if dst.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX) {
+                    contract_ids.insert(dst);
+                }
+            }
+        }
+        node_index.reserve(raw_nodes.len() + raw_routes.len() + contract_ids.len());
+        let mut contract_iter = contract_ids.into_iter().peekable();
 
         writer.write_all(b",\"nodes\":[")?;
         let mut first_node = true;
@@ -2175,6 +2285,49 @@ pub(crate) fn write_code_graph_from_store_with_flags_and_limit(
                 (None, Some(r)) => r.path.as_str(),
                 (None, None) => break,
             };
+            while let Some(&contract_id) = contract_iter.peek() {
+                if contract_id >= next_path {
+                    break;
+                }
+                contract_iter.next();
+                if node_index.contains_key(contract_id) {
+                    continue;
+                }
+                let rel_path = contract_id
+                    .strip_prefix(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                    .unwrap_or(contract_id);
+                let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+                let area = file_area(rel_path);
+                let community = communities.get(contract_id).copied().unwrap_or_default();
+                let language = contract_language(rel_path);
+                let kind = node_kind_label(SymbolKind::Interface);
+                node_index.insert(contract_id.to_string(), (0, kind));
+                provenance.contract_nodes += 1;
+                if !first_node {
+                    writer.write_all(b",")?;
+                }
+                first_node = false;
+                serde_json::to_writer(
+                    &mut writer,
+                    &StreamNode {
+                        area: &area,
+                        community,
+                        end_line: 0,
+                        exported: true,
+                        extras: StreamContractExtras {
+                            contract: true,
+                            contract_path: rel_path,
+                            synthetic: true,
+                        },
+                        id: contract_id,
+                        kind,
+                        language,
+                        line: 0,
+                        name,
+                        path: rel_path,
+                    },
+                )?;
+            }
             let area = file_area(next_path);
             let community = communities.get(next_path).copied().unwrap_or_default();
 
@@ -2316,6 +2469,45 @@ pub(crate) fn write_code_graph_from_store_with_flags_and_limit(
                     },
                 )?;
             }
+        }
+        for contract_id in contract_iter {
+            if node_index.contains_key(contract_id) {
+                continue;
+            }
+            let rel_path = contract_id
+                .strip_prefix(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                .unwrap_or(contract_id);
+            let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            let area = file_area(rel_path);
+            let community = communities.get(contract_id).copied().unwrap_or_default();
+            let language = contract_language(rel_path);
+            let kind = node_kind_label(SymbolKind::Interface);
+            node_index.insert(contract_id.to_string(), (0, kind));
+            provenance.contract_nodes += 1;
+            if !first_node {
+                writer.write_all(b",")?;
+            }
+            first_node = false;
+            serde_json::to_writer(
+                &mut writer,
+                &StreamNode {
+                    area: &area,
+                    community,
+                    end_line: 0,
+                    exported: true,
+                    extras: StreamContractExtras {
+                        contract: true,
+                        contract_path: rel_path,
+                        synthetic: true,
+                    },
+                    id: contract_id,
+                    kind,
+                    language,
+                    line: 0,
+                    name,
+                    path: rel_path,
+                },
+            )?;
         }
         writer.write_all(b"]")?;
     }
@@ -2585,6 +2777,7 @@ pub(crate) fn write_code_graph_from_store_with_flags_and_limit(
         "dead_code_duplicates_dropped": provenance.dead_code_duplicates_dropped,
         "duplicate_node_ids_dropped": provenance.duplicate_node_ids_dropped,
         "route_nodes": provenance.route_nodes,
+        "contract_nodes": provenance.contract_nodes,
         "duplicate_route_ids_dropped": provenance.duplicate_route_ids_dropped,
         "duplicate_edges_dropped": provenance.duplicate_edges_dropped,
         "edge_endpoints_without_node": provenance.edge_endpoints_without_node,
@@ -2617,6 +2810,10 @@ pub(crate) fn write_code_graph_from_store_with_flags_and_limit(
         "circular_imports_shown": intel.circular_imports.len(),
         "circular_imports_total": intel.circular_imports_total,
         "circular_imports_truncated": intel.circular_imports_truncated(),
+        "subsystem_cycles_computed": true,
+        "subsystem_cycles_shown": intel.subsystem_cycles.len(),
+        "subsystem_cycles_total": intel.subsystem_cycles_total,
+        "subsystem_cycles_truncated": intel.subsystem_cycles_truncated(),
         "hotspots_computed": intel.hotspots_computed,
         "hotspots_unavailable_reason": intel.hotspots_unavailable_reason,
         "hotspots_shown": intel.hotspots.len(),
@@ -2637,6 +2834,7 @@ pub(crate) fn write_code_graph_from_store_with_flags_and_limit(
         "legacy_dead_symbol_candidates": legacy_dead,
         "god_nodes": intel.god_nodes,
         "circular_imports": intel.circular_imports,
+        "subsystem_cycles": intel.subsystem_cycles,
         "hotspots": intel.hotspots,
         "devmap_rust": devmap_rust,
     });
@@ -2703,6 +2901,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -3073,6 +3272,7 @@ mod tests {
                 name: "beta".to_string(),
                 members: (0..20).map(|i| format!("mod{i:03}.py")).collect(),
                 cohesion_score: 0.5,
+                ..Default::default()
             },
             // Overlapping membership: the winner must be chosen by sorted name,
             // not by iteration order.
@@ -3081,6 +3281,7 @@ mod tests {
                 name: "alpha".to_string(),
                 members: (0..40).map(|i| format!("mod{i:03}.py")).collect(),
                 cohesion_score: 0.5,
+                ..Default::default()
             },
         ];
         let summary = analysis(Vec::new(), communities);

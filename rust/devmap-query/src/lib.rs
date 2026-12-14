@@ -5,7 +5,9 @@
 // across several builders.
 #![recursion_limit = "512"]
 
+pub mod access;
 pub mod api_routes;
+pub mod arch_check;
 pub mod architecture;
 pub mod artifacts;
 pub mod ast;
@@ -62,13 +64,24 @@ pub use devmap_analyze;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
+pub use access::{
+    access_mode_label, hydrate_access_edges, hydrate_reference_edge, AccessDirection,
+    AccessHydrationReport, AccessQueryOptions, HydratedAccessEdge, DEFAULT_HYDRATION_FILE_BUDGET,
+    UNRECORDED_ACCESS_LABEL,
+};
+pub use arch_check::{
+    arch_check_report, ArchCheckOptions, ArchCheckReport, ArchDiffReport,
+    DEFAULT_BOUNDARIES_CONFIG, DEFAULT_DIFF_EDGE_CAP,
+};
 pub use architecture::{
     build_architecture_report, merge_architecture_with_delta, ArchitectureEdge, ArchitectureLayer,
     ArchitectureQuery, ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
 };
 pub use artifacts::{
-    should_regenerate, write_atomic, write_atomic_streaming, writer_identity, ArtifactCurrency,
-    ArtifactFingerprint, ArtifactRecord, ArtifactStamp,
+    artifact_stamp_path, should_regenerate, write_atomic, write_atomic_streaming,
+    write_consumer_artifacts, write_consumer_artifacts_default, writer_identity, ArtifactCurrency,
+    ArtifactFingerprint, ArtifactHooks, ArtifactRecord, ArtifactStamp, ArtifactWriteCancelled,
+    ConsumerArtifactOutcome, ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
 };
 pub use ask::*;
 pub use bounded::{
@@ -101,12 +114,15 @@ pub use engine::{
 pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
 pub use federate::{
-    federate_impact, federate_impact_in, federate_impact_with_opts, federate_status,
-    federate_status_in, federate_status_with_opts, FederateOptions, FederatedDefinition,
-    FederatedDegradedRepo, FederatedHitKind, FederatedImpactHit, FederatedImpactReport,
-    FederatedRepoSpec, FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest,
-    Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT,
-    MAX_FEDERATE_LIMIT,
+    federate_clones, federate_clones_in, federate_clones_with_opts, federate_dead,
+    federate_dead_in, federate_dead_with_opts, federate_impact, federate_impact_in,
+    federate_impact_with_opts, federate_status, federate_status_in, federate_status_with_opts,
+    FederateOptions, FederatedCloneGroup, FederatedCloneMember, FederatedCloneReport,
+    FederatedConsumerKind, FederatedDeadConsumer, FederatedDeadReport, FederatedDefinition,
+    FederatedDegradedRepo, FederatedExportLiveness, FederatedExportedSymbol, FederatedHitKind,
+    FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec, FederatedRepoStatus,
+    FederatedStatusReport, FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement,
+    WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_REEXPORT_HOPS,
 };
 pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
 pub use lean_tcb::{
@@ -118,7 +134,8 @@ pub use lean_tcb::{
 pub use linguist::{palette, swatch, Swatch, LINGUIST_VERSION, NEUTRAL_COLOR};
 pub use manifest::{
     generate_lean_manifest_json, generate_manifest, generate_manifest_from_store,
-    generate_manifest_from_store_with_inventory_cap, generate_manifest_with_edges,
+    generate_manifest_from_store_with_inventory_cap, generate_manifest_from_store_with_packages,
+    generate_manifest_with_edges, generate_manifest_with_edges_and_packages,
     resolve_manifest_output, write_manifest_atomically,
 };
 pub use map_preview::{
@@ -142,7 +159,12 @@ pub use workspace_index::{
     WORKSPACE_INDEX_SCHEMA_VERSION,
 };
 
+pub use access::{
+    classify_edge as classify_edge_access_mode, narrow as narrow_by_access_modes,
+    parse_access_modes, unrecorded_reason as access_unrecorded_reason, AccessAccounting,
+};
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
+pub use devmap_resolve::model::AccessMode;
 pub use overlay::{
     compare_dirty_bitmaps_with_csr, parse_old_side_ranges, resolve_hunk_touched_symbols,
     CsrDigestLookup, OldLineRange, OldSideHunk, OverlayEdge, RoaringBitmap,
