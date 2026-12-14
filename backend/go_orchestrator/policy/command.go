@@ -1108,11 +1108,15 @@ var gitPushValuedOptions = []string{"--repo", "--receive-pack", "--exec", "--pus
 // --receive-pack/--exec, and anything after `--` do not count, and the last
 // of --dry-run/-n and --no-dry-run wins.
 //
-// A command substitution is cut out of the line first: the words inside
-// `$(git push --dry-run)` or a backtick span around `echo -n` are arguments of the command in
-// the span, not of the push around it, and that span is judged by its own
-// gate call (judgeSubstitutions). A line whose substitutions cannot be
-// bounded is not a dry run.
+// The exemption is read only from a push whose every word is literal: a
+// word the shell can change — a substitution, a parameter or arithmetic
+// expansion, $'…' or $"…", a brace or glob pattern, a leading `~` — makes
+// that push not a dry run, because the text git is handed is not in the
+// line (`$(echo --no-dry-run)`, `-$(echo o)n`, `~-` with OLDPWD set). A
+// command substitution is cut out of the line first, so its own words are
+// never read as the push's: that span is judged by its own gate call
+// (judgeSubstitutions). A line whose substitutions cannot be bounded is not
+// a dry run.
 func everyGitPushIsDryRun(text string) bool {
 	text, ok := withoutSubstitutions(text)
 	if !ok {
@@ -1146,6 +1150,11 @@ func everyGitPushInSegmentsIsDryRun(segments []string) bool {
 				continue
 			}
 			found = true
+			for _, w := range words[j+1:] {
+				if !literalShellWord(w) {
+					return false
+				}
+			}
 			args, ok := pushArgsWithoutRedirects(words[j+1:])
 			if !ok || !gitPushArgsDryRun(args) {
 				return false
@@ -1153,6 +1162,18 @@ func everyGitPushInSegmentsIsDryRun(segments []string) bool {
 		}
 	}
 	return found
+}
+
+// literalShellWord reports whether sh hands the command this word exactly as
+// shellWords reads it: no expansion character where sh expands it (which
+// includes the `$_` withoutSubstitutions leaves for a cut span, $'…' and
+// $"…", brace and glob characters) and no unquoted leading `~`, which sh
+// replaces with a home directory, $PWD or $OLDPWD.
+func literalShellWord(w shellWord) bool {
+	if w.expands || w.ansiC {
+		return false
+	}
+	return w.quotedHead || !strings.HasPrefix(w.text, "~")
 }
 
 // pushArgsWithoutRedirects returns the words of a git push that git itself
@@ -1200,7 +1221,9 @@ func pushArgsWithoutRedirects(words []shellWord) ([]shellWord, bool) {
 
 // gitPushArgsDryRun reports whether git push, given these arguments, runs as
 // a dry run. Only a plain literal word sets the dry run: a word sh expands
-// (`-n$x`, `-[n]`) is not the text git is handed.
+// (`-n$x`, `-[n]`) is not the text git is handed. everyGitPushIsDryRun
+// refuses such a push before it gets here; the check is kept so this
+// function stays sound on its own.
 func gitPushArgsDryRun(args []shellWord) bool {
 	dryRun := false
 	for i := 0; i < len(args); i++ {
@@ -1248,9 +1271,10 @@ func gitPushArgsDryRun(args []shellWord) bool {
 // withoutSubstitutions returns text with every live substitution span that
 // liveSubstitutions reports — $( … ), $(( … )), a backtick span, <( … ) and
 // >( … ) — and every ${ … } parameter expansion and legacy $[ … ] arithmetic
-// expansion replaced by the inert word `_`, delimiters included. The words
-// inside `${x:+ -n}` or `$[ -n ]` are not arguments of the command around
-// them. It reports false when a span cannot be bounded.
+// expansion replaced by `$_`, delimiters included. The words inside
+// `${x:+ -n}` or `$[ -n ]` are not arguments of the command around them, and
+// the `$` keeps the word marked as expanding: what the span produces is not
+// in the line. It reports false when a span cannot be bounded.
 func withoutSubstitutions(text string) (string, bool) {
 	if _, err := liveSubstitutions(text); err != nil {
 		return "", false
@@ -1306,7 +1330,7 @@ func withoutSubstitutions(text string) (string, bool) {
 			i++
 			continue
 		}
-		out.WriteString("_")
+		out.WriteString("$_")
 		i = next
 	}
 	return out.String(), true
