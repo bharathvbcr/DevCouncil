@@ -256,3 +256,49 @@ func TestCompoundCommandChaining(t *testing.T) {
 		t.Fatalf("git status && git push -f must be blocked by git safety, got %+v", d)
 	}
 }
+
+// TestRemotePushDryRunIsReadFromThePushArguments pins that the dry-run
+// exemption from command.remote_push comes from a --dry-run/-n option git
+// itself would read, not from that text appearing anywhere in the line.
+func TestRemotePushDryRunIsReadFromThePushArguments(t *testing.T) {
+	permissive := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"git *"}}
+	gate := CommandGate{HardRules: true}
+
+	for _, pushCmd := range []string{
+		"git push origin HEAD # --dry-run",
+		"git push origin HEAD #-n",
+		"git push -o 'ci -n skip' origin feat",
+		`git push --push-option "x --dry-run" origin feat`,
+		"git push -o -n origin feat",
+		"git push --push-option -n origin feat",
+		"git push --push-option=-n origin feat",
+		"git push --push -n origin feat",
+		"git push --repo -n origin feat",
+		"git push --receive-pack -n origin feat",
+		"git push --exec --dry-run origin feat",
+		"git push -on origin feat",
+		"git push --dry-run --no-dry-run origin feat",
+		"git push --dry-run --no-dry origin feat",
+		"git push --dry-run origin feat; git push origin feat",
+		"git push origin feat -- --dry-run",
+	} {
+		d := gate.EvaluateCommand(pushCmd, permissive)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePush {
+			t.Errorf("%q pushes for real and must be denied under %s, got %s (%s)", pushCmd, RuleCommandRemotePush, d.Action, d.Rule)
+		}
+	}
+
+	for _, pushCmd := range []string{
+		"git push --dry-run origin feat",
+		"git push -n origin feat",
+		"git push origin feat --dry-run",
+		"git push -vn origin feat",
+		"git push -o ci.skip --dry-run origin feat",
+		"git push --no-dry-run -n origin feat",
+		"git push --dry-run origin feat && git push -n origin other",
+	} {
+		if d := gate.EvaluateCommand(pushCmd, permissive); d.Blocked() {
+			t.Errorf("%q is a dry run and must not be denied, got %s (%s)", pushCmd, d.Action, d.Rule)
+		}
+	}
+}

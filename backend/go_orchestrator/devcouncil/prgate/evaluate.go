@@ -528,7 +528,7 @@ func Evaluate(in EvalInput) Report {
 		unrecordedSites = in.AccessProvenance.UnrecordedSites
 	}
 
-	attSummary := evaluateTestAttestation(blastQ.AffectedTests, in.HeadSHA, in.Attestation, in.AttestationErr)
+	attSummary := evaluateTestAttestation(blastQ.allAffectedTests, in.HeadSHA, in.Attestation, in.AttestationErr)
 	for i, failedPath := range attSummary.FailedTests {
 		findings = append(findings, FindingItem{
 			ID:       fmt.Sprintf("ATTEST-FAIL-%d", i+1),
@@ -578,7 +578,7 @@ func Evaluate(in EvalInput) Report {
 			Notices:              len(notices),
 			SensitivePaths:       len(sensitive),
 			DependencyPaths:      len(deps),
-			AffectedTests:        len(blastQ.AffectedTests),
+			AffectedTests:        len(blastQ.allAffectedTests),
 			AffectedTestsCovered: attSummary.CoveredCount,
 			AffectedTestsMissing: attSummary.MissingCount,
 			AffectedTestsFailed:  attSummary.FailedCount,
@@ -606,7 +606,8 @@ func Evaluate(in EvalInput) Report {
 	// Strict fail-closed outcome & exit-code mapping.
 	// Degraded NEVER maps to neutral or success.
 	// Success also requires in.Range.Status == "verified" && in.Range.Passed
-	// and full passing attestation for every BlastQualification.AffectedTests path.
+	// and full passing attestation for every affected test path, not only the
+	// display-capped BlastQualification.AffectedTests.
 	switch {
 	case in.Range.RigorError:
 		rep.Outcome = OutcomeError
@@ -682,7 +683,8 @@ func Evaluate(in EvalInput) Report {
 }
 
 // evaluateTestAttestation validates a commit-bound Go test attestation against
-// HeadSHA and BlastQualification.AffectedTests using fixed vocabulary only.
+// HeadSHA and every affected test path (raw, uncapped) using fixed vocabulary
+// only.
 func evaluateTestAttestation(affectedTests []string, headSHA string, att *verify.TestAttestation, attErr error) TestAttestationSummary {
 	summary := TestAttestationSummary{
 		FailedTests:  []string{},

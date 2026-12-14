@@ -83,10 +83,19 @@ func AuthorizeOIDC(ctx context.Context, cfg OIDCAuthConfig) (OIDCAuthResult, err
 	}
 	oidcEndpoint := reqURLRaw + sep + "audience=" + url.QueryEscape(audience)
 
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+	var noRedirect http.Client
+	if cfg.HTTPClient != nil {
+		noRedirect = *cfg.HTTPClient
+	} else {
+		noRedirect = http.Client{Timeout: 15 * time.Second}
 	}
+	// Both requests carry credentials (the Actions request token, then the
+	// OIDC token in the relay body); never replay them to a redirect target.
+	// A 3xx then fails closed through the non-2xx paths below.
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	client := &noRedirect
 
 	oidcReq, err := http.NewRequestWithContext(ctx, http.MethodGet, oidcEndpoint, nil)
 	if err != nil {
@@ -173,28 +182,33 @@ func AuthorizeOIDC(ctx context.Context, cfg OIDCAuthConfig) (OIDCAuthResult, err
 
 func validateHTTPSOrLoopbackURL(raw, fieldName string) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n#") {
 		return "", fmt.Errorf("%s must be a valid https:// URL", fieldName)
 	}
-	if !strings.HasPrefix(trimmed, "https://") && !isLoopbackHTTP(trimmed) {
-		return "", fmt.Errorf("%s must be a valid https:// URL", fieldName)
-	}
+	// Parse first: the scheme and loopback checks apply to the host the HTTP
+	// client will dial, never to a raw prefix that userinfo can forge.
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.Hostname() == "" {
+		return "", fmt.Errorf("%s must be a valid https:// URL", fieldName)
+	}
+	if !strings.HasPrefix(trimmed, "https://") && !IsLoopbackHTTPURL(trimmed) {
 		return "", fmt.Errorf("%s must be a valid https:// URL", fieldName)
 	}
 	return trimmed, nil
 }
 
-func isLoopbackHTTP(raw string) bool {
-	rest, ok := strings.CutPrefix(raw, "http://")
-	if !ok {
+// IsLoopbackHTTPURL reports whether raw is a cleartext http:// URL whose parsed
+// hostname is exactly 127.0.0.1, ::1 or localhost, with no userinfo.
+func IsLoopbackHTTPURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "http" || parsed.Opaque != "" || parsed.User != nil {
 		return false
 	}
-	host := strings.SplitN(rest, "/", 2)[0]
-	return host == "127.0.0.1" || strings.HasPrefix(host, "127.0.0.1:") ||
-		host == "localhost" || strings.HasPrefix(host, "localhost:") ||
-		host == "[::1]" || strings.HasPrefix(host, "[::1]:")
+	switch parsed.Hostname() {
+	case "127.0.0.1", "::1", "localhost":
+		return true
+	}
+	return false
 }
 
 func sanitizeCode(raw string) string {

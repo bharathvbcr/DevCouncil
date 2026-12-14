@@ -9,9 +9,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
 
 // DefaultMaxSliceBytes bounds the sliced prompt context emitted to reviewer
@@ -57,11 +57,17 @@ type SlicedContext struct {
 	RawBytes          int        `json:"raw_bytes"`
 	SlicedBytes       int        `json:"sliced_bytes"`
 	TokenReductionPct float64    `json:"token_reduction_pct"`
+	// Truncated reports that PromptText was cut to fit MaxBytes; a marker
+	// line in PromptText says what was left out.
+	Truncated bool `json:"truncated,omitempty"`
+	// OmittedHunks counts changed hunks that are missing from PromptText or
+	// only partly present in it.
+	OmittedHunks int `json:"omitted_hunks,omitempty"`
 }
 
 // SliceContext builds a compact review prompt containing only changed hunks
 // (narrowed to IncrementalDiff on PR re-pushes) and impacted DevMap call-graph
-// symbols, stripping comments and extraneous unchanged lines.
+// symbols, trimming extraneous unchanged lines.
 func SliceContext(fullDiff string, blast *devmap.Blast, opts SliceOptions) SlicedContext {
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
@@ -130,38 +136,92 @@ func SliceContext(fullDiff string, blast *devmap.Blast, opts SliceOptions) Slice
 	}
 	sort.Strings(tests)
 
-	var b strings.Builder
+	// Changed hunks get the byte budget first; the impacted-symbol and
+	// affected-test lists only use what is left, so a large blast radius can
+	// never push every changed line out of the prompt. Anything cut is named
+	// by a marker line and counted on the result.
+	var header string
 	if incremental && strings.TrimSpace(opts.PreviousHeadSHA) != "" {
-		fmt.Fprintf(&b, "Incremental re-push slice since %s\n", opts.PreviousHeadSHA)
+		header = fmt.Sprintf("Incremental re-push slice since %s\n", opts.PreviousHeadSHA)
+	}
+	budget := maxBytes - len(header) - 2*sliceMarkerReserve
+	if budget < 0 {
+		budget = 0
+	}
+
+	// Hunk lines are sent verbatim: comment stripping erased build
+	// constraints, compiler directives and attributes that change semantics.
+	var hunkText strings.Builder
+	omittedHunks := 0
+	hunkLine := func(line string) bool {
+		if hunkText.Len()+len(line)+1 <= budget {
+			hunkText.WriteString(line)
+			hunkText.WriteByte('\n')
+			return true
+		}
+		if room := budget - hunkText.Len(); room > 0 {
+			hunkText.WriteString(cutUTF8(line, room))
+		}
+		return false
+	}
+	hunkLine("Changed hunks:")
+	for i, h := range compacted {
+		if !hunkLine(fmt.Sprintf("--- %s %s", h.FilePath, h.Header)) {
+			omittedHunks = len(compacted) - i
+			break
+		}
+		complete := true
+		for _, line := range h.Lines {
+			if !hunkLine(line) {
+				complete = false
+				break
+			}
+		}
+		if !complete {
+			omittedHunks = len(compacted) - i
+			break
+		}
+	}
+	hunkMarker := ""
+	if omittedHunks > 0 {
+		if !strings.HasSuffix(hunkText.String(), "\n") && hunkText.Len() > 0 {
+			hunkText.WriteByte('\n')
+		}
+		hunkMarker = fmt.Sprintf("[truncated: %d of %d changed hunks omitted or cut by the prompt size cap]\n", omittedHunks, len(compacted))
+	}
+
+	metaBudget := budget + sliceMarkerReserve - hunkText.Len() - len(hunkMarker)
+	var meta strings.Builder
+	omittedMeta := 0
+	metaLine := func(line string) {
+		if omittedMeta == 0 && meta.Len()+len(line)+1 <= metaBudget {
+			meta.WriteString(line)
+			meta.WriteByte('\n')
+			return
+		}
+		omittedMeta++
 	}
 	if len(impacted) > 0 {
-		b.WriteString("Impacted call-graph symbols:\n")
+		metaLine("Impacted call-graph symbols:")
 		for _, sym := range impacted {
-			b.WriteString("- ")
-			b.WriteString(sym)
-			b.WriteByte('\n')
+			metaLine("- " + sym)
 		}
 	}
 	if len(tests) > 0 {
-		b.WriteString("Affected tests:\n")
+		metaLine("Affected tests:")
 		for _, tp := range tests {
-			b.WriteString("- ")
-			b.WriteString(tp)
-			b.WriteByte('\n')
+			metaLine("- " + tp)
 		}
 	}
-	b.WriteString("Changed hunks:\n")
-	for _, h := range compacted {
-		fmt.Fprintf(&b, "--- %s %s\n", h.FilePath, h.Header)
-		for _, line := range h.Lines {
-			b.WriteString(line)
-			b.WriteByte('\n')
-		}
+	if omittedMeta > 0 {
+		fmt.Fprintf(&meta, "[truncated: %d impacted-symbol and affected-test lines omitted by the prompt size cap]\n", omittedMeta)
 	}
 
-	promptText := verify.StripComments(b.String())
+	promptText := header + meta.String() + hunkText.String() + hunkMarker
+	truncated := omittedHunks > 0 || omittedMeta > 0
 	if len(promptText) > maxBytes {
-		promptText = promptText[:maxBytes]
+		promptText = cutUTF8(promptText, maxBytes)
+		truncated = true
 	}
 
 	slicedBytes := len(promptText)
@@ -180,7 +240,27 @@ func SliceContext(fullDiff string, blast *devmap.Blast, opts SliceOptions) Slice
 		RawBytes:          rawBytes,
 		SlicedBytes:       slicedBytes,
 		TokenReductionPct: reduction,
+		Truncated:         truncated,
+		OmittedHunks:      omittedHunks,
 	}
+}
+
+// sliceMarkerReserve is the room kept free for one truncation marker line.
+const sliceMarkerReserve = 128
+
+// cutUTF8 returns the longest prefix of s that is at most n bytes and does not
+// split a UTF-8 rune.
+func cutUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 0 {
+		return ""
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // ParseUnifiedDiff parses a git unified diff into structured file hunks.

@@ -44,6 +44,7 @@ type mockBedrockServer struct {
 	calls        atomic.Int64
 	mu           sync.Mutex
 	serviceTiers []string
+	bodies       []string
 	responses    []string
 }
 
@@ -59,6 +60,7 @@ func newMockBedrockServer(t *testing.T, responses []string) *mockBedrockServer {
 		_ = json.Unmarshal(bodyBytes, &parsed)
 		m.mu.Lock()
 		m.serviceTiers = append(m.serviceTiers, parsed.ServiceTier)
+		m.bodies = append(m.bodies, string(bodyBytes))
 		m.mu.Unlock()
 
 		text := `{"findings":[]}`
@@ -317,13 +319,14 @@ func TestAutoFixLoopVerifiesWithDCVerifyAndDevMapAndRefusesForks(t *testing.T) {
 	}
 
 	// 3. Bounded loop retries once when dcverify fails, then passes dcverify + devmap.
+	// The rejected attempt is rolled back, so attempt 2 targets the original tree.
 	patch1, _ := json.Marshal(AutoFixPatch{
 		CommitMessage: "fix: attempt 1",
 		Edits:         []FileEdit{{Path: "app.go", OldText: "return true", NewText: "return false // TODO"}},
 	})
 	patch2, _ := json.Marshal(AutoFixPatch{
 		CommitMessage: "fix: fail closed cleanly",
-		Edits:         []FileEdit{{Path: "app.go", OldText: "return false // TODO", NewText: "return false"}},
+		Edits:         []FileEdit{{Path: "app.go", OldText: "return true", NewText: "return false"}},
 	})
 	mock := newMockBedrockServer(t, []string{string(patch1), string(patch2)})
 

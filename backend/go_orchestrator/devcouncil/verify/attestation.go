@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -222,7 +223,13 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 		}
 		entry.Target = norm
 		prev, exists := byTarget[norm]
-		if !exists || targetStatusRank(entry.Status) > targetStatusRank(prev.Status) {
+		switch {
+		case !exists, targetStatusRank(entry.Status) > targetStatusRank(prev.Status):
+			byTarget[norm] = entry
+		case targetStatusRank(entry.Status) == targetStatusRank(prev.Status) &&
+			!isPureTestRunnerCommand(prev.Command) && isPureTestRunnerCommand(entry.Command):
+			// Same status: keep the entry a test runner produced, so a
+			// non-runner command naming the target cannot mask runner evidence.
 			byTarget[norm] = entry
 		}
 	}
@@ -250,8 +257,23 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 			})
 		}
 
+		// A run that selected a subset of tests (a filter flag, a node id on
+		// the command line, or tests the runner reports as deselected) proves
+		// only the tests it ran, never a whole file or package.
+		flagFiltered := commandFiltersTests(trimmedCmd) || outputReportsDeselected(r.Outcome.Stdout)
+		nodeSelected := false
+		cmdTargets := extractCommandPathTargets(trimmedCmd)
+		for _, tok := range cmdTargets {
+			if strings.Contains(tok, "::") {
+				nodeSelected = true
+			}
+		}
+
 		// Record explicit file or package path targets named on the command line.
-		for _, tok := range extractCommandPathTargets(trimmedCmd) {
+		for _, tok := range cmdTargets {
+			if flagFiltered || (nodeSelected && !strings.Contains(tok, "::")) {
+				continue
+			}
 			record(TestTargetAttestation{
 				Target:       tok,
 				Status:       cmdStatus,
@@ -264,9 +286,15 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 		}
 
 		// Extract per-test targets from structured runner output when present.
-		if !r.Outcome.Skipped && !r.Unattested {
+		// Only a command made entirely of test-runner stages may contribute:
+		// stdout is shared by every stage, so any other stage (echo, cat, a
+		// backgrounded job) could print runner-shaped pass lines.
+		if !r.Outcome.Skipped && !r.Unattested && isPureTestRunnerCommand(trimmedCmd) {
 			for _, parsed := range extractOutputTestTargets(r.Outcome.Stdout) {
 				status := parsed.status
+				if parsed.wholeFile && status == TestTargetPassed && (flagFiltered || nodeSelected) {
+					continue
+				}
 				exitCode := 0
 				if status == TestTargetFailed {
 					exitCode = r.Outcome.ExitCode
@@ -298,6 +326,60 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 	return att
 }
 
+// isPureTestRunnerCommand reports whether every shell stage and pipeline
+// segment of cmd is a recognized test runner, with no command substitution and
+// no backgrounded job. Only such a command's output and exit status attest to
+// tests having run.
+func isPureTestRunnerCommand(cmd string) bool {
+	if strings.ContainsAny(cmd, "`") || strings.Contains(cmd, "$(") || strings.Contains(cmd, "<(") || strings.Contains(cmd, ">(") {
+		return false
+	}
+	runners := 0
+	for _, rawStage := range splitUnquotedShellStages(cmd) {
+		for _, rawPipe := range splitUnquotedPipeline(rawStage) {
+			stage := trimOuterSubshellParens(rawPipe)
+			if stage == "" {
+				continue
+			}
+			cleaned, _ := stripUnquotedRedirects(stage)
+			cleaned = strings.TrimSpace(cleaned)
+			if cleaned == "" {
+				continue
+			}
+			if hasUnquotedByte(cleaned, '&') {
+				return false
+			}
+			if kind, _ := classifySingleRunnerStage(cleaned); kind == "" {
+				return false
+			}
+			runners++
+		}
+	}
+	return runners > 0
+}
+
+// hasUnquotedByte reports whether b occurs in s outside single or double
+// quotes and not escaped.
+func hasUnquotedByte(s string, b byte) bool {
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case escaped:
+			escaped = false
+		case !inSingle && c == '\\':
+			escaped = true
+		case !inDouble && c == '\'':
+			inSingle = !inSingle
+		case !inSingle && c == '"':
+			inDouble = !inDouble
+		case !inSingle && !inDouble && c == b:
+			return true
+		}
+	}
+	return false
+}
+
 // targetStatusRank orders statuses so failures dominate skips and passes.
 func targetStatusRank(s TestTargetStatus) int {
 	switch s {
@@ -315,6 +397,50 @@ func targetStatusRank(s TestTargetStatus) int {
 type parsedTestTarget struct {
 	target string
 	status TestTargetStatus
+	// wholeFile marks a file-level status derived from one of its nodes.
+	wholeFile bool
+}
+
+// commandFiltersTests reports whether a test-runner stage of cmd carries a
+// flag that selects a subset of the tests it would otherwise run.
+func commandFiltersTests(cmd string) bool {
+	for _, st := range classifyTestRunnerStages(cmd) {
+		for _, raw := range st.tokens {
+			tok := strings.Trim(raw, `"'`)
+			if !strings.HasPrefix(tok, "-") {
+				continue
+			}
+			name := tok
+			if i := strings.IndexByte(tok, '='); i > 0 {
+				name = tok[:i]
+			}
+			// go test's -run selects tests, including behind a package-script
+			// wrapper; vitest's --run only disables watch mode, so the
+			// double-dash form filters only in a go test stage.
+			if name == "-run" || (name == "--run" && st.kind == "go_test") {
+				return true
+			}
+			switch name {
+			case "-k", "-m", "--deselect", "--lf", "--last-failed", "--sw", "--stepwise",
+				"-skip", "--skip",
+				"-t", "--testNamePattern", "--test-name-pattern", "--filter", "--exact":
+				return true
+			}
+			// pytest also takes -k/-m with the value attached (-ksmoke).
+			if st.kind == "pytest" && len(tok) > 2 && tok[1] != '-' && (tok[1] == 'k' || tok[1] == 'm') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var pytestDeselectedRe = regexp.MustCompile(`\b[1-9][0-9]* deselected\b`)
+
+// outputReportsDeselected reports whether pytest's output says some collected
+// tests were deselected (for example by -k or -m in its configured addopts).
+func outputReportsDeselected(stdout string) bool {
+	return pytestDeselectedRe.MatchString(stripANSI(stdout))
 }
 
 // extractOutputTestTargets parses deterministic per-test pass/fail/skip events
@@ -373,12 +499,12 @@ func extractOutputTestTargets(stdout string) []parsedTestTarget {
 				case "PASSED":
 					out = append(out, parsedTestTarget{target: nodeID, status: TestTargetPassed})
 					if file, _, ok := strings.Cut(nodeID, "::"); ok && file != "" {
-						out = append(out, parsedTestTarget{target: file, status: TestTargetPassed})
+						out = append(out, parsedTestTarget{target: file, status: TestTargetPassed, wholeFile: true})
 					}
 				case "FAILED", "ERROR":
 					out = append(out, parsedTestTarget{target: nodeID, status: TestTargetFailed})
 					if file, _, ok := strings.Cut(nodeID, "::"); ok && file != "" {
-						out = append(out, parsedTestTarget{target: file, status: TestTargetFailed})
+						out = append(out, parsedTestTarget{target: file, status: TestTargetFailed, wholeFile: true})
 					}
 				case "SKIPPED":
 					out = append(out, parsedTestTarget{target: nodeID, status: TestTargetSkipped})
@@ -402,6 +528,22 @@ func goTestActionStatus(action string) (TestTargetStatus, bool) {
 	}
 }
 
+// runnerFlagTakesValue names test-runner flags, without leading dashes, whose
+// value is a separate argument.
+var runnerFlagTakesValue = map[string]bool{
+	// Selection flags shared by several runners. go's -run is matched
+	// separately: vitest's --run is a boolean (run once, no watch mode).
+	"m": true, "k": true, "o": true, "filter": true,
+	// pytest
+	"ignore": true, "ignore-glob": true, "deselect": true, "p": true, "rootdir": true,
+	"c": true, "junitxml": true, "junit-xml": true, "basetemp": true, "confcutdir": true,
+	// go test
+	"coverpkg": true, "coverprofile": true, "exec": true, "outputdir": true,
+	"cpuprofile": true, "memprofile": true, "blockprofile": true, "mutexprofile": true, "trace": true,
+	// jest / vitest
+	"exclude": true, "testPathIgnorePatterns": true, "config": true,
+}
+
 // extractCommandPathTargets returns explicit repository path or package target
 // arguments from a verification command (excluding flags and shell operators).
 func extractCommandPathTargets(cmd string) []string {
@@ -418,8 +560,14 @@ func extractCommandPathTargets(cmd string) []string {
 			continue
 		}
 		if tok == "" || strings.HasPrefix(tok, "-") {
-			// Flags that take a separate value argument (e.g. -run, -m, -k, --test).
-			if tok == "-run" || tok == "-m" || tok == "-k" || tok == "-o" || tok == "--filter" {
+			name := strings.TrimLeft(tok, "-")
+			// Everything after go test's -args goes to the test binary.
+			if name == "args" {
+				break
+			}
+			// The separate value of a value-taking flag is never a target
+			// the runner ran (an ignored file, a coverage package, a config).
+			if tok == "-run" || runnerFlagTakesValue[name] {
 				skipNext = true
 			}
 			continue

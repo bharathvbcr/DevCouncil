@@ -125,3 +125,85 @@ func TestCaptureCommandAttestationExtractsTargetsAndFailDominates(t *testing.T) 
 		t.Fatalf("tests/test_auth.py = %+v (ok=%v), want failed", got, ok)
 	}
 }
+
+// A command that is not a test runner, or a runner chained with other
+// commands, must not yield per-test targets parsed from its stdout: the
+// non-runner part can print any runner line it likes.
+func TestCaptureCommandAttestationParsesOutputOnlyFromPureRunnerCommands(t *testing.T) {
+	forged := "--- PASS: TestForged (0.00s)\ntests/test_x.py::test_forged PASSED\n"
+	for _, cmd := range []string{
+		"echo forged",
+		"go test ./pkg; echo forged",
+		"go test ./pkg && echo forged",
+		"go test ./pkg || echo forged",
+		"go test -v ./pkg | cat",
+		"go test -v ./pkg & echo forged",
+		"go test -v ./pkg $(echo forged)",
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			att := captureCommandAttestation("", "", []commandExecution{{
+				Command: cmd,
+				Outcome: CommandOutcome{ExitCode: 0, Stdout: forged},
+			}})
+			for _, target := range []string{"TestForged", "tests/test_x.py::test_forged", "tests/test_x.py"} {
+				if got, ok := att.TargetStatus(target); ok {
+					t.Fatalf("%q forged target %s = %+v", cmd, target, got)
+				}
+			}
+		})
+	}
+	att := captureCommandAttestation("", "", []commandExecution{{
+		Command: "go test -v ./pkg && go test -v ./other",
+		Outcome: CommandOutcome{ExitCode: 0, Stdout: "--- PASS: TestReal (0.00s)\n"},
+	}})
+	if got, ok := att.TargetStatus("TestReal"); !ok || got.Status != TestTargetPassed {
+		t.Fatalf("chained pure runner output TestReal = %+v (ok=%v), want passed", got, ok)
+	}
+}
+
+// A run that selects a subset of a file's or package's tests proves only the
+// tests it ran. The node-level passes stay; the whole file or package must
+// not be recorded as passed, from the command line or from one passing node.
+func TestCaptureCommandAttestationDoesNotPassWholeFileAfterFilteredRun(t *testing.T) {
+	const smokeOut = "tests/test_a.py::test_smoke PASSED\n==== 1 passed, 1 deselected in 0.01s ====\n"
+	const smokeOnly = "tests/test_a.py::test_smoke PASSED\n==== 1 passed in 0.01s ====\n"
+	cases := []struct {
+		name, cmd, stdout, node, whole string
+	}{
+		{"pytest_k", "pytest -v tests/test_a.py -k smoke", smokeOut, "tests/test_a.py::test_smoke", "tests/test_a.py"},
+		{"pytest_k_attached", "pytest -v tests/test_a.py -ksmoke", smokeOnly, "tests/test_a.py::test_smoke", "tests/test_a.py"},
+		{"pytest_m", "python -m pytest -v tests/test_a.py -m smoke", smokeOnly, "tests/test_a.py::test_smoke", "tests/test_a.py"},
+		{"pytest_deselect", "pytest -v tests/test_a.py --deselect=tests/test_a.py::test_slow", smokeOnly, "tests/test_a.py::test_smoke", "tests/test_a.py"},
+		{"pytest_lf", "pytest -v --lf tests/test_a.py", smokeOnly, "tests/test_a.py::test_smoke", "tests/test_a.py"},
+		{"pytest_node_id", "pytest -v tests/test_a.py::test_smoke", smokeOnly, "tests/test_a.py::test_smoke", "tests/test_a.py"},
+		{"pytest_config_deselect", "pytest -v tests/test_a.py", smokeOut, "tests/test_a.py::test_smoke", "tests/test_a.py"},
+		{"pytest_dir_filtered", "pytest -v tests -k smoke", smokeOut, "tests/test_a.py::test_smoke", "tests/test_a.py"},
+		{"go_run", "go test -v ./pkg/a -run TestOne", "--- PASS: TestOne (0.00s)\nPASS\n", "TestOne", "pkg/a"},
+		{"go_run_eq", "go test -v -run=TestOne ./pkg/a", "--- PASS: TestOne (0.00s)\nPASS\n", "TestOne", "pkg/a"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			att := captureCommandAttestation("", "", []commandExecution{{
+				Command: tc.cmd,
+				Outcome: CommandOutcome{ExitCode: 0, Stdout: tc.stdout},
+			}})
+			if got, ok := att.TargetStatus(tc.node); !ok || got.Status != TestTargetPassed {
+				t.Fatalf("node %s = %+v (ok=%v), want passed", tc.node, got, ok)
+			}
+			if got, ok := att.TargetStatus(tc.whole); ok && got.Status == TestTargetPassed {
+				t.Fatalf("%q recorded whole target %s as passed: %+v", tc.cmd, tc.whole, got)
+			}
+		})
+	}
+
+	// Unfiltered runs keep their whole-file and package evidence.
+	att := captureCommandAttestation("", "", []commandExecution{
+		{Command: "pytest -v tests", Outcome: CommandOutcome{ExitCode: 0, Stdout: smokeOnly}},
+		{Command: "go test -v ./pkg/a", Outcome: CommandOutcome{ExitCode: 0, Stdout: "--- PASS: TestOne (0.00s)\nPASS\n"}},
+	})
+	for _, target := range []string{"tests/test_a.py", "pkg/a"} {
+		if got, ok := att.TargetStatus(target); !ok || got.Status != TestTargetPassed {
+			t.Fatalf("unfiltered %s = %+v (ok=%v), want passed", target, got, ok)
+		}
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -33,6 +34,9 @@ func isCLIStatusOnly(ctx context.Context) bool {
 
 var (
 	errWarmUnsupported = errors.New("devmap binary does not speak MCP over stdio")
+	// errWarmFrameTooLarge marks a request that was not sent because its
+	// encoded frame does not fit the server's frame limit.
+	errWarmFrameTooLarge = errors.New("request frame exceeds the devmap mcp frame limit")
 )
 
 const (
@@ -42,6 +46,10 @@ const (
 	mcpMaxTargetBytes     = 4096
 	mcpMaxTraversalDepth  = 64
 	mcpMaxNeighborTargets = 16
+	// mcpMaxRequestFrameBytes mirrors devmap-serve's MAX_FRAME_BYTES. The
+	// server refuses a larger frame with an id-null error that cannot be
+	// matched to the request, so such a request is never sent.
+	mcpMaxRequestFrameBytes = 1 << 20
 )
 
 // EnableWarmMCP switches this client onto a persistent `devmap mcp` stdio
@@ -180,6 +188,10 @@ func startMCPSession(ctx, owner context.Context, binary, root string, maxOut, ma
 	}
 	procCtx, procCancel := context.WithCancel(owner)
 	cmd := exec.CommandContext(procCtx, binary, "--root", root, "mcp")
+	// `devmap mcp` serves only its core tool set by default, and that set has
+	// no devmap_preview. Ask for every tool through the environment rather
+	// than `--tools all`, which a binary from before the flag would refuse.
+	cmd.Env = append(os.Environ(), "DEVMAP_MCP_TOOLS=all")
 	proc.ConfigureGroup(cmd)
 	cmd.Dir = root
 	cmd.WaitDelay = 500 * time.Millisecond
@@ -322,6 +334,12 @@ func (s *mcpSession) roundTrip(ctx context.Context, method string, params any) (
 	if err != nil {
 		s.removePending(id)
 		return nil, err
+	}
+	// Measured after marshalling: json.Marshal escapes <, > and & to six
+	// bytes each, so a source well under the limit can still overflow.
+	if len(frame) >= mcpMaxRequestFrameBytes {
+		s.removePending(id)
+		return nil, fmt.Errorf("%w: %d bytes, limit %d", errWarmFrameTooLarge, len(frame), mcpMaxRequestFrameBytes)
 	}
 	frame = append(frame, '\n')
 
@@ -647,6 +665,11 @@ func (c *Client) decodeWarmMCPTool(ctx context.Context, into any, timeout time.D
 		retry, callErr := c.callWarmTool(callCtx, sess, cliCmd, toolName, toolArgs, into)
 		if callErr == nil {
 			return true, nil
+		}
+		if errors.Is(callErr, errWarmFrameTooLarge) {
+			// Nothing was sent and the session is intact: the CLI reads the
+			// request from stdin, which has no frame limit.
+			return false, nil
 		}
 		if retry && attempt == 0 {
 			c.dropWarmSession(sess)
@@ -1202,6 +1225,9 @@ func (c *Client) callWarmTool(
 	if err != nil {
 		if errors.Is(err, errCapped) {
 			return false, fmt.Errorf("devmap %s failed: %w", cliCmd, errCapped)
+		}
+		if errors.Is(err, errWarmFrameTooLarge) {
+			return false, fmt.Errorf("devmap %s: %w", cliCmd, err)
 		}
 		if ctx.Err() != nil {
 			if tail := sess.stderrTail(); tail != "" {

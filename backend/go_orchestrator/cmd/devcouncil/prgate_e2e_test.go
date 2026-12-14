@@ -1952,7 +1952,10 @@ func TestPRGateE2EIncrementalRangeDiffAndFallback(t *testing.T) {
 	git("commit", "-m", "commit 1: update a.go")
 	reviewed := git("rev-parse", "HEAD")
 
-	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 2 }\n")
+	// commit 2 carries enough unchanged context that git range-diff pairs
+	// its rewrite below as `!` rather than as a dropped `<` plus added `>`.
+	const bTail = "func C() int { return 3 }\nfunc D() int { return 4 }\nfunc E() int { return 5 }\nfunc F() int { return 6 }\n"
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 2 }\n"+bTail)
 	git("add", ".")
 	git("commit", "-m", "commit 2: update b.go")
 	head := git("rev-parse", "HEAD")
@@ -1992,7 +1995,7 @@ func TestPRGateE2EIncrementalRangeDiffAndFallback(t *testing.T) {
 	git("add", ".")
 	git("commit", "-m", "commit 1: update a.go")
 	rewrittenC1 := git("rev-parse", "HEAD")
-	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 9 }\n")
+	writeRepoFile(t, repo, "b.go", "package app\nfunc B() int { return 9 }\n"+bTail)
 	git("add", ".")
 	git("commit", "-m", "commit 2: update b.go")
 	rewrittenHead := git("rev-parse", "HEAD")

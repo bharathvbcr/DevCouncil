@@ -280,3 +280,106 @@ func TestMappedAttestationRejectsStaleSubjectHash(t *testing.T) {
 		t.Errorf("status = %s, want blocked", status)
 	}
 }
+
+// A unit_test or integration_test criterion mapped to targets is proved only
+// by a test runner. A command that merely names the target, or prints a
+// runner's pass line, must not discharge it; static_check keeps accepting
+// non-runner commands.
+func TestMappedTestCriterionRequiresTestRunnerEvidence(t *testing.T) {
+	cases := []struct {
+		name    string
+		targets []string
+		command string
+		stdout  string
+	}{
+		{"path_on_echo", []string{"pkg/x_test.go"}, "echo pkg/x_test.go", ""},
+		{"echoed_pass_line", []string{"TestX"}, "echo hi", "--- PASS: TestX (0.00s)\n"},
+		{"chained_echo", []string{"TestY"}, "go test -v ./pkg; echo hi", "--- PASS: TestY (0.00s)\n"},
+		{"command_target_not_runner", []string{"echo ok"}, "echo ok", ""},
+		{"path_before_runner", []string{"pkg/y_test.go"}, "echo pkg/y_test.go; go test ./pkg", ""},
+	}
+	for _, method := range []dc.VerificationMethod{dc.VerifyUnitTest, dc.VerifyIntegrationTest} {
+		for _, tc := range cases {
+			t.Run(string(method)+"/"+tc.name, func(t *testing.T) {
+				in := criterionInputWithTargets(method, true, tc.targets, 0, tc.command)
+				stdout := tc.stdout
+				in.RunCommand = func(string) verify.CommandOutcome {
+					return verify.CommandOutcome{ExitCode: 0, Stdout: stdout}
+				}
+				gaps, meta := verify.Run(context.Background(), in)
+				unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+				if len(unproven) != 1 || !unproven[0].Blocking {
+					t.Fatalf("%s discharged %s without a test runner: %+v", tc.command, method, gaps)
+				}
+				if status, _ := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" {
+					t.Errorf("status = %s, want blocked", status)
+				}
+			})
+		}
+	}
+	t.Run("static_check/path_on_non_runner", func(t *testing.T) {
+		in := criterionInputWithTargets(dc.VerifyStaticCheck, true, []string{"pkg/x.go"}, 0, "gofmt -l pkg/x.go")
+		gaps, _ := verify.Run(context.Background(), in)
+		if unproven := gapsOfType(gaps, "acceptance_criteria_unproven"); len(unproven) != 0 {
+			t.Fatalf("static_check must still accept a passing non-runner command: %+v", unproven)
+		}
+	})
+}
+
+// A criterion mapped to a test file is not proved by a run that selected only
+// some of that file's tests.
+func TestMappedFileTargetNotProvedByFilteredRun(t *testing.T) {
+	run := func(command, stdout string) []verify.Gap {
+		in := criterionInputWithTargets(dc.VerifyUnitTest, true, []string{"tests/test_a.py"}, 0, command)
+		in.RunCommand = func(string) verify.CommandOutcome {
+			return verify.CommandOutcome{ExitCode: 0, Stdout: stdout, OutputCaptured: true}
+		}
+		gaps, _ := verify.Run(context.Background(), in)
+		return gapsOfType(gaps, "acceptance_criteria_unproven")
+	}
+	if unproven := run("pytest -v tests/test_a.py", "tests/test_a.py::test_smoke PASSED\n==== 1 passed in 0.01s ====\n"); len(unproven) != 0 {
+		t.Fatalf("an unfiltered passing run must prove the file: %+v", unproven)
+	}
+	unproven := run("pytest -v tests/test_a.py -k smoke", "tests/test_a.py::test_smoke PASSED\n==== 1 passed, 1 deselected in 0.01s ====\n")
+	if len(unproven) != 1 || !unproven[0].Blocking {
+		t.Fatalf("a -k filtered run proved the whole file: %+v", unproven)
+	}
+}
+
+// An attestation captured from this run's commands binds mapped test targets
+// to the content those commands saw. When the content is named again after
+// the commands and differs, could not be named, or was never named before
+// them, mapped criteria are not discharged.
+func TestMappedTargetsRequireUnchangedSubjectAfterCommands(t *testing.T) {
+	before := "tree-sha256:" + strings.Repeat("a", 64)
+	after := "tree-sha256:" + strings.Repeat("b", 64)
+	run := func(subject string, recheck func() (string, error)) []verify.Gap {
+		in := criterionInputWithTargets(dc.VerifyUnitTest, true, []string{"go test ./..."}, 0, "go test ./...")
+		in.SubjectHash = subject
+		in.SubjectRecheck = recheck
+		gaps, _ := verify.Run(context.Background(), in)
+		return gapsOfType(gaps, "acceptance_criteria_unproven")
+	}
+	if unproven := run(before, func() (string, error) { return before, nil }); len(unproven) != 0 {
+		t.Fatalf("an unchanged subject must keep the mapped result: %+v", unproven)
+	}
+	for name, tc := range map[string]struct {
+		subject string
+		recheck func() (string, error)
+		want    string
+	}{
+		"changed":     {before, func() (string, error) { return after, nil }, "changed"},
+		"recheck_err": {before, func() (string, error) { return "", errors.New("index locked") }, "index locked"},
+		"never_named": {"", func() (string, error) { return before, nil }, "could not be named"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			unproven := run(tc.subject, tc.recheck)
+			if len(unproven) != 1 || !unproven[0].Blocking {
+				t.Fatalf("mapped criterion discharged: %+v", unproven)
+			}
+			if ev := strings.Join(unproven[0].Evidence, " "); !strings.Contains(ev, tc.want) {
+				t.Fatalf("evidence %q does not mention %q", ev, tc.want)
+			}
+		})
+	}
+}

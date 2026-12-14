@@ -251,6 +251,12 @@ func (r *Runner) Run(ctx context.Context, req ReviewRequest) (*ReviewResult, err
 		"<pr_review_slice>\n<![CDATA[\n%s\n]]>\n</pr_review_slice>\nReview the changed hunks and impacted symbols above and return JSON findings.",
 		strings.ReplaceAll(sliced.PromptText, "]]>", "]] >"),
 	)
+	// Scrub the fully assembled prompt before it leaves the process; fail
+	// closed (no provider call) when scrubbing fails.
+	isolatedUserPrompt, err := scrubText(ctx, r.cfg.Scrubber, isolatedUserPrompt)
+	if err != nil {
+		return nil, fmt.Errorf("prreview: redact review prompt: %w", err)
+	}
 
 	var (
 		reviewerRuns   []dc.ReviewerRun
@@ -412,6 +418,11 @@ func (r *Runner) Run(ctx context.Context, req ReviewRequest) (*ReviewResult, err
 		Reviewers: reviewerRuns,
 		Findings:  findings,
 	}
+	if sliced.OmittedHunks > 0 {
+		// Flag, in the signed record, that the reviewers did not see every
+		// changed line.
+		record.Isolation.Detail += fmt.Sprintf("; prompt size cap omitted or cut %d of %d changed hunks", sliced.OmittedHunks, len(sliced.ChangedHunks))
+	}
 	if err := record.Sign(keyID, privKey); err != nil {
 		return nil, fmt.Errorf("prreview: sign review record: %w", err)
 	}
@@ -475,11 +486,18 @@ func parsePersonaFindings(raw string) (*rawPersonaResponse, error) {
 			s = s[idx : end+1]
 		}
 	}
-	var out rawPersonaResponse
-	if err := json.Unmarshal([]byte(s), &out); err != nil {
+	// A missing or null findings key is not a completed review: only an
+	// explicit array (possibly empty) counts.
+	var decoded struct {
+		Findings *[]rawPersonaFinding `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(s), &decoded); err != nil {
 		return nil, fmt.Errorf("parse persona JSON findings: %w", err)
 	}
-	return &out, nil
+	if decoded.Findings == nil {
+		return nil, errors.New("parse persona JSON findings: missing or null findings array")
+	}
+	return &rawPersonaResponse{Findings: *decoded.Findings}, nil
 }
 
 func normalizeSeverity(raw string) dc.FindingSeverity {
