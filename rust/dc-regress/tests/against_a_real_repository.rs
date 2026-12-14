@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use dc_regress::suspects::suspects;
-use dc_regress::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol};
+use dc_regress::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, WalkCompleteness};
 
 /// Unique temp roots. Not a timestamp: on macOS two tests entering this within
 /// the same nanosecond tick get the same name, and `cargo test` runs them in
@@ -88,23 +88,23 @@ impl CodeGraph for FakeGraph {
             self.basis.clone(),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (self.cone.clone(), false)
+    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (self.cone.clone(), WalkCompleteness::Complete)
     }
     /// The inbound direction, which these tests do not exercise: they are
     /// about `suspects`, which never calls it. Empty and *complete* rather
     /// than empty and incomplete, because this fake genuinely holds nothing
     /// inbound — an "incomplete" here would mark every suspect report in this
     /// file as a lower bound for a walk it never ran.
-    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, bool) {
-        (Vec::new(), false)
+    fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
     fn affected_tests(
         &self,
         _seeds: &[String],
         _depth: u32,
-    ) -> (Vec<dc_regress::AffectedTestFile>, bool) {
-        (Vec::new(), false)
+    ) -> (Vec<dc_regress::AffectedTestFile>, WalkCompleteness) {
+        (Vec::new(), WalkCompleteness::Complete)
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
         self.resolves_to.clone()

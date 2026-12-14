@@ -71,6 +71,23 @@ func TestRemoveUndoesAnApplyAndLeavesTheUsersDocumentsAlone(t *testing.T) {
 			if registersDevCouncil(t, root, receipt) {
 				t.Fatalf("devcouncil is still registered after a remove: %+v", removed)
 			}
+			if host == "opencode" {
+				var doc map[string]any
+				if err := json.Unmarshal(mustRead(t, filepath.Join(root, "opencode.json")), &doc); err != nil {
+					t.Fatalf("parse opencode.json: %v", err)
+				}
+				if mcp, ok := doc["mcp"].(map[string]any); ok {
+					if _, exists := mcp["devmap"]; exists {
+						t.Fatalf("opencode.json still registers devmap after remove: %+v", doc)
+					}
+					if _, exists := mcp["devcouncil"]; exists {
+						t.Fatalf("opencode.json still registers devcouncil after remove: %+v", doc)
+					}
+				}
+				if plugin, exists := doc["plugin"]; exists {
+					t.Fatalf("opencode.json still lists plugin after remove: %+v", plugin)
+				}
+			}
 			after, err := Remove(removeOpts(root, host, ModeCheck, bin))
 			if !errors.Is(err, ErrNoReceipt) {
 				t.Fatalf("a second remove has no receipt left to follow: err=%v receipt=%+v", err, after)
@@ -182,5 +199,67 @@ func TestApplyAccumulatesItsReceipt(t *testing.T) {
 		if state == "wrote" && !slices.Contains(recorded.Wrote, path) {
 			t.Fatalf("receipt lost %s after a no-op apply: %q", path, recorded.Wrote)
 		}
+	}
+}
+
+// When removal leaves a reported entry behind (e.g. a foreign `devmap` entry),
+// `.devcouncil-integrate-<host>.json` stays on disk with a note so the user can
+// inspect the file and retry removal.
+func TestRemoveKeepsReceiptWhenEntryIsLeftInPlace(t *testing.T) {
+	bin := devmapForTest(t)
+	root := newRepo(t)
+	apply(t, bin, root, "opencode")
+
+	// Replace `mcp.devmap` with a foreign entry and drop `mcp.devcouncil` so
+	// removal reports a document that removed no servers and left `devmap` in place.
+	configPath := filepath.Join(root, "opencode.json")
+	foreign := mustJSON(map[string]any{
+		"$schema": "https://opencode.ai/config.json",
+		"mcp": map[string]any{
+			"devmap": map[string]any{
+				"type":    "local",
+				"command": []string{"/opt/custom/devmap", "serve"},
+			},
+		},
+	})
+	if err := os.WriteFile(configPath, foreign, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := Remove(removeOpts(root, "opencode", ModeApply, bin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptPath := filepath.Join(root, receiptRel("opencode"))
+	if _, err := os.Stat(receiptPath); err != nil {
+		t.Fatalf("expected receipt %s to stay on disk when an entry is left in place: %v (notes=%v)", receiptPath, err, removed.Notes)
+	}
+	hasLeftNote := false
+	hasKeptReceiptNote := false
+	for _, note := range removed.Notes {
+		if strings.Contains(note, "left in place") {
+			hasLeftNote = true
+		}
+		if strings.Contains(note, receiptRel("opencode")) && strings.Contains(note, "kept on disk") {
+			hasKeptReceiptNote = true
+		}
+	}
+	if !hasLeftNote || !hasKeptReceiptNote {
+		t.Fatalf("expected left-in-place and kept-receipt notes, got %v", removed.Notes)
+	}
+
+	// Once the foreign entry is cleared, retrying --remove succeeds and deletes the receipt.
+	cleared := mustJSON(map[string]any{
+		"$schema": "https://opencode.ai/config.json",
+		"mcp":     map[string]any{},
+	})
+	if err := os.WriteFile(configPath, cleared, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Remove(removeOpts(root, "opencode", ModeApply, bin)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(receiptPath); !os.IsNotExist(err) {
+		t.Fatalf("expected receipt %s to be deleted after clean retry, stat err=%v", receiptPath, err)
 	}
 }

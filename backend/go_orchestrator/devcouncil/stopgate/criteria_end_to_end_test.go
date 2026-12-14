@@ -41,10 +41,16 @@ func installSigner(t *testing.T, root, keyID string, priv ed25519.PrivateKey) {
 
 func linkCriterion(t *testing.T, db, taskID, method string, testTargets ...string) {
 	t.Helper()
+	linkCriterionProvedBy(t, db, taskID, method, "true", testTargets...)
+}
+
+// linkCriterionProvedBy is linkCriterion with the task's expected test named.
+func linkCriterionProvedBy(t *testing.T, db, taskID, method, expectedTest string, testTargets ...string) {
+	t.Helper()
 	testsupport.MergeTaskScope(t, db, taskID, map[string]any{
 		"requirement_ids":          []string{"REQ-1"},
 		"acceptance_criterion_ids": []string{"AC-1"},
-		"expected_tests":           []string{"true"},
+		"expected_tests":           []string{expectedTest},
 	})
 	targetsFragment := ""
 	if len(testTargets) > 0 {
@@ -67,29 +73,41 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 	cases := []struct {
 		name        string
 		method      string
+		goSuite     bool
 		targets     []string
 		wantStatus  string
 		wantGapType string
 		wantMode    string
 	}{
-		{"manual", "manual", nil, "blocked", "unsupported_verification_method", "coarse"},
+		{"manual", "manual", false, nil, "blocked", "unsupported_verification_method", "coarse"},
 		// Unmapped unit_test blocks in enforce mode instead of silently passing via commandsPassed.
-		{"unit_test_unmapped", "unit_test", nil, "blocked", "acceptance_criteria_unproven", "coarse"},
-		// Mapped unit_test discharges via the attested target and sets mapped_attestation mode.
-		{"unit_test_mapped", "unit_test", []string{"true"}, "verified", "", "mapped_attestation"},
+		{"unit_test_unmapped", "unit_test", false, nil, "blocked", "acceptance_criteria_unproven", "coarse"},
+		// Even with an attested test runner, an unmapped unit_test blocks in enforce mode.
+		{"unit_test_unmapped_attested_runner", "unit_test", true, nil, "blocked", "acceptance_criteria_unproven", "coarse"},
+		// `true` exits 0 but is not an attested test runner: even if mapped, it cannot discharge unit_test.
+		{"unit_test_mapped_true_rejected", "unit_test", false, []string{"true"}, "blocked", "acceptance_criteria_unproven", "coarse"},
+		// Mapped unit_test with an attested runner discharges via the attested target and sets mapped_attestation mode.
+		{"unit_test_mapped_attested_runner", "unit_test", true, []string{"go test ./..."}, "verified", "", "mapped_attestation"},
 		// A passing expected test is not a review: with none recorded, an
 		// llm_review criterion blocks.
-		{"llm_review", "llm_review", nil, "blocked", "llm_review_unproven", "coarse"},
+		{"llm_review", "llm_review", false, nil, "blocked", "llm_review_unproven", "coarse"},
 		// Not a method: the row cannot be read, which blocks rather than
 		// verifying a criterion nobody checked.
-		{"vibe_check", "vibe_check", nil, "blocked", "acceptance_criteria_unproven", "coarse"},
+		{"vibe_check", "vibe_check", false, nil, "blocked", "acceptance_criteria_unproven", "coarse"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := repoWithWorkingTreeChange(t, "src/app.go", "package app\n")
 			client := newStore(t)
 			plantTask(t, client, "TASK-AC", "src/app.go")
-			linkCriterion(t, client.DB, "TASK-AC", tc.method, tc.targets...)
+			if tc.goSuite {
+				commitFile(t, root, "go.mod", "module example.invalid/app\n\ngo 1.21\n")
+				commitFile(t, root, "src/app_test.go",
+					"package app\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) {}\n")
+				linkCriterionProvedBy(t, client.DB, "TASK-AC", tc.method, "go test ./...", tc.targets...)
+			} else {
+				linkCriterion(t, client.DB, "TASK-AC", tc.method, tc.targets...)
+			}
 
 			out := stopgate.Run(context.Background(), stopgate.Input{
 				Root: root, Store: client, TaskID: "TASK-AC", GateMode: "enforce",
