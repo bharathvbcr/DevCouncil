@@ -1123,9 +1123,13 @@ func everyGitPushIsDryRun(text string) bool {
 		return false
 	}
 	// sh and bash split `cmd &>f arg` differently, so the line is a dry run
-	// only when it is one as either shell reads it.
+	// only when it is one as either shell reads it. It must also be one when
+	// the line is cut at every `&` and `|`, the reading this scan used before
+	// it knew redirections: a -n after `2>&1` is not credited, so no line this
+	// scan refused before is excused now.
 	return everyGitPushInSegmentsIsDryRun(commandSegments(text)) &&
-		everyGitPushInSegmentsIsDryRun(bashCommandSegments(text))
+		everyGitPushInSegmentsIsDryRun(bashCommandSegments(text)) &&
+		everyGitPushInSegmentsIsDryRun(operatorSegments(text))
 }
 
 func everyGitPushInSegmentsIsDryRun(segments []string) bool {

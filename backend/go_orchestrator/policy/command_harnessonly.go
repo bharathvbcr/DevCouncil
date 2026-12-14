@@ -442,16 +442,33 @@ var shellGrammar = map[string]bool{
 // `&>` is not merged here, because sh reads `cmd &>f` as `cmd &` followed by
 // `>f`; bashCommandSegments gives bash's reading.
 func commandSegments(text string) []string {
-	return splitCommandSegments(text, false)
+	return splitCommandSegments(text, shSegments)
 }
 
 // bashCommandSegments is commandSegments as bash reads the line: `&>f` and
 // `&>>f` are also redirections of the command they follow.
 func bashCommandSegments(text string) []string {
-	return splitCommandSegments(text, true)
+	return splitCommandSegments(text, bashSegments)
 }
 
-func splitCommandSegments(text string, bashAmpRedirect bool) []string {
+// operatorSegments cuts the line at every unquoted `;`, `&`, `|` and newline,
+// including the `&` and `|` of a redirection operator. It splits more than
+// either shell does, so a scan that must hold under every reading of the
+// line can add it as one more.
+func operatorSegments(text string) []string {
+	return splitCommandSegments(text, everyOperatorSegments)
+}
+
+type segmentMode int
+
+const (
+	shSegments segmentMode = iota
+	bashSegments
+	everyOperatorSegments
+)
+
+func splitCommandSegments(text string, mode segmentMode) []string {
+	bashAmpRedirect := mode == bashSegments
 	var out []string
 	var cur strings.Builder
 	quote := rune(0)
@@ -474,9 +491,10 @@ func splitCommandSegments(text string, bashAmpRedirect bool) []string {
 			i++
 			continue
 		}
-		redirect := (r == '&' && (prev == '>' || prev == '<')) ||
-			(r == '|' && prev == '>') ||
-			(bashAmpRedirect && r == '&' && i+1 < len(runes) && runes[i+1] == '>')
+		redirect := mode != everyOperatorSegments &&
+			((r == '&' && (prev == '>' || prev == '<')) ||
+				(r == '|' && prev == '>') ||
+				(bashAmpRedirect && r == '&' && i+1 < len(runes) && runes[i+1] == '>'))
 		if !redirect && (r == ';' || r == '&' || r == '|' || r == '\n') {
 			out = append(out, cur.String())
 			cur.Reset()

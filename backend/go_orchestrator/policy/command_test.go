@@ -408,6 +408,20 @@ func TestRemotePushDryRunReadsPastADescriptorRedirection(t *testing.T) {
 		}
 	}
 
+	// A -n or --dry-run after a descriptor redirection is not credited: the
+	// line must also be a dry run when cut at every `&`, as this scan read it
+	// before, so nothing it refused then is excused now.
+	for _, pushCmd := range []string{
+		"git push origin feat 2>&1 -n",
+		"git push origin feat >&2 --dry-run",
+		"git push origin feat &>/dev/null --dry-run",
+	} {
+		d := gate.EvaluateCommand(pushCmd, permissive)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePush {
+			t.Errorf("%q must stay denied under %s, got %s (%s)", pushCmd, RuleCommandRemotePush, d.Action, d.Rule)
+		}
+	}
+
 	// Refused by another rung before the push rule; pinned so it stays refused.
 	if d := gate.EvaluateCommand("git push -n origin feat <&3 --no-dry-run", permissive); !d.Blocked() {
 		t.Errorf("a push past <&3 must stay denied, got %s (%s)", d.Action, d.Rule)
@@ -564,6 +578,9 @@ func TestCommandSegmentsKeepADescriptorRedirectionInItsCommand(t *testing.T) {
 		if got := nonEmpty(bashCommandSegments(tc.in)); !reflect.DeepEqual(got, tc.bash) {
 			t.Errorf("bashCommandSegments(%q) = %q, want %q", tc.in, got, tc.bash)
 		}
+	}
+	if got := nonEmpty(operatorSegments("a 2>&1 b &>f c >| d")); !reflect.DeepEqual(got, []string{"a 2>", "1 b", ">f c >", "d"}) {
+		t.Errorf("operatorSegments must cut at every & and |, got %q", got)
 	}
 }
 
