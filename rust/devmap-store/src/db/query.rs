@@ -4,8 +4,8 @@ use super::{
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsOptions,
     AskFtsPage, CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats,
     IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage, Store,
-    StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
-    ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL,
+    ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
