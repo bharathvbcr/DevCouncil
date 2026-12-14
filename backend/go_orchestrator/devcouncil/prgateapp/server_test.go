@@ -38,6 +38,39 @@ type fakeGitHub struct {
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
+	openPRs       []OpenPullRequest
+	openPRsErr    error
+	prFiles       map[int][]PullRequestFile
+	prFilesErr    error
+}
+
+func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, limit int) ([]OpenPullRequest, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.openPRsErr != nil {
+		return nil, f.openPRsErr
+	}
+	out := make([]OpenPullRequest, len(f.openPRs))
+	copy(out, f.openPRs)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, pullNumber int, limit int) ([]PullRequestFile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prFilesErr != nil {
+		return nil, f.prFilesErr
+	}
+	files := f.prFiles[pullNumber]
+	out := make([]PullRequestFile, len(files))
+	copy(out, files)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
@@ -78,6 +111,23 @@ func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
 	defer f.mu.Unlock()
 	out := make([]CheckRunRequest, len(f.updateCalls))
 	copy(out, f.updateCalls)
+	return out
+}
+
+func (f *fakeGitHub) allCompletedCheckRuns() map[string]CheckRunRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]CheckRunRequest)
+	for _, c := range f.createCalls {
+		if c.Status == "completed" {
+			out[c.Name] = c
+		}
+	}
+	for _, u := range f.updateCalls {
+		if u.Status == "completed" {
+			out[u.Name] = u
+		}
+	}
 	return out
 }
 
@@ -282,8 +332,8 @@ func TestWebhookAsync202AcceptedAndDuplicateDeliveryReplayIgnored(t *testing.T) 
 		t.Fatalf("expected X-DevCouncil-Duplicate: true on replay, got %q", rec2.Header().Get("X-DevCouncil-Duplicate"))
 	}
 	waitIdle(t, srv)
-	if len(runner.calls) != 1 || len(gh.createCalls) != 1 || len(gh.finalCheckRuns()) != 1 {
-		t.Fatalf("expected 1 runner, 1 initial in_progress check, 1 final update; got runner=%d create=%d update=%d",
+	if len(runner.calls) != 1 || len(gh.createCalls) != 3 || len(gh.finalCheckRuns()) != 1 {
+		t.Fatalf("expected 1 runner, 3 creates (in_progress pr-gate + completed verify + completed pr-dedup), 1 final update; got runner=%d create=%d update=%d",
 			len(runner.calls), len(gh.createCalls), len(gh.finalCheckRuns()))
 	}
 	if gh.createCalls[0].Status != "in_progress" {
@@ -291,6 +341,16 @@ func TestWebhookAsync202AcceptedAndDuplicateDeliveryReplayIgnored(t *testing.T) 
 	}
 	if gh.finalCheckRuns()[0].Conclusion != "success" {
 		t.Fatalf("expected final conclusion success, got %q", gh.finalCheckRuns()[0].Conclusion)
+	}
+	completed := gh.allCompletedCheckRuns()
+	for _, wantName := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
+		cr, ok := completed[wantName]
+		if !ok {
+			t.Fatalf("expected completed check run %q, got keys %+v", wantName, completed)
+		}
+		if cr.Conclusion != "success" {
+			t.Fatalf("expected %q conclusion success, got %q", wantName, cr.Conclusion)
+		}
 	}
 }
 
@@ -779,30 +839,7 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	}
 }
 
-func extractAutoFixIntentFromSummary(t *testing.T, summary string) (AutoFixIntent, bool) {
-	t.Helper()
-	const openMarker = "<!-- " + AutoFixIntentSchema + "\n"
-	const closeMarker = "\n-->"
-	start := strings.Index(summary, openMarker)
-	if start < 0 {
-		return AutoFixIntent{}, false
-	}
-	rest := summary[start+len(openMarker):]
-	end := strings.Index(rest, closeMarker)
-	if end < 0 {
-		t.Fatalf("unterminated autofix intent block in summary: %q", summary)
-	}
-	var intent AutoFixIntent
-	if err := json.Unmarshal([]byte(strings.TrimSpace(rest[:end])), &intent); err != nil {
-		t.Fatalf("unmarshal autofix intent JSON: %v (raw=%q)", err, rest[:end])
-	}
-	return intent, true
-}
-
-func TestBuildReportCheckRun_EmitsScrubbedAutoFixIntentOnBlockingFailure(t *testing.T) {
-	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
-	defer func() { _ = srv.Shutdown(context.Background()) }()
-
+func TestAutoFixIntent_ScrubsSecretsOnBlockingFailure(t *testing.T) {
 	// Use a synthetic GitHub PAT-shaped string to verify scrubbing inside the intent block.
 	fakeSecret := "ghp_" + strings.Repeat("A", 36)
 	report := prgate.Report{
@@ -836,17 +873,29 @@ func TestBuildReportCheckRun_EmitsScrubbedAutoFixIntentOnBlockingFailure(t *test
 		},
 	}
 
-	meta := pullCheckMeta{
-		Owner:             "acme",
-		Repo:              "widget",
-		PullNumber:        42,
-		BaseSHA:           testBaseSHA,
-		HeadSHA:           testHeadSHA,
-		HeadRef:           "feat/fix-billing",
-		IsCrossRepository: false,
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        &fakeRunner{report: report},
+		WorkerCount:   1,
+	})
+
+	body := makePRPayload(t, false, "public")
+	sig := ComputeWebhookSignature(testSecret, body)
+	rec := postWebhook(srv.Handler(), body, sig, "delivery-autofix-scrub", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
 	}
 
-	req := srv.buildReportCheckRun(context.Background(), meta, report)
+	finals := gh.finalCheckRuns()
+	if len(finals) != 1 {
+		t.Fatalf("expected 1 final check run, got %d", len(finals))
+	}
+	req := finals[0]
 	if req.Conclusion != "failure" {
 		t.Fatalf("expected failure conclusion, got %q", req.Conclusion)
 	}
@@ -854,7 +903,10 @@ func TestBuildReportCheckRun_EmitsScrubbedAutoFixIntentOnBlockingFailure(t *test
 		t.Fatalf("expected secret to be scrubbed from Check Run summary")
 	}
 
-	intent, ok := extractAutoFixIntentFromSummary(t, req.Output.Summary)
+	intent, ok, err := ParseAutoFixIntentBlock(req.Output.Summary)
+	if err != nil {
+		t.Fatalf("ParseAutoFixIntentBlock error: %v", err)
+	}
 	if !ok {
 		t.Fatalf("expected autofix intent block in blocking failure summary")
 	}
@@ -864,7 +916,7 @@ func TestBuildReportCheckRun_EmitsScrubbedAutoFixIntentOnBlockingFailure(t *test
 	if intent.Owner != "acme" || intent.Repo != "widget" || intent.PullNumber != 42 {
 		t.Fatalf("unexpected repo/pr metadata: %+v", intent)
 	}
-	if intent.HeadRef != "feat/fix-billing" || intent.BaseSHA != testBaseSHA || intent.HeadSHA != testHeadSHA {
+	if intent.BaseSHA != testBaseSHA || intent.HeadSHA != testHeadSHA {
 		t.Fatalf("unexpected git ref metadata: %+v", intent)
 	}
 	if intent.IsCrossRepository {
@@ -884,32 +936,12 @@ func TestBuildReportCheckRun_EmitsScrubbedAutoFixIntentOnBlockingFailure(t *test
 	}
 }
 
-func TestBuildReportCheckRun_OmitsAutoFixIntentOnPassingOrDegradedRuns(t *testing.T) {
-	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
-	defer func() { _ = srv.Shutdown(context.Background()) }()
-
-	meta := pullCheckMeta{
-		Owner:      "acme",
-		Repo:       "widget",
-		PullNumber: 42,
-		BaseSHA:    testBaseSHA,
-		HeadSHA:    testHeadSHA,
-		HeadRef:    "feat/clean",
-	}
-
+func TestAutoFixIntent_OmittedOnPassingOrDegradedRuns(t *testing.T) {
 	passing := prgate.Report{
 		Schema:  "devcouncil.pr_gate/v1",
 		Outcome: prgate.OutcomeSuccess,
 		Summary: prgate.SummaryCounts{ChangedFiles: 2},
 	}
-	passReq := srv.buildReportCheckRun(context.Background(), meta, passing)
-	if passReq.Conclusion != "success" {
-		t.Fatalf("expected success conclusion, got %q", passReq.Conclusion)
-	}
-	if _, ok := extractAutoFixIntentFromSummary(t, passReq.Output.Summary); ok {
-		t.Fatalf("passing run must omit autofix intent block")
-	}
-
 	degraded := prgate.Report{
 		Schema:  "devcouncil.pr_gate/v1",
 		Outcome: prgate.OutcomeFailure,
@@ -924,29 +956,73 @@ func TestBuildReportCheckRun_OmitsAutoFixIntentOnPassingOrDegradedRuns(t *testin
 			{Code: "timeout", Message: "analyzer timed out"},
 		},
 	}
-	degReq := srv.buildReportCheckRun(context.Background(), meta, degraded)
-	if degReq.Conclusion != "failure" {
-		t.Fatalf("expected failure conclusion on degraded run, got %q", degReq.Conclusion)
-	}
-	if _, ok := extractAutoFixIntentFromSummary(t, degReq.Output.Summary); ok {
-		t.Fatalf("degraded run must omit autofix intent block")
+
+	for _, tc := range []struct {
+		name           string
+		report         prgate.Report
+		wantConclusion string
+	}{
+		{name: "passing", report: passing, wantConclusion: "success"},
+		{name: "degraded", report: degraded, wantConclusion: "failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &fakeGitHub{}
+			srv := NewServer(ServerConfig{
+				WebhookSecret: testSecret,
+				GitHub:        gh,
+				Runner:        &fakeRunner{report: tc.report},
+				WorkerCount:   1,
+			})
+			body := makePRPayload(t, false, "public")
+			sig := ComputeWebhookSignature(testSecret, body)
+			rec := postWebhook(srv.Handler(), body, sig, "delivery-omit-"+tc.name, "pull_request")
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("expected 202, got %d", rec.Code)
+			}
+			if err := srv.Shutdown(context.Background()); err != nil {
+				t.Fatalf("shutdown: %v", err)
+			}
+			finals := gh.finalCheckRuns()
+			if len(finals) != 1 {
+				t.Fatalf("expected 1 final check run, got %d", len(finals))
+			}
+			if finals[0].Conclusion != tc.wantConclusion {
+				t.Fatalf("expected conclusion %q, got %q", tc.wantConclusion, finals[0].Conclusion)
+			}
+			if _, ok, err := ParseAutoFixIntentBlock(finals[0].Output.Summary); err != nil || ok {
+				t.Fatalf("%s run must omit autofix intent block (ok=%v err=%v)", tc.name, ok, err)
+			}
+		})
 	}
 }
 
-func TestAssembleCheckRunSummary_TruncatesProseWhilePreservingIntentBlock(t *testing.T) {
+func TestAppendAutoFixIntentSummary_TruncatesProseUTF8WhilePreservingIntentBlock(t *testing.T) {
 	prose := strings.Repeat("Long markdown analysis line with UTF-8 café.\n", 2000)
-	intentBlock := "\n\n<!-- " + AutoFixIntentSchema + "\n{\"schema\":\"" + AutoFixIntentSchema + "\",\"owner\":\"acme\",\"repo\":\"widget\",\"pull_number\":42}\n-->"
+	intent := AutoFixIntent{
+		Schema:       AutoFixIntentSchema,
+		Owner:        "acme",
+		Repo:         "widget",
+		PullNumber:   42,
+		BaseSHA:      testBaseSHA,
+		HeadSHA:      testHeadSHA,
+		HeadRef:      "feat/fix",
+		CheckRunName: CheckRunName,
+		Conclusion:   "failure",
+	}
 
-	assembled := assembleCheckRunSummary(prose, intentBlock, MaxCheckRunSummaryBytes)
+	assembled := AppendAutoFixIntentSummary(prose, intent)
 	if len(assembled) > MaxCheckRunSummaryBytes {
 		t.Fatalf("expected assembled summary <= %d bytes, got %d", MaxCheckRunSummaryBytes, len(assembled))
 	}
 	if !strings.Contains(assembled, "_(truncated)_") {
 		t.Fatalf("expected truncation marker in oversized summary")
 	}
-	intent, ok := extractAutoFixIntentFromSummary(t, assembled)
-	if !ok || intent.PullNumber != 42 {
-		t.Fatalf("expected intact autofix intent block after prose truncation, got ok=%v intent=%+v", ok, intent)
+	parsed, ok, err := ParseAutoFixIntentBlock(assembled)
+	if err != nil {
+		t.Fatalf("ParseAutoFixIntentBlock error: %v", err)
+	}
+	if !ok || parsed.PullNumber != 42 {
+		t.Fatalf("expected intact autofix intent block after prose truncation, got ok=%v intent=%+v", ok, parsed)
 	}
 }
 
@@ -1032,7 +1108,10 @@ func TestWebhookIntegration_ParsesHeadRefAndEmitsAutoFixIntent(t *testing.T) {
 	if len(finals) != 1 {
 		t.Fatalf("expected 1 final check run, got %d", len(finals))
 	}
-	intent, ok := extractAutoFixIntentFromSummary(t, finals[0].Output.Summary)
+	intent, ok, err := ParseAutoFixIntentBlock(finals[0].Output.Summary)
+	if err != nil {
+		t.Fatalf("ParseAutoFixIntentBlock error: %v", err)
+	}
 	if !ok {
 		t.Fatalf("expected autofix intent block in webhook check run summary")
 	}
@@ -1040,4 +1119,3 @@ func TestWebhookIntegration_ParsesHeadRefAndEmitsAutoFixIntent(t *testing.T) {
 		t.Fatalf("unexpected intent metadata from webhook: %+v", intent)
 	}
 }
-
