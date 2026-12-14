@@ -2288,8 +2288,9 @@ impl Store {
             let mut insert_subsystem = tx.prepare(
                 "INSERT INTO generation_subsystems
                  (generation_id, subsystem_id, name, layer_name, parent_id, depth,
-                  summary, cohesion_score, file_count, symbol_count, entry_points_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  summary, cohesion_score, file_count, symbol_count, entry_points_json,
+                  is_leaf, direct_file_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for sub in &arch.subsystems {
                 let entry_points_json = serde_json::to_string(&sub.entry_points).map_err(|e| {
@@ -2310,6 +2311,8 @@ impl Store {
                     sub.file_count,
                     sub.symbol_count,
                     entry_points_json,
+                    sub.is_leaf as i32,
+                    sub.direct_file_count,
                 ])?;
             }
             let mut insert_file_sub = tx.prepare(
@@ -2329,8 +2332,8 @@ impl Store {
             }
             let mut insert_sub_edge = tx.prepare(
                 "INSERT INTO generation_subsystem_edges
-                 (generation_id, source_subsystem, target_subsystem, edge_count, sample_edges_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (generation_id, source_subsystem, target_subsystem, edge_count, sample_edges_json, direct_edge_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for edge in &arch.edges {
                 let sample_edges_json = serde_json::to_string(&edge.sample_edges).map_err(|e| {
@@ -2345,6 +2348,7 @@ impl Store {
                     edge.target_subsystem,
                     edge.edge_count,
                     sample_edges_json,
+                    edge.direct_edge_count,
                 ])?;
             }
         }

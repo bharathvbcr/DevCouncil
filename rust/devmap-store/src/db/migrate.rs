@@ -520,6 +520,39 @@ impl Store {
         conn.execute_batch(MIGRATION_V38_TO_V39)
     }
 
+    /// The v40 rung: add `is_leaf` and `direct_file_count` to
+    /// `generation_subsystems` and `direct_edge_count` to
+    /// `generation_subsystem_edges`.
+    fn migrate_to_v40(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "generation_subsystems", "is_leaf")? {
+            conn.execute(
+                "ALTER TABLE generation_subsystems ADD COLUMN is_leaf INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        if !Self::has_column(conn, "generation_subsystems", "direct_file_count")? {
+            conn.execute(
+                "ALTER TABLE generation_subsystems ADD COLUMN direct_file_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE generation_subsystems SET direct_file_count = file_count WHERE direct_file_count = 0 AND is_leaf = 1",
+                [],
+            )?;
+        }
+        if !Self::has_column(conn, "generation_subsystem_edges", "direct_edge_count")? {
+            conn.execute(
+                "ALTER TABLE generation_subsystem_edges ADD COLUMN direct_edge_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE generation_subsystem_edges SET direct_edge_count = edge_count WHERE direct_edge_count = 0",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Compress every stored extraction that is still text and give every
     /// payload that has none its `entry_wiring_json`, one payload at a time.
     ///
@@ -1068,6 +1101,7 @@ impl Store {
             Self::migrate_to_v37(tx)?;
             Self::migrate_to_v38(tx)?;
             Self::migrate_to_v39(tx)?;
+            Self::migrate_to_v40(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1540,6 +1574,11 @@ impl Store {
             Self::migrate_to_v39(conn)?;
             conn.execute("PRAGMA user_version = 39", [])?;
             version = 39;
+        }
+        if version == 39 {
+            Self::migrate_to_v40(conn)?;
+            conn.execute("PRAGMA user_version = 40", [])?;
+            version = 40;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

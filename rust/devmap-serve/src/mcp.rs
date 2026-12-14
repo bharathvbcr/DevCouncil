@@ -2221,7 +2221,7 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
                     "layer": {"type": "string", "minLength": 1, "maxLength": 128,
                         "description": "Restrict to one architectural layer (e.g. 'ui', 'cli', 'api', 'service', 'core', 'data', 'infra', 'tests')."},
                     "depth": {"type": "integer", "minimum": 0, "maximum": 64,
-                        "description": "Maximum directory hierarchy depth to include (0 = top-level areas)."},
+                        "description": "Roll up subsystems and edges to this directory hierarchy depth (0 = top-level areas with descendants rolled up; omit for leaf directories)."},
                     "budget": budget_prop(2000)
                 },
                 "additionalProperties": false

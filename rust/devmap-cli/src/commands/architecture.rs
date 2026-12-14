@@ -12,7 +12,7 @@ pub(crate) struct Args {
     /// Restrict to one architectural layer (e.g. `ui`, `cli`, `api`, `service`, `core`, `data`, `infra`, `tests`).
     #[arg(long)]
     pub(crate) layer: Option<String>,
-    /// Maximum directory hierarchy depth to include (0 = top-level areas).
+    /// Roll up subsystems and edges to this directory hierarchy depth (0 = top-level areas with descendants rolled up; omit for leaf directories).
     #[arg(long)]
     pub(crate) depth: Option<u32>,
     #[arg(short, long, default_value_t = 2000)]

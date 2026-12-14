@@ -2089,7 +2089,20 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
     ON generation_package_deps(generation_id, target_package_id);
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 39;
+/// v40: materialize full ancestor hierarchy in `generation_subsystems` and
+/// rolled-up cross-subsystem edges in `generation_subsystem_edges` with
+/// explicit leaf/direct indicators (`is_leaf`, `direct_file_count`,
+/// `direct_edge_count`). Purely additive on v36 tables that v30 readers never
+/// select, so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V39_TO_V40: &str = r#"
+ALTER TABLE generation_subsystems ADD COLUMN is_leaf INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE generation_subsystems ADD COLUMN direct_file_count INTEGER NOT NULL DEFAULT 0;
+UPDATE generation_subsystems SET direct_file_count = file_count WHERE direct_file_count = 0 AND is_leaf = 1;
+ALTER TABLE generation_subsystem_edges ADD COLUMN direct_edge_count INTEGER NOT NULL DEFAULT 0;
+UPDATE generation_subsystem_edges SET direct_edge_count = edge_count WHERE direct_edge_count = 0;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 40;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2142,6 +2155,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (37, 30),
     (38, 30),
     (39, 30),
+    (40, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2240,6 +2254,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V37_TO_V38,
     // v39 adds generation-scoped package boundary tables.
     MIGRATION_V38_TO_V39,
+    // v40 adds ancestor hierarchy flags/direct counts on architecture tables.
+    MIGRATION_V39_TO_V40,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

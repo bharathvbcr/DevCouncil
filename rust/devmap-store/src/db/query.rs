@@ -2850,7 +2850,8 @@ impl Store {
 
         let mut sub_stmt = snapshot.prepare(
             "SELECT subsystem_id, name, layer_name, parent_id, depth, summary,
-                    cohesion_score, file_count, symbol_count, entry_points_json
+                    cohesion_score, file_count, symbol_count, entry_points_json,
+                    is_leaf, direct_file_count
              FROM generation_subsystems
              WHERE generation_id = ?1
              ORDER BY subsystem_id",
@@ -2870,6 +2871,8 @@ impl Store {
                     file_count: row.get(7)?,
                     symbol_count: row.get(8)?,
                     entry_points,
+                    is_leaf: row.get::<_, i64>(10)? != 0,
+                    direct_file_count: row.get(11)?,
                 })
             })?
             .collect::<Result<_>>()?;
@@ -2893,7 +2896,7 @@ impl Store {
             .collect::<Result<_>>()?;
 
         let mut edge_stmt = snapshot.prepare(
-            "SELECT source_subsystem, target_subsystem, edge_count, sample_edges_json
+            "SELECT source_subsystem, target_subsystem, edge_count, sample_edges_json, direct_edge_count
              FROM generation_subsystem_edges
              WHERE generation_id = ?1
              ORDER BY edge_count DESC, source_subsystem, target_subsystem",
@@ -2907,6 +2910,7 @@ impl Store {
                     source_subsystem: row.get(0)?,
                     target_subsystem: row.get(1)?,
                     edge_count: row.get(2)?,
+                    direct_edge_count: row.get(4)?,
                     sample_edges,
                 })
             })?

@@ -3258,6 +3258,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "file_count",
             "symbol_count",
             "entry_points_json",
+            "is_leaf",
+            "direct_file_count",
         ],
     ),
     (
@@ -3278,6 +3280,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "target_subsystem",
             "edge_count",
             "sample_edges_json",
+            "direct_edge_count",
         ],
     ),
     (

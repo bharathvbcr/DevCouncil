@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use devmap_store::architecture::{
-    build_subsystem_summary, infer_layer, layer_rank, parent_subsystem_of, subsystem_depth,
-    subsystem_id_for_path, StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem,
-    StoredSubsystemEdge, MAX_SAMPLE_SUBSYSTEM_EDGES,
+    build_subsystem_summary, infer_layer, layer_rank, materialize_subsystem_edges,
+    materialize_subsystem_hierarchy, subsystem_id_for_path, LeafSubsystemInput, StoredArchitecture,
+    StoredFileSubsystem, StoredSubsystem, MAX_SAMPLE_SUBSYSTEM_EDGES,
 };
 use devmap_store::{DeltaArchitectureOverrides, DeltaEdgeRecord, DeltaSymbolRecord};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ pub struct ArchitectureQuery {
     pub subsystem: Option<String>,
     /// Restrict to an architectural layer (case-insensitive, e.g. `"data"`, `"api"`).
     pub layer: Option<String>,
-    /// Maximum directory hierarchy depth to include (`0` = top-level areas).
+    /// Roll up subsystems and edges to this directory hierarchy depth (`0` = top-level areas; `None` = leaf directories).
     pub depth: Option<u32>,
     /// Token budget bounding the returned subsystems and edges.
     pub budget: u32,
@@ -49,6 +49,7 @@ pub struct ArchitectureSubsystem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub depth: u32,
+    pub is_leaf: bool,
     pub summary: String,
     pub cohesion_score: f32,
     pub file_count: u32,
@@ -138,7 +139,14 @@ pub fn merge_architecture_with_delta(
         .map(String::as_str)
         .collect();
 
-    // Base subsystem metadata (cohesion, base symbol counts) keyed by subsystem_id.
+    // Base subsystem metadata (cohesion, base direct symbol counts) keyed by subsystem_id.
+    let mut base_child_symbol_sums: BTreeMap<String, u32> = BTreeMap::new();
+    for s in &base.subsystems {
+        if let Some(ref parent) = s.parent_id {
+            let entry = base_child_symbol_sums.entry(parent.clone()).or_default();
+            *entry = entry.saturating_add(s.symbol_count);
+        }
+    }
     let base_sub_map: BTreeMap<String, StoredSubsystem> = base
         .subsystems
         .into_iter()
@@ -188,23 +196,21 @@ pub fn merge_architecture_with_delta(
             .push(file);
     }
 
-    let mut subsystems = Vec::with_capacity(files_by_sub.len());
-    let mut layer_acc: BTreeMap<String, (i32, u32, u32)> = BTreeMap::new();
+    let mut leaf_inputs: BTreeMap<String, LeafSubsystemInput> = BTreeMap::new();
 
     for (sub_id, sub_files) in &files_by_sub {
         let paths: Vec<&str> = sub_files.iter().map(|f| f.file_path.as_str()).collect();
         let (inferred_layer, inferred_rank) = infer_layer(sub_id, &paths);
         let layer_name = base_sub_map
             .get(sub_id)
+            .filter(|b| b.is_leaf)
             .map(|b| b.layer_name.as_str())
             .unwrap_or(inferred_layer);
-        let rank = if base_sub_map.contains_key(sub_id) {
+        let rank = if base_sub_map.get(sub_id).is_some_and(|b| b.is_leaf) {
             layer_rank(layer_name)
         } else {
             inferred_rank
         };
-        let parent_id = parent_subsystem_of(sub_id);
-        let depth = subsystem_depth(sub_id);
         let file_count = sub_files.len() as u32;
         let mut entry_points: Vec<String> = sub_files
             .iter()
@@ -214,11 +220,14 @@ pub fn merge_architecture_with_delta(
         entry_points.sort();
         entry_points.dedup();
 
-        // Approximate updated symbol count: preserve base symbol count adjusted
-        // for delta additions/removals.
+        // Approximate updated direct symbol count: preserve base direct symbol
+        // count adjusted for delta additions/removals.
         let base_sym = base_sub_map
             .get(sub_id)
-            .map(|b| b.symbol_count)
+            .map(|b| {
+                let child_syms = base_child_symbol_sums.get(sub_id).copied().unwrap_or(0);
+                b.symbol_count.saturating_sub(child_syms)
+            })
             .unwrap_or(0);
         let base_fc = base_file_counts.get(sub_id).copied().unwrap_or(0);
         let delta_syms = delta_symbol_counts_by_sub.get(sub_id).copied().unwrap_or(0);
@@ -239,51 +248,30 @@ pub fn merge_architecture_with_delta(
             .get(sub_id)
             .map(|b| b.cohesion_score)
             .unwrap_or(0.0);
-        let summary =
-            build_subsystem_summary(sub_id, layer_name, file_count, symbol_count, &entry_points);
 
-        let layer_entry = layer_acc
-            .entry(layer_name.to_string())
-            .or_insert((rank, 0, 0));
-        layer_entry.1 = layer_entry.1.saturating_add(1);
-        layer_entry.2 = layer_entry.2.saturating_add(file_count);
-
-        subsystems.push(StoredSubsystem {
-            subsystem_id: sub_id.clone(),
-            name: sub_id.clone(),
-            layer_name: layer_name.to_string(),
-            parent_id,
-            depth,
-            summary,
-            cohesion_score,
-            file_count,
-            symbol_count,
-            entry_points,
-        });
+        leaf_inputs.insert(
+            sub_id.clone(),
+            LeafSubsystemInput {
+                layer_name: layer_name.to_string(),
+                layer_rank: rank,
+                file_count,
+                symbol_count,
+                cohesion_score,
+                entry_points,
+                all_test_files: layer_name == "tests",
+            },
+        );
     }
 
     let active_subs: BTreeSet<&str> = files_by_sub.keys().map(String::as_str).collect();
+    let (subsystems, layers) = materialize_subsystem_hierarchy(leaf_inputs);
 
-    let mut layers: Vec<StoredLayer> = layer_acc
-        .into_iter()
-        .map(
-            |(layer_name, (rank, subsystem_count, file_count))| StoredLayer {
-                layer_name,
-                rank,
-                subsystem_count,
-                file_count,
-            },
-        )
-        .collect();
-    layers.sort_by(|a, b| {
-        a.rank
-            .cmp(&b.rank)
-            .then_with(|| a.layer_name.cmp(&b.layer_name))
-    });
-
-    // Merge cross-subsystem edges.
+    // Merge leaf cross-subsystem edges, then re-materialize ancestor edges.
     let mut edge_acc: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
     for edge in base.edges {
+        if edge.direct_edge_count == 0 {
+            continue;
+        }
         if !active_subs.contains(edge.source_subsystem.as_str())
             || !active_subs.contains(edge.target_subsystem.as_str())
         {
@@ -302,7 +290,7 @@ pub fn merge_architecture_with_delta(
                 surviving_samples.insert(sample.clone());
             }
         }
-        let adjusted_count = edge.edge_count.saturating_sub(removed_samples);
+        let adjusted_count = edge.direct_edge_count.saturating_sub(removed_samples);
         if adjusted_count > 0 {
             edge_acc.insert(
                 (edge.source_subsystem, edge.target_subsystem),
@@ -369,23 +357,7 @@ pub fn merge_architecture_with_delta(
         }
     }
 
-    let mut edges: Vec<StoredSubsystemEdge> = edge_acc
-        .into_iter()
-        .map(
-            |((source_subsystem, target_subsystem), (edge_count, samples))| StoredSubsystemEdge {
-                source_subsystem,
-                target_subsystem,
-                edge_count,
-                sample_edges: samples.into_iter().collect(),
-            },
-        )
-        .collect();
-    edges.sort_by(|a, b| {
-        b.edge_count
-            .cmp(&a.edge_count)
-            .then_with(|| a.source_subsystem.cmp(&b.source_subsystem))
-            .then_with(|| a.target_subsystem.cmp(&b.target_subsystem))
-    });
+    let edges = materialize_subsystem_edges(edge_acc);
 
     StoredArchitecture {
         generation_id: base.generation_id,
@@ -436,23 +408,82 @@ pub fn build_architecture_report(
         .map(|raw| raw.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    // Precompute inbound/outbound edge counts per subsystem across the full snapshot.
+    // Precompute direct-child symbol sums so mixed directories (those with both
+    // direct files and child subsystems) report exact direct symbol counts when
+    // viewed below their rolled-up depth.
+    let mut child_symbol_sums: BTreeMap<&str, u32> = BTreeMap::new();
+    for sub in &arch.subsystems {
+        if let Some(ref parent) = sub.parent_id {
+            let entry = child_symbol_sums.entry(parent.as_str()).or_default();
+            *entry = entry.saturating_add(sub.symbol_count);
+        }
+    }
+
+    // Select the exact depth cut across all subsystems before applying
+    // subsystem/layer filters:
+    // - `depth: None` -> leaf (direct-file) subsystems only.
+    // - `depth: Some(max_depth)` -> `depth == max_depth` (rolled-up) or
+    //   `is_leaf && depth < max_depth` (direct files above the cut).
+    let in_depth_cut = |sub: &StoredSubsystem| -> bool {
+        match query.depth {
+            Some(max_depth) => sub.depth == max_depth || (sub.is_leaf && sub.depth < max_depth),
+            None => sub.is_leaf,
+        }
+    };
+    let cut_depths: BTreeMap<&str, u32> = arch
+        .subsystems
+        .iter()
+        .filter(|sub| in_depth_cut(sub))
+        .map(|sub| (sub.subsystem_id.as_str(), sub.depth))
+        .collect();
+
+    // Select edges belonging to this depth cut and compute inbound/outbound
+    // counts strictly over cut edges to avoid double-counting rolled-up levels.
+    let mut cut_edges: Vec<ArchitectureEdge> = Vec::new();
     let mut outbound_counts: BTreeMap<&str, u32> = BTreeMap::new();
     let mut inbound_counts: BTreeMap<&str, u32> = BTreeMap::new();
     for edge in &arch.edges {
+        let Some(&src_depth) = cut_depths.get(edge.source_subsystem.as_str()) else {
+            continue;
+        };
+        let Some(&dst_depth) = cut_depths.get(edge.target_subsystem.as_str()) else {
+            continue;
+        };
+        let count = match query.depth {
+            None => edge.direct_edge_count,
+            Some(max_depth) => {
+                if src_depth < max_depth && dst_depth < max_depth {
+                    edge.direct_edge_count
+                } else {
+                    edge.edge_count
+                }
+            }
+        };
+        if count == 0 {
+            continue;
+        }
         *outbound_counts
             .entry(edge.source_subsystem.as_str())
-            .or_default() += edge.edge_count;
+            .or_default() += count;
         *inbound_counts
             .entry(edge.target_subsystem.as_str())
-            .or_default() += edge.edge_count;
+            .or_default() += count;
+        cut_edges.push(ArchitectureEdge {
+            source_subsystem: edge.source_subsystem.clone(),
+            target_subsystem: edge.target_subsystem.clone(),
+            edge_count: count,
+            sample_edges: edge.sample_edges.clone(),
+        });
     }
 
-    // Filter subsystems.
+    // Filter subsystems within the selected depth cut.
     let mut matched_subsystems: Vec<ArchitectureSubsystem> = arch
         .subsystems
         .iter()
         .filter(|sub| {
+            if !in_depth_cut(sub) {
+                return false;
+            }
             if let Some(ref f) = sub_filter {
                 if sub.subsystem_id != *f && !sub.subsystem_id.starts_with(&format!("{f}/")) {
                     return false;
@@ -463,32 +494,69 @@ pub fn build_architecture_report(
                     return false;
                 }
             }
-            if let Some(max_depth) = query.depth {
-                if sub.depth > max_depth {
-                    return false;
-                }
-            }
             true
         })
-        .map(|sub| ArchitectureSubsystem {
-            subsystem_id: sub.subsystem_id.clone(),
-            name: sub.name.clone(),
-            layer: sub.layer_name.clone(),
-            parent_id: sub.parent_id.clone(),
-            depth: sub.depth,
-            summary: sub.summary.clone(),
-            cohesion_score: sub.cohesion_score,
-            file_count: sub.file_count,
-            symbol_count: sub.symbol_count,
-            entry_points: sub.entry_points.clone(),
-            outbound_edges: outbound_counts
-                .get(sub.subsystem_id.as_str())
-                .copied()
-                .unwrap_or(0),
-            inbound_edges: inbound_counts
-                .get(sub.subsystem_id.as_str())
-                .copied()
-                .unwrap_or(0),
+        .map(|sub| {
+            // Use rolled-up stats when this row sits at the requested depth cut;
+            // use direct-only stats for leaf rows shown above the cut or when
+            // `depth` is `None` so mixed directories never double-count children.
+            let use_direct = match query.depth {
+                None => true,
+                Some(max_depth) => sub.depth < max_depth,
+            };
+            let (file_count, symbol_count, entry_points, summary) = if use_direct
+                && sub.direct_file_count > 0
+                && sub.direct_file_count < sub.file_count
+            {
+                let direct_files = sub.direct_file_count;
+                let child_syms = child_symbol_sums
+                    .get(sub.subsystem_id.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                let direct_syms = sub.symbol_count.saturating_sub(child_syms);
+                let direct_eps: Vec<String> = sub
+                    .entry_points
+                    .iter()
+                    .filter(|ep| subsystem_id_for_path(ep) == sub.subsystem_id)
+                    .cloned()
+                    .collect();
+                let direct_summary = build_subsystem_summary(
+                    &sub.subsystem_id,
+                    &sub.layer_name,
+                    direct_files,
+                    direct_syms,
+                    &direct_eps,
+                );
+                (direct_files, direct_syms, direct_eps, direct_summary)
+            } else {
+                (
+                    sub.file_count,
+                    sub.symbol_count,
+                    sub.entry_points.clone(),
+                    sub.summary.clone(),
+                )
+            };
+            ArchitectureSubsystem {
+                subsystem_id: sub.subsystem_id.clone(),
+                name: sub.name.clone(),
+                layer: sub.layer_name.clone(),
+                parent_id: sub.parent_id.clone(),
+                depth: sub.depth,
+                is_leaf: sub.is_leaf,
+                summary,
+                cohesion_score: sub.cohesion_score,
+                file_count,
+                symbol_count,
+                entry_points,
+                outbound_edges: outbound_counts
+                    .get(sub.subsystem_id.as_str())
+                    .copied()
+                    .unwrap_or(0),
+                inbound_edges: inbound_counts
+                    .get(sub.subsystem_id.as_str())
+                    .copied()
+                    .unwrap_or(0),
+            }
         })
         .collect();
 
@@ -504,23 +572,16 @@ pub fn build_architecture_report(
         .iter()
         .map(|s| s.subsystem_id.as_str())
         .collect();
-    let has_filter = sub_filter.is_some() || layer_filter.is_some() || query.depth.is_some();
+    let has_subset_filter = sub_filter.is_some() || layer_filter.is_some();
 
-    let mut matched_edges: Vec<ArchitectureEdge> = arch
-        .edges
-        .iter()
+    let mut matched_edges: Vec<ArchitectureEdge> = cut_edges
+        .into_iter()
         .filter(|edge| {
-            if !has_filter {
+            if !has_subset_filter {
                 return true;
             }
             matched_ids.contains(edge.source_subsystem.as_str())
                 || matched_ids.contains(edge.target_subsystem.as_str())
-        })
-        .map(|edge| ArchitectureEdge {
-            source_subsystem: edge.source_subsystem.clone(),
-            target_subsystem: edge.target_subsystem.clone(),
-            edge_count: edge.edge_count,
-            sample_edges: edge.sample_edges.clone(),
         })
         .collect();
     matched_edges.sort_by(|a, b| {
@@ -612,6 +673,7 @@ pub fn build_architecture_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use devmap_store::architecture::{StoredLayer, StoredSubsystemEdge};
     use devmap_store::{DeltaFileSubsystemRecord, DeltaSubsystemEdgeRecord};
 
     fn sample_base_architecture() -> StoredArchitecture {
@@ -625,14 +687,14 @@ mod tests {
                     file_count: 1,
                 },
                 StoredLayer {
-                    layer_name: "data".to_string(),
-                    rank: 4,
+                    layer_name: "core".to_string(),
+                    rank: 3,
                     subsystem_count: 1,
                     file_count: 1,
                 },
                 StoredLayer {
-                    layer_name: "core".to_string(),
-                    rank: 3,
+                    layer_name: "data".to_string(),
+                    rank: 4,
                     subsystem_count: 1,
                     file_count: 1,
                 },
@@ -644,6 +706,8 @@ mod tests {
                     layer_name: "api".to_string(),
                     parent_id: None,
                     depth: 0,
+                    is_leaf: true,
+                    direct_file_count: 1,
                     summary: "api subsystem".to_string(),
                     cohesion_score: 0.9,
                     file_count: 1,
@@ -651,11 +715,27 @@ mod tests {
                     entry_points: vec!["api/handler.ts".to_string()],
                 },
                 StoredSubsystem {
+                    subsystem_id: "core".to_string(),
+                    name: "core".to_string(),
+                    layer_name: "core".to_string(),
+                    parent_id: None,
+                    depth: 0,
+                    is_leaf: false,
+                    direct_file_count: 0,
+                    summary: "core subsystem `core` (1 files, 6 symbols)".to_string(),
+                    cohesion_score: 0.8,
+                    file_count: 1,
+                    symbol_count: 6,
+                    entry_points: Vec::new(),
+                },
+                StoredSubsystem {
                     subsystem_id: "core/domain".to_string(),
                     name: "core/domain".to_string(),
                     layer_name: "core".to_string(),
                     parent_id: Some("core".to_string()),
                     depth: 1,
+                    is_leaf: true,
+                    direct_file_count: 1,
                     summary: "domain subsystem".to_string(),
                     cohesion_score: 0.8,
                     file_count: 1,
@@ -668,6 +748,8 @@ mod tests {
                     layer_name: "data".to_string(),
                     parent_id: None,
                     depth: 0,
+                    is_leaf: true,
+                    direct_file_count: 1,
                     summary: "store subsystem".to_string(),
                     cohesion_score: 0.95,
                     file_count: 1,
@@ -695,18 +777,44 @@ mod tests {
                     is_entry_point: false,
                 },
             ],
-            edges: vec![StoredSubsystemEdge {
-                source_subsystem: "api".to_string(),
-                target_subsystem: "core/domain".to_string(),
-                edge_count: 2,
-                sample_edges: vec!["api/handler.ts -> core/domain/model.ts".to_string()],
-            }],
+            edges: vec![
+                StoredSubsystemEdge {
+                    source_subsystem: "api".to_string(),
+                    target_subsystem: "core".to_string(),
+                    edge_count: 2,
+                    direct_edge_count: 0,
+                    sample_edges: vec!["api/handler.ts -> core/domain/model.ts".to_string()],
+                },
+                StoredSubsystemEdge {
+                    source_subsystem: "api".to_string(),
+                    target_subsystem: "core/domain".to_string(),
+                    edge_count: 2,
+                    direct_edge_count: 2,
+                    sample_edges: vec!["api/handler.ts -> core/domain/model.ts".to_string()],
+                },
+            ],
         }
     }
 
     #[test]
     fn filters_by_subsystem_layer_depth_and_enforces_budget() {
         let base = sample_base_architecture();
+
+        // Unfiltered (`depth: None`) returns only leaf subsystems and leaf edges
+        // so total file counts match `generation_file_subsystems`.
+        let unfiltered = build_architecture_report(
+            base.clone(),
+            &ArchitectureQuery {
+                budget: 2000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(unfiltered.total, 3);
+        assert!(unfiltered.subsystems.iter().all(|s| s.is_leaf));
+        let unfiltered_files: u32 = unfiltered.subsystems.iter().map(|s| s.file_count).sum();
+        assert_eq!(unfiltered_files, base.files.len() as u32);
+        assert_eq!(unfiltered.edges.len(), 1);
+        assert_eq!(unfiltered.edges[0].target_subsystem, "core/domain");
 
         let by_layer = build_architecture_report(
             base.clone(),
@@ -720,6 +828,9 @@ mod tests {
         assert_eq!(by_layer.subsystems[0].subsystem_id, "store");
         assert!(!by_layer.truncated);
 
+        // `depth: Some(0)` selects materialized `core` ancestor (`is_leaf == false`)
+        // alongside `api` and `store` (`is_leaf == true`), summing to 100% of files
+        // with zero double-counting, and returns the rolled-up `api -> core` edge.
         let by_depth = build_architecture_report(
             base.clone(),
             &ArchitectureQuery {
@@ -728,8 +839,36 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(by_depth.total, 2);
+        assert_eq!(by_depth.total, 3);
         assert!(by_depth.subsystems.iter().all(|s| s.depth == 0));
+        let core_row = by_depth
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "core")
+            .expect("core ancestor at depth 0");
+        assert!(!core_row.is_leaf);
+        assert_eq!(core_row.file_count, 1);
+        assert_eq!(core_row.inbound_edges, 2);
+        let api_row = by_depth
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "api")
+            .expect("api leaf at depth 0");
+        assert!(api_row.is_leaf);
+        assert_eq!(api_row.outbound_edges, 2);
+        let store_row = by_depth
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "store")
+            .expect("store leaf at depth 0");
+        assert!(store_row.is_leaf);
+        let depth0_files: u32 = by_depth.subsystems.iter().map(|s| s.file_count).sum();
+        assert_eq!(depth0_files, base.files.len() as u32);
+        let depth0_layer_files: u32 = by_depth.layers.iter().map(|l| l.file_count).sum();
+        assert_eq!(depth0_layer_files, base.files.len() as u32);
+        assert_eq!(by_depth.edges.len(), 1);
+        assert_eq!(by_depth.edges[0].source_subsystem, "api");
+        assert_eq!(by_depth.edges[0].target_subsystem, "core");
 
         let by_sub = build_architecture_report(
             base.clone(),
@@ -758,6 +897,107 @@ mod tests {
     }
 
     #[test]
+    fn mixed_directory_sums_without_double_counting_at_every_depth() {
+        let mut leaf_inputs = BTreeMap::new();
+        leaf_inputs.insert(
+            "core".to_string(),
+            LeafSubsystemInput {
+                layer_name: "core".to_string(),
+                layer_rank: 3,
+                file_count: 1,
+                symbol_count: 3,
+                cohesion_score: 0.9,
+                entry_points: vec!["core/lib.rs".to_string()],
+                all_test_files: false,
+            },
+        );
+        leaf_inputs.insert(
+            "core/domain".to_string(),
+            LeafSubsystemInput {
+                layer_name: "core".to_string(),
+                layer_rank: 3,
+                file_count: 2,
+                symbol_count: 7,
+                cohesion_score: 0.6,
+                entry_points: vec!["core/domain/entry.rs".to_string()],
+                all_test_files: false,
+            },
+        );
+        let (subsystems, layers) = materialize_subsystem_hierarchy(leaf_inputs);
+        let arch = StoredArchitecture {
+            generation_id: 1,
+            layers,
+            subsystems,
+            files: Vec::new(),
+            edges: Vec::new(),
+        };
+
+        // depth = None: core (1 direct file, 3 symbols) + core/domain (2 files, 7 symbols) = 3 files, 10 symbols.
+        let none_rep = build_architecture_report(
+            arch.clone(),
+            &ArchitectureQuery {
+                depth: None,
+                budget: 2000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(none_rep.subsystems.len(), 2);
+        assert_eq!(
+            none_rep
+                .subsystems
+                .iter()
+                .map(|s| s.file_count)
+                .sum::<u32>(),
+            3
+        );
+        assert_eq!(
+            none_rep
+                .subsystems
+                .iter()
+                .map(|s| s.symbol_count)
+                .sum::<u32>(),
+            10
+        );
+
+        // depth = Some(0): core rolled up (3 files, 10 symbols).
+        let d0_rep = build_architecture_report(
+            arch.clone(),
+            &ArchitectureQuery {
+                depth: Some(0),
+                budget: 2000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(d0_rep.subsystems.len(), 1);
+        assert_eq!(d0_rep.subsystems[0].subsystem_id, "core");
+        assert_eq!(d0_rep.subsystems[0].file_count, 3);
+        assert_eq!(d0_rep.subsystems[0].symbol_count, 10);
+
+        // depth = Some(1): core direct (1 file, 3 symbols) + core/domain (2 files, 7 symbols) = 3 files, 10 symbols.
+        let d1_rep = build_architecture_report(
+            arch,
+            &ArchitectureQuery {
+                depth: Some(1),
+                budget: 2000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(d1_rep.subsystems.len(), 2);
+        assert_eq!(
+            d1_rep.subsystems.iter().map(|s| s.file_count).sum::<u32>(),
+            3
+        );
+        assert_eq!(
+            d1_rep
+                .subsystems
+                .iter()
+                .map(|s| s.symbol_count)
+                .sum::<u32>(),
+            10
+        );
+    }
+
+    #[test]
     fn merge_with_delta_reflects_new_boundary_edge_and_tombstone() {
         let base = sample_base_architecture();
         let overrides = DeltaArchitectureOverrides {
@@ -783,20 +1023,92 @@ mod tests {
         };
 
         let merged = merge_architecture_with_delta(base, &overrides, &[], &[]);
-        // Tombstoned sole file in `core/domain` removes that subsystem.
+        // Tombstoned sole file in `core/domain` removes both leaf and its now-empty `core` ancestor.
         assert!(!merged
             .subsystems
             .iter()
-            .any(|s| s.subsystem_id == "core/domain"));
+            .any(|s| s.subsystem_id == "core/domain" || s.subsystem_id == "core"));
         // New cross-subsystem edge `api -> store` appears immediately.
         assert!(merged
             .edges
             .iter()
             .any(|e| e.source_subsystem == "api" && e.target_subsystem == "store"));
-        // Old edge into tombstoned `core/domain` is removed.
+        // Old edges into tombstoned `core/domain` and `core` are removed.
         assert!(!merged
             .edges
             .iter()
-            .any(|e| e.target_subsystem == "core/domain"));
+            .any(|e| e.target_subsystem == "core/domain" || e.target_subsystem == "core"));
+    }
+
+    #[test]
+    fn merge_with_delta_updates_nested_leaf_and_every_ancestor_rollup() {
+        let base = sample_base_architecture();
+        // Add a new file in a deep nested directory `core/engine/v2/run.ts` with
+        // an import edge to `store/db.ts`.
+        let overrides = DeltaArchitectureOverrides {
+            file_subsystems: vec![DeltaFileSubsystemRecord {
+                path: "core/engine/v2/run.ts".to_string(),
+                subsystem_id: "core/engine/v2".to_string(),
+                layer_name: "core".to_string(),
+                is_entry_point: true,
+                symbol_count: 10,
+            }],
+            subsystem_edges: vec![DeltaSubsystemEdgeRecord {
+                path: "core/engine/v2/run.ts".to_string(),
+                source_subsystem: "core/engine/v2".to_string(),
+                target_subsystem: "store".to_string(),
+                source_file: "core/engine/v2/run.ts".to_string(),
+                target_file: "store/db.ts".to_string(),
+            }],
+            tombstoned_paths: Vec::new(),
+            dirty_paths: vec!["core/engine/v2/run.ts".to_string()],
+        };
+
+        let merged = merge_architecture_with_delta(base, &overrides, &[], &[]);
+
+        // Leaf and every ancestor (`core/engine`, `core`) exist with updated rollups.
+        let leaf = merged
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "core/engine/v2")
+            .expect("new nested leaf");
+        assert!(leaf.is_leaf);
+        assert_eq!(leaf.file_count, 1);
+        assert_eq!(leaf.symbol_count, 10);
+
+        let mid = merged
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "core/engine")
+            .expect("core/engine ancestor");
+        assert!(!mid.is_leaf);
+        assert_eq!(mid.file_count, 1);
+        assert_eq!(mid.symbol_count, 10);
+        assert_eq!(mid.parent_id.as_deref(), Some("core"));
+
+        let root = merged
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "core")
+            .expect("core root ancestor");
+        assert!(!root.is_leaf);
+        assert_eq!(root.file_count, 2); // core/domain (1) + core/engine/v2 (1)
+        assert_eq!(root.symbol_count, 16); // 6 + 10
+        assert_eq!(root.entry_points, vec!["core/engine/v2/run.ts"]);
+
+        // Rolled-up edge `core -> store` appears at depth=0 alongside `api -> core`.
+        let d0 = build_architecture_report(
+            merged,
+            &ArchitectureQuery {
+                depth: Some(0),
+                budget: 2000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(d0.subsystems.iter().map(|s| s.file_count).sum::<u32>(), 4);
+        assert!(d0
+            .edges
+            .iter()
+            .any(|e| e.source_subsystem == "core" && e.target_subsystem == "store"));
     }
 }

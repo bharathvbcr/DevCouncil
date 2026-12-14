@@ -1183,7 +1183,14 @@ fn insert_file_architecture(
     let mut seen_sub_edges = std::collections::BTreeSet::new();
     for edge in edges {
         if edge.edge_kind == "Imports" {
-            let target_file =
+            let resolved = if let Some(go_dir) =
+                devmap_analyze::arch::normalize_go_package_target(&edge.target_symbol)
+            {
+                Some((
+                    crate::architecture::normalize_subsystem_dir(go_dir),
+                    edge.target_symbol.clone(),
+                ))
+            } else {
                 crate::architecture::resolve_relative_import_path(rel_path, &edge.target_symbol)
                     .or_else(|| {
                         let cleaned = edge
@@ -1192,9 +1199,13 @@ fn insert_file_architecture(
                             .trim_start_matches('/')
                             .to_string();
                         cleaned.contains('/').then_some(cleaned)
-                    });
-            if let Some(target_file) = target_file {
-                let target_subsystem = crate::architecture::subsystem_id_for_path(&target_file);
+                    })
+                    .map(|target_file| {
+                        let target_sub = crate::architecture::subsystem_id_for_path(&target_file);
+                        (target_sub, target_file)
+                    })
+            };
+            if let Some((target_subsystem, target_file)) = resolved {
                 if target_subsystem != subsystem_id
                     && seen_sub_edges.insert((target_subsystem.clone(), target_file.clone()))
                 {
