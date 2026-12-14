@@ -194,7 +194,7 @@ func rangeHasMerges(ctx context.Context, git *proc.GitSession, rng string) (bool
 
 // selectRangeDiffBase parses `git range-diff` commit summary lines and returns
 // the safest narrow base SHA in the new commit series. Any ambiguity, dropped
-// commit, or base-drift with all-equal commits falls back to mergeBaseSHA so
+// commit, or base drift falls back to mergeBaseSHA so
 // a force-push can never produce a false pass.
 func selectRangeDiffBase(ctx context.Context, git *proc.GitSession, rangeDiffOutput, oldMergeBase, mergeBaseSHA, headSHA string) string {
 	type rdEntry struct {
@@ -225,6 +225,12 @@ func selectRangeDiffBase(ctx context.Context, git *proc.GitSession, rangeDiffOut
 		}
 	}
 
+	// When the target base moved, even identical (`=`) commits were only
+	// reviewed against the old base; re-verify mergeBaseSHA..headSHA.
+	if oldMergeBase != mergeBaseSHA {
+		return mergeBaseSHA
+	}
+
 	// Walk the leading prefix of identical (`=`) commits in the new series.
 	var lastEqualNewRev string
 	allEqual := true
@@ -238,12 +244,7 @@ func selectRangeDiffBase(ctx context.Context, git *proc.GitSession, rangeDiffOut
 	}
 
 	if allEqual {
-		// Only skip re-scanning when the merge base itself did not move;
-		// rebasing onto a newer target branch re-verifies mergeBaseSHA..headSHA.
-		if oldMergeBase == mergeBaseSHA {
-			return headSHA
-		}
-		return mergeBaseSHA
+		return headSHA
 	}
 
 	if lastEqualNewRev == "" || strings.HasPrefix(lastEqualNewRev, "-") {
