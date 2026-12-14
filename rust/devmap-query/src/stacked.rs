@@ -13620,6 +13620,7 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
+    #[cfg(feature = "parse")]
     #[test]
     fn stacked_architecture_merges_live_worktree_edits_and_deletions() {
         let root = std::env::temp_dir().join(format!(
