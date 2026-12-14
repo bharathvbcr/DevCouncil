@@ -750,6 +750,47 @@
             "minimum": 1,
             "type": "integer"
           },
+          "language": {
+            "description": "One language, as the index labels it. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "languages": {
+            "description": "Restrict dead-symbol reporting to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "path": {
+            "description": "One repository-relative path prefix. Same as a single entry of paths.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "paths": {
+            "description": "Restrict dead-symbol reporting to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
@@ -758,6 +799,12 @@
           },
           "root": {
             "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "since": {
+            "description": "Base Git revision; restrict dead symbols and clusters to files changed between this revision and the indexed head.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -814,6 +861,11 @@
             "minimum": 1,
             "type": "integer"
           },
+          "delta_only": {
+            "default": false,
+            "description": "Return only clone groups created (`new`) or expanded (`expanded`) since `since`. Requires `since`.",
+            "type": "boolean"
+          },
           "kind": {
             "description": "Restrict to one clone kind. Omit for both.",
             "enum": [
@@ -822,16 +874,44 @@
             ],
             "type": "string"
           },
+          "language": {
+            "description": "One language, as the index labels it. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "languages": {
+            "description": "Restrict clone groups to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
           "min_nodes": {
             "description": "Ignore groups whose members are smaller than this AST node count.",
             "minimum": 1,
             "type": "integer"
           },
           "path": {
-            "description": "Repository-relative file or directory (an absolute path under the indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is under.",
+            "description": "Repository-relative file or directory (an absolute path under the indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each with every member listed. Same as a single entry of paths. Omit for the whole corpus. Refused, never answered empty: a path naming the whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is under.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          },
+          "paths": {
+            "description": "Restrict clone groups to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
           },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
@@ -841,6 +921,12 @@
           },
           "root": {
             "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "since": {
+            "description": "Base Git revision; scope to clone groups touching files changed between this revision and the indexed head, classifying each group as `new`, `expanded`, or `unchanged`.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
