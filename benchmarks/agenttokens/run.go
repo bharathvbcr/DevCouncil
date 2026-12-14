@@ -384,6 +384,9 @@ func (c *config) execTaskCmd(t Task, root string, argv []string) (bool, string) 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.testWall)
 	defer cancel()
+	// argv comes from the operator's tasks.json (TestCmd / RegressionCmd) and is
+	// executed directly without a shell inside the arm's isolated environment.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	// The test command resolves its tool from the arm's PATH, not the operator's.
 	if !filepath.IsAbs(argv[0]) {
@@ -492,8 +495,8 @@ func schedule(tasks []Task, reps int, arms string) []unit {
 }
 
 func cmdRun(c *config) error {
-	if c.tag == "" {
-		return errors.New("-tag is required")
+	if err := validateTag(c.tag); err != nil {
+		return err
 	}
 	tasks, err := c.loadTasks()
 	if err != nil {
@@ -618,15 +621,18 @@ func readRows(path string) ([]Row, error) {
 	var rows []Row
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	lineNum := 0
 	for sc.Scan() {
+		lineNum++
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
 		}
 		var r Row
-		if json.Unmarshal([]byte(line), &r) == nil {
-			rows = append(rows, r)
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			return nil, fmt.Errorf("%s:%d: malformed row: %w", path, lineNum, err)
 		}
+		rows = append(rows, r)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("runs.jsonl: read failed after %d rows: %w", len(rows), err)

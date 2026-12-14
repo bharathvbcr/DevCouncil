@@ -26,20 +26,21 @@ const primaryAlpha = 0.05 / 2
 
 // ArmStat is one arm's summary on one task.
 type ArmStat struct {
-	Runs            int        `json:"runs"`   // valid, uncensored: the token, cost and wall-time means
-	Graded          int        `json:"graded"` // valid, censored included: the pass rate
-	Pass            float64    `json:"pass_rate"`
-	RegressionFails int        `json:"regression_fails"`
-	RegressionRate  float64    `json:"regression_rate"`
-	Tokens          float64    `json:"mean_tokens"`
-	Uncached        float64    `json:"mean_uncached_tokens"`
-	Cost            float64    `json:"mean_cost_usd"`
-	WallS           float64    `json:"mean_wall_s"`
-	Class           [4]float64 `json:"mean_class"` // input, cache read, cache write, output
-	CV              float64    `json:"cv_tokens"`
-	Exercised       int        `json:"exercised"` // runs that called DevCouncil (treated arms)
-	Censored        int        `json:"censored"`
-	Invalid         int        `json:"invalid"`
+	Runs              int        `json:"runs"`   // valid, uncensored: the token, cost and wall-time means
+	Graded            int        `json:"graded"` // valid, censored included: the pass rate
+	Pass              float64    `json:"pass_rate"`
+	RegressionChecked int        `json:"regression_checked,omitempty"` // valid runs where regression_cmd ran
+	RegressionFails   int        `json:"regression_fails"`
+	RegressionRate    float64    `json:"regression_rate"`
+	Tokens            float64    `json:"mean_tokens"`
+	Uncached          float64    `json:"mean_uncached_tokens"`
+	Cost              float64    `json:"mean_cost_usd"`
+	WallS             float64    `json:"mean_wall_s"`
+	Class             [4]float64 `json:"mean_class"` // input, cache read, cache write, output
+	CV                float64    `json:"cv_tokens"`
+	Exercised         int        `json:"exercised"` // runs that called DevCouncil (treated arms)
+	Censored          int        `json:"censored"`
+	Invalid           int        `json:"invalid"`
 }
 
 type TaskStat struct {
@@ -90,6 +91,7 @@ type Summary struct {
 	LeaveOneRepoOut map[string]Estimate `json:"leave_one_repo_out"`
 	Verdicts        map[string]string   `json:"verdicts"`
 	SpentUSD        float64             `json:"spent_usd"`
+	SpentSource     string              `json:"spent_source,omitempty"`
 }
 
 func jsonIndent() json.Options {
@@ -97,8 +99,8 @@ func jsonIndent() json.Options {
 }
 
 func cmdAnalyze(c *config) error {
-	if c.tag == "" {
-		return fmt.Errorf("-tag is required")
+	if err := validateTag(c.tag); err != nil {
+		return err
 	}
 	resultsDir := c.results()
 	rows, err := readRows(filepath.Join(resultsDir, "runs.jsonl"))
@@ -132,16 +134,20 @@ func cmdAnalyze(c *config) error {
 	}
 	if s.SpentUSD == 0 {
 		s.SpentUSD = sumRowCost(rows)
+		s.SpentSource = "tag rows"
 	}
 	b, err := json.Marshal(s, jsonIndent())
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(resultsDir, "summary.json"), b, 0o644); err != nil {
+	if err := ensureSafeDir(resultsDir); err != nil {
+		return err
+	}
+	if err := writeFileNoFollowAtomic(resultsDir, "summary.json", b); err != nil {
 		return err
 	}
 	md := report(s)
-	if err := os.WriteFile(filepath.Join(resultsDir, "REPORT.md"), []byte(md), 0o644); err != nil {
+	if err := writeFileNoFollowAtomic(resultsDir, "REPORT.md", []byte(md)); err != nil {
 		return err
 	}
 	fmt.Print(md)
@@ -168,6 +174,10 @@ func sumRowCost(rows []Row) float64 {
 		total += r.Metrics.CostUSD
 	}
 	return total
+}
+
+func hasRegressionCheck(g Grade) bool {
+	return g.RegressionPass || g.RegressionDetail != ""
 }
 
 func isRegressionFail(g Grade) bool {
@@ -304,6 +314,9 @@ func taskStats(rows []Row) []TaskStat {
 			if r.Grade.Pass {
 				pass[r.Arm]++
 			}
+			if hasRegressionCheck(r.Grade) {
+				a.RegressionChecked++
+			}
 			if isRegressionFail(r.Grade) {
 				a.RegressionFails++
 			}
@@ -336,7 +349,9 @@ func taskStats(rows []Row) []TaskStat {
 			}
 			if a.Graded > 0 {
 				a.Pass = pass[arm] / float64(a.Graded)
-				a.RegressionRate = float64(a.RegressionFails) / float64(a.Graded)
+			}
+			if a.RegressionChecked > 0 {
+				a.RegressionRate = float64(a.RegressionFails) / float64(a.RegressionChecked)
 			}
 			ts.Arms[arm] = a
 		}
@@ -441,7 +456,7 @@ func passDelta(ts []TaskStat, x, y string) [5]float64 {
 func regressionDelta(ts []TaskStat, x, y string) [5]float64 {
 	var ds []float64
 	for _, t := range ts {
-		if t.Arms[x].Graded > 0 && t.Arms[y].Graded > 0 {
+		if t.Arms[x].RegressionChecked > 0 && t.Arms[y].RegressionChecked > 0 {
 			ds = append(ds, t.Arms[x].RegressionRate-t.Arms[y].RegressionRate)
 		}
 	}
@@ -515,7 +530,11 @@ func leaveOneRepoOut(stats []TaskStat, repoOf map[string]string) map[string]Esti
 
 func report(s Summary) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Agent token study: %s\n\nSpent (ledger, all tags): $%.2f\n\n## Verdicts (preregistered primaries)\n\n", s.Tag, s.SpentUSD)
+	spentLabel := s.SpentSource
+	if spentLabel == "" {
+		spentLabel = "ledger, all tags"
+	}
+	fmt.Fprintf(&b, "# Agent token study: %s\n\nSpent (%s): $%.2f\n\n## Verdicts (preregistered primaries)\n\n", s.Tag, spentLabel, s.SpentUSD)
 	for _, k := range sortedKeys(s.Verdicts) {
 		fmt.Fprintf(&b, "- **%s**: %s\n", k, s.Verdicts[k])
 	}

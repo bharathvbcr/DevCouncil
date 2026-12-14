@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +12,7 @@ import (
 )
 
 var (
-	foreignHomeRe = regexp.MustCompile(`(?:/Users|/home)/[A-Za-z0-9._-]+(?:/|["'\s,\])}]|$)`)
+	foreignHomeRe  = regexp.MustCompile(`(?:/Users|/home)/[A-Za-z0-9._-]+(?:/|["'\s,\])}]|$)`)
 	secretPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{10,}`),
 		regexp.MustCompile(`sk-proj-[A-Za-z0-9_-]{10,}`),
@@ -30,11 +29,8 @@ var (
 // stripping local home paths, rejecting rows with credentials or unstripped
 // operator home paths, and omitting raw/ transcripts.
 func cmdPublish(c *config) error {
-	if c.tag == "" {
-		return errors.New("-tag is required")
-	}
-	if strings.ContainsAny(c.tag, `/\`) || strings.Contains(c.tag, "..") {
-		return fmt.Errorf("invalid tag %q", c.tag)
+	if err := validateTag(c.tag); err != nil {
+		return err
 	}
 	src := filepath.Join(c.results(), "runs.jsonl")
 	rows, err := readRows(src)
@@ -62,25 +58,29 @@ func cmdPublish(c *config) error {
 // dst (omitting raw/ transcripts).
 func exportPublished(c *config, rows []Row, tasks []Task, home, dst string) error {
 	sanitized := make([]Row, len(rows))
-	var jsonl bytes.Buffer
 	for i, r := range rows {
-		sr := sanitizeRow(r, home, c.bench, c.devtools)
-		b, err := json.Marshal(sr)
-		if err != nil {
-			return fmt.Errorf("marshal row %s.%d.%s: %w", r.Task, r.Rep, r.Arm, err)
-		}
-		if reason := findSensitiveData(string(b), home); reason != "" {
-			return fmt.Errorf("row %s rep %d arm %s rejected: %s", r.Task, r.Rep, r.Arm, reason)
-		}
-		sanitized[i] = sr
-		jsonl.Write(b)
-		jsonl.WriteByte('\n')
+		sanitized[i] = sanitizeRow(r, home, c.bench, c.devtools)
 	}
 	if err := regradeAnswers(c, sanitized, tasks); err != nil {
 		return err
 	}
+	var jsonl bytes.Buffer
+	for i, sr := range sanitized {
+		sr = sanitizeRow(sr, home, c.bench, c.devtools)
+		sanitized[i] = sr
+		b, err := json.Marshal(sr)
+		if err != nil {
+			return fmt.Errorf("marshal row %s.%d.%s: %w", sr.Task, sr.Rep, sr.Arm, err)
+		}
+		if reason := findSensitiveData(string(b), home); reason != "" {
+			return fmt.Errorf("row %s rep %d arm %s rejected: %s", sr.Task, sr.Rep, sr.Arm, reason)
+		}
+		jsonl.Write(b)
+		jsonl.WriteByte('\n')
+	}
 	s := buildSummary(c.tag, sanitized, tasks)
 	s.SpentUSD = sumRowCost(sanitized)
+	s.SpentSource = "tag rows"
 	summaryJSON, err := json.Marshal(s, jsonIndent())
 	if err != nil {
 		return err
@@ -92,16 +92,85 @@ func exportPublished(c *config, rows []Row, tasks []Task, home, dst string) erro
 	if reason := findSensitiveData(md, home); reason != "" {
 		return fmt.Errorf("REPORT.md rejected: %s", reason)
 	}
-	if err := os.MkdirAll(dst, 0o755); err != nil {
+	if err := ensureSafeDir(dst); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dst, "runs.jsonl"), jsonl.Bytes(), 0o644); err != nil {
+	if err := writeFileNoFollowAtomic(dst, "runs.jsonl", jsonl.Bytes()); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dst, "summary.json"), summaryJSON, 0o644); err != nil {
+	if err := writeFileNoFollowAtomic(dst, "summary.json", summaryJSON); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dst, "REPORT.md"), []byte(md), 0o644)
+	return writeFileNoFollowAtomic(dst, "REPORT.md", []byte(md))
+}
+
+// ensureSafeDir creates dir if absent and rejects any symlink at dir or its
+// immediate parent so writes cannot be redirected outside the results tree.
+func ensureSafeDir(dir string) error {
+	for _, p := range []string{filepath.Dir(dir), dir} {
+		fi, err := os.Lstat(p)
+		if err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to write through symlink %s", p)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("%s is not a directory", p)
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write through symlink %s", dir)
+	}
+	return nil
+}
+
+// writeFileNoFollowAtomic writes data to dir/name via a temporary file and
+// rename, refusing symlinked directories or destination files.
+func writeFileNoFollowAtomic(dir, name string, data []byte) error {
+	target := filepath.Join(dir, name)
+	if fi, err := os.Lstat(target); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %s", target)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func sanitizeRow(r Row, home, bench, devtools string) Row {

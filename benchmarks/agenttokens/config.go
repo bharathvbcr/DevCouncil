@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -69,12 +70,12 @@ type config struct {
 	devtools   string // where the pinned source repositories live
 	tasksFile  string
 	publishDir string // destination directory for committed sanitized results
-	claudeBin string
-	baseBin   string // devmap built from the base commit, for arms D and P
-	baseSHA   string // its sha256; a run refuses any other
-	agentBin  string // devmap built from the base commit plus the agent-surface changes (E, F)
-	agentSHA  string
-	minFreeGB float64 // a run refuses to start below this much free disk
+	claudeBin  string
+	baseBin    string // devmap built from the base commit, for arms D and P
+	baseSHA    string // its sha256; a run refuses any other
+	agentBin   string // devmap built from the base commit plus the agent-surface changes (E, F)
+	agentSHA   string
+	minFreeGB  float64 // a run refuses to start below this much free disk
 	// promptSuffix, when set, is appended to every task prompt of the tag.
 	// It exists for labelled probes (a "directed" arm) and is recorded per
 	// row; the preregistered arms run with it empty.
@@ -110,7 +111,7 @@ func defaultConfig() *config {
 		devtools:   filepath.Join(home, "Code", "devtools"),
 		tasksFile:  filepath.Join(here, "tasks.json"),
 		publishDir: filepath.Join(here, "results"),
-		claudeBin: filepath.Join(home, ".local", "share", "claude", "versions", "2.1.332"),
+		claudeBin:  filepath.Join(home, ".local", "share", "claude", "versions", "2.1.332"),
 		// Both builds are commit c6cc7c78 (store schema 29), built the same way
 		// (release profile with lto=false, codegen-units=16, so each arm's
 		// binary differs only by the agent-surface changes). Built 2026-11-29
@@ -255,6 +256,18 @@ func (c *config) hidden(task string) string    { return filepath.Join(c.bench, "
 func (c *config) results() string              { return filepath.Join(c.bench, "results", c.tag) }
 func (c *config) publishedResults() string     { return filepath.Join(c.publishDir, c.tag) }
 func (c *config) ledger() string               { return filepath.Join(c.bench, "ledger.jsonl") }
+
+// validateTag ensures -tag is a single non-empty path segment so result reads
+// and writes cannot escape the bench or publish results directories.
+func validateTag(tag string) error {
+	if tag == "" {
+		return errors.New("-tag is required")
+	}
+	if tag == "." || tag == ".." || strings.ContainsAny(tag, `/\`) || strings.Contains(tag, "..") {
+		return fmt.Errorf("invalid tag %q", tag)
+	}
+	return nil
+}
 
 func run(dir string, env []string, name string, args ...string) error {
 	cmd := exec.Command(name, args...)

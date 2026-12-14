@@ -1174,3 +1174,17 @@ Go integrate tests do not exercise a withheld-skills install, so how the Go rece
 still unverified by a test. The new tests were not run against the pre-fix code; that they fail there is
 inferred from construction, and the P snapshot (10 skills, 41 tools) is the end-to-end evidence of
 the pre-fix behaviour.
+
+## Deviations
+
+- **2026-12-13 — Edit-task regression suites, wall-time CIs, and sanitized publish:**
+  Edit-task grading (`gradeEdit` and `validate`) now runs a package/module-wide `regression_cmd`
+  (configured per active edit task in `tasks.json`) after the targeted hidden-test `test_cmd`
+  passes; an edit run passes only when both exit 0, and `Grade` records `regression_pass` and
+  `regression_detail`. `analyze` now aggregates `Row.WallS` (geometric-mean `wall_s` and
+  `wall_s both-pass` ratios with 95% and Bonferroni task-bootstrap CIs) and regression failure
+  rates over regression-checked runs. `agenttokens publish -tag <tag>` exports sanitized
+  `runs.jsonl`, `summary.json`, and `REPORT.md` (omitting `raw/` transcripts and rejecting
+  credentials or unstripped home paths) to `benchmarks/agenttokens/results/<tag>/`, and
+  `agenttokens analyze -tag <tag>` can run offline against those committed results.
+

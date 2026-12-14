@@ -499,13 +499,13 @@ func TestSummarizeTunedAndReportIncludeWallTimeAndRegressionStats(t *testing.T) 
 			ex = ""
 		}
 		return Row{
-			Task:    task,
-			Stratum: "edit",
-			Arm:     arm,
-			Rep:     rep,
-			Valid:   true,
+			Task:     task,
+			Stratum:  "edit",
+			Arm:      arm,
+			Rep:      rep,
+			Valid:    true,
 			Exercise: ex,
-			WallS:   wallS,
+			WallS:    wallS,
 			Grade: Grade{
 				Pass:             pass,
 				RegressionPass:   pass,
@@ -533,11 +533,43 @@ func TestSummarizeTunedAndReportIncludeWallTimeAndRegressionStats(t *testing.T) 
 		)
 	}
 
+	// Add an untested non-edit task to verify tasks without regression checks do
+	// not dilute RegressionDelta.
+	rows = append(rows,
+		Row{
+			Task:    "nav-untested",
+			Stratum: "callers",
+			Arm:     ArmV,
+			Rep:     0,
+			Valid:   true,
+			WallS:   10,
+			Grade:   Grade{Pass: true},
+			Metrics: RunMetrics{TotalTokens: 100, CostUSD: 0.1},
+		},
+		Row{
+			Task:     "nav-untested",
+			Stratum:  "callers",
+			Arm:      ArmE,
+			Rep:      0,
+			Valid:    true,
+			Exercise: "exercised",
+			WallS:    10,
+			Grade:    Grade{Pass: true},
+			Metrics:  RunMetrics{TotalTokens: 100, CostUSD: 0.1},
+		},
+	)
+
 	s := summarizeTuned("wall-test", rows, map[string]bool{"t1": true})
-	if len(s.Tasks) != 4 {
-		t.Fatalf("want 4 tasks, got %d", len(s.Tasks))
+	if len(s.Tasks) != 5 {
+		t.Fatalf("want 5 tasks, got %d", len(s.Tasks))
 	}
-	t1 := s.Tasks[0]
+	var t1 TaskStat
+	for _, ts := range s.Tasks {
+		if ts.Task == "t1" {
+			t1 = ts
+			break
+		}
+	}
 	if math.Abs(t1.Arms[ArmV].WallS-40.0) > 1e-9 {
 		t.Fatalf("t1 ArmV WallS = %v, want 40.0", t1.Arms[ArmV].WallS)
 	}
@@ -545,34 +577,34 @@ func TestSummarizeTunedAndReportIncludeWallTimeAndRegressionStats(t *testing.T) 
 	if math.Abs(t1.Arms[ArmE].WallS-wantEWall) > 1e-9 {
 		t.Fatalf("t1 ArmE WallS = %v, want %v", t1.Arms[ArmE].WallS, wantEWall)
 	}
-	if t1.Arms[ArmE].RegressionFails != 1 || math.Abs(t1.Arms[ArmE].RegressionRate-1.0/3.0) > 1e-9 {
-		t.Fatalf("t1 ArmE regression stats = fails %d rate %v, want 1 and 1/3", t1.Arms[ArmE].RegressionFails, t1.Arms[ArmE].RegressionRate)
+	if t1.Arms[ArmE].RegressionChecked != 3 || t1.Arms[ArmE].RegressionFails != 1 || math.Abs(t1.Arms[ArmE].RegressionRate-1.0/3.0) > 1e-9 {
+		t.Fatalf("t1 ArmE regression stats = checked %d fails %d rate %v, want 3, 1, and 1/3", t1.Arms[ArmE].RegressionChecked, t1.Arms[ArmE].RegressionFails, t1.Arms[ArmE].RegressionRate)
 	}
-	if t1.Arms[ArmV].RegressionFails != 0 || t1.Arms[ArmV].RegressionRate != 0 {
-		t.Fatalf("t1 ArmV regression stats = fails %d rate %v, want 0", t1.Arms[ArmV].RegressionFails, t1.Arms[ArmV].RegressionRate)
+	if t1.Arms[ArmV].RegressionChecked != 3 || t1.Arms[ArmV].RegressionFails != 0 || t1.Arms[ArmV].RegressionRate != 0 {
+		t.Fatalf("t1 ArmV regression stats = checked %d fails %d rate %v, want 3, 0, and 0", t1.Arms[ArmV].RegressionChecked, t1.Arms[ArmV].RegressionFails, t1.Arms[ArmV].RegressionRate)
 	}
 	bp := t1.BothPass["E/V"]
 	if bp.Pairs != 2 || math.Abs(bp.MeanWallX-20.0) > 1e-9 || math.Abs(bp.MeanWallY-40.0) > 1e-9 {
 		t.Fatalf("t1 BothPass wall means: %+v", bp)
 	}
 
-	wallEst := s.Estimates["all E/V wall_s"]
+	wallEst := s.Estimates["edit E/V wall_s"]
 	if wallEst.Tasks != 4 || wallEst.Ratio <= 0 || wallEst.Ratio >= 1 {
-		t.Fatalf("all E/V wall_s estimate: %+v", wallEst)
+		t.Fatalf("edit E/V wall_s estimate: %+v", wallEst)
 	}
-	if wallEst.LoAdj > wallEst.Lo95 || wallEst.HiAdj < wallEst.Hi95 {
-		t.Fatalf("Bonferroni CI must contain 95%% CI: %+v", wallEst)
+	if wallEst.LoAdj <= 0 || wallEst.LoAdj > wallEst.Lo95 || wallEst.Lo95 > wallEst.Ratio || wallEst.Ratio > wallEst.Hi95 || wallEst.Hi95 > wallEst.HiAdj || wallEst.HiAdj >= 1 {
+		t.Fatalf("edit E/V wall_s CIs must be non-degenerate and bracket ratio: %+v", wallEst)
 	}
-	wallBP := s.Estimates["all E/V wall_s both-pass"]
+	wallBP := s.Estimates["edit E/V wall_s both-pass"]
 	if wallBP.Tasks != 4 || math.Abs(wallBP.Ratio-0.5) > 0.02 {
-		t.Fatalf("all E/V wall_s both-pass estimate: %+v", wallBP)
+		t.Fatalf("edit E/V wall_s both-pass estimate: %+v", wallBP)
 	}
-	if wallBP.LoAdj > wallBP.Lo95 || wallBP.HiAdj < wallBP.Hi95 {
-		t.Fatalf("both-pass Bonferroni CI must contain 95%% CI: %+v", wallBP)
+	if wallBP.LoAdj <= 0 || wallBP.LoAdj > wallBP.Lo95 || wallBP.Lo95 > wallBP.Ratio || wallBP.Ratio > wallBP.Hi95 || wallBP.Hi95 > wallBP.HiAdj || wallBP.HiAdj >= 1 {
+		t.Fatalf("both-pass wall_s CIs must be non-degenerate and bracket ratio: %+v", wallBP)
 	}
 	regDelta := s.RegressionDelta["all E/V"]
 	if math.Abs(regDelta[0]-1.0/3.0) > 1e-9 {
-		t.Fatalf("all E/V regression delta = %v, want +1/3", regDelta)
+		t.Fatalf("all E/V regression delta = %v, want +1/3 (untested nav task must not dilute)", regDelta)
 	}
 
 	md := report(s)
@@ -610,15 +642,15 @@ func TestPublishSanitizesRejectsSensitiveAndAnalyzesOffline(t *testing.T) {
 
 	rows := []Row{
 		{
-			Tag:      tag,
-			Task:     "dc-lappi-hunk-bound",
-			Stratum:  "edit",
-			Rep:      0,
-			Arm:      ArmV,
-			Valid:    true,
-			WallS:    45.2,
-			Grade:    Grade{Pass: true, Score: 1, Detail: "ok in " + home + "/work", RegressionPass: true, RegressionDetail: "ok in " + devtools + "/DevCouncil"},
-			Metrics:  RunMetrics{TotalTokens: 1000, CostUSD: 0.25, FinalText: "edited " + bench + "-work/V/dc-lappi-hunk-bound/file.go"},
+			Tag:     tag,
+			Task:    "dc-lappi-hunk-bound",
+			Stratum: "edit",
+			Rep:     0,
+			Arm:     ArmV,
+			Valid:   true,
+			WallS:   45.2,
+			Grade:   Grade{Pass: true, Score: 1, Detail: "ok in " + home + "/work", RegressionPass: true, RegressionDetail: "ok in " + devtools + "/DevCouncil"},
+			Metrics: RunMetrics{TotalTokens: 1000, CostUSD: 0.25, FinalText: "edited " + bench + "-work/V/dc-lappi-hunk-bound/file.go"},
 		},
 		{
 			Tag:      tag,
@@ -653,18 +685,30 @@ func TestPublishSanitizesRejectsSensitiveAndAnalyzesOffline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("missing published %s: %v", name, err)
 		}
-		if strings.Contains(string(b), home) {
-			t.Fatalf("published %s still contains operator home path %q", name, home)
+		for _, forbidden := range []string{home, bench, devtools} {
+			if strings.Contains(string(b), forbidden) {
+				t.Fatalf("published %s still contains local path %q", name, forbidden)
+			}
 		}
 	}
 
-	// Re-running cmdAnalyze against committed results must work without bench or pristine clones.
+	// Re-running cmdAnalyze against committed results must regenerate artifacts
+	// without bench or pristine clones.
 	origSummary, err := os.ReadFile(filepath.Join(dst, "summary.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	origReport, err := os.ReadFile(filepath.Join(dst, "REPORT.md"))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(origReport), "Spent (tag rows): $0.45") {
+		t.Fatalf("expected published REPORT.md to label spend as tag rows, got:\n%s", origReport)
+	}
+	if err := os.Remove(filepath.Join(dst, "summary.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dst, "REPORT.md")); err != nil {
 		t.Fatal(err)
 	}
 	offline := &config{
@@ -677,13 +721,79 @@ func TestPublishSanitizesRejectsSensitiveAndAnalyzesOffline(t *testing.T) {
 	if err := cmdAnalyze(offline); err != nil {
 		t.Fatalf("offline cmdAnalyze failed: %v", err)
 	}
-	gotSummary, _ := os.ReadFile(filepath.Join(dst, "summary.json"))
-	gotReport, _ := os.ReadFile(filepath.Join(dst, "REPORT.md"))
+	gotSummary, err := os.ReadFile(filepath.Join(dst, "summary.json"))
+	if err != nil {
+		t.Fatalf("offline cmdAnalyze did not regenerate summary.json: %v", err)
+	}
+	gotReport, err := os.ReadFile(filepath.Join(dst, "REPORT.md"))
+	if err != nil {
+		t.Fatalf("offline cmdAnalyze did not regenerate REPORT.md: %v", err)
+	}
 	if string(gotSummary) != string(origSummary) {
 		t.Fatalf("offline analyze summary.json differed from published summary.json")
 	}
 	if string(gotReport) != string(origReport) {
 		t.Fatalf("offline analyze REPORT.md differed from published REPORT.md")
+	}
+
+	// Path traversal tag must be rejected by cmdAnalyze.
+	badTagCfg := *offline
+	badTagCfg.tag = "../escape"
+	if err := cmdAnalyze(&badTagCfg); err == nil {
+		t.Fatalf("expected cmdAnalyze to reject path-traversal tag")
+	}
+
+	// Symlinked destination directory and output files must be rejected.
+	outside := t.TempDir()
+	symDir := filepath.Join(t.TempDir(), "sym-dst")
+	if err := os.Symlink(outside, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := exportPublished(c, rows, tasks, home, symDir); err == nil {
+		t.Fatalf("expected exportPublished to reject symlinked destination directory")
+	}
+	fileSymDir := filepath.Join(t.TempDir(), "file-sym-dst")
+	if err := os.MkdirAll(fileSymDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "victim.md"), filepath.Join(fileSymDir, "REPORT.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := exportPublished(c, rows, tasks, home, fileSymDir); err == nil {
+		t.Fatalf("expected exportPublished to reject symlinked REPORT.md")
+	}
+
+	// Malformed JSONL lines must error instead of being silently dropped.
+	badJSONL := filepath.Join(t.TempDir(), "truncated.jsonl")
+	if err := os.WriteFile(badJSONL, []byte("{\"task\":\"ok\"}\n{\"task\":\"truncated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRows(badJSONL); err == nil {
+		t.Fatalf("expected readRows to fail on malformed/truncated JSONL row")
+	}
+
+	// Non-edit regrading must happen before runs.jsonl is serialized.
+	navTasks := []Task{{ID: "nav-regrade", Repo: "DevCouncil", Kind: "nav", Stratum: "neutral", Facts: []Fact{{All: []string{"42"}}}}}
+	navRow := Row{
+		Tag:     tag,
+		Task:    "nav-regrade",
+		Stratum: "neutral",
+		Rep:     0,
+		Arm:     ArmV,
+		Valid:   true,
+		Grade:   Grade{Pass: false, Score: 0, Detail: "stale"},
+		Metrics: RunMetrics{FinalText: "the answer is 42"},
+	}
+	regradeDst := filepath.Join(t.TempDir(), "regraded")
+	if err := exportPublished(c, []Row{navRow}, navTasks, home, regradeDst); err != nil {
+		t.Fatalf("exportPublished(navRow) failed: %v", err)
+	}
+	pubRows, err := readRows(filepath.Join(regradeDst, "runs.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pubRows) != 1 || !pubRows[0].Grade.Pass {
+		t.Fatalf("expected published runs.jsonl to reflect regraded pass=true, got %+v", pubRows)
 	}
 
 	// Credentials must be rejected.
@@ -760,4 +870,3 @@ func TestTasksJSONActiveEditTasksHaveRegressionCmd(t *testing.T) {
 		t.Fatalf("expected round-tripped Grade to be recognized as regression fail: %+v", g)
 	}
 }
-
