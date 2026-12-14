@@ -69,6 +69,9 @@ pub use architecture::{
 pub use artifacts::{
     should_regenerate, write_atomic, write_atomic_streaming, writer_identity, ArtifactCurrency,
     ArtifactFingerprint, ArtifactRecord, ArtifactStamp,
+    artifact_stamp_path, write_consumer_artifacts,
+    write_consumer_artifacts_default, ArtifactHooks, ArtifactWriteCancelled, ConsumerArtifactOutcome,
+    ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
 };
 pub use ask::*;
 pub use bounded::{

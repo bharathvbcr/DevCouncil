@@ -805,8 +805,7 @@ pub(crate) fn store_status_fields_with_summary(
         // so a consumer reading the files directly needs this to tell an older
         // artifact from a current one. Read from the sidecar, never the files.
         "artifacts": devmap_query::ArtifactCurrency::of(
-            devmap_query::ArtifactStamp::read(&crate::commands::manifest::artifact_stamp_path(db))
-                .as_ref(),
+            devmap_query::ArtifactStamp::read(&devmap_query::artifact_stamp_path(db)).as_ref(),
             status.latest_generation,
         ),
     }) else {
@@ -858,7 +857,7 @@ fn run_auto_rebuild(cli: &Cli) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--db").arg(cli.db());
-    cmd.arg("build").arg(cli.root_hint());
+    cmd.arg("build").arg("--repo-map").arg(cli.root_hint());
     cmd.stdout(std::process::Stdio::null());
     let output = cmd.output().map_err(|e| e.to_string())?;
     if output.status.success() {

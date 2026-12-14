@@ -2710,6 +2710,11 @@ fn describe_output(cmd: &str) -> Value {
                     "description": "The same per-language attribution rate `devmap build` \
             prints, persisted on the generation. Includes `by_language`. Null when no generation \
             exists or the summary predates the field — unexplained is not zero."},
+                "artifacts": {"type": "object",
+                    "description": "Currency of on-disk architectural artifacts (`repo_map.json`, \
+            `code_graph.json`) relative to `generation_id`, read from `<db>.artifacts.json`. Includes \
+            `current`, `written_from_generation`, `store_generation`, `lag_generations`, `reason`, \
+            `outputs`, and `output_generations`."},
                 "candidate_roots": {"type": "array",
                     "description": "MCP roots that currently hold a DevMap store. Present so a \
             shared process can name every repository it could have answered from."},
