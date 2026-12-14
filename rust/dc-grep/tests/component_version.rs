@@ -17,8 +17,9 @@ use std::process::Command;
 #[test]
 fn version_flag_reports_this_build() {
     let want = format!(
-        "{{\"ok\":true,\"id\":\"dcgrep\",\"component\":\"dc-grep\",\"version\":\"{}\",\"schema_version\":{},\"cache_schema\":{}}}",
+        "{{\"ok\":true,\"id\":\"dcgrep\",\"component\":\"dc-grep\",\"version\":\"{}\",\"build_id\":\"{}\",\"schema_version\":{},\"cache_schema\":{}}}",
         env!("CARGO_PKG_VERSION"),
+        dc_proc::cli::BUILD_ID,
         dc_grep::SCHEMA_VERSION,
         dc_grep::CACHE_SCHEMA
     );

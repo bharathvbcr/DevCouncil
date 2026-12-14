@@ -17,8 +17,9 @@ use std::process::Command;
 #[test]
 fn version_flag_reports_this_build() {
     let want = format!(
-        "{{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"{}\",\"schema_version\":{}}}",
+        "{{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"{}\",\"build_id\":\"{}\",\"schema_version\":{}}}",
         env!("CARGO_PKG_VERSION"),
+        dc_proc::cli::BUILD_ID,
         dc_verify::SCHEMA_VERSION
     );
     for flag in ["--version", "-V", "-v", "version"] {
@@ -106,8 +107,9 @@ fn health_reports_version_and_id() {
 #[test]
 fn dcjsoncheck_version_flag_reports_this_build_without_reading_stdin() {
     let want = format!(
-        "{{\"ok\":true,\"id\":\"dcjsoncheck\",\"component\":\"dc-verify\",\"version\":\"{}\"}}",
-        env!("CARGO_PKG_VERSION")
+        "{{\"ok\":true,\"id\":\"dcjsoncheck\",\"component\":\"dc-verify\",\"version\":\"{}\",\"build_id\":\"{}\"}}",
+        env!("CARGO_PKG_VERSION"),
+        dc_proc::cli::BUILD_ID
     );
     for flag in ["--version", "-V", "-v", "version"] {
         let output = Command::new(env!("CARGO_BIN_EXE_dcjsoncheck"))
