@@ -114,6 +114,41 @@ func TestQualifyBlastContractTable(t *testing.T) {
 	if q := QualifyBlast(bTraversal, nil, testHead); !q.Error || q.ErrorCode != BlastErrInvalidPath {
 		t.Fatalf("traversal path: %+v", q)
 	}
+
+	// 5. Pure rename and deleted file -> Degraded; binary no_post_image_lines -> Notice only.
+	bRenamed := cleanBlast()
+	bRenamed.Complete = false
+	bRenamed.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
+	bRenamed.Unattributed = []devmap.BlastUnattributed{{Path: "pkg/new.go", Reason: "file_renamed", From: "pkg/old.go"}}
+	qRenamed := QualifyBlast(bRenamed, nil, testHead)
+	if qRenamed.Error || len(qRenamed.Degraded) != 1 || qRenamed.Degraded[0].Code != BlastDegFileRenamed || len(qRenamed.Notices) != 0 {
+		t.Fatalf("file_renamed: err=%t degraded=%+v notices=%+v", qRenamed.Error, qRenamed.Degraded, qRenamed.Notices)
+	}
+
+	bDeleted := cleanBlast()
+	bDeleted.Complete = false
+	bDeleted.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
+	bDeleted.Unattributed = []devmap.BlastUnattributed{{Path: "pkg/gone.go", Reason: "no_post_image_lines", Status: "deleted"}}
+	qDeleted := QualifyBlast(bDeleted, nil, testHead)
+	if qDeleted.Error || len(qDeleted.Degraded) != 1 || qDeleted.Degraded[0].Code != BlastDegFileDeleted || len(qDeleted.Notices) != 0 {
+		t.Fatalf("deleted no_post_image_lines: err=%t degraded=%+v notices=%+v", qDeleted.Error, qDeleted.Degraded, qDeleted.Notices)
+	}
+
+	bBinary := cleanBlast()
+	bBinary.Complete = false
+	bBinary.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
+	bBinary.Unattributed = []devmap.BlastUnattributed{{Path: "assets/logo.png", Reason: "no_post_image_lines", Status: "binary"}}
+	qBinary := QualifyBlast(bBinary, nil, testHead)
+	if qBinary.Error || len(qBinary.Degraded) != 0 || len(qBinary.Notices) != 1 || qBinary.Notices[0].Code != BlastNoticeNoPostImageLines {
+		t.Fatalf("binary no_post_image_lines: err=%t degraded=%+v notices=%+v", qBinary.Error, qBinary.Degraded, qBinary.Notices)
+	}
+
+	bBadFrom := cleanBlast()
+	bBadFrom.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
+	bBadFrom.Unattributed = []devmap.BlastUnattributed{{Path: "pkg/new.go", Reason: "file_renamed", From: "../old.go"}}
+	if q := QualifyBlast(bBadFrom, nil, testHead); !q.Error || q.ErrorCode != BlastErrInvalidPath {
+		t.Fatalf("invalid from path: %+v", q)
+	}
 }
 
 func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {

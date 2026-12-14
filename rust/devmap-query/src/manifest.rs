@@ -1814,6 +1814,16 @@ fn area_adjacency<'edges>(
         {
             member_file
                 .entry(edge.target_file.as_str())
+                .and_modify(|existing| {
+                    // Prefer a production member over a test member when a
+                    // package contains both, so production imports of the
+                    // package are neither dropped nor attributed to a test file.
+                    if devmap_extract::languages::is_test_path(existing)
+                        && !devmap_extract::languages::is_test_path(edge.source_file.as_str())
+                    {
+                        *existing = edge.source_file.as_str();
+                    }
+                })
                 .or_insert(edge.source_file.as_str());
         }
     }
@@ -1837,6 +1847,15 @@ fn area_adjacency<'edges>(
             continue;
         }
         if edge.source_file == edge.target_file {
+            continue;
+        }
+        let source_file = endpoint_file(&edge.source_file, file_paths, &member_file);
+        let target_file = endpoint_file(&edge.target_file, file_paths, &member_file);
+        if source_file.is_some_and(devmap_extract::languages::is_test_path)
+            || target_file.is_some_and(devmap_extract::languages::is_test_path)
+            || devmap_extract::languages::is_test_path(&edge.source_file)
+            || devmap_extract::languages::is_test_path(&edge.target_file)
+        {
             continue;
         }
         let (Some(from), Some(to)) = (
@@ -1870,10 +1889,7 @@ fn area_adjacency<'edges>(
         // same reason it is replaced in the neighbour list: `package:<dir>/<pkg>`
         // is a vocabulary no consumer can match, and both Python readers of
         // this field assert that each half is an indexed path.
-        if let (Some(source), Some(target)) = (
-            endpoint_file(&edge.source_file, file_paths, &member_file),
-            endpoint_file(&edge.target_file, file_paths, &member_file),
-        ) {
+        if let (Some(source), Some(target)) = (source_file, target_file) {
             *handoffs
                 .entry(from.clone())
                 .or_default()
@@ -2502,6 +2518,88 @@ mod tests {
         for path in [ours, theirs, unmarked, broken] {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn area_adjacency_excludes_test_endpoints_and_test_only_packages() {
+        let lookup_areas = vec![
+            "pkg/alpha".to_string(),
+            "pkg/beta".to_string(),
+            "pkg/gamma".to_string(),
+        ];
+        let file_paths: BTreeSet<&str> = [
+            "pkg/alpha/a.go",
+            "pkg/alpha/a_test.go",
+            "pkg/beta/a_test.go",
+            "pkg/beta/z.go",
+            "pkg/gamma/g_tests.rs",
+            "tests/e2e.go",
+        ]
+        .into_iter()
+        .collect();
+        let make_edge = |src: &str, tgt: &str, kind: EdgeKind| ResolvedEdge {
+            source_file: src.to_string(),
+            target_file: tgt.to_string(),
+            source_symbol: src.to_string(),
+            target_symbol: tgt.to_string(),
+            edge_kind: kind,
+            confidence: devmap_extract::model::Confidence::DETERMINISTIC,
+            resolution: None,
+            details: None,
+            evidence: None,
+        };
+        let edges = vec![
+            // Mixed Go package where the test file appears before the production file.
+            make_edge(
+                "pkg/beta/a_test.go",
+                "package:pkg/beta/beta",
+                EdgeKind::MemberOf,
+            ),
+            make_edge("pkg/beta/z.go", "package:pkg/beta/beta", EdgeKind::MemberOf),
+            // Test-only package.
+            make_edge(
+                "pkg/gamma/g_tests.rs",
+                "package:pkg/gamma/gamma_test",
+                EdgeKind::MemberOf,
+            ),
+            // Production-to-production via synthetic package: must be kept with production member.
+            make_edge("pkg/alpha/a.go", "package:pkg/beta/beta", EdgeKind::Imports),
+            // Production-to-test-only package: must be dropped.
+            make_edge(
+                "pkg/alpha/a.go",
+                "package:pkg/gamma/gamma_test",
+                EdgeKind::Imports,
+            ),
+            // Test-to-production edges: must be dropped.
+            make_edge(
+                "pkg/alpha/a_test.go",
+                "pkg/gamma/g_tests.rs",
+                EdgeKind::Calls,
+            ),
+            make_edge("tests/e2e.go", "pkg/alpha/a.go", EdgeKind::Calls),
+        ];
+
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges);
+        assert_eq!(coupling.unresolved_endpoints, 0);
+        assert_eq!(
+            coupling
+                .adjacency
+                .get("pkg/alpha")
+                .map(|m| m.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["pkg/beta".to_string()])
+        );
+        assert!(
+            !coupling.adjacency.contains_key("pkg/gamma"),
+            "test-only area must not appear in adjacency: {:?}",
+            coupling.adjacency
+        );
+        assert_eq!(
+            coupling
+                .handoffs
+                .get("pkg/alpha")
+                .map(|m| m.keys().copied().collect::<Vec<_>>()),
+            Some(vec![("pkg/alpha/a.go", "pkg/beta/z.go")])
+        );
     }
 
     fn community(id: u32, members: &[&str]) -> CommunityReport {
