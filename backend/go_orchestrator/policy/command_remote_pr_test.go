@@ -44,6 +44,8 @@ func TestCommandGateDeniesRemotePrMutationsHard(t *testing.T) {
 		"gh pr merge 42 --squash --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		"gh pr close 42 --delete-branch",
 		"gh pr reopen 42",
+		"gh pr -R acme/app close 42",
+		"gh pr --repo acme/app merge 42 --squash",
 		"/usr/local/bin/gh pr merge 7",
 		"env -i gh pr close 99",
 		"sh -c 'gh pr merge 12'",
@@ -108,18 +110,18 @@ func TestApprovalTicketVerifyConsumeReplayAndTamper(t *testing.T) {
 
 	// Altered head_oid in command -> hard denial, nonce NOT consumed.
 	mergeWrongOID := "gh pr merge 42 --squash --delete-branch --match-head-commit " + otherOID
-	if err := verifier.VerifyAndConsumeForCommand(ticket, mergeWrongOID, ""); err == nil || !strings.Contains(err.Error(), "head_oid mismatch") {
+	if err := verifier.VerifyAndConsumeForCommand(ticket, mergeWrongOID, "", "acme/waylode"); err == nil || !strings.Contains(err.Error(), "head_oid mismatch") {
 		t.Fatalf("expected head_oid mismatch error, got: %v", err)
 	}
 
 	// Missing --match-head-commit on merge -> hard denial.
-	if err := verifier.VerifyAndConsumeForCommand(ticket, "gh pr merge 42 --squash", ""); err == nil {
+	if err := verifier.VerifyAndConsumeForCommand(ticket, "gh pr merge 42 --squash", "", "acme/waylode"); err == nil {
 		t.Fatalf("expected error when --match-head-commit is omitted on merge")
 	}
 
 	// Valid command succeeds and consumes nonce.
 	mergeCmd := "gh pr merge 42 --squash --delete-branch --match-head-commit " + oid
-	if err := verifier.VerifyAndConsumeForCommand(ticket, mergeCmd, ""); err != nil {
+	if err := verifier.VerifyAndConsumeForCommand(ticket, mergeCmd, "", "acme/waylode"); err != nil {
 		t.Fatalf("expected valid ticket to succeed, got: %v", err)
 	}
 
@@ -129,7 +131,7 @@ func TestApprovalTicketVerifyConsumeReplayAndTamper(t *testing.T) {
 		t.Fatalf("reload NonceLedger: %v", err)
 	}
 	reloadedVerifier := NewTicketVerifier([]ed25519.PublicKey{pub}, reloadedLedger).WithClock(func() time.Time { return now.Add(2 * time.Minute) })
-	if err := reloadedVerifier.VerifyAndConsumeForCommand(ticket, mergeCmd, ""); err == nil || !strings.Contains(err.Error(), "replay") {
+	if err := reloadedVerifier.VerifyAndConsumeForCommand(ticket, mergeCmd, "", "acme/waylode"); err == nil || !strings.Contains(err.Error(), "replay") {
 		t.Fatalf("expected replay rejection, got: %v", err)
 	}
 
@@ -261,7 +263,7 @@ func TestApprovalTicketRejectsUnclassifiedRestMutation(t *testing.T) {
 		"gh api -X PATCH repos/acme/waylode/pulls/43 -f base=evil",
 	}
 	for _, cmd := range rejected {
-		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, ""); err == nil {
+		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, "", "acme/waylode"); err == nil {
 			t.Fatalf("VerifyAndConsumeForCommand(%q) authorized an unclassified REST mutation", cmd)
 		}
 	}
@@ -269,7 +271,7 @@ func TestApprovalTicketRejectsUnclassifiedRestMutation(t *testing.T) {
 	// The nonce was not consumed by any rejected command: the exact signed
 	// close still verifies.
 	closeCmd := "gh api -X PATCH repos/acme/waylode/pulls/43 -f state=closed"
-	if err := verifier.VerifyAndConsumeForCommand(ticket, closeCmd, closeOID); err != nil {
+	if err := verifier.VerifyAndConsumeForCommand(ticket, closeCmd, closeOID, "acme/waylode"); err != nil {
 		t.Fatalf("VerifyAndConsumeForCommand(%q) = %v, want success", closeCmd, err)
 	}
 }
@@ -308,7 +310,7 @@ func TestApprovalTicketBindsMergeMethodAndDeleteBranch(t *testing.T) {
 	}
 	ticket, verifier := newTestTicketVerifier(t, "acme/waylode", items)
 	for _, cmd := range rejected {
-		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, closeOID); err == nil {
+		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, closeOID, "acme/waylode"); err == nil {
 			t.Fatalf("VerifyAndConsumeForCommand(%q) authorized options the signed plan does not pin", cmd)
 		}
 	}
@@ -324,8 +326,74 @@ func TestApprovalTicketBindsMergeMethodAndDeleteBranch(t *testing.T) {
 	}
 	for _, cmd := range accepted {
 		ticket, verifier := newTestTicketVerifier(t, "acme/waylode", items)
-		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, closeOID); err != nil {
+		if err := verifier.VerifyAndConsumeForCommand(ticket, cmd, closeOID, "acme/waylode"); err != nil {
 			t.Errorf("VerifyAndConsumeForCommand(%q) = %v, want success", cmd, err)
+		}
+	}
+}
+
+func TestApprovalTicketBindsRepository(t *testing.T) {
+	oid := "0123456789abcdef0123456789abcdef01234567"
+	items := []BulkPlanItem{
+		{Number: 42, Action: "close", HeadOID: oid},
+		{Number: 44, Action: "merge", HeadOID: oid, Method: "squash"},
+	}
+	merge := "gh pr merge 44 --squash --match-head-commit " + oid
+
+	rejected := []struct {
+		cmd, checkout string
+	}{
+		{"gh pr close 42 -R other/repo", "acme/waylode"},
+		{"gh pr close 42 --repo other/repo", "acme/waylode"},
+		{"gh pr close 42 --repo=other/repo", "acme/waylode"},
+		{"gh pr close 42 -Rother/repo", "acme/waylode"},
+		{"gh pr close -R other/repo 42", "acme/waylode"},
+		{"gh pr -R other/repo close 42", "acme/waylode"},
+		{"gh pr close 42 -R ghe.example.com/acme/waylode", "acme/waylode"},
+		{"gh pr close https://github.com/other/repo/pull/42", "acme/waylode"},
+		{"gh pr close https://ghe.example.com/acme/waylode/pull/42", "acme/waylode"},
+		// -R and the URL disagree: ambiguous.
+		{"gh pr close https://github.com/acme/waylode/pull/42 -R other/repo", "acme/waylode"},
+		{"gh pr close 42 -R $REPO", "acme/waylode"},
+		{"GH_REPO=other/repo gh pr close 42", "acme/waylode"},
+		{"env GH_HOST=ghe.example.com gh pr close 42", "acme/waylode"},
+		{"gh api -X PATCH repos/other/repo/pulls/42 -f state=closed", "acme/waylode"},
+		{"gh api -X PATCH --hostname ghe.example.com repos/acme/waylode/pulls/42 -f state=closed", "acme/waylode"},
+		{"gh api -X PUT repos/other/repo/pulls/44/merge -f sha=" + oid + " -f merge_method=squash", "acme/waylode"},
+		// The checkout itself belongs to another repository.
+		{"gh pr close 42", "other/repo"},
+		{merge, "other/repo"},
+		{"gh api -X PATCH repos/{owner}/{repo}/pulls/42 -f state=closed", "other/repo"},
+		// No repository can be resolved at all.
+		{"gh pr close 42", ""},
+		{"gh api -X PATCH repos/{owner}/{repo}/pulls/42 -f state=closed", ""},
+	}
+	ticket, verifier := newTestTicketVerifier(t, "acme/waylode", items)
+	for _, tc := range rejected {
+		if err := verifier.VerifyAndConsumeForCommand(ticket, tc.cmd, oid, tc.checkout); err == nil {
+			t.Fatalf("VerifyAndConsumeForCommand(%q, checkout %q) authorized a ticket for acme/waylode", tc.cmd, tc.checkout)
+		}
+	}
+
+	accepted := []struct {
+		cmd, checkout string
+	}{
+		{"gh pr close 42", "acme/waylode"},
+		{"gh pr close 42", "github.com/Acme/Waylode"},
+		{"gh pr close 42 -R acme/waylode", "other/repo"},
+		{"gh pr close 42 -R ACME/Waylode", ""},
+		{"gh pr close 42 -R github.com/acme/waylode", ""},
+		{"gh pr -R acme/waylode close 42", ""},
+		{"gh pr close https://github.com/acme/waylode/pull/42", ""},
+		{"gh api -X PATCH repos/acme/waylode/pulls/42 -f state=closed", ""},
+		{"gh api -X PATCH repos/{owner}/{repo}/pulls/42 -f state=closed", "acme/waylode"},
+		{merge, "acme/waylode"},
+		{"gh api -X PUT repos/acme/waylode/pulls/44/merge -f sha=" + oid + " -f merge_method=squash", "other/repo"},
+	}
+	for _, tc := range accepted {
+		ticket, verifier := newTestTicketVerifier(t, "acme/waylode", items)
+		if err := verifier.VerifyAndConsumeForCommand(ticket, tc.cmd, oid, tc.checkout); err != nil {
+			t.Errorf("VerifyAndConsumeForCommand(%q, checkout %q) = %v, want success", tc.cmd, tc.checkout, err)
 		}
 	}
 }

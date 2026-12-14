@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -12,6 +13,10 @@ type RemotePrMutation struct {
 	Action string
 	// Number is the pull request number when statically parseable (0 if unknown).
 	Number uint64
+	// Repo is the repository the command itself names, normalised by
+	// normalizeRepoRef (-R/--repo, a PR URL, or a gh api repos/{o}/{r}
+	// path), or "" when it names none and gh uses the checkout's.
+	Repo string
 	// HeadOID is the commit SHA pinned via --match-head-commit (or sha field), if present.
 	HeadOID string
 	// Method is the merge method the command selects ("merge", "squash" or
@@ -145,6 +150,11 @@ func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
 	}
 	idx := 0
 	for idx < len(args) && strings.HasPrefix(args[idx].text, "-") {
+		// -R/--repo is a persistent flag of `gh pr` and may precede the
+		// verb; its value is not the verb.
+		if tok := args[idx].text; tok == "-R" || tok == "--repo" {
+			idx++
+		}
 		idx++
 	}
 	if idx >= len(args) {
@@ -153,7 +163,8 @@ func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
 	verb := strings.ToLower(args[idx].text)
 	switch verb {
 	case "merge", "close", "reopen":
-		m := extractGhPrArgs(args[idx+1:])
+		flags := append(append([]shellWord(nil), args[:idx]...), args[idx+1:]...)
+		m := extractGhPrArgs(flags)
 		m.Action = verb
 		m.Reason = "Remote pull-request mutation (`gh pr " + verb + "`) requires a valid, single-use signed approval ticket."
 		return m, true
@@ -170,7 +181,6 @@ var ghPrBoolShort = map[byte]string{'m': "merge", 's': "squash", 'r': "rebase", 
 
 func extractGhPrArgs(args []shellWord) RemotePrMutation {
 	valuedFlags := map[string]bool{
-		"--repo":              true,
 		"--body":              true,
 		"--body-file":         true,
 		"--subject":           true,
@@ -180,6 +190,17 @@ func extractGhPrArgs(args []shellWord) RemotePrMutation {
 	}
 	var m RemotePrMutation
 	methods := map[string]bool{}
+	setRepo := func(raw string) {
+		repo, ok := normalizeRepoRef(raw)
+		switch {
+		case !ok:
+			m.unresolved = "unparseable repository " + raw
+		case m.Repo != "" && m.Repo != repo:
+			m.unresolved = "conflicting repositories " + m.Repo + " and " + repo
+		default:
+			m.Repo = repo
+		}
+	}
 	setBool := func(name, raw string, explicit bool) {
 		on := true
 		if explicit {
@@ -219,6 +240,15 @@ func extractGhPrArgs(args []shellWord) RemotePrMutation {
 			switch name {
 			case "merge", "squash", "rebase", "delete-branch":
 				setBool(name, value, explicit)
+			case "repo":
+				if !explicit {
+					if i+1 >= len(args) {
+						continue
+					}
+					i++
+					value = args[i].text
+				}
+				setRepo(value)
 			default:
 				if !explicit && valuedFlags[tok] && i+1 < len(args) {
 					i++
@@ -237,8 +267,13 @@ func extractGhPrArgs(args []shellWord) RemotePrMutation {
 					continue
 				}
 				if ghPrValuedShort[c] {
+					value := strings.TrimPrefix(tok[j+1:], "=")
 					if j+1 == len(tok) && i+1 < len(args) {
 						i++
+						value = args[i].text
+					}
+					if c == 'R' {
+						setRepo(value)
 					}
 					break
 				}
@@ -249,6 +284,15 @@ func extractGhPrArgs(args []shellWord) RemotePrMutation {
 		}
 		if m.Number == 0 {
 			m.Number = parsePrNumberToken(tok)
+			if strings.Contains(tok, "/pull/") {
+				// gh takes the repository from a PR URL.
+				repo, ok := prURLRepo(tok)
+				if !ok {
+					m.unresolved = "unparseable pull request URL " + tok
+				} else {
+					setRepo(repo)
+				}
+			}
 		}
 	}
 	for _, name := range []string{"merge", "squash", "rebase"} {
@@ -262,6 +306,54 @@ func extractGhPrArgs(args []shellWord) RemotePrMutation {
 		m.Method = name
 	}
 	return m
+}
+
+// normalizeRepoRef normalises a gh repository reference — OWNER/REPO,
+// HOST/OWNER/REPO, or an http(s) repository URL — to lower-case
+// OWNER/REPO for github.com and HOST/OWNER/REPO for any other host.
+func normalizeRepoRef(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	host := ""
+	rest := raw
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return "", false
+		}
+		host = u.Host
+		rest = strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
+	}
+	parts := strings.Split(rest, "/")
+	if host == "" && len(parts) == 3 {
+		host, parts = parts[0], parts[1:]
+	}
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", false
+	}
+	return repoSlug(host, parts[0], parts[1]), true
+}
+
+func repoSlug(host, owner, repo string) string {
+	host = strings.ToLower(host)
+	slug := strings.ToLower(owner + "/" + repo)
+	if host == "" || host == "github.com" || host == "www.github.com" {
+		return slug
+	}
+	return host + "/" + slug
+}
+
+// prURLRepo returns the repository of an http(s) pull request URL
+// (https://HOST/OWNER/REPO/pull/N).
+func prURLRepo(tok string) (string, bool) {
+	u, err := url.Parse(tok)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return "", false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[2] != "pull" || parts[0] == "" || parts[1] == "" {
+		return "", false
+	}
+	return u.Host + "/" + parts[0] + "/" + parts[1], true
 }
 
 func parsePrNumberToken(tok string) uint64 {
@@ -296,6 +388,7 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		"-p":         true, "--preview": true,
 	}
 	method := ""
+	hostname := ""
 	hasBodyField := false
 	isGraphQL := false
 	var endpoint string
@@ -325,6 +418,13 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			}
 		case strings.HasPrefix(tok, "--method="):
 			method = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(tok, "--method=")))
+		case tok == "--hostname":
+			if i+1 < len(args) {
+				hostname = args[i+1].text
+				i++
+			}
+		case strings.HasPrefix(tok, "--hostname="):
+			hostname = strings.TrimPrefix(tok, "--hostname=")
 		case strings.HasPrefix(tok, "-X") && len(tok) > 2:
 			method = strings.ToUpper(strings.TrimSpace(tok[2:]))
 		case tok == "-f" || tok == "-F" || tok == "--field" || tok == "--raw-field" || tok == "--input":
@@ -417,7 +517,10 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 	if !bodyOpaque {
 		action = classifyApiPrMutation(method, endpoint, fields)
 	}
-	mergeMethod, unresolved := "", ""
+	mergeMethod, unresolved, repo := "", "", ""
+	if action == "merge" || action == "close" {
+		repo, unresolved = apiPrRepo(endpoint, hostname)
+	}
 	if action == "merge" {
 		// The REST merge endpoint merges with "merge" unless merge_method
 		// names another, and never deletes the head branch.
@@ -427,13 +530,14 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 				mergeMethod = value
 			}
 		}
-		if mergeMethod != "merge" && mergeMethod != "squash" && mergeMethod != "rebase" {
+		if unresolved == "" && mergeMethod != "merge" && mergeMethod != "squash" && mergeMethod != "rebase" {
 			unresolved = "unsupported merge_method " + mergeMethod
 		}
 	}
 	return RemotePrMutation{
 		Action:     action,
 		Number:     prNum,
+		Repo:       repo,
 		HeadOID:    headOID,
 		Method:     mergeMethod,
 		unresolved: unresolved,
@@ -500,6 +604,24 @@ func classifyApiPrMutation(method, endpoint string, fields []string) string {
 		}
 	}
 	return "api_mutation"
+}
+
+// apiPrRepo returns the repository a classified repos/{o}/{r}/pulls/... path
+// names, "" when it uses gh's {owner}/{repo} placeholders for the checkout,
+// or a reason when the target cannot be resolved exactly.
+func apiPrRepo(endpoint, hostname string) (repo, unresolved string) {
+	parts := strings.Split(strings.TrimLeft(strings.TrimSpace(endpoint), "/"), "/")
+	owner, name := parts[1], parts[2]
+	switch {
+	case owner == "{owner}" && name == "{repo}":
+		if hostname != "" {
+			return "", "--hostname with {owner}/{repo} placeholders"
+		}
+		return "", ""
+	case strings.ContainsAny(owner+name, "{}"):
+		return "", "unresolvable repository in " + endpoint
+	}
+	return repoSlug(hostname, owner, name), ""
 }
 
 func parseApiPrEndpoint(endpoint string) (uint64, bool) {
