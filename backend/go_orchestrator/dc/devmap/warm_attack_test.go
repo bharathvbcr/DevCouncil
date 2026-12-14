@@ -32,7 +32,8 @@ func TestWarmMCPStressHelperProcess(t *testing.T) {
 		_, _ = os.Stdout.WriteString("Usage: devmap manifest --output <FILE> --graph-output <FILE>\n")
 		os.Exit(0)
 	}
-	if len(args) == 0 || args[len(args)-1] != "mcp" {
+	isMCP := len(args) >= 3 && args[len(args)-3] == "mcp" && args[len(args)-2] == "--tools" && args[len(args)-1] == "all"
+	if !isMCP {
 		if len(args) >= 2 && args[1] == "search" {
 			_, _ = os.Stdout.WriteString(`{"items":[{"file_path":"pkga/a.go","symbol_name":"Alpha","kind":"function","score":1.0,"source_span":"1..3"}],"hidden":0}` + "\n")
 			os.Exit(0)

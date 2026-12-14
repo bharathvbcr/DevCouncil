@@ -58,7 +58,7 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 		os.Exit(0)
 	}
 
-	isMCP := len(args) > 0 && args[len(args)-1] == "mcp"
+	isMCP := len(args) >= 3 && args[len(args)-3] == "mcp" && args[len(args)-2] == "--tools" && args[len(args)-1] == "all"
 	if !isMCP {
 		appendLine("cli")
 		if len(args) >= 2 && args[1] == "status" {

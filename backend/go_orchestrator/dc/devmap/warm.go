@@ -179,7 +179,7 @@ func startMCPSession(ctx, owner context.Context, binary, root string, maxOut, ma
 		owner = context.Background()
 	}
 	procCtx, procCancel := context.WithCancel(owner)
-	cmd := exec.CommandContext(procCtx, binary, "--root", root, "mcp")
+	cmd := exec.CommandContext(procCtx, binary, "--root", root, "mcp", "--tools", "all")
 	proc.ConfigureGroup(cmd)
 	cmd.Dir = root
 	cmd.WaitDelay = 500 * time.Millisecond
