@@ -468,21 +468,60 @@ func commandListsGoTests(cmd string) bool {
 	return false
 }
 
-// goTestArgsList reports whether go test arguments carry -list, in any of the
-// spellings go test accepts: -list or --list, with the test. prefix or
-// without, and with its pattern after '=' or as the next word. go test -list
-// prints the matching test names and runs none of them, yet exits 0.
+// goTestArgsList reports whether go test arguments carry -list with a
+// non-empty pattern, in any of the spellings go test accepts: -list or
+// --list, with the test. prefix or without, and with its pattern after '='
+// or as the next word. go test -list prints the matching test names and runs
+// none of them, yet exits 0. An empty pattern (`-list=`, or an empty quoted word) lists
+// nothing and runs the tests as usual, so it is not a listing run. A pattern
+// this reading cannot bound — a missing value, a quote that does not close in
+// its own word — is taken as a listing run, which attests nothing.
 func goTestArgsList(args []string) bool {
-	for _, raw := range args {
-		tok := goTestFlagShortForm(strings.Trim(raw, `"'`))
-		if i := strings.IndexByte(tok, '='); i > 0 {
-			tok = tok[:i]
+	for i := 0; i < len(args); i++ {
+		word := args[i]
+		if unq, ok := unquoteGoTestWord(word); ok {
+			// `"-list=x"`: the quotes wrap the whole word.
+			word = unq
 		}
-		if tok == "-list" || tok == "--list" {
+		name, value, hasValue := strings.Cut(word, "=")
+		name = goTestFlagShortForm(name)
+		if name != "-list" && name != "--list" {
+			if n := goTestFlagShortForm(strings.Trim(name, `"'`)); n == "-list" || n == "--list" {
+				// A quote opened on the flag and not closed in its word.
+				return true
+			}
+			continue
+		}
+		if !hasValue {
+			if i+1 >= len(args) {
+				return true
+			}
+			i++
+			value = args[i]
+		}
+		pattern, ok := unquoteGoTestWord(value)
+		if !ok || pattern != "" {
 			return true
 		}
 	}
 	return false
+}
+
+// unquoteGoTestWord returns s without one pair of quotes wrapping it whole,
+// and false when s holds a quote it cannot pair that way: such a word may
+// have been cut at a space inside quotes, so its value is not known.
+func unquoteGoTestWord(s string) (string, bool) {
+	if s == "" {
+		return s, true
+	}
+	q := s[0]
+	if q != '\'' && q != '"' {
+		return s, !strings.ContainsAny(s, `"'`)
+	}
+	if len(s) < 2 || s[len(s)-1] != q || strings.IndexByte(s[1:len(s)-1], q) >= 0 {
+		return "", false
+	}
+	return s[1 : len(s)-1], true
 }
 
 // goTestFlagShortForm drops the test. prefix go test accepts on every test
