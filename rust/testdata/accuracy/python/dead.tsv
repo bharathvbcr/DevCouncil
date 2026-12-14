@@ -141,7 +141,7 @@ truly_dead	rzpkg/a.py::rz_missing_run	caller probe nothing calls
 truly_dead	rzpkg/rzpkg/util.py::rz_g	nothing calls it: the relative import in rzpkg/a.py names rzpkg/util.py, which does not exist; reported at 0.4 unconfirmed
 truly_dead	src/rzpkg/util.py::rz_f	nothing calls it: the relative import in rzpkg/a.py names rzpkg/util.py, which does not exist; reported at 0.4 unconfirmed
 truly_dead	aliasread/m.py::CONST_DEAD	module constant nothing reads
-live	aliasread/m.py::CONST_READ	read as cr.CONST_READ through an import alias
+truly_dead	aliasread/m.py::CONST_READ	read only in dead probe aliasread/use.py::check (transitive dead chain)
 truly_dead	aliasread/use.py::check	nothing calls it; it is the reader
 truly_dead	micro/fieldinit/engines.py::FiEngine.run	reached only from dead caller probe (transitive condensation DAG)
 truly_dead	micro/fieldinit/engines.py::FiOther.run	reached only from dead caller probe (transitive condensation DAG)

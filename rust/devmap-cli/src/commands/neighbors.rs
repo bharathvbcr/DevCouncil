@@ -6,9 +6,9 @@ use crate::output::{emit_edges, open_for_read};
 pub(crate) struct Args {
     #[arg(required = true, num_args = 1..)]
     pub(crate) targets: Vec<String>,
-    #[arg(short, long, default_value_t = 2000)]
+    #[arg(short, long, default_value_t = devmap_query::params::DEFAULT_TOKEN_BUDGET)]
     pub(crate) budget: u32,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = devmap_query::params::DEFAULT_WALK_DEPTH)]
     pub(crate) depth: usize,
     #[arg(long, default_value_t = 0.0)]
     pub(crate) min_confidence: f32,

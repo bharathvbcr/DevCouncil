@@ -399,7 +399,7 @@ pub(crate) fn compute_symbol_reachability(
         if u.kind != UnresolvedKind::Call {
             continue;
         }
-        if let Resolution::Unresolved { ref reason } = u.resolution {
+        if let Resolution::Unresolved { ref reason } = *u.resolution {
             if reason == "implicit receiver method is overridden by an indexed subtype" {
                 if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
                     if let Some((type_name, _)) = short_caller.rsplit_once('.') {

@@ -75,6 +75,10 @@ exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderA.go	probe method not
 exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderB	probe class nothing references
 exported_unreferenced	apps/web/src/v/fieldleak.ts::FlHolderB.go	probe method nothing calls
 exported_unreferenced	apps/web/src/v/fieldleak.ts::FlOther.run	only caller is the dead probe FlHolderB.go
+exported_unreferenced	apps/web/src/legacy/jsservice.js::runJsPipeline	JS fixture entry point nothing references
+exported_unreferenced	apps/web/src/legacy/jsservice.js::JsCalc.scale	reached only from unreferenced module-private export runJsPipeline (transitive condensation DAG)
+exported_unreferenced	apps/web/src/legacy/jsservice.js::JsRunner	reached only from unreferenced module-private export runJsPipeline (transitive condensation DAG)
+exported_unreferenced	apps/web/src/legacy/jsservice.js::JsRunner.run	reached only from unreferenced module-private export runJsPipeline (transitive condensation DAG)
 live	apps/web/src/ctx/AuthContext.tsx::doSignOut	called by makeAuth.signOut (unresolved namesake at 0.4)
 exported_unreferenced	apps/web/src/pages/heavy.ts::heavyCompute	reached only from unreferenced module-private export (transitive condensation DAG)
 exported_unreferenced	apps/web/src/services/store.ts::Client.get	reached only from unreferenced module-private export (transitive condensation DAG)

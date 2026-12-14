@@ -128,7 +128,7 @@ const PYTHON_NODE_KINDS: &[&str] = &[
 ];
 
 /// Every `SymbolKind` the extractor can emit, as its Python `NodeKind` value.
-fn node_kind_label(kind: SymbolKind) -> &'static str {
+pub(crate) fn node_kind_label(kind: SymbolKind) -> &'static str {
     match kind {
         SymbolKind::File => "file",
         SymbolKind::Module => "module",
@@ -166,6 +166,34 @@ fn node_kind_label(kind: SymbolKind) -> &'static str {
     }
 }
 
+/// Convert a stored `payload_nodes.kind` string (`SymbolKind::as_str()`) to the
+/// exported `code_graph.json` node kind label.
+pub(crate) fn node_kind_label_from_str(stored: &str) -> &'static str {
+    match stored {
+        "File" => node_kind_label(SymbolKind::File),
+        "Module" => node_kind_label(SymbolKind::Module),
+        "Class" => node_kind_label(SymbolKind::Class),
+        "Struct" => node_kind_label(SymbolKind::Struct),
+        "Enum" => node_kind_label(SymbolKind::Enum),
+        "Interface" => node_kind_label(SymbolKind::Interface),
+        "Trait" => node_kind_label(SymbolKind::Trait),
+        "Function" => node_kind_label(SymbolKind::Function),
+        "Method" => node_kind_label(SymbolKind::Method),
+        "Field" => node_kind_label(SymbolKind::Field),
+        "Variable" => node_kind_label(SymbolKind::Variable),
+        "Route" => node_kind_label(SymbolKind::Route),
+        "Endpoint" => node_kind_label(SymbolKind::Endpoint),
+        "EventSubscriber" => node_kind_label(SymbolKind::EventSubscriber),
+        "Dependency" => node_kind_label(SymbolKind::Dependency),
+        "Subsystem" => node_kind_label(SymbolKind::Subsystem),
+        "Community" => node_kind_label(SymbolKind::Community),
+        "MarkupAnchor" => node_kind_label(SymbolKind::MarkupAnchor),
+        "StyleRule" => node_kind_label(SymbolKind::StyleRule),
+        "Macro" => node_kind_label(SymbolKind::Macro),
+        _ => "property",
+    }
+}
+
 /// Every edge-kind string this writer can emit, in the order of [`EdgeKind`].
 ///
 /// `pub` so a query surface can validate a caller's relationship name against
@@ -197,7 +225,7 @@ pub const EDGE_KIND_LABELS: &[&str] = &[
 /// `GraphEdge.kind` is a free `str`, so this is not validated on import — which
 /// makes it easier to get silently wrong. `Extends` becoming `inherits` is the
 /// one non-identity rename and it is the name the Python resolver emits.
-fn edge_kind_label(kind: EdgeKind) -> &'static str {
+pub(crate) fn edge_kind_label(kind: EdgeKind) -> &'static str {
     match kind {
         EdgeKind::Imports => "imports",
         EdgeKind::Calls => "calls",
@@ -258,7 +286,7 @@ fn relative_qualname(symbol: &ExtractedSymbol, file_path: &str) -> String {
 /// `CommunityReport::members` is derived from clustering and a file can appear
 /// in more than one report; picking by sorted name rather than by iteration
 /// order is what keeps two cold builds byte-identical.
-fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &str> {
+pub(crate) fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &str> {
     let mut ordered: Vec<&_> = analysis.communities.iter().collect();
     ordered.sort_by(|left, right| {
         left.name
@@ -654,6 +682,232 @@ pub(crate) fn unwired_candidates(
         excluded_exempt,
         excluded_directory_unit,
     }
+}
+
+/// Lightweight per-file flags (`unwired`, `entry_roots`, `file_liveness`)
+/// computed by streaming `file_payloads` one row at a time (decoding only
+/// `wiring`) and reading `Store::generation_edges` directly — zero retained
+/// `Extraction` or `serde_json::Value` graph DOM.
+pub(crate) struct StoreFileFlags {
+    pub(crate) unwired: BTreeSet<String>,
+    pub(crate) entry_roots: BTreeSet<String>,
+    /// File path -> `(liveness_label, liveness_reason)`.
+    pub(crate) file_liveness: BTreeMap<String, (&'static str, String)>,
+}
+
+pub(crate) fn compute_store_file_flags(
+    store: &devmap_store::Store,
+    edge_index: Option<&devmap_store::GenerationEdges>,
+) -> anyhow::Result<StoreFileFlags> {
+    struct FileMeta {
+        path: String,
+        language: String,
+        liveness_candidate: bool,
+        parse_loss: bool,
+        has_imports_cap: bool,
+    }
+
+    let mut non_authoring_importers: BTreeSet<String> = BTreeSet::new();
+    let mut dynamic_imports_by_file: Vec<(String, Vec<String>)> = Vec::new();
+    let mut entry_roots: BTreeSet<String> = BTreeSet::new();
+    let mut file_liveness: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+    let mut files: Vec<FileMeta> = Vec::new();
+
+    store.for_each_latest_file_wiring_until(
+        &mut || false,
+        |path, language, parse_outcome, engine, wiring| {
+            let is_non_authoring = wiring.iter().any(|w| {
+                matches!(
+                    w.kind,
+                    WiringKind::TestFile | WiringKind::Vendored | WiringKind::GeneratedFile
+                )
+            });
+            if is_non_authoring {
+                non_authoring_importers.insert(path.to_string());
+            } else {
+                let targets: Vec<String> = wiring
+                    .iter()
+                    .filter(|w| w.kind == WiringKind::DynamicImport)
+                    .map(|w| w.target_symbol.clone())
+                    .collect();
+                if !targets.is_empty() {
+                    dynamic_imports_by_file.push((path.to_string(), targets));
+                }
+            }
+            if wiring.iter().any(|w| {
+                matches!(
+                    w.kind,
+                    WiringKind::ScriptEntry
+                        | WiringKind::FrameworkDecorator
+                        | WiringKind::TargetRoot
+                        | WiringKind::ToolConfig
+                )
+            }) {
+                entry_roots.insert(path.to_string());
+            }
+
+            let liveness = devmap_extract::model::file_liveness_of(path, language, wiring);
+            let why = match &liveness {
+                devmap_extract::model::FileLiveness::NotCode { reason } => (*reason).to_string(),
+                devmap_extract::model::FileLiveness::Exempt { kind, reason } => {
+                    format!("{kind:?}: {reason}")
+                }
+                devmap_extract::model::FileLiveness::Candidate => String::new(),
+            };
+            let liveness_candidate =
+                matches!(liveness, devmap_extract::model::FileLiveness::Candidate);
+            file_liveness.insert(path.to_string(), (liveness.label(), why));
+
+            let is_parse_failure = matches!(parse_outcome, ParseOutcome::Failed { .. })
+                && !matches!(
+                    engine,
+                    devmap_extract::model::ExtractionEngine::NotApplicable { .. }
+                );
+            let parse_loss =
+                is_parse_failure || matches!(parse_outcome, ParseOutcome::Fallback { .. });
+            let has_imports_cap = devmap_extract::model::capabilities_of(language, engine)
+                .contains(Capability::Imports);
+            files.push(FileMeta {
+                path: path.to_string(),
+                language: language.to_string(),
+                liveness_candidate,
+                parse_loss,
+                has_imports_cap,
+            });
+        },
+    )?;
+
+    let mut file_id_of: HashMap<&str, u32> = HashMap::with_capacity(files.len());
+    let mut go_dir_to_files: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut dynamic_targets: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut num_nodes = 0usize;
+
+    for file in &files {
+        let path = file.path.as_str();
+        if file_id_of.contains_key(path) {
+            continue;
+        }
+        let id = num_nodes as u32;
+        num_nodes += 1;
+        file_id_of.insert(path, id);
+        if file.language == "go" {
+            let directory = match path.rsplit_once('/') {
+                Some((directory, _file)) => directory,
+                None => "",
+            };
+            go_dir_to_files.entry(directory).or_default().push(id);
+        }
+        index_dynamic_forms(path, id, &mut dynamic_targets);
+    }
+
+    let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
+
+    if let Some(edge_index) = edge_index {
+        for eid in 0..edge_index.len() as u32 {
+            let kind = edge_index.kind(eid);
+            if matches!(
+                kind,
+                EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
+            ) {
+                continue;
+            }
+            if kind != EdgeKind::Imports
+                && confidence_millis(edge_index.confidence(eid)) < EXTRACTED_FLOOR_MILLIS
+            {
+                continue;
+            }
+            let src_file = edge_index.source_file(eid);
+            let dst_file = edge_index.target_file(eid);
+            if src_file == dst_file || non_authoring_importers.contains(src_file) {
+                continue;
+            }
+            let Some(&source_id) = file_id_of.get(src_file) else {
+                continue;
+            };
+            if let Some(package_node) = dst_file.strip_prefix("package:") {
+                if let Some((directory, _)) = package_node.rsplit_once('/') {
+                    if let Some(targets) = go_dir_to_files.get(directory) {
+                        for &target_id in targets {
+                            if source_id != target_id {
+                                adjacency[source_id as usize].push(target_id);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if dst_file.starts_with("module:") {
+                continue;
+            }
+            if let Some(&target_id) = file_id_of.get(dst_file) {
+                if source_id != target_id {
+                    adjacency[source_id as usize].push(target_id);
+                }
+            }
+        }
+    }
+
+    for (src_path, targets) in &dynamic_imports_by_file {
+        let Some(&source_id) = file_id_of.get(src_path.as_str()) else {
+            continue;
+        };
+        for target_symbol in targets {
+            if let Some(target_ids) = dynamic_targets.get(target_symbol.as_str()) {
+                for &target_id in target_ids {
+                    if source_id != target_id {
+                        adjacency[source_id as usize].push(target_id);
+                    }
+                }
+            }
+        }
+    }
+
+    let components = devmap_analyze::dead_clusters::strongly_connected_components(&adjacency);
+    let mut component_of: Vec<u32> = vec![u32::MAX; num_nodes];
+    for (component_id, members) in components.iter().enumerate() {
+        for &member in members {
+            component_of[member as usize] = component_id as u32;
+        }
+    }
+
+    let mut scc_live = vec![false; components.len()];
+    for file in &files {
+        let Some(&id) = file_id_of.get(file.path.as_str()) else {
+            continue;
+        };
+        let is_live_seed = !file.liveness_candidate || file.parse_loss || !file.has_imports_cap;
+        if is_live_seed {
+            scc_live[component_of[id as usize] as usize] = true;
+        }
+    }
+
+    for component_id in (0..components.len()).rev() {
+        if !scc_live[component_id] {
+            continue;
+        }
+        for &member in &components[component_id] {
+            for &target in &adjacency[member as usize] {
+                scc_live[component_of[target as usize] as usize] = true;
+            }
+        }
+    }
+
+    let mut unwired: BTreeSet<String> = BTreeSet::new();
+    for file in &files {
+        if !file.liveness_candidate || file.parse_loss || !file.has_imports_cap {
+            continue;
+        }
+        let id = file_id_of[file.path.as_str()] as usize;
+        if !scc_live[component_of[id] as usize] {
+            unwired.insert(file.path.clone());
+        }
+    }
+
+    Ok(StoreFileFlags {
+        unwired,
+        entry_roots,
+        file_liveness,
+    })
 }
 
 /// Counters the artifact reports about its own completeness.
