@@ -638,7 +638,7 @@ func (s *eventStream) Next() (llm.Chunk, error) {
 		return llm.Chunk{}, io.EOF
 	}
 	for {
-		payload, err := readEventStreamFrame(s.body)
+		headers, payload, err := readEventStreamFrame(s.body)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				s.done = true
@@ -647,6 +647,13 @@ func (s *eventStream) Next() (llm.Chunk, error) {
 			s.err = err
 			s.done = true
 			return llm.Chunk{}, err
+		}
+		// An exception or error frame can arrive after HTTP 200 and after
+		// content; it ends the stream and is the stream's answer.
+		if mt := headers[":message-type"]; mt == "exception" || mt == "error" {
+			s.err = eventStreamFailure(mt, headers, payload)
+			s.done = true
+			return llm.Chunk{}, s.err
 		}
 		if len(payload) == 0 {
 			continue
@@ -847,31 +854,126 @@ func (s *eventStream) Close() error {
 	return s.body.Close()
 }
 
+// maxEventStreamFailureMessage bounds how much of an exception payload is
+// carried into the returned error.
+const maxEventStreamFailureMessage = 1 << 10
+
+// eventStreamFailure converts an exception or error frame into the stream's
+// terminal failure. Exception types AWS documents as transient are marked
+// retryable; anything else, including an unknown type, is not.
+func eventStreamFailure(messageType string, headers map[string]string, payload []byte) error {
+	var kind, msg string
+	if messageType == "exception" {
+		kind = headers[":exception-type"]
+		var body struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(payload, &body); err == nil && body.Message != "" {
+			msg = body.Message
+		} else {
+			msg = strings.TrimSpace(string(payload))
+		}
+	} else {
+		kind = headers[":error-code"]
+		msg = headers[":error-message"]
+	}
+	if kind == "" {
+		kind = "unknown"
+	}
+	if len(msg) > maxEventStreamFailureMessage {
+		msg = msg[:maxEventStreamFailureMessage]
+	}
+	status, retryable := 0, false
+	switch kind {
+	case "throttlingException":
+		status, retryable = http.StatusTooManyRequests, true
+	case "serviceUnavailableException":
+		status, retryable = http.StatusServiceUnavailable, true
+	case "internalServerException":
+		status, retryable = http.StatusInternalServerError, true
+	case "modelStreamErrorException", "modelTimeoutException":
+		retryable = true
+	}
+	return transport.StreamFailure(Name,
+		fmt.Sprintf("bedrock: stream %s %s: %s", messageType, kind, msg), status, retryable)
+}
+
+// parseEventStreamHeaders decodes an EventStream header block. String and
+// byte-array values are kept; other value types are validated and skipped.
+func parseEventStreamHeaders(b []byte) (map[string]string, error) {
+	headers := map[string]string{}
+	malformed := errors.New("bedrock: malformed eventstream headers")
+	for len(b) > 0 {
+		nameLen := int(b[0])
+		b = b[1:]
+		if nameLen == 0 || len(b) < nameLen+1 {
+			return nil, malformed
+		}
+		name := string(b[:nameLen])
+		typ := b[nameLen]
+		b = b[nameLen+1:]
+		var size int
+		switch typ {
+		case 0, 1: // boolean true, boolean false
+			size = 0
+		case 2: // byte
+			size = 1
+		case 3: // short
+			size = 2
+		case 4: // integer
+			size = 4
+		case 5, 8: // long, timestamp
+			size = 8
+		case 9: // uuid
+			size = 16
+		case 6, 7: // byte array, string
+			if len(b) < 2 {
+				return nil, malformed
+			}
+			n := int(binary.BigEndian.Uint16(b[:2]))
+			b = b[2:]
+			if len(b) < n {
+				return nil, malformed
+			}
+			headers[name] = string(b[:n])
+			b = b[n:]
+			continue
+		default:
+			return nil, malformed
+		}
+		if len(b) < size {
+			return nil, malformed
+		}
+		b = b[size:]
+	}
+	return headers, nil
+}
+
 // readEventStreamFrame reads one AWS EventStream binary message and returns its
-// payload bytes. Frame layout:
+// headers and payload bytes. Frame layout:
 //
 //	[total_len: 4][headers_len: 4][prelude_crc: 4][headers: headers_len][payload: ...][msg_crc: 4]
-func readEventStreamFrame(r io.Reader) ([]byte, error) {
+func readEventStreamFrame(r io.Reader) (map[string]string, []byte, error) {
 	var prelude [12]byte
 	if _, err := io.ReadFull(r, prelude[:]); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	totalLen := binary.BigEndian.Uint32(prelude[0:4])
 	headersLen := binary.BigEndian.Uint32(prelude[4:8])
 	preludeCRC := binary.BigEndian.Uint32(prelude[8:12])
 	if crc32.ChecksumIEEE(prelude[0:8]) != preludeCRC {
-		return nil, errors.New("bedrock: eventstream prelude CRC mismatch")
+		return nil, nil, errors.New("bedrock: eventstream prelude CRC mismatch")
 	}
 	const minFrameLen = 16
 	const maxFrameLen = 16 << 20
 	// headersLen is compared against totalLen-16 rather than added to 16: the
 	// sum is uint32 and wraps for a header length near 2^32.
 	if totalLen < minFrameLen || totalLen > maxFrameLen || headersLen > totalLen-minFrameLen {
-		return nil, fmt.Errorf("bedrock: invalid eventstream frame length %d (headers %d)", totalLen, headersLen)
+		return nil, nil, fmt.Errorf("bedrock: invalid eventstream frame length %d (headers %d)", totalLen, headersLen)
 	}
 	rest := make([]byte, totalLen-12)
 	if _, err := io.ReadFull(r, rest); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	payloadEnd := len(rest) - 4
 	msgCRC := binary.BigEndian.Uint32(rest[payloadEnd:])
@@ -879,9 +981,13 @@ func readEventStreamFrame(r io.Reader) ([]byte, error) {
 	_, _ = h.Write(prelude[:])
 	_, _ = h.Write(rest[:payloadEnd])
 	if h.Sum32() != msgCRC {
-		return nil, errors.New("bedrock: eventstream message CRC mismatch")
+		return nil, nil, errors.New("bedrock: eventstream message CRC mismatch")
 	}
-	return rest[headersLen:payloadEnd], nil
+	headers, err := parseEventStreamHeaders(rest[:headersLen])
+	if err != nil {
+		return nil, nil, err
+	}
+	return headers, rest[headersLen:payloadEnd], nil
 }
 
 // encodeEventStreamFrame encodes a payload into a valid AWS EventStream binary

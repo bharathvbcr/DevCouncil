@@ -28,7 +28,7 @@ func TestReadEventStreamFrameRejectsWrappingHeaderLength(t *testing.T) {
 			t.Fatalf("readEventStreamFrame panicked on a wrapping header length: %v", r)
 		}
 	}()
-	if _, err := readEventStreamFrame(bytes.NewReader(frame)); err == nil {
+	if _, _, err := readEventStreamFrame(bytes.NewReader(frame)); err == nil {
 		t.Fatal("readEventStreamFrame accepted a header length larger than the frame")
 	}
 }
@@ -41,6 +41,15 @@ func FuzzReadEventStreamFrame(f *testing.F) {
 		if len(body) > 1<<12 {
 			return
 		}
-		_, _ = readEventStreamFrame(bytes.NewReader(craftFrame(totalLen, headersLen, body)))
+		_, _, _ = readEventStreamFrame(bytes.NewReader(craftFrame(totalLen, headersLen, body)))
 	})
+}
+
+func TestReadEventStreamFrameRejectsMalformedHeaders(t *testing.T) {
+	// A string header whose declared value length runs past the header block.
+	hb := []byte{1, 'x', 7, 0, 9, 'a'}
+	frame := craftFrame(uint32(12+len(hb)+4), uint32(len(hb)), hb)
+	if _, _, err := readEventStreamFrame(bytes.NewReader(frame)); err == nil {
+		t.Fatal("readEventStreamFrame accepted a truncated header block")
+	}
 }
