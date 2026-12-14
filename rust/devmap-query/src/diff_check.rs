@@ -214,7 +214,14 @@ fn git_changed_files(root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<
     let range = format!("{base_sha}..{head_sha}");
     let out = run_git(
         root,
-        &["diff", "--name-status", "--find-renames", "-z", &range, "--"],
+        &[
+            "diff",
+            "--name-status",
+            "--find-renames",
+            "-z",
+            &range,
+            "--",
+        ],
         GIT_BOUNDS.stdout_cap,
     )?;
     if !out.status.success() {
@@ -327,8 +334,7 @@ fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
     let out = run_git(root, &["cat-file", "-p", &spec], blob_cap);
     match out {
         Ok(out) if out.status.success() => {
-            if out.stdout_truncated || out.stdout.len() as u64 > devmap_extract::MAX_SOURCE_BYTES
-            {
+            if out.stdout_truncated || out.stdout.len() as u64 > devmap_extract::MAX_SOURCE_BYTES {
                 return BlobRead::TooLarge {
                     bytes: out.stdout.len() as u64,
                 };

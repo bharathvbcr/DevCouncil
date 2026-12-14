@@ -190,10 +190,7 @@ fn status_names_the_paths_behind_every_coverage_number() {
     // be a `.proto`; #192 linked `tree-sitter-proto`, so Protobuf now parses.)
     let extractions = vec![
         python("lib.py", "def helper():\n    return 1\n"),
-        python(
-            "svc.vb",
-            "Class Ping\nEnd Class\n",
-        ),
+        python("svc.vb", "Class Ping\nEnd Class\n"),
         // The same language with nothing the pattern scanner can recover: a
         // grammar was wanted, none is linked, and no declaration came back —
         // which `Extraction::is_parse_failure` calls a parse failure, unlike a

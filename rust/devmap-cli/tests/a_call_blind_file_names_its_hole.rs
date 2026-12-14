@@ -189,7 +189,9 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
         "an HTML event-handler call must be a ledger row: {ledger:?}"
     );
     assert!(
-        ledger.iter().any(|(source, name, _)| source.ends_with("main.tf") && name == "file")
+        ledger
+            .iter()
+            .any(|(source, name, _)| source.ends_with("main.tf") && name == "file")
             && !blind("main.tf", "file"),
         "an HCL function_call is an extracted call since #192: it reaches the \
          ledger as an unbound call, not as a call-blind row: {ledger:?}"
@@ -458,7 +460,10 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
         "HCL extracts calls since #192; no site may be a call-blind row"
     );
     assert_eq!(
-        capped_tf_rows.iter().filter(|(name, _)| name == "file").count(),
+        capped_tf_rows
+            .iter()
+            .filter(|(name, _)| name == "file")
+            .count(),
         8_001,
         "every HCL call site is extracted, none dropped at the call-blind cap"
     );

@@ -120,9 +120,7 @@ fn an_impact_on_a_call_blind_symbol_is_unavailable_rather_than_empty() {
     let store = corpus();
     let engine = StoreQueryEngine::new(&store);
 
-    let answer = engine
-        .impact(request(BLIND_REGION))
-        .expect("impact");
+    let answer = engine.impact(request(BLIND_REGION)).expect("impact");
     if answer.total == 0 {
         assert!(
             matches!(
@@ -152,9 +150,7 @@ fn a_trace_on_a_call_blind_symbol_names_the_blindness() {
     let store = corpus();
     let engine = StoreQueryEngine::new(&store);
 
-    let answer = engine
-        .trace(request(BLIND_REGION))
-        .expect("trace");
+    let answer = engine.trace(request(BLIND_REGION)).expect("trace");
     assert!(
         names_the_blindness(&answer.resolution, answer.walk_incomplete.as_deref()),
         "trace on a CFML symbol answered {:?} with walk_incomplete {:?}",
@@ -173,10 +169,7 @@ fn a_scoped_trace_from_a_call_blind_symbol_does_not_claim_no_path() {
 
     let answer = engine
         .trace_between(Request {
-            query: (
-                BLIND_REGION_OUT.to_string(),
-                "lib.py::helper".to_string(),
-            ),
+            query: (BLIND_REGION_OUT.to_string(), "lib.py::helper".to_string()),
             token_budget: 2_000,
             min_confidence: 0.0,
             max_depth: 3,
