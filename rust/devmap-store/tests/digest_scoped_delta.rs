@@ -1236,7 +1236,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected the reused-payload route count to search payload_routes by payload_id, got: {reused_routes_plan}"
     );
 
-    // v35 added `payload_route_sites` and `idx_payload_nodes_name`. Verify both
+    // v40 added `payload_route_sites` and `idx_payload_nodes_name`. Verify both
     // use indexed searches rather than table scans.
     let reused_route_sites_plan = explain_plan(
         &conn,
@@ -1271,7 +1271,12 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, 35);
+    // v35 (#275, breaking-check cache), v36 (#295, normalized architecture
+    // tables), v37 (#307, sub-function clone blocks), v38 (build_history
+    // structural summary columns), v39 (package boundary tables), and v40
+    // (indexed HTTP client route sites and `idx_payload_nodes_name`) each
+    // raised the store schema; the reader floor stays at v30.
+    assert_eq!(version, 40);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);

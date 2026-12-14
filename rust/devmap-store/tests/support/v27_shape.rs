@@ -13,12 +13,18 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v35's `payload_route_sites` table, `idx_payload_nodes_name`, and
+/// v40's `payload_route_sites` table, `idx_payload_nodes_name`, and
 /// `file_payloads.route_sites_bytes` column.
 #[allow(dead_code)]
-pub const REDUCE_V35_TO_V34: &str = "DROP TABLE IF EXISTS payload_route_sites;
+pub const REDUCE_V40_TO_V39: &str = "DROP TABLE IF EXISTS payload_route_sites;
      DROP INDEX IF EXISTS idx_payload_nodes_name;
      ALTER TABLE file_payloads DROP COLUMN route_sites_bytes;";
+
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
 
 /// v34's `payload_routes` table.
 #[allow(dead_code)]

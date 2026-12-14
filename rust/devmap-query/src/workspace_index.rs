@@ -769,6 +769,7 @@ impl WorkspaceIndexReader {
                         enclosing_symbol,
                         assigned_to: None,
                         receiver_expr: None,
+                        access_mode: None,
                     },
                 });
             }

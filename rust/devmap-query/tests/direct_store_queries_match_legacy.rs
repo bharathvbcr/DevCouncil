@@ -493,7 +493,7 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v34
     );
     drop(migrated_store);
 
-    // Simulate a true v34 store migrated to v35 on open (pre-v35 payloads lack
+    // Simulate a true v39 store migrated to v40 on open (pre-v40 payloads lack
     // `payload_route_sites` rows and have `route_sites_bytes = NULL`).
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -501,20 +501,20 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v34
             "DROP TABLE payload_route_sites;
              DROP INDEX idx_payload_nodes_name;
              ALTER TABLE file_payloads DROP COLUMN route_sites_bytes;
-             PRAGMA user_version = 34;",
+             PRAGMA user_version = 39;",
         )
         .unwrap();
     }
-    let v34_migrated_store = Store::open(&db_path).unwrap();
-    let v34_routes = route_map_from_store(&root, &v34_migrated_store, &budget, None).unwrap();
+    let v39_migrated_store = Store::open(&db_path).unwrap();
+    let v39_routes = route_map_from_store(&root, &v39_migrated_store, &budget, None).unwrap();
     assert_eq!(
-        v34_routes, legacy_routes,
-        "legacy v34 store migrated to v35 must fall back cleanly to scan_sites_for_files"
+        v39_routes, legacy_routes,
+        "legacy v39 store migrated to v40 must fall back cleanly to scan_sites_for_files"
     );
-    let v34_shape = shape_check_from_store(&root, &v34_migrated_store, &budget, None).unwrap();
+    let v39_shape = shape_check_from_store(&root, &v39_migrated_store, &budget, None).unwrap();
     assert_eq!(
-        v34_shape, legacy_shape,
-        "legacy v34 store migrated to v35 shape-check must match legacy"
+        v39_shape, legacy_shape,
+        "legacy v39 store migrated to v40 shape-check must match legacy"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

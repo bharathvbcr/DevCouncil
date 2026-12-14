@@ -11,8 +11,9 @@ use crate::schema::{
     MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
     MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
-    MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35,
-    MIGRATION_V34_TO_V35_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
+    MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
+    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
+    MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
     MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
     MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
     SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
@@ -482,19 +483,56 @@ impl Store {
         Ok(())
     }
 
-    /// The v35 rung: create `payload_route_sites` and `idx_payload_nodes_name`
-    /// ([`MIGRATION_V34_TO_V35`]) and add nullable `file_payloads.route_sites_bytes`
-    /// ([`MIGRATION_V34_TO_V35_BYTES_COLUMN`]). Existing pre-v35 payloads keep
-    /// `route_sites_bytes = NULL` because durable payloads strip `source_code`,
-    /// so `route_map_from_store` falls back cleanly until those payloads are rebuilt.
+    /// The v35 rung: create the breaking-change declaration and range verdict
+    /// cache tables ([`MIGRATION_V34_TO_V35`]).
     fn migrate_to_v35(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V34_TO_V35)?;
-        if !Self::has_column(conn, "file_payloads", "route_sites_bytes")? {
-            conn.execute_batch(MIGRATION_V34_TO_V35_BYTES_COLUMN)?;
+        conn.execute_batch(MIGRATION_V34_TO_V35)
+    }
+
+    /// The v36 rung: create normalized architectural layer, subsystem,
+    /// file-to-subsystem membership, and cross-subsystem edge tables
+    /// ([`MIGRATION_V35_TO_V36`]).
+    fn migrate_to_v36(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V35_TO_V36)
+    }
+
+    /// The v37 rung: add `payload_nodes.body_sketch` and the payload-scoped
+    /// `payload_clone_blocks` table.
+    fn migrate_to_v37(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "payload_nodes", "body_sketch")? {
+            conn.execute("ALTER TABLE payload_nodes ADD COLUMN body_sketch BLOB", [])?;
+        }
+        conn.execute_batch(MIGRATION_V36_TO_V37_TABLE)?;
+        Ok(())
+    }
+
+    /// The v38 rung: add nullable structural summary columns on `build_history`
+    /// ([`MIGRATION_V37_TO_V38`]).
+    fn migrate_to_v38(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "build_history", "subsystem_cycles")? {
+            conn.execute_batch(MIGRATION_V37_TO_V38)?;
         }
         Ok(())
     }
 
+    /// The v39 rung: create generation-scoped package boundary tables
+    /// ([`MIGRATION_V38_TO_V39`]).
+    fn migrate_to_v39(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V38_TO_V39)
+    }
+
+    /// The v40 rung: create `payload_route_sites` and `idx_payload_nodes_name`
+    /// ([`MIGRATION_V39_TO_V40`]) and add nullable `file_payloads.route_sites_bytes`
+    /// ([`MIGRATION_V39_TO_V40_BYTES_COLUMN`]). Existing pre-v40 payloads keep
+    /// `route_sites_bytes = NULL` because durable payloads strip `source_code`,
+    /// so `route_map_from_store` falls back cleanly until those payloads are rebuilt.
+    fn migrate_to_v40(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V39_TO_V40)?;
+        if !Self::has_column(conn, "file_payloads", "route_sites_bytes")? {
+            conn.execute_batch(MIGRATION_V39_TO_V40_BYTES_COLUMN)?;
+        }
+        Ok(())
+    }
     /// Compress every stored extraction that is still text and give every
     /// payload that has none its `entry_wiring_json`, one payload at a time.
     ///
@@ -1039,6 +1077,11 @@ impl Store {
             Self::migrate_to_v33(tx)?;
             Self::migrate_to_v34(tx)?;
             Self::migrate_to_v35(tx)?;
+            Self::migrate_to_v36(tx)?;
+            Self::migrate_to_v37(tx)?;
+            Self::migrate_to_v38(tx)?;
+            Self::migrate_to_v39(tx)?;
+            Self::migrate_to_v40(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1491,6 +1534,31 @@ impl Store {
             Self::migrate_to_v35(conn)?;
             conn.execute("PRAGMA user_version = 35", [])?;
             version = 35;
+        }
+        if version == 35 {
+            Self::migrate_to_v36(conn)?;
+            conn.execute("PRAGMA user_version = 36", [])?;
+            version = 36;
+        }
+        if version == 36 {
+            Self::migrate_to_v37(conn)?;
+            conn.execute("PRAGMA user_version = 37", [])?;
+            version = 37;
+        }
+        if version == 37 {
+            Self::migrate_to_v38(conn)?;
+            conn.execute("PRAGMA user_version = 38", [])?;
+            version = 38;
+        }
+        if version == 38 {
+            Self::migrate_to_v39(conn)?;
+            conn.execute("PRAGMA user_version = 39", [])?;
+            version = 39;
+        }
+        if version == 39 {
+            Self::migrate_to_v40(conn)?;
+            conn.execute("PRAGMA user_version = 40", [])?;
+            version = 40;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
