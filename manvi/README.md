@@ -1,0 +1,556 @@
+<img src="assets/manvi-mark.png" alt="MANVI Mark" width="72" align="left" hspace="12" vspace="4">
+
+# MANVI
+
+<p align="left">
+  <a href="https://manvi.vbcr.dev/"><img src="https://img.shields.io/badge/website-manvi.vbcr.dev-3B82F6?style=flat&logo=safari&logoColor=white" alt="Website"></a>
+  <a href="https://github.com/bharathvbcr/Manvi/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/bharathvbcr/Manvi"><img src="https://api.scorecard.dev/projects/github.com/bharathvbcr/Manvi/badge" alt="OpenSSF Scorecard"></a>
+  <img src="https://img.shields.io/badge/parity_cases-1%2C031_certified-emerald" alt="Parity Cases">
+  <img src="https://img.shields.io/badge/architecture-Go_%2B_Rust_process--boundary-orange" alt="Architecture">
+  <img src="https://img.shields.io/badge/local_LLMs-Ollama_·_vLLM_·_LM_Studio-8B5CF6?style=flat" alt="Local LLMs">
+  <img src="https://img.shields.io/badge/tools-58_native_·_MCP_2.0-0EA5E9" alt="Tools">
+</p>
+
+A lightweight, high-performance coding-agent harness in pure Go and Rust — purpose-built for local models, customizable for specialized tools and use cases, and embeddable in other applications with dual-plane determinism and zero-runtime overhead.
+
+<p>
+  <a href="https://manvi.vbcr.dev/"><strong>Explore the Live Interactive Architecture &amp; Benchmark Showcase (manvi.vbcr.dev) &rarr;</strong></a>
+</p>
+
+**MANVI wraps [DevCouncil](https://github.com/bharathvbcr/DevCouncil) components.** DevCouncil is the component and module layer — `devmap` (code graph), `dcstore` (tasks and leases), `dcverify` (diff, rigor, coverage) and `dcgrep` (search) — each a standalone binary with a JSON-on-stdio contract, independently installable and updatable. MANVI is the harness that wraps them into a working agent. It links DevCouncil's Go packages natively and pins them (`manvi/go.mod` requires `backend/go_orchestrator`; `scripts/module-pins.txt` records the commit): the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`), the `policy`, `gate` and `grants` packages, and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`, `durablelog`). It reaches the Rust components as child processes exchanging JSON over stdio, except where gusset links in-process (the gusset policy engine). Host apps such as [Waylode](https://github.com/bharathvbcr/GitPulse) use MANVI for policy, workbench, and agent hosting, and selected DevCouncil modules for code intelligence — they do not have to take the whole suite. That is what lets MANVI drop into another application as a single static binary. See [`docs/COMPONENTS_AND_HARNESS.md`](docs/COMPONENTS_AND_HARNESS.md).
+
+**Ownership after DevCouncil Phase 7 (2026-09-10):** Python campaign / live-watch / dashboard / GEPA / FAISS semantic / LLM routing were **retired** in DevCouncil, not reimplemented there. Manvi keeps LLM providers, agent profiles, TUI/`watch`, and multi-agent runs. DevCouncil Go continues to expose lease/verify/diff MCP; Manvi imports `backend/go_orchestrator` unchanged. Recorded decisions: `DevCouncil/docs/PHASE7_LONG_TAIL.md`.
+
+**Status: runnable & fully certified.** Kernel, ported policy gates, git safety, override seam, flag registry, immutable session log, turn driver, multi-provider seam, Elm-loop TUI, embedded stdio host server (`manvi serve`), 58 native tools (including a native git integration, an MCP 2.0 client, and DevCouncil Go/MCP tools; 57 in a repository with no skills, because `devcouncil_load_skill` is registered only when the repository has skills), and the Go↔Rust process boundary — all verified against **1,031 parity cases** (CPython `fnmatch` plus a frozen command-policy snapshot). Everything is certified by `./verify.sh`.
+
+<br clear="left">
+
+---
+
+## Why MANVI?
+
+MANVI was created as a new lightweight coding harness designed for local models, customizable for other tools and use cases, and featuring additional capabilities from the architecture:
+
+- **Designed for Local Models**: Sub-30ms auto-discovery across local runners (Ollama, LM Studio, vLLM, llama.cpp, Jan), append-only context compaction preserving KV prefix caching (**1.5s warm vs 120s cold prefill on 27B models**), wire-level parser recovery (Hermes, Qwen3 XML), and prefilled `<think>` sanitization.
+- **Customizable for Other Tools & Use Cases**: Zero-runtime overhead extension model, native tool execution (58 native tools, 57 in a repository with no skills; MCP 2.0 client, and tool bridges), and an embedded stdio host server (`manvi serve`) for embedding into custom IDEs, editors, and external toolchains.
+- **Additional Architectural Capabilities**: Dual-plane process partition (Go concurrency + Rust CPU determinism, with the Rust components reached over a process boundary rather than cgo), a 6-rung non-cheating policy ladder with audited override grants, and SQLite-backed multi-agent task concurrency that survives process termination.
+- **Tested & Optimized Against Sibling Harnesses**: Empirical testing and experiments with lightweight and local harnesses (such as Pi, Oh My Pi, and Kon) informed key harness optimizations — notably replacing naive 24-step cutoffs with a 500-step ceiling backed by progress stall-cost tracking, eliminating volatile in-memory state, and preventing prefix-cache invalidation.
+
+---
+
+## The Approach
+
+MANVI is built on a handful of deliberate design decisions that shape everything else:
+
+1. **Components, wrapped by a harness.** The analysis work — unified diff parsing, coverage intersection, AST indexing, SQLite persistence — belongs to DevCouncil's components and runs in their own processes. MANVI wraps them: event loops, streaming, cancellation, policy, the session log and the terminal, in Go. The Rust components never link — with one exception: the Gusset umbrella archive, whose engine makes every policy pattern decision, is linked into release binaries (statically on Linux), so a component can be replaced, upgraded or reused elsewhere without touching the harness, and a host such as Waylode can take only the modules it needs. DevCouncil's Go packages are the other half: Manvi imports the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`), `policy`, `gate`, `grants` and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`) natively and pins them.
+2. **Process boundary, not CGO.** The harness reaches the Rust components as child processes exchanging JSON over stdio — never by linking them. (The single exception is the Gusset policy engine, which release binaries have linked since v0.0.6; `CGO_ENABLED=0` builds still work and fall back to fnmatch.) This preserves static binaries, instant cross-compilation, and fault isolation — a crash in a component cannot take down the harness — and it is what makes MANVI embeddable: an application takes the harness without inheriting any Rust component's dependency tree. The *process* is the boundary, not the fork: the store is held open as a session and answers many requests over one process, which takes a lease check from ~3.9ms to ~0.03ms on an idle machine — one to two orders of magnitude — without giving up any of the above. See [`docs/TRADE_OFFS.md`](docs/TRADE_OFFS.md).
+3. **Non-cheating invariants.** A check that did not run never reports as passed. A grant that cleared a rule never reports as a clean pass. Blocks are overridable when appropriate, but never invisible.
+4. **Mutual exclusion in storage, not application code.** Multi-agent task concurrency is enforced by SQLite's partial unique index (`ON task_leases (task_id) WHERE status = 'active'`) — not by an in-memory lock that dies with the process.
+5. **The log is the source of truth.** Model-visible history is *always* projected on demand from the append-only session log; nothing lives only in volatile memory. What the model saw is provably what was logged.
+
+**Philosophy & Edition Boundary:** *An embeddable, local-model-first agent harness under explicit policy* — dual-plane Go/Rust isolation over stdio (`dcstore serve`), local inference reliability without frontier crutches, strict write discipline with unobstructed exploration, and fail-closed containment. MANVI itself is 100% free, open source (`MIT OR Apache-2.0`), local-first, and zero-sign-in (powering **Waylode Primary** locally and on BYOK compute with zero billing or paywall code), while **Waylode Labs** layers optional relay/org workflows *outside* MANVI via `manvi serve` (remote command approval, Space team spend rollups over `CostNanoUSD`, and Enterprise org-signed `policy_bundles`). Read [`docs/PHILOSOPHY.md`](docs/PHILOSOPHY.md).
+
+---
+
+## Architecture
+
+### System Overview
+
+```mermaid
+flowchart TB
+    subgraph UI["User Interface & Host Surfaces"]
+        TUI["Fullscreen Elm-Loop TUI"]
+        CLI["Headless CLI<br/>manvi run / check / allow"]
+        Serve["Host Server<br/>manvi serve (NDJSON stdio)"]
+    end
+
+    subgraph GoPlane["Go Execution Plane — one linked archive (Gusset)"]
+        Bus["Event Bus & Waterfalls"]
+        AgentLoop["Agent Turn Driver"]
+        Gate["Policy Gate<br/>Write + Command Ladders"]
+        Grants["Grants Ledger"]
+        Registry["Flags Registry & Posture Engine"]
+        Providers["Provider Seam<br/>Anthropic · Gemini · xAI · Local"]
+        Tools["58 Native Tools"]
+    end
+
+    subgraph Boundary["Process Boundary — line-delimited JSON over stdio"]
+        P1["fork/exec dcstore"]
+        P2["fork/exec dcverify"]
+        P3["fork/exec devmap"]
+        P4["fork/exec dcgrep"]
+    end
+
+    subgraph Components["DevCouncil Components — independently selectable modules"]
+        DCStore["dcstore<br/>Tasks & Lease Mutex"]
+        DCVerify["dcverify<br/>Diff Parsing · Rigor Gates · Coverage"]
+        DCGrep["dcgrep<br/>Ignore-aware search · ripgrep engine"]
+        DevMap["devmap<br/>AST Code Graph"]
+    end
+
+    subgraph Storage["Persistent Storage"]
+        SQLite[("state.sqlite<br/>partial unique index")]
+        CodeGraph[(".devcouncil/code_graph.json")]
+        SessionLog[("session log<br/>append-only")]
+    end
+
+    TUI --> Bus
+    CLI --> AgentLoop
+    Serve --> Gate
+    Bus --> AgentLoop
+    AgentLoop --> Gate
+    Gate --> Grants
+    Gate --> Registry
+    AgentLoop <--> Providers
+    AgentLoop --> Tools
+    AgentLoop --> SessionLog
+    Tools --> P1 & P2 & P3 & P4
+    P1 --> DCStore
+    P2 --> DCVerify
+    P3 --> DevMap
+    P4 --> DCGrep
+    DCStore --> SQLite
+    DevMap --> CodeGraph
+```
+
+### Plane Responsibilities
+
+| Responsibility | Plane | Package | Rationale |
+|---|---|---|---|
+| Agent loop, turn driving | Go | `manvi/agent` | Goroutine concurrency, stream cancellation |
+| LLM provider seam | Go | `manvi/llm` | HTTP SSE client, multi-provider normalization |
+| Policy gates & overrides | Go (`DevCouncil` module) | `DevCouncil/backend/go_orchestrator/{gate,policy,grants}` | Fast in-memory evaluation, origin tracking |
+| Terminal UI & telemetry | Go | `manvi/ui` | Event multiplexing, raw termios, damage-diffed rendering |
+| Unified diff parsing | Rust | `crates/dc-verify` | CPU-bound text processing |
+| Coverage intersection | Rust | `crates/dc-verify` | Line-level coverage bitsets (`-coverprofile`, LCOV) |
+| Task & lease persistence | Rust | `crates/dc-store` | `rusqlite`, ACID transactions, exclusion index |
+| Glob pattern matching | Both | `crates/dc-glob` ↔ `DevCouncil/backend/go_orchestrator/fnmatch` | Shared 775-case CPython parity fixture |
+| Repository search | Rust | `crates/dc-grep` | ripgrep's engine (`grep-regex`, `grep-searcher`, `ignore`); ignore-rule resolution and line-oriented matching |
+
+---
+
+## How a Turn Executes
+
+Every turn is an evidence-driven state machine: project history → call the model → execute tool calls through the policy gate → log everything → repeat until completion evidence or step ceiling.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant AL as Agent Loop (Go)
+    participant Log as Session Log
+    participant Provider as LLM Provider
+    participant Gate as Policy Gate
+    participant Tool as Native Tool
+    participant Rust as Rust Analysis Plane
+
+    AL->>Log: Append user message record
+    loop Each step (until completion evidence or MaxSteps)
+        AL->>Log: Project history + assert logged == model-visible
+        AL->>Provider: Stream request (SSE)
+        Provider-->>AL: Deltas: text / reasoning / tool calls
+        alt Model emitted tool calls
+            loop For each tool call
+                Tool->>Gate: Evaluate write/command policy
+                Gate-->>Tool: Passed | Blocked | Granted | Demoted | Degraded
+                alt Allowed
+                    Tool-->>Rust: JSON over stdio (e.g. verify diff, lease task)
+                    Rust-->>Tool: Structured verdict
+                    Tool-->>AL: Tool result (+ qualification metadata)
+                else Blocked
+                    Tool-->>AL: Error: policy violation w/ rule & reason
+                end
+                AL->>Log: Append tool result record
+            end
+        else No tool calls (apparent completion)
+            AL->>AL: Terminal checkpoint — harness verifies what the turn wrote
+            alt Check failed and bounces remain
+                AL->>Log: Append harness message carrying the findings
+                Note over AL: Turn stays open for one more step
+            else Passed, skipped, or bounce budget spent
+                AL->>AL: Close, carrying the verdict on the outcome
+            end
+        end
+    end
+    AL-->>AL: Turn summary & report
+```
+
+### The turn ends on a check, not on a claim
+
+A turn that stops emitting tool calls looks finished. Whether it *is* finished is
+decided by the harness, not by the model saying so:
+
+- **The check runs itself.** A mutating turn is verified against the paths its own
+  handlers reported writing — not against `git diff`, which also carries whatever
+  was uncommitted before the turn began. A turn that changed nothing is skipped,
+  and the skip is recorded, so "not owed" stays distinguishable from "did not run".
+- **A failure is handed back once.** The findings are appended as a message from
+  the harness — marked as such, so no face or resumed session shows them as the
+  operator's words — and the turn takes another step. Bounced at most twice; past
+  that it closes with `BouncesExhausted` set rather than riding the step ceiling.
+- **A check that could not run is never a pass.** Missing verifier, unreadable
+  diff, no file list: each reports `degraded`, which the run summary renders as a
+  warning rather than a completion.
+- **A second opinion is bought on evidence.** Only a turn that has already been
+  told and failed again — or one the loop measures as going in circles — dispatches
+  an adversarial reviewer, which answers against a fixed contract where a missing
+  or self-contradicting verdict counts as *not* passed.
+
+### Tool Execution Pipeline
+
+Every dispatched tool call passes through pre-validation, gate evaluation, body execution, and post-qualification:
+
+```mermaid
+flowchart LR
+    A["Model emits tool call"] --> B["Pre-execute waterfall<br/>schema + context checks"]
+    B --> C{"Gate decision?"}
+    C -- "Blocked" --> X["Error back to model:<br/>rule fired + reason"]
+    C -- "Allowed" --> D["Execute native tool body"]
+    D --> E["Post-execute waterfall:<br/>attach GrantID / posture / degraded marks"]
+    E --> F["Log result → model context"]
+```
+
+Stateful edits keep before/after hashes and in-memory snapshots, so a failed multi-file edit rolls back instead of leaving the tree half-mutated.
+
+---
+
+## The Policy Engine
+
+### Evaluation Ladder
+
+Operations resolve through six ordered checks. Hard rules are immutable and ungrantable; soft rules can be bypassed by audited grants or harness posture — but every bypass is *marked*, never silent.
+
+```mermaid
+flowchart TD
+    Op["Operation: file write / command exec"] --> B1{"Within repo root?"}
+    B1 -- "No" --> Refuse["Hard refusal — cannot escape workspace"]
+    B1 -- "Yes" --> B2{"Hard rules:<br/>credential paths, .git internals,<br/>agent configs, force-push"}
+    B2 -- "Matched" --> HardBlock["Block — no grant or posture clears this"]
+    B2 -- "Clear" --> B3{"Soft rules:<br/>planned scope, AST neighborhood"}
+    B3 -- "Pass" --> Clean["PASSED ✓ clean"]
+    B3 -- "Violated" --> B4{"Valid unexpired grant?"}
+    B4 -- "Yes" --> Granted["GRANTED ✓ [granted]<br/>carries Grant ID"]
+    B4 -- "No" --> B5{"Posture: dev / yolo?"}
+    B5 -- "Yes" --> Demoted["DEMOTED ✓ [demoted]"]
+    B5 -- "strict" --> B6{"Attended TUI approver?"}
+    B6 -- "Yes" --> Prompt["Operator modal → issue human grant"]
+    B6 -- "No (CI)" --> Block["BLOCKED ✗"]
+
+    style HardBlock fill:#5b1d1d,color:#fff
+    style Block fill:#5b1d1d,color:#fff
+    style Clean fill:#1d3a1d,color:#fff
+```
+
+### Five Outcome States
+
+```mermaid
+stateDiagram-v2
+    [*] --> Evaluated
+    Evaluated --> Passed : rules satisfied cleanly
+    Evaluated --> Blocked : hard rule fired OR ungranted soft rule
+    Evaluated --> Granted : soft rule bypassed via audited grant
+    Evaluated --> Demoted : soft rule relaxed by posture (dev/yolo)
+    Evaluated --> Degraded : check ran without its data/tooling
+```
+
+| Outcome | Marker | Semantics |
+|---|---|---|
+| **Passed** | `✓` green | All rules evaluated and satisfied |
+| **Blocked** | `✗` red | Prevented; carries fired rule + reason |
+| **Granted** | `✓ [granted]` yellow | Cleared by an explicit recorded override |
+| **Demoted** | `✓ [demoted]` amber | Relaxed by `dev`/`yolo` posture |
+| **Degraded** | `✓ [degraded]` magenta | Check ran without optional dependencies |
+
+---
+
+## Multi-Agent Concurrency
+
+Leases live in SQLite, so mutual exclusion survives process death. Interrupting a run releases held leases using an uncancelled context — orphaned locks are impossible by construction.
+
+Two bounds decide how wide a fan-out may go, and both answer to the hardware rather
+than to intent:
+
+- **A local session delegates nothing.** Not narrowly — at all. Children would
+  contend with the parent for the same weights and the same memory, and the
+  tightest a fan-out cap can express is "one child at a time", which is still a
+  team. The escape is to point the session at a provider with the headroom.
+- **The width follows where the children actually run.** A frontier parent placing
+  builders on a local model resolves to the frontier width, and then dispatches all
+  of them onto one device. The bound is now narrowed by the children's own
+  placement, and the narrowing is reported — an operator who set 8 and got 2 is
+  told which rule decided it.
+
+```mermaid
+flowchart TB
+    Planner["Planner — read-only, fast model<br/>explores codebase, drafts tasks"] --> Orchestrator["Orchestrator — high-reasoning<br/>decomposes work, acquires leases"]
+    Orchestrator --> Builder1["Builder 1<br/>lease: TASK-001"]
+    Orchestrator --> Builder2["Builder 2<br/>lease: TASK-002"]
+    Builder1 & Builder2 --> Reviewer["Reviewer<br/>dcverify diff audit + coverage"]
+    Reviewer --> SQLite[("state.sqlite<br/>UNIQUE(task_id) WHERE status='active'")]
+
+    style SQLite fill:#26203a
+```
+
+---
+
+## Verification & Parity
+
+Porting policy logic across languages fails subtly, not loudly — a glob rule that silently stops crossing `/` separators passes every conventional test. So MANVI pins glob matching to a CPython-generated corpus, and pins command policy to a frozen snapshot of the Go gate (the Python `devcouncil` package that used to generate that fixture is deleted).
+
+```mermaid
+flowchart LR
+    CPython["CPython 3.12 fnmatch"] --> G1["gen-fnmatch-parity.py"]
+    G1 --> TSV1["fnmatch-parity.tsv<br/>775 cases"]
+    TSV1 --> GoF["Go fnmatch"]
+    TSV1 --> RustG["Rust dc-glob"]
+
+    Frozen["Frozen Go command-policy snapshot"] --> TSV2["command-parity.tsv<br/>256 cases"]
+    TSV2 --> GoP["Go policy engine"]
+```
+
+Before any patch is accepted, `dc-verify` runs rigor gates over added lines:
+
+```mermaid
+flowchart TD
+    Diff["Unified diff"] --> Parse["Parse & validate"]
+    Parse -- "Malformed" --> Err["Hard error — fail closed"]
+    Parse -- "Valid" --> Gates{"Rigor gates"}
+    Gates --> R1["Credential scanner"]
+    Gates --> R2["Stub / TODO detector"]
+    Gates --> R3["Scope classifier vs planned globs"]
+    Gates --> R4["Coverage intersection<br/>added lines × coverprofile/LCOV"]
+    R1 & R2 & R3 & R4 --> V{"All pass?"}
+    V -- "No" --> Fail["JSON findings with line numbers"]
+    V -- "Yes" --> Pass["Verified"]
+```
+
+Coverage has three semantic states — **covered**, **uncovered** (ran tests, line never executed), and **unmeasured** (no profile provided). Unmeasured is a warning; it can never masquerade as covered.
+
+---
+
+## Documentation Lookup
+
+The prompt used to tell every run to "verify current documentation" while nothing
+here could fetch anything. `manvi/fetch` is the capability behind that instruction,
+built on the standard library alone. The module carries two direct dependencies
+in total — `memguard` and a lint-only ruleguard DSL — and `verify.sh`
+holds the build graph to that allowlist on every run; nothing in `fetch` is among
+them.
+
+It is in-process on purpose. An out-of-process fetcher (an MCP server, a sidecar, a
+hosted crawler) can be gated on the *call* and not on where it then goes; an egress
+policy is only enforceable where the socket is opened.
+
+**Off by default.** With no `MANVI_FETCH_HOSTS` the tool is not on the surface at
+all — not a tool that refuses, which would cost schema tokens and teach a model to
+retry. The allowlist is read from the environment and never from settings: those
+load from a file inside the repository, and the rung protecting it is disabled
+under a relaxed posture.
+
+```bash
+MANVI_FETCH_HOSTS="go.dev,pkg.go.dev,docs.python.org" manvi
+```
+
+| Refused, on every request and every redirect hop | Reason |
+|---|---|
+| Anything but `https` | A position that can rewrite plaintext can write the model's instructions |
+| Hosts off the allowlist | Whole-label matching: `go.dev` admits `pkg.go.dev`, not `notgo.dev` |
+| Loopback, private, link-local, ULA, multicast, CGNAT, reserved | `169.254.169.254` is cloud metadata; `127.0.0.1` is whatever else runs on the box |
+| Non-default ports, URLs carrying credentials, non-text bodies | The allowlist names hosts, not endpoints |
+
+Addresses are re-resolved and re-checked inside the dialer, which then connects to
+the vetted literal rather than the name — resolving once and handing the name to
+the transport is the hole DNS rebinding aims at. Responses are bounded (20s, 2 MiB,
+5 hops) and wrapped in `BEGIN/END UNTRUSTED WEB CONTENT <nonce>` markers (a fresh 64-bit
+random token per call, so page text cannot forge the closing line; the URL and
+title sit inside the frame, folded to one line) stating that the enclosed text is
+evidence, not instruction. That framing is steering; the boundary
+is still the gate every subsequent tool call passes.
+
+---
+
+## First-Class Local LLM Engineering
+
+```mermaid
+flowchart LR
+    Discover["30ms zero-config discovery<br/>Ollama · LM Studio · vLLM · llama.cpp · Jan"] --> Prep["Context preparation"]
+    Prep --> Compact["Append-only compaction<br/>preserves KV prefix reuse"]
+    Compact --> Stream["Streaming"]
+    Stream --> Recover{"Wire-level recovery"}
+    Recover --> Qwen["Qwen3 XML parser recovery"]
+    Recover --> Hermes["Hermes function-calling recovery"]
+    Recover --> Think["Prefilled think-tag sanitization"]
+    Recover --> Trunc["Recoverable output truncation"]
+```
+
+Append-only compaction means warm requests reuse the cached KV prefix — **1.5s vs 120s cold prefill on 27B models**. Certify the wire contract against a real endpoint with `manvi probe local`.
+
+---
+
+## Quick Start
+
+### 1. Install `manvi`
+
+```bash
+# Option A: Install directly with Go (no clone required; needs Go matching manvi/go.mod)
+go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest
+
+# Option B: Install from this checkout (checks Go, installs binary, verifies PATH)
+git clone https://github.com/bharathvbcr/Manvi.git
+cd Manvi
+bash scripts/install.sh                    # or: bash scripts/install.sh --prefix ~/.local
+```
+
+Ensure Go's bin directory (`"$(go env GOPATH)/bin"`, or `~/.local/bin` if `--prefix ~/.local`) is on `PATH`, then confirm:
+
+```bash
+manvi --version
+```
+
+### 2. Install companion DevCouncil components (recommended)
+
+MANVI works standalone, and degrades visibly when an external component is missing; installing the **Analysis suite** (`devmap`, `dcstore`, `dcverify`, `dcgrep`) enables code-graph navigation, crash-resilient task leases, diff rigor gates, and ignore-aware search:
+
+```bash
+# If DevCouncil is cloned beside Manvi:
+bash scripts/install.sh --with-components
+
+# Or from DevCouncil directly:
+#   bash ../DevCouncil/scripts/install.sh analysis
+```
+
+### 3. Choose Local or Cloud models (`manvi use`)
+
+```bash
+# Local models (Ollama, LM Studio, vLLM, llama.cpp, Jan)
+manvi local                # discover running local servers (~30ms)
+manvi use local            # persist local provider for CLI, scripts, and Waylode
+manvi probe local          # certify wire contract with a live tool call
+
+# Cloud API (Anthropic Claude / Gemini / xAI)
+export ANTHROPIC_API_KEY="sk-ant-..."
+manvi use cloud            # persist cloud provider for CLI, scripts, and Waylode
+```
+
+#### Managed Claude & Antigravity terminal sign-in (`manvi serve` / Waylode)
+
+MANVI itself is zero-sign-in and strips `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` when spawning managed coding agents (`childenv.Inherit`). Before launching managed **Claude Code** or **Antigravity (`agy acp`)** runs through MANVI, sign in once in your terminal using native executables (not shell wrappers):
+
+```bash
+# Claude Code (or use a .claude-account / ~/.claude-accounts seat; override binary via MANVI_CLAUDE_BINARY)
+claude auth login
+claude auth status
+
+# Antigravity (run `agy` interactively once to sign in, then verify; override binary via MANVI_AGY_BINARY)
+agy
+agy models
+```
+
+### 4. Verify and run
+
+```bash
+# Inspect resolved component paths, schemas, credentials, and effective policy posture
+manvi doctor
+
+# Interactive full-screen TUI
+manvi
+
+# Headless single turn (exit codes: 0 ok · 1 failure · 2 step ceiling · 3 output cap · 4 no answer · 5 unfinished · 10 verification failed · 11 verification did not run)
+manvi run -p "fix the failing test in src/calc.go"
+manvi run -p "..." --json --max-steps 40 --timeout 10m
+
+# Expose gates + LLM prep over NDJSON stdio for IDE / Waylode embedding
+manvi serve
+```
+
+> **Contributors:** Run `./verify.sh` from the repository root to execute the full test, lint, parity, and interop verification suite (`gofmt`, `go vet`, `go test`, `cargo fmt/clippy/test`, and cross-language parity gates).
+
+Hosts such as Waylode resolve `manvi` from PATH, `~/go/bin`, Homebrew, and
+`WAYLODE_MANVI_BIN` (falling back to legacy `GITPULSE_MANVI_BIN`). Point
+`WAYLODE_MANVI_ROOT` (or legacy `GITPULSE_MANVI_ROOT`) at this checkout when
+installing from the app UI, or use Waylode's **Help → Set Up Optional Tools** wizard. A configured `WAYLODE_MANVI_BIN` / `GITPULSE_MANVI_BIN`
+that does not exist is refused rather than searched past.
+
+---
+
+## Cheat Sheet
+
+### CLI Subcommands
+
+| Command | Description |
+|---|---|
+| `manvi` | Full-screen interactive TUI (composer, transcript, approvals, dashboard) |
+| `manvi doctor` | Check configuration, store reachability, weakened gates |
+| `manvi use [cloud\|local]` | Choose once for CLI and host apps between Claude cloud and local servers |
+| `manvi run -p "..."` | One headless turn; exit 2 = step ceiling, 3 = output cap, 4 = no answer, 5 = unfinished, 10 = verification failed, 11 = verification did not run |
+| `manvi local` | Discover local model servers (~30ms) |
+| `manvi providers` / `manvi tiers` | Show configured model providers, credentials, and resolved model tiers |
+| `manvi map build` | Index the repository with DevMap for code navigation and scope checks |
+| `manvi pull` | Fast-forward the current branch; refuses a dirty tree |
+| `manvi push` | Push the current branch to its configured upstream (never force) |
+| `manvi issues` | Report up to 100 open GitHub issues, newest activity first |
+| `manvi serve` | NDJSON stdio host plane for IDEs and desktop apps (`--listen <path>` serves it on a private unix socket that outlives the host) |
+| `manvi check PATH` | Dry-run a file write against policy (no mutation) |
+| `manvi allow PATH` | Record an audited human grant after a soft denial |
+| `manvi lease list` | Show active task leases and lock holders |
+| `manvi flags` | Show settings, active values, safety markings, origin layers |
+| `manvi probe local` | Certify local LLM wire contract with a real tool-call response |
+
+### TUI Keybindings
+
+| Keybinding | Action |
+|---|---|
+| `Ctrl+P` | Command palette & slash commands |
+| `Ctrl+N` / `Ctrl+T` | New session tab · `Ctrl+W` close tab |
+| `Ctrl+S` | Session switcher modal |
+| `Ctrl+Y` | Live theme switcher (`/theme`) |
+| `Ctrl+G` | Global telemetry dashboard & lease inspector |
+| `Ctrl+1`–`Ctrl+9` | Jump to session tab |
+| `Ctrl+C` | Cancel running turn (releases leases cleanly) |
+| `Tab` / `Shift+Tab` | Pane focus / autocomplete |
+
+While a turn runs, the terminal's tab title says what the agent is doing (`▞▚▞▚ thinking · session one`), and terminals that draw a progress indicator show one. `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS` switch them; see [CLI & Configuration](docs/CLI_AND_CONFIGURATION.md).
+
+---
+
+## Documentation
+
+Full specifications live in [`docs/`](docs/README.md):
+
+| Guide | Contents |
+|---|---|
+| [Technical Architecture](docs/ARCHITECTURE.md) | Dual-plane partition, stdio IPC protocol, session-log invariants, package map |
+| [Design Philosophy](docs/PHILOSOPHY.md) | Embeddable local-model-first thesis, core engineering invariants, stack trade-offs |
+| [Policy & Safety Engine](docs/POLICY_AND_SAFETY.md) | 6-rung ladder, outcome states, Write/Command gates, grants ledger |
+| [Agent & Turn Lifecycle](docs/AGENT_AND_TURN_LIFECYCLE.md) | Turn loop, tool waterfalls, compaction, lease concurrency |
+| [Verification & Parity](docs/VERIFICATION_AND_PARITY.md) | Parity methodology, rigor gates, coverage semantics, `./verify.sh` |
+| [Local LLMs](docs/LOCAL_LLMS.md) | Discovery, KV prefix preservation, wire recovery, server configs |
+| [Stdio Host Plane](docs/SERVE_HOST_PLANE.md) | Zero-cgo NDJSON protocol, operations reference, IDE embedding, local model discovery |
+| [Profile Workspaces & Tasks](docs/WORKBENCH.md) | Persistent repository groups, three board scopes, revision conflicts, and local work API |
+| [Computer-Use Foundations](docs/COMPUTER_USE_FOUNDATIONS.md) | Multimodal observations, image privacy, workflow compiler, native desktop protocol |
+| [Terminal UI & Events](docs/TUI_AND_EVENT_SUBSYSTEM.md) | Elm loop, tabs, themes, damage diffing, ANSI reduction |
+| [CLI & Configuration](docs/CLI_AND_CONFIGURATION.md) | Commands, flag catalogue, mutability scopes, posture matrix |
+| [Native Tool Suite](docs/TOOLS_REFERENCE.md) | All 58 native tools in Go and Rust |
+| [Comparison](docs/COMPARISON.md) | MANVI vs SWE-agent, OpenHands, Aider, Claude Code |
+| [Trade-offs](docs/TRADE_OFFS.md) | Write discipline vs shell breadth, two toolchains, zero-cgo costs |
+| [Hardening Ledger](docs/HARDENING_LEDGER.md) | 30+ hardened invariants, bug patterns, test locations |
+| [Release Notes (v0.1.0)](docs/releases/v0.1.0.md) | Prepared v0.1.0 notes: workbench host plane, model tiers and spend cap, install steps |
+| [Benchmark & Paper](bench/paper/README.md) | Preregistered benchmark, audit trail, and manuscript source |
+| [Contributing](CONTRIBUTING.md) | Toolchains, reading `./verify.sh`'s verdict, what the gate refuses, commit conventions |
+| [Changelog](CHANGELOG.md) | What changed per release |
+
+---
+
+## Topics, Ecosystem & Search Tags
+
+- **GitHub Topics**: `coding-agent` · `ai-coding-agent` · `local-llm` · `autonomous-agents` · `go` · `rust` · `devcouncil` · `mcp` · `model-context-protocol` · `tui` · `developer-tools` · `ollama` · `vllm` · `lm-studio` · `swe-bench` · `code-generation` · `code-repair` · `cli` · `dual-plane` · `static-analysis`
+- **Supported Local Runners**: Ollama, LM Studio, vLLM, llama.cpp, Jan (sub-30ms auto-discovery via `manvi local`)
+- **Supported Frontier Providers**: Anthropic Claude, Google Gemini, xAI Grok (standardized across the multi-provider seam)
+- **Protocol Interop**: Model Context Protocol (MCP 2.0 client & dynamic tool bridges), NDJSON stdio host protocol (`manvi serve`)
+
+---
+
+## License
+
+Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option. See [NOTICE](NOTICE) and [CONTRIBUTING.md](CONTRIBUTING.md).
+

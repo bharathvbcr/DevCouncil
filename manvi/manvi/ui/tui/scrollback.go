@@ -1,0 +1,1756 @@
+package tui
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+)
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+// Scrollback is the transcript: a list of entries, a viewport over their
+// rendered rows, and a selection.
+//
+// Two coordinate systems meet here and confusing them is the classic scrollback
+// bug. Rows are what the viewport scrolls through, and there are many per
+// entry once wrapping is applied. Entries are what selection and folding move
+// between. Every public method says which one it works in.
+type Scrollback struct {
+	entries []*Entry
+
+	// scroll is the first visible row, counted from the top of the rendered
+	// transcript.
+	scroll int
+	// follow keeps the viewport pinned to the newest row as events arrive. Any
+	// manual scroll clears it; scrolling back to the bottom restores it. Without
+	// this an operator who scrolls up to read something is dragged away from it
+	// by the next event.
+	follow bool
+	// selected indexes entries, or -1 for no selection.
+	selected int
+	// selectedHeader distinguishes a work capsule header row (whose rowRef has
+	// entry == start and capsuleStart == start) from the underlying entry at
+	// index start when both are rendered.
+	selectedHeader bool
+
+	// MaxEntries bounds retention. Zero means unbounded.
+	MaxEntries int
+	// MaxBytes bounds retention by the text the entries hold. A count of
+	// entries does not bound memory: one tool result can be megabytes, and the
+	// entry bound alone let five thousand of them stand. Zero means unbounded.
+	// The newest entry is never retired by it, so a single reply larger than
+	// the bound is kept whole rather than cut out from under the reader.
+	MaxBytes int
+	// bytes is what the retained entries hold, kept current as entries arrive,
+	// grow and retire so the bound does not rescan the transcript per event.
+	bytes int
+	// dropped counts entries retired by that bound. It is surfaced in the
+	// viewport rather than kept private: a transcript that silently loses its
+	// beginning is a transcript that cannot be used as evidence.
+	dropped int
+
+	// layout is the row index the last layout pass produced — the one the
+	// last frame drew, unless a key handler has laid out since.
+	layout []rowRef
+	// slots keep the flattened row index at the two widths most recently laid
+	// out at. Two, because a frame lays out at two widths whenever the
+	// transcript is shorter than the pane: once without the scrollbar column
+	// to learn that none is needed, and again at the full width it then draws
+	// at. A single cache keyed on width was evicted twice every frame by that,
+	// idle ticks included, and every entry was re-rendered with it.
+	slots [2]layoutSlot
+	// slotUse orders the slots by recency; the older one is the one a third
+	// width replaces.
+	slotUse [2]uint64
+	useTick uint64
+
+	// view is the rect the last frame drew into, and viewW the width that frame
+	// laid the content out at.
+	//
+	// Kept here so callers stop passing their own guesses. A click handler and
+	// a key handler each recomputing the transcript's geometry is two chances
+	// to disagree with the frame the operator is actually looking at, and the
+	// symptom — a click selecting the wrong row, a page-down overshooting — is
+	// one nobody reports as a geometry bug.
+	view  render.Rect
+	viewW int
+	// pad is the blank rows the last frame put above the content to bottom-align
+	// it. Stored rather than recomputed in the hit test, because two copies of
+	// the same offset is two chances for a click to land a row out.
+	pad int
+	// barCol is the screen column the last frame's scrollbar occupied, or -1
+	// when nothing was scrollable enough to draw one. The click handler grabs
+	// the thumb on that column rather than treating it as transcript text.
+	barCol int
+
+	// Search state.
+	searchQuery string
+	matches     []int
+	matchIdx    int
+
+	// StackWork groups runs of intermediate work entries (thoughts, tool calls,
+	// tool results, sub-agent activity) within a turn into one collapsible
+	// workCapsule row, while keeping policy/failure/grant rows pinned visibly.
+	StackWork bool
+	// expandedCapsules records capsule start indices opened by the operator.
+	expandedCapsules map[int]bool
+	// sel holds an active cell-level mouse drag selection in layout-row space.
+	sel TextSelection
+	// hoverEntry is the entry currently under the mouse pointer, or -1.
+	hoverEntry int
+
+	// openByID maps (Agent, CallID) to the index in entries of an open
+	// KindToolStart carrying a non-empty CallID.
+	openByID map[callKey]int
+	// openByAgent tracks the indices in entries of open KindToolStart entries
+	// per Agent in append order, for O(1) ambiguity checks and bounds maintenance.
+	openByAgent map[string][]int
+}
+
+type callKey struct {
+	agent string
+	id    string
+}
+
+// rowRef points a rendered row back at the entry that produced it.
+type rowRef struct {
+	entry int
+	line  render.Line
+	// first marks the entry's opening row, which is where selection highlights
+	// and fold markers anchor.
+	first bool
+	// gap marks the blank row that separates this entry from the one above. It
+	// belongs to the layout and not to the entry's own rows, so an entry renders
+	// the same wherever it sits and the row caches never hold a spacer.
+	gap bool
+	// capsuleStart is the start entry index of a workCapsule header row, or -1
+	// for normal rows.
+	capsuleStart int
+}
+
+// layoutSlot is the flattened row index at one width and theme.
+//
+// It is kept current a tail at a time. A streamed delta changes only the last
+// entry, and rebuilding every row of a long transcript for it — once per frame
+// for the length of a turn — was the bulk of what a frame cost.
+type layoutSlot struct {
+	rows      []rowRef
+	width     int
+	theme     string
+	stackWork bool
+	// valid is how many leading entries rows still describes correctly. Every
+	// change to an entry's rendering lowers it to that entry's index; a layout
+	// pass re-renders from there to the end and leaves the prefix alone.
+	valid int
+	used  bool
+}
+
+// NewScrollback builds an empty transcript.
+func NewScrollback() *Scrollback {
+	return &Scrollback{follow: true, selected: -1, hoverEntry: -1, MaxEntries: 5000, MaxBytes: DefaultMaxScrollbackBytes, barCol: -1}
+}
+
+// DefaultMaxScrollbackBytes is the text a transcript retains by default.
+const DefaultMaxScrollbackBytes = 32 << 20
+
+// entryBytes is what an entry retains, each byte of text once. A streamed
+// entry keeps its text in Body, and its event's Text is the first piece of
+// that same text, so only the body is counted for it. No fixed per-entry
+// overhead is counted: the figure is the text held and nothing else.
+func entryBytes(e *Entry) int {
+	n := eventBytes(e.Event)
+	if e.Body.Len() > 0 {
+		n -= len(e.Event.Text)
+	}
+	return n + e.Body.Len()
+}
+
+// eventBytes is what an event holds that can be large: its text, tool
+// arguments, diagnostic payload and the lists of strings it carries.
+func eventBytes(ev ui.Event) int {
+	n := len(ev.Text) + len(ev.Detail) + len(ev.Tool) + len(ev.Path) + len(ev.Arguments) + len(ev.Data)
+	for _, list := range [][]string{ev.Choices, ev.Paths, ev.Findings, ev.SelectedTests} {
+		for _, item := range list {
+			n += len(item)
+		}
+	}
+	return n
+}
+
+// ScrollbarCol is the screen column of the last frame's scrollbar, or -1 when
+// no scrollbar was drawn.
+func (s *Scrollback) ScrollbarCol() int { return s.barCol }
+
+// Len is the entry count.
+func (s *Scrollback) Len() int { return len(s.entries) }
+
+// Dropped reports how many entries the retention bound retired.
+func (s *Scrollback) Dropped() int { return s.dropped }
+
+// Following reports whether the viewport is pinned to the newest row.
+func (s *Scrollback) Following() bool { return s.follow }
+
+// Entries exposes the transcript, for the report and copy paths.
+func (s *Scrollback) Entries() []*Entry { return s.entries }
+
+// Selected returns the selected entry, or nil.
+func (s *Scrollback) Selected() *Entry {
+	if s.selected < 0 || s.selected >= len(s.entries) {
+		return nil
+	}
+	return s.entries[s.selected]
+}
+
+// Append adds an event.
+//
+// Streamed assistant text is merged into the entry it continues rather than
+// becoming one entry per delta — a turn produces hundreds of those, and each as
+// its own entry would make the transcript unnavigable and the fold state
+// meaningless.
+func (s *Scrollback) Append(ev ui.Event) {
+	// Not drawn. These kinds exist for the NDJSON face, and without this each
+	// would become an entry with nothing to render; see ui.Kind.WireOnly.
+	if ev.Kind.WireOnly() {
+		return
+	}
+	if ev.Kind == ui.KindTurnEnd {
+		// A turn's end has nothing to draw: it was an entry with an empty body,
+		// which is a bullet on a row of its own after every turn. It still ends
+		// whatever was arriving, so a thought the turn stopped on is collapsed.
+		s.settleLast()
+		return
+	}
+	// A model's thinking streams as a reply does, and for the same reason is
+	// one entry. Kept apart, each chunk was a row of its own and a sentence
+	// broke wherever the provider happened to cut it. A sub-agent's stream is
+	// never merged into this session's: the entry says whose it is.
+	if (ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning) && len(s.entries) > 0 {
+		lastIdx := len(s.entries) - 1
+		last := s.entries[lastIdx]
+		if last.Event.Kind == ev.Kind && last.Event.Agent == ev.Agent {
+			last.Body.WriteString(ev.Text)
+			s.bytes += len(ev.Text)
+			if !ev.At.IsZero() {
+				last.until = ev.At
+			}
+			// The same rule foldable applies to a whole body, decided from the
+			// delta alone. A body that held a line break or ran past the bound
+			// still does once more text is added to it, so the answer only ever
+			// flips one way, and testing the new text is all a flip can need.
+			// Scanning the accumulated body instead made each delta cost the
+			// length of the reply so far.
+			if !last.Foldable {
+				last.Foldable = strings.Contains(ev.Text, "\n") || last.Body.Len() > 200
+			}
+			last.Invalidate()
+			if !s.reasoningHiddenInCollapsedCapsule(lastIdx, last) {
+				s.changed(lastIdx)
+			}
+			s.enforceBounds()
+			return
+		}
+	}
+
+	// Only the last entry grows, so whatever was last has stopped.
+	s.settleLast()
+	e := &Entry{Event: ev, until: ev.At}
+	if ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning {
+		e.Body.WriteString(ev.Text)
+	}
+	e.Foldable = foldable(ev)
+	e.operator = ev.Kind == ui.KindToolStart && strings.HasPrefix(ev.Tool, "/")
+	switch ev.Kind {
+	case ui.KindNotice, ui.KindReport:
+		// A notice opens with its evidence folded: four rows of generation
+		// numbers and node counts under every startup headline was the wall
+		// an operator scrolled past to reach the prompt.
+		e.Folded = e.Foldable
+	case ui.KindReasoning:
+		// Shown as it arrives, and collapsed by settle once it has stopped.
+		e.live = true
+	case ui.KindToolResult:
+		// A result with a non-empty CallID pairs deterministically with the open
+		// KindToolStart sharing (Agent, CallID). Without a CallID (e.g. slash
+		// commands or legacy streams), pairing falls back to scanning backward
+		// across other agents' entries and same-agent decisions while refusing
+		// to guess when more than one call for ev.Agent is open.
+		//
+		// When the paired call is immediately adjacent (at == n-1), the result
+		// absorbs the call's row so a call and its outcome stay one row. When
+		// non-adjacent (at < n-1), the call keeps its own row in past tense,
+		// while the result retains e.call for diff synthesis and call context.
+		n := len(s.entries)
+		at := s.matchCall(ev)
+		if at >= 0 {
+			call := s.entries[at]
+			call.result = e
+			e.call = call
+			s.closeOpenCall(at, call.Event)
+			if call.operator {
+				// The output of a command the operator typed is the answer they are
+				// waiting for; folded it read "Ran /doctor · 33 lines" until they
+				// found the fold key. It stays Foldable so e/R/E still work.
+				e.operator, e.Folded = true, false
+			}
+			if at == n-1 {
+				call.absorbed = true
+				call.Invalidate()
+				s.changed(at)
+				if s.selected == at && !s.selectedHeader {
+					// The row the operator had selected is now this entry's.
+					s.selected = n
+				}
+			} else {
+				// The call keeps its row, which now says how it came out.
+				e.under = s.onlySameAgentDecisions(at, n, ev.Agent)
+				e.absorbed = s.restates(at, n, ev, e.under)
+				if e.absorbed && !ev.IsError {
+					if _, ok := extractFileEdit(call.Event, 0); ok {
+						call.Foldable = true
+						call.Folded = true
+					}
+				}
+				call.Invalidate()
+				s.changed(at)
+			}
+		}
+		// Model tool results open folded so a large file read does not push the
+		// reply off screen. Operator slash-command results (/doctor, /providers,
+		// etc.) open unfolded because their output IS what the operator asked
+		// to see; they remain Foldable so the operator can collapse them later.
+		e.Folded = e.Foldable && !isSlashCommand(e)
+	}
+	idx := len(s.entries)
+	s.entries = append(s.entries, e)
+	if ev.Kind == ui.KindToolStart {
+		s.trackOpenCall(idx, ev)
+	}
+	s.bytes += entryBytes(e)
+	s.enforceBounds()
+}
+
+// enforceBounds retires the oldest entries until the transcript is within
+// both bounds: the entry count, and the bytes it holds. The newest entry
+// stays whatever its size, because retiring it would drop what is on screen.
+func (s *Scrollback) enforceBounds() {
+	drop := 0
+	if s.MaxEntries > 0 && len(s.entries) > s.MaxEntries {
+		drop = len(s.entries) - s.MaxEntries
+	}
+	held := s.bytes
+	for _, e := range s.entries[:drop] {
+		held -= entryBytes(e)
+	}
+	for s.MaxBytes > 0 && held > s.MaxBytes && drop < len(s.entries)-1 {
+		e := s.entries[drop]
+		held -= entryBytes(e)
+		drop++
+	}
+	if drop == 0 {
+		return
+	}
+	prevDropped := s.dropped
+	if len(s.layout) > 0 {
+		droppedRows := len(s.layout)
+		for i, row := range s.layout {
+			if row.entry >= drop && !row.gap {
+				droppedRows = i
+				break
+			}
+		}
+		if droppedRows < len(s.layout) {
+			trimmed := make([]rowRef, len(s.layout)-droppedRows)
+			copy(trimmed, s.layout[droppedRows:])
+			for i := range trimmed {
+				trimmed[i].entry -= drop
+				if trimmed[i].capsuleStart >= drop {
+					trimmed[i].capsuleStart -= drop
+				} else {
+					trimmed[i].capsuleStart = -1
+				}
+			}
+			s.layout = trimmed
+		} else {
+			s.layout = nil
+		}
+		if !s.follow {
+			s.scroll -= droppedRows
+			if prevDropped == 0 {
+				s.scroll++
+			}
+			if s.scroll < 0 {
+				s.scroll = 0
+			}
+		}
+	}
+	s.entries = append([]*Entry(nil), s.entries[drop:]...)
+	s.bytes = held
+	s.dropped += drop
+	// Every row's entry index just shifted. Rewriting them in place would
+	// work, but this happens once per new entry at the bound and rows are
+	// cheap to re-gather from the entries' own caches; a second, subtler
+	// path is not worth it.
+	s.touch()
+	if s.selected >= 0 {
+		s.selected -= drop
+		if s.selected < 0 {
+			s.selected = -1
+			s.selectedHeader = false
+		}
+	}
+	// The hovered entry shifts with the rest, and is forgotten once it is gone.
+	if s.hoverEntry >= 0 {
+		s.hoverEntry -= drop
+		if s.hoverEntry < 0 {
+			s.hoverEntry = -1
+		}
+	}
+	// These two run on every drop, whether or not an entry is selected: the
+	// operator can expand a capsule and then move focus so selected is -1, and
+	// the capsule's index still shifts.
+	if len(s.expandedCapsules) > 0 {
+		shifted := make(map[int]bool, len(s.expandedCapsules))
+		for idx, open := range s.expandedCapsules {
+			if open && idx >= drop {
+				shifted[idx-drop] = true
+			}
+		}
+		s.expandedCapsules = shifted
+	}
+	if len(s.matches) > 0 {
+		kept := s.matches[:0]
+		pruned := 0
+		for _, idx := range s.matches {
+			if idx < drop {
+				pruned++
+				continue
+			}
+			kept = append(kept, idx-drop)
+		}
+		if len(kept) == 0 {
+			s.matches = nil
+			s.matchIdx = 0
+		} else {
+			s.matches = kept
+			s.matchIdx -= pruned
+			if s.matchIdx < 0 {
+				s.matchIdx = 0
+			}
+			if s.matchIdx >= len(s.matches) {
+				s.matchIdx = len(s.matches) - 1
+			}
+		}
+	}
+	if len(s.openByID) > 0 {
+		shifted := make(map[callKey]int, len(s.openByID))
+		for k, idx := range s.openByID {
+			if idx >= drop {
+				shifted[k] = idx - drop
+			}
+		}
+		s.openByID = shifted
+	}
+	if len(s.openByAgent) > 0 {
+		shifted := make(map[string][]int, len(s.openByAgent))
+		for agent, list := range s.openByAgent {
+			var kept []int
+			for _, idx := range list {
+				if idx >= drop {
+					kept = append(kept, idx-drop)
+				}
+			}
+			if len(kept) > 0 {
+				shifted[agent] = kept
+			}
+		}
+		s.openByAgent = shifted
+	}
+	s.sel.Clear()
+}
+
+// settleLast ends the newest entry's stream, and lays it out again when that
+// changed how it is drawn.
+func (s *Scrollback) settleLast() {
+	if n := len(s.entries); n > 0 && s.entries[n-1].settle() {
+		s.changed(n - 1)
+	}
+}
+
+func (s *Scrollback) trackOpenCall(idx int, ev ui.Event) {
+	if s.openByAgent == nil {
+		s.openByAgent = make(map[string][]int)
+	}
+	s.openByAgent[ev.Agent] = append(s.openByAgent[ev.Agent], idx)
+	if ev.CallID != "" {
+		if s.openByID == nil {
+			s.openByID = make(map[callKey]int)
+		}
+		s.openByID[callKey{agent: ev.Agent, id: ev.CallID}] = idx
+	}
+}
+
+func (s *Scrollback) closeOpenCall(at int, ev ui.Event) {
+	if ev.CallID != "" {
+		key := callKey{agent: ev.Agent, id: ev.CallID}
+		if cur, ok := s.openByID[key]; ok && cur == at {
+			delete(s.openByID, key)
+		}
+	}
+	if list := s.openByAgent[ev.Agent]; len(list) > 0 {
+		for i := len(list) - 1; i >= 0; i-- {
+			if list[i] == at {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(s.openByAgent, ev.Agent)
+		} else {
+			s.openByAgent[ev.Agent] = list
+		}
+	}
+}
+
+// matchCall finds the index of the open KindToolStart that ev answers, or -1.
+// When ev.CallID is non-empty, matching is an O(1) lookup scoped by (Agent, CallID).
+// When ev.CallID is empty, it falls back to scanning backward across other
+// agents' entries and same-agent decisions while refusing ambiguous matches.
+func (s *Scrollback) matchCall(ev ui.Event) int {
+	if ev.CallID != "" {
+		at, ok := s.openByID[callKey{agent: ev.Agent, id: ev.CallID}]
+		if !ok || at < 0 || at >= len(s.entries) {
+			return -1
+		}
+		call := s.entries[at]
+		if call.Event.Kind != ui.KindToolStart || call.result != nil || call.Event.Agent != ev.Agent {
+			return -1
+		}
+		if ev.Tool != "" && ev.Tool != call.Event.Tool {
+			return -1
+		}
+		return at
+	}
+	if len(s.openByAgent[ev.Agent]) == 0 {
+		return -1
+	}
+	at := len(s.entries) - 1
+	for at >= 0 {
+		prev := s.entries[at].Event
+		if prev.Agent != ev.Agent || decision(prev.Kind) {
+			at--
+			continue
+		}
+		break
+	}
+	if at >= 0 && s.answers(at, ev) {
+		return at
+	}
+	return -1
+}
+
+// onlySameAgentDecisions reports whether every entry strictly between call and
+// end is a decision event belonging to agent.
+func (s *Scrollback) onlySameAgentDecisions(call, end int, agent string) bool {
+	for i := call + 1; i < end; i++ {
+		ev := s.entries[i].Event
+		if ev.Agent != agent || !decision(ev.Kind) {
+			return false
+		}
+	}
+	return true
+}
+
+// answers reports whether a result is the answer to the call at an index: the
+// call is this agent's, is not answered yet, is the tool the result names when
+// it names one, and is the only call of this agent's still open just there.
+func (s *Scrollback) answers(at int, result ui.Event) bool {
+	call := s.entries[at]
+	if call.Event.Kind != ui.KindToolStart || call.result != nil || call.Event.Agent != result.Agent {
+		return false
+	}
+	if result.Tool != "" && result.Tool != call.Event.Tool {
+		return false
+	}
+	if open := s.openByAgent[result.Agent]; len(open) == 1 && open[0] == at {
+		return true
+	}
+	for i := at - 1; i >= 0; i-- {
+		prev := s.entries[i]
+		if prev.Event.Agent != result.Agent {
+			continue
+		}
+		switch {
+		case prev.Event.Kind == ui.KindToolStart && prev.result == nil:
+			return false
+		case prev.Event.Kind == ui.KindToolStart, decision(prev.Event.Kind):
+			continue
+		}
+		break
+	}
+	return true
+}
+
+// decision reports whether a kind is a ruling on a tool call: what sits between
+// a call and its result when the call was questioned.
+// restates reports whether a result under its call, with the decisions at
+// (call, end) between them, would only say again what is already on screen.
+//
+// The loop writes a gate's verdict twice: as the decision, and as the text of
+// the result it then returns to the model (agent recordCall logs both from
+// one Result.Text). Drawn as logged, a refusal was the same sentence on two
+// rows. The same holds for a file tool's "patched a.go (9 bytes)" under a call
+// already drawn as "Edited a.go".
+//
+// A result that carries a qualification of its own is never dropped: the grant
+// or the unrun check it names is drawn under it and nowhere else.
+func (s *Scrollback) restates(call, end int, result ui.Event, under bool) bool {
+	text := strings.TrimSpace(result.Text)
+	if text == "" || result.Qualified() {
+		return false
+	}
+	if under && !result.IsError && confirms(s.entries[call].Event, text) {
+		return true
+	}
+	for _, d := range s.entries[call+1 : end] {
+		if d.Event.Kind == ui.KindPolicy &&
+			d.Event.Agent == result.Agent &&
+			(result.CallID == "" || d.Event.CallID == "" || d.Event.CallID == result.CallID) &&
+			strings.TrimSpace(d.Event.Text) == text {
+			return true
+		}
+	}
+	return false
+}
+
+func decision(k ui.Kind) bool {
+	switch k {
+	case ui.KindPolicy, ui.KindApproval, ui.KindApprovalDone:
+		return true
+	}
+	return false
+}
+
+func foldable(ev ui.Event) bool {
+	switch ev.Kind {
+	case ui.KindReasoning:
+		// Always: a finished thought collapses to its heading whatever its
+		// length, so the transcript reads as what was done and not as what was
+		// considered on the way.
+		return true
+	case ui.KindToolResult:
+		// Whatever it printed: a result is drawn as one row, so even a single
+		// line of output can be more than the row shows.
+		return strings.TrimSpace(ev.Text) != ""
+	case ui.KindText, ui.KindTurnStart:
+		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200
+	case ui.KindNotice, ui.KindReport:
+		// What folds is the detail, the evidence behind the headline; the
+		// headline and any qualification stay drawn either way. See Entry.build.
+		return strings.TrimSpace(ev.Detail) != ""
+	}
+	return false
+}
+
+// gapBefore reports whether a blank row separates an entry from the one above.
+//
+// Every entry is a segment of its own and gets a blank row above it — what
+// was said, by the operator or the model, each notice, report and usage line —
+// so a run of startup warnings reads as separate statements rather than one
+// wall of text. The one exception is the work of a turn — thoughts, calls,
+// their results and the decisions on them — which stays one run of rows, a row
+// to a step, with what was asked above it and the reply below: a blank row
+// between every call would double a long turn's height without separating
+// anything the reader needs separated.
+func gapBefore(prev, cur *Entry) bool {
+	if isSlashCommand(prev) || isSlashCommand(cur) {
+		return true
+	}
+	work := func(k ui.Kind) bool {
+		switch k {
+		case ui.KindReasoning, ui.KindToolStart, ui.KindToolResult,
+			ui.KindPolicy, ui.KindApproval, ui.KindApprovalDone:
+			return true
+		}
+		return false
+	}
+	return !work(prev.Event.Kind) || !work(cur.Event.Kind)
+}
+
+// rows brings the flat row index at a width up to date and returns it.
+//
+// Only entries at or after the first one that changed are laid out again; the
+// rows before them are kept as they are. The theme is part of the key: an
+// entry's own cache already knows a theme switch from a width change, and a
+// layout that did not would go on drawing the old theme's rows.
+func (s *Scrollback) rows(th Theme, width int) []rowRef {
+	slot := s.slotFor(th.Name, width)
+	if slot.valid < len(s.entries) {
+		// When StackWork is active, a new work entry can change the header
+		// summary of an open work run that started earlier, so step valid back
+		// to the start of that contiguous work run.
+		if s.StackWork && slot.valid > 0 {
+			back := slot.valid
+			for back > 0 && workEntry(s.entries[back-1]) {
+				back--
+			}
+			if back < slot.valid {
+				slot.valid = back
+			}
+		}
+		// Rows are grouped by entry in order, so the stale ones are a suffix.
+		keep := len(slot.rows)
+		for keep > 0 && slot.rows[keep-1].entry >= slot.valid {
+			keep--
+		}
+		if (s.sel.Active || s.sel.Dragging) && (s.viewW == 0 || width == s.viewW) {
+			_, _, r1, _ := s.sel.Bounds()
+			if keep <= r1 {
+				s.sel.Clear()
+			}
+		}
+		out := slot.rows[:keep]
+		// The entry above, for the spacing: the nearest one that is drawn. A
+		// call absorbed by its result has no rows, and is not what an entry
+		// sits under.
+		above := slot.valid - 1
+		for above >= 0 && s.entries[above].absorbed {
+			above--
+		}
+		for i := slot.valid; i < len(s.entries); i++ {
+			if s.StackWork && workEntry(s.entries[i]) {
+				end := i + 1
+				for end < len(s.entries) && workEntry(s.entries[end]) {
+					end++
+				}
+				cap := buildWorkCapsule(s.entries, i, end)
+				if cap.visibleCount(s.entries) >= 2 {
+					if above >= 0 && gapBefore(s.entries[above], s.entries[i]) && !blankTail(out) {
+						out = append(out, rowRef{entry: i, gap: true, capsuleStart: -1})
+					}
+					expanded := s.expandedCapsules[i]
+					out = append(out, rowRef{
+						entry:        i,
+						line:         cap.headerLine(th, width, expanded),
+						first:        true,
+						capsuleStart: i,
+					})
+					if !expanded {
+						// Safety invariant: always show pinned blocks/failures/grants/degraded/warns.
+						for _, pi := range cap.pinned {
+							for j, l := range s.entries[pi].Lines(th, width) {
+								out = append(out, rowRef{entry: pi, line: l, first: j == 0, capsuleStart: -1})
+							}
+						}
+					} else {
+						for k := i; k < end; k++ {
+							if s.entries[k].absorbed {
+								continue
+							}
+							for j, l := range s.entries[k].Lines(th, width) {
+								out = append(out, rowRef{entry: k, line: l, first: j == 0, capsuleStart: -1})
+							}
+						}
+					}
+					above = end - 1
+					for above >= i && s.entries[above].absorbed {
+						above--
+					}
+					if above < i {
+						above = i
+					}
+					i = end - 1
+					continue
+				}
+			}
+
+			if s.entries[i].absorbed {
+				continue
+			}
+			// No spacer under a row that is already blank: a reply that ends in
+			// a line break leaves one, and two blank rows read as a section
+			// break the transcript does not have.
+			if above >= 0 && gapBefore(s.entries[above], s.entries[i]) && !blankTail(out) {
+				out = append(out, rowRef{entry: i, gap: true, capsuleStart: -1})
+			}
+			for j, l := range s.entries[i].Lines(th, width) {
+				out = append(out, rowRef{entry: i, line: l, first: j == 0, capsuleStart: -1})
+			}
+			above = i
+		}
+		slot.rows, slot.valid = out, len(s.entries)
+	}
+	s.layout = slot.rows
+	return slot.rows
+}
+
+// blankTail reports whether the last row laid out so far shows nothing.
+func blankTail(rows []rowRef) bool {
+	if len(rows) == 0 {
+		return true
+	}
+	last := rows[len(rows)-1]
+	if last.gap {
+		return true
+	}
+	for _, span := range last.line {
+		if strings.TrimSpace(span.Text) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// slotFor finds the layout slot for a width and theme, claiming the less
+// recently used one when neither matches.
+func (s *Scrollback) slotFor(theme string, width int) *layoutSlot {
+	s.useTick++
+	pick := -1
+	for i := range s.slots {
+		if s.slots[i].used && s.slots[i].width == width && s.slots[i].theme == theme && s.slots[i].stackWork == s.StackWork {
+			pick = i
+			break
+		}
+	}
+	if pick < 0 {
+		pick = 0
+		if s.slotUse[1] < s.slotUse[0] {
+			pick = 1
+		}
+		// The row slice is reused rather than reallocated; a slot changes
+		// width on a resize, and the rows it held are all replaced.
+		s.slots[pick] = layoutSlot{rows: s.slots[pick].rows[:0], width: width, theme: theme, stackWork: s.StackWork, used: true}
+	}
+	s.slotUse[pick] = s.useTick
+	return &s.slots[pick]
+}
+
+// retain releases any slot this frame cannot use. A slot left at a width the
+// pane no longer has would otherwise hold a second copy of every rendered row
+// alive until some later width happened to claim it.
+func (s *Scrollback) retain(theme string, w1, w2 int) {
+	for i := range s.slots {
+		sl := &s.slots[i]
+		if sl.used && (sl.theme != theme || sl.stackWork != s.StackWork || (sl.width != w1 && sl.width != w2)) {
+			s.slots[i] = layoutSlot{}
+		}
+	}
+}
+
+// changed marks entry i, and every entry after it, as needing to be laid out
+// again in every slot.
+func (s *Scrollback) changed(i int) {
+	for k := range s.slots {
+		if s.slots[k].valid > i {
+			s.slots[k].valid = i
+		}
+	}
+}
+
+// layoutTotal is the row count from the last draw.
+//
+// Scrolling needs a total, and the total depends on the width the transcript
+// was last laid out at. Recomputing it here from a width the caller guessed
+// would let a key press and the next frame disagree about how far the content
+// extends, which shows up as a viewport that will not reach its own bottom.
+func (s *Scrollback) layoutTotal() int {
+	n := len(s.layout)
+	if s.dropped > 0 {
+		n++
+	}
+	return n
+}
+
+// touch marks the whole layout stale, for a change that can alter any entry's
+// rendering — folding everything, or retiring entries off the front.
+func (s *Scrollback) touch() { s.changed(0) }
+
+// Viewport is the row count of the last drawn frame, or a usable minimum
+// before anything has been drawn.
+func (s *Scrollback) Viewport() int {
+	if s.view.H > 0 {
+		return s.view.H
+	}
+	return 1
+}
+
+// ScrollBy moves the viewport by n rows, clearing follow when it moves up.
+func (s *Scrollback) ScrollBy(n int) {
+	viewport, total := s.Viewport(), s.layoutTotal()
+	s.scroll += n
+	s.clamp(viewport, total)
+	s.follow = s.scroll >= maxScroll(viewport, total)
+}
+
+// ScrollToBottom pins the viewport to the newest row.
+func (s *Scrollback) ScrollToBottom() {
+	s.scroll = maxScroll(s.Viewport(), s.layoutTotal())
+	s.follow = true
+}
+
+// ScrollToTop moves to the oldest row.
+func (s *Scrollback) ScrollToTop() {
+	s.scroll = 0
+	s.follow = false
+}
+
+// ScrollToFraction moves the viewport to a fraction of its travel — what a
+// dragged scrollbar thumb asks for. The geometry is the last drawn frame's,
+// as with a click: two copies of the layout arithmetic are two chances for
+// the thumb and the viewport to disagree.
+func (s *Scrollback) ScrollToFraction(frac float64) {
+	viewport, total := s.Viewport(), s.layoutTotal()
+	if frac < 0 {
+		frac = 0
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	ms := maxScroll(viewport, total)
+	s.scroll = int(float64(ms)*frac + 0.5)
+	s.follow = s.scroll >= ms
+	s.clamp(viewport, total)
+}
+
+func (s *Scrollback) clamp(viewport, total int) {
+	if s.scroll > maxScroll(viewport, total) {
+		s.scroll = maxScroll(viewport, total)
+	}
+	if s.scroll < 0 {
+		s.scroll = 0
+	}
+}
+
+func maxScroll(viewport, total int) int {
+	if total <= viewport {
+		return 0
+	}
+	return total - viewport
+}
+
+// selectStop identifies a single keyboard-navigable stop: either a work capsule
+// header row (header == true, at capsule start) or an entry row (header == false).
+type selectStop struct {
+	entry  int
+	header bool
+}
+
+// rowSelected reports whether r belongs to the currently selected stop.
+func (s *Scrollback) rowSelected(r rowRef) bool {
+	return !r.gap && s.selected >= 0 && r.entry == s.selected && (r.capsuleStart >= 0) == s.selectedHeader
+}
+
+// capsuleRange returns the [start, end) entry range of the work capsule that
+// encloses idx when StackWork is active and the run has at least 2 visible
+// entries.
+func (s *Scrollback) capsuleRange(idx int) (start, end int, ok bool) {
+	if !s.StackWork || idx < 0 || idx >= len(s.entries) || !workEntry(s.entries[idx]) {
+		return -1, -1, false
+	}
+	start = idx
+	for start > 0 && workEntry(s.entries[start-1]) {
+		start--
+	}
+	end = idx + 1
+	for end < len(s.entries) && workEntry(s.entries[end]) {
+		end++
+	}
+	visible := 0
+	for k := start; k < end; k++ {
+		if !s.entries[k].absorbed {
+			visible++
+			if visible >= 2 {
+				return start, end, true
+			}
+		}
+	}
+	return -1, -1, false
+}
+
+// capsuleOf returns the start entry index of the work capsule enclosing idx,
+// or -1 if idx is not inside a stacked work capsule.
+func (s *Scrollback) capsuleOf(idx int) int {
+	start, _, ok := s.capsuleRange(idx)
+	if !ok {
+		return -1
+	}
+	return start
+}
+
+// reasoningHiddenInCollapsedCapsule reports whether a live reasoning entry at
+// the tail of entries is folded inside a collapsed work capsule and is not
+// safety-pinned, so appending text to it cannot change the capsule header or
+// any pinned rows.
+func (s *Scrollback) reasoningHiddenInCollapsedCapsule(idx int, e *Entry) bool {
+	if !s.StackWork || e.Event.Kind != ui.KindReasoning || !e.live || isEntryPinned(e) {
+		return false
+	}
+	start, end, ok := s.capsuleRange(idx)
+	if !ok || end != len(s.entries) || s.expandedCapsules[start] {
+		return false
+	}
+	return true
+}
+
+// stopSelectable reports whether the (entry, header) stop currently has a
+// visible row that keyboard navigation can land on. Collapsed capsules expose
+// their header row (at capsule start) and any safety-pinned rows inside them.
+func (s *Scrollback) stopSelectable(idx int, header bool) bool {
+	if idx < 0 || idx >= len(s.entries) {
+		return false
+	}
+	if start, _, ok := s.capsuleRange(idx); ok {
+		if header {
+			return idx == start
+		}
+		if s.expandedCapsules[start] {
+			return !s.entries[idx].absorbed
+		}
+		return isEntryPinned(s.entries[idx])
+	}
+	if header {
+		return false
+	}
+	return !s.entries[idx].absorbed
+}
+
+// stepStop advances from cur by one selectable stop in dir (+1 down, -1 up).
+// Within the same entry index, the capsule header (header=true) sits above the
+// entry's own row (header=false).
+func (s *Scrollback) stepStop(cur selectStop, dir int) (selectStop, bool) {
+	if dir > 0 {
+		if cur.header && s.stopSelectable(cur.entry, false) {
+			return selectStop{entry: cur.entry, header: false}, true
+		}
+		for i := cur.entry + 1; i < len(s.entries); i++ {
+			if s.stopSelectable(i, true) {
+				return selectStop{entry: i, header: true}, true
+			}
+			if s.stopSelectable(i, false) {
+				return selectStop{entry: i, header: false}, true
+			}
+		}
+		return selectStop{}, false
+	}
+	if !cur.header && s.stopSelectable(cur.entry, true) {
+		return selectStop{entry: cur.entry, header: true}, true
+	}
+	for i := cur.entry - 1; i >= 0; i-- {
+		if s.stopSelectable(i, false) {
+			return selectStop{entry: i, header: false}, true
+		}
+		if s.stopSelectable(i, true) {
+			return selectStop{entry: i, header: true}, true
+		}
+	}
+	return selectStop{}, false
+}
+
+func (s *Scrollback) snapSelected(primaryDir int) {
+	if s.selected >= 0 && s.selected < len(s.entries) {
+		if s.stopSelectable(s.selected, s.selectedHeader) {
+			return
+		}
+		if s.stopSelectable(s.selected, !s.selectedHeader) {
+			s.selectedHeader = !s.selectedHeader
+			return
+		}
+	}
+	cur := selectStop{entry: s.selected, header: s.selectedHeader}
+	if cur.entry < 0 {
+		cur.entry = 0
+		cur.header = true
+	} else if cur.entry >= len(s.entries) {
+		cur.entry = len(s.entries) - 1
+		cur.header = false
+	}
+	for _, dir := range []int{primaryDir, -primaryDir} {
+		if next, ok := s.stepStop(cur, dir); ok {
+			s.selected = next.entry
+			s.selectedHeader = next.header
+			return
+		}
+	}
+	s.selected = -1
+	s.selectedHeader = false
+}
+
+// SelectDelta moves the selection by n visible stops and scrolls it into view.
+// Collapsed work capsules are traversed as header + pinned stops without
+// auto-expanding them; only search and explicit Enter expand capsules.
+func (s *Scrollback) SelectDelta(n int, th Theme) {
+	if len(s.entries) == 0 {
+		return
+	}
+	if s.selected < 0 {
+		// Entering selection from the bottom selects the newest selectable
+		// stop, which is what the operator was already looking at.
+		for i := len(s.entries) - 1; i >= 0; i-- {
+			if s.stopSelectable(i, false) {
+				s.selected = i
+				s.selectedHeader = false
+				s.revealSelected(th)
+				return
+			}
+			if s.stopSelectable(i, true) {
+				s.selected = i
+				s.selectedHeader = true
+				s.revealSelected(th)
+				return
+			}
+		}
+		return
+	}
+	if s.selected >= len(s.entries) {
+		s.selected = len(s.entries) - 1
+		s.selectedHeader = false
+	}
+	if n == 0 {
+		if !s.stopSelectable(s.selected, s.selectedHeader) {
+			s.snapSelected(-1)
+		}
+		if s.selected >= 0 {
+			s.revealSelected(th)
+		}
+		return
+	}
+	dir := 1
+	steps := n
+	if n < 0 {
+		dir = -1
+		steps = -n
+	}
+	cur := selectStop{entry: s.selected, header: s.selectedHeader}
+	if !s.stopSelectable(cur.entry, cur.header) && s.stopSelectable(cur.entry, !cur.header) {
+		cur.header = !cur.header
+	}
+	for step := 0; step < steps; step++ {
+		next, ok := s.stepStop(cur, dir)
+		if !ok {
+			break
+		}
+		cur = next
+	}
+	s.selected = cur.entry
+	s.selectedHeader = cur.header
+	if !s.stopSelectable(s.selected, s.selectedHeader) {
+		s.snapSelected(dir)
+	}
+	if s.selected >= 0 {
+		s.revealSelected(th)
+	}
+}
+
+// SelectNone clears the selection and returns to following.
+func (s *Scrollback) SelectNone() {
+	s.selected = -1
+	s.selectedHeader = false
+}
+
+// RowAt maps a screen Y coordinate to a layout row index, returning false if
+// outside the rendered transcript rows.
+func (s *Scrollback) RowAt(y int) (int, bool) {
+	if s.view.H == 0 || y < s.view.Y || y >= s.view.Bottom() {
+		return -1, false
+	}
+	idx := s.scroll + (y - s.view.Y - s.pad)
+	if s.dropped > 0 {
+		idx--
+	}
+	if idx < 0 || idx >= len(s.layout) {
+		return -1, false
+	}
+	return idx, true
+}
+
+// ColAt maps a screen X coordinate to a viewport-relative column clamped to
+// the transcript body width.
+func (s *Scrollback) ColAt(x int) int {
+	col := x - s.view.X
+	if col < 0 {
+		return 0
+	}
+	if s.viewW > 0 && col >= s.viewW {
+		return s.viewW - 1
+	}
+	return col
+}
+
+// SelectAt selects whichever entry owns a screen row, for a mouse click.
+//
+// It reads the layout the last frame was built from rather than rebuilding one,
+// so the row the operator clicked is the row that was on screen.
+func (s *Scrollback) SelectAt(y int) bool {
+	idx, ok := s.RowAt(y)
+	if !ok {
+		return false
+	}
+	s.selected = s.layout[idx].entry
+	s.selectedHeader = s.layout[idx].capsuleStart >= 0
+	return true
+}
+
+// CapsuleAt reports the capsule start index if screen row y is a capsule header,
+// or -1 otherwise.
+func (s *Scrollback) CapsuleAt(y int) int {
+	idx, ok := s.RowAt(y)
+	if !ok {
+		return -1
+	}
+	return s.layout[idx].capsuleStart
+}
+
+// ToggleCapsule opens or closes the work capsule starting at startIdx.
+func (s *Scrollback) ToggleCapsule(startIdx int) bool {
+	start, end, ok := s.capsuleRange(startIdx)
+	if !ok || start != startIdx {
+		return false
+	}
+	if s.expandedCapsules == nil {
+		s.expandedCapsules = map[int]bool{}
+	}
+	open := !s.expandedCapsules[startIdx]
+	s.expandedCapsules[startIdx] = open
+	if !open && s.selected >= start && s.selected < end && !s.stopSelectable(s.selected, s.selectedHeader) {
+		s.selected = start
+		s.selectedHeader = true
+	}
+	s.sel.Clear()
+	s.changed(startIdx)
+	return true
+}
+
+// ToggleStackWork switches between compact stacked work capsules and the full
+// verbose work stream (Ctrl+O), returning the new StackWork value.
+func (s *Scrollback) ToggleStackWork() bool {
+	s.StackWork = !s.StackWork
+	if !s.StackWork {
+		s.selectedHeader = false
+		if s.selected >= 0 && !s.stopSelectable(s.selected, s.selectedHeader) {
+			s.snapSelected(1)
+		}
+	} else if s.selected >= 0 && !s.stopSelectable(s.selected, s.selectedHeader) {
+		if capStart := s.capsuleOf(s.selected); capStart >= 0 {
+			s.selected = capStart
+			s.selectedHeader = true
+		}
+	}
+	s.sel.Clear()
+	s.touch()
+	return s.StackWork
+}
+
+// HoverAt updates the hovered entry under screen point (x, y) and reports
+// whether it changed.
+func (s *Scrollback) HoverAt(x, y int) bool {
+	next := -1
+	if s.Contains(x, y) {
+		if idx, ok := s.RowAt(y); ok {
+			next = s.layout[idx].entry
+		}
+	}
+	if next == s.hoverEntry {
+		return false
+	}
+	s.hoverEntry = next
+	return true
+}
+
+// BeginDrag starts a cell-level text selection at screen point (x, y).
+func (s *Scrollback) BeginDrag(x, y int) bool {
+	row, ok := s.RowAt(y)
+	if !ok {
+		s.sel.Clear()
+		return false
+	}
+	s.sel.Begin(row, s.ColAt(x))
+	return true
+}
+
+// UpdateDrag extends a cell-level selection as the pointer moves, autoscrolling
+// when dragged past the top or bottom edge of the viewport.
+func (s *Scrollback) UpdateDrag(x, y int) bool {
+	if !s.sel.Dragging {
+		return false
+	}
+	row, ok := s.RowAt(y)
+	if !ok {
+		if len(s.layout) == 0 {
+			return false
+		}
+		switch {
+		case y < s.view.Y:
+			s.ScrollBy(-1)
+			row = s.scroll
+			if s.dropped > 0 {
+				row--
+			}
+		case y >= s.view.Bottom():
+			s.ScrollBy(1)
+			row = s.scroll + s.view.H - 1
+			if s.dropped > 0 {
+				row--
+			}
+		default:
+			row = 0
+		}
+		if row < 0 {
+			row = 0
+		}
+		if row >= len(s.layout) {
+			row = len(s.layout) - 1
+		}
+	}
+	return s.sel.Update(row, s.ColAt(x))
+}
+
+// EndDrag completes a drag and returns the extracted plain text if a non-empty
+// selection was dragged.
+func (s *Scrollback) EndDrag() string {
+	if !s.sel.End() {
+		return ""
+	}
+	return s.sel.Extract(s.layout)
+}
+
+// ClearSelection clears any active drag selection.
+func (s *Scrollback) ClearSelection() { s.sel.Clear() }
+
+// DragSelectedText returns the current drag-selected text, or empty if none.
+func (s *Scrollback) DragSelectedText() string {
+	if !s.sel.Active {
+		return ""
+	}
+	return s.sel.Extract(s.layout)
+}
+
+// Contains reports whether a screen point falls inside the last drawn viewport.
+func (s *Scrollback) Contains(x, y int) bool { return s.view.Contains(x, y) }
+
+// revealSelected scrolls until the selected entry's first row is visible.
+func (s *Scrollback) revealSelected(th Theme) {
+	viewport := s.Viewport()
+	width := s.viewW
+	if width <= 0 {
+		width = 80
+	}
+	rows := s.rows(th, width)
+	first, last := -1, -1
+	for i, r := range rows {
+		// The spacer above an entry is not part of it: revealing an entry means
+		// showing its first row, not the blank one before it.
+		if !s.rowSelected(r) {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		last = i
+	}
+	if first < 0 {
+		return
+	}
+	if first < s.scroll {
+		s.scroll = first
+	}
+	// Scrolling a tall entry to show its end would hide its beginning, which is
+	// where the marker and the summary are. Its head wins.
+	if last >= s.scroll+viewport {
+		s.scroll = last - viewport + 1
+		if s.scroll > first {
+			s.scroll = first
+		}
+	}
+	s.clamp(viewport, len(rows))
+	s.follow = s.scroll >= maxScroll(viewport, len(rows))
+}
+
+// ToggleFold folds or unfolds the selected entry (or its work capsule header).
+func (s *Scrollback) ToggleFold() bool {
+	if s.StackWork && s.selected >= 0 && s.capsuleOf(s.selected) == s.selected {
+		if s.selectedHeader || (!s.expandedCapsules[s.selected] && !isEntryPinned(s.entries[s.selected])) {
+			s.selectedHeader = true
+			return s.ToggleCapsule(s.selected)
+		}
+	}
+	e := s.Selected()
+	if e == nil || !e.Foldable {
+		return false
+	}
+	e.Folded = !e.Folded
+	e.foldSet = true
+	s.sel.Clear()
+	s.changed(s.selected)
+	return true
+}
+
+// SetFoldAll folds or unfolds everything foldable (and collapses/expands work capsules).
+func (s *Scrollback) SetFoldAll(folded bool) {
+	if s.StackWork {
+		if folded {
+			s.expandedCapsules = nil
+		} else {
+			if s.expandedCapsules == nil {
+				s.expandedCapsules = map[int]bool{}
+			}
+			for i := 0; i < len(s.entries); i++ {
+				if start, end, ok := s.capsuleRange(i); ok && start == i {
+					s.expandedCapsules[start] = true
+					i = end - 1
+				}
+			}
+		}
+	}
+	for _, e := range s.entries {
+		if e.Foldable {
+			e.Folded = folded
+			e.foldSet = true
+		}
+	}
+	if folded && s.selected >= 0 && !s.stopSelectable(s.selected, s.selectedHeader) {
+		if capStart := s.capsuleOf(s.selected); capStart >= 0 {
+			s.selected = capStart
+			s.selectedHeader = true
+		}
+	}
+	s.sel.Clear()
+	s.touch()
+}
+
+// SelectedText is the selected entry's body, for copying.
+// If the entry contains exactly one fenced code block, it extracts only the inner code.
+func (s *Scrollback) SelectedText() string {
+	e := s.Selected()
+	if e == nil {
+		return ""
+	}
+	raw := e.text()
+	first := strings.Index(raw, "```")
+	if first >= 0 {
+		afterFirst := raw[first+3:]
+		if nl := strings.IndexByte(afterFirst, '\n'); nl >= 0 {
+			rest := afterFirst[nl+1:]
+			if end := strings.Index(rest, "```"); end >= 0 {
+				if !strings.Contains(rest[end+3:], "```") {
+					return strings.TrimRight(rest[:end], "\r\n")
+				}
+			}
+		}
+	}
+	return raw
+}
+
+// SearchQuery returns the active search query.
+func (s *Scrollback) SearchQuery() string { return s.searchQuery }
+
+// MatchCount returns the number of matches for the active search.
+func (s *Scrollback) MatchCount() int { return len(s.matches) }
+
+// SearchStatus returns a label describing match position.
+func (s *Scrollback) SearchStatus() string {
+	if s.searchQuery == "" {
+		return ""
+	}
+	if len(s.matches) == 0 {
+		return "no matches: " + s.searchQuery
+	}
+	return "match " + itoa(s.matchIdx+1) + " of " + itoa(len(s.matches)) + ": " + s.searchQuery
+}
+
+// SetSearch filters entries matching the query and jumps to the nearest match.
+func (s *Scrollback) SetSearch(query string, th Theme) bool {
+	s.searchQuery = strings.TrimSpace(query)
+	s.matches = nil
+	s.matchIdx = 0
+	if s.searchQuery == "" {
+		return false
+	}
+	qLower := strings.ToLower(s.searchQuery)
+	// Each entry's lowered text is kept between searches. Typing a query runs
+	// this once per keystroke, and lowering every entry's whole text each time
+	// copied the transcript per key — a large tool result alone is megabytes.
+	for i, e := range s.entries {
+		// A call drawn on its result's row has none of its own to jump to.
+		if !e.absorbed && strings.Contains(e.lowerText(), qLower) {
+			s.matches = append(s.matches, i)
+		}
+	}
+	if len(s.matches) == 0 {
+		return false
+	}
+	// Select the first match at or after current selection, or match 0
+	s.matchIdx = 0
+	if s.selected >= 0 {
+		for mIdx, eIdx := range s.matches {
+			if eIdx >= s.selected {
+				s.matchIdx = mIdx
+				break
+			}
+		}
+	}
+	s.revealMatch(s.matches[s.matchIdx], th)
+	return true
+}
+
+// revealMatch selects idx, expanding any enclosing collapsed work capsule and
+// unfolding the entry if folded so the matched text is visible on screen.
+func (s *Scrollback) revealMatch(idx int, th Theme) {
+	if idx < 0 || idx >= len(s.entries) {
+		return
+	}
+	s.selected = idx
+	s.selectedHeader = false
+	if capStart := s.capsuleOf(idx); capStart >= 0 && !s.expandedCapsules[capStart] {
+		if s.expandedCapsules == nil {
+			s.expandedCapsules = map[int]bool{}
+		}
+		s.expandedCapsules[capStart] = true
+		s.sel.Clear()
+		s.changed(capStart)
+	}
+	if s.entries[idx].Foldable && s.entries[idx].Folded {
+		s.entries[idx].Folded = false
+		s.sel.Clear()
+		s.changed(idx)
+	}
+	s.revealSelected(th)
+}
+
+// NextMatch jumps to the next search match.
+func (s *Scrollback) NextMatch(th Theme) bool {
+	if len(s.matches) == 0 {
+		return false
+	}
+	s.matchIdx = (s.matchIdx + 1) % len(s.matches)
+	s.revealMatch(s.matches[s.matchIdx], th)
+	return true
+}
+
+// PrevMatch jumps to the previous search match.
+func (s *Scrollback) PrevMatch(th Theme) bool {
+	if len(s.matches) == 0 {
+		return false
+	}
+	s.matchIdx = (s.matchIdx - 1 + len(s.matches)) % len(s.matches)
+	s.revealMatch(s.matches[s.matchIdx], th)
+	return true
+}
+
+// ClearSearch clears the active search query.
+func (s *Scrollback) ClearSearch() {
+	s.searchQuery = ""
+	s.matches = nil
+	s.matchIdx = 0
+}
+
+func (s *Scrollback) isMatch(entryIdx int) bool {
+	for _, m := range s.matches {
+		if m == entryIdx {
+			return true
+		}
+	}
+	return false
+}
+
+// Draw paints the viewport.
+//
+// Returns the total row count, which the caller needs for the scrollbar and for
+// the next scroll clamp.
+func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused bool) int {
+	if r.Empty() {
+		s.barCol = -1
+		return 0
+	}
+	// Capture the top visible entry and intra-entry row offset before reflowing
+	// so manual scroll stays anchored across width changes.
+	anchorEntry := -1
+	anchorOffset := 0
+	if s.viewW > 0 && !s.follow && len(s.entries) > 0 {
+		prevLayout := s.layout
+		if len(prevLayout) == 0 {
+			prevLayout = s.rows(th, s.viewW)
+		}
+		idx := s.scroll
+		if s.dropped > 0 {
+			idx--
+		}
+		if idx >= 0 && idx < len(prevLayout) {
+			anchorEntry = prevLayout[idx].entry
+			if !prevLayout[idx].gap {
+				for j := idx - 1; j >= 0 && prevLayout[j].entry == anchorEntry && !prevLayout[j].gap; j-- {
+					anchorOffset++
+				}
+			}
+		}
+	}
+
+	body := r
+	s.retain(th.Name, r.W-1, r.W)
+	// A scrollbar column is reserved only when there is something to scroll,
+	// so a short transcript uses the full width.
+	rows := s.rows(th, r.W-1)
+	total := len(rows)
+	if s.dropped > 0 {
+		total++
+	}
+	scrollable := total > r.H
+	if !scrollable {
+		rows = s.rows(th, r.W)
+		s.barCol = -1
+	} else {
+		body = render.Rect{X: r.X, Y: r.Y, W: r.W - 1, H: r.H}
+		s.barCol = r.Right() - 1
+	}
+
+	if s.viewW > 0 && body.W != s.viewW {
+		s.sel.Clear()
+		if !s.follow && anchorEntry >= 0 {
+			if mapped, ok := anchorScrollRow(rows, anchorEntry, anchorOffset, s.dropped > 0); ok {
+				s.scroll = mapped
+			}
+		}
+	}
+	s.view, s.viewW = body, body.W
+	if s.follow {
+		s.scroll = maxScroll(r.H, total)
+	}
+	s.clamp(r.H, total)
+
+	b.Fill(r, ' ', th.Base())
+
+	// Content shorter than the pane sits against the bottom, next to the
+	// composer, rather than stranded at the top under a band of empty rows. A
+	// transcript grows downward toward the thing you type into; top-aligning a
+	// short one puts the newest line furthest from where the eye already is.
+	s.pad = 0
+	if total < r.H {
+		s.pad = r.H - total
+	}
+	row := s.pad
+	if s.dropped > 0 && s.scroll == 0 {
+		// Never silent. A transcript missing its beginning must say so where
+		// the beginning was.
+		render.Styled(
+			th.Glyphs().Ellipsis+" "+itoa(s.dropped)+" earlier entries retired by the retention bound",
+			th.Status(StatusDegraded),
+		).DrawIn(b, render.Rect{X: body.X, Y: body.Y + row, W: body.W, H: 1})
+		row++
+	}
+
+	start := s.scroll
+	if s.dropped > 0 {
+		start = s.scroll - 1
+		if start < 0 {
+			start = 0
+		}
+	}
+	for i := start; i < len(rows) && row < r.H; i++ {
+		if rows[i].gap {
+			// Blank, and left out of the selection and search tints: a
+			// highlight that ran up into the spacer would read as one more row
+			// of the entry.
+			row++
+			continue
+		}
+		line := rows[i].line
+		y := body.Y + row
+		line.Truncate(body.W).Draw(b, body.X, y)
+		if s.searchQuery != "" && s.isMatch(rows[i].entry) && rows[i].capsuleStart < 0 && !s.rowSelected(rows[i]) {
+			// A lighter wash of the selection's own colour for the other
+			// matches, so the selected one is the stronger of the same thing.
+			band := render.Rect{X: r.X, Y: y, W: r.W, H: 1}
+			th.HighlightSearchMatch(b, band)
+		}
+		if s.rowSelected(rows[i]) {
+			// A tint rather than a fill, so the severity colouring underneath —
+			// which is the thing the operator is selecting in order to read —
+			// survives the highlight.
+			band := render.Rect{X: r.X, Y: y, W: r.W, H: 1}
+			th.HighlightSelectedBand(b, band)
+			if focused && rows[i].first {
+				b.SetString(r.X, y, th.Glyphs().Caret, th.SelectionStyle(render.Style{Fg: th.Accent, Bg: th.Bg}))
+			}
+		} else if s.hoverEntry >= 0 && rows[i].entry == s.hoverEntry && rows[i].capsuleStart >= 0 {
+			// Gentle hover wash on interactive capsule headers so they read as clickable.
+			band := render.Rect{X: body.X, Y: y, W: body.W, H: 1}
+			th.HighlightHoverBand(b, band)
+		}
+		if c0, c1, ok := s.sel.RowSpan(i, body.W); ok {
+			band := render.Rect{X: body.X + c0, Y: y, W: c1 - c0 + 1, H: 1}
+			th.HighlightDragSpan(b, band)
+		}
+		row++
+	}
+
+	if scrollable {
+		drawScrollbar(b, render.Rect{X: r.Right() - 1, Y: r.Y, W: 1, H: r.H}, s.scroll, r.H, total, th)
+	}
+	return total
+}
+
+// anchorScrollRow maps an entry index and intra-entry non-gap row offset into
+// rows after a width change, clamping offset to the entry's last row so a
+// wider reflow does not spill into the following entry.
+func anchorScrollRow(rows []rowRef, entry, offset int, hasDropped bool) (int, bool) {
+	first, last := -1, -1
+	for i := range rows {
+		if rows[i].gap {
+			continue
+		}
+		if rows[i].entry == entry {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		} else if first >= 0 {
+			break
+		}
+	}
+	if first < 0 {
+		return 0, false
+	}
+	target := first + offset
+	if target > last {
+		target = last
+	}
+	if hasDropped {
+		target++
+	}
+	return target, true
+}
+
+// drawScrollbar paints a proportional thumb.
+func drawScrollbar(b *render.Buffer, r render.Rect, offset, viewport, total int, th Theme) {
+	if r.Empty() || total <= 0 {
+		return
+	}
+	// The track is empty and only the thumb is drawn. A rule down every row of
+	// the pane was a second border beside the transcript, and the brightest
+	// thing in the column least worth looking at. Position reads from the thumb
+	// alone, and the column still takes a click anywhere along it.
+	track := render.Style{Fg: th.Border, Bg: th.Bg}
+	thumb := render.Style{Fg: th.FgSubtle, Bg: th.Bg}
+	glyph := " "
+	block := "┃"
+	if !th.Unicode {
+		block = "#"
+	}
+
+	size := r.H * viewport / total
+	if size < 1 {
+		size = 1
+	}
+	maxOff := maxScroll(viewport, total)
+	pos := 0
+	if maxOff > 0 {
+		pos = (r.H - size) * offset / maxOff
+	}
+	for i := 0; i < r.H; i++ {
+		if i >= pos && i < pos+size {
+			b.SetString(r.X, r.Y+i, block, thumb)
+		} else {
+			b.SetString(r.X, r.Y+i, glyph, track)
+		}
+	}
+}

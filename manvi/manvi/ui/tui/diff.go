@@ -1,0 +1,695 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+)
+
+// codeBlock represents one fenced code block extracted from Markdown prose.
+type codeBlock struct {
+	Index int
+	Lang  string
+	Code  string
+}
+
+// extractCodeBlocks returns every fenced code block in text, in order.
+func extractCodeBlocks(text string) []codeBlock {
+	var blocks []codeBlock
+	inFence := false
+	lang := ""
+	var cur []string
+	for _, raw := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "```") {
+			if !inFence {
+				inFence = true
+				lang = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "```")))
+				cur = cur[:0]
+			} else {
+				blocks = append(blocks, codeBlock{
+					Index: len(blocks) + 1,
+					Lang:  lang,
+					Code:  strings.Join(cur, "\n"),
+				})
+				inFence = false
+				lang = ""
+				cur = cur[:0]
+			}
+			continue
+		}
+		if inFence {
+			cur = append(cur, raw)
+		}
+	}
+	return blocks
+}
+
+// fileEdit summarizes a file modification recorded in a tool call's arguments.
+type fileEdit struct {
+	Path          string
+	Tool          string
+	Added         int
+	Removed       int
+	Before        string
+	After         string
+	Entry         int
+	StartLine     int
+	AllowMultiple bool
+	HasBaseline   bool
+}
+
+func intField(fields map[string]any, key string) int {
+	switch v := fields[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	}
+	return 0
+}
+
+func countLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(strings.TrimRight(s, "\n"), "\n") + 1
+}
+
+func opsLineCounts(ops []diffOp) (added, removed int) {
+	for _, op := range ops {
+		switch op.kind {
+		case '+':
+			added++
+		case '-':
+			removed++
+		}
+	}
+	return added, removed
+}
+
+// extractFileEdit extracts a structured edit from a patch_file, write_file, or
+// delete_file tool call event, or returns ok=false if the event is not a file edit.
+func extractFileEdit(ev ui.Event, entryIdx int) (fileEdit, bool) {
+	name := strings.TrimPrefix(ev.Tool, toolPrefix)
+	fields := callArgs(ev)
+	if len(fields) == 0 {
+		return fileEdit{}, false
+	}
+	path, _ := fields["path"].(string)
+	if path == "" {
+		path, _ = fields["file_path"].(string)
+	}
+	if path == "" {
+		return fileEdit{}, false
+	}
+	switch name {
+	case "patch_file":
+		before, okB := fields["target_content"].(string)
+		after, okA := fields["replacement_content"].(string)
+		if !okB || !okA {
+			return fileEdit{}, false
+		}
+		allowMultiple, _ := fields["allow_multiple"].(bool)
+		added, removed := diffLineCounts(before, after)
+		startLine := intField(fields, "start_line")
+		if startLine < 0 {
+			startLine = 0
+		}
+		return fileEdit{
+			Path: path, Tool: name, Added: added, Removed: removed,
+			Before: before, After: after, Entry: entryIdx,
+			StartLine: startLine, AllowMultiple: allowMultiple,
+		}, true
+	case "write_file":
+		content, ok := fields["content"].(string)
+		if !ok {
+			return fileEdit{}, false
+		}
+		return fileEdit{
+			Path: path, Tool: name, Added: countLines(content),
+			Before: "", After: content, Entry: entryIdx,
+		}, true
+	case "delete_file":
+		return fileEdit{
+			Path: path, Tool: name, Entry: entryIdx,
+		}, true
+	}
+	return fileEdit{}, false
+}
+
+// diffOp is a single line operation in a synthesized diff.
+type diffOp struct {
+	kind byte // ' ', '-', '+'
+	text string
+	oldN int
+	newN int
+}
+
+// computeLineDiff produces a line-level diff between before and after using
+// common-prefix/suffix trimming + bounded LCS so large edits stay fast.
+func computeLineDiff(before, after string) []diffOp {
+	split := func(s string) []string {
+		if s == "" {
+			return nil
+		}
+		return strings.Split(strings.TrimRight(s, "\n"), "\n")
+	}
+	a, b := split(before), split(after)
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+
+	// Trim shared prefix and suffix first (common in patch_file context).
+	pref := 0
+	for pref < len(a) && pref < len(b) && a[pref] == b[pref] {
+		pref++
+	}
+	aEnd, bEnd := len(a), len(b)
+	for aEnd > pref && bEnd > pref && a[aEnd-1] == b[bEnd-1] {
+		aEnd--
+		bEnd--
+	}
+
+	var ops []diffOp
+	// Keep up to 2 lines of leading context.
+	ctxStart := pref - 2
+	if ctxStart < 0 {
+		ctxStart = 0
+	}
+	for i := ctxStart; i < pref; i++ {
+		ops = append(ops, diffOp{kind: ' ', text: a[i], oldN: i + 1, newN: i + 1})
+	}
+
+	midA, midB := a[pref:aEnd], b[pref:bEnd]
+	// For moderate middle spans use LCS; for huge blocks emit delete+insert cleanly.
+	if len(midA)*len(midB) <= 40000 && len(midA) > 0 && len(midB) > 0 {
+		ops = append(ops, lcsDiff(midA, midB, pref+1, pref+1)...)
+	} else {
+		for i, l := range midA {
+			ops = append(ops, diffOp{kind: '-', text: l, oldN: pref + i + 1})
+		}
+		for i, l := range midB {
+			ops = append(ops, diffOp{kind: '+', text: l, newN: pref + i + 1})
+		}
+	}
+
+	// Keep up to 2 lines of trailing context.
+	tailCount := len(a) - aEnd
+	if tailCount > 2 {
+		tailCount = 2
+	}
+	for i := 0; i < tailCount; i++ {
+		ops = append(ops, diffOp{
+			kind: ' ',
+			text: a[aEnd+i],
+			oldN: aEnd + i + 1,
+			newN: bEnd + i + 1,
+		})
+	}
+	return ops
+}
+
+func lcsDiff(a, b []string, oldBase, newBase int) []diffOp {
+	m, n := len(a), len(b)
+	dp := make([][]int, m+1)
+	for i := range dp {
+		dp[i] = make([]int, n+1)
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+	var ops []diffOp
+	i, j := 0, 0
+	for i < m && j < n {
+		switch {
+		case a[i] == b[j]:
+			ops = append(ops, diffOp{kind: ' ', text: a[i], oldN: oldBase + i, newN: newBase + j})
+			i++
+			j++
+		case dp[i+1][j] >= dp[i][j+1]:
+			ops = append(ops, diffOp{kind: '-', text: a[i], oldN: oldBase + i})
+			i++
+		default:
+			ops = append(ops, diffOp{kind: '+', text: b[j], newN: newBase + j})
+			j++
+		}
+	}
+	for ; i < m; i++ {
+		ops = append(ops, diffOp{kind: '-', text: a[i], oldN: oldBase + i})
+	}
+	for ; j < n; j++ {
+		ops = append(ops, diffOp{kind: '+', text: b[j], newN: newBase + j})
+	}
+	return ops
+}
+
+type diffHunk struct {
+	oldStart int
+	oldCount int
+	newStart int
+	newCount int
+	ops      []diffOp
+}
+
+// groupDiffHunks splits flat diff operations into contiguous unified diff hunks
+// with up to ctxLines lines of surrounding context on each side.
+func groupDiffHunks(ops []diffOp, lineOffset int, pureCreate, pureDelete bool) []diffHunk {
+	const ctxLines = 2
+	// Locate indices of all changed operations.
+	var changed []int
+	for i, op := range ops {
+		if op.kind != ' ' {
+			changed = append(changed, i)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+
+	var hunks []diffHunk
+	i := 0
+	for i < len(changed) {
+		start := changed[i] - ctxLines
+		if start < 0 {
+			start = 0
+		}
+		end := changed[i] + ctxLines
+		if end >= len(ops) {
+			end = len(ops) - 1
+		}
+		i++
+		for i < len(changed) && changed[i]-ctxLines <= end+1 {
+			end = changed[i] + ctxLines
+			if end >= len(ops) {
+				end = len(ops) - 1
+			}
+			i++
+		}
+
+		slice := ops[start : end+1]
+		var oldCount, newCount int
+		firstOld, firstNew := 0, 0
+		for _, op := range slice {
+			if op.kind == ' ' || op.kind == '-' {
+				if firstOld == 0 {
+					firstOld = op.oldN
+				}
+				oldCount++
+			}
+			if op.kind == ' ' || op.kind == '+' {
+				if firstNew == 0 {
+					firstNew = op.newN
+				}
+				newCount++
+			}
+		}
+
+		var oldStart, newStart int
+		if oldCount > 0 {
+			oldStart = firstOld + lineOffset
+		} else if pureCreate {
+			oldStart = 0
+		} else if firstNew > 0 {
+			oldStart = firstNew - 1 + lineOffset
+		}
+		if newCount > 0 {
+			newStart = firstNew + lineOffset
+		} else if pureDelete {
+			newStart = 0
+		} else if firstOld > 0 {
+			newStart = firstOld - 1 + lineOffset
+		}
+
+		hunks = append(hunks, diffHunk{
+			oldStart: oldStart,
+			oldCount: oldCount,
+			newStart: newStart,
+			newCount: newCount,
+			ops:      slice,
+		})
+	}
+	return hunks
+}
+
+// formatUnifiedDiffText produces standard unified diff text suitable for copying.
+func formatUnifiedDiffText(ed fileEdit) string {
+	ops := computeLineDiff(ed.Before, ed.After)
+	pureDelete := ed.Tool == "delete_file"
+	pureCreate := !pureDelete && ed.Before == "" && !ed.HasBaseline
+	lineOffset := 0
+	if ed.StartLine > 1 {
+		lineOffset = ed.StartLine - 1
+	}
+
+	var b strings.Builder
+	switch {
+	case pureDelete:
+		fmt.Fprintf(&b, "--- a/%s\n+++ /dev/null\n", ed.Path)
+	case pureCreate:
+		fmt.Fprintf(&b, "--- /dev/null\n+++ b/%s\n", ed.Path)
+	default:
+		fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", ed.Path, ed.Path)
+	}
+
+	for _, h := range groupDiffHunks(ops, lineOffset, pureCreate, pureDelete) {
+		fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", h.oldStart, h.oldCount, h.newStart, h.newCount)
+		for _, op := range h.ops {
+			b.WriteByte(op.kind)
+			b.WriteString(op.text)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// renderEditDiff renders a fileEdit as either a clean side-by-side Before/After
+// diff (when width >= 110 and both sides exist) or a crisp unified diff with
+// hairline file header, compact line numbers, and soft-wrapped continuation rows.
+func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Line {
+	ops := computeLineDiff(ed.Before, ed.After)
+	if len(ops) == 0 && ed.Tool != "delete_file" {
+		return nil
+	}
+	if width < 20 {
+		width = 20
+	}
+	g := th.Glyphs()
+	headerBar := "─"
+	if !th.Unicode {
+		headerBar = "-"
+	}
+	hdr := render.Styled(headerBar+" diff ", th.Subtle()).
+		Append(ed.Path, th.Status(StatusInfo))
+	if ed.Tool == "delete_file" {
+		hdr = hdr.Append("  D", render.Style{Fg: th.Danger, Bg: th.Bg})
+	}
+	if ed.Added > 0 {
+		hdr = hdr.Append("  +"+groupDigits(ed.Added), render.Style{Fg: th.Success, Bg: th.Bg})
+	}
+	if ed.Removed > 0 {
+		hdr = hdr.Append("  -"+groupDigits(ed.Removed), render.Style{Fg: th.Danger, Bg: th.Bg})
+	}
+	if ed.AllowMultiple && (ed.Added > 0 || ed.Removed > 0) {
+		hdr = hdr.Append(" /match", th.Subtle())
+	}
+	if fill := width - hdr.Width() - 1; fill > 2 {
+		hdr = hdr.Append(" "+strings.Repeat(headerBar, fill), render.Style{Fg: th.ruleColor(), Bg: th.Bg})
+	}
+	out := []render.Line{hdr.Truncate(width)}
+
+	rule := render.Styled(g.VBar+" ", render.Style{Fg: th.ruleColor(), Bg: th.Bg})
+	if len(ops) == 0 && ed.Tool == "delete_file" {
+		notice := render.WrapText("File deleted (no prior baseline in transcript)", max(1, width-rule.Width()), th.Subtle())
+		for _, n := range notice {
+			out = append(out, rule.Concat(n))
+		}
+		return out
+	}
+
+	lineOffset := 0
+	if ed.StartLine > 1 {
+		lineOffset = ed.StartLine - 1
+	}
+
+	// Side-by-side mode on wide viewports when there are both deletions and additions.
+	if width >= 110 && ed.Before != "" && ed.After != "" {
+		out = append(out, renderSideBySide(ops, lineOffset, th, width, maxLines)...)
+		return out
+	}
+
+	// Unified diff with compact old/new line numbers and soft-wrapped continuation rows.
+	scanLimit := len(ops)
+	if maxLines > 0 && scanLimit > maxLines {
+		scanLimit = maxLines
+	}
+	maxLineNum := 0
+	for _, op := range ops[:scanLimit] {
+		if op.oldN > 0 && op.oldN+lineOffset > maxLineNum {
+			maxLineNum = op.oldN + lineOffset
+		}
+		if op.newN > 0 && op.newN+lineOffset > maxLineNum {
+			maxLineNum = op.newN + lineOffset
+		}
+	}
+	numW := 2
+	for n := maxLineNum; n >= 100; n /= 10 {
+		numW++
+	}
+	blankNum := strings.Repeat(" ", numW)
+	gutterSt := th.Subtle()
+	// Prefix layout: rule (2) + oldN (numW) + " " (1) + newN (numW) + " " (1) + sign (2).
+	contPrefix := rule.Append(strings.Repeat(" ", numW+1+numW+1+2), gutterSt)
+	prefixW := contPrefix.Width()
+	codeW := width - prefixW
+	if codeW < 1 {
+		codeW = 1
+	}
+
+	rendered := 0
+	omittedRows := 0
+	for i, op := range ops {
+		if maxLines > 0 && rendered >= maxLines {
+			omittedRows += len(ops) - i
+			break
+		}
+		st := th.Muted()
+		sign := "  "
+		switch op.kind {
+		case '+':
+			st = render.Style{Fg: th.Success, Bg: th.Bg}
+			sign = "+ "
+		case '-':
+			st = render.Style{Fg: th.Danger, Bg: th.Bg}
+			sign = "- "
+		}
+		oldStr := blankNum
+		if (op.kind == ' ' || op.kind == '-') && op.oldN > 0 {
+			oldStr = fmt.Sprintf("%*d", numW, op.oldN+lineOffset)
+		}
+		newStr := blankNum
+		if (op.kind == ' ' || op.kind == '+') && op.newN > 0 {
+			newStr = fmt.Sprintf("%*d", numW, op.newN+lineOffset)
+		}
+		firstPrefix := rule.Append(oldStr+" "+newStr+" ", gutterSt).Append(sign, st)
+		txt := expandTabs(op.text)
+		wrapped := render.Styled(txt, st).Wrap(codeW)
+		if len(wrapped) == 0 {
+			wrapped = []render.Line{nil}
+		}
+		for j, seg := range wrapped {
+			if maxLines > 0 && rendered >= maxLines {
+				omittedRows += (len(wrapped) - j) + (len(ops) - i - 1)
+				break
+			}
+			if j == 0 {
+				out = append(out, firstPrefix.Concat(seg).Truncate(width))
+			} else {
+				out = append(out, contPrefix.Concat(seg).Truncate(width))
+			}
+			rendered++
+		}
+		if omittedRows > 0 {
+			break
+		}
+	}
+	if omittedRows > 0 {
+		out = append(out, rule.Append(fmt.Sprintf("%s +%d more diff rows", g.Ellipsis, omittedRows), th.Subtle()).Truncate(width))
+	}
+	return out
+}
+
+// wrapSideCell formats and soft-wraps a single side-by-side diff cell so
+// continuation rows carry a blank gutter matching the line-number and sign prefix.
+func wrapSideCell(lineNum int, sign byte, text string, st, gutterSt render.Style, numW, codeW, colW int) []render.Line {
+	numStr := strings.Repeat(" ", numW)
+	if lineNum > 0 {
+		numStr = fmt.Sprintf("%*d", numW, lineNum)
+	}
+	firstPrefix := render.Styled(numStr+" ", gutterSt).Append(string(sign)+" ", st)
+	contPrefix := render.Styled(strings.Repeat(" ", numW+3), gutterSt)
+	wrapped := render.Styled(expandTabs(text), st).Wrap(codeW)
+	if len(wrapped) == 0 {
+		return []render.Line{firstPrefix.Truncate(colW)}
+	}
+	rows := make([]render.Line, len(wrapped))
+	rows[0] = firstPrefix.Concat(wrapped[0]).Truncate(colW)
+	for j := 1; j < len(wrapped); j++ {
+		rows[j] = contPrefix.Concat(wrapped[j]).Truncate(colW)
+	}
+	return rows
+}
+
+// renderSideBySide pairs deleted and added runs side by side for wide terminals.
+func renderSideBySide(ops []diffOp, lineOffset int, th Theme, width int, maxLines int) []render.Line {
+	g := th.Glyphs()
+	sep := " │ "
+	if !th.Unicode {
+		sep = " | "
+	}
+	sepW := render.StringWidth(sep)
+	colW := (width - sepW) / 2
+	if colW < 20 {
+		colW = 20
+	}
+	sepStyled := render.Styled(sep, render.Style{Fg: th.ruleColor(), Bg: th.Bg})
+	delStyle := render.Style{Fg: th.Danger, Bg: th.Bg}
+	addStyle := render.Style{Fg: th.Success, Bg: th.Bg}
+	ctxStyle := th.Muted()
+	gutterSt := th.Subtle()
+
+	type sideCell struct {
+		present bool
+		lineNum int
+		sign    byte
+		text    string
+		st      render.Style
+	}
+	type pair struct {
+		left, right sideCell
+	}
+
+	maxLineNum := 0
+	pairs := make([]pair, 0, len(ops))
+	i := 0
+	for i < len(ops) {
+		if ops[i].kind == ' ' {
+			ln := 0
+			if ops[i].oldN > 0 {
+				ln = ops[i].oldN + lineOffset
+				if ln > maxLineNum {
+					maxLineNum = ln
+				}
+			}
+			rn := 0
+			if ops[i].newN > 0 {
+				rn = ops[i].newN + lineOffset
+				if rn > maxLineNum {
+					maxLineNum = rn
+				}
+			}
+			pairs = append(pairs, pair{
+				left:  sideCell{present: true, lineNum: ln, sign: ' ', text: ops[i].text, st: ctxStyle},
+				right: sideCell{present: true, lineNum: rn, sign: ' ', text: ops[i].text, st: ctxStyle},
+			})
+			i++
+			continue
+		}
+		var dels, adds []diffOp
+		for i < len(ops) && ops[i].kind != ' ' {
+			if ops[i].kind == '-' {
+				dels = append(dels, ops[i])
+			} else {
+				adds = append(adds, ops[i])
+			}
+			i++
+		}
+		n := len(dels)
+		if len(adds) > n {
+			n = len(adds)
+		}
+		for k := 0; k < n; k++ {
+			var p pair
+			if k < len(dels) {
+				ln := 0
+				if dels[k].oldN > 0 {
+					ln = dels[k].oldN + lineOffset
+					if ln > maxLineNum {
+						maxLineNum = ln
+					}
+				}
+				p.left = sideCell{present: true, lineNum: ln, sign: '-', text: dels[k].text, st: delStyle}
+			}
+			if k < len(adds) {
+				rn := 0
+				if adds[k].newN > 0 {
+					rn = adds[k].newN + lineOffset
+					if rn > maxLineNum {
+						maxLineNum = rn
+					}
+				}
+				p.right = sideCell{present: true, lineNum: rn, sign: '+', text: adds[k].text, st: addStyle}
+			}
+			pairs = append(pairs, p)
+		}
+	}
+
+	numW := 3
+	for n := maxLineNum; n >= 1000; n /= 10 {
+		numW++
+	}
+	codeW := colW - (numW + 3)
+	if codeW < 1 {
+		codeW = 1
+	}
+
+	capOut := len(pairs)
+	if maxLines > 0 && capOut > maxLines {
+		capOut = maxLines
+	}
+	out := make([]render.Line, 0, capOut+2)
+	out = append(out,
+		render.Styled("BEFORE", th.Subtle()).Pad(colW, th.Base()).
+			Concat(sepStyled).
+			Append("AFTER", th.Subtle()).Truncate(width))
+
+	rendered := 0
+	omittedRows := 0
+	for idx, p := range pairs {
+		if maxLines > 0 && rendered >= maxLines {
+			omittedRows += len(pairs) - idx
+			break
+		}
+		var leftRows, rightRows []render.Line
+		if p.left.present {
+			leftRows = wrapSideCell(p.left.lineNum, p.left.sign, p.left.text, p.left.st, gutterSt, numW, codeW, colW)
+		}
+		if p.right.present {
+			rightRows = wrapSideCell(p.right.lineNum, p.right.sign, p.right.text, p.right.st, gutterSt, numW, codeW, colW)
+		}
+		h := len(leftRows)
+		if len(rightRows) > h {
+			h = len(rightRows)
+		}
+		if h == 0 {
+			h = 1
+		}
+		for r := 0; r < h; r++ {
+			if maxLines > 0 && rendered >= maxLines {
+				omittedRows += (h - r) + (len(pairs) - idx - 1)
+				break
+			}
+			var l, ri render.Line
+			if r < len(leftRows) {
+				l = leftRows[r]
+			}
+			if r < len(rightRows) {
+				ri = rightRows[r]
+			}
+			row := l.Truncate(colW).Pad(colW, th.Base()).
+				Concat(sepStyled).
+				Concat(ri.Truncate(colW))
+			out = append(out, row.Truncate(width))
+			rendered++
+		}
+		if omittedRows > 0 {
+			break
+		}
+	}
+	if omittedRows > 0 {
+		out = append(out, render.Styled(fmt.Sprintf("%s +%d more diff rows", g.Ellipsis, omittedRows), th.Subtle()).Truncate(width))
+	}
+	return out
+}

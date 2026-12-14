@@ -1,0 +1,238 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestGlobalSubcommandAliasesUse(t *testing.T) {
+	h := newUseHarness(t)
+	var out, notes bytes.Buffer
+	if err := run(&out, &notes, []string{"global", "--json"}); err != nil {
+		t.Fatalf("manvi global --json: %v", err)
+	}
+	if !strings.Contains(out.String(), `"mode":"cloud"`) {
+		t.Errorf("manvi global --json = %q, want cloud mode JSON", out.String())
+	}
+	out.Reset()
+	if err := run(&out, &notes, []string{"global", "local", "--model", "qwen3:8b"}); err != nil {
+		t.Fatalf("manvi global local: %v", err)
+	}
+	if !strings.Contains(h.read(t), "llm.provider.default: local") || !strings.Contains(h.read(t), "llm.local.model: qwen3:8b") {
+		t.Errorf("manvi global local did not persist to user config:\n%s", h.read(t))
+	}
+}
+
+func TestSubcommandHelpExitsZeroAndLeavesTreeUntouched(t *testing.T) {
+	h := newUseHarness(t)
+	cmds := []string{
+		"doctor", "gusset-check", "flags", "lease", "check", "allow",
+		"tool", "providers", "agents", "tiers", "budget", "local",
+		"use", "global", "pull", "push", "issues", "watch", "tui",
+		"map", "probe", "logo", "version", "--version", "run", "serve", "reflect",
+	}
+	for _, cmd := range cmds {
+		for _, flag := range []string{"--help", "-h"} {
+			var out, notes bytes.Buffer
+			if st := exitStatus(&out, &notes, []string{cmd, flag}); st != 0 {
+				t.Errorf("manvi %s %s exited %d (stdout=%q stderr=%q)", cmd, flag, st, out.String(), notes.String())
+			}
+			if strings.TrimSpace(out.String()) == "" {
+				t.Errorf("manvi %s %s printed nothing", cmd, flag)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.root, ".devcouncil")); !os.IsNotExist(err) {
+		t.Errorf("subcommand --help created .devcouncil in %s", h.root)
+	}
+}
+
+func TestLocalGuidanceRecommendsManviUseLocal(t *testing.T) {
+	srv := fakeOllama(t, map[string][]string{
+		"a:7b": {"completion", "tools"},
+		"b:7b": {"completion", "tools"},
+	})
+	var out bytes.Buffer
+	if err := showLocal(context.Background(), &out, pinnedTo(t, srv.URL+"/v1"), nil); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "manvi use local --model a:7b") {
+		t.Errorf("guidance does not suggest 'manvi use local --model':\n%s", got)
+	}
+	if !strings.Contains(got, "manvi-local") {
+		t.Errorf("guidance does not mention 'manvi-local':\n%s", got)
+	}
+	if strings.Contains(got, "export MANVI_LLM_PROVIDER_DEFAULT=local") {
+		t.Errorf("guidance still suggests stale export:\n%s", got)
+	}
+}
+
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	if prev, ok := os.LookupEnv(key); ok {
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatalf("unset %s: %v", key, err)
+		}
+		t.Cleanup(func() { _ = os.Setenv(key, prev) })
+	}
+}
+
+func withClosedStdin(t *testing.T) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		_ = r.Close()
+		t.Fatalf("close pipe writer: %v", err)
+	}
+	prev := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = prev
+		_ = r.Close()
+	})
+}
+
+func TestPreparesRepositorySkipsServeAndHelpFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, true},
+		{[]string{"tui"}, true},
+		{[]string{"run", "-p", "hello"}, true},
+		{[]string{"run", "--", "--help"}, true},
+		{[]string{"allow", "--", "--help"}, true},
+		{[]string{"run", "--model", "x", "--help"}, false},
+		{[]string{"run", "--model", "x", "-h"}, false},
+		{[]string{"reflect", "--session", "s1", "--help"}, false},
+		{[]string{"serve"}, false},
+		{[]string{"serve", "help"}, false},
+		{[]string{"serve", "--posture", "host", "--help"}, false},
+	} {
+		if got := preparesRepository(tc.args); got != tc.want {
+			t.Errorf("preparesRepository(%q) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestServeAndNonLeadingHelpLeaveTreeUntouched(t *testing.T) {
+	unsetEnvForTest(t, "MANVI_HARNESS_INIT_ENABLED")
+
+	cases := []struct {
+		args       []string
+		wantExit   int
+		wantStderr string
+	}{
+		{args: []string{"serve"}, wantExit: 0},
+		{args: []string{"serve", "help"}, wantExit: 0},
+		{args: []string{"serve", "--posture", "host", "--help"}, wantExit: 0},
+		{args: []string{"run", "--quiet", "--help"}, wantExit: 0},
+		{args: []string{"run", "--model", "x", "--help"}, wantExit: 1, wantStderr: `unknown option "--model"`},
+	}
+
+	for _, tc := range cases {
+		t.Run("git-tree/"+strings.Join(tc.args, "_"), func(t *testing.T) {
+			withClosedStdin(t)
+			root := gitWorkTree(t)
+			t.Chdir(root)
+			before := readGitignore(t, root)
+
+			var out, notes bytes.Buffer
+			if st := exitStatus(&out, &notes, tc.args); st != tc.wantExit {
+				t.Fatalf("manvi %s exited %d, want %d (stdout=%q stderr=%q)", strings.Join(tc.args, " "), st, tc.wantExit, out.String(), notes.String())
+			}
+			if _, err := os.Stat(filepath.Join(root, ".devcouncil")); !os.IsNotExist(err) {
+				t.Errorf("manvi %s created .devcouncil (stat err: %v)", strings.Join(tc.args, " "), err)
+			}
+			if after := readGitignore(t, root); !bytes.Equal(before, after) {
+				t.Errorf("manvi %s modified .gitignore:\n%s", strings.Join(tc.args, " "), after)
+			}
+			if tc.wantStderr == "" {
+				if notes.Len() != 0 {
+					t.Errorf("manvi %s wrote unexpected stderr: %q", strings.Join(tc.args, " "), notes.String())
+				}
+			} else if !strings.Contains(notes.String(), tc.wantStderr) {
+				t.Errorf("manvi %s stderr = %q, want substring %q", strings.Join(tc.args, " "), notes.String(), tc.wantStderr)
+			}
+			if strings.Contains(notes.String(), ".gitignore") || strings.Contains(notes.String(), ".devcouncil") {
+				t.Errorf("manvi %s reported scaffolding on stderr: %q", strings.Join(tc.args, " "), notes.String())
+			}
+		})
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		for _, tc := range cases {
+			t.Run("read-only/"+strings.Join(tc.args, "_"), func(t *testing.T) {
+				withClosedStdin(t)
+				roDir := filepath.Join(t.TempDir(), "ro")
+				if err := os.Mkdir(roDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(roDir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+				t.Chdir(roDir)
+
+				var out, notes bytes.Buffer
+				if st := exitStatus(&out, &notes, tc.args); st != tc.wantExit {
+					t.Fatalf("manvi %s in read-only dir exited %d, want %d (stdout=%q stderr=%q)", strings.Join(tc.args, " "), st, tc.wantExit, out.String(), notes.String())
+				}
+				if _, err := os.Stat(filepath.Join(roDir, ".devcouncil")); !os.IsNotExist(err) {
+					t.Errorf("manvi %s created .devcouncil in read-only dir (stat err: %v)", strings.Join(tc.args, " "), err)
+				}
+				if tc.wantStderr == "" {
+					if notes.Len() != 0 {
+						t.Errorf("manvi %s in read-only dir wrote unexpected stderr: %q", strings.Join(tc.args, " "), notes.String())
+					}
+				} else if !strings.Contains(notes.String(), tc.wantStderr) {
+					t.Errorf("manvi %s in read-only dir stderr = %q, want substring %q", strings.Join(tc.args, " "), notes.String(), tc.wantStderr)
+				}
+				if strings.Contains(notes.String(), ".gitignore") || strings.Contains(notes.String(), ".devcouncil") {
+					t.Errorf("manvi %s in read-only dir reported scaffolding on stderr: %q", strings.Join(tc.args, " "), notes.String())
+				}
+			})
+		}
+
+		t.Run("read-only/serve-durable-log", func(t *testing.T) {
+			withClosedStdin(t)
+			logDir := t.TempDir()
+			t.Setenv(logDisableEnv, "1")
+			t.Setenv(logDirEnv, logDir)
+
+			roDir := filepath.Join(t.TempDir(), "ro")
+			if err := os.Mkdir(roDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(roDir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+			t.Chdir(roDir)
+
+			var out, notes bytes.Buffer
+			if st := exitStatus(&out, &notes, []string{"serve"}); st != 0 {
+				t.Fatalf("manvi serve in read-only dir exited %d (stdout=%q stderr=%q)", st, out.String(), notes.String())
+			}
+			if notes.Len() != 0 {
+				t.Errorf("manvi serve in read-only dir wrote unexpected stderr: %q", notes.String())
+			}
+			if _, err := os.Stat(filepath.Join(roDir, ".devcouncil")); !os.IsNotExist(err) {
+				t.Errorf("manvi serve created .devcouncil in read-only dir (stat err: %v)", err)
+			}
+			gotLog := readLog(t, logDir)
+			if !strings.Contains(gotLog, "--- manvi serve start pid ") {
+				t.Errorf("durable log missing start marker:\n%s", gotLog)
+			}
+		})
+	}
+}

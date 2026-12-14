@@ -1,0 +1,505 @@
+package tui
+
+import (
+	"strings"
+)
+
+// uiCommands are the commands this package answers itself, with no harness
+// involved.
+//
+// They are listed rather than only handled because a command that appears in
+// neither menu is a command an operator has to already know exists. /sessions
+// and /theme were exactly that: implemented, reachable by typing the name in
+// full, and absent from the palette and the completion dropdown that are the
+// only two places anyone goes looking.
+var uiCommands = []CommandSpec{
+	{Name: "settings", Summary: "browse every setting, its value, and where the value came from"},
+	{Name: "sessions", Summary: "switch between open sessions"},
+	{Name: "inspector", Summary: "toggle the right-hand thinking, steps, diffs, and info drawer (Ctrl+B)"},
+	{Name: "stack", Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first)"},
+	{Name: "edit", Summary: "compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4)"},
+	{Name: "multiline", Summary: "toggle multiline composer mode (Alt+M)"},
+	{Name: "queue", Args: "[send | edit | clear]", Summary: "manage queued follow-up prompts"},
+	{Name: "copy", Summary: "open the smart copy menu for replies, code blocks, diffs, and thinking"},
+	{Name: "theme", Summary: "choose a colour palette (dark, light, terminal, plain)"},
+	{Name: "help", Summary: "show keyboard shortcuts and help"},
+	{Name: "clear", Summary: "clear this transcript"},
+	{Name: "quit", Summary: "leave manvi"},
+}
+
+// menuCommands is what the palette and the completion dropdown list: the
+// host's commands, plus the ones this package answers that the host does not
+// already declare.
+func (a *App) menuCommands() []CommandSpec {
+	var specs []CommandSpec
+	seen := map[string]bool{}
+	if a.Host != nil {
+		for _, spec := range a.Host.Commands() {
+			specs = append(specs, spec)
+			seen[spec.Name] = true
+		}
+	}
+	for _, spec := range uiCommands {
+		if !seen[spec.Name] {
+			specs = append(specs, spec)
+		}
+	}
+	return specs
+}
+
+// commandSpec finds a command's declared shape, or reports that neither the
+// host nor this package offers it.
+func (a *App) commandSpec(name string) (CommandSpec, bool) {
+	for _, spec := range a.menuCommands() {
+		if spec.Name == name {
+			return spec, true
+		}
+	}
+	return CommandSpec{}, false
+}
+
+// openSettings shows every harness setting as a list that can be navigated.
+func (a *App) openSettings() []Effect {
+	if a.Host == nil {
+		return nil
+	}
+	specs := a.Host.Settings()
+	if len(specs) == 0 {
+		a.setNotice("this harness reports no settings", StatusWarn)
+		return nil
+	}
+	a.overlay = SettingsOverlay(specs)
+	return nil
+}
+
+// settingSpec finds a setting by key from the host's current report.
+func (a *App) settingSpec(key string) (SettingSpec, bool) {
+	if a.Host == nil {
+		return SettingSpec{}, false
+	}
+	for _, s := range a.Host.Settings() {
+		if s.Key == key {
+			return s, true
+		}
+	}
+	return SettingSpec{}, false
+}
+
+// takesArgs reports whether this command declares any arguments.
+func (a *App) takesArgs(name string) bool {
+	spec, ok := a.commandSpec(name)
+	return ok && spec.Args != ""
+}
+
+// requiresArgs reports whether a command cannot run bare: its usage has no
+// form made only of bracketed, optional groups.
+func (a *App) requiresArgs(name string) bool {
+	spec, ok := a.commandSpec(name)
+	return ok && !argsAllOptional(spec.Args)
+}
+
+// argsAllOptional reports whether a usage can be run with no argument: it is
+// empty, or one of its top-level alternatives ("a | b") is made only of
+// bracketed groups. "[a] REQUIRED" needs REQUIRED; "[--all] | set KEY VALUE"
+// runs bare as its first form.
+func argsAllOptional(args string) bool {
+	if strings.TrimSpace(args) == "" {
+		return true
+	}
+	depth, start := 0, 0
+	var alts []string
+	for i, r := range args {
+		switch r {
+		case '[':
+			depth++
+		case ']':
+			depth--
+		case '|':
+			if depth == 0 {
+				alts = append(alts, args[start:i])
+				start = i + 1
+			}
+		}
+	}
+	alts = append(alts, args[start:])
+	for _, alt := range alts {
+		if onlyBracketed(strings.TrimSpace(alt)) {
+			return true
+		}
+	}
+	return false
+}
+
+// onlyBracketed reports whether s is one or more "[...]" groups and spaces.
+func onlyBracketed(s string) bool {
+	if s == "" {
+		return false
+	}
+	depth := 0
+	for _, r := range s {
+		switch {
+		case r == '[':
+			depth++
+		case r == ']':
+			depth--
+		case depth == 0 && r != ' ':
+			return false
+		}
+	}
+	return depth == 0
+}
+
+// armCommand puts a command that takes arguments into the composer instead of
+// running it bare.
+//
+// It refuses to overwrite a draft. The palette is reachable with half a prompt
+// already typed, and silently replacing that text with "/lease " would destroy
+// work to save a keystroke — so the draft wins and the operator is told why.
+func (a *App) armCommand(name string) []Effect {
+	v := a.Current()
+	if v == nil {
+		return nil
+	}
+	spec, _ := a.commandSpec(name)
+	if !v.Prompt.Empty() {
+		a.setNotice("/"+name+" takes "+spec.Args+
+			" — the composer has a draft, so it was not replaced; clear it with esc and choose again", StatusWarn)
+		return nil
+	}
+	v.Focus = CtxPrompt
+	v.Prompt.SetValue("/" + name + " ")
+	a.setNotice("/"+name+" "+spec.Args+" — enter sends it", StatusInfo)
+	return nil
+}
+
+// armSetting writes the command that would move a setting into the composer,
+// with its current value and legal values on the shortcut bar.
+//
+// It arms rather than sets, and that is the design rather than a shortcut.
+// Every move then goes through /flags set, which is the one place that
+// validates the value, refuses a startup flag, says which direction a safety
+// flag moved, reloads what the change invalidated, and writes the whole thing
+// into the transcript. A picker that flipped policy.file.mode with one keypress
+// would be a second way to change a setting, and the second way is the one with
+// no record.
+func (a *App) armSetting(key string) []Effect {
+	v := a.Current()
+	if v == nil {
+		return nil
+	}
+	spec, ok := a.settingSpec(key)
+	if !ok {
+		a.setNotice("no setting "+key, StatusWarn)
+		return nil
+	}
+	if spec.Mutable == "startup" {
+		// Named rather than armed. The registry is sealed once boot completes,
+		// so the command this would compose is certain to be refused, and a
+		// picker that spends the operator's keystroke on a guaranteed failure
+		// is a picker they stop trusting.
+		a.setNotice(key+" is startup-only and cannot be moved from here — it is "+
+			spec.Value+" ("+spec.Origin+")", StatusWarn)
+		return nil
+	}
+	if !v.Prompt.Empty() {
+		a.setNotice("the composer has a draft, so it was not replaced; clear it with esc and choose "+
+			key+" again", StatusWarn)
+		return nil
+	}
+	v.Focus = CtxPrompt
+	v.Prompt.SetValue("/flags set " + key + " ")
+
+	hint := key + " is " + spec.Value + " (" + spec.Origin + ")"
+	if len(spec.Choices) > 0 {
+		hint += " — one of [" + strings.Join(spec.Choices, ", ") + "]"
+	}
+	status := StatusInfo
+	if spec.Safety {
+		hint += " — safety setting"
+		status = StatusWarn
+	}
+	a.setNotice(hint, status)
+	return nil
+}
+
+// knownCommand reports whether a name runs: a host command, one of this
+// face's own, or an alias of one.
+func (a *App) knownCommand(name string) bool {
+	for _, spec := range a.Host.Commands() {
+		if spec.Name == name {
+			return true
+		}
+	}
+	for _, spec := range uiCommands {
+		if spec.Name == name {
+			return true
+		}
+	}
+	// The aliases. They are not listed in either menu — one spelling per
+	// command is enough to find it by — but they still resolve.
+	switch name {
+	case "exit", "cls", "compact":
+		return true
+	}
+	return false
+}
+
+func (a *App) runCommand(name, args string) []Effect {
+	if a.Host != nil && !a.knownCommand(name) {
+		a.setNotice("no command /"+name+" — ctrl+p to list", StatusWarn)
+		return nil
+	}
+	// Global UI commands work even when no session is open (e.g. on the empty
+	// screen or during launch splash).
+	switch name {
+	case "quit", "exit":
+		return a.quitCommand()
+	case "help":
+		a.overlay = HelpOverlay()
+		return nil
+	case "sessions":
+		if len(a.views) == 0 {
+			a.setNotice("no open sessions — ctrl+n to open one", StatusInfo)
+			return nil
+		}
+		a.overlay = SessionsOverlay(a.views, a.active)
+		return nil
+	case "theme":
+		a.overlay = ThemeOverlay(a.Theme.Name)
+		return nil
+	case "settings":
+		return a.openSettings()
+	}
+
+	v := a.Current()
+	if v == nil {
+		a.setNotice("/"+name+" requires an open session — ctrl+n to open one", StatusWarn)
+		return nil
+	}
+	if v.Closing() {
+		a.setNotice("session is closing", StatusWarn)
+		return nil
+	}
+	switch name {
+	case "clear", "cls":
+		stack := v.Scroll.StackWork
+		v.Scroll = NewScrollback()
+		v.Scroll.StackWork = stack
+		return nil
+	case "inspector":
+		a.toggleInspector()
+		return nil
+	case "stack", "compact":
+		a.toggleStackWork()
+		return nil
+	case "edit":
+		return a.launchExternalEditor()
+	case "multiline":
+		a.toggleMultiline()
+		return nil
+	case "queue":
+		return a.runQueueCommand(v, args)
+	case "copy":
+		if ov := CopyOverlay(v); ov != nil {
+			a.overlay = ov
+		} else {
+			a.setNotice("nothing in this transcript to copy yet", StatusWarn)
+		}
+		return nil
+	}
+
+	// Everything above this line is answered by the UI and stays available
+	// during a turn. Everything below is run by the harness, and the harness
+	// runs one turn per session — a second one is dropped. The composer already
+	// queues a prompt typed during a turn and says so; a slash command took a
+	// different path, was dropped by the runner without a word, and looked from
+	// here like the harness had hung.
+	if v.Status.Busy {
+		a.setNotice("/"+name+" needs this session idle — a turn is running; ctrl+c cancels it", StatusWarn)
+		return nil
+	}
+	return []Effect{EffectCommand{SessionID: v.ID, Name: name, Args: args}}
+}
+
+func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
+	sub := strings.ToLower(strings.TrimSpace(args))
+	switch sub {
+	case "clear":
+		n := v.ClearQueue()
+		if n == 0 {
+			a.setNotice("queue is already empty", StatusInfo)
+			return nil
+		}
+		unit := "prompts"
+		if n == 1 {
+			unit = "prompt"
+		}
+		a.setNotice("cleared "+itoa(n)+" queued "+unit, StatusInfo)
+		return nil
+
+	case "edit":
+		if !v.Prompt.Empty() {
+			a.setNotice("/queue edit — the composer has a draft, so it was not replaced; clear it with esc and try again", StatusWarn)
+			return nil
+		}
+		next, ok := v.PopNextQueued()
+		if !ok {
+			a.setNotice("queue is empty", StatusInfo)
+			return nil
+		}
+		v.Focus = CtxPrompt
+		v.Prompt.SetValue(next)
+		a.setNotice("loaded next queued prompt into composer", StatusInfo)
+		return nil
+
+	case "send":
+		if len(v.queued) == 0 {
+			v.SetQueuePaused(false)
+			a.setNotice("queue is empty", StatusInfo)
+			return nil
+		}
+		v.SetQueuePaused(false)
+		if v.Status.Busy {
+			a.setNotice("queue resumed — sends when this turn ends", StatusInfo)
+			return nil
+		}
+		next, ok := v.Dequeue()
+		if !ok {
+			return nil
+		}
+		return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+
+	case "":
+		if len(v.queued) == 0 {
+			a.setNotice("queue is empty", StatusInfo)
+			return nil
+		}
+		if v.QueuePaused() && !v.Status.Busy {
+			v.SetQueuePaused(false)
+			if next, ok := v.Dequeue(); ok {
+				return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+			}
+			return nil
+		}
+		if v.QueuePaused() {
+			a.setNotice("queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusInfo)
+			return nil
+		}
+		a.setNotice(itoa(len(v.queued))+" queued — /queue send, /queue edit, or /queue clear", StatusInfo)
+		return nil
+
+	default:
+		a.setNotice("usage: /queue [send | edit | clear]", StatusWarn)
+		return nil
+	}
+}
+
+func (a *App) openPalette() {
+	var items []Item
+	for _, spec := range a.menuCommands() {
+		status := StatusNeutral
+		if spec.Mutating {
+			status = StatusWarn
+		}
+		detail := spec.Summary
+		if spec.Args != "" {
+			detail = spec.Args + "   " + detail
+		}
+		items = append(items, Item{
+			Label: "/" + spec.Name, Detail: detail, Value: spec.Name, Status: status,
+		})
+	}
+	a.overlay = NewOverlay(OverlayPalette, "commands", items, true)
+}
+
+// refreshCompletion opens, updates, or closes the inline dropdown to match what
+// the prompt currently holds.
+func (a *App) refreshCompletion() {
+	v := a.Current()
+	if v == nil || a.Host == nil {
+		return
+	}
+	if a.overlay != nil && a.overlay.Kind != OverlayComplete {
+		return
+	}
+	if v.Approval() != nil || v.Focus != CtxPrompt {
+		if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+			a.overlay = nil
+		}
+		return
+	}
+	trigger := v.Prompt.ActiveTrigger()
+	if trigger.Kind == '/' {
+		// A command list answers the whole word the caret is in, not the part
+		// before the caret: "/us|e" is still a question about "use", and
+		// moving the caret is not a new question.
+		trigger.Query = strings.TrimPrefix(v.Prompt.wordFrom(trigger.Start), string(trigger.Kind))
+	}
+	if o := a.overlay; o != nil && o.Kind == OverlayComplete && trigger.Kind == '/' &&
+		o.Trigger.Kind == trigger.Kind && o.Trigger.Start == trigger.Start && o.Trigger.Query == trigger.Query {
+		// The caret moved and the word did not: rebuilding the list would drop
+		// the row the operator had moved to, and Enter would then refuse it.
+		o.Trigger = trigger
+		return
+	}
+	switch trigger.Kind {
+	case '/':
+		var items []Item
+		for _, spec := range a.menuCommands() {
+			status := StatusNeutral
+			if spec.Mutating {
+				status = StatusWarn
+			}
+			// The usage hint, which CommandSpec.Args documents itself as being
+			// "shown in the dropdown" and was shown only in the palette. A command
+			// whose arguments are invisible where it is chosen is a command whose
+			// arguments do not exist as far as the operator is concerned.
+			detail := spec.Summary
+			if spec.Args != "" {
+				detail = spec.Args + "   " + detail
+			}
+			items = append(items, Item{
+				Label: spec.Name, Detail: detail, Value: spec.Name, Status: status,
+			})
+		}
+		o := NewOverlay(OverlayComplete, "commands", items, false)
+		o.Trigger = trigger
+		o.SetFilter(trigger.Query)
+		if o.Empty() {
+			a.overlay = nil
+			return
+		}
+		a.overlay = o
+	case '@':
+		fc, ok := a.Host.(FileCompleter)
+		if !ok {
+			if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+				a.overlay = nil
+			}
+			return
+		}
+		files := fc.Files(trigger.Query)
+		if len(files) == 0 {
+			if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+				a.overlay = nil
+			}
+			return
+		}
+		items := make([]Item, 0, len(files))
+		for _, f := range files {
+			items = append(items, Item{Label: f, Detail: "file", Value: f, Status: StatusInfo})
+		}
+		o := NewOverlay(OverlayComplete, "files", items, false)
+		o.Trigger = trigger
+		o.SetFilter(trigger.Query)
+		if o.Empty() {
+			a.overlay = nil
+			return
+		}
+		a.overlay = o
+	default:
+		if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+			a.overlay = nil
+		}
+	}
+}
