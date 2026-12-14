@@ -42,7 +42,7 @@ Prerequisites: Git and a Rust/Cargo toolchain compatible with
 [`rust/Cargo.toml`](../rust/Cargo.toml) and its lockfile, plus a C compiler (`xcode-select --install` on macOS) for tree-sitter grammars. Building via `scripts/install.sh` or building the Go host
 also requires the toolchain declared in
 [`backend/go_orchestrator/go.mod`](../backend/go_orchestrator/go.mod)
-(currently Go 1.27.4); building the Go host additionally needs a sibling checkout of
+(currently Go 1.27.5); building the Go host additionally needs a sibling checkout of
 [Gusset](https://github.com/bharathvbcr/gusset) at `../gusset`, at the revision
 pinned in [`.github/actions/setup-gusset/action.yml`](../.github/actions/setup-gusset/action.yml). Node 18+ is only for the optional npm launcher.
 
@@ -97,7 +97,7 @@ and runs `devcouncil install` with the same arguments, so
 `bash scripts/install.sh --help` prints that command's presets, prefix
 selection and `--dry-run`. Once the host is on PATH, run `devcouncil install`
 directly. Without Go, install DevMap alone into `~/.local/bin` with
-`cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v0.2.5 --locked --root ~/.local devmap-cli`.
+`cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag vX.Y.Z --locked --root ~/.local devmap-cli` (replacing `vX.Y.Z` with the release tag).
 The host installs only from a checkout. Outside one, `devcouncil install` (the
 default preset includes the host) exits 2 and names
 `git clone https://github.com/bharathvbcr/DevCouncil.git` and

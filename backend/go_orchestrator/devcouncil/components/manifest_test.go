@@ -316,14 +316,15 @@ func TestRemoteCargoInstallStagesHealthChecksAndInstallsAliases(t *testing.T) {
 
 	// Healthy remote install swaps atomically and installs devc-map/dc-map aliases.
 	if err := Install(cs, Options{
-		Prefix:   prefix,
-		Runner:   &fakeRunner{},
-		Prober:   healthyProber{},
-		LookPath: noPath,
+		Prefix:    prefix,
+		Runner:    &fakeRunner{},
+		Prober:    healthyProber{},
+		LookPath:  noPath,
+		NoRefresh: true,
 	}); err != nil {
 		t.Fatalf("healthy remote install: %v", err)
 	}
-	if got, _ := os.ReadFile(oldDevmap); !strings.Contains(string(got), "fake cargo install devmap") {
+	if got, _ := os.ReadFile(oldDevmap); !strings.Contains(string(got), "remote devmap") {
 		t.Fatalf("installed binary = %q", got)
 	}
 	for _, alias := range []string{"devc-map", "dc-map"} {

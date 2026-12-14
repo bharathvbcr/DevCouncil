@@ -255,34 +255,66 @@ function readManifestHostVersion(prefix, pathMod = path) {
   try {
     const raw = JSON.parse(readFileSync(manifestFile, "utf8"));
     const ver = raw?.binaries?.host?.version;
-    return typeof ver === "string" ? ver.trim() : "";
+    return typeof ver === "string" ? ver.trim().replace(/^v/, "") : "";
   } catch {
     return "";
   }
 }
 
-function probeNativeVersion(binPath) {
-  try {
-    const res = spawnSync(binPath, ["version", "--json"], {
-      encoding: "utf8",
-      timeout: 3000,
-      shell: false,
-      env: { ...spawnEnv(), ...childShimDepthEnv() },
-    });
-    if (res.status !== 0 || !res.stdout) {
-      return "";
-    }
-    const parsed = JSON.parse(res.stdout.trim());
-    return typeof parsed?.version === "string" ? parsed.version.trim() : "";
-  } catch {
-    return "";
+function parseNativeVersion(output) {
+  if (typeof output !== "string") {
+    return null;
   }
+  const trimmed = output.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        return parsed.version.trim().replace(/^v/, "");
+      }
+    } catch {
+      // Fall through to text parsing.
+    }
+  }
+  const match = trimmed.match(/\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b/);
+  return match ? match[1] : null;
+}
+
+function probeNativeVersion(goBin, env = process.env) {
+  const res = spawnSync(goBin, ["--version"], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+    timeout: 2000,
+    shell: false,
+    env: { ...spawnEnv(), ...childShimDepthEnv(env) },
+  });
+  if (res.error || res.status !== 0) {
+    return null;
+  }
+  return parseNativeVersion(res.stdout || res.stderr || "");
+}
+
+function nativeVersionMismatchWarning(goBin, expectedVersion, opts = {}) {
+  const expected = typeof expectedVersion === "string" ? expectedVersion.trim().replace(/^v/, "") : "";
+  if (!goBin || !expected) {
+    return null;
+  }
+  const probe = opts.probeVersion ?? probeNativeVersion;
+  const actual = probe(goBin, opts.env ?? process.env);
+  if (!actual || actual === expected) {
+    return null;
+  }
+  return `warning: native devcouncil binary (${goBin}) is version ${actual}, but the npm launcher is ${expected}; upgrade with \`devcouncil install\` or \`bash scripts/install.sh\``;
 }
 
 // Check whether the resolved native binary (or install-manifest.json) matches
 // this npm package's version. Returns a warning string on mismatch, or null.
 function checkVersionParity(binPath, opts = {}) {
-  const expected = opts.expectedVersion ?? packageVersion();
+  const rawExpected = opts.expectedVersion ?? packageVersion();
+  const expected = typeof rawExpected === "string" ? rawExpected.trim().replace(/^v/, "") : "";
   if (!expected) {
     return null;
   }
@@ -293,7 +325,7 @@ function checkVersionParity(binPath, opts = {}) {
   let actual = (opts.readManifestVersion ?? readManifestHostVersion)(prefix, pathMod);
   let source = "install-manifest.json";
   if (!actual && binPath) {
-    actual = (opts.probeVersion ?? probeNativeVersion)(binPath);
+    actual = (opts.probeVersion ?? probeNativeVersion)(binPath, env);
     source = binPath;
   }
   if (!actual || actual === expected) {
@@ -304,10 +336,8 @@ function checkVersionParity(binPath, opts = {}) {
 
 function missingHint(win32 = WIN32) {
   return win32
-    ? "Build: .\\scripts\\install.ps1 -Components host (installs to %USERPROFILE%\\.local\\bin\\devcouncil.exe)"
-    : "Build from a DevCouncil checkout (with sibling ../gusset for cgo-env.sh): bash scripts/install.sh host\nOr install standalone devmap: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag v" +
-        (packageVersion() || "0.2.5") +
-        " --locked --root ~/.local devmap-cli";
+    ? "Run scripts\\install.ps1, which builds it and runs `devcouncil install host`.\nOr build: go -C backend/go_orchestrator build -o %USERPROFILE%\\.local\\bin\\devcouncil.exe ./cmd/devcouncil"
+    : 'Install from a DevCouncil checkout (with sibling ../gusset): bash scripts/install.sh\nOr build with cgo-env.sh:\n  eval "$(bash rust/gusset-engine/cgo-env.sh --export)" && go -C backend/go_orchestrator build -o ~/.local/bin/devcouncil ./cmd/devcouncil';
 }
 
 function main() {
@@ -353,6 +383,9 @@ module.exports = {
   shimDepth,
   childShimDepthEnv,
   checkVersionParity,
+  packageVersion,
+  parseNativeVersion,
+  nativeVersionMismatchWarning,
   missingHint,
   SHIM_DEPTH_ENV,
   MAX_SHIM_DEPTH,

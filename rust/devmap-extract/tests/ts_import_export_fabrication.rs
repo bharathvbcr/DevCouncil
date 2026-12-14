@@ -166,3 +166,138 @@ fn a_body_with_commas_does_not_become_a_binding_list() {
         "the reducer body is not a binding list, got {fabricated:?}"
     );
 }
+
+/// Type-only default and namespace imports bind identically to value imports.
+#[test]
+fn type_only_default_and_namespace_imports_preserve_bindings() {
+    let extraction = extract_file(
+        "types.ts",
+        "import type User from './user';\n\
+         import type * as Models from './models';\n",
+    );
+
+    let default_imp = extraction
+        .imports
+        .iter()
+        .find(|import| import.module_specifier == "./user")
+        .expect("type-only default import must be recorded");
+    assert_eq!(default_imp.alias.as_deref(), Some("User"));
+    assert!(default_imp.imported_names.is_empty());
+    assert!(default_imp.local_names.is_empty());
+
+    let ns_imp = extraction
+        .imports
+        .iter()
+        .find(|import| import.module_specifier == "./models")
+        .expect("type-only namespace import must be recorded");
+    assert_eq!(ns_imp.alias.as_deref(), Some("Models"));
+    assert_eq!(ns_imp.imported_names, vec!["*"]);
+    assert_eq!(ns_imp.local_names, vec!["Models"]);
+}
+
+/// Combined default and namespace imports record both `"default"` and `"*"` bindings.
+#[test]
+fn combined_default_and_namespace_import_records_both_bindings() {
+    let extraction = extract_file("combo.ts", "import User, * as A from './a';\n");
+
+    let imp = extraction
+        .imports
+        .iter()
+        .find(|import| import.module_specifier == "./a")
+        .expect("combined import must be recorded");
+    assert_eq!(imp.alias.as_deref(), Some("A"));
+    let pairs: Vec<(&str, &str)> = imp
+        .imported_names
+        .iter()
+        .zip(imp.local_names.iter())
+        .map(|(imported, local)| (imported.as_str(), local.as_str()))
+        .collect();
+    assert!(
+        pairs.contains(&("*", "A")),
+        "namespace binding missing: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("default", "User")),
+        "default binding missing: {pairs:?}"
+    );
+}
+
+/// ES2020 `export * as ns` barrels record the alias rather than a bare `"*"` wildcard,
+/// while bare `export *` and `export type *` still emit `"*"`.
+#[test]
+fn namespace_reexports_record_alias_while_bare_wildcards_keep_star() {
+    let extraction = extract_file(
+        "barrel.ts",
+        "export * as ns from './a';\n\
+         export type * as typeNs from './b';\n\
+         export * from './c';\n\
+         export type * from './d';\n",
+    );
+
+    let ns_export = extraction
+        .exports
+        .iter()
+        .find(|export| export.module_specifier.as_deref() == Some("./a"))
+        .expect("`export * as ns` must emit an export");
+    assert_eq!(ns_export.exported_name, "ns");
+    assert_eq!(ns_export.local_name.as_deref(), Some("*"));
+
+    let type_ns_export = extraction
+        .exports
+        .iter()
+        .find(|export| export.module_specifier.as_deref() == Some("./b"))
+        .expect("`export type * as typeNs` must emit an export");
+    assert_eq!(type_ns_export.exported_name, "typeNs");
+    assert_eq!(type_ns_export.local_name.as_deref(), Some("*"));
+
+    let bare_star = extraction
+        .exports
+        .iter()
+        .find(|export| export.module_specifier.as_deref() == Some("./c"))
+        .expect("`export *` must emit a wildcard export");
+    assert_eq!(bare_star.exported_name, "*");
+    assert_eq!(bare_star.local_name, None);
+
+    let bare_type_star = extraction
+        .exports
+        .iter()
+        .find(|export| export.module_specifier.as_deref() == Some("./d"))
+        .expect("`export type *` must emit a wildcard export");
+    assert_eq!(bare_type_star.exported_name, "*");
+    assert_eq!(bare_type_star.local_name, None);
+}
+
+/// Malformed namespace import/export clauses with missing identifiers emit no binding.
+#[test]
+fn malformed_namespace_clauses_emit_no_binding() {
+    let extraction = extract_file(
+        "malformed.ts",
+        "import * as from './a';\nexport * as from './b';\n",
+    );
+
+    for imp in &extraction.imports {
+        assert!(
+            imp.alias.is_none(),
+            "malformed import must not set alias: {imp:?}"
+        );
+        assert!(
+            imp.imported_names.is_empty(),
+            "malformed import must not record imported_names: {imp:?}"
+        );
+        assert!(
+            imp.local_names.is_empty(),
+            "malformed import must not record local_names: {imp:?}"
+        );
+    }
+    let reexports: Vec<_> = extraction
+        .exports
+        .iter()
+        .filter(|export| {
+            export.module_specifier.is_some() || export.exported_name != "malformed.ts"
+        })
+        .collect();
+    assert!(
+        reexports.is_empty(),
+        "malformed `export * as from` must emit no export binding, got {reexports:?}"
+    );
+}
