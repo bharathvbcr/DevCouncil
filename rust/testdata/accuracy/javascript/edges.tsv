@@ -1,0 +1,10 @@
+# Normalized expected edges for JavaScript accuracy fixture.
+# id	construct	caller	callee	kind	level	ledger	note
+js.JS01	JS01	src/index.js::runApp	src/math.js::add	edge	must		cross-file ESM import call
+js.JS02	JS02	src/math.js::add	src/math.js::scale	edge	must		same-file helper call
+js.JS03	JS03	src/index.js::runApp	src/store.js::DataStore	edge	must		constructor instantiation
+js.JS04	JS04	src/index.js::runApp	src/store.js::DataStore.fetch	edge	must		method call on constructed receiver
+js.JS04.other	JS04	src/index.js::runApp	src/other.js::OtherStore.fetch	forbid_any_tier	must		must not bind to namesake OtherStore.fetch
+js.JS05	JS05	src/store.js::DataStore.fetch	src/store.js::DataStore.normalize	edge	must		this.method call
+js.JS06	JS06	src/index.js	src/math.js	import	must		ESM import
+js.JS07	JS07	src/index.js	src/store.js	import	must		ESM import
