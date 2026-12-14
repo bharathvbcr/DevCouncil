@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use crate::artifacts::{file_area, write_consumer_artifact};
 use crate::model::*;
 use devmap_analyze::model::*;
-use devmap_analyze::{extraction_gaps, ExtractionGap};
+use devmap_analyze::{
+    extraction_gaps, ranked_communities, select_subsystem_communities, CommunitySelection,
+    ExtractionGap,
+};
 use devmap_extract::model::*;
 use devmap_resolve::model::ResolvedEdge;
 use serde_json::{json, Value};
@@ -23,7 +26,7 @@ const ENTRY_ROOT_CAP: usize = 20;
 const SUBSYSTEM_CAP: usize = 20;
 /// Subsystems the consumer manifest (`repo_map.json`) carries after
 /// production-file ranking and duplicate/root-area backfill.
-pub const CONSUMER_SUBSYSTEM_CAP: usize = 64;
+pub const CONSUMER_SUBSYSTEM_CAP: usize = devmap_analyze::SUBSYSTEM_AREA_CAP;
 /// Important files the lean manifest carries.
 const IMPORTANT_FILE_CAP: usize = 15;
 
@@ -199,96 +202,6 @@ fn important_file_paths(extractions: &[Extraction]) -> Vec<String> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Deterministic dominant-directory projection of a Louvain community.
-struct CommunitySelection<'a> {
-    community: &'a CommunityReport,
-    area: String,
-    representative_path: String,
-    entry_points: Vec<String>,
-    prod_member_count: usize,
-    total_member_count: usize,
-}
-
-/// Select a community's dominant directory and representative production files.
-///
-/// Excludes test paths via `devmap_extract::languages::is_test_path` unless the
-/// community contains only tests. Prefers non-root directories whenever any
-/// non-root candidate exists, choosing the directory with the highest member
-/// count and breaking ties deterministically by shorter path length and then
-/// lexicographical order.
-fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySelection<'_>> {
-    if comm.members.is_empty() {
-        return None;
-    }
-    let prod_members: Vec<&str> = comm
-        .members
-        .iter()
-        .map(String::as_str)
-        .filter(|path| !devmap_extract::languages::is_test_path(path))
-        .collect();
-    let prod_member_count = prod_members.len();
-    let total_member_count = comm.members.len();
-
-    let candidates: Vec<&str> = if prod_member_count > 0 {
-        prod_members
-    } else {
-        comm.members.iter().map(String::as_str).collect()
-    };
-
-    let mut by_area: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
-    for path in candidates {
-        by_area.entry(file_area(path)).or_default().insert(path);
-    }
-
-    let has_non_root = by_area.keys().any(|area| area != ".");
-    let (area, dominant_members) = by_area
-        .into_iter()
-        .filter(|(area, _)| !has_non_root || area != ".")
-        .min_by(|(left_area, left_members), (right_area, right_members)| {
-            right_members
-                .len()
-                .cmp(&left_members.len())
-                .then_with(|| left_area.len().cmp(&right_area.len()))
-                .then_with(|| left_area.cmp(right_area))
-        })?;
-
-    let representative_path = (*dominant_members.iter().next()?).to_string();
-    let entry_points = dominant_members
-        .into_iter()
-        .take(2)
-        .map(str::to_string)
-        .collect();
-
-    Some(CommunitySelection {
-        community: comm,
-        area,
-        representative_path,
-        entry_points,
-        prod_member_count,
-        total_member_count,
-    })
-}
-
-/// Rank communities by production member count descending, then total member
-/// count descending, with total deterministic tie-breaking.
-fn ranked_communities(communities: &[CommunityReport]) -> Vec<CommunitySelection<'_>> {
-    let mut ranked: Vec<CommunitySelection<'_>> = communities
-        .iter()
-        .filter_map(select_community_representative)
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.prod_member_count
-            .cmp(&a.prod_member_count)
-            .then_with(|| b.total_member_count.cmp(&a.total_member_count))
-            .then_with(|| a.area.cmp(&b.area))
-            .then_with(|| a.representative_path.cmp(&b.representative_path))
-            .then_with(|| a.community.members.cmp(&b.community.members))
-            .then_with(|| a.community.name.cmp(&b.community.name))
-            .then_with(|| a.community.community_id.cmp(&b.community.community_id))
-    });
-    ranked
-}
-
 fn lean_manifest(
     extractions: &[Extraction],
     analysis: &AnalysisSummary,
@@ -453,31 +366,10 @@ fn consumer_manifest_json(
         .iter()
         .map(|ext| ext.file_path.as_str())
         .collect();
-    let mut seen_areas: BTreeSet<String> = BTreeSet::new();
-    let mut kept: Vec<CommunitySelection<'_>> = Vec::new();
-    let mut subsystems_dropped_no_area = 0usize;
-    for selection in ranked_communities(&analysis.communities) {
-        if kept.len() >= CONSUMER_SUBSYSTEM_CAP {
-            break;
-        }
-        if selection.area == "." {
-            subsystems_dropped_no_area += 1;
-            continue;
-        }
-        let prefix = format!("{}/", selection.area);
-        let has_indexed_files = file_paths
-            .range(prefix.as_str()..)
-            .next()
-            .is_some_and(|path| path.starts_with(&prefix));
-        if !has_indexed_files {
-            subsystems_dropped_no_area += 1;
-            continue;
-        }
-        if !seen_areas.insert(selection.area.clone()) {
-            continue;
-        }
-        kept.push(selection);
-    }
+    // One rule with the architecture pass (`select_subsystem_communities`),
+    // so every area kept here has an architecture record.
+    let (kept, subsystems_dropped_no_area): (Vec<CommunitySelection<'_>>, usize) =
+        select_subsystem_communities(&file_paths, &analysis.communities);
     // The areas a consumer can resolve a path to, longest first — the order
     // `subsystem_map.area_for_path` matches in, so adjacency is computed in the
     // vocabulary the lookup will use rather than in a second one beside it.
@@ -577,22 +469,8 @@ fn consumer_manifest_json(
             role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
             role_files_total += bucket_counts.values().sum::<usize>();
             let sub_arch = arch.subsystem(area);
-            let layer = sub_arch
-                .map(|s| s.layer)
-                .unwrap_or(devmap_analyze::LayerTier::Isolated);
-            let topological_depth = sub_arch.map_or(0, |s| s.topological_depth);
-            let in_cycle = sub_arch.is_some_and(|s| s.in_cycle);
-            let upstream = sub_arch.map(|s| s.upstream.as_slice()).unwrap_or(&[]);
-            let downstream = sub_arch.map(|s| s.downstream.as_slice()).unwrap_or(&[]);
-            let key_exports = sub_arch.map(|s| s.key_exports.as_slice()).unwrap_or(&[]);
-            json!({
+            let mut entry = json!({
                 "area": area,
-                "layer": layer.as_str(),
-                "topological_depth": topological_depth,
-                "in_cycle": in_cycle,
-                "upstream": upstream,
-                "downstream": downstream,
-                "key_exports": key_exports,
                 "summary": subsystem_summary(
                     area,
                     &area_files,
@@ -611,7 +489,19 @@ fn consumer_manifest_json(
                 // subsystem has four tests" to every consumer that does not
                 // know about the cap.
                 "role_file_counts": bucket_counts,
-            })
+            });
+            // An area the architecture pass did not measure (a summary stored
+            // under an older selection rule) carries no layer fields: reading
+            // it as `isolated` with no dependencies would be a false claim.
+            if let (Some(sub), Some(obj)) = (sub_arch, entry.as_object_mut()) {
+                obj.insert("layer".into(), json!(sub.layer.as_str()));
+                obj.insert("topological_depth".into(), json!(sub.topological_depth));
+                obj.insert("in_cycle".into(), json!(sub.in_cycle));
+                obj.insert("upstream".into(), json!(sub.upstream));
+                obj.insert("downstream".into(), json!(sub.downstream));
+                obj.insert("key_exports".into(), json!(sub.key_exports));
+            }
+            entry
         })
         .collect();
     // Two independent narrowings, reported as two numbers. `CONSUMER_SUBSYSTEM_CAP`
@@ -1269,7 +1159,8 @@ fn subsystem_summary(
     let layer_tag = match sub_arch {
         Some(s) if s.in_cycle => format!("{}, cycle", s.layer.as_str()),
         Some(s) => s.layer.as_str().to_string(),
-        None => devmap_analyze::LayerTier::Isolated.as_str().to_string(),
+        // Not measured is not the same claim as measured with no coupling.
+        None => "unmeasured".to_string(),
     };
 
     let mut summary = format!("{area} [{layer_tag}]: ");
@@ -1751,6 +1642,7 @@ mod tests {
     use super::*;
     use crate::artifacts::is_foreign_artifact;
     use crate::artifacts::test_support::{empty_analysis, freshness, tmp_artifact_file};
+    use devmap_analyze::select_community_representative;
     use devmap_extract::extract_file;
 
     fn tmp_map(contents: &str) -> std::path::PathBuf {
@@ -2384,6 +2276,61 @@ mod tests {
         let areas: BTreeSet<&str> = subs.iter().filter_map(|s| s["area"].as_str()).collect();
         assert_eq!(areas.len(), CONSUMER_SUBSYSTEM_CAP);
         assert!(!areas.contains("."));
+    }
+
+    /// The map and the architecture pass pick a community's area by one rule:
+    /// `{main.py, svc/a.py, svc/b.py}` is `svc` in both, so `svc`'s coupling
+    /// to `lib` is measured rather than published as `isolated`. Past twenty
+    /// areas every emitted area still has its own architecture record.
+    #[test]
+    fn every_emitted_subsystem_is_measured_by_the_architecture_pass() {
+        let mut extractions = vec![
+            extract_file("main.py", "def main(): pass\n"),
+            extract_file("svc/a.py", "def a(): pass\n"),
+            extract_file("svc/b.py", "def b(): pass\n"),
+            extract_file("lib/l.py", "def l(): pass\n"),
+        ];
+        let mut communities = vec![
+            community(0, &["main.py", "svc/a.py", "svc/b.py"]),
+            community(1, &["lib/l.py"]),
+        ];
+        for i in 0..21u32 {
+            let path = format!("pkg{i:02}/m.py");
+            extractions.push(extract_file(&path, "def m(): pass\n"));
+            communities.push(community(i + 2, &[path.as_str()]));
+        }
+        let mut analysis = empty_analysis();
+        analysis.communities = communities;
+        let edges = vec![ResolvedEdge {
+            source_file: "svc/a.py".to_string(),
+            target_file: "lib/l.py".to_string(),
+            source_symbol: "svc/a.py::a".to_string(),
+            target_symbol: "lib/l.py::l".to_string(),
+            edge_kind: EdgeKind::Calls,
+            confidence: Confidence::DETERMINISTIC,
+            resolution: None,
+            details: None,
+            evidence: None,
+        }];
+
+        let arch =
+            devmap_analyze::analyze_architecture(&extractions, &edges, &analysis.communities);
+        let value = consumer_json(&extractions, &analysis, &edges);
+        let subs = value["subsystems"].as_array().expect("subsystems");
+        assert_eq!(subs.len(), 23, "{subs:?}");
+        for sub in subs {
+            let area = sub["area"].as_str().expect("area");
+            assert!(
+                arch.subsystem(area).is_some(),
+                "emitted area {area} has no architecture record"
+            );
+        }
+
+        let svc = subs.iter().find(|s| s["area"] == "svc").expect("svc");
+        assert_ne!(svc["layer"], "isolated", "{svc}");
+        assert_eq!(svc["downstream"], json!(["lib"]), "{svc}");
+        let lib = subs.iter().find(|s| s["area"] == "lib").expect("lib");
+        assert_eq!(lib["upstream"], json!(["svc"]), "{lib}");
     }
 
     #[test]

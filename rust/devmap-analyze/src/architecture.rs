@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::dead_clusters::strongly_connected_components;
 use crate::model::CommunityReport;
 
-/// Maximum number of subsystem areas considered, matching `manifest.rs`'s
-/// `SUBSYSTEM_CAP`.
-pub const SUBSYSTEM_AREA_CAP: usize = 20;
+/// Maximum number of subsystem areas selected by [`select_subsystem_communities`].
+/// `manifest.rs`'s `CONSUMER_SUBSYSTEM_CAP` is this value, so every area the
+/// map emits has an architecture record.
+pub const SUBSYSTEM_AREA_CAP: usize = 64;
 
 /// Maximum number of representative public exports recorded per subsystem.
 pub const KEY_EXPORTS_CAP: usize = 5;
@@ -386,38 +387,147 @@ pub fn classify_file_role(ext: &Extraction) -> &'static str {
     "other"
 }
 
-/// Select the canonical subsystem directory areas from `communities`, matching
-/// `manifest.rs`'s `lean_manifest` + `kept` filtering rule.
+/// Deterministic dominant-directory projection of a Louvain community.
+pub struct CommunitySelection<'a> {
+    pub community: &'a CommunityReport,
+    pub area: String,
+    pub representative_path: String,
+    pub entry_points: Vec<String>,
+    pub prod_member_count: usize,
+    pub total_member_count: usize,
+}
+
+/// Select a community's dominant directory and representative production files.
+///
+/// Excludes test paths via `devmap_extract::languages::is_test_path` unless the
+/// community contains only tests. Prefers non-root directories whenever any
+/// non-root candidate exists, choosing the directory with the highest member
+/// count and breaking ties deterministically by shorter path length and then
+/// lexicographical order.
+pub fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySelection<'_>> {
+    if comm.members.is_empty() {
+        return None;
+    }
+    let prod_members: Vec<&str> = comm
+        .members
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !devmap_extract::languages::is_test_path(path))
+        .collect();
+    let prod_member_count = prod_members.len();
+    let total_member_count = comm.members.len();
+
+    let candidates: Vec<&str> = if prod_member_count > 0 {
+        prod_members
+    } else {
+        comm.members.iter().map(String::as_str).collect()
+    };
+
+    let mut by_area: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for path in candidates {
+        by_area.entry(file_area(path)).or_default().insert(path);
+    }
+
+    let has_non_root = by_area.keys().any(|area| area != ".");
+    let (area, dominant_members) = by_area
+        .into_iter()
+        .filter(|(area, _)| !has_non_root || area != ".")
+        .min_by(|(left_area, left_members), (right_area, right_members)| {
+            right_members
+                .len()
+                .cmp(&left_members.len())
+                .then_with(|| left_area.len().cmp(&right_area.len()))
+                .then_with(|| left_area.cmp(right_area))
+        })?;
+
+    let representative_path = (*dominant_members.iter().next()?).to_string();
+    let entry_points = dominant_members
+        .into_iter()
+        .take(2)
+        .map(str::to_string)
+        .collect();
+
+    Some(CommunitySelection {
+        community: comm,
+        area,
+        representative_path,
+        entry_points,
+        prod_member_count,
+        total_member_count,
+    })
+}
+
+/// Rank communities by production member count descending, then total member
+/// count descending, with total deterministic tie-breaking.
+pub fn ranked_communities(communities: &[CommunityReport]) -> Vec<CommunitySelection<'_>> {
+    let mut ranked: Vec<CommunitySelection<'_>> = communities
+        .iter()
+        .filter_map(select_community_representative)
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.prod_member_count
+            .cmp(&a.prod_member_count)
+            .then_with(|| b.total_member_count.cmp(&a.total_member_count))
+            .then_with(|| a.area.cmp(&b.area))
+            .then_with(|| a.representative_path.cmp(&b.representative_path))
+            .then_with(|| a.community.members.cmp(&b.community.members))
+            .then_with(|| a.community.name.cmp(&b.community.name))
+            .then_with(|| a.community.community_id.cmp(&b.community.community_id))
+    });
+    ranked
+}
+
+/// The subsystems a generation publishes: ranked communities whose dominant
+/// area is a real directory with at least one indexed file under it, one per
+/// area, at most [`SUBSYSTEM_AREA_CAP`]. The second value counts the
+/// communities skipped for having no such area while filling the cap.
+///
+/// The one rule both the architecture pass and `manifest.rs` select by, so
+/// every area the map emits has an architecture record.
+pub fn select_subsystem_communities<'a>(
+    file_paths: &BTreeSet<&str>,
+    communities: &'a [CommunityReport],
+) -> (Vec<CommunitySelection<'a>>, usize) {
+    let mut seen_areas: BTreeSet<String> = BTreeSet::new();
+    let mut kept: Vec<CommunitySelection<'a>> = Vec::new();
+    let mut dropped_no_area = 0usize;
+    for selection in ranked_communities(communities) {
+        if kept.len() >= SUBSYSTEM_AREA_CAP {
+            break;
+        }
+        if selection.area == "." {
+            dropped_no_area += 1;
+            continue;
+        }
+        let prefix = format!("{}/", selection.area);
+        let has_indexed_files = file_paths
+            .range(prefix.as_str()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&prefix));
+        if !has_indexed_files {
+            dropped_no_area += 1;
+            continue;
+        }
+        if !seen_areas.insert(selection.area.clone()) {
+            continue;
+        }
+        kept.push(selection);
+    }
+    (kept, dropped_no_area)
+}
+
+/// Select the canonical subsystem directory areas from `communities` by
+/// [`select_subsystem_communities`], the rule `manifest.rs` emits by.
 pub fn select_subsystem_areas(
     extractions: &[Extraction],
     communities: &[CommunityReport],
 ) -> Vec<String> {
     let file_paths: BTreeSet<&str> = extractions.iter().map(|e| e.file_path.as_str()).collect();
-    let mut sorted_comms = communities.to_vec();
-    sorted_comms.sort_by(|a, b| {
-        b.members
-            .len()
-            .cmp(&a.members.len())
-            .then_with(|| a.members.cmp(&b.members))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut areas: Vec<String> = Vec::new();
-    for comm in sorted_comms.into_iter().take(SUBSYSTEM_AREA_CAP) {
-        let Some(first_member) = comm.members.first() else {
-            continue;
-        };
-        let area = file_area(first_member);
-        if area == "." || !seen.insert(area.clone()) {
-            continue;
-        }
-        let prefix = format!("{area}/");
-        if file_paths.iter().any(|path| path.starts_with(&prefix)) {
-            areas.push(area);
-        }
-    }
-    areas
+    select_subsystem_communities(&file_paths, communities)
+        .0
+        .into_iter()
+        .map(|selection| selection.area)
+        .collect()
 }
 
 /// Compute the authoritative [`ArchitectureSummary`] for a generation.

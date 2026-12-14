@@ -23,8 +23,9 @@ pub mod unwired;
 pub use scoping::*;
 
 pub use architecture::{
-    analyze_architecture, classify_file_role, condense_and_layer, ArchitectureSummary, LayerTier,
-    SubsystemArchitecture, KEY_EXPORTS_CAP, SUBSYSTEM_AREA_CAP,
+    analyze_architecture, classify_file_role, condense_and_layer, ranked_communities,
+    select_community_representative, select_subsystem_communities, ArchitectureSummary,
+    CommunitySelection, LayerTier, SubsystemArchitecture, KEY_EXPORTS_CAP, SUBSYSTEM_AREA_CAP,
 };
 pub use bloat::{
     analyze_bloat, symbol_sizes_from_extractions, BloatSummary, BloatThresholds, GodFile,
