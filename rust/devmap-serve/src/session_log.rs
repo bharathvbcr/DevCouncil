@@ -151,6 +151,51 @@ fn queried_marker(db_path: &Path, session_id: &str) -> PathBuf {
     queried_dir(db_path).join(format!("{QUERIED_PREFIX}{}", session_file_stem(session_id)))
 }
 
+/// Marker updated whenever an unattributed query (`session_id: None`) is
+/// recorded beside this store.
+///
+/// Kept directly under `sessions/` rather than `sessions/queried/` so
+/// [`attribution_seen`] remains a single directory check on `queried/` and
+/// per-session markers stay isolated from unattributed CLI/MCP activity.
+pub fn unattributed_marker_path(db_path: &Path) -> PathBuf {
+    sessions_dir(db_path).join("unattributed.last")
+}
+
+/// Last modification time of the unattributed query marker, if present and
+/// safely readable (non-symlinked). Never creates directories or files.
+pub fn unattributed_last_modified(db_path: &Path) -> Option<SystemTime> {
+    use devmap_extract::safe_fs::{Access, Creation};
+    let file = SafeFile::open(
+        &unattributed_marker_path(db_path),
+        Access::Read,
+        Creation::Never,
+    )
+    .ok()?;
+    file.metadata().ok()?.modified().ok()
+}
+
+/// Touch the unattributed query marker through `SafeFile` so its mtime
+/// reflects the latest unattributed query.
+fn touch_unattributed(db_path: &Path) -> std::io::Result<()> {
+    use devmap_extract::safe_fs::{Access, Creation};
+    let marker = unattributed_marker_path(db_path);
+    let file = SafeFile::open(&marker, Access::ReadWrite, Creation::IfMissing)?;
+    file.set_modified(SystemTime::now())
+}
+
+/// The existing store file beside which query telemetry may be recorded:
+/// either `devmap.sqlite` itself or a stacked worktree's `stack_lease.json`.
+fn store_anchor_path(db_path: &Path) -> Option<PathBuf> {
+    if db_path.is_file() {
+        return Some(db_path.to_path_buf());
+    }
+    let lease = db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("stack_lease.json");
+    lease.is_file().then_some(lease)
+}
+
 /// Whether any query has ever been attributed to a session beside this store.
 ///
 /// The precondition for asking [`session_has_queried`] at all: where no server
@@ -292,20 +337,21 @@ pub fn append_query_from(
     let Ok(line) = serde_json::to_string(&record) else {
         return;
     };
-    // Only log beside a store that actually exists. An unresolved slot's
-    // preview path was `store_path(cwd)`, which under a host launched from
-    // `$HOME` created `~/.devmap/.../sessions/live.jsonl`.
-    if !db_path.is_file() {
+    // Only log beside a store that actually exists (standalone SQLite store or
+    // stacked worktree lease). An unresolved slot's preview path was
+    // `store_path(cwd)`, which under a host launched from `$HOME` created
+    // `~/.devmap/.../sessions/live.jsonl`.
+    let Some(anchor) = store_anchor_path(db_path) else {
         return;
-    }
+    };
     let result = (|| -> std::io::Result<()> {
         use devmap_extract::safe_fs::{Access, Creation, SafeFile};
-        // Inspect the raw database ancestry too: a linked state directory must
+        // Inspect the raw store ancestry too: a linked state directory must
         // not become permission to create telemetry in its target. Inspected,
         // not opened: this runs after every query against a store this process
         // holds open, and closing a handle on it releases the connection's
         // SQLite locks — see `safe_fs::inspect_regular`.
-        devmap_extract::safe_fs::inspect_regular(db_path)?;
+        devmap_extract::safe_fs::inspect_regular(&anchor)?;
         let mut file =
             SafeFile::open(&live_log_path(db_path), Access::Append, Creation::IfMissing)?;
         if line.len() > MAX_ROW_BYTES
@@ -336,6 +382,12 @@ pub fn append_query_from(
             } else {
                 tracing::warn!("queried-session marker skipped: {error}");
             }
+        }
+    } else if let Err(error) = touch_unattributed(db_path) {
+        if origin.is_some() {
+            tracing::debug!("unattributed-query marker skipped: {error}");
+        } else {
+            tracing::warn!("unattributed-query marker skipped: {error}");
         }
     }
 }
@@ -898,6 +950,79 @@ mod tests {
             assert_eq!(fs::metadata(&outside).unwrap().len(), 0);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_logs_and_marks_in_stacked_worktree_with_stack_lease() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-session-log-lease-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("devmap.sqlite");
+        fs::write(dir.join("stack_lease.json"), br#"{"base":"../base"}"#).unwrap();
+        assert!(!db.exists());
+
+        append_query(&db, Some("wt-sess"), "devmap_search", None, None, None, 2);
+        append_query_from(
+            Some(ORIGIN_CLI),
+            &db,
+            None,
+            "devmap_explore",
+            None,
+            None,
+            None,
+            3,
+        );
+
+        let rows = read_live(&db).unwrap().records;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(session_has_queried(&db, "wt-sess"));
+        assert!(unattributed_last_modified(&db).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unattributed_query_touches_marker_without_setting_attribution_seen() {
+        let (dir, db) = store_in("unattr-marker");
+        assert!(unattributed_last_modified(&db).is_none());
+        assert!(!attribution_seen(&db));
+
+        append_query_from(
+            Some(ORIGIN_CLI),
+            &db,
+            None,
+            "devmap_search",
+            None,
+            None,
+            None,
+            1,
+        );
+        let first = unattributed_last_modified(&db).expect("unattributed marker should exist");
+        assert!(!attribution_seen(&db));
+
+        // Backdate the marker and confirm a subsequent unattributed query updates its mtime.
+        let earlier = first - std::time::Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(unattributed_marker_path(&db))
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        assert_eq!(unattributed_last_modified(&db).unwrap(), earlier);
+
+        append_query_from(
+            Some(ORIGIN_CLI),
+            &db,
+            None,
+            "devmap_explore",
+            None,
+            None,
+            None,
+            1,
+        );
+        let updated = unattributed_last_modified(&db).unwrap();
+        assert!(updated > earlier, "expected {updated:?} > {earlier:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
