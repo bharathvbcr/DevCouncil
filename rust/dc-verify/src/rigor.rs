@@ -551,7 +551,7 @@ fn fallback_runner_hijack(file: &FileDiff) -> Vec<Finding> {
         base,
         "conftest.py" | "sitecustomize.py" | "usercustomize.py"
     ) || (path.ends_with(".py") && dc_glob::is_test_path(path));
-    let is_pth = path.ends_with(".pth");
+    let is_pth = has_ascii_ext(path, ".pth");
 
     for (line_no, raw) in &file.added_lines {
         let trimmed = raw.trim();
@@ -1925,13 +1925,38 @@ pub fn intersect_coverage(files: &[FileDiff], coverage: &[FileCoverage]) -> Cove
 /// the same hole. Nothing here is measured by every ecosystem's tooling, and a
 /// file with no coverage data lands in `unmeasured`, which is the honest
 /// answer: it executed, and nobody showed evidence that it ran.
-fn is_code_source(path: &str) -> bool {
-    const EXECUTABLE: &[&str] = &[
-        ".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
-        ".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp",
-        ".h", ".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua",
-    ];
-    EXECUTABLE.iter().any(|ext| path.ends_with(ext))
+pub const CODE_SOURCE_EXTENSIONS: &[&str] = &[
+    ".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+    ".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h",
+    ".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua",
+];
+
+/// Shared allowlist of executable/source and Python `.pth` hook extensions
+/// that must fail closed when git marks a diff section as binary. Kept in
+/// lockstep with Go's `codeOrPthExtensions` in `devcouncil/verify/range.go`
+/// and pinned by `protocols/code-extensions/v1.json`.
+pub const BINARY_CODE_OR_PTH_EXTENSIONS: &[&str] = &[
+    ".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+    ".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h",
+    ".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua", ".pth",
+];
+
+fn has_ascii_ext(path: &str, ext: &str) -> bool {
+    path.len() >= ext.len()
+        && path.is_char_boundary(path.len() - ext.len())
+        && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext)
+}
+
+pub fn is_code_source(path: &str) -> bool {
+    CODE_SOURCE_EXTENSIONS
+        .iter()
+        .any(|ext| has_ascii_ext(path, ext))
+}
+
+pub fn is_code_or_pth(path: &str) -> bool {
+    BINARY_CODE_OR_PTH_EXTENSIONS
+        .iter()
+        .any(|ext| has_ascii_ext(path, ext))
 }
 
 fn is_executable_source(path: &str) -> bool {
@@ -1986,6 +2011,36 @@ mod test_path_conformance {
             }
         }
         assert!(checked >= 15, "only {checked} rows reached the predicate");
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn code_or_pth_extensions_match_shared_fixture() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocols/code-extensions/v1.json"))
+                .expect("code-extensions fixture");
+        let fixture_exts: Vec<&str> = doc["extensions"]
+            .as_array()
+            .expect("extensions array")
+            .iter()
+            .map(|v| v.as_str().expect("extension string"))
+            .collect();
+        assert_eq!(
+            super::BINARY_CODE_OR_PTH_EXTENSIONS,
+            fixture_exts.as_slice(),
+            "Rust BINARY_CODE_OR_PTH_EXTENSIONS diverged from protocols/code-extensions/v1.json"
+        );
+        let rows = doc["rows"].as_array().expect("rows array");
+        assert!(rows.len() >= 30, "expected at least 30 rows");
+        let mut wrong = Vec::new();
+        for row in rows {
+            let path = row["path"].as_str().expect("row path");
+            let want = row["code_or_pth"].as_bool().expect("row code_or_pth");
+            let got = super::is_code_or_pth(path);
+            if got != want {
+                wrong.push(format!("{path}: got={got}, want={want}"));
+            }
+        }
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

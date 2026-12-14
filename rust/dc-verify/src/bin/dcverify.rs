@@ -415,6 +415,13 @@ fn scan_binary_paths(
         }
         match read_binary_post_image(root, spelled) {
             Ok(text) => {
+                if dc_verify::rigor::is_code_or_pth(spelled) {
+                    binary_degraded.push(BinaryScanDegradedEntry {
+                        path: spelled.clone(),
+                        reason: "binary-marked code or .pth file requires manual review"
+                            .to_string(),
+                    });
+                }
                 scan_binary_text(
                     root,
                     spelled,
@@ -432,7 +439,7 @@ fn scan_binary_paths(
     }
 }
 
-/// Secret-scans, and for a source file stub-scans, the bytes of one binary-marked path.
+/// Secret-scans, and for a source or `.pth` file stub- and hijack-scans, the bytes of one binary-marked path.
 fn scan_binary_text(
     root: Option<&Path>,
     path: &str,
@@ -462,7 +469,7 @@ fn scan_binary_text(
         }
     }
     let is_lean = path.ends_with(".lean");
-    if dc_verify::stub_ast::Lang::for_path(path).is_none() && !is_lean {
+    if !dc_verify::rigor::is_code_or_pth(path) && !is_lean {
         return;
     }
     if text.len() > dc_verify::stub_ast::MAX_SOURCE_BYTES {
