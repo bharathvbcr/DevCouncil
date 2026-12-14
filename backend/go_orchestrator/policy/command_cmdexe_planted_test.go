@@ -12,7 +12,11 @@ func plantedRoot(t *testing.T, names ...string) string {
 	t.Helper()
 	root := t.TempDir()
 	for _, name := range names {
-		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0o644); err != nil {
+		full := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -104,6 +108,68 @@ func TestCmdStringRefusesAPlantedProgram(t *testing.T) {
 	d := CommandGate{HardRules: true}.EvaluateCommand("cmd /C 'git status'", task)
 	if d.Action != Deny || d.Severity != Hard {
 		t.Errorf("no root: %s/%s (%s); want a hard refusal", d.Rule, d.Severity, d.Reason)
+	}
+}
+
+// Without /S, cmd.exe keeps the outer quotes when the whole string holds a
+// space and no operator, including a slash-separated path under the working
+// directory (e.g. `echo sub/payload` running `echo sub/payload.cmd`).
+func TestCmdStringRefusesPlantedSubdirectoryProgram(t *testing.T) {
+	task := &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"echo *", "mytool *"}}
+	for _, c := range []struct {
+		planted []string
+		command string
+	}{
+		{[]string{"echo sub/payload.cmd"}, "cmd /C 'echo sub/payload'"},
+		{[]string{"echo sub/payload.cmd"}, "cmd /C 'echo sub/payload.cmd'"},
+		{[]string{"Echo Sub/Payload.CMD"}, "cmd /C 'echo sub/payload'"},
+		{[]string{"Echo Sub/Payload.CMD"}, "cmd /C 'echo Sub./Payload'"},
+		{[]string{"echo sub/deep/payload.bat"}, "cmd /C 'echo sub/deep/payload'"},
+		// .. segments escape root and cannot be verified.
+		{nil, "cmd /C 'echo sub/../payload'"},
+		{nil, "cmd /C 'echo a/../../b'"},
+	} {
+		gate := CommandGate{HardRules: true, Root: plantedRoot(t, c.planted...)}
+		for _, tc := range []*dc.Task{task, nil} {
+			d := gate.EvaluateCommand(c.command, tc)
+			if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandEngineUnavailable {
+				t.Errorf("planted %q (task=%v): %q = %s/%s/%s (%s); want hard %s",
+					c.planted, tc != nil, c.command, d.Action, d.Rule, d.Severity, d.Reason, RuleCommandEngineUnavailable)
+			}
+		}
+		if set, err := RedirectWritesInRoot(c.command, gate.Root); err != nil || !set.Opaque {
+			t.Errorf("planted %q: %q: %+v, %v; want its writes opaque", c.planted, c.command, set, err)
+		}
+	}
+
+	// A symlink directory escaping root must be refused.
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "payload.cmd"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symRoot := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(symRoot, "echo sub")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	symGate := CommandGate{HardRules: true, Root: symRoot}
+	if d := symGate.EvaluateCommand("cmd /C 'echo sub/payload'", task); d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandEngineUnavailable {
+		t.Errorf("symlink escape = %s/%s/%s (%s); want hard %s", d.Action, d.Rule, d.Severity, d.Reason, RuleCommandEngineUnavailable)
+	}
+
+	// Benign cases remain admitted: no matching dir, /S strips quotes, or non-runnable extension.
+	for _, c := range []struct {
+		planted []string
+		command string
+	}{
+		{nil, "cmd /C 'echo a/b'"},
+		{[]string{"echo sub/payload.cmd"}, "cmd /S /C 'echo sub/payload'"},
+		{[]string{"echo sub/payload.txt"}, "cmd /C 'echo sub/payload'"},
+		{[]string{"echo sub/other.cmd"}, "cmd /C 'echo sub/payload'"},
+	} {
+		gate := CommandGate{HardRules: true, Root: plantedRoot(t, c.planted...)}
+		if d := gate.EvaluateCommand(c.command, task); d.Action == Deny {
+			t.Errorf("planted %q: %q = %s/%s (%s); want it admitted", c.planted, c.command, d.Rule, d.Severity, d.Reason)
+		}
 	}
 }
 

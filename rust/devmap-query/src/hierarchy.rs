@@ -121,6 +121,16 @@ impl PackageHierarchy {
     }
 }
 
+/// Lightweight edge view for dependency-DAG layer calculation without
+/// materializing full `ResolvedEdge` records.
+#[derive(Debug, Clone, Copy)]
+pub struct HierarchyEdge<'a> {
+    pub source_file: &'a str,
+    pub target_file: &'a str,
+    pub edge_kind: EdgeKind,
+    pub confidence: f32,
+}
+
 /// Build a deterministic package containment tree and dependency-DAG layer
 /// assignment from indexed file paths, resolved edges, seed areas, and
 /// discovered build-manifest roots.
@@ -135,6 +145,35 @@ impl PackageHierarchy {
 pub fn build_hierarchy(
     file_paths: &BTreeSet<&str>,
     edges: &[ResolvedEdge],
+    seed_areas: &[String],
+    manifest_roots: &[String],
+    manifest_anchored: bool,
+    fallback_reason: Option<String>,
+) -> PackageHierarchy {
+    let edge_views: Vec<HierarchyEdge<'_>> = edges
+        .iter()
+        .map(|edge| HierarchyEdge {
+            source_file: edge.source_file.as_str(),
+            target_file: edge.target_file.as_str(),
+            edge_kind: edge.edge_kind,
+            confidence: edge.confidence.0,
+        })
+        .collect();
+    build_hierarchy_from_edge_views(
+        file_paths,
+        &edge_views,
+        seed_areas,
+        manifest_roots,
+        manifest_anchored,
+        fallback_reason,
+    )
+}
+
+/// Same as [`build_hierarchy`], accepting lightweight [`HierarchyEdge`] views
+/// (for direct store paths backed by `EdgeIndex`).
+pub fn build_hierarchy_from_edge_views(
+    file_paths: &BTreeSet<&str>,
+    edges: &[HierarchyEdge<'_>],
     seed_areas: &[String],
     manifest_roots: &[String],
     manifest_anchored: bool,
@@ -419,19 +458,19 @@ fn compute_package_dag_ranks(
     package_units: &BTreeSet<String>,
     package_lookup: &[String],
     file_paths: &BTreeSet<&str>,
-    edges: &[ResolvedEdge],
+    edges: &[HierarchyEdge<'_>],
 ) -> BTreeMap<String, usize> {
     // Resolve synthetic Go package nodes (`package:<dir>/<pkg>`) to a member
     // file, matching `manifest.rs::area_adjacency`.
     let mut member_file: BTreeMap<&str, &str> = BTreeMap::new();
     for edge in edges {
         if edge.edge_kind == EdgeKind::MemberOf
-            && !file_paths.contains(edge.target_file.as_str())
-            && file_paths.contains(edge.source_file.as_str())
+            && !file_paths.contains(edge.target_file)
+            && file_paths.contains(edge.source_file)
         {
             member_file
-                .entry(edge.target_file.as_str())
-                .or_insert(edge.source_file.as_str());
+                .entry(edge.target_file)
+                .or_insert(edge.source_file);
         }
     }
 
@@ -446,21 +485,21 @@ fn compute_package_dag_ranks(
         if !is_area_coupling(edge.edge_kind) {
             continue;
         }
-        if confidence_label(edge.confidence.0) == "ambiguous" {
+        if confidence_label(edge.confidence) == "ambiguous" {
             continue;
         }
         if edge.source_file == edge.target_file {
             continue;
         }
         let from_pkg = resolve_endpoint_pkg(
-            &edge.source_file,
+            edge.source_file,
             package_lookup,
             file_paths,
             &member_file,
             &mut file_pkg_cache,
         );
         let to_pkg = resolve_endpoint_pkg(
-            &edge.target_file,
+            edge.target_file,
             package_lookup,
             file_paths,
             &member_file,
