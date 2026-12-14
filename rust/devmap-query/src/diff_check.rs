@@ -86,7 +86,8 @@ pub struct DiffCheckOptions {
     pub head: Option<String>,
     /// Minimum caller edge confidence for `broken_callers`.
     pub min_confidence: f32,
-    /// File count cap for route consumer scanning.
+    /// File count cap for route consumer scanning, and for the head-blob
+    /// reads that check a dirty checkout against the head.
     pub max_route_files: usize,
     /// Per-file byte cap for route consumer scanning.
     pub max_route_file_bytes: u64,
@@ -848,12 +849,19 @@ fn route_index_unbound_reason(indexed_head: Option<&str>, head_sha: &str) -> Opt
 /// (`graph_paths`) whose content at `head_sha` consumes a route in `mapped`:
 /// an edit that drops its call, or deletes it, takes it out of the consumer
 /// set read from the checkout although it is a consumer at `head_sha`.
+///
+/// Each such file costs a head-blob read (each at most
+/// `MAX_SOURCE_BYTES`). At most `max_head_reads` are made, and `cancel` is
+/// checked before each; a check stopped early has not verified the binding
+/// and says so, rather than reporting the checkout as bound.
 fn route_checkout_unbound_reason(
     root: &Path,
     head_sha: &str,
     route_paths: &BTreeSet<&str>,
     graph_paths: &BTreeSet<&str>,
     mapped: &serde_json::Value,
+    cancel: &Cancel,
+    max_head_reads: usize,
 ) -> Option<String> {
     let checkout_head = match git_rev_parse(root, "HEAD") {
         Ok(sha) => sha,
@@ -883,6 +891,7 @@ fn route_checkout_unbound_reason(
             ))
         }
     };
+    let mut head_reads = 0usize;
     let mut tokens = out.stdout.split(|&b| b == 0).filter(|tok| !tok.is_empty());
     while let Some(entry) = tokens.next() {
         if entry.len() < 4 {
@@ -907,6 +916,20 @@ fn route_checkout_unbound_reason(
             if !graph_paths.contains(candidate.as_str()) {
                 continue;
             }
+            if cancel.is_cancelled() {
+                return Some(
+                    "the checkout check was cancelled before every uncommitted indexed file \
+                     was compared with the head; the route inputs' binding is unverified"
+                        .to_string(),
+                );
+            }
+            if head_reads >= max_head_reads {
+                return Some(format!(
+                    "more than {max_head_reads} uncommitted indexed files would need a read at \
+                     {head_sha}; the route inputs' binding is unverified"
+                ));
+            }
+            head_reads += 1;
             let head_consumer = match git_read_blob(root, head_sha, &candidate) {
                 BlobRead::Content(text) => text_may_consume_mapped_route(&text, mapped),
                 // Unread at the head, it may have been a consumer there.
@@ -1025,9 +1048,15 @@ fn run_route_shape_checks(
         .filter_map(|node| node["path"].as_str())
         .filter(|path| !path.is_empty())
         .collect();
-    if let Some(reason) =
-        route_checkout_unbound_reason(root, head_sha, &route_paths, &graph_paths, &mapped)
-    {
+    if let Some(reason) = route_checkout_unbound_reason(
+        root,
+        head_sha,
+        &route_paths,
+        &graph_paths,
+        &mapped,
+        &options.cancel,
+        options.max_route_files,
+    ) {
         degraded.push(DiffCheckDegraded {
             code: "route_inputs_unbound".to_string(),
             path: None,
@@ -1494,6 +1523,51 @@ mod tests {
         let dirty =
             diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
         assert_unbound_without_findings(&dirty);
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// Each dirty indexed file costs a head-blob read. A cancelled check, or
+    /// one that runs out of reads, has not verified the binding and must say
+    /// so rather than report the checkout as bound.
+    #[test]
+    fn an_unfinished_checkout_check_reports_the_binding_unverified() {
+        let (repo, _) = init_repo();
+        let head_sha = write_and_commit(
+            &repo,
+            &[
+                ("a.ts", "export const a = 1;\n"),
+                ("b.ts", "export const b = 2;\n"),
+            ],
+            "head",
+        );
+        fs::write(repo.join("a.ts"), "export const a = 3;\n").unwrap();
+        fs::write(repo.join("b.ts"), "export const b = 4;\n").unwrap();
+        let route_paths = BTreeSet::new();
+        let graph_paths: BTreeSet<&str> = ["a.ts", "b.ts"].into_iter().collect();
+        let mapped = serde_json::json!({"routes": [{"path": "/api/me", "verb": "GET"}]});
+        let check = |cancel: &Cancel, max_head_reads: usize| {
+            route_checkout_unbound_reason(
+                &repo,
+                &head_sha,
+                &route_paths,
+                &graph_paths,
+                &mapped,
+                cancel,
+                max_head_reads,
+            )
+        };
+
+        // Neither file consumes a route at the head: verified, bound.
+        assert_eq!(check(&Cancel::new(), 10), None);
+
+        let cancelled = Cancel::new();
+        cancelled.cancel();
+        let reason = check(&cancelled, 10).expect("a cancelled check is not a bound checkout");
+        assert!(reason.contains("unverified"), "{reason}");
+
+        let reason = check(&Cancel::new(), 1).expect("an exhausted check is not a bound checkout");
+        assert!(reason.contains("unverified"), "{reason}");
 
         let _ = fs::remove_dir_all(&repo);
     }
