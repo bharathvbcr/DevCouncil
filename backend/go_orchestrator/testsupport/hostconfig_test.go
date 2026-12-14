@@ -70,6 +70,11 @@ var nonConfigEnv = []string{
 	"CLAUDE_PROJECT_DIR", "CURSOR_PROJECT_DIR",
 	// Whether a git repository is present (devmap-extract has_safe_git_repo).
 	"GIT_DIR",
+	// Never read: devmap-resolve's contract binder (resolver/contracts.rs,
+	// #346) recognises `concat!(env!("CARGO_MANIFEST_DIR"), "/../x.json")` in
+	// the Rust source it analyses and names it in its comments and tests.
+	// A compile-time variable of the analysed crate, not a config location.
+	"CARGO_MANIFEST_DIR",
 }
 
 // devmapCrateSources returns the src directory of devmap-cli and of every crate
