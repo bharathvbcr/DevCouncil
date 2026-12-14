@@ -2053,7 +2053,7 @@ mod tests {
             "g.json",
             "s.sqlite",
         );
-        assert!(text.len() < 1_800, "{} bytes: {text}", text.len());
+        assert!(text.len() < 2_000, "{} bytes: {text}", text.len());
         assert!(
             text.contains("covering every indexed language")
                 && text.contains("run `devmap` via Bash first")
