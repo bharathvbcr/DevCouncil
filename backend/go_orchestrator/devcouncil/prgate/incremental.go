@@ -47,7 +47,14 @@ type DiffScope struct {
 //	2:  abc1234 ! 2:  def5678 subject
 //	-:  ------- > 3:  9876543 subject
 //	2:  abc1234 < -:  ------- subject
-var rangeDiffHeaderRe = regexp.MustCompile(`^\s*(?:\d+|-):\s+[0-9a-f-]+\s+([=!<>])\s+(?:\d+|-):\s+([0-9a-f-]+)\b`)
+//
+// The new revision ends at whitespace or end of line rather than a word
+// boundary so the all-dash placeholder of a dropped (`<`) entry still parses.
+var rangeDiffHeaderRe = regexp.MustCompile(`^\s*(?:\d+|-):\s+[0-9a-f-]+\s+([=!<>])\s+(?:\d+|-):\s+([0-9a-f-]+)(?:\s|$)`)
+
+// rangeDiffEntryStartRe matches any line shaped like the start of a commit
+// summary entry; one that rangeDiffHeaderRe cannot parse is unclassified.
+var rangeDiffEntryStartRe = regexp.MustCompile(`^\s*(?:\d+|-):\s`)
 
 // ResolveDiffScope determines the commit range to verify for baseSHA..headSHA,
 // taking an optional lastReviewedSHA into account:
@@ -198,6 +205,11 @@ func selectRangeDiffBase(ctx context.Context, git *proc.GitSession, rangeDiffOut
 	for _, line := range strings.Split(rangeDiffOutput, "\n") {
 		m := rangeDiffHeaderRe.FindStringSubmatch(line)
 		if len(m) != 3 {
+			// An entry the parser cannot classify could be a dropped or
+			// changed commit; never narrow the range past it.
+			if rangeDiffEntryStartRe.MatchString(line) {
+				return mergeBaseSHA
+			}
 			continue
 		}
 		entries = append(entries, rdEntry{op: m[1], newRev: m[2]})

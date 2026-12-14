@@ -106,7 +106,10 @@ func TestResolveDiffScopeForcePushRangeDiff(t *testing.T) {
 	writeTestFile(t, repo, "a.go", "package app\nfunc A() int { return 2 }\n")
 	git("add", ".")
 	git("commit", "-m", "commit 1: update a.go")
-	writeTestFile(t, repo, "b.go", "package app\nfunc B() int { return 2 }\n")
+	// commit 2 carries enough unchanged context that git range-diff pairs
+	// its rewrite below as `!` rather than as a dropped `<` plus added `>`.
+	const bTail = "func C() int { return 3 }\nfunc D() int { return 4 }\nfunc E() int { return 5 }\nfunc F() int { return 6 }\n"
+	writeTestFile(t, repo, "b.go", "package app\nfunc B() int { return 2 }\n"+bTail)
 	git("add", ".")
 	git("commit", "-m", "commit 2: update b.go")
 	oldReviewedSHA := git("rev-parse", "HEAD")
@@ -118,7 +121,7 @@ func TestResolveDiffScopeForcePushRangeDiff(t *testing.T) {
 	git("commit", "-m", "commit 1: update a.go")
 	rewrittenCommit1 := git("rev-parse", "HEAD")
 
-	writeTestFile(t, repo, "b.go", "package app\nfunc B() int { return 99 }\n")
+	writeTestFile(t, repo, "b.go", "package app\nfunc B() int { return 99 }\n"+bTail)
 	git("add", ".")
 	git("commit", "-m", "commit 2: update b.go")
 	newHeadSHA := git("rev-parse", "HEAD")
