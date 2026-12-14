@@ -367,9 +367,15 @@ func (v *TicketVerifier) VerifyTicket(ticket *ApprovalTicket) error {
 }
 
 // VerifyAndConsumeForCommand verifies the ticket, confirms the remote PR
-// mutation command matches an item pinned in the signed plan (including PR
-// number, action, and head_oid), and atomically consumes the single-use nonce.
-func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, command string, headOIDHint string) error {
+// mutation command matches an item pinned in the signed plan (including
+// repository, PR number, action, merge method, branch deletion and head_oid),
+// and atomically consumes the single-use nonce.
+//
+// checkoutRepo is the repository ([HOST/]OWNER/REPO) gh resolves for a
+// command that names none itself: the checkout's resolved repository. The
+// command's repository (-R/--repo, a PR URL, or a gh api repos/{o}/{r} path)
+// takes precedence; when neither is known the command is rejected.
+func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, command string, headOIDHint string, checkoutRepo string) error {
 	if err := v.VerifyTicket(ticket); err != nil {
 		return err
 	}
@@ -377,8 +383,33 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 	if !ok {
 		return errors.New("command is not a recognized remote PR mutation")
 	}
+	if mut.Action != "merge" && mut.Action != "close" {
+		return fmt.Errorf("remote PR mutation (%s) does not resolve to an exact signed plan action", mut.Action)
+	}
+	if mut.unresolved != "" {
+		return fmt.Errorf("remote PR mutation options cannot be resolved exactly: %s", mut.unresolved)
+	}
 	if mut.Number == 0 {
 		return errors.New("remote PR mutation command does not name a concrete PR number")
+	}
+	if strings.Contains(command, "GH_REPO") || strings.Contains(command, "GH_HOST") {
+		return errors.New("remote PR mutation command overrides the gh repository or host through the environment")
+	}
+	wantRepo, ok := normalizeRepoRef(ticket.Repo)
+	if !ok {
+		return fmt.Errorf("approval ticket repo %q is not a repository reference", ticket.Repo)
+	}
+	effectiveRepo := mut.Repo
+	if effectiveRepo == "" {
+		if effectiveRepo, ok = normalizeRepoRef(checkoutRepo); !ok {
+			return errors.New("remote PR mutation command names no repository and the checkout repository is unknown")
+		}
+	}
+	if effectiveRepo != wantRepo {
+		return fmt.Errorf("remote PR mutation targets repository %s, signed approval ticket is for %s", effectiveRepo, wantRepo)
+	}
+	if mut.Action == "merge" && mut.Method == "" {
+		return errors.New("gh pr merge requires an explicit --merge, --squash or --rebase matching the signed approval plan")
 	}
 	effectiveHead := strings.ToLower(strings.TrimSpace(mut.HeadOID))
 	if effectiveHead == "" {
@@ -394,7 +425,19 @@ func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, comm
 			continue
 		}
 		itemAction := strings.ToLower(strings.TrimSpace(item.Action))
-		if mut.Action != "api_mutation" && itemAction != mut.Action {
+		if itemAction != mut.Action {
+			continue
+		}
+		if mut.Action == "merge" {
+			itemMethod := strings.ToLower(strings.TrimSpace(item.Method))
+			if itemMethod == "" {
+				itemMethod = "merge"
+			}
+			if itemMethod != mut.Method {
+				continue
+			}
+		}
+		if item.DeleteBranch != mut.DeleteBranch {
 			continue
 		}
 		if effectiveHead != "" && !strings.EqualFold(item.HeadOID, effectiveHead) {
