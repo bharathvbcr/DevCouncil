@@ -18,7 +18,6 @@ import {
   type CodeGraphTheme,
 } from "../codeGraphRenderer";
 import {
-  buildCodeGraphModel,
   CODE_GRAPH_LAYOUT_HEIGHT,
   CODE_GRAPH_LAYOUT_WIDTH,
   graphLanguageLegend,
@@ -27,14 +26,20 @@ import {
   type LaidOutNode,
 } from "../graphPayload";
 import {
+  createGraphWorkerController,
+  supernodeCommunityName,
+  type WorkerSearchMatch,
+  type WorkerViewSnapshot,
+} from "../graphWorkerClient";
+import {
   clampPitch,
-  layoutOnSphere,
   lerpRotation,
   projectOrthographic,
   rotateByDrag,
   rotationToFace,
   type GlobeView,
   type ProjectedPoint,
+  type SpherePoint,
 } from "../globeLayout";
 import { buildGraphIndex, filterGraphNodes, fitGraphView, graphNodeOpenPath, traceGraph, type TraceDirection } from "../graphNavigation";
 import type { LanguageColorFor, LanguageKey } from "../languages";
@@ -103,9 +108,23 @@ const FLAT_ZOOM_MAX = 5;
 const RESULT_PAGE = 30;
 const CONNECTION_PAGE = 20;
 const GROUP_PAGE = 40;
+const ZOOM_EXPAND_FLAT_SCALE = 2.2;
+const ZOOM_EXPAND_GLOBE_SCALE = 2.0;
 
 /** Globe or flat survives a rebuild of the view for the rest of the page's life. */
 let globeChoice = false;
+
+function emptyGraphModel(): CodeGraphModel {
+  return {
+    nodes: [],
+    links: [],
+    communities: [],
+    counts: null,
+    level: null,
+    generationId: null,
+    warnings: [],
+  };
+}
 
 function labelFor(node: LaidOutNode): string {
   return node.label || node.name || node.id;
@@ -116,14 +135,23 @@ function pathText(node: { path?: string; id: string }): string {
 }
 
 export function createMapView(options: MapViewOptions): MapViewHandle {
-  const model = buildCodeGraphModel(options.payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT);
-  const index = buildGraphIndex(model);
-  const legend = truncationLegend(model.counts, readCoverage(options.payload));
-  const languages = graphLanguageLegend(model.nodes);
-  const nodeOrder = new Map(model.nodes.map((node, i) => [node.id, i]));
+  const controller = createGraphWorkerController();
+  const coverage = readCoverage(options.payload);
+  let model: CodeGraphModel = emptyGraphModel();
+  let index = buildGraphIndex(model);
+  let legend = truncationLegend(model.counts, coverage);
+  let languages = graphLanguageLegend(model.nodes);
+  let nodeOrder = new Map<string, number>();
   const colorFor = options.colorFor ?? defaultLanguageColor;
   const flagFilters = options.flagFilters ?? [];
-  const globeAvailable = /^(?:file|symbol)s?$/.test(model.level ?? "");
+  let globeAvailable = false;
+  let loading = true;
+  let hierarchical = false;
+  let expandedCommunities: ReadonlySet<string> = new Set();
+  let zoomExpandInFlight = false;
+  let searchSeq = 0;
+  let workerSearchMatches: WorkerSearchMatch[] | null = null;
+  let workerSearchTotal = 0;
 
   // ---- state ---------------------------------------------------------------
   let width = 640;
@@ -164,13 +192,132 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   let theme: CodeGraphTheme = DEFAULT_CODE_GRAPH_THEME;
   let themeFor: boolean | null = null;
   let matches: LaidOutNode[] = model.nodes;
-  let visibleIds: ReadonlySet<string> = new Set(model.nodes.map((n) => n.id));
+  let visibleIds: ReadonlySet<string> = new Set();
   let destroyed = false;
   const projectionScratch: ProjectedPoint[] = [];
-  let unitPoints: ReturnType<typeof layoutOnSphere> = [];
+  let unitPoints: SpherePoint[] = [];
   const cleanups: Array<() => void> = [];
 
   const globeActive = (): boolean => globeOn && globeAvailable;
+
+  function applySnapshot(snapshot: WorkerViewSnapshot, fitView = false): void {
+    if (destroyed) return;
+    loading = false;
+    model = snapshot.model;
+    index = buildGraphIndex(model);
+    legend = truncationLegend(model.counts, coverage);
+    languages = graphLanguageLegend(model.nodes);
+    nodeOrder = new Map(model.nodes.map((node, i) => [node.id, i]));
+    globeAvailable = /^(?:file|symbol)s?$/.test(model.level ?? "");
+    layout.hidden = !globeAvailable;
+    hierarchical = snapshot.hierarchical;
+    expandedCommunities = snapshot.expandedCommunities;
+    unitPoints = snapshot.unitPoints;
+    recompute();
+    if (fitView) {
+      measure();
+      if (globeActive()) resetGlobeView();
+      else resetFlatView();
+    }
+    refresh();
+  }
+
+  function runWorkerSearch(): void {
+    if (!hierarchical || !query.trim()) {
+      workerSearchMatches = null;
+      workerSearchTotal = 0;
+      return;
+    }
+    const seq = ++searchSeq;
+    void controller
+      .search({
+        query,
+        community: activeCommunity,
+        language: selectedLanguage,
+        hideTests,
+        hideGenerated,
+        hideNotes,
+        connectedOnly,
+        requiredFlags: requiredFlags.size ? [...requiredFlags] : undefined,
+        limit: RESULT_PAGE,
+        offset: page * RESULT_PAGE,
+      })
+      .then((res) => {
+        if (destroyed || seq !== searchSeq) return;
+        workerSearchMatches = res.matches;
+        workerSearchTotal = res.total;
+        refreshResults();
+      })
+      .catch(() => {
+        // Ignore stale or destroyed worker requests.
+      });
+  }
+
+  function toggleCommunity(community: string): void {
+    void controller
+      .toggleCommunity(community, globeActive())
+      .then((snapshot) => {
+        applySnapshot(snapshot, false);
+        live.textContent = snapshot.expandedCommunities.has(community)
+          ? `Expanded group ${community}`
+          : `Collapsed group ${community}`;
+      })
+      .catch(() => {});
+  }
+
+  function setCommunityExpanded(community: string, expanded: boolean): void {
+    void controller
+      .setCommunityExpanded(community, expanded, globeActive())
+      .then((snapshot) => {
+        applySnapshot(snapshot, false);
+      })
+      .catch(() => {});
+  }
+
+  function maybeExpandSupernodeOnZoom(): void {
+    if (!hierarchical || zoomExpandInFlight || loading) return;
+    const threshold = globeActive() ? ZOOM_EXPAND_GLOBE_SCALE : ZOOM_EXPAND_FLAT_SCALE;
+    const currentZoom = globeActive() ? globeZoom : scale;
+    if (currentZoom < threshold) return;
+    const cx = width / 2;
+    const cy = height / 2;
+    const globe = globeFrame();
+    let bestCommunity: string | null = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < model.nodes.length; i++) {
+      const node = model.nodes[i];
+      if (!node.supernode || !node.community) continue;
+      if (!visibleIds.has(node.id)) continue;
+      let sx: number;
+      let sy: number;
+      if (globe) {
+        const pt = globe.projection[i];
+        if (!pt || !pt.front) continue;
+        sx = pt.x;
+        sy = pt.y;
+      } else {
+        sx = node.x * scale + panX;
+        sy = node.y * scale + panY;
+      }
+      if (sx < 0 || sx > width || sy < 0 || sy > height) continue;
+      const d = Math.hypot(sx - cx, sy - cy);
+      if (d < bestDist) {
+        bestDist = d;
+        bestCommunity = node.community;
+      }
+    }
+    if (!bestCommunity) return;
+    zoomExpandInFlight = true;
+    void controller
+      .setCommunityExpanded(bestCommunity, true, globeActive())
+      .then((snapshot) => {
+        zoomExpandInFlight = false;
+        applySnapshot(snapshot, false);
+      })
+      .catch(() => {
+        zoomExpandInFlight = false;
+      });
+  }
 
   // ---- elements ------------------------------------------------------------
   const counts = h("div", { class: "cm-counts", attrs: { role: "status", "data-testid": "code-graph-legend" } });
@@ -180,7 +327,12 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     attrs: { type: "search", "aria-label": "Find a file or symbol", placeholder: "Find a file or symbol…", autocomplete: "off", spellcheck: "false" },
     on: {
       input: () => { query = searchInput.value; filtersChanged(); },
-      keydown: (e) => { if (e.key === "Enter" && matches[0]) focusNodeById(matches[0].id); },
+      keydown: (e) => {
+        if (e.key === "Enter") {
+          const first = workerSearchMatches?.[0]?.id ?? matches[0]?.id;
+          if (first) void expandAndFocusNode(first);
+        }
+      },
     },
   });
   const nodesBtn = button("Nodes", () => { showNodeList = !showNodeList; refresh(); }, { class: "cm-btn", attrs: { "data-testid": "map-nodes-toggle" } });
@@ -226,7 +378,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
         h("label", { class: "cm-search" }, searchInput),
         nodesBtn,
         labelsBtn,
-        globeAvailable ? layout : null,
+        layout,
         filtersWrap,
       ),
     ),
@@ -247,7 +399,6 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
       ? base
       : base.filter((node) => [...requiredFlags].every((flag) => (node.flags ?? []).some((f) => f.flag === flag)));
     visibleIds = new Set(matches.map((n) => n.id));
-    if (globeActive() && unitPoints.length === 0) unitPoints = layoutOnSphere(model);
   }
 
   const filtersActive = (): boolean =>
@@ -271,8 +422,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function globeFrame(): CodeGraphGlobeFrame | null {
-    if (!globeActive()) return null;
-    if (unitPoints.length === 0) unitPoints = layoutOnSphere(model);
+    if (!globeActive() || unitPoints.length !== model.nodes.length) return null;
     const view = globeView();
     return { projection: projectOrthographic(unitPoints, view, projectionScratch), cx: view.cx, cy: view.cy, radius: view.radius * view.zoom };
   }
@@ -333,6 +483,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     }
     refreshZoom();
     schedulePaint();
+    maybeExpandSupernodeOnZoom();
   }
 
   function resetFlatView(): void {
@@ -387,6 +538,8 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     selectedId = id;
     query = "";
     searchInput.value = "";
+    workerSearchMatches = null;
+    workerSearchTotal = 0;
     showNodeList = false;
     connectionPage = 0;
     if (globeActive()) {
@@ -401,14 +554,37 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     options.onSelect?.(id);
   }
 
+  async function expandAndFocusNode(id: string): Promise<boolean> {
+    if (index.nodes.has(id)) {
+      if (!visibleIds.has(id)) clearFilters();
+      focusNodeById(id);
+      return true;
+    }
+    try {
+      const res = await controller.expandForNode(id, globeActive());
+      if (destroyed || !res.found) return false;
+      applySnapshot(res.snapshot, false);
+      if (!visibleIds.has(id)) clearFilters();
+      focusNodeById(id);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function setGlobe(on: boolean): void {
     cancelTween();
     globeOn = on;
     globeChoice = on;
     hoveredId = null;
     if (on && globeAvailable) {
-      recompute();
-      if (selectedId) faceNode(selectedId);
+      void controller
+        .setSphereEnabled(true)
+        .then((snapshot) => {
+          applySnapshot(snapshot, false);
+          if (selectedId) faceNode(selectedId);
+        })
+        .catch(() => {});
     }
     refresh();
   }
@@ -428,6 +604,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     page = 0;
     connectionPage = 0;
     recompute();
+    runWorkerSearch();
     refresh();
     if (hadSelection) options.onSelect?.(null);
   }
@@ -520,10 +697,22 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   canvas.addEventListener("click", (e) => {
     if (dragDistance > 4) return;
     const found = hit(e.clientX, e.clientY);
+    if (found?.kind === "node" && found.node?.supernode) {
+      const comm = found.node.community ?? supernodeCommunityName(found.id);
+      if (comm) {
+        toggleCommunity(comm);
+        return;
+      }
+    }
     select(found?.kind === "node" ? found.id : null);
   });
   canvas.addEventListener("dblclick", (e) => {
     const found = hit(e.clientX, e.clientY);
+    if (found?.kind === "node" && found.node?.supernode) {
+      const comm = found.node.community ?? supernodeCommunityName(found.id);
+      if (comm) toggleCommunity(comm);
+      return;
+    }
     if (found?.kind === "node" && found.node) void copyPath(found.node);
   });
   canvas.addEventListener(
@@ -613,6 +802,12 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function refreshCounts(): void {
+    if (loading) {
+      replaceChildren(counts, h("span", { text: "Loading graph layout…", attrs: { "data-testid": "code-graph-nodes-label" } }));
+      note.hidden = true;
+      warnings.hidden = true;
+      return;
+    }
     const parts: Child[] = [];
     parts.push(h("span", { text: legend.nodesLabel, attrs: { "data-testid": "code-graph-nodes-label" } }));
     if (legend.linksLabel) parts.push(h("span", { text: `· ${legend.linksLabel}` }));
@@ -705,12 +900,38 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
       button("All groups", () => { activeCommunity = null; filtersChanged(); }, { class: "cm-chip", attrs: { "aria-pressed": String(!activeCommunity), "data-map-group": "" } }),
     ];
     for (const community of model.communities.slice(communityPage * GROUP_PAGE, (communityPage + 1) * GROUP_PAGE)) {
-      const chip = button("", () => { activeCommunity = activeCommunity === community.name ? null : community.name; filtersChanged(); }, {
-        class: "cm-chip",
-        title: `${community.name} · ${community.shown} shown of ${community.count}`,
-        attrs: { "aria-pressed": String(activeCommunity === community.name), "data-map-group": community.name },
-      });
-      append(chip, [h("span", { class: "cm-trunc", text: community.label }), h("span", { class: "cm-count", text: String(community.shown) })]);
+      const isExpanded = expandedCommunities.has(community.name);
+      const chip = button(
+        "",
+        () => {
+          if (hierarchical) {
+            if (!isExpanded) {
+              activeCommunity = community.name;
+              setCommunityExpanded(community.name, true);
+              filtersChanged();
+            } else if (activeCommunity === community.name) {
+              activeCommunity = null;
+              setCommunityExpanded(community.name, false);
+              filtersChanged();
+            } else {
+              activeCommunity = community.name;
+              filtersChanged();
+            }
+            return;
+          }
+          activeCommunity = activeCommunity === community.name ? null : community.name;
+          filtersChanged();
+        },
+        {
+          class: "cm-chip",
+          title: `${community.name} · ${community.shown} of ${community.count}${hierarchical ? (isExpanded ? " (expanded — click to collapse)" : " (collapsed — click to expand)") : ""}`,
+          attrs: { "aria-pressed": String(activeCommunity === community.name), "data-map-group": community.name },
+        },
+      );
+      append(chip, [
+        h("span", { class: "cm-trunc", text: hierarchical ? `${isExpanded ? "▾ " : "▸ "}${community.label}` : community.label }),
+        h("span", { class: "cm-count", text: String(community.shown) }),
+      ]);
       chips.push(chip);
     }
     replaceChildren(groupChips, ...chips);
@@ -731,6 +952,36 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     const searching = query.trim().length > 0;
     results.hidden = !(searching || showNodeList);
     if (results.hidden) return;
+    if (searching && hierarchical && workerSearchMatches !== null) {
+      const pages = Math.max(1, Math.ceil(workerSearchTotal / RESULT_PAGE));
+      page = Math.min(page, pages - 1);
+      const from = workerSearchTotal ? page * RESULT_PAGE + 1 : 0;
+      const to = Math.min(workerSearchTotal, page * RESULT_PAGE + workerSearchMatches.length);
+      results.setAttribute("aria-label", "Search results");
+      replaceChildren(
+        results,
+        h("div", { class: "cm-panel-head", text: `${workerSearchTotal} matches · ${from}–${to} shown` }),
+        ...workerSearchMatches.map((match) => {
+          const row = button("", () => { void expandAndFocusNode(match.id); }, {
+            class: "cm-row",
+            title: match.path || match.id,
+            attrs: { "data-node-id": match.id },
+          });
+          append(row, [
+            h(
+              "span",
+              { class: "cm-row-copy" },
+              h("strong", { text: match.label || match.name || match.id }),
+              h("small", { text: `${match.path || match.id}${match.collapsed ? " · collapsed group" : ""}` }),
+            ),
+          ]);
+          return row;
+        }),
+        workerSearchTotal === 0 ? h("p", { class: "cm-panel-note", text: "No nodes match the current filters." }) : null,
+        pages > 1 ? pagination(page, pages, "nodes", (n) => { page = n; runWorkerSearch(); }) : null,
+      );
+      return;
+    }
     const pages = Math.max(1, Math.ceil(matches.length / RESULT_PAGE));
     page = Math.min(page, pages - 1);
     const from = matches.length ? page * RESULT_PAGE + 1 : 0;
@@ -815,6 +1066,11 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function refreshEmpty(): void {
+    if (loading) {
+      empty.hidden = false;
+      replaceChildren(empty, h("strong", { text: "Preparing layout…" }), h("span", { text: "Computing community supernodes in background worker." }));
+      return;
+    }
     const none = model.nodes.length === 0;
     const filtered = !none && matches.length === 0;
     empty.hidden = !(none || filtered);
@@ -887,24 +1143,38 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   resizeObserver?.observe(stage);
   cleanups.push(onSchemeChange(() => { light = prefersLight(); themeFor = null; refresh(); }));
 
-  recompute();
+  layout.hidden = true;
   refresh();
-  // The first fit needs the real stage size, which exists once the host attaches the element.
-  requestAnimationFrame(() => {
-    measure();
-    resetFlatView();
-    refreshZoom();
-    schedulePaint();
-  });
+  void controller
+    .load(options.payload, {
+      width: CODE_GRAPH_LAYOUT_WIDTH,
+      height: CODE_GRAPH_LAYOUT_HEIGHT,
+      includeSphere: globeOn,
+    })
+    .then((snapshot) => {
+      applySnapshot(snapshot, true);
+    })
+    .catch(() => {
+      loading = false;
+      refresh();
+    });
 
   return {
     element,
-    model,
+    get model() {
+      return model;
+    },
     focusNode(id) {
-      if (!index.nodes.has(id)) return false;
-      if (!visibleIds.has(id)) clearFilters();
-      focusNodeById(id);
-      return true;
+      if (index.nodes.has(id)) {
+        if (!visibleIds.has(id)) clearFilters();
+        focusNodeById(id);
+        return true;
+      }
+      if (hierarchical) {
+        void expandAndFocusNode(id);
+        return true;
+      }
+      return false;
     },
     hasNode: (id) => index.nodes.has(id),
     measure,
@@ -914,6 +1184,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
       if (paintFrame) cancelAnimationFrame(paintFrame);
       if (hoverFrame) cancelAnimationFrame(hoverFrame);
       resizeObserver?.disconnect();
+      controller.destroy();
       for (const cleanup of cleanups) cleanup();
       element.remove();
     },

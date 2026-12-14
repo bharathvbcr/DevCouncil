@@ -48,6 +48,12 @@ export interface GraphVizNode {
   /** Optional layout coordinates when the payload supplies them. */
   x?: number;
   y?: number;
+  /** True when this node represents a collapsible community supernode. */
+  supernode?: boolean;
+  /** Total symbols represented by this supernode. */
+  memberCount?: number;
+  /** Whether this community supernode is currently expanded. */
+  expanded?: boolean;
 }
 
 export interface GraphVizLink {
@@ -68,6 +74,10 @@ export interface GraphVizCounts {
   links_shown?: number;
   links_total?: number;
   max_nodes?: number;
+  /** Symbols currently hidden inside collapsed community supernodes (still 100% navigable). */
+  nodes_collapsed?: number;
+  /** Total symbols indexed and navigable via hierarchy (visible + collapsed). */
+  nodes_navigable?: number;
 }
 
 export interface GraphVizPayload {
