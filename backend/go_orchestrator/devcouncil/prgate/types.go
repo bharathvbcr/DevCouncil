@@ -84,6 +84,9 @@ type EvalInput struct {
 	// diagnostics from the Go multi-query adapter.
 	StructuralGaps []verify.Gap
 	Structural     *verify.StructuralReport
+	// AccessProvenance holds optional advisory access-provenance counts from
+	// the isolated CLI adapter. Nil when not collected.
+	AccessProvenance *AccessProvenanceSummary
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }
@@ -216,6 +219,9 @@ type SummaryCounts struct {
 	BreakingBrokenCallers   int `json:"breaking_broken_callers,omitempty"`
 	BreakingUpdatedCallers  int `json:"breaking_updated_callers,omitempty"`
 	BreakingRouteMismatches int `json:"breaking_route_mismatches,omitempty"`
+	MutatingSeeds           int `json:"mutating_seeds,omitempty"`
+	ReadOnlySeeds           int `json:"readonly_seeds,omitempty"`
+	UnrecordedSites         int `json:"unrecorded_sites,omitempty"`
 }
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.

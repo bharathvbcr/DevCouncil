@@ -37,6 +37,7 @@ func runPRGate(args []string) int {
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
+                     [--access-provenance=true|false]
                      [--coverage PATH] [--timeout 5m]
 
 Exit codes:
@@ -48,22 +49,23 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
-		emitAnnotations bool
-		buildIndex      bool
-		coveragePath    string
-		timeout         time.Duration
+		baseFlag         string
+		headFlag         string
+		repoFlag         string
+		projectRootFlag  string
+		modeFlag         string
+		devmapFlag       string
+		dcverifyFlag     string
+		dcredactFlag     string
+		formatFlag       string
+		jsonOut          string
+		markdownOut      string
+		sarifOut         string
+		emitAnnotations  bool
+		buildIndex       bool
+		accessProvenance bool
+		coveragePath     string
+		timeout          time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -79,6 +81,7 @@ Exit codes:
 	fs.StringVar(&sarifOut, "sarif-out", "", "write SARIF 2.1.0 report to PATH")
 	fs.BoolVar(&emitAnnotations, "annotations", false, "also print GitHub workflow annotations")
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
+	fs.BoolVar(&accessProvenance, "access-provenance", true, "run advisory DevMap access-provenance adapter for blast seeds")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 
@@ -284,6 +287,7 @@ Exit codes:
 		diag    *devmap.Diagnostics
 		diagErr error
 	)
+	var accessSummary *prgate.AccessProvenanceSummary
 	if rangeGitErr != nil {
 		blastErr = rangeGitErr
 		diffCheckErr = rangeGitErr
@@ -326,31 +330,41 @@ Exit codes:
 				structuralGaps = gaps
 				structuralReport = &srep
 			}
+			if blastErr == nil && blast != nil && accessProvenance {
+				accessTimeout := prgate.DefaultAccessTimeout
+				if timeout > 0 && timeout < accessTimeout {
+					accessTimeout = timeout
+				}
+				accessSummary = prgate.CollectAccessProvenance(ctx, dmBin, root, blast.Seeds, prgate.AccessProvenanceOptions{
+					Timeout: accessTimeout,
+				})
+			}
 		}
 	}
 
 	repoMap, _ := repomap.LoadForRoot(root)
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:           mode,
-		BaseSHA:        baseFlag,
-		HeadSHA:        headSHA,
-		MergeBaseSHA:   mergeBaseSHA,
-		Range:          rangeRes,
-		Blast:          blast,
-		BlastErr:       blastErr,
-		DiffCheck:      diffCheck,
-		DiffCheckErr:   diffCheckErr,
-		Previews:       previews,
-		ShapeCheck:     shapeCheck,
-		ShapeCheckErr:  shapeCheckErr,
-		RepoMap:        repoMap,
-		Diagnostics:    diag,
-		DiagnosticsErr: diagErr,
-		Breaking:       breaking,
-		BreakingErr:    breakingErr,
-		StructuralGaps: structuralGaps,
-		Structural:     structuralReport,
+		Mode:             mode,
+		BaseSHA:          baseFlag,
+		HeadSHA:          headSHA,
+		MergeBaseSHA:     mergeBaseSHA,
+		Range:            rangeRes,
+		Blast:            blast,
+		BlastErr:         blastErr,
+		DiffCheck:        diffCheck,
+		DiffCheckErr:     diffCheckErr,
+		Previews:         previews,
+		ShapeCheck:       shapeCheck,
+		ShapeCheckErr:    shapeCheckErr,
+		RepoMap:          repoMap,
+		Diagnostics:      diag,
+		DiagnosticsErr:   diagErr,
+		Breaking:         breaking,
+		BreakingErr:      breakingErr,
+		StructuralGaps:   structuralGaps,
+		Structural:       structuralReport,
+		AccessProvenance: accessSummary,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
