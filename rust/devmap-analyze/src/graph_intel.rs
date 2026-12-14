@@ -260,7 +260,12 @@ impl GraphIntel {
                 continue;
             }
             let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
-            if source == target || is_package_init(source) || is_package_init(target) {
+            if source == target
+                || is_package_init(source)
+                || is_package_init(target)
+                || devmap_extract::languages::is_test_path(source)
+                || devmap_extract::languages::is_test_path(target)
+            {
                 continue;
             }
             let source_index = match index_of.get(source) {
@@ -352,7 +357,10 @@ impl GraphIntel {
                 continue;
             }
             let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
-            if source == target {
+            if source == target
+                || devmap_extract::languages::is_test_path(source)
+                || devmap_extract::languages::is_test_path(target)
+            {
                 continue;
             }
             pairs.insert((source, target));
@@ -368,8 +376,12 @@ impl GraphIntel {
             // Only files this generation indexed. Churn names every path git
             // touched, including ones deleted since and ones no extractor can
             // read; a hotspot the rest of the artifact has never heard of is
-            // not actionable.
-            .filter(|(path, _)| known_files.contains(path.as_str()))
+            // not actionable. Test files are excluded for the same reason as
+            // `with_god_nodes`: refactor risk is a production metric.
+            .filter(|(path, _)| {
+                known_files.contains(path.as_str())
+                    && !devmap_extract::languages::is_test_path(path)
+            })
             .map(|(path, commits)| {
                 let inbound = fan_in.get(path.as_str()).copied().unwrap_or(0);
                 let raw = f64::from(*commits) * (1.0 + f64::from(inbound).ln_1p());
@@ -556,5 +568,49 @@ mod tests {
         assert_eq!(name_of("a/b.py::Klass::method"), "method");
         assert_eq!(file_of("a/b.py"), "a/b.py");
         assert_eq!(name_of("a/b.py"), "a/b.py");
+    }
+
+    #[test]
+    fn import_cycles_exclude_canonical_and_plural_test_files() {
+        let edges = vec![
+            // Production cycle: must be reported.
+            import_edge("src/a.rs", "src/b.rs"),
+            import_edge("src/b.rs", "src/a.rs"),
+            // Test directory cycle: must be excluded.
+            import_edge("rust/devmap-cli/tests/a.rs", "rust/devmap-cli/tests/b.rs"),
+            import_edge("rust/devmap-cli/tests/b.rs", "rust/devmap-cli/tests/a.rs"),
+            // Plural *_tests.* cycle with production file: must be excluded.
+            import_edge("src/core.rs", "src/core_tests.rs"),
+            import_edge("src/core_tests.rs", "src/core.rs"),
+        ];
+        let intel = graph_intel(&edges, &churn_of(&[]), &BTreeSet::new());
+        assert_eq!(intel.circular_imports_total, 1);
+        assert_eq!(
+            intel.circular_imports[0].nodes,
+            vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn hotspots_exclude_test_files_and_test_importers() {
+        let churn = churn_of(&[
+            ("rust/devmap-cli/tests/it.rs", 100),
+            ("src/core_tests.rs", 80),
+            ("src/widget.tests.ts", 70),
+            ("src/widget-tests.js", 60),
+            ("src/core.rs", 5),
+        ]);
+        let known: BTreeSet<&str> = churn.commits_by_path.keys().map(String::as_str).collect();
+        let edges = vec![
+            import_edge("src/app.rs", "src/core.rs"),
+            // Test importers must not inflate production fan-in.
+            import_edge("rust/devmap-cli/tests/it.rs", "src/core.rs"),
+            import_edge("src/core_tests.rs", "src/core.rs"),
+        ];
+        let intel = graph_intel(&edges, &churn, &known);
+        assert_eq!(intel.hotspots_total, 1);
+        assert_eq!(intel.hotspots.len(), 1);
+        assert_eq!(intel.hotspots[0].path, "src/core.rs");
+        assert_eq!(intel.hotspots[0].fan_in, 1);
     }
 }
