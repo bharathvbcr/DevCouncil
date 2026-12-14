@@ -37,6 +37,8 @@ type StructuralReport struct {
 	Degraded         bool                       `json:"degraded"`
 	DegradedReasons  []string                   `json:"degraded_reasons,omitempty"`
 	GenerationDrift  bool                       `json:"generation_drift,omitempty"`
+	FallbackUsed     bool                       `json:"fallback_used,omitempty"`
+	FallbackNotice   string                     `json:"fallback_notice,omitempty"`
 	ScopedFiles      int                        `json:"scoped_files"`
 	UnwiredFiles     int                        `json:"unwired_files"`
 	DeadSymbols      int                        `json:"dead_symbols"`

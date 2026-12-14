@@ -1,6 +1,8 @@
 package verify
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path"
 	"sort"
@@ -27,6 +29,135 @@ type StructuralEvalResult struct {
 	Gaps            []Gap
 	Degraded        []RangeDegraded
 	DegradedReasons []string
+	Report          StructuralReport
+}
+
+// DiagnosticsClient is the subset of *devmap.Client required by the shared
+// structural diagnostics collector (primary `devmap diagnostics` plus fallback
+// multi-query adapter).
+type DiagnosticsClient interface {
+	StructuralClient
+	Diagnostics(ctx context.Context, opts devmap.DiagnosticsOptions) (*devmap.Diagnostics, error)
+}
+
+// StructuralFallbackNotice is the fixed informational notice recorded when the
+// shared collector falls back from `devmap diagnostics` to `EvaluateStructural`
+// on an older devmap binary.
+const StructuralFallbackNotice = "devmap diagnostics subcommand unsupported; fell back to multi-query structural adapter"
+
+// StructuralCollection holds the output of CollectStructuralDiagnostics across
+// either the primary `devmap diagnostics` path or the multi-query fallback path.
+type StructuralCollection struct {
+	Diagnostics     *devmap.Diagnostics
+	DiagnosticsErr  error
+	FallbackUsed    bool
+	FallbackNotice  string
+	Gaps            []Gap
+	Degraded        []RangeDegraded
+	DegradedReasons []string
+	Report          *StructuralReport
+}
+
+// CollectStructuralDiagnostics runs structural diagnostics through a single
+// shared adapter: it prefers `dm.Diagnostics` and falls back to
+// `EvaluateStructural` ONLY when `devmap` explicitly reports an unknown or
+// unrecognized `diagnostics` subcommand. All other errors (timeouts, crashes,
+// schema mismatches, incomplete walks) fail closed into DegradedReasons without
+// invoking the fallback adapter.
+//
+// Read-only: never modifies or deletes repository files.
+func CollectStructuralDiagnostics(
+	ctx context.Context,
+	dm *devmap.Client,
+	taskID string,
+	scopePaths []string,
+	gateMode string,
+) StructuralCollection {
+	if dm == nil {
+		return StructuralCollection{}
+	}
+	return CollectStructuralDiagnosticsWithClient(ctx, dm, taskID, scopePaths, gateMode)
+}
+
+// CollectStructuralDiagnosticsWithClient is the interface-accepting core of
+// CollectStructuralDiagnostics for deterministic testing.
+func CollectStructuralDiagnosticsWithClient(
+	ctx context.Context,
+	client DiagnosticsClient,
+	taskID string,
+	scopePaths []string,
+	gateMode string,
+) StructuralCollection {
+	mode := strings.ToLower(strings.TrimSpace(gateMode))
+	if mode == "off" || client == nil {
+		return StructuralCollection{}
+	}
+	normScope := normalizeScopedFiles(scopePaths)
+	if len(normScope) == 0 {
+		return StructuralCollection{}
+	}
+
+	diag, diagErr := client.Diagnostics(ctx, devmap.DiagnosticsOptions{
+		Paths: scopePaths,
+	})
+	if diagErr != nil && isUnsupportedDiagnosticsCommand(diagErr) {
+		gaps, rep := EvaluateStructural(ctx, client, taskID, scopePaths, StructuralOptions{
+			Advisory: mode != "enforce",
+		})
+		rep.FallbackUsed = true
+		rep.FallbackNotice = StructuralFallbackNotice
+		return StructuralCollection{
+			FallbackUsed:    true,
+			FallbackNotice:  StructuralFallbackNotice,
+			Gaps:            gaps,
+			DegradedReasons: append([]string(nil), rep.DegradedReasons...),
+			Report:          &rep,
+		}
+	}
+
+	evalRes := EvaluateStructuralDiagnostics(taskID, diag, diagErr, scopePaths, mode)
+	rep := evalRes.Report
+	return StructuralCollection{
+		Diagnostics:     diag,
+		DiagnosticsErr:  diagErr,
+		Gaps:            evalRes.Gaps,
+		Degraded:        evalRes.Degraded,
+		DegradedReasons: evalRes.DegradedReasons,
+		Report:          &rep,
+	}
+}
+
+// isUnsupportedDiagnosticsCommand reports whether err is an explicit
+// unsupported/unknown subcommand error for `devmap diagnostics`. Timeouts,
+// cancellations, crashes, invalid JSON, and schema mismatches always return
+// false so they fail closed instead of triggering fallback.
+func isUnsupportedDiagnosticsCommand(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	patterns := []string{
+		"unrecognized subcommand 'diagnostics'",
+		`unrecognized subcommand "diagnostics"`,
+		"unrecognized subcommand: diagnostics",
+		"unknown subcommand 'diagnostics'",
+		`unknown subcommand "diagnostics"`,
+		"unknown subcommand: diagnostics",
+		"unknown command 'diagnostics'",
+		`unknown command "diagnostics"`,
+		"unknown command: diagnostics",
+		"subcommand 'diagnostics' wasn't recognized",
+		`subcommand "diagnostics" wasn't recognized`,
+	}
+	for _, p := range patterns {
+		if strings.Contains(msg, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // EvaluateStructuralDiagnostics converts a DevMap diagnostics envelope into
@@ -57,7 +188,11 @@ func EvaluateStructuralDiagnostics(
 	}
 	enforce := mode == "enforce"
 
-	var out StructuralEvalResult
+	out := StructuralEvalResult{
+		Report: StructuralReport{
+			ScopedFiles: len(normalizeScopedFiles(scopePaths)),
+		},
+	}
 	addDegraded := func(code, detail string) {
 		out.Degraded = append(out.Degraded, RangeDegraded{
 			Code:   code,
@@ -72,6 +207,8 @@ func EvaluateStructuralDiagnostics(
 
 	if diagErr != nil {
 		addDegraded(DegradedDiagnosticsUnavailable, diagErr.Error())
+		out.Report.Degraded = true
+		out.Report.DegradedReasons = dedupSorted(out.DegradedReasons)
 		return out
 	}
 	if diag == nil {
@@ -79,8 +216,15 @@ func EvaluateStructuralDiagnostics(
 	}
 	if strings.Contains(string(diag.Resolution), "Unavailable") {
 		addDegraded(DegradedDiagnosticsUnavailable, "devmap diagnostics resolution unavailable")
+		out.Report.Degraded = true
+		out.Report.DegradedReasons = dedupSorted(out.DegradedReasons)
 		return out
 	}
+	out.Report.Available = true
+	if diag.GenerationID != nil {
+		out.Report.GenerationID = *diag.GenerationID
+	}
+	out.Report.Excluded = diag.Dead.Excluded
 
 	scopeSet := normalizeScopePaths(scopePaths)
 	inScope := func(p string) bool {
@@ -159,6 +303,7 @@ func EvaluateStructuralDiagnostics(
 		if !inScope(p) {
 			continue
 		}
+		out.Report.UnwiredFiles++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "UNWIRED-"+p),
 			Severity:       "high",
@@ -195,6 +340,7 @@ func EvaluateStructuralDiagnostics(
 			l := *sym.Evidence.FirstLine
 			linePtr = &l
 		}
+		out.Report.DeadSymbols++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "DEAD-"+sym.FilePath+"::"+sym.Name),
 			Severity:       severity,
@@ -238,6 +384,7 @@ func EvaluateStructuralDiagnostics(
 		if cluster.Reason != "" {
 			evidence = append(evidence, "reason:"+cluster.Reason)
 		}
+		out.Report.StrandedClusters++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, fmt.Sprintf("STRANDED-%d-%s", cluster.ClusterID, matchedFile)),
 			Severity:       severity,
@@ -269,6 +416,7 @@ func EvaluateStructuralDiagnostics(
 			fmt.Sprintf("members:%d", len(group.Members)),
 			fmt.Sprintf("min_nodes:%d", group.MinNodes),
 		}
+		out.Report.DuplicateGroups++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, fmt.Sprintf("CLONE-%x-%s", group.Signature, matchedFile)),
 			Severity:       "medium",
@@ -294,6 +442,7 @@ func EvaluateStructuralDiagnostics(
 		if matchedFile == "" {
 			continue
 		}
+		out.Report.StructuralBloat++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "BLOAT-CYCLE-"+matchedFile+"-"+strings.Join(cycle.Nodes, ",")),
 			Severity:       "medium",
@@ -310,13 +459,14 @@ func EvaluateStructuralDiagnostics(
 		if !inScope(node.Path) {
 			continue
 		}
+		out.Report.StructuralBloat++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "BLOAT-GOD-"+node.ID),
 			Severity:       "low",
 			GapType:        "structural_bloat",
 			TaskID:         taskID,
 			Description:    fmt.Sprintf("Symbol %s in %s is a heavily-connected hub (degree %d, fan-in %d, fan-out %d).", node.Name, node.Path, node.Degree, node.FanIn, node.FanOut),
-			Evidence:       []string{node.Path, fmt.Sprintf("degree:%d", node.Degree), fmt.Sprintf("fan_in:%d", node.FanIn), fmt.Sprintf("fan_out:%d", node.FanOut)},
+			Evidence:       []string{node.Path, "symbol:" + node.Name, fmt.Sprintf("degree:%d", node.Degree), fmt.Sprintf("fan_in:%d", node.FanIn), fmt.Sprintf("fan_out:%d", node.FanOut)},
 			RecommendedFix: "Review coupling around " + node.Path + " and consider decomposing responsibilities.",
 			Blocking:       false,
 			File:           filePtr(node.Path),
@@ -326,6 +476,7 @@ func EvaluateStructuralDiagnostics(
 		if !inScope(spot.Path) {
 			continue
 		}
+		out.Report.StructuralBloat++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "BLOAT-HOTSPOT-"+spot.Path),
 			Severity:       "low",
@@ -337,6 +488,11 @@ func EvaluateStructuralDiagnostics(
 			Blocking:       false,
 			File:           filePtr(spot.Path),
 		})
+	}
+
+	if len(out.Degraded) > 0 {
+		out.Report.Degraded = true
+		out.Report.DegradedReasons = dedupSorted(out.DegradedReasons)
 	}
 
 	return out

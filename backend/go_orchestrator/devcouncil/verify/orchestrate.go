@@ -275,23 +275,30 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
 	}
 
-	// Unified, diff-scoped DevMap structural diagnostics: evaluates a
-	// pre-fetched `devmap diagnostics` envelope (dead symbols, abandoned
-	// clusters, unwired files, clones, graph_intel) over changed/planned files
-	// without ever deleting code. A live DevMap client is evaluated by the
-	// multi-query structural pass below instead, so one run never reports the
-	// same structural finding from both evaluators.
-	if in.DevMapDiagnostics != nil || in.DevMapDiagnosticsErr != nil {
+	// Unified, diff-scoped DevMap structural diagnostics.
+	// When Structural was pre-collected via CollectStructuralDiagnostics, use it
+	// directly so one run never executes both evaluators. Direct Input callers
+	// passing DevMapDiagnostics or DevMap continue to work and populate
+	// meta.Structural consistently.
+	if in.Structural != nil {
+		gaps = append(gaps, in.Structural.Gaps...)
+		meta.Structural = in.Structural.Report
+		if len(in.Structural.DegradedReasons) > 0 {
+			meta.DegradedReasons = append(meta.DegradedReasons, in.Structural.DegradedReasons...)
+		}
+	} else if in.DevMapDiagnostics != nil || in.DevMapDiagnosticsErr != nil {
 		scopePaths := in.ChangedFiles
 		if len(scopePaths) == 0 {
 			scopePaths = plannedExpectingChange(planned)
 		}
 		structEval := EvaluateStructuralDiagnostics(taskID, in.DevMapDiagnostics, in.DevMapDiagnosticsErr, scopePaths, meta.GateMode)
 		gaps = append(gaps, structEval.Gaps...)
+		if strings.ToLower(strings.TrimSpace(meta.GateMode)) != "off" {
+			rep := structEval.Report
+			meta.Structural = &rep
+		}
 		meta.DegradedReasons = append(meta.DegradedReasons, structEval.DegradedReasons...)
-	}
-
-	if in.DevMap != nil {
+	} else if in.DevMap != nil {
 		scopedFiles := in.ChangedFiles
 		if len(scopedFiles) == 0 {
 			scopedFiles = plannedExpectingChange(planned)
@@ -1272,12 +1279,23 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		}
 	}
 	var devMapCone *DevMapConeEvidence
+	var structuralCol *StructuralCollection
 	if HasDevMapIndex(root) || devMapEnvOverride().Path != "" {
 		dm := DevMapClient(root)
 		if dm != nil {
 			defer dm.Close()
 		}
 		devMapCone = CollectDevMapCone(ctx, dm, root, state.Changed, task.PlannedFiles, "")
+		if dm != nil && strings.ToLower(strings.TrimSpace(gate.Mode)) != "off" {
+			scopePaths := state.Changed
+			if len(scopePaths) == 0 {
+				scopePaths = plannedExpectingChange(task.PlannedFiles)
+			}
+			if len(scopePaths) > 0 {
+				sc := CollectStructuralDiagnostics(ctx, dm, taskID, scopePaths, gate.Mode)
+				structuralCol = &sc
+			}
+		}
 	}
 	in := Input{
 		Requirements:       linked,
@@ -1288,6 +1306,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		Sandbox:            resolvedSandbox,
 		OraclePaths:        readOnlyOracles,
 		DevMapCone:         devMapCone,
+		Structural:         structuralCol,
 		GateMode:           gate.Mode,
 		GateOrigin:         gate.Origin,
 		GateConfigPath:     gate.ConfigPath,

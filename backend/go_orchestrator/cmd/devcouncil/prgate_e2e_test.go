@@ -1591,3 +1591,225 @@ esac
 		t.Fatalf("outside_every_symbol --strict-unattributed exit=%d want 2\nstdout=%s", code6, stdout6.String())
 	}
 }
+
+func TestPRGateE2ESingleStructuralPathPrimaryAndFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\nfunc OrphanHelper() {}\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+	blastJSON := `{"change":"` + base + `..` + head + `","complete":true,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[{"distance":1,"path":"app_test.go"}],"unattributed":[],"unavailable":[]}`
+	diffCheckJSON := `{"change":"` + base + `..` + head + `","base_sha":"` + base + `","head_sha":"` + head + `","complete":true,"cancelled":false,"files_total":1,"files_checked":1,"files_skipped_non_source":0,"findings":[],"degraded":[]}`
+
+	makeLoggingDevmap := func(t *testing.T, diagArm string) (string, string) {
+		t.Helper()
+		binDir := t.TempDir()
+		bin := filepath.Join(binDir, "devmap")
+		logPath := filepath.Join(binDir, "calls.log")
+		script := `#!/bin/sh
+if [ "$1" = "--json" ]; then shift; fi
+echo "$1" >> "` + logPath + `"
+case "$1" in
+  build)
+    echo '{"nodes":2,"edges":1}'
+    exit 0
+    ;;
+  status)
+    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":3,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"reader_ready":true,"query_ready":true}'
+    exit 0
+    ;;
+  blast)
+    printf '%s\n' '` + blastJSON + `'
+    exit 0
+    ;;
+  diff-check)
+    printf '%s\n' '` + diffCheckJSON + `'
+    exit 0
+    ;;
+` + prGateFakeDevmapAnalysisCases(base, head) + diagArm + `  dead)
+    printf '%s\n' '{"items":[{"name":"OrphanHelper","file_path":"app.go","confidence":0.95}],"hidden":0,"dead_clusters":[]}'
+    exit 0
+    ;;
+  clones)
+    printf '%s\n' '{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"resolution":"Resolved"},"signed_symbols":1,"unsigned_symbols":0}'
+    exit 0
+    ;;
+  manifest)
+    if [ "$2" = "--help" ]; then
+      echo "Usage: devmap manifest --graph-output PATH"
+      exit 0
+    fi
+    out=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--graph-output" ]; then out="$arg"; fi
+      prev="$arg"
+    done
+    if [ -n "$out" ]; then
+      mkdir -p "$(dirname "$out")"
+      printf '%s\n' '{"generation_id":3,"unwired_candidates":["app.go"],"unreachable_files":[],"graph_intel":{"god_nodes":[],"circular_imports":[],"hotspots":[]}}' > "$out"
+    fi
+    printf '%s\n' '{"generation_id":3}'
+    exit 0
+    ;;
+  *)
+    echo "unexpected devmap args: $*" >&2
+    exit 1
+    ;;
+esac
+`
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return bin, logPath
+	}
+
+	t.Run("primary path runs only diagnostics and emits zero duplicates", func(t *testing.T) {
+		diagJSON := `{"schema_version":1,"generation_id":3,"resolution":"Resolved","scoped_paths":["app.go"],"dead":{"items":[{"name":"OrphanHelper","file_path":"app.go","confidence":0.95}],"shown":1,"hidden":0,"total":1,"truncated":false,"tokens_used":10,"resolution":"Resolved","dead_clusters":[]},"unwired":{"paths":["app.go"],"total":1},"clones":{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved"},"signed_symbols":1,"unsigned_symbols":0},"graph_intel":{"god_nodes":[],"god_nodes_total":0,"god_nodes_truncated":false,"circular_imports":[],"circular_imports_total":0,"circular_imports_truncated":false,"hotspots":[],"hotspots_total":0,"hotspots_truncated":false,"hotspots_computed":true,"hotspots_churn_truncated":false}}`
+		devmapBin, logPath := makeLoggingDevmap(t, "  diagnostics)\n    printf '%s\\n' '"+diagJSON+"'\n    exit 0\n    ;;\n")
+
+		stdout, restoreOut := swapStdout(t)
+		_, restoreErr := swapStderr(t)
+		code := dispatch([]string{
+			"pr-gate", "--repo", repo, "--base", base, "--head", head,
+			"--mode", "enforce", "--devmap", devmapBin, "--dcverify", dcverifyBin,
+			"--format", "json",
+		})
+		restoreErr()
+		restoreOut()
+
+		if code != prgate.ExitFail {
+			t.Fatalf("expected ExitFail on blocking structural findings, got %d\nstdout=%s", code, stdout.String())
+		}
+		var rep prgate.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal report: %v\n%s", err, stdout.String())
+		}
+		if rep.Summary.BlockingFindings != 2 || rep.Summary.AdvisoryFindings != 0 || len(rep.Findings) != 2 {
+			t.Fatalf("expected 2 unique blocking findings (0 duplicates), got blocking=%d advisory=%d findings=%+v",
+				rep.Summary.BlockingFindings, rep.Summary.AdvisoryFindings, rep.Findings)
+		}
+		if rep.Structural == nil || !rep.Structural.Available || rep.Structural.Degraded ||
+			rep.Structural.UnwiredFiles != 1 || rep.Structural.DeadSymbols != 1 {
+			t.Fatalf("unexpected Structural summary: %+v", rep.Structural)
+		}
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read log: %v", err)
+		}
+		calls := strings.Fields(string(logBytes))
+		diagCount, deadCount, clonesCount := 0, 0, 0
+		for _, c := range calls {
+			switch c {
+			case "diagnostics":
+				diagCount++
+			case "dead":
+				deadCount++
+			case "clones":
+				clonesCount++
+			}
+		}
+		if diagCount != 1 || deadCount != 0 || clonesCount != 0 {
+			t.Fatalf("expected diagnostics=1 dead=0 clones=0, got diag=%d dead=%d clones=%d (all=%v)",
+				diagCount, deadCount, clonesCount, calls)
+		}
+	})
+
+	t.Run("older devmap binary falls back cleanly with notice and zero duplicates", func(t *testing.T) {
+		devmapBin, logPath := makeLoggingDevmap(t, "  diagnostics)\n    echo \"error: unrecognized subcommand 'diagnostics'\" >&2\n    exit 2\n    ;;\n")
+
+		stdout, restoreOut := swapStdout(t)
+		_, restoreErr := swapStderr(t)
+		code := dispatch([]string{
+			"pr-gate", "--repo", repo, "--base", base, "--head", head,
+			"--mode", "enforce", "--devmap", devmapBin, "--dcverify", dcverifyBin,
+			"--format", "json",
+		})
+		restoreErr()
+		restoreOut()
+
+		if code != prgate.ExitPass {
+			t.Fatalf("expected ExitPass for advisory fallback structural findings, got %d\nstdout=%s", code, stdout.String())
+		}
+		var rep prgate.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal report: %v\n%s", err, stdout.String())
+		}
+		if rep.Summary.BlockingFindings != 0 || rep.Summary.AdvisoryFindings != 2 || len(rep.Findings) != 2 {
+			t.Fatalf("expected 2 unique advisory findings on fallback, got blocking=%d advisory=%d findings=%+v",
+				rep.Summary.BlockingFindings, rep.Summary.AdvisoryFindings, rep.Findings)
+		}
+		if rep.Structural == nil || !rep.Structural.Available || rep.Structural.Degraded ||
+			rep.Structural.UnwiredFiles != 1 || rep.Structural.DeadSymbols != 1 {
+			t.Fatalf("unexpected fallback Structural summary: %+v", rep.Structural)
+		}
+		foundNotice := false
+		for _, n := range rep.Notices {
+			if n.Code == "structural_diagnostics_fallback" {
+				foundNotice = true
+			}
+		}
+		if !foundNotice {
+			t.Fatalf("expected structural_diagnostics_fallback notice, got %+v", rep.Notices)
+		}
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read log: %v", err)
+		}
+		calls := strings.Fields(string(logBytes))
+		diagCount, deadCount, clonesCount := 0, 0, 0
+		for _, c := range calls {
+			switch c {
+			case "diagnostics":
+				diagCount++
+			case "dead":
+				deadCount++
+			case "clones":
+				clonesCount++
+			}
+		}
+		if diagCount != 1 || deadCount != 1 || clonesCount != 1 {
+			t.Fatalf("expected diagnostics=1 dead=1 clones=1 on fallback, got diag=%d dead=%d clones=%d (all=%v)",
+				diagCount, deadCount, clonesCount, calls)
+		}
+	})
+
+	t.Run("non-fallback diagnostics error fails closed without invoking fallback", func(t *testing.T) {
+		devmapBin, logPath := makeLoggingDevmap(t, "  diagnostics)\n    echo \"error: store schema mismatch\" >&2\n    exit 1\n    ;;\n")
+
+		stdout, restoreOut := swapStdout(t)
+		_, restoreErr := swapStderr(t)
+		code := dispatch([]string{
+			"pr-gate", "--repo", repo, "--base", base, "--head", head,
+			"--mode", "enforce", "--devmap", devmapBin, "--dcverify", dcverifyBin,
+			"--format", "json",
+		})
+		restoreErr()
+		restoreOut()
+
+		if code != prgate.ExitError {
+			t.Fatalf("expected ExitError on non-fallback diagnostics failure, got %d\nstdout=%s", code, stdout.String())
+		}
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read log: %v", err)
+		}
+		calls := strings.Fields(string(logBytes))
+		for _, c := range calls {
+			if c == "dead" || c == "clones" {
+				t.Fatalf("must not invoke fallback %q on non-fallback diagnostics error; calls=%v", c, calls)
+			}
+		}
+	})
+}

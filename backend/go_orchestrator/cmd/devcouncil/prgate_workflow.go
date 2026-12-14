@@ -163,7 +163,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	}
 
 	// Run DevMap build (if requested) + blast + breaking-check + diff-check + preview + shape-check on mergeBase..headSHA,
-	// plus advisory multi-query structural diagnostics scoped to changed files.
+	// plus structural diagnostics scoped to changed files via the shared fallback collector.
 	var (
 		blast            *devmap.Blast
 		blastErr         error
@@ -209,20 +209,25 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
 				diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
 				breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
-				diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
-					Paths: state.Changed,
-				})
+				scopePaths := rangeRes.ChangedFiles
+				if len(scopePaths) == 0 {
+					scopePaths = state.Changed
+				}
+				if len(scopePaths) > 0 {
+					sc := verify.CollectStructuralDiagnostics(gateCtx, dm, "", scopePaths, opts.Mode)
+					if sc.FallbackUsed {
+						structuralGaps = sc.Gaps
+						structuralReport = sc.Report
+					} else {
+						diag = sc.Diagnostics
+						diagErr = sc.DiagnosticsErr
+						structuralReport = sc.Report
+					}
+				}
 			}
 			if blastErr == nil {
 				previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
 				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
-			}
-			if blastErr == nil && len(rangeRes.ChangedFiles) > 0 {
-				gaps, srep := verify.EvaluateStructural(ctx, dm, "", rangeRes.ChangedFiles, verify.StructuralOptions{
-					Advisory: true,
-				})
-				structuralGaps = gaps
-				structuralReport = &srep
 			}
 			if blastErr == nil && blast != nil && opts.AccessProvenance {
 				accessTimeout := prgate.DefaultAccessTimeout

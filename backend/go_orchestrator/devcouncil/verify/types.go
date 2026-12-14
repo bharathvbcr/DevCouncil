@@ -316,6 +316,12 @@ type Input struct {
 	// StrengthDerived (failing closed into DegradedReasons on incomplete walks).
 	DevMapCone *DevMapConeEvidence
 
+	// Structural carries pre-collected structural diagnostics from
+	// CollectStructuralDiagnostics (either the primary `devmap diagnostics`
+	// envelope or the multi-query fallback adapter). When non-nil, Run uses it
+	// directly and skips the separate DevMapDiagnostics and DevMap branches so
+	// structural checks never execute twice.
+	Structural *StructuralCollection
 	// DevMapDiagnostics carries a pre-fetched diagnostics envelope (or test
 	// fixture) evaluated by EvaluateStructuralDiagnostics.
 	DevMapDiagnostics *devmap.Diagnostics

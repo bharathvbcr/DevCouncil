@@ -2,6 +2,7 @@ package prgate
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -115,6 +116,10 @@ func FixedDegradedMessage(code string) string {
 		return "DevMap duplicate-code analysis was incomplete or truncated."
 	case verify.DegradedDiagnosticsGraphIntelIncomplete:
 		return "DevMap graph intelligence analysis was incomplete or truncated."
+	case "structural_generation_drift":
+		return "DevMap index generation changed during structural queries; inconsistent snapshot discarded."
+	case "structural_diagnostics_degraded":
+		return "DevMap structural diagnostics degraded or incomplete."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -178,15 +183,16 @@ func Evaluate(in EvalInput) Report {
 	allGaps = append(allGaps, structEval.Gaps...)
 
 	findings := make([]FindingItem, 0, len(allGaps))
+	structuralSeen := make(map[string]int)
 	stubAllowed := make([]StubAllowedItem, 0, in.Range.StubAllowedCount)
 	blockingCount := 0
 	advisoryCount := 0
 	hardSafetyCount := 0
 
 	for _, g := range allGaps {
-		path := ""
+		rawPath := ""
 		if g.File != nil {
-			path = *g.File
+			rawPath = *g.File
 		}
 		line := 0
 		if g.Line != nil {
@@ -194,9 +200,27 @@ func Evaluate(in EvalInput) Report {
 		}
 		if g.GapType == "stub_declared" {
 			stubAllowed = append(stubAllowed, StubAllowedItem{
-				Path: redactSecretPath(path),
+				Path: redactSecretPath(rawPath),
 				Line: line,
 			})
+		}
+		if isStructuralGapType(g.GapType) {
+			key := canonicalStructuralFindingKey(g)
+			if idx, dup := structuralSeen[key]; dup {
+				if severityRank(g.Severity) > severityRank(findings[idx].Severity) {
+					findings[idx].Severity = g.Severity
+				}
+				if g.Blocking && !findings[idx].Blocking {
+					findings[idx].Blocking = true
+					blockingCount++
+					advisoryCount--
+					if findings[idx].HardSafety {
+						hardSafetyCount++
+					}
+				}
+				continue
+			}
+			structuralSeen[key] = len(findings)
 		}
 		item := FindingItem{
 			ID:         g.ID,
@@ -204,13 +228,13 @@ func Evaluate(in EvalInput) Report {
 			Severity:   g.Severity,
 			Blocking:   g.Blocking,
 			HardSafety: gating.IsHardSafetyGap(g.GapType),
-			Path:       redactSecretPath(path),
+			Path:       redactSecretPath(rawPath),
 			Line:       line,
 			Message:    FixedGapMessage(g.GapType),
 		}
 		// Only carry dcverify's already-redacted evidence on security_risk
 		// findings for JSON consumers, bounded and withheld on secret paths.
-		if g.GapType == "security_risk" && !policy.SecretPathSpelling(path) && len(g.Evidence) > 0 {
+		if g.GapType == "security_risk" && !policy.SecretPathSpelling(rawPath) && len(g.Evidence) > 0 {
 			item.EvidenceRedacted = boundUTF8(g.Evidence[0], MaxEvidenceBytes)
 		}
 		findings = append(findings, item)
@@ -225,9 +249,19 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	for _, g := range in.StructuralGaps {
-		path := ""
+		if isStructuralGapType(g.GapType) {
+			key := canonicalStructuralFindingKey(g)
+			if idx, dup := structuralSeen[key]; dup {
+				if severityRank(g.Severity) > severityRank(findings[idx].Severity) {
+					findings[idx].Severity = g.Severity
+				}
+				continue
+			}
+			structuralSeen[key] = len(findings)
+		}
+		rawPath := ""
 		if g.File != nil {
-			path = *g.File
+			rawPath = *g.File
 		}
 		line := 0
 		if g.Line != nil {
@@ -241,7 +275,7 @@ func Evaluate(in EvalInput) Report {
 			Severity:   g.Severity,
 			Blocking:   false,
 			HardSafety: false,
-			Path:       redactSecretPath(path),
+			Path:       redactSecretPath(rawPath),
 			Line:       line,
 			Message:    FixedGapMessage(g.GapType),
 		}
@@ -500,8 +534,6 @@ func Evaluate(in EvalInput) Report {
 		}
 	}
 
-	degraded = sortDegradedItems(degraded)
-
 	var notices []NoticeItem
 	for _, n := range blastQ.Notices {
 		notices = append(notices, NoticeItem{
@@ -523,34 +555,75 @@ func Evaluate(in EvalInput) Report {
 			Message: "AST stub/test rigor checks are not applicable to the changed file types.",
 		})
 	}
+	structRep := in.Structural
+	if structRep == nil && hasStructuralDiagnostics {
+		repCopy := structEval.Report
+		structRep = &repCopy
+	}
 	var structuralSummary *StructuralSummary
-	if in.Structural != nil {
+	if structRep != nil {
 		var degradedCodes []string
-		if in.Structural.GenerationDrift {
-			degradedCodes = append(degradedCodes, "structural_generation_drift")
+		seenCode := make(map[string]struct{})
+		addCode := func(code string) {
+			if code == "" {
+				return
+			}
+			if _, ok := seenCode[code]; ok {
+				return
+			}
+			seenCode[code] = struct{}{}
+			degradedCodes = append(degradedCodes, code)
+		}
+		if hasStructuralDiagnostics {
+			for _, d := range structEval.Degraded {
+				addCode(d.Code)
+			}
+		}
+		if structRep.FallbackUsed {
 			notices = append(notices, NoticeItem{
-				Code:    "structural_generation_drift",
-				Message: "DevMap index generation changed during structural queries; inconsistent snapshot discarded.",
-			})
-		} else if in.Structural.Degraded {
-			degradedCodes = append(degradedCodes, "structural_diagnostics_degraded")
-			notices = append(notices, NoticeItem{
-				Code:    "structural_diagnostics_degraded",
-				Message: "DevMap structural diagnostics degraded or incomplete.",
+				Code:    "structural_diagnostics_fallback",
+				Message: "DevMap binary does not support `diagnostics`; fell back to multi-query structural adapter.",
 			})
 		}
+		if structRep.GenerationDrift {
+			addCode("structural_generation_drift")
+			notices = append(notices, NoticeItem{
+				Code:    "structural_generation_drift",
+				Message: FixedDegradedMessage("structural_generation_drift"),
+			})
+			degraded = append(degraded, DegradedItem{
+				Code:    "structural_generation_drift",
+				Message: FixedDegradedMessage("structural_generation_drift"),
+			})
+		} else if structRep.Degraded {
+			if !hasStructuralDiagnostics {
+				addCode("structural_diagnostics_degraded")
+				notices = append(notices, NoticeItem{
+					Code:    "structural_diagnostics_degraded",
+					Message: FixedDegradedMessage("structural_diagnostics_degraded"),
+				})
+				if structRep.FallbackUsed {
+					degraded = append(degraded, DegradedItem{
+						Code:    "structural_diagnostics_degraded",
+						Message: FixedDegradedMessage("structural_diagnostics_degraded"),
+					})
+				}
+			}
+		}
+		sort.Strings(degradedCodes)
 		structuralSummary = &StructuralSummary{
-			Available:        in.Structural.Available,
-			Degraded:         in.Structural.Degraded,
-			GenerationID:     in.Structural.GenerationID,
-			UnwiredFiles:     in.Structural.UnwiredFiles,
-			DeadSymbols:      in.Structural.DeadSymbols,
-			StrandedClusters: in.Structural.StrandedClusters,
-			DuplicateGroups:  in.Structural.DuplicateGroups,
-			StructuralBloat:  in.Structural.StructuralBloat,
+			Available:        structRep.Available,
+			Degraded:         structRep.Degraded,
+			GenerationID:     structRep.GenerationID,
+			UnwiredFiles:     structRep.UnwiredFiles,
+			DeadSymbols:      structRep.DeadSymbols,
+			StrandedClusters: structRep.StrandedClusters,
+			DuplicateGroups:  structRep.DuplicateGroups,
+			StructuralBloat:  structRep.StructuralBloat,
 			DegradedCodes:    degradedCodes,
 		}
 	}
+	degraded = sortDegradedItems(degraded)
 	if in.AccessProvenance != nil {
 		for _, n := range ClassifyAccessProvenance(in.AccessProvenance) {
 			notices = append(notices, NoticeItem{
@@ -569,7 +642,7 @@ func Evaluate(in EvalInput) Report {
 	if in.ShapeCheck != nil || in.ShapeCheckErr != nil {
 		gatesRun = append(gatesRun, "devmap_shape_check")
 	}
-	if in.Diagnostics != nil {
+	if in.Diagnostics != nil || (structRep != nil && structRep.Available) {
 		gatesRun = append(gatesRun, "structural_diagnostics")
 	}
 	if gatesRun == nil {
@@ -895,4 +968,166 @@ func sortNoticeItems(in []NoticeItem) []NoticeItem {
 		return out[i].Message < out[j].Message
 	})
 	return out
+}
+
+func isStructuralGapType(gapType string) bool {
+	switch gapType {
+	case "unwired_file", "dead_symbol", "stranded_code", "duplicate_code", "structural_bloat":
+		return true
+	default:
+		return false
+	}
+}
+
+func severityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func normalizeDedupPath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if p == "" {
+		return ""
+	}
+	p = path.Clean(p)
+	p = strings.TrimPrefix(p, "./")
+	return p
+}
+
+// canonicalStructuralFindingKey produces a deterministic deduplication key
+// `(GapType, normalizedPath, normalizedFindingKey)` across both
+// EvaluateStructuralDiagnostics and EvaluateStructural so overlapping findings
+// never appear twice. The key is used strictly internally and never emitted.
+func canonicalStructuralFindingKey(g verify.Gap) string {
+	rawPath := ""
+	if g.File != nil {
+		rawPath = *g.File
+	}
+	normPath := normalizeDedupPath(rawPath)
+	findingKey := normalizedStructuralFindingKey(g)
+	return g.GapType + "\x00" + normPath + "\x00" + findingKey
+}
+
+func normalizedStructuralFindingKey(g verify.Gap) string {
+	switch g.GapType {
+	case "unwired_file":
+		return "unwired"
+	case "dead_symbol":
+		if sym := extractEvidenceField(g.Evidence, "symbol:"); sym != "" {
+			return "symbol:" + sym
+		}
+		return g.ID
+	case "stranded_code":
+		if cid := extractEvidenceField(g.Evidence, "cluster_id:"); cid != "" {
+			return "cluster:" + cid
+		}
+		for _, ev := range g.Evidence {
+			if strings.Contains(strings.ToLower(ev), "unreachable_files") {
+				return "unreachable_file"
+			}
+		}
+		return g.ID
+	case "duplicate_code":
+		if g.ID != "" {
+			return "id:" + g.ID
+		}
+		kind := strings.ToLower(extractEvidenceField(g.Evidence, "clone_kind:"))
+		minNodes := extractEvidenceField(g.Evidence, "min_nodes:")
+		if kind != "" || minNodes != "" {
+			return "clone:" + kind + ":" + minNodes
+		}
+		return g.ID
+	case "structural_bloat":
+		if cyc := extractCycleKey(g.Evidence); cyc != "" {
+			return "cycle:" + cyc
+		}
+		for _, ev := range g.Evidence {
+			low := strings.ToLower(strings.TrimSpace(ev))
+			if strings.HasPrefix(low, "hotspot:") || strings.HasPrefix(low, "churn:") {
+				return "hotspot"
+			}
+		}
+		if sym := extractEvidenceField(g.Evidence, "symbol:"); sym != "" {
+			return "god:" + sym
+		}
+		if sym := extractGodNodeSymbolFromDesc(g.Description); sym != "" {
+			return "god:" + sym
+		}
+		return g.ID
+	default:
+		return g.ID
+	}
+}
+
+func extractEvidenceField(evidence []string, prefix string) string {
+	lowPrefix := strings.ToLower(prefix)
+	for _, ev := range evidence {
+		trimmed := strings.TrimSpace(ev)
+		if strings.HasPrefix(strings.ToLower(trimmed), lowPrefix) {
+			val := strings.TrimSpace(trimmed[len(prefix):])
+			if val != "" {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func extractCycleKey(evidence []string) string {
+	for i, ev := range evidence {
+		trimmed := strings.TrimSpace(ev)
+		low := strings.ToLower(trimmed)
+		if strings.HasPrefix(low, "cycle:") {
+			raw := strings.TrimSpace(trimmed[len("cycle:"):])
+			parts := strings.Split(raw, "->")
+			nodes := make([]string, 0, len(parts))
+			for _, part := range parts {
+				if n := normalizeDedupPath(part); n != "" {
+					nodes = append(nodes, n)
+				}
+			}
+			sort.Strings(nodes)
+			if len(nodes) > 0 {
+				return strings.Join(nodes, "->")
+			}
+		}
+		if strings.HasPrefix(low, "cycle_length:") && i+1 < len(evidence) {
+			nodes := make([]string, 0, len(evidence)-(i+1))
+			for _, part := range evidence[i+1:] {
+				if n := normalizeDedupPath(part); n != "" {
+					nodes = append(nodes, n)
+				}
+			}
+			sort.Strings(nodes)
+			if len(nodes) > 0 {
+				return strings.Join(nodes, "->")
+			}
+		}
+	}
+	return ""
+}
+
+func extractGodNodeSymbolFromDesc(desc string) string {
+	// Matches both:
+	//   "Symbol <Name> in <Path> is a heavily-connected hub..."
+	//   "High-coupling god node <Name> in <Path>..."
+	for _, prefix := range []string{"Symbol ", "High-coupling god node "} {
+		if strings.HasPrefix(desc, prefix) {
+			rest := desc[len(prefix):]
+			if idx := strings.Index(rest, " in "); idx > 0 {
+				return strings.TrimSpace(rest[:idx])
+			}
+		}
+	}
+	return ""
 }
