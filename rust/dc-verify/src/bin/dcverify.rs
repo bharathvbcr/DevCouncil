@@ -16,7 +16,7 @@ use dc_proc::cli::{collect_args, version_object, wants_version};
 use dc_verify::bounded::{MAX_CHECK_BYTES, decode_lossy, read_bounded};
 use dc_verify::rigor::{
     Finding, Severity, Strength, detect_lean_tcb_report_with_root, detect_runner_hijack_with,
-    detect_stubs_report, intersect_coverage, scan_secrets,
+    detect_stubs_report, intersect_coverage, is_code_source, scan_secrets,
 };
 use dc_verify::wire_gen::{
     BinaryScanDegradedEntry, COMPONENT_ID, CheckResponse, ErrorResponse, HealthResponse, IDENTITY,
@@ -462,7 +462,12 @@ fn scan_binary_text(
         }
     }
     let is_lean = path.ends_with(".lean");
-    if dc_verify::stub_ast::Lang::for_path(path).is_none() && !is_lean {
+    let is_pth = path.ends_with(".pth");
+    if dc_verify::stub_ast::Lang::for_path(path).is_none()
+        && !is_lean
+        && !is_pth
+        && !is_code_source(path)
+    {
         return;
     }
     if text.len() > dc_verify::stub_ast::MAX_SOURCE_BYTES {

@@ -511,3 +511,142 @@ fn unplanned_unreadable_binary_marked_file_degrades_via_binary_scan_degraded() {
         "unplanned unreadable binary file did not record a binary_scan_degraded entry: {reply}"
     );
 }
+
+#[test]
+fn binary_marked_pth_startup_hook_emits_blocking_runner_hijack_without_unsupported_language() {
+    let root = Root::new();
+    std::fs::write(
+        root.0.join("hijack.pth"),
+        b"# \0binary-marker\nimport os; os._exit(0)\n",
+    )
+    .unwrap();
+    let diff = "\
+diff --git a/hijack.pth b/hijack.pth
+new file mode 100644
+Binary files /dev/null and b/hijack.pth differ
+";
+    let reply = check(&root.0, "hijack.pth", diff);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["ok"], true, "the check did not run: {reply}");
+    let findings = parsed["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["gate"] == "runner_hijack" && f["severity"] == "blocking" && f["path"] == "hijack.pth"
+        }),
+        "binary-marked .pth startup hook did not emit blocking runner_hijack: {reply}"
+    );
+    assert!(
+        parsed["stub_ast_degraded"].as_array().unwrap().is_empty(),
+        ".pth file should not emit UnsupportedLanguage in stub_ast_degraded: {reply}"
+    );
+    assert!(
+        parsed["binary_scan_degraded"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "unexpected binary_scan_degraded for readable .pth: {reply}"
+    );
+}
+
+#[test]
+fn binary_marked_kotlin_source_emits_stub_finding_and_unsupported_language_degradation() {
+    let root = Root::new();
+    std::fs::write(
+        root.0.join("Main.kt"),
+        b"// \0binary-marker\nfun pay() = TODO(\"implement me\")\n",
+    )
+    .unwrap();
+    let diff = "\
+diff --git a/Main.kt b/Main.kt
+new file mode 100644
+Binary files /dev/null and b/Main.kt differ
+";
+    let reply = check(&root.0, "Main.kt", diff);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["ok"], true, "the check did not run: {reply}");
+    let findings = parsed["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["gate"] == "stub_detection" && f["severity"] == "blocking" && f["path"] == "Main.kt"
+        }),
+        "binary-marked Main.kt did not emit blocking stub_detection: {reply}"
+    );
+    let degraded = parsed["stub_ast_degraded"].as_array().unwrap();
+    assert!(
+        degraded.iter().any(|entry| {
+            entry
+                .as_str()
+                .is_some_and(|s| s.starts_with("Main.kt: ") && s.contains("unsupported language"))
+        }),
+        "binary-marked Main.kt did not record UnsupportedLanguage in stub_ast_degraded: {reply}"
+    );
+}
+
+#[test]
+fn oversized_binary_marked_pth_and_code_files_emit_too_large_degradation() {
+    let root = Root::new();
+    let mut big = vec![0u8];
+    big.extend(std::iter::repeat_n(
+        b'a',
+        dc_verify::stub_ast::MAX_SOURCE_BYTES + 16,
+    ));
+    std::fs::write(root.0.join("huge.pth"), &big).unwrap();
+    std::fs::write(root.0.join("Huge.kt"), &big).unwrap();
+    let diff = "\
+diff --git a/huge.pth b/huge.pth
+new file mode 100644
+Binary files /dev/null and b/huge.pth differ
+diff --git a/Huge.kt b/Huge.kt
+new file mode 100644
+Binary files /dev/null and b/Huge.kt differ
+";
+    let reply = check(&root.0, "huge.pth\nHuge.kt", diff);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["ok"], true, "the check did not run: {reply}");
+    let degraded = parsed["stub_ast_degraded"].as_array().unwrap();
+    let too_large = dc_verify::stub_ast::Unparsed::TooLarge.as_str();
+    assert!(
+        degraded
+            .iter()
+            .any(|e| e.as_str() == Some(&format!("huge.pth: {too_large}"))),
+        "oversized .pth did not emit TooLarge in stub_ast_degraded: {reply}"
+    );
+    assert!(
+        degraded
+            .iter()
+            .any(|e| e.as_str() == Some(&format!("Huge.kt: {too_large}"))),
+        "oversized .kt did not emit TooLarge in stub_ast_degraded: {reply}"
+    );
+}
+
+#[test]
+fn clean_binary_png_asset_returns_zero_findings_and_no_degradation() {
+    let root = Root::new();
+    // Minimal PNG header + NUL bytes with no secrets.
+    let png =
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00";
+    std::fs::write(root.0.join("logo.png"), png).unwrap();
+    let diff = "\
+diff --git a/logo.png b/logo.png
+new file mode 100644
+Binary files /dev/null and b/logo.png differ
+";
+    let reply = check(&root.0, "logo.png", diff);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["ok"], true, "the check did not run: {reply}");
+    assert!(
+        parsed["findings"].as_array().unwrap().is_empty(),
+        "clean .png asset should return zero findings: {reply}"
+    );
+    assert!(
+        parsed["stub_ast_degraded"].as_array().unwrap().is_empty(),
+        "clean .png asset should not degrade stub_ast_degraded: {reply}"
+    );
+    assert!(
+        parsed["binary_scan_degraded"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "clean .png asset should not degrade binary_scan_degraded: {reply}"
+    );
+}

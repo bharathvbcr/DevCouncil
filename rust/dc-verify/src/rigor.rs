@@ -1925,7 +1925,7 @@ pub fn intersect_coverage(files: &[FileDiff], coverage: &[FileCoverage]) -> Cove
 /// the same hole. Nothing here is measured by every ecosystem's tooling, and a
 /// file with no coverage data lands in `unmeasured`, which is the honest
 /// answer: it executed, and nobody showed evidence that it ran.
-fn is_code_source(path: &str) -> bool {
+pub fn is_code_source(path: &str) -> bool {
     const EXECUTABLE: &[&str] = &[
         ".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
         ".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp",
