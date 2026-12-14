@@ -778,6 +778,7 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             is_exempt: false,
             exemption_reason: None,
             evidence: None,
+            caller_scope: devmap_analyze::DeadCallerScope::None,
         },
         DeadSymbolReport {
             symbol_name: "ambiguous".into(),
@@ -786,6 +787,7 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             is_exempt: false,
             exemption_reason: Some("only_ambiguous_callers".into()),
             evidence: None,
+            caller_scope: devmap_analyze::DeadCallerScope::None,
         },
         DeadSymbolReport {
             symbol_name: "namesake".into(),
@@ -799,6 +801,7 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
                     .into(),
             ),
             evidence: None,
+            caller_scope: devmap_analyze::DeadCallerScope::None,
         },
         DeadSymbolReport {
             symbol_name: "exempt".into(),
@@ -807,6 +810,7 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             is_exempt: true,
             exemption_reason: Some("exported".into()),
             evidence: None,
+            caller_scope: devmap_analyze::DeadCallerScope::None,
         },
     ];
 
@@ -2056,4 +2060,143 @@ fn the_stored_parse_failure_rule_matches_the_canonical_classifier() {
         row.parse_failed, canonical,
         "the stored rule disagreed with the canonical classifier on an incremental build"
     );
+}
+
+#[test]
+fn dead_caller_scope_persists_filters_and_migrates_compatibly() {
+    let src = r#"
+pub fn entry() -> i32 {
+    shared_util()
+}
+
+fn shared_util() -> i32 {
+    1
+}
+
+fn truly_uncalled() -> i32 {
+    2
+}
+
+fn only_for_tests() -> i32 {
+    3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_helper() -> i32 {
+        only_for_tests() + shared_util()
+    }
+
+    #[test]
+    fn exercises_helpers() {
+        assert_eq!(test_helper(), 4);
+    }
+}
+"#;
+    let ext = extract_file("src/lib.rs", src);
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(std::slice::from_ref(&ext));
+    let resolution = resolver.resolve_all(std::slice::from_ref(&ext)).unwrap();
+    let analysis = analyze(std::slice::from_ref(&ext), &resolution);
+
+    let dir = tmp_dir("dead-caller-scope");
+    let db_path = dir.join("devmap.sqlite");
+    {
+        let store = Store::open(&db_path).unwrap();
+        store
+            .save_generation(std::slice::from_ref(&ext), &resolution, &analysis)
+            .unwrap();
+
+        let uncalled = store
+            .dead_page_with_scope(100, devmap_analyze::DeadCallerScopeFilter::Uncalled)
+            .unwrap()
+            .expect("generation present");
+        let uncalled_names: Vec<&str> = uncalled
+            .rows
+            .iter()
+            .map(|r| r.symbol_name.as_str())
+            .collect();
+        assert!(
+            uncalled_names.contains(&"truly_uncalled"),
+            "default uncalled scope must include truly_uncalled: {uncalled_names:?}"
+        );
+        assert!(
+            !uncalled_names.contains(&"only_for_tests"),
+            "default uncalled scope must exclude test-only-called symbols: {uncalled_names:?}"
+        );
+        assert_eq!(uncalled.total_non_exempt, uncalled.rows.len());
+
+        let test_only = store
+            .dead_page_with_scope(100, devmap_analyze::DeadCallerScopeFilter::TestOnly)
+            .unwrap()
+            .expect("generation present");
+        let test_only_names: Vec<&str> = test_only
+            .rows
+            .iter()
+            .map(|r| r.symbol_name.as_str())
+            .collect();
+        assert!(
+            test_only_names.contains(&"only_for_tests"),
+            "test_only scope must return only_for_tests: {test_only_names:?}"
+        );
+        assert!(
+            !test_only_names.contains(&"truly_uncalled"),
+            "test_only scope must exclude truly_uncalled: {test_only_names:?}"
+        );
+        assert!(
+            test_only
+                .rows
+                .iter()
+                .all(|r| r.caller_scope == devmap_analyze::DeadCallerScope::TestOnly),
+            "every test_only row must carry DeadCallerScope::TestOnly"
+        );
+        assert_eq!(test_only.total_non_exempt, test_only.rows.len());
+
+        let all = store
+            .dead_page_with_scope(100, devmap_analyze::DeadCallerScopeFilter::All)
+            .unwrap()
+            .expect("generation present");
+        let all_names: Vec<&str> = all.rows.iter().map(|r| r.symbol_name.as_str()).collect();
+        assert!(all_names.contains(&"truly_uncalled"));
+        assert!(all_names.contains(&"only_for_tests"));
+        assert!(!all_names.contains(&"shared_util"));
+        assert_eq!(
+            all.total_non_exempt,
+            uncalled.total_non_exempt + test_only.total_non_exempt
+        );
+    }
+
+    // Simulate a v30 database (without caller_scope column) and verify opening
+    // migrates cleanly to v31 while preserving legacy rows as uncalled (NULL).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE generation_dead_symbols DROP COLUMN caller_scope; \
+             PRAGMA user_version = 30;",
+        )
+        .unwrap();
+    }
+    let migrated = Store::open(&db_path).unwrap();
+    let legacy_uncalled = migrated
+        .dead_page_with_scope(100, devmap_analyze::DeadCallerScopeFilter::Uncalled)
+        .unwrap()
+        .expect("migrated generation present");
+    assert!(
+        legacy_uncalled
+            .rows
+            .iter()
+            .any(|r| r.symbol_name == "truly_uncalled"),
+        "NULL caller_scope rows from v30 must remain readable as uncalled"
+    );
+    let legacy_test_only = migrated
+        .dead_page_with_scope(100, devmap_analyze::DeadCallerScopeFilter::TestOnly)
+        .unwrap()
+        .expect("migrated generation present");
+    assert!(
+        legacy_test_only.rows.is_empty(),
+        "NULL caller_scope rows from v30 must not appear under test_only"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

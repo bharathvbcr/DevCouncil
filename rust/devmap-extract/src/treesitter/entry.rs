@@ -1128,6 +1128,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 }
                 if lang == "rust" {
                     rust_crate_private_scopes(root, source, &symbols, &mut wiring);
+                    rust_cfg_test_scopes(root, source, &symbols, &mut wiring);
                 }
                 if extraction_overran(deadline) {
                     // Labelled by what actually ran for *this* language. The

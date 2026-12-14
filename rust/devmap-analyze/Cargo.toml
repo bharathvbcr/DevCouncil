@@ -80,6 +80,10 @@ name = "svelte_template_scope"
 required-features = ["parse"]
 
 [[test]]
+name = "test_only_reachability"
+required-features = ["parse"]
+
+[[test]]
 name = "member_use_liveness"
 required-features = ["parse"]
 

@@ -147,3 +147,136 @@ fn a_walk_stopped_at_the_requested_depth_says_so_rather_than_incomplete() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn dead_test_only_and_include_test_only_flags_filter_cfg_test_reachability() {
+    let root = std::env::temp_dir().join(format!(
+        "devmap-dead-test-only-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"
+pub fn entry() -> i32 {
+    shared_util()
+}
+
+fn shared_util() -> i32 {
+    1
+}
+
+fn truly_uncalled() -> i32 {
+    2
+}
+
+fn only_for_tests() -> i32 {
+    3
+}
+
+fn cycle_a() -> i32 {
+    cycle_b()
+}
+
+fn cycle_b() -> i32 {
+    cycle_a()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_helper() -> i32 {
+        only_for_tests() + shared_util() + cycle_a()
+    }
+
+    #[test]
+    fn exercises_helpers() {
+        assert_eq!(test_helper(), 4);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let built = run(&root, &["build", "."]);
+    assert!(
+        built.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    // 1. Default `devmap dead` preserves backward-compatible uncalled-only output.
+    let default_out = run(&root, &["dead"]);
+    let default_text = String::from_utf8_lossy(&default_out.stdout).to_string();
+    assert!(
+        default_out.status.success(),
+        "{default_text}{}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    assert!(default_text.contains("truly_uncalled"), "{default_text}");
+    assert!(!default_text.contains("only_for_tests"), "{default_text}");
+    assert!(!default_text.contains("cycle_a"), "{default_text}");
+    assert!(!default_text.contains("shared_util"), "{default_text}");
+
+    // 2. `devmap dead --test-only` reports test-only-called symbols and cycles.
+    let test_only_out = run(&root, &["dead", "--test-only"]);
+    let test_only_text = String::from_utf8_lossy(&test_only_out.stdout).to_string();
+    assert!(
+        test_only_out.status.success(),
+        "{test_only_text}{}",
+        String::from_utf8_lossy(&test_only_out.stderr)
+    );
+    assert!(
+        test_only_text.contains("only_for_tests") && test_only_text.contains("[test-only]"),
+        "{test_only_text}"
+    );
+    assert!(
+        !test_only_text.contains("truly_uncalled"),
+        "{test_only_text}"
+    );
+    assert!(
+        test_only_text.contains("cycle_a") && test_only_text.contains("test-only caller(s)"),
+        "{test_only_text}"
+    );
+
+    // 3. `devmap dead --include-test-only --json` includes both scopes and keeps shared_util live.
+    let all_out = run(&root, &["dead", "--include-test-only", "--json"]);
+    let all_text = String::from_utf8_lossy(&all_out.stdout).to_string();
+    assert!(
+        all_out.status.success(),
+        "{all_text}{}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&all_text).expect("valid JSON");
+    let items = parsed["data"]["items"]
+        .as_array()
+        .or_else(|| parsed["items"].as_array())
+        .expect("items array");
+    let names: Vec<&str> = items
+        .iter()
+        .filter_map(|v| v["symbol_name"].as_str())
+        .collect();
+    assert!(names.contains(&"truly_uncalled"), "{names:?}");
+    assert!(names.contains(&"only_for_tests"), "{names:?}");
+    assert!(!names.contains(&"shared_util"), "{names:?}");
+
+    // 4. Mutually exclusive flags are rejected.
+    let conflict = run(&root, &["dead", "--include-test-only", "--test-only"]);
+    assert!(
+        !conflict.status.success(),
+        "conflicting flags must be rejected"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -334,7 +334,9 @@ fn consumer_manifest_json(
     let mut ranked: Vec<&_> = analysis
         .dead_symbols
         .iter()
-        .filter(|report| !report.is_exempt)
+        .filter(|report| {
+            !report.is_exempt && report.caller_scope == devmap_analyze::DeadCallerScope::None
+        })
         .collect();
     ranked.sort_by(|left, right| {
         confidence_millis(right.confidence)

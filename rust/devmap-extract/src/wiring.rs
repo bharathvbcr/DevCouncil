@@ -234,6 +234,105 @@ pub fn is_test_harness_reason(details: &str) -> bool {
     TEST_HARNESS_REASONS.contains(&details)
 }
 
+/// Why a symbol is marked as test-only via [`WiringKind::TestScope`].
+pub const RUST_CFG_TEST_SCOPE: &str = "declared inside #[cfg(test)] scope";
+
+/// Whether a Rust attribute text (`#[...]` or `#![...]`) gates an item or
+/// module strictly to test builds (e.g. `#[cfg(test)]`, `#![cfg(test)]`,
+/// `#[cfg(all(test, feature = "parse"))]`).
+///
+/// Rejects `#[cfg(not(test))]` (production-only) and disjunctive attributes
+/// like `#[cfg(any(test, feature = "foo"))]` that also compile outside tests.
+pub fn is_rust_cfg_test_attribute(attr_text: &str) -> bool {
+    let trimmed = attr_text.trim();
+    let inner = trimmed
+        .strip_prefix("#![")
+        .or_else(|| trimmed.strip_prefix("#["))
+        .and_then(|s| s.strip_suffix(']'))
+        .map(str::trim);
+    let Some(inner) = inner else {
+        return false;
+    };
+    let Some(open) = inner.find('(') else {
+        return false;
+    };
+    if !inner.ends_with(')') {
+        return false;
+    }
+    let path: String = inner[..open]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if !matches!(path.as_str(), "cfg" | "core::cfg" | "std::cfg") {
+        return false;
+    }
+    let expr = &inner[open + 1..inner.len() - 1];
+    is_cfg_test_expr(expr)
+}
+
+fn is_cfg_test_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed == "test" {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("all")
+        .map(str::trim_start)
+        .and_then(|s| s.strip_prefix('('))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return split_cfg_args(rest).into_iter().any(is_cfg_test_expr);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("any")
+        .map(str::trim_start)
+        .and_then(|s| s.strip_prefix('('))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = split_cfg_args(rest);
+        return !args.is_empty() && args.into_iter().all(is_cfg_test_expr);
+    }
+    false
+}
+
+fn split_cfg_args(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (idx, ch) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let piece = input[start..idx].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
 /// Rust attribute that hands a function to a runner, the linker, or the
 /// compiler rather than to a caller.
 ///

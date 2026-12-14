@@ -31,7 +31,10 @@ fn finding<'a>(
     symbol: &str,
 ) -> Option<&'a DeadSymbolReport> {
     reports.iter().find(|report| {
-        report.file_path == file && report.symbol_name == symbol && !report.is_exempt
+        report.file_path == file
+            && report.symbol_name == symbol
+            && !report.is_exempt
+            && report.caller_scope == DeadCallerScope::None
     })
 }
 

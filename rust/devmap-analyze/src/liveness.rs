@@ -3149,7 +3149,184 @@ pub struct LivenessOutcome {
 /// index below — which both passes read — can be built from the same walk
 /// instead of a second one that would eventually disagree about which
 /// resolutions count as reaching.
-type CallIndex = (HashSet<(String, String)>, HashSet<(String, String)>);
+type CallIndex = (
+    HashSet<(String, String)>,
+    HashSet<(String, String)>,
+    HashSet<(String, String)>,
+);
+
+/// Transitive partition of symbols originating in test code.
+///
+/// * `direct_test` — symbols declared inside a `TestFile` or `Fixture`,
+///   inside a Rust `#[cfg(test)]` scope (`WiringKind::TestScope`), or invoked
+///   by a test harness (`WiringKind::RuntimeEntryPoint` matching
+///   `is_test_harness_reason`).
+/// * `all_test_only` — `direct_test` plus every non-exported, non-production-
+///   exempt symbol whose resolved incoming callers all belong to `all_test_only`
+///   (iterative fixed point; never overflows the stack).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TestOriginPartition {
+    pub(crate) direct_test: HashSet<String>,
+    pub(crate) all_test_only: HashSet<String>,
+}
+
+/// Iteratively partition direct test-origin symbols and production symbols
+/// reached exclusively by test-only callers.
+pub(crate) fn compute_test_origin_partition(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    extra_prod_exempt: Option<&BTreeSet<String>>,
+) -> TestOriginPartition {
+    let mut direct_test: HashSet<String> = HashSet::new();
+    let mut prod_roots: HashSet<String> = HashSet::new();
+
+    for ext in extractions {
+        let is_test_file = ext.wiring.iter().any(|w| {
+            w.target_symbol == ext.file_path
+                && matches!(w.kind, WiringKind::TestFile | WiringKind::Fixture)
+        });
+        if is_test_file {
+            direct_test.insert(ext.file_path.clone());
+            for sym in &ext.symbols {
+                direct_test.insert(sym.qualified_name.clone());
+            }
+            continue;
+        }
+
+        let mut module_private_syms: HashSet<&str> = HashSet::new();
+        for w in &ext.wiring {
+            if w.target_symbol == ext.file_path {
+                continue;
+            }
+            match w.kind {
+                WiringKind::TestScope => {
+                    direct_test.insert(w.target_symbol.clone());
+                }
+                WiringKind::RuntimeEntryPoint
+                    if devmap_extract::wiring::is_test_harness_reason(&w.details) =>
+                {
+                    direct_test.insert(w.target_symbol.clone());
+                }
+                WiringKind::ModulePrivateScope => {
+                    module_private_syms.insert(w.target_symbol.as_str());
+                }
+                WiringKind::RuntimeEntryPoint
+                | WiringKind::StructuralExempt
+                | WiringKind::ConfigEntryPoint => {
+                    prod_roots.insert(w.target_symbol.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let is_prod_wired_file = ext.wiring.iter().any(|w| {
+            w.target_symbol == ext.file_path
+                && matches!(
+                    w.kind,
+                    WiringKind::FrameworkDecorator
+                        | WiringKind::Launcher
+                        | WiringKind::ReExportPackage
+                        | WiringKind::AllowUnwired
+                        | WiringKind::GeneratedFile
+                        | WiringKind::Vendored
+                )
+        });
+
+        for sym in &ext.symbols {
+            if direct_test.contains(&sym.qualified_name) {
+                continue;
+            }
+            if is_prod_wired_file
+                || (sym.is_exported && !module_private_syms.contains(sym.qualified_name.as_str()))
+            {
+                prod_roots.insert(sym.qualified_name.clone());
+            }
+        }
+        for sym in &ext.symbols {
+            if direct_test.contains(&sym.qualified_name) || prod_roots.contains(&sym.qualified_name)
+            {
+                continue;
+            }
+            if let Some((owner, member)) = sym.name.rsplit_once('.') {
+                if !member.starts_with('_') {
+                    let owner_qn = format!("{}::{owner}", ext.file_path);
+                    if prod_roots.contains(&owner_qn) {
+                        prod_roots.insert(sym.qualified_name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(exempt) = extra_prod_exempt {
+        for name in exempt {
+            if !direct_test.contains(name) {
+                prod_roots.insert(name.clone());
+            }
+        }
+    }
+
+    if direct_test.is_empty() {
+        return TestOriginPartition::default();
+    }
+
+    // Build deduplicated directed call/reference graph over resolved edges.
+    let mut seen_edges: HashSet<(&str, &str)> = HashSet::new();
+    let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut in_total: HashMap<&str, usize> = HashMap::new();
+
+    for edge in &resolution.edges {
+        if matches!(
+            edge.edge_kind,
+            EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
+        ) {
+            continue;
+        }
+        if is_ambiguous_edge(edge)
+            || matches!(
+                edge.resolution.as_deref(),
+                Some(Resolution::Unresolved { .. })
+            )
+        {
+            continue;
+        }
+        let src = edge.source_symbol.as_str();
+        let dst = edge.target_symbol.as_str();
+        if src == dst || !seen_edges.insert((src, dst)) {
+            continue;
+        }
+        outgoing.entry(src).or_default().push(dst);
+        *in_total.entry(dst).or_default() += 1;
+    }
+
+    // Iterative worklist fixed-point: peel any non-root symbol whose every
+    // resolved incoming caller is already in `all_test_only`.
+    let mut all_test_only = direct_test.clone();
+    let mut in_test: HashMap<&str, usize> = HashMap::new();
+    let mut queue: std::collections::VecDeque<String> = direct_test.iter().cloned().collect();
+
+    while let Some(u) = queue.pop_front() {
+        let Some(targets) = outgoing.get(u.as_str()) else {
+            continue;
+        };
+        for &v in targets {
+            if all_test_only.contains(v) || prod_roots.contains(v) {
+                continue;
+            }
+            let count = in_test.entry(v).or_default();
+            *count += 1;
+            if in_total.get(v).copied() == Some(*count) {
+                all_test_only.insert(v.to_string());
+                queue.push_back(v.to_string());
+            }
+        }
+    }
+
+    TestOriginPartition {
+        direct_test,
+        all_test_only,
+    }
+}
 
 /// Record `symbol` of `file` as something an ambiguous site might name, under
 /// the three spellings a declaration is looked up by: its identity, its short
@@ -3202,9 +3379,13 @@ fn ambiguous_ledger_rows(
     })
 }
 
-fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
+fn called_and_ambiguous_symbols(
+    resolution: &ResolutionResult,
+    test_origin: &TestOriginPartition,
+) -> CallIndex {
     // File-scoped called symbols: (target_file, symbol_name_or_qualified_name)
     let mut called_symbols: HashSet<(String, String)> = HashSet::new();
+    let mut test_called_symbols: HashSet<(String, String)> = HashSet::new();
     let mut ambiguous_symbols: HashSet<(String, String)> = HashSet::new();
 
     for edge in &resolution.edges {
@@ -3235,9 +3416,16 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
         ) {
             continue;
         }
-        called_symbols.insert((edge.target_file.clone(), edge.target_symbol.clone()));
+        let target_set = if test_origin.all_test_only.contains(&edge.source_symbol)
+            || test_origin.direct_test.contains(&edge.source_file)
+        {
+            &mut test_called_symbols
+        } else {
+            &mut called_symbols
+        };
+        target_set.insert((edge.target_file.clone(), edge.target_symbol.clone()));
         if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
-            called_symbols.insert((edge.target_file.clone(), short_name.to_string()));
+            target_set.insert((edge.target_file.clone(), short_name.to_string()));
         }
     }
 
@@ -3255,18 +3443,25 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
             if reason == "implicit receiver method is overridden by an indexed subtype" {
                 if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
                     if let Some((type_name, _)) = short_caller.rsplit_once('.') {
-                        called_symbols.insert((
+                        let target_set = if test_origin.all_test_only.contains(&u.source_symbol)
+                            || test_origin.direct_test.contains(&u.source_file)
+                        {
+                            &mut test_called_symbols
+                        } else {
+                            &mut called_symbols
+                        };
+                        target_set.insert((
                             u.source_file.clone(),
                             format!("{type_name}.{}", u.callee_name),
                         ));
-                        called_symbols.insert((u.source_file.clone(), u.callee_name.clone()));
+                        target_set.insert((u.source_file.clone(), u.callee_name.clone()));
                     }
                 }
             }
         }
     }
 
-    (called_symbols, ambiguous_symbols)
+    (called_symbols, test_called_symbols, ambiguous_symbols)
 }
 
 /// Why the single-symbol pass exempts a symbol, keyed by
@@ -3416,7 +3611,9 @@ fn symbol_exemption_index(
             .filter(|w| {
                 matches!(
                     w.kind,
-                    WiringKind::RuntimeEntryPoint | WiringKind::StructuralExempt
+                    WiringKind::RuntimeEntryPoint
+                        | WiringKind::StructuralExempt
+                        | WiringKind::TestScope
                 )
             })
             .map(|w| (w.target_symbol.as_str(), w.details.as_str()))
@@ -3678,7 +3875,8 @@ pub fn exempt_symbol_names(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
 ) -> std::collections::BTreeSet<String> {
-    let (called, ambiguous) = called_and_ambiguous_symbols(resolution);
+    let test_origin = compute_test_origin_partition(extractions, resolution, None);
+    let (called, _, ambiguous) = called_and_ambiguous_symbols(resolution, &test_origin);
     symbol_exemption_index(extractions, resolution, &called, &ambiguous)
         .into_keys()
         .map(|(_, qualified_name)| qualified_name)
@@ -3722,7 +3920,9 @@ pub fn analyze_liveness_with_coverage(
     // per-file component to recompute.
     let unresolved_names = unresolved_namesake_names(resolution);
 
-    let (called_symbols, ambiguous_symbols) = called_and_ambiguous_symbols(resolution);
+    let test_origin = compute_test_origin_partition(extractions, resolution, None);
+    let (called_symbols, test_called_symbols, ambiguous_symbols) =
+        called_and_ambiguous_symbols(resolution, &test_origin);
     // The exemptions, computed ahead of the cascade rather than inside it, so
     // `dead_clusters` can read the same set. See `symbol_exemption_index`: the
     // cluster pass seeded its live set from `is_exported` and wiring alone and
@@ -3953,6 +4153,15 @@ pub fn analyze_liveness_with_coverage(
 
             let is_called = called_symbols.contains(&(ext.file_path.clone(), sym.name.clone()))
                 || called_symbols.contains(&(ext.file_path.clone(), sym.qualified_name.clone()));
+            let is_test_only_called = !is_called
+                && (test_called_symbols.contains(&(ext.file_path.clone(), sym.name.clone()))
+                    || test_called_symbols
+                        .contains(&(ext.file_path.clone(), sym.qualified_name.clone())));
+            let caller_scope = if is_test_only_called {
+                DeadCallerScope::TestOnly
+            } else {
+                DeadCallerScope::None
+            };
             let is_ambiguously_called = ambiguous_symbols
                 .contains(&(ext.file_path.clone(), sym.name.clone()))
                 || ambiguous_symbols.contains(&(ext.file_path.clone(), sym.qualified_name.clone()));
@@ -4010,6 +4219,7 @@ pub fn analyze_liveness_with_coverage(
                         .to_string(),
                     ),
                     evidence: Some(DeadEvidence::none()),
+                    caller_scope,
                 });
             } else if !is_called
                 && !is_exported
@@ -4034,6 +4244,7 @@ pub fn analyze_liveness_with_coverage(
                     is_exempt: false,
                     exemption_reason: Some(UNRESOLVED_NAMESAKE_REASON.to_string()),
                     evidence: Some(DeadEvidence::none()),
+                    caller_scope,
                 });
             } else if let Some(reason) = dispatch_reason {
                 // Something outside the graph dispatches to it by name — a
@@ -4047,6 +4258,7 @@ pub fn analyze_liveness_with_coverage(
                     is_exempt: false,
                     exemption_reason: Some(reason),
                     evidence: Some(DeadEvidence::none()),
+                    caller_scope,
                 });
             } else if !is_called && !is_exported && unspared {
                 // The corpus-level half of X6. A confident finding here means
@@ -4072,6 +4284,7 @@ pub fn analyze_liveness_with_coverage(
                             &own_file_note,
                         )),
                         evidence: Some(DeadEvidence::none()),
+                        caller_scope,
                     });
                 } else {
                     reports.push(DeadSymbolReport {
@@ -4096,6 +4309,7 @@ pub fn analyze_liveness_with_coverage(
                             ))
                         },
                         evidence: None,
+                        caller_scope,
                     });
                 }
             } else if let Some(proof) = (!is_called && is_exported && unspared)
@@ -4114,8 +4328,9 @@ pub fn analyze_liveness_with_coverage(
                     is_exempt: false,
                     exemption_reason: Some(exported_unreferenced_reason(proof)),
                     evidence: Some(DeadEvidence::none()),
+                    caller_scope,
                 });
-            } else if !is_called {
+            } else if !is_called && !is_test_only_called {
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
                     file_path: ext.file_path.clone(),
@@ -4143,6 +4358,7 @@ pub fn analyze_liveness_with_coverage(
                             })
                     },
                     evidence: None,
+                    caller_scope: DeadCallerScope::None,
                 });
             }
         }

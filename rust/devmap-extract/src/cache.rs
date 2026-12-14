@@ -957,7 +957,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 adds `WiringKind::TestScope` on Rust symbols declared inside
+/// `#[cfg(test)]` items or modules so inline test helpers are partitioned as
+/// test-only without marking sibling production symbols.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

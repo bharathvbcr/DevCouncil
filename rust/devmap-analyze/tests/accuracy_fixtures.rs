@@ -803,7 +803,12 @@ fn check_dead(
     violations: &mut Vec<String>,
 ) {
     let mut reported: BTreeMap<String, f32> = BTreeMap::new();
-    for report in built.analysis.dead_symbols.iter().filter(|r| !r.is_exempt) {
+    for report in built
+        .analysis
+        .dead_symbols
+        .iter()
+        .filter(|r| !r.is_exempt && r.caller_scope == devmap_analyze::DeadCallerScope::None)
+    {
         let id = format!("{}::{}", report.file_path, report.symbol_name);
         let confident = f64::from(report.confidence) > f64::from(HIGHEST_DEGRADED_CONFIDENCE)
             || report

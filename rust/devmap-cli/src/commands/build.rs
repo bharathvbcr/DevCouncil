@@ -1306,7 +1306,13 @@ fn run_build(
                 "over_limit_files": over_limit_files,
                 "symbols": analysis.total_symbols,
                 "edges": analysis.total_edges,
-                "dead_candidates": analysis.dead_symbols.iter().filter(|d| !d.is_exempt).count(),
+                "dead_candidates": analysis
+                    .dead_symbols
+                    .iter()
+                    .filter(|d| {
+                        !d.is_exempt && d.caller_scope == devmap_analyze::DeadCallerScope::None
+                    })
+                    .count(),
                 "communities": analysis.communities.len(),
                 "unresolved_calls": analysis.unresolved_calls,
                 "unresolved_builtin": builtin_calls,

@@ -10,12 +10,29 @@ use crate::output::{
 pub(crate) struct Args {
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
+    /// Include production symbols and cycles reached only from test code.
+    #[arg(long, conflicts_with = "test_only")]
+    pub(crate) include_test_only: bool,
+    /// Show only production symbols and cycles reached exclusively from test code.
+    #[arg(long, conflicts_with = "include_test_only")]
+    pub(crate) test_only: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let Args { budget } = args;
+    let Args {
+        budget,
+        include_test_only,
+        test_only,
+    } = args;
+    let scope = if *test_only {
+        devmap_analyze::DeadCallerScopeFilter::TestOnly
+    } else if *include_test_only {
+        devmap_analyze::DeadCallerScopeFilter::All
+    } else {
+        devmap_analyze::DeadCallerScopeFilter::Uncalled
+    };
     let store = open_for_read(cli)?;
-    let payload = store.engine().dead_symbols(*budget)?;
+    let payload = store.engine().dead_symbols_with_scope(*budget, scope)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&payload)?)?;
     } else {
@@ -114,15 +131,20 @@ fn excluded_lines(excluded: Option<&devmap_analyze::ExcludedPopulation>) -> Vec<
 }
 
 fn emit_dead_row(row: &devmap_analyze::DeadSymbolReport) {
+    let scope_tag = if row.caller_scope == devmap_analyze::DeadCallerScope::TestOnly {
+        "  [test-only]"
+    } else {
+        ""
+    };
     match row.exemption_reason.as_deref() {
         Some(reason) if !reason.is_empty() => outln!(
-            "{:.2}  {}::{}  ({reason})",
+            "{:.2}  {}::{}{scope_tag}  ({reason})",
             row.confidence,
             row.file_path,
             row.symbol_name
         ),
         _ => outln!(
-            "{:.2}  {}::{}",
+            "{:.2}  {}::{}{scope_tag}",
             row.confidence,
             row.file_path,
             row.symbol_name
@@ -216,12 +238,18 @@ fn dead_cluster_lines(
         } else {
             String::new()
         };
+        let test_tail = if cluster.test_caller_count > 0 {
+            format!(" ({} test-only caller(s))", cluster.test_caller_count)
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "  {:.2}  {} symbols: {}{}",
+            "  {:.2}  {} symbols: {}{}{}",
             cluster.confidence,
             cluster.size,
             sample.join(", "),
-            tail
+            tail,
+            test_tail
         ));
     }
     if resp.dead_clusters_truncated > 0 {

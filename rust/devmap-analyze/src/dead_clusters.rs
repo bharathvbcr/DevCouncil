@@ -75,6 +75,10 @@ pub const DEAD_CLUSTER_CONFIDENCE: f32 = 0.5;
 /// `ExtractionCoverage::cap_cluster`, which compounds over the membership.
 pub const DEAD_CLUSTER_QUALIFIED_CONFIDENCE: f32 = 0.4;
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// A group of symbols that reference only each other, reachable from nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeadClusterReport {
@@ -85,6 +89,10 @@ pub struct DeadClusterReport {
     pub size: usize,
     pub confidence: f32,
     pub reason: String,
+    /// Distinct test-origin callers that reach this production component.
+    /// Zero when neither production nor test code reaches it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub test_caller_count: usize,
 }
 
 /// The scan, with what it had to leave out.
@@ -380,10 +388,26 @@ fn externally_reachable_symbols(
         // equals, so it is expanded to the file's symbols here.
         for annotation in &ext.wiring {
             if annotation.target_symbol == ext.file_path {
-                for symbol in &ext.symbols {
-                    reachable.insert(symbol.qualified_name.clone());
+                if matches!(
+                    annotation.kind,
+                    devmap_extract::model::WiringKind::Vendored
+                        | devmap_extract::model::WiringKind::TestFile
+                        | devmap_extract::model::WiringKind::Fixture
+                        | devmap_extract::model::WiringKind::GeneratedFile
+                        | devmap_extract::model::WiringKind::StructuralExempt
+                        | devmap_extract::model::WiringKind::FrameworkDecorator
+                        | devmap_extract::model::WiringKind::Launcher
+                        | devmap_extract::model::WiringKind::ReExportPackage
+                        | devmap_extract::model::WiringKind::AllowUnwired
+                ) {
+                    for symbol in &ext.symbols {
+                        reachable.insert(symbol.qualified_name.clone());
+                    }
                 }
-            } else {
+            } else if !matches!(
+                annotation.kind,
+                devmap_extract::model::WiringKind::ModulePrivateScope
+            ) {
                 reachable.insert(annotation.target_symbol.clone());
             }
         }
@@ -419,12 +443,16 @@ pub fn dead_clusters_with(
     exempt: &BTreeSet<String>,
     unresolved_names: &BTreeSet<String>,
 ) -> DeadClusterScan {
+    let test_origin =
+        crate::liveness::compute_test_origin_partition(extractions, resolution, Some(exempt));
+
     // Node ids, assigned in first-seen order over a deterministically ordered
     // edge list. `resolution.edges` is sorted by the resolver (R4), so the ids
     // — and therefore the cluster ids below — are stable across runs.
     let mut id_of: HashMap<&str, u32> = HashMap::new();
     let mut names: Vec<&str> = Vec::new();
     let mut reaching: Vec<(u32, u32)> = Vec::new();
+    let mut test_inbound_by_target: HashMap<&str, BTreeSet<&str>> = HashMap::new();
 
     for edge in &resolution.edges {
         if !is_reaching_edge(edge) {
@@ -432,6 +460,18 @@ pub fn dead_clusters_with(
         }
         let source: &str = &edge.source_symbol;
         let target: &str = &edge.target_symbol;
+        if test_origin.direct_test.contains(target) {
+            continue;
+        }
+        if test_origin.all_test_only.contains(source)
+            || test_origin.direct_test.contains(&edge.source_file)
+        {
+            test_inbound_by_target
+                .entry(target)
+                .or_default()
+                .insert(source);
+            continue;
+        }
         let source_id = match id_of.get(source) {
             Some(existing) => *existing,
             None => {
@@ -536,6 +576,23 @@ pub fn dead_clusters_with(
         // alive — but discarding it made the component claim *more* confident
         // than the single-symbol claim built from the same call site.
         let qualified = component_is_qualified(&member_names, &qualifying);
+        let mut test_callers: BTreeSet<&str> = BTreeSet::new();
+        for member in &member_names {
+            if let Some(callers) = test_inbound_by_target.get(member.as_str()) {
+                test_callers.extend(callers.iter().copied());
+            }
+        }
+        let test_caller_count = test_callers.len();
+        let mut reason = if qualified {
+            qualified_cluster_reason(size, shown)
+        } else {
+            cluster_reason(size, shown)
+        };
+        if test_caller_count > 0 {
+            reason.push_str(&format!(
+                "; reached only by {test_caller_count} test-origin caller(s)"
+            ));
+        }
         found.push(DeadClusterReport {
             cluster_id: component_id as u32,
             members: member_names.into_iter().take(shown).collect(),
@@ -545,11 +602,8 @@ pub fn dead_clusters_with(
             } else {
                 DEAD_CLUSTER_CONFIDENCE
             },
-            reason: if qualified {
-                qualified_cluster_reason(size, shown)
-            } else {
-                cluster_reason(size, shown)
-            },
+            reason,
+            test_caller_count,
         });
     }
 

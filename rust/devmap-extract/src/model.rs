@@ -1597,6 +1597,13 @@ pub enum WiringKind {
     /// is a fact about who *can* call, which only ever widens what is
     /// examined.
     ModulePrivateScope,
+    /// A symbol declared inside a test-only conditional compilation scope
+    /// (e.g. a Rust `#[cfg(test)]` module or item).
+    ///
+    /// Symbol-scoped: `target_symbol` is the symbol's `qualified_name`. Unlike
+    /// `TestFile`, this marks only the symbols inside the test-only scope and
+    /// never its sibling production symbols in the same file.
+    TestScope,
 }
 
 /// Whether a file can be the subject of a liveness verdict at all, and if not,

@@ -2438,6 +2438,7 @@ fn the_scorer_buckets_a_coverage_capped_dead_row_with_the_confident_tier() {
         is_exempt: false,
         exemption_reason: reason.map(str::to_string),
         evidence: None,
+        caller_scope: devmap_analyze::DeadCallerScope::None,
     };
     assert_eq!(tier_label(&row(0.663, Some(COVERAGE_LOSS_REASON))), "0.9");
     assert_eq!(tier_label(&row(0.4, Some(COVERAGE_LOSS_REASON))), "0.9");

@@ -1121,7 +1121,7 @@ pub fn build_code_graph_value(
                 provenance.dead_code_exempt_omitted += 1;
                 false
             } else {
-                true
+                report.caller_scope == devmap_analyze::DeadCallerScope::None
             }
         })
         .collect();
@@ -2123,6 +2123,7 @@ mod tests {
             is_exempt: false,
             exemption_reason: None,
             evidence: None,
+            caller_scope: Default::default(),
         }];
         let value = graph(
             &[extract_file("k.py", "def a(): pass\n")],
@@ -2275,6 +2276,7 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                caller_scope: Default::default(),
             },
             DeadSymbolReport {
                 symbol_name: "a1".to_string(),
@@ -2283,6 +2285,7 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                caller_scope: Default::default(),
             },
         ];
         let edges = vec![
@@ -2498,6 +2501,7 @@ mod tests {
                 is_exempt: true,
                 exemption_reason: Some("Go init function".to_string()),
                 evidence: None,
+                caller_scope: Default::default(),
             },
             DeadSymbolReport {
                 symbol_name: "gone".to_string(),
@@ -2506,6 +2510,7 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                caller_scope: Default::default(),
             },
         ];
         let value = graph(
@@ -2548,6 +2553,7 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                caller_scope: Default::default(),
             },
             DeadSymbolReport {
                 symbol_name: "ghost".to_string(),
@@ -2556,6 +2562,7 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                caller_scope: Default::default(),
             },
         ];
         let source = "def a(): pass\ndef gone(): pass\n";

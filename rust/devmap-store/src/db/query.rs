@@ -1546,6 +1546,14 @@ impl Store {
     /// The dead-symbol rows and the analysis that qualifies them, against one
     /// generation. See [`DeadPage`].
     pub fn dead_page(&self, limit: usize) -> Result<Option<DeadPage>> {
+        self.dead_page_with_scope(limit, devmap_analyze::DeadCallerScopeFilter::Uncalled)
+    }
+
+    pub fn dead_page_with_scope(
+        &self,
+        limit: usize,
+        scope: devmap_analyze::DeadCallerScopeFilter,
+    ) -> Result<Option<DeadPage>> {
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
@@ -1556,8 +1564,8 @@ impl Store {
             generation,
             analysis,
             dead_clusters,
-            rows: Self::dead_symbols_page_in(&snapshot, generation, limit)?,
-            total_non_exempt: Self::count_dead_non_exempt_in(&snapshot, generation)?,
+            rows: Self::dead_symbols_page_in(&snapshot, generation, limit, scope)?,
+            total_non_exempt: Self::count_dead_non_exempt_in(&snapshot, generation, scope)?,
             excluded: Self::dead_excluded_in(&snapshot, generation)?,
         }))
     }
@@ -1578,18 +1586,57 @@ impl Store {
         snapshot: &Connection,
         gen: u32,
         limit: usize,
+        scope: devmap_analyze::DeadCallerScopeFilter,
     ) -> Result<Vec<DeadSymbolReport>> {
-        let mut stmt = snapshot.prepare(
+        let has_scope_col = Self::has_column(snapshot, "generation_dead_symbols", "caller_scope")?;
+        if !has_scope_col {
+            if scope == devmap_analyze::DeadCallerScopeFilter::TestOnly {
+                return Ok(Vec::new());
+            }
+            let mut stmt = snapshot.prepare(
+                "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
+                        evidence_sites, evidence_path, evidence_byte
+                 FROM generation_dead_symbols
+                 WHERE generation_id = ?1 AND is_exempt = 0
+                 ORDER BY confidence DESC, file_path, symbol_name, ordinal
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![gen, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| {
+                    Ok(DeadSymbolReport {
+                        symbol_name: row.get(0)?,
+                        file_path: row.get(1)?,
+                        confidence: row.get(2)?,
+                        is_exempt: row.get::<_, i64>(3)? != 0,
+                        exemption_reason: row.get(4)?,
+                        evidence: dead_evidence_from(row, 5)?,
+                        caller_scope: devmap_analyze::DeadCallerScope::None,
+                    })
+                },
+            )?;
+            return rows.collect();
+        }
+        let scope_clause = match scope {
+            devmap_analyze::DeadCallerScopeFilter::Uncalled => {
+                "AND (caller_scope IS NULL OR caller_scope != 'test_only')"
+            }
+            devmap_analyze::DeadCallerScopeFilter::TestOnly => "AND caller_scope = 'test_only'",
+            devmap_analyze::DeadCallerScopeFilter::All => "",
+        };
+        let sql = format!(
             "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
-                    evidence_sites, evidence_path, evidence_byte
+                    evidence_sites, evidence_path, evidence_byte, caller_scope
              FROM generation_dead_symbols
-             WHERE generation_id = ?1 AND is_exempt = 0
+             WHERE generation_id = ?1 AND is_exempt = 0 {scope_clause}
              ORDER BY confidence DESC, file_path, symbol_name, ordinal
-             LIMIT ?2",
-        )?;
+             LIMIT ?2"
+        );
+        let mut stmt = snapshot.prepare(&sql)?;
         let rows = stmt.query_map(
             params![gen, i64::try_from(limit).unwrap_or(i64::MAX)],
             |row| {
+                let raw_scope: Option<String> = row.get(8)?;
                 Ok(DeadSymbolReport {
                     symbol_name: row.get(0)?,
                     file_path: row.get(1)?,
@@ -1597,6 +1644,9 @@ impl Store {
                     is_exempt: row.get::<_, i64>(3)? != 0,
                     exemption_reason: row.get(4)?,
                     evidence: dead_evidence_from(row, 5)?,
+                    caller_scope: devmap_analyze::DeadCallerScope::from_persisted(
+                        raw_scope.as_deref(),
+                    ),
                 })
             },
         )?;
@@ -1635,13 +1685,37 @@ impl Store {
         Ok(ExcludedPopulation::from_grouped_rows(grouped))
     }
 
-    fn count_dead_non_exempt_in(snapshot: &Connection, gen: u32) -> Result<usize> {
-        snapshot.query_row(
+    fn count_dead_non_exempt_in(
+        snapshot: &Connection,
+        gen: u32,
+        scope: devmap_analyze::DeadCallerScopeFilter,
+    ) -> Result<usize> {
+        let has_scope_col = Self::has_column(snapshot, "generation_dead_symbols", "caller_scope")?;
+        if !has_scope_col {
+            if scope == devmap_analyze::DeadCallerScopeFilter::TestOnly {
+                return Ok(0);
+            }
+            return snapshot.query_row(
+                "SELECT COUNT(*) FROM generation_dead_symbols
+                 WHERE generation_id = ?1 AND is_exempt = 0",
+                params![gen],
+                |row| row.get::<_, i64>(0).map(|count| count as usize),
+            );
+        }
+        let scope_clause = match scope {
+            devmap_analyze::DeadCallerScopeFilter::Uncalled => {
+                "AND (caller_scope IS NULL OR caller_scope != 'test_only')"
+            }
+            devmap_analyze::DeadCallerScopeFilter::TestOnly => "AND caller_scope = 'test_only'",
+            devmap_analyze::DeadCallerScopeFilter::All => "",
+        };
+        let sql = format!(
             "SELECT COUNT(*) FROM generation_dead_symbols
-             WHERE generation_id = ?1 AND is_exempt = 0",
-            params![gen],
-            |row| row.get::<_, i64>(0).map(|count| count as usize),
-        )
+             WHERE generation_id = ?1 AND is_exempt = 0 {scope_clause}"
+        );
+        snapshot.query_row(&sql, params![gen], |row| {
+            row.get::<_, i64>(0).map(|count| count as usize)
+        })
     }
 
     pub fn latest_dead_symbols(&self) -> Result<Vec<DeadSymbolReport>> {
@@ -1659,14 +1733,37 @@ impl Store {
     /// the failure they exist to detect. The bounded, non-exempt read the query
     /// engine wants is [`Store::dead_symbols_page_in`].
     fn dead_symbols_in(snapshot: &Connection, gen: u32) -> Result<Vec<DeadSymbolReport>> {
+        let has_scope_col = Self::has_column(snapshot, "generation_dead_symbols", "caller_scope")?;
+        if !has_scope_col {
+            let mut stmt = snapshot.prepare(
+                "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
+                        evidence_sites, evidence_path, evidence_byte
+                 FROM generation_dead_symbols
+                 WHERE generation_id = ?1
+                 ORDER BY is_exempt, confidence DESC, file_path, symbol_name, ordinal",
+            )?;
+            let rows = stmt.query_map(params![gen], |row| {
+                Ok(DeadSymbolReport {
+                    symbol_name: row.get(0)?,
+                    file_path: row.get(1)?,
+                    confidence: row.get(2)?,
+                    is_exempt: row.get::<_, i64>(3)? != 0,
+                    exemption_reason: row.get(4)?,
+                    evidence: dead_evidence_from(row, 5)?,
+                    caller_scope: devmap_analyze::DeadCallerScope::None,
+                })
+            })?;
+            return rows.collect();
+        }
         let mut stmt = snapshot.prepare(
             "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
-                    evidence_sites, evidence_path, evidence_byte
+                    evidence_sites, evidence_path, evidence_byte, caller_scope
              FROM generation_dead_symbols
              WHERE generation_id = ?1
              ORDER BY is_exempt, confidence DESC, file_path, symbol_name, ordinal",
         )?;
         let rows = stmt.query_map(params![gen], |row| {
+            let raw_scope: Option<String> = row.get(8)?;
             Ok(DeadSymbolReport {
                 symbol_name: row.get(0)?,
                 file_path: row.get(1)?,
@@ -1674,6 +1771,7 @@ impl Store {
                 is_exempt: row.get::<_, i64>(3)? != 0,
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
+                caller_scope: devmap_analyze::DeadCallerScope::from_persisted(raw_scope.as_deref()),
             })
         })?;
         rows.collect()

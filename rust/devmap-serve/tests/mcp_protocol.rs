@@ -1062,3 +1062,146 @@ async fn a_scope_that_cannot_be_honoured_is_a_tool_error() {
         assert!(response.to_string().contains(names), "{tool}: {response}");
     }
 }
+
+#[tokio::test]
+async fn dead_symbols_caller_scope_filters_uncalled_test_only_and_all() {
+    let src = r#"
+pub fn entry() -> i32 {
+    shared_util()
+}
+
+fn shared_util() -> i32 {
+    1
+}
+
+fn truly_uncalled() -> i32 {
+    2
+}
+
+fn only_for_tests() -> i32 {
+    3
+}
+
+fn cycle_a() -> i32 {
+    cycle_b()
+}
+
+fn cycle_b() -> i32 {
+    cycle_a()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_helper() -> i32 {
+        only_for_tests() + shared_util() + cycle_a()
+    }
+
+    #[test]
+    fn exercises_helpers() {
+        assert_eq!(test_helper(), 4);
+    }
+}
+"#;
+    let ext = devmap_extract::extract_file("src/lib.rs", src);
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(std::slice::from_ref(&ext));
+    let resolution = resolver.resolve_all(std::slice::from_ref(&ext)).unwrap();
+    let analysis = devmap_analyze::analyze(std::slice::from_ref(&ext), &resolution);
+    let store = Store::open_in_memory().expect("in-memory store");
+    store
+        .save_generation(&[ext], &resolution, &analysis)
+        .expect("generation");
+    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::new(store)));
+
+    // 1. Default (omitted caller_scope) -> uncalled only.
+    let default_resp = call(&slot, "devmap_dead_symbols", json!({})).await;
+    assert_ne!(
+        default_resp["result"]["isError"],
+        json!(true),
+        "{default_resp}"
+    );
+    let default_items = default_resp["result"]["structuredContent"]["items"]
+        .as_array()
+        .expect("items array");
+    let default_names: Vec<&str> = default_items
+        .iter()
+        .filter_map(|v| v["symbol_name"].as_str())
+        .collect();
+    assert!(
+        default_names.contains(&"truly_uncalled"),
+        "{default_names:?}"
+    );
+    assert!(
+        !default_names.contains(&"only_for_tests"),
+        "{default_names:?}"
+    );
+    let default_clusters = default_resp["result"]["structuredContent"]["dead_clusters"]
+        .as_array()
+        .expect("dead_clusters array");
+    assert!(
+        default_clusters.is_empty(),
+        "test-only cycle must not appear under default uncalled scope: {default_clusters:?}"
+    );
+
+    // 2. caller_scope = "test_only" -> test-only symbols and cycles only.
+    let test_only_resp = call(
+        &slot,
+        "devmap_dead_symbols",
+        json!({"caller_scope": "test_only"}),
+    )
+    .await;
+    assert_ne!(
+        test_only_resp["result"]["isError"],
+        json!(true),
+        "{test_only_resp}"
+    );
+    let test_only_items = test_only_resp["result"]["structuredContent"]["items"]
+        .as_array()
+        .expect("items array");
+    let test_only_names: Vec<&str> = test_only_items
+        .iter()
+        .filter_map(|v| v["symbol_name"].as_str())
+        .collect();
+    assert!(
+        test_only_names.contains(&"only_for_tests"),
+        "{test_only_names:?}"
+    );
+    assert!(
+        !test_only_names.contains(&"truly_uncalled"),
+        "{test_only_names:?}"
+    );
+    assert!(
+        test_only_items
+            .iter()
+            .all(|v| v["caller_scope"] == json!("test_only")),
+        "{test_only_items:?}"
+    );
+    let test_only_clusters = test_only_resp["result"]["structuredContent"]["dead_clusters"]
+        .as_array()
+        .expect("dead_clusters array");
+    assert!(
+        test_only_clusters.iter().any(|c| {
+            c["test_caller_count"].as_u64().unwrap_or(0) >= 1
+                && c["members"]
+                    .as_array()
+                    .map(|m| m.iter().any(|x| x.as_str() == Some("src/lib.rs::cycle_a")))
+                    .unwrap_or(false)
+        }),
+        "test-only cycle must appear under test_only scope with test_caller_count: {test_only_clusters:?}"
+    );
+
+    // 3. caller_scope = "all" -> both uncalled and test_only.
+    let all_resp = call(&slot, "devmap_dead_symbols", json!({"caller_scope": "all"})).await;
+    assert_ne!(all_resp["result"]["isError"], json!(true), "{all_resp}");
+    let all_names: Vec<&str> = all_resp["result"]["structuredContent"]["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .filter_map(|v| v["symbol_name"].as_str())
+        .collect();
+    assert!(all_names.contains(&"truly_uncalled"), "{all_names:?}");
+    assert!(all_names.contains(&"only_for_tests"), "{all_names:?}");
+    assert!(!all_names.contains(&"shared_util"), "{all_names:?}");
+}

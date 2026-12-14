@@ -1877,6 +1877,82 @@ pub(super) fn rust_crate_private_scopes(
     }
 }
 
+/// Mark every Rust symbol declared inside a `#[cfg(test)]` (or
+/// `#[cfg(all(test, ...))]` / `#![cfg(test)]`) item or module.
+///
+/// Emitted per symbol as [`WiringKind::TestScope`], complementing
+/// `is_test_harness_reason` (which only marks `#[test]` / `#[bench]` entry
+/// points) so helper functions, builders, and types inside inline test modules
+/// are partitioned as test-only without marking sibling production symbols.
+pub(super) fn rust_cfg_test_scopes(
+    root: Node,
+    source: &str,
+    symbols: &[ExtractedSymbol],
+    wiring: &mut Vec<WiringAnnotation>,
+) {
+    let mut cfg_test_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if walk_deadline_passed() {
+            break;
+        }
+        let has_outer_cfg_test = rust_has_cfg_test_outer_attr(node, source);
+        let has_inner_cfg_test = matches!(node.kind(), "source_file" | "declaration_list")
+            && rust_has_cfg_test_inner_attr(node, source);
+        if has_outer_cfg_test || has_inner_cfg_test {
+            cfg_test_ranges.push((node.start_byte(), node.end_byte()));
+            // The entire subtree is inside this test-only scope; no need to
+            // descend further.
+            continue;
+        }
+        push_children(node, &mut stack);
+    }
+    if cfg_test_ranges.is_empty() {
+        return;
+    }
+    for symbol in symbols {
+        if symbol.kind == SymbolKind::File {
+            continue;
+        }
+        if cfg_test_ranges
+            .iter()
+            .any(|&(start, end)| start <= symbol.span.start_byte && symbol.span.end_byte <= end)
+        {
+            wiring.push(WiringAnnotation {
+                kind: WiringKind::TestScope,
+                target_symbol: symbol.qualified_name.clone(),
+                details: crate::wiring::RUST_CFG_TEST_SCOPE.to_string(),
+            });
+        }
+    }
+}
+
+fn rust_has_cfg_test_outer_attr(node: Node, source: &str) -> bool {
+    let mut sibling = crate::parent_index::prev_sibling_of(node);
+    while let Some(candidate) = sibling {
+        match candidate.kind() {
+            "line_comment" | "block_comment" => {}
+            "attribute_item" => {
+                if crate::wiring::is_rust_cfg_test_attribute(&get_node_text(candidate, source)) {
+                    return true;
+                }
+            }
+            _ => break,
+        }
+        sibling = crate::parent_index::prev_sibling_of(candidate);
+    }
+    false
+}
+
+fn rust_has_cfg_test_inner_attr(node: Node, source: &str) -> bool {
+    let mut cursor = node.walk();
+    let found = node.children(&mut cursor).any(|child| {
+        child.kind() == "inner_attribute_item"
+            && crate::wiring::is_rust_cfg_test_attribute(&get_node_text(child, source))
+    });
+    found
+}
+
 /// Whether a declaration sits at module/package level rather than inside a
 /// callable or type body.
 ///

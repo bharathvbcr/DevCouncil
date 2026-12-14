@@ -1,5 +1,61 @@
 use serde::{Deserialize, Serialize};
 
+/// Caller reachability scope of a dead-symbol report.
+///
+/// Distinguishes symbols with zero resolved callers anywhere (`None`) from
+/// production symbols reached exclusively by test-only code (`TestOnly`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadCallerScope {
+    /// No resolved callers in production or test code.
+    #[default]
+    None,
+    /// No production callers, but reached from test-only code (test files,
+    /// fixtures, inline test entry points, `#[cfg(test)]` scopes, or
+    /// transitive test-only helpers).
+    TestOnly,
+}
+
+impl DeadCallerScope {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn is_test_only(&self) -> bool {
+        matches!(self, Self::TestOnly)
+    }
+
+    /// Value stored in `generation_dead_symbols.caller_scope`.
+    /// `None` maps to SQL `NULL` so older generations and strictly uncalled
+    /// rows share one representation.
+    pub fn as_persisted(&self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::TestOnly => Some("test_only"),
+        }
+    }
+
+    pub fn from_persisted(value: Option<&str>) -> Self {
+        match value {
+            Some("test_only") => Self::TestOnly,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Scope filter for querying dead-symbol candidates and dead clusters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadCallerScopeFilter {
+    /// Default: only strictly uncalled dead symbols (`caller_scope` is `None`).
+    #[default]
+    Uncalled,
+    /// Only production symbols reached exclusively by test-only code.
+    TestOnly,
+    /// Both strictly uncalled and test-only dead symbols.
+    All,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeadSymbolReport {
     pub symbol_name: String,
@@ -15,6 +71,10 @@ pub struct DeadSymbolReport {
     /// name, which is the work the row was supposed to save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<DeadEvidence>,
+    /// Whether this dead symbol has zero callers (`None`) or is called
+    /// exclusively by test-only code (`TestOnly`).
+    #[serde(default, skip_serializing_if = "DeadCallerScope::is_none")]
+    pub caller_scope: DeadCallerScope,
 }
 
 impl DeadEvidence {
@@ -383,6 +443,7 @@ mod disclosure_tests {
                     is_exempt: false,
                     exemption_reason: None,
                     evidence: None,
+                    caller_scope: DeadCallerScope::None,
                 })
                 .collect(),
             communities: Vec::new(),

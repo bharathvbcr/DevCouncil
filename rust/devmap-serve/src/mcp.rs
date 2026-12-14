@@ -1738,10 +1738,20 @@ cannot see a subsystem whose functions only call each other; `dead_clusters` is 
 pass that can — groups of symbols reached by nothing outside the group. An empty \
 `dead_clusters` is a finding (the pass ran and found none); an absent one means it was not \
 measured, and `dead_clusters_incomplete` says why when the pass refused. \
-`dead_clusters_truncated` counts clusters the producer's cap left out. Always pass `repo_path`.",
+`dead_clusters_truncated` counts clusters the producer's cap left out. Use `caller_scope` \
+(`uncalled` default, `test_only`, or `all`) to inspect production symbols and cycles reached only \
+from test code. Always pass `repo_path`.",
             json!({
                 "type": "object",
-                "properties": {"budget": budget_prop(2000)},
+                "properties": {
+                    "budget": budget_prop(2000),
+                    "caller_scope": {
+                        "type": "string",
+                        "enum": ["uncalled", "test_only", "all"],
+                        "default": "uncalled",
+                        "description": "Filter by caller scope: `uncalled` (default, no callers at all), `test_only` (called only by test code), or `all` (both uncalled and test-only-called production symbols)."
+                    }
+                },
                 "additionalProperties": false
             }),
         ),
@@ -2275,9 +2285,9 @@ Candidate list to verify, not a delete list.",
                 properties.insert(
                     "dead_clusters".into(),
                     json!({"type": "array",
-                        "description": "Strongly connected groups nothing outside reaches: \
+                        "description": "Strongly connected groups nothing outside reaches (or reached only from test code when `caller_scope` includes `test_only`): \
         `cluster_id`, `members` (graph ids, sorted, capped), `size` (the real count, never the \
-        length of `members`), `confidence`, `reason`. Empty means the component pass ran and found \
+        length of `members`), `confidence`, `reason`, and optional `test_caller_count`. Empty means the component pass ran and found \
         none; absent means it was not measured for this generation."}),
                 );
                 properties.insert(

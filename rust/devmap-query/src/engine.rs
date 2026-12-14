@@ -2530,6 +2530,17 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         token_budget: u32,
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        self.dead_symbols_with_scope(
+            token_budget,
+            devmap_analyze::DeadCallerScopeFilter::Uncalled,
+        )
+    }
+
+    pub fn dead_symbols_with_scope(
+        &self,
+        token_budget: u32,
+        scope: devmap_analyze::DeadCallerScopeFilter,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
             // One snapshot. This resolved the generation three times — an existence
             // check, the analysis, then the rows — so the coverage disclosure could
@@ -2547,9 +2558,9 @@ impl<'a> StoreQueryEngine<'a> {
             let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
             self.cancel.check()?;
             let page = if let Some(stacked) = self.stacked {
-                stacked.dead_page(limit, &self.cancel)?
+                stacked.dead_page_with_scope(limit, scope, &self.cancel)?
             } else {
-                self.store.dead_page(limit)?
+                self.store.dead_page_with_scope(limit, scope)?
             };
             let Some(page) = page else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -2598,8 +2609,21 @@ impl<'a> StoreQueryEngine<'a> {
                         devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
                     ));
                 } else {
+                    let clusters: Vec<_> = scan
+                        .clusters
+                        .into_iter()
+                        .filter(|cluster| match scope {
+                            devmap_analyze::DeadCallerScopeFilter::Uncalled => {
+                                cluster.test_caller_count == 0
+                            }
+                            devmap_analyze::DeadCallerScopeFilter::TestOnly => {
+                                cluster.test_caller_count > 0
+                            }
+                            devmap_analyze::DeadCallerScopeFilter::All => true,
+                        })
+                        .collect();
                     response.dead_clusters_truncated = scan.truncated_clusters;
-                    response.dead_clusters = Some(scan.clusters);
+                    response.dead_clusters = Some(clusters);
                 }
             }
             Ok(response)

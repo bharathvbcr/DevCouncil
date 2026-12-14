@@ -165,6 +165,8 @@ mod reliability_source_reads;
 #[cfg(feature = "parse")]
 mod retry_phase_deadline_is_a_hard_bound;
 #[cfg(feature = "parse")]
+mod rust_cfg_test_scope;
+#[cfg(feature = "parse")]
 mod rust_method_impls;
 #[cfg(feature = "parse")]
 mod rust_prelude_facts;

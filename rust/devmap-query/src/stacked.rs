@@ -2959,11 +2959,24 @@ impl StackedStore {
         limit: usize,
         cancel: &crate::cancel::Cancel,
     ) -> Result<Option<DeadPage>> {
+        self.dead_page_with_scope(
+            limit,
+            devmap_analyze::DeadCallerScopeFilter::Uncalled,
+            cancel,
+        )
+    }
+
+    pub fn dead_page_with_scope(
+        &self,
+        limit: usize,
+        scope: devmap_analyze::DeadCallerScopeFilter,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<DeadPage>> {
         if !self.has_delta_changes() {
-            return Ok(self.base.dead_page(limit)?);
+            return Ok(self.base.dead_page_with_scope(limit, scope)?);
         }
         let fetch = limit.saturating_add(self.overlay.modified_files.len() * 8 + 64);
-        let Some(mut page) = self.base.dead_page(fetch)? else {
+        let Some(mut page) = self.base.dead_page_with_scope(fetch, scope)? else {
             return Ok(None);
         };
         let edges_opt = self.generation_edges_with_id(cancel)?.map(|(_, idx)| idx);
@@ -2978,18 +2991,20 @@ impl StackedStore {
             {
                 return false;
             }
-            if let Some(ref idx) = edges_opt {
-                let has_inbound_call = idx
-                    .into_target_symbol(&qn)
-                    .iter()
-                    .chain(idx.into_target_symbol(&row.symbol_name).iter())
-                    .any(|id| {
-                        idx.kind(*id) != devmap_extract::model::EdgeKind::Contains
-                            && idx.source_symbol(*id) != qn
-                            && idx.source_symbol(*id) != row.symbol_name
-                    });
-                if has_inbound_call {
-                    return false;
+            if row.caller_scope != devmap_analyze::DeadCallerScope::TestOnly {
+                if let Some(ref idx) = edges_opt {
+                    let has_inbound_call = idx
+                        .into_target_symbol(&qn)
+                        .iter()
+                        .chain(idx.into_target_symbol(&row.symbol_name).iter())
+                        .any(|id| {
+                            idx.kind(*id) != devmap_extract::model::EdgeKind::Contains
+                                && idx.source_symbol(*id) != qn
+                                && idx.source_symbol(*id) != row.symbol_name
+                        });
+                    if has_inbound_call {
+                        return false;
+                    }
                 }
             }
             true

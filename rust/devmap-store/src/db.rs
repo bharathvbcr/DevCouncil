@@ -2920,6 +2920,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "evidence_sites",
             "evidence_path",
             "evidence_byte",
+            "caller_scope",
         ],
     ),
     (
