@@ -30,14 +30,15 @@
 //! build that commits a new generation invalidates it by existing; there is no
 //! separate invalidation path for a long-lived `devmap mcp` to forget to call.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 use devmap_analyze::model::AnalysisDisclosure;
 use devmap_analyze::traversal::{EdgeView, GraphIndex};
 use devmap_extract::model::{confidence_millis, EdgeKind};
 
 use crate::db::StoredEdge;
+use crate::fuzzy_index::{top_ranked_pairs, SymbolFuzzyIndex};
 
 /// The stored spelling of an edge kind, as `EdgeKind`.
 ///
@@ -785,6 +786,7 @@ impl GenerationEdgesBuilder {
             analysis,
             generation: None,
             empty: Vec::new(),
+            fuzzy_index: OnceLock::new(),
         }
     }
 }
@@ -880,6 +882,11 @@ pub struct GenerationEdges {
     by_source_file: Adjacency,
     by_target_file: Adjacency,
     empty: Vec<u32>,
+    /// Lazily built trigram and identifier-token inverted index for sub-ms
+    /// symbol-miss recovery. Never initialized by indexed-hit queries, and
+    /// automatically dropped when this generation's `Arc<GenerationEdges>` is
+    /// replaced.
+    fuzzy_index: OnceLock<SymbolFuzzyIndex>,
 }
 
 impl std::fmt::Debug for GenerationEdges {
@@ -1113,6 +1120,123 @@ impl GenerationEdges {
     /// Look up the symbol name for a dense CSR node rank (`0..symbol_count`).
     pub fn symbol_at_rank(&self, rank: u32) -> Option<&str> {
         self.text.symbols.get(rank as usize).map(|s| &**s)
+    }
+
+    /// Look up the file path for a dense file rank (`0..files.len()`).
+    pub fn file_at_rank(&self, rank: u32) -> Option<&str> {
+        self.text.files.get(rank as usize).map(|s| &**s)
+    }
+
+    /// Look up the dense file rank for one endpoint of edge `id` (`reverse = false`
+    /// for source file, `reverse = true` for target file).
+    pub fn edge_file_rank(&self, id: u32, reverse: bool) -> u32 {
+        if reverse {
+            self.target_file[id as usize]
+        } else {
+            self.source_file[id as usize]
+        }
+    }
+
+    /// Look up the edge IDs incident to a dense symbol rank on one side
+    /// (`reverse = false` for source symbol, `reverse = true` for target symbol).
+    pub fn symbol_edge_ids(&self, rank: u32, reverse: bool) -> &[u32] {
+        let adjacency = if reverse {
+            &self.by_target_symbol
+        } else {
+            &self.by_source_symbol
+        };
+        adjacency.run(rank)
+    }
+
+    /// Whether the lazy [`SymbolFuzzyIndex`] has been initialized for this
+    /// generation.
+    pub fn has_fuzzy_index(&self) -> bool {
+        self.fuzzy_index.get().is_some()
+    }
+
+    /// Lazily build and cache [`SymbolFuzzyIndex`] for this generation.
+    ///
+    /// Invokes `check_cancel(step)` periodically during construction so
+    /// cancelled requests abort promptly without initializing or poisoning the
+    /// `OnceLock`.
+    pub fn fuzzy_index_or_try_init<E>(
+        &self,
+        mut check_cancel: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<&SymbolFuzzyIndex, E> {
+        if let Some(index) = self.fuzzy_index.get() {
+            return Ok(index);
+        }
+        let built =
+            SymbolFuzzyIndex::build(&self.text.symbols, &self.text.files, &mut check_cancel)?;
+        Ok(self.fuzzy_index.get_or_init(|| built))
+    }
+
+    /// Return up to `limit` dense symbol ranks (`0..self.symbol_count()`)
+    /// ranked by trigram and identifier-token overlap with `query`.
+    ///
+    /// When `query` carries a path or module qualifier (`::`, `/`, or `.`),
+    /// file posting lists are also intersected and symbol ranks incident to the
+    /// top matching files are included/boosted so qualified misses retrieve
+    /// exact matches without scanning the full edge table.
+    pub fn fuzzy_symbol_candidates<E>(
+        &self,
+        query: &str,
+        limit: usize,
+        mut check_cancel: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Vec<u32>, E> {
+        const MAX_FILE_MATCHES_FOR_EXPANSION: usize = 16;
+        const MAX_SYMBOLS_PER_EXPANDED_FILE: usize = 64;
+
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 || self.text.symbols.is_empty() {
+            check_cancel(0)?;
+            return Ok(Vec::new());
+        }
+
+        let fuzzy = self.fuzzy_index_or_try_init(&mut check_cancel)?;
+        let mut scores: HashMap<u32, u32> = HashMap::new();
+        fuzzy.accumulate_symbol_overlaps(trimmed, &mut scores);
+
+        let has_qualifier =
+            trimmed.contains("::") || trimmed.contains('/') || trimmed.contains('.');
+        if has_qualifier {
+            let file_query = trimmed
+                .rsplit_once("::")
+                .map(|(prefix, _)| prefix.trim())
+                .filter(|prefix| !prefix.is_empty())
+                .unwrap_or(trimmed);
+            let file_matches =
+                fuzzy.candidate_file_ranks(file_query, MAX_FILE_MATCHES_FOR_EXPANSION);
+            let mut seen_in_file: HashSet<u32> = HashSet::new();
+            for (file_rank, file_score) in file_matches {
+                seen_in_file.clear();
+                for &edge_id in self.by_source_file.run(file_rank) {
+                    let sym_rank = self.source_symbol[edge_id as usize];
+                    if seen_in_file.insert(sym_rank) {
+                        *scores.entry(sym_rank).or_insert(0) += file_score;
+                        if seen_in_file.len() >= MAX_SYMBOLS_PER_EXPANDED_FILE {
+                            break;
+                        }
+                    }
+                }
+                if seen_in_file.len() < MAX_SYMBOLS_PER_EXPANDED_FILE {
+                    for &edge_id in self.by_target_file.run(file_rank) {
+                        let sym_rank = self.target_symbol[edge_id as usize];
+                        if seen_in_file.insert(sym_rank) {
+                            *scores.entry(sym_rank).or_insert(0) += file_score;
+                            if seen_in_file.len() >= MAX_SYMBOLS_PER_EXPANDED_FILE {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(top_ranked_pairs(scores, limit)
+            .into_iter()
+            .map(|(rank, _)| rank)
+            .collect())
     }
 
     /// Materialize this generation's symbol adjacency into a flat zero-copy
@@ -1472,6 +1596,7 @@ impl GenerationEdges {
             by_source_file,
             by_target_file,
             empty: Vec::new(),
+            fuzzy_index: OnceLock::new(),
         })
     }
 }
@@ -1872,5 +1997,273 @@ mod tests {
 
         // Truncated inner payload
         assert!(GenerationEdges::decode_snapshot(&recompress(&raw[..16]), 9, None).is_err());
+    }
+
+    #[test]
+    fn lazy_fuzzy_index_stays_uninitialized_on_build_decode_and_hits() {
+        let rows = vec![
+            StoredEdge {
+                source_file: "src/auth/handler.rs".to_string(),
+                target_file: "src/auth/token.rs".to_string(),
+                source_symbol: "handle_login".to_string(),
+                target_symbol: "validate_token".to_string(),
+                edge_kind: "Calls".to_string(),
+                confidence: 0.9,
+                resolution: None,
+            },
+            StoredEdge {
+                source_file: "src/billing/charge.rs".to_string(),
+                target_file: "external/stripe.rs".to_string(),
+                source_symbol: "charge_card".to_string(),
+                target_symbol: "stripe_create_intent".to_string(),
+                edge_kind: "Calls".to_string(),
+                confidence: 0.85,
+                resolution: None,
+            },
+        ];
+        let index = GenerationEdges::build(Arc::new(rows), None)
+            .expect("index")
+            .with_generation(42);
+        assert!(!index.has_fuzzy_index(), "build must not init fuzzy index");
+
+        // Indexed-hit lookups must not initialize the fuzzy index.
+        assert_eq!(index.from_source_symbol("handle_login").len(), 1);
+        assert_eq!(index.into_target_symbol("validate_token").len(), 1);
+        assert!(
+            !index.has_fuzzy_index(),
+            "indexed hits must not init fuzzy index"
+        );
+
+        // Snapshot decode must also leave the fuzzy index uninitialized.
+        let blob = index.encode_snapshot(42).expect("encode");
+        let decoded = GenerationEdges::decode_snapshot(&blob, 42, None).expect("decode");
+        assert!(
+            !decoded.has_fuzzy_index(),
+            "decode_snapshot must not init fuzzy index"
+        );
+
+        // First fuzzy lookup initializes it lazily.
+        let ranks = decoded
+            .fuzzy_symbol_candidates("validate_tokn", crate::FUZZY_CANDIDATE_LIMIT, |_| {
+                Ok::<(), ()>(())
+            })
+            .expect("fuzzy lookup");
+        assert!(decoded.has_fuzzy_index());
+        assert!(!ranks.is_empty());
+        assert_eq!(decoded.symbol_at_rank(ranks[0]), Some("validate_token"));
+    }
+
+    #[test]
+    fn fuzzy_symbol_candidates_recalls_typos_external_targets_and_qualified_paths() {
+        let rows = vec![
+            StoredEdge {
+                source_file: "src/auth/handler.rs".to_string(),
+                target_file: "external/oauth_client.rs".to_string(),
+                source_symbol: "handle_login".to_string(),
+                target_symbol: "oauth_exchange_code".to_string(),
+                edge_kind: "Calls".to_string(),
+                confidence: 0.9,
+                resolution: None,
+            },
+            StoredEdge {
+                source_file: "src/billing/checkout.rs".to_string(),
+                target_file: "src/billing/ledger.rs".to_string(),
+                source_symbol: "process_payment".to_string(),
+                target_symbol: "record_transaction".to_string(),
+                edge_kind: "Calls".to_string(),
+                confidence: 0.9,
+                resolution: None,
+            },
+        ];
+        let index = GenerationEdges::build(Arc::new(rows), None).expect("index");
+
+        // Target-only external symbol typo recall.
+        let ext_ranks = index
+            .fuzzy_symbol_candidates("oauth_exchnge_code", crate::FUZZY_CANDIDATE_LIMIT, |_| {
+                Ok::<(), ()>(())
+            })
+            .expect("external lookup");
+        let ext_syms: Vec<&str> = ext_ranks
+            .iter()
+            .filter_map(|&r| index.symbol_at_rank(r))
+            .collect();
+        assert_eq!(ext_syms.first().copied(), Some("oauth_exchange_code"));
+
+        // Qualified path query with file hint + missing symbol still surfaces symbols from that file.
+        let qual_ranks = index
+            .fuzzy_symbol_candidates(
+                "src/billing/checkout.rs::nonexistent_zzz",
+                crate::FUZZY_CANDIDATE_LIMIT,
+                |_| Ok::<(), ()>(()),
+            )
+            .expect("qualified lookup");
+        let qual_syms: Vec<&str> = qual_ranks
+            .iter()
+            .filter_map(|&r| index.symbol_at_rank(r))
+            .collect();
+        assert!(
+            qual_syms.contains(&"process_payment"),
+            "expected symbol from matched file src/billing/checkout.rs: {qual_syms:?}"
+        );
+    }
+
+    #[test]
+    fn fuzzy_symbol_candidates_respects_cancellation_without_poisoning_oncelock() {
+        let rows: Vec<StoredEdge> = (0..200)
+            .map(|i| {
+                edge(
+                    &format!("caller_fn_{i}"),
+                    &format!("callee_fn_{i}"),
+                    "Calls",
+                    0.9,
+                )
+            })
+            .collect();
+        let index = GenerationEdges::build(Arc::new(rows), None).expect("index");
+
+        let cancelled =
+            index.fuzzy_symbol_candidates("caller_fn_42", crate::FUZZY_CANDIDATE_LIMIT, |step| {
+                if step >= 5 {
+                    Err("cancelled")
+                } else {
+                    Ok(())
+                }
+            });
+        assert_eq!(cancelled, Err("cancelled"));
+        assert!(
+            !index.has_fuzzy_index(),
+            "cancelled build must not initialize or poison OnceLock"
+        );
+
+        // Subsequent non-cancelled lookup succeeds and initializes the index.
+        let ranks = index
+            .fuzzy_symbol_candidates("caller_fn_42", crate::FUZZY_CANDIDATE_LIMIT, |_| {
+                Ok::<(), ()>(())
+            })
+            .expect("subsequent lookup");
+        assert!(index.has_fuzzy_index());
+        assert!(ranks
+            .iter()
+            .any(|&r| index.symbol_at_rank(r) == Some("caller_fn_42")));
+    }
+
+    #[test]
+    fn fuzzy_symbol_candidates_concurrent_oncelock_init_and_reads() {
+        let rows: Vec<StoredEdge> = (0..500)
+            .map(|i| {
+                edge(
+                    &format!("service_handler_{i}"),
+                    &format!("repo_store_{i}"),
+                    "Calls",
+                    0.9,
+                )
+            })
+            .collect();
+        let index = Arc::new(GenerationEdges::build(Arc::new(rows), None).expect("index"));
+
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let idx = Arc::clone(&index);
+                std::thread::spawn(move || {
+                    for q in 0..20 {
+                        let target = format!("service_handlr_{}", (t * 20 + q) % 500);
+                        let ranks = idx
+                            .fuzzy_symbol_candidates(&target, crate::FUZZY_CANDIDATE_LIMIT, |_| {
+                                Ok::<(), ()>(())
+                            })
+                            .expect("concurrent lookup");
+                        assert!(!ranks.is_empty());
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("thread finished cleanly");
+        }
+        assert!(index.has_fuzzy_index());
+    }
+
+    #[test]
+    #[ignore = "GitPulse-scale performance verification; run with --release -- --ignored --nocapture"]
+    fn fuzzy_index_large_scale_cold_and_warm_latency() {
+        // Synthesize a GitPulse-scale graph: ~144,716 distinct symbols and ~357,296 edges.
+        let num_files = 3_000usize;
+        let num_symbols = 144_716usize;
+        let num_edges = 357_296usize;
+        let mut builder = GenerationEdgesBuilder::with_capacity(num_edges);
+        let file_ranks: Vec<u32> = (0..num_files)
+            .map(|f| builder.intern_file(&format!("src/module_{}/component_{f}.rs", f % 64)))
+            .collect();
+        let symbols: Vec<String> = (0..num_symbols)
+            .map(|s| format!("Service{}::handle_operation_{s}", s % 512))
+            .collect();
+        for e in 0..num_edges {
+            let src = e % num_symbols;
+            let dst = (e * 7 + 13) % num_symbols;
+            let sf = file_ranks[src % num_files];
+            let tf = file_ranks[dst % num_files];
+            builder
+                .push_ranked(sf, tf, &symbols[src], &symbols[dst], "Calls", 0.9, None)
+                .expect("push edge");
+        }
+        let index = builder.finish(None, EdgeOrder::AsPushed);
+        assert!(!index.has_fuzzy_index());
+
+        let cold_start = std::time::Instant::now();
+        let cold_ranks = index
+            .fuzzy_symbol_candidates(
+                "handle_operaton_12345",
+                crate::FUZZY_CANDIDATE_LIMIT,
+                |_| Ok::<(), ()>(()),
+            )
+            .expect("cold lookup");
+        let cold_elapsed = cold_start.elapsed();
+        assert!(index.has_fuzzy_index());
+        assert!(cold_ranks
+            .iter()
+            .any(|&r| index.symbol_at_rank(r) == Some("Service57::handle_operation_12345")));
+
+        let warm_bare_start = std::time::Instant::now();
+        let warm_bare = index
+            .fuzzy_symbol_candidates(
+                "handle_operaton_98765",
+                crate::FUZZY_CANDIDATE_LIMIT,
+                |_| Ok::<(), ()>(()),
+            )
+            .expect("warm bare lookup");
+        let warm_bare_elapsed = warm_bare_start.elapsed();
+        assert!(!warm_bare.is_empty());
+
+        let warm_qual_start = std::time::Instant::now();
+        let warm_qual = index
+            .fuzzy_symbol_candidates(
+                "src/module_1/component_1.rs::handle_operaton_1",
+                crate::FUZZY_CANDIDATE_LIMIT,
+                |_| Ok::<(), ()>(()),
+            )
+            .expect("warm qualified lookup");
+        let warm_qual_elapsed = warm_qual_start.elapsed();
+        assert!(!warm_qual.is_empty());
+
+        eprintln!(
+            "GitPulse-scale (symbols={}, edges={}): cold={:?}, warm_bare={:?}, warm_qual={:?}",
+            index.symbol_count(),
+            index.len(),
+            cold_elapsed,
+            warm_bare_elapsed,
+            warm_qual_elapsed
+        );
+        assert!(
+            cold_elapsed < std::time::Duration::from_secs(1),
+            "cold miss exceeded 1s: {cold_elapsed:?}"
+        );
+        assert!(
+            warm_bare_elapsed < std::time::Duration::from_millis(20),
+            "warm bare miss exceeded 20ms: {warm_bare_elapsed:?}"
+        );
+        assert!(
+            warm_qual_elapsed < std::time::Duration::from_millis(20),
+            "warm qualified miss exceeded 20ms: {warm_qual_elapsed:?}"
+        );
     }
 }

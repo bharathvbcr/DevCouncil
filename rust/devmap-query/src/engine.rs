@@ -56,7 +56,7 @@ pub(crate) use self::trace::PathSearch;
 pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
-    indexed_traversal_starts, indexed_traversed_edges, near_indexed_symbol_candidates, node_id_of,
+    indexed_traversal_starts, indexed_traversed_edges, inline_near_match_candidates, node_id_of,
     reached_by, symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead,
     AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
     NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
@@ -737,7 +737,6 @@ impl<'a> StoreQueryEngine<'a> {
             traversal::refuse_ambiguous(target, &named.iter().cloned().collect::<Vec<_>>())?;
         }
         if named.is_empty() {
-            let candidates = near_indexed_symbol_candidates(&index, target, &self.cancel)?;
             let label = if target.is_empty() {
                 req.query.as_str()
             } else {
@@ -745,10 +744,10 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let suggestions =
                 crate::recovery::suggest_symbols_from_edges(&index, target, &self.cancel)?;
+            let reason =
+                symbol_not_indexed_reason(label, inline_near_match_candidates(&suggestions));
             let (_, hint) = crate::recovery::symbol_miss_hint(label, suggestions, None);
-            let mut response = unavailable_response(ResolutionAvailability::Unavailable {
-                reason: symbol_not_indexed_reason(label, &candidates),
-            });
+            let mut response = unavailable_response(ResolutionAvailability::Unavailable { reason });
             response.recovery = Some(hint);
             return Ok(response);
         }
@@ -1248,6 +1247,10 @@ impl<'a> StoreQueryEngine<'a> {
                 },
                 min_rung,
             )?;
+            let cached_suggestions = callers
+                .recovery
+                .as_ref()
+                .map(|hint| hint.suggestions.as_slice());
             // Outbound edges come from whichever query can actually answer
             // for this target's shape.
             //
@@ -1296,7 +1299,7 @@ impl<'a> StoreQueryEngine<'a> {
             // every field of both halves against the calls they replace and
             // could not see it, because it makes every comparison at depth 1 —
             // the one depth where the pinned value and the requested one agree.
-            let callees = self.traverse_over(
+            let callees = self.traverse_over_with_suggestions(
                 &index,
                 &outbound,
                 Request {
@@ -1306,6 +1309,7 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth,
                 },
                 min_rung,
+                cached_suggestions,
             )?;
             answers.push(Neighbors {
                 target: target.clone(),
@@ -1453,40 +1457,52 @@ impl<'a> StoreQueryEngine<'a> {
                             .is_empty()
                             || !indexed_traversal_starts(&index, to, true, 0.0, &self.cancel)?
                                 .is_empty();
+                    if from_indexed && to_indexed {
+                        return Ok(unavailable_with_recovery(
+                            format!("no indexed path from {from:?} to {to:?}"),
+                            None,
+                        ));
+                    }
+                    let from_suggestions = if from_indexed {
+                        Vec::new()
+                    } else {
+                        crate::recovery::suggest_symbols_from_edges(&index, from, &self.cancel)?
+                    };
+                    let to_suggestions = if to_indexed {
+                        Vec::new()
+                    } else {
+                        crate::recovery::suggest_symbols_from_edges(&index, to, &self.cancel)?
+                    };
                     let reason = match (from_indexed, to_indexed) {
-                        (true, true) => format!("no indexed path from {from:?} to {to:?}"),
-                        (false, true) => {
-                            let candidates =
-                                near_indexed_symbol_candidates(&index, from, &self.cancel)?;
-                            format!(
-                                "source endpoint {}",
-                                symbol_not_indexed_reason(from, &candidates)
+                        (true, true) => unreachable!(),
+                        (false, true) => format!(
+                            "source endpoint {}",
+                            symbol_not_indexed_reason(
+                                from,
+                                inline_near_match_candidates(&from_suggestions)
                             )
-                        }
-                        (true, false) => {
-                            let candidates =
-                                near_indexed_symbol_candidates(&index, to, &self.cancel)?;
-                            format!(
-                                "target endpoint {}",
-                                symbol_not_indexed_reason(to, &candidates)
+                        ),
+                        (true, false) => format!(
+                            "target endpoint {}",
+                            symbol_not_indexed_reason(
+                                to,
+                                inline_near_match_candidates(&to_suggestions)
                             )
-                        }
+                        ),
                         (false, false) => {
-                            let from_candidates =
-                                near_indexed_symbol_candidates(&index, from, &self.cancel)?;
-                            let to_candidates =
-                                near_indexed_symbol_candidates(&index, to, &self.cancel)?;
+                            let from_inline = inline_near_match_candidates(&from_suggestions);
+                            let to_inline = inline_near_match_candidates(&to_suggestions);
                             let mut parts = Vec::new();
-                            if !from_candidates.is_empty() {
+                            if !from_inline.is_empty() {
                                 parts.push(format!(
                                     "Close matches for {from:?}: {}.",
-                                    from_candidates.join(", ")
+                                    from_inline.join(", ")
                                 ));
                             }
-                            if !to_candidates.is_empty() {
+                            if !to_inline.is_empty() {
                                 parts.push(format!(
                                     "Close matches for {to:?}: {}.",
-                                    to_candidates.join(", ")
+                                    to_inline.join(", ")
                                 ));
                             }
                             if parts.is_empty() {
@@ -1501,25 +1517,12 @@ impl<'a> StoreQueryEngine<'a> {
                             }
                         }
                     };
-                    if from_indexed && to_indexed {
-                        return Ok(unavailable_with_recovery(reason, None));
-                    }
-                    let from_candidates = if from_indexed {
-                        Vec::new()
-                    } else {
-                        crate::recovery::suggest_symbols_from_edges(&index, from, &self.cancel)?
-                    };
-                    let to_candidates = if to_indexed {
-                        Vec::new()
-                    } else {
-                        crate::recovery::suggest_symbols_from_edges(&index, to, &self.cancel)?
-                    };
                     // Interleave candidates when both endpoints are missing so
                     // neither endpoint's suggestions are starved by the 5-item cap.
                     let mut suggestions = Vec::new();
-                    let max_len = from_candidates.len().max(to_candidates.len());
+                    let max_len = from_suggestions.len().max(to_suggestions.len());
                     for i in 0..max_len {
-                        for candidate in [from_candidates.get(i), to_candidates.get(i)]
+                        for candidate in [from_suggestions.get(i), to_suggestions.get(i)]
                             .into_iter()
                             .flatten()
                         {
@@ -1937,8 +1940,27 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
+        self.traverse_over_with_suggestions(index, direction, req, min_rung, None)
+    }
+
+    fn traverse_over_with_suggestions(
+        &self,
+        index: &GenerationEdges,
+        direction: &devmap_store::DirectedEdges<'_>,
+        req: Request<String>,
+        min_rung: Option<crate::rung::Rung>,
+        cached_suggestions: Option<&[String]>,
+    ) -> anyhow::Result<Response<ResolvedEdge>> {
         Ok(self
-            .traverse_walked(index, direction, req, min_rung, None)?
+            .traverse_walked_inner(
+                index,
+                direction,
+                req,
+                min_rung,
+                None,
+                false,
+                cached_suggestions,
+            )?
             .0)
     }
 
@@ -1948,9 +1970,17 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        cached_suggestions: Option<&[String]>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<DeferredAttributionGap>)> {
-        let (response, _, deferred) =
-            self.traverse_walked_inner(index, direction, req, min_rung, None, true)?;
+        let (response, _, deferred) = self.traverse_walked_inner(
+            index,
+            direction,
+            req,
+            min_rung,
+            None,
+            true,
+            cached_suggestions,
+        )?;
         Ok((response, deferred))
     }
 
@@ -1979,10 +2009,11 @@ impl<'a> StoreQueryEngine<'a> {
         band_budget: Option<u32>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<BlastRadius>)> {
         let (response, bands, _) =
-            self.traverse_walked_inner(index, direction, req, min_rung, band_budget, false)?;
+            self.traverse_walked_inner(index, direction, req, min_rung, band_budget, false, None)?;
         Ok((response, bands))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn traverse_walked_inner(
         &self,
         index: &GenerationEdges,
@@ -1991,6 +2022,7 @@ impl<'a> StoreQueryEngine<'a> {
         min_rung: Option<crate::rung::Rung>,
         band_budget: Option<u32>,
         defer_attribution: bool,
+        cached_suggestions: Option<&[String]>,
     ) -> anyhow::Result<(
         Response<ResolvedEdge>,
         Option<BlastRadius>,
@@ -2144,15 +2176,16 @@ impl<'a> StoreQueryEngine<'a> {
                 });
                 return Ok((response, bands, deferred_start));
             }
+            let suggestions = match cached_suggestions {
+                Some(cached) => cached.to_vec(),
+                None => crate::recovery::suggest_symbols_from_edges(index, target, &self.cancel)?,
+            };
             let reason = match call_blind.reason() {
                 Some(blind) => format!("{target} has no indexed call edges: {blind}"),
                 None => {
-                    let candidates = near_indexed_symbol_candidates(index, target, &self.cancel)?;
-                    symbol_not_indexed_reason(target, &candidates)
+                    symbol_not_indexed_reason(target, inline_near_match_candidates(&suggestions))
                 }
             };
-            let suggestions =
-                crate::recovery::suggest_symbols_from_edges(index, target, &self.cancel)?;
             let (_, hint) = crate::recovery::symbol_miss_hint(
                 target,
                 suggestions,
@@ -2580,11 +2613,12 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth: 1,
                 },
                 None,
+                None,
             )?;
-            definition.callers = callers;
-            if let Some(gap) = callers_deferred {
-                deferred_slots.push((idx, true, gap));
-            }
+            let cached_suggestions = callers
+                .recovery
+                .as_ref()
+                .map(|hint| hint.suggestions.as_slice());
             let (callees, callees_deferred) = self.traverse_over_deferred(
                 &index,
                 &outbound,
@@ -2595,7 +2629,12 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth: 1,
                 },
                 None,
+                cached_suggestions,
             )?;
+            definition.callers = callers;
+            if let Some(gap) = callers_deferred {
+                deferred_slots.push((idx, true, gap));
+            }
             definition.callees = callees;
             if let Some(gap) = callees_deferred {
                 deferred_slots.push((idx, false, gap));

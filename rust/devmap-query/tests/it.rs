@@ -105,6 +105,8 @@ mod incomplete_answers_say_so;
 #[cfg(feature = "parse")]
 mod index_state_envelope;
 #[cfg(feature = "parse")]
+mod lazy_fuzzy_recovery;
+#[cfg(feature = "parse")]
 mod literal_sites;
 #[cfg(feature = "parse")]
 mod manifest_truncation_counts;

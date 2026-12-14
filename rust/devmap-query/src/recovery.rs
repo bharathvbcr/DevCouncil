@@ -5,9 +5,9 @@
 //! [`MAX_RECOVERY_SUGGESTIONS`] items, respects [`Cancel`], and emits metadata
 //! names/paths/routes only (never file body text).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
-use devmap_store::GenerationEdges;
+use devmap_store::{GenerationEdges, FUZZY_CANDIDATE_LIMIT};
 use serde_json::Value;
 
 use crate::cancel::{Cancel, QueryCancelled};
@@ -159,6 +159,10 @@ fn similarity_score(query_lower: &str, query_tokens: &[String], candidate: &str)
 
 /// Rank up to [`MAX_RECOVERY_SUGGESTIONS`] close `file::symbol` candidates
 /// from an already-loaded [`GenerationEdges`] index.
+///
+/// Queries the generation's lazy [`devmap_store::SymbolFuzzyIndex`] to obtain
+/// a compact shortlist of up to [`FUZZY_CANDIDATE_LIMIT`] candidate symbol
+/// ranks and runs exact [`similarity_score`] ranking only on that shortlist.
 pub fn suggest_symbols_from_edges(
     index: &GenerationEdges,
     query: &str,
@@ -168,45 +172,60 @@ pub fn suggest_symbols_from_edges(
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
+
+    let candidate_ranks =
+        index.fuzzy_symbol_candidates(trimmed, FUZZY_CANDIDATE_LIMIT, |step| {
+            cancel.check_every(step)
+        })?;
+    if candidate_ranks.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let query_lower = trimmed.to_ascii_lowercase();
     let bare_query_lower = bare_symbol(trimmed).to_ascii_lowercase();
     let query_tokens = tokenize(trimmed);
     let bare_tokens = tokenize(&bare_query_lower);
+    let has_qualifier = trimmed.contains("::") || trimmed.contains('/') || trimmed.contains('.');
 
-    // Collect distinct candidate node_ids with their best score.
+    // Collect distinct candidate node_ids with their best score across only
+    // the shortlisted symbol ranks.
     let mut scored: BTreeMap<String, u32> = BTreeMap::new();
-    let mut step = 0usize;
+    let mut seen_file_ranks: HashSet<u32> = HashSet::new();
 
-    for reverse in [false, true] {
-        for (symbol, ids) in index.symbols(reverse) {
-            step += 1;
-            cancel.check_every(step)?;
+    for (step, rank) in candidate_ranks.into_iter().enumerate() {
+        cancel.check_every(step)?;
+        let Some(symbol) = index.symbol_at_rank(rank) else {
+            continue;
+        };
 
-            let sym_bare = bare_symbol(symbol);
-            // Quick check against the symbol name first before expanding per-file ids.
-            let base_sym_score = similarity_score(&bare_query_lower, &bare_tokens, sym_bare)
-                .max(similarity_score(&query_lower, &query_tokens, symbol));
+        let sym_bare = bare_symbol(symbol);
+        let base_sym_score = similarity_score(&bare_query_lower, &bare_tokens, sym_bare)
+            .max(similarity_score(&query_lower, &query_tokens, symbol));
 
-            // If query has a path/qualifier, also score full `file::symbol`.
-            let has_qualifier =
-                trimmed.contains("::") || trimmed.contains('/') || trimmed.contains('.');
-            if base_sym_score == 0 && !has_qualifier {
-                continue;
-            }
+        if base_sym_score == 0 && !has_qualifier {
+            continue;
+        }
 
-            let mut seen_files: BTreeSet<&str> = BTreeSet::new();
-            for &id in ids {
-                let file = if reverse {
-                    index.target_file(id)
-                } else {
-                    index.source_file(id)
-                };
-                if !seen_files.insert(file) {
+        seen_file_ranks.clear();
+        for reverse in [false, true] {
+            for &id in index.symbol_edge_ids(rank, reverse) {
+                let file_rank = index.edge_file_rank(id, reverse);
+                if !seen_file_ranks.insert(file_rank) {
                     continue;
                 }
+                let Some(file) = index.file_at_rank(file_rank) else {
+                    continue;
+                };
                 let node_id = format_node_id(file, symbol);
                 let full_score = if has_qualifier {
-                    base_sym_score.max(similarity_score(&query_lower, &query_tokens, &node_id))
+                    let node_score = similarity_score(&query_lower, &query_tokens, &node_id);
+                    if base_sym_score > 0 && node_score > 0 {
+                        base_sym_score
+                            .max(node_score)
+                            .saturating_add(node_score / 4)
+                    } else {
+                        base_sym_score.max(node_score)
+                    }
                 } else {
                     base_sym_score
                 };
