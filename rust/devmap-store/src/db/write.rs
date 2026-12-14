@@ -3126,12 +3126,30 @@ impl Store {
             .build_started
             .map(|started| i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
 
+        let boundary_cfg = opts
+            .repo_root
+            .as_deref()
+            .map(|root| std::path::Path::new(root).join(".devcouncil/boundaries.toml"))
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| devmap_analyze::BoundaryConfig::from_toml(&text).ok());
+        let arch_min_conf = boundary_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.defaults.min_confidence)
+            .unwrap_or(devmap_analyze::DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
+        let arch_summary = devmap_analyze::analyze_architecture(
+            &resolution.edges,
+            boundary_cfg.as_ref(),
+            arch_min_conf,
+            usize::MAX,
+        );
+
         tx.execute(
             "INSERT OR REPLACE INTO build_history
              (generation_id, built_at, head_sha, files, symbols, edges,
               dead_confident, dead_ambiguous, parse_failed, languages_covered,
-              build_ms, db_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+              build_ms, db_bytes,
+              subsystem_cycles, boundary_violations, cross_subsystem_edges)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 gen_id,
                 now,
@@ -3145,6 +3163,9 @@ impl Store {
                 languages_covered,
                 build_ms,
                 page_count.saturating_mul(page_size),
+                arch_summary.subsystem_cycles_total as i64,
+                arch_summary.boundary_violations_total as i64,
+                arch_summary.cross_subsystem_edges_total as i64,
             ],
         )?;
         // Retention is by row count, not by surviving generation: history must
@@ -3220,6 +3241,47 @@ impl Store {
                     i64::from(unconverted_payloads == 0),
                 ],
             )?;
+        }
+
+        if let Some(manifests) = opts.package_manifests.as_ref() {
+            let mut insert_pkg = tx.prepare(
+                "INSERT INTO generation_packages
+                 (generation_id, package_id, name, ecosystem, root_dir, manifest_path, is_root)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut insert_member = tx.prepare(
+                "INSERT INTO generation_package_members
+                 (generation_id, package_id, member_prefix)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            let mut insert_dep = tx.prepare(
+                "INSERT INTO generation_package_deps
+                 (generation_id, package_id, target_name, target_package_id, dep_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for pkg in &manifests.packages {
+                insert_pkg.execute(params![
+                    gen_id,
+                    pkg.package_id,
+                    pkg.name,
+                    pkg.ecosystem,
+                    pkg.root_dir,
+                    pkg.manifest_path,
+                    i32::from(pkg.is_root),
+                ])?;
+                for prefix in &pkg.member_prefixes {
+                    insert_member.execute(params![gen_id, pkg.package_id, prefix])?;
+                }
+                for dep in &pkg.dependencies {
+                    insert_dep.execute(params![
+                        gen_id,
+                        pkg.package_id,
+                        dep.target_name,
+                        dep.target_package_id,
+                        dep.kind,
+                    ])?;
+                }
+            }
         }
 
         {

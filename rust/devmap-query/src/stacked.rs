@@ -2867,10 +2867,33 @@ impl StackedStore {
         if self.overlay.is_file_tombstoned(p) {
             return Ok(None);
         }
+        if self.overlay.modified_files.contains_key(p) {
+            return Ok(self.overlay.added_extractions.get(&normalized).cloned());
+        }
         if let Some(ext) = self.overlay.added_extractions.get(&normalized) {
             return Ok(Some(ext.clone()));
         }
         Ok(self.base.latest_extraction_for_path(&normalized)?)
+    }
+
+    /// `References` edges persisted in `delta.sqlite`'s `delta_edges` table,
+    /// filtered to live (non-tombstoned) files and symbols.
+    pub(crate) fn delta_reference_edges(&self) -> Result<Vec<DeltaEdgeRecord>> {
+        let Some(delta) = self.delta.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for edge in delta.reference_edges()? {
+            let p = Path::new(&edge.path);
+            if self.overlay.is_file_tombstoned(p)
+                || self.overlay.is_symbol_tombstoned(&edge.source_symbol)
+                || self.overlay.is_symbol_tombstoned(&edge.target_symbol)
+            {
+                continue;
+            }
+            out.push(edge);
+        }
+        Ok(out)
     }
 
     /// A unified `GenerationEdges` adjacency: the base's edges that the delta did
@@ -13522,6 +13545,7 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
+    #[cfg(feature = "parse")]
     #[test]
     fn stacked_architecture_merges_live_worktree_edits_and_deletions() {
         let root = std::env::temp_dir().join(format!(
