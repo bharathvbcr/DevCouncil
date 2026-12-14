@@ -487,7 +487,7 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
     server.shutdown();
 }
 
-/// Power users and hosts that want all 24 standalone tools opt in via
+/// Power users and hosts that want every standalone tool opt in via
 /// `DEVMAP_MCP_TOOLS=all` or `--tools all`, receiving the full tool list and
 /// expanded routing instructions.
 #[test]
