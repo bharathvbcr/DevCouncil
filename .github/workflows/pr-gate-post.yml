@@ -69,121 +69,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+    outputs:
+      devcouncil_sha256: ${{ steps.build_devcouncil.outputs.devcouncil_sha256 }}
     steps:
-      - name: Resolve and verify pull request metadata from GitHub API
-        id: pr
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_REPO_ID: ${{ github.repository_id }}
-          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          WR_HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
-          WR_PULL_REQUESTS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
-        run: |
-          set -euo pipefail
-
-          if ! [[ "$WR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::DevCouncil PR Gate: invalid workflow_run.head_sha"
-            exit 2
-          fi
-          if ! [[ "$WR_HEAD_REPO_ID" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::DevCouncil PR Gate: invalid workflow_run.head_repository.id"
-            exit 2
-          fi
-
-          # 1. Try workflow_run.pull_requests (populated for same-repo PRs).
-          PR_MATCHES="$(
-            printf '%s' "$WR_PULL_REQUESTS_JSON" | jq -c \
-              --arg sha "$WR_HEAD_SHA" \
-              --argjson repo_id "$WR_HEAD_REPO_ID" \
-              --argjson base_repo_id "$GITHUB_REPO_ID" \
-              '(. // []) | map(select(.head.sha == $sha and (.head.repo.id // 0) == $repo_id and (.base.repo.id // 0) == $base_repo_id))'
-          )"
-          MATCH_COUNT="$(printf '%s' "$PR_MATCHES" | jq 'length')"
-
-          # 2. Fast fallback for fork PRs (where workflow_run.pull_requests is empty):
-          #    try GET /repos/{r}/commits/{sha}/pulls first before paginating all open PRs.
-          if [ "$MATCH_COUNT" -eq 0 ]; then
-            COMMIT_PULLS="$(
-              gh api \
-                -H "Accept: application/vnd.github+json" \
-                "/repos/${GITHUB_REPOSITORY}/commits/${WR_HEAD_SHA}/pulls?per_page=100" 2>/dev/null || echo "[]"
-            )"
-            PR_MATCHES="$(
-              printf '%s' "$COMMIT_PULLS" | jq -c \
-                --arg sha "$WR_HEAD_SHA" \
-                --argjson repo_id "$WR_HEAD_REPO_ID" \
-                --argjson base_repo_id "$GITHUB_REPO_ID" \
-                '(. // []) | map(select(.state == "open" and .head.sha == $sha and (.head.repo.id // 0) == $repo_id and (.base.repo.id // 0) == $base_repo_id))'
-            )"
-            MATCH_COUNT="$(printf '%s' "$PR_MATCHES" | jq 'length')"
-          fi
-
-          # 3. Full fallback: paginate open PRs and match state==open, head.sha,
-          #    head.repo.id, AND base.repo.id.
-          if [ "$MATCH_COUNT" -eq 0 ]; then
-            PR_MATCHES="$(
-              gh api --paginate \
-                -H "Accept: application/vnd.github+json" \
-                "/repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" \
-                | jq -s -c \
-                  --arg sha "$WR_HEAD_SHA" \
-                  --argjson repo_id "$WR_HEAD_REPO_ID" \
-                  --argjson base_repo_id "$GITHUB_REPO_ID" \
-                  'add | map(select(.state == "open" and .head.sha == $sha and (.head.repo.id // 0) == $repo_id and (.base.repo.id // 0) == $base_repo_id))'
-            )"
-            MATCH_COUNT="$(printf '%s' "$PR_MATCHES" | jq 'length')"
-          fi
-
-          # Fail closed unless exactly ONE open PR matches (0 or >1 is ambiguous).
-          if [ "$MATCH_COUNT" -ne 1 ]; then
-            echo "::error::DevCouncil PR Gate: expected exactly 1 matching open PR for workflow_run head SHA and repo ID (found ${MATCH_COUNT})"
-            exit 2
-          fi
-
-          PR_NUMBER="$(printf '%s' "$PR_MATCHES" | jq -r '.[0].number // ""')"
-          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::DevCouncil PR Gate: invalid matched PR number"
-            exit 2
-          fi
-
-          # 3. Fetch authoritative PR details directly from GitHub API.
-          PR_JSON="$(
-            gh api \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"
-          )"
-          LIVE_STATE="$(printf '%s' "$PR_JSON" | jq -r '.state // ""')"
-          LIVE_HEAD_SHA="$(printf '%s' "$PR_JSON" | jq -r '.head.sha // ""')"
-          LIVE_BASE_SHA="$(printf '%s' "$PR_JSON" | jq -r '.base.sha // ""')"
-          LIVE_HEAD_REPO_ID="$(printf '%s' "$PR_JSON" | jq -r '.head.repo.id // ""')"
-          LIVE_BASE_REPO_ID="$(printf '%s' "$PR_JSON" | jq -r '.base.repo.id // ""')"
-
-          if [ "$LIVE_STATE" != "open" ]; then
-            echo "::error::DevCouncil PR Gate: matched PR #${PR_NUMBER} is not open"
-            exit 2
-          fi
-          if ! [[ "$LIVE_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$LIVE_HEAD_SHA" != "$WR_HEAD_SHA" ]; then
-            echo "::error::DevCouncil PR Gate: live PR head SHA does not match workflow_run.head_sha"
-            exit 2
-          fi
-          if ! [[ "$LIVE_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::DevCouncil PR Gate: invalid live PR base SHA"
-            exit 2
-          fi
-          if [ "$LIVE_HEAD_REPO_ID" != "$WR_HEAD_REPO_ID" ] || [ "$LIVE_BASE_REPO_ID" != "$GITHUB_REPO_ID" ]; then
-            echo "::error::DevCouncil PR Gate: live PR repository IDs do not match workflow_run"
-            exit 2
-          fi
-
-          {
-            echo "pr_number=$PR_NUMBER"
-            echo "head_sha=$LIVE_HEAD_SHA"
-            echo "base_sha=$LIVE_BASE_SHA"
-            echo "head_repo_id=$LIVE_HEAD_REPO_ID"
-            echo "base_repo_id=$LIVE_BASE_REPO_ID"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Checkout trusted default-branch commit (workflow_run GITHUB_SHA) for gate build
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -215,6 +103,7 @@ jobs:
         run: cargo build --locked -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact
 
       - name: Build devcouncil (from trusted default branch) and stage binaries outside workspace
+        id: build_devcouncil
         env:
           GOTOOLCHAIN: local
         run: |
@@ -227,14 +116,29 @@ jobs:
           cp rust/target/debug/dcverify "$BIN_DIR/dcverify"
           cp rust/target/debug/dcredact "$BIN_DIR/dcredact"
           chmod +x "$BIN_DIR/devcouncil" "$BIN_DIR/devmap" "$BIN_DIR/dcverify" "$BIN_DIR/dcredact"
+          DEVCOUNCIL_SHA256="$(sha256sum "$BIN_DIR/devcouncil" | awk '{print $1}')"
+          echo "devcouncil_sha256=$DEVCOUNCIL_SHA256" >> "$GITHUB_OUTPUT"
 
-      - name: Upload trusted devcouncil binary for post job (before _pr_head checkout)
+      - name: Upload trusted devcouncil binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: pr-gate-devcouncil-bin
+          name: pr-gate-bin
           path: ${{ runner.temp }}/devcouncil-pr-gate-bin/devcouncil
-          if-no-files-found: error
           retention-days: 1
+
+      - name: Resolve and verify pull request metadata from GitHub API
+        id: pr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REPO_ID: ${{ github.repository_id }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
+          WR_PULL_REQUESTS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/devcouncil-pr-gate-bin/devcouncil" pr-gate resolve-pr \
+            --meta-out "$RUNNER_TEMP/devcouncil-pr-gate-out/pr-gate-meta.json" >/dev/null
 
       - name: Fetch PR base history into _pr_head as data only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -280,28 +184,6 @@ jobs:
           post-comment: "false"
           post-status: "false"
 
-      - name: Write trusted PR Gate metadata
-        if: ${{ always() && steps.pr.outputs.pr_number != '' }}
-        env:
-          OUT_DIR: ${{ runner.temp }}/devcouncil-pr-gate-out
-          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
-          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
-          HEAD_REPO_ID: ${{ steps.pr.outputs.head_repo_id }}
-          BASE_REPO_ID: ${{ steps.pr.outputs.base_repo_id }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$OUT_DIR"
-          jq -n \
-            --arg schema "devcouncil.pr_gate_meta/v1" \
-            --argjson pr_number "$PR_NUMBER" \
-            --arg head_sha "$HEAD_SHA" \
-            --arg base_sha "$BASE_SHA" \
-            --argjson head_repo_id "$HEAD_REPO_ID" \
-            --argjson base_repo_id "$BASE_REPO_ID" \
-            '{schema: $schema, pr_number: $pr_number, head_sha: $head_sha, base_sha: $base_sha, head_repo_id: $head_repo_id, base_repo_id: $base_repo_id}' \
-            > "$OUT_DIR/pr-gate-meta.json"
-
       - name: Upload trusted PR Gate artifacts
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -327,14 +209,6 @@ jobs:
       statuses: write
     steps:
       # Checks out NOTHING from the PR or repository.
-      - name: Download trusted devcouncil binary from analysis job
-        id: dl-bin
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: pr-gate-devcouncil-bin
-          path: ${{ runner.temp }}/pr-gate-bin
-
       - name: Download trusted PR Gate artifacts from analysis job
         id: dl
         continue-on-error: true
@@ -343,40 +217,39 @@ jobs:
           name: pr-gate-artifacts
           path: ${{ runner.temp }}/pr-gate-artifacts
 
+      - name: Download trusted devcouncil binary from analysis job
+        id: dl_bin
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pr-gate-bin
+          path: ${{ runner.temp }}/pr-gate-bin
+
       - name: Validate trusted artifacts and post commit status + sticky comment
         env:
-          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REPO_ID: ${{ github.repository_id }}
           WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           WORKFLOW_RUN_HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
           ANALYSIS_RESULT: ${{ needs.analysis.result }}
+          EXPECTED_DEVCOUNCIL_SHA256: ${{ needs.analysis.outputs.devcouncil_sha256 }}
           ART_DIR: ${{ runner.temp }}/pr-gate-artifacts
-          DEVCOUNCIL_BIN: ${{ runner.temp }}/pr-gate-bin/devcouncil
+          BIN_PATH: ${{ runner.temp }}/pr-gate-bin/devcouncil
         run: |
           set -euo pipefail
-
-          if [ -L "$DEVCOUNCIL_BIN" ] || [ ! -f "$DEVCOUNCIL_BIN" ]; then
-            DESC="devcouncil pr-gate: analysis failed before building trusted devcouncil binary"
-            echo "::error::${DESC}"
-            if [[ "$WORKFLOW_RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-              gh api \
-                --method POST \
-                -H "Accept: application/vnd.github+json" \
-                "/repos/${GITHUB_REPOSITORY}/statuses/${WORKFLOW_RUN_HEAD_SHA}" \
-                -f state="error" \
-                -f context="devcouncil/pr-gate" \
-                -f description="$DESC" >/dev/null
-            fi
+          if ! [[ "$EXPECTED_DEVCOUNCIL_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::DevCouncil PR Gate: missing or invalid trusted devcouncil binary SHA-256"
             exit 2
           fi
-
-          chmod +x "$DEVCOUNCIL_BIN"
-          "$DEVCOUNCIL_BIN" pr-gate publish \
-            --workflow-run \
-            --repo "$GITHUB_REPOSITORY" \
-            --repo-id "$GITHUB_REPO_ID" \
-            --head-repo-id "$WORKFLOW_RUN_HEAD_REPO_ID" \
-            --head-sha "$WORKFLOW_RUN_HEAD_SHA" \
-            --artifacts-dir "$ART_DIR" \
-            --analysis-result "$ANALYSIS_RESULT"
+          if [ -L "$BIN_PATH" ] || [ ! -f "$BIN_PATH" ]; then
+            echo "::error::DevCouncil PR Gate: trusted devcouncil binary missing from analysis artifact"
+            exit 2
+          fi
+          ACTUAL_SHA256="$(sha256sum "$BIN_PATH" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_DEVCOUNCIL_SHA256" ]; then
+            echo "::error::DevCouncil PR Gate: SHA-256 verification failed for devcouncil binary"
+            exit 2
+          fi
+          chmod +x "$BIN_PATH"
+          exec "$BIN_PATH" pr-gate post

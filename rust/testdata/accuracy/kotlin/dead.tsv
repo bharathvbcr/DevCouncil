@@ -6,16 +6,16 @@
 #   exempt                never a dead candidate at any tier
 # Any confident-branch row (>= 0.9, or capped with confident_tier_unproven) not labelled truly_dead is a 0.9-tier false positive.
 truly_dead	app/src/main/java/com/fx/app/HabitHistory.kt::unusedPrivateHabitHelper	K31
-live	app/src/main/java/com/fx/app/HabitHistory.kt::HabitHistoryTemplate.matchesHabitHistoryTerm	K30: bound callable reference template::m
-live	app/src/main/java/com/fx/app/HabitHistory.kt::isBlankTerm	K30: bare callable reference ::isBlankTerm
+transitively_dead	app/src/main/java/com/fx/app/HabitHistory.kt::HabitHistoryTemplate.matchesHabitHistoryTerm	only reference is in matchesAll (HabitHistory.kt:11), which nothing calls; was live: K30: bound callable reference template::m
+transitively_dead	app/src/main/java/com/fx/app/HabitHistory.kt::isBlankTerm	only reference is in dropBlank (HabitHistory.kt:18), which nothing calls; was live: K30: bare callable reference ::isBlankTerm
 exported_unreferenced	app/src/main/java/com/fx/app/Registry.kt::Registry.unusedRegistryFn	public in an application module, uncalled
 exported_unreferenced	app/src/main/java/com/fx/app/Screens.kt::UnusedBadge	@Composable nothing composes
 exempt	app/src/main/java/com/fx/app/BootReceiver.kt::BootReceiver	AndroidManifest receiver
 exempt	app/src/main/java/com/fx/app/FxApp.kt::FxApp	AndroidManifest application
 exempt	app/src/main/java/com/fx/app/MainActivity.kt::MainActivity	AndroidManifest activity
 # Labelled 2026-10-10 from source references, so every reported row is scored (the 0.4 record).
-live	app/src/main/java/com/fx/app/Greeter.kt::Door.hello	K28b: greetAll calls it through the cast (unknown as? Door)?.hello() (Greeter.kt:21)
-live	app/src/main/java/com/fx/app/Greeter.kt::Greeter.greet	greetAll calls g.greet() (Greeter.kt:18)
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Door.hello	only caller greetAll (Greeter.kt:21), which nothing calls; was live: K28b: greetAll calls it through the cast (unknown as? Door)?.hello() (Greeter.kt:21)
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Greeter.greet	only caller greetAll (Greeter.kt:18), which nothing calls; was live: greetAll calls g.greet() (Greeter.kt:18)
 exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::greetAll	nothing calls it
 exported_unreferenced	app/src/main/java/com/fx/app/HabitHistory.kt::HabitHistoryTemplate	nothing constructs it
 exported_unreferenced	app/src/main/java/com/fx/app/HabitHistory.kt::HabitHistoryTemplate.matchesAll	nothing calls it
@@ -29,7 +29,7 @@ live	app/src/main/java/com/fx/legacy/LegacyMath.java::LegacyMath	MainActivity.kt
 exported_unreferenced	app/src/main/java/com/fx/legacy/LegacyMath.java::LegacyMath.callKotlin	nothing calls it
 live	app/src/main/java/com/fx/legacy/LegacyMath.java::LegacyMath.twice	MainActivity.kt:41
 # Second pass (2026-10-10): K32 extension reached by a bound reference in a lambda; K33 manifest component with an in-corpus base.
-live	app/src/main/java/com/fx/app/HabitFilter.kt::FilterTemplate.matchesFilterTerm	K32: template::matchesFilterTerm in filterTemplates (HabitFilter.kt:13)
+transitively_dead	app/src/main/java/com/fx/app/HabitFilter.kt::FilterTemplate.matchesFilterTerm	only reference is in filterTemplates (HabitFilter.kt:13), which nothing calls; was live: K32: template::matchesFilterTerm in filterTemplates (HabitFilter.kt:13)
 exported_unreferenced	app/src/main/java/com/fx/app/HabitFilter.kt::filterTemplates	nothing calls it
 exported_unreferenced	app/src/main/java/com/fx/app/SettingsScreen.kt::BaseScreen.show	nothing calls it and nothing overrides it
 exempt	app/src/main/java/com/fx/app/SettingsScreen.kt::SettingsScreen	K33: registered in AndroidManifest.xml (activity .SettingsScreen)
@@ -37,3 +37,13 @@ exempt	app/src/main/java/com/fx/app/SettingsScreen.kt::SettingsScreen	K33: regis
 exported_unreferenced	app/build.gradle.kts::computed	nothing reads the build-script val (build.gradle.kts:13)
 live	app/src/main/java/com/fx/app/Dsl.kt::Page.sections	section() appends to it (Dsl.kt:6); reported at 0.4, a false positive of the tier
 live	app/src/main/java/com/fx/app/MainViewModel.kt::MainViewModel.state	HomeScreen reads vm.state (Screens.kt:16); reported at 0.4, a false positive of the tier
+# Iterative dead peeling (#300, 2026-12-13): every caller of these is itself dead, read off the
+# source. `transitively_dead` rows are reported below the confident tier; an exported symbol reached
+# only from dead code carries `exported_unreferenced`. Rows that were `live` because a dead probe
+# called them are relabelled here, the old reason kept after "was live:".
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Door	only used by greetAll (Greeter.kt:21), which nothing calls
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::English	only constructed in greetAll (Greeter.kt:19), which nothing calls
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Greeter	only named by greetAll, which nothing calls
+exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Greeter.hello	only callers Greeter.greet and greetAll, both dead
+exported_unreferenced	app/src/main/java/com/fx/app/HabitFilter.kt::FilterTemplate	only used by filterTemplates, which nothing calls
+exported_unreferenced	app/src/main/java/com/fx/app/HabitFilter.kt::FilterTemplate.name	only read by matchesFilterTerm, reached only from the dead filterTemplates
