@@ -459,12 +459,21 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT generation_id, built_at, head_sha, files, symbols, edges,
                     dead_confident, dead_ambiguous, parse_failed, languages_covered,
-                    build_ms, db_bytes
+                    build_ms, db_bytes,
+                    subsystem_cycles, boundary_violations, cross_subsystem_edges
              FROM build_history
              ORDER BY built_at DESC, generation_id DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit.min(BUILD_HISTORY_RETENTION) as i64], |row| {
+            let opt_u64 = |col: usize| -> rusqlite::Result<Option<u64>> {
+                row.get::<_, Option<i64>>(col)?
+                    .map(|value| {
+                        u64::try_from(value)
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(col, value))
+                    })
+                    .transpose()
+            };
             Ok(BuildHistoryRow {
                 generation_id: row.get(0)?,
                 built_at: row.get::<_, f64>(1)? as i64,
@@ -476,17 +485,74 @@ impl Store {
                 dead_ambiguous: row.get::<_, i64>(7)? as u64,
                 parse_failed: row.get::<_, i64>(8)? as u64,
                 languages_covered: row.get::<_, i64>(9)? as u64,
-                build_ms: row
-                    .get::<_, Option<i64>>(10)?
-                    .map(|value| {
-                        u64::try_from(value)
-                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(10, value))
-                    })
-                    .transpose()?,
+                build_ms: opt_u64(10)?,
                 db_bytes: row.get::<_, i64>(11)? as u64,
+                subsystem_cycles: opt_u64(12)?,
+                boundary_violations: opt_u64(13)?,
+                cross_subsystem_edges: opt_u64(14)?,
             })
         })?;
         rows.collect()
+    }
+
+    /// IDs of retained generations currently present in `generations`, newest first.
+    pub fn retained_generation_ids(&self) -> Result<Vec<u32>> {
+        let conn = lock_conn(&self.conn)?;
+        let mut stmt = conn.prepare("SELECT id FROM generations ORDER BY id DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, u32>(0))?;
+        rows.collect()
+    }
+
+    /// All edges valid at a specific retained `generation_id` whose confidence
+    /// meets `min_confidence`, queried directly from `edge_rows` using
+    /// `valid_from` / `valid_to` ranges.
+    ///
+    /// Returns `Ok(None)` when `generation_id` is not present in `generations`
+    /// (for example, when it was pruned by retention).
+    pub fn edges_for_generation(
+        &self,
+        generation_id: u32,
+        min_confidence: f32,
+    ) -> Result<Option<Vec<crate::StoredEdge>>> {
+        let min_confidence = crate::checked_min_confidence(min_confidence)?;
+        let floor_millis = devmap_extract::model::confidence_millis(min_confidence);
+        let conn = lock_conn(&self.conn)?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM generations WHERE id = ?1",
+                params![generation_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
+                    e.edge_kind, e.confidence, e.resolution
+               FROM edge_rows e
+               JOIN paths sp ON sp.id = e.source_file_id
+               JOIN paths tp ON tp.id = e.target_file_id
+              WHERE e.valid_from <= ?1
+                AND (e.valid_to IS NULL OR ?1 < e.valid_to)
+                AND CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= ?2
+              ORDER BY sp.path, tp.path, e.source_symbol, e.target_symbol,
+                       e.edge_kind, e.confidence, e.resolution",
+        )?;
+        let rows = stmt.query_map(params![generation_id, floor_millis], |row| {
+            Ok(crate::StoredEdge {
+                source_file: row.get(0)?,
+                target_file: row.get(1)?,
+                source_symbol: row.get(2)?,
+                target_symbol: row.get(3)?,
+                edge_kind: row.get(4)?,
+                confidence: row.get::<_, f64>(5)? as f32,
+                resolution: row.get(6)?,
+            })
+        })?;
+        let edges: Vec<crate::StoredEdge> = rows.collect::<Result<_>>()?;
+        Ok(Some(edges))
     }
 
     /// The latest generation's id and `created_at`: the pair that names one

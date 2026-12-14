@@ -7,6 +7,7 @@
 
 pub mod access;
 pub mod api_routes;
+pub mod arch_check;
 pub mod architecture;
 pub mod artifacts;
 pub mod ast;
@@ -67,6 +68,10 @@ pub use access::{
     access_mode_label, hydrate_access_edges, hydrate_reference_edge, AccessDirection,
     AccessHydrationReport, AccessQueryOptions, HydratedAccessEdge, DEFAULT_HYDRATION_FILE_BUDGET,
     UNRECORDED_ACCESS_LABEL,
+};
+pub use arch_check::{
+    arch_check_report, ArchCheckOptions, ArchCheckReport, ArchDiffReport,
+    DEFAULT_BOUNDARIES_CONFIG, DEFAULT_DIFF_EDGE_CAP,
 };
 pub use architecture::{
     build_architecture_report, merge_architecture_with_delta, ArchitectureEdge, ArchitectureLayer,
@@ -144,7 +149,12 @@ pub use workspace_index::{
     WORKSPACE_INDEX_SCHEMA_VERSION,
 };
 
+pub use access::{
+    classify_edge as classify_edge_access_mode, narrow as narrow_by_access_modes,
+    parse_access_modes, unrecorded_reason as access_unrecorded_reason, AccessAccounting,
+};
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
+pub use devmap_resolve::model::AccessMode;
 pub use overlay::{
     compare_dirty_bitmaps_with_csr, parse_old_side_ranges, resolve_hunk_touched_symbols,
     CsrDigestLookup, OldLineRange, OldSideHunk, OverlayEdge, RoaringBitmap,

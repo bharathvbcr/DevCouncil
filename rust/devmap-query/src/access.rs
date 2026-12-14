@@ -8,6 +8,14 @@
 //! files' `extraction_json` payloads, subject to a bounded file-hydration
 //! budget.
 
+mod filter;
+
+// Edge-level access-mode filtering (`access_modes` on dependencies, impact
+// and neighbors) lives in `filter`; it classifies resolved edges with
+// `devmap_resolve::model::AccessMode`, while the hydration below reads the
+// extractor's `devmap_extract::model::AccessMode` from stored payloads.
+pub use filter::{classify_edge, narrow, parse_access_modes, unrecorded_reason, AccessAccounting};
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use devmap_extract::model::{AccessMode, ExtractedReference, Extraction, ReferenceKind};

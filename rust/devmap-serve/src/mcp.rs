@@ -1542,6 +1542,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_explore", "explore"),
     ("devmap_literals", "literals"),
     ("devmap_doc_drift", "doc_drift"),
+    ("devmap_arch_check", "arch_check"),
     ("devmap_affected_tests", "affected"),
     ("devmap_suspects", "suspects"),
     ("devmap_blast", "blast"),
@@ -1751,6 +1752,31 @@ fn rung_prop() -> Value {
     fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary \
     the resolver states. The answer's `rungs` histogram counts the population before the cut, so \
     `filtered_out` says how much this narrowed it. Any other name is refused, never ignored."
+    })
+}
+
+/// The `access_modes` property: filter edges by symbol access mode.
+///
+/// Read from [`devmap_query::AccessMode::ALL`] rather than restated so the
+/// schema enum and `parse_access_modes` never drift. No `default`: absent means
+/// unfiltered and omits `access_accounting` for byte-compatible responses.
+fn access_modes_prop() -> Value {
+    let names: Vec<&str> = devmap_query::AccessMode::ALL
+        .iter()
+        .map(|mode| mode.label())
+        .collect();
+    json!({
+        "type": "array",
+        "items": {
+            "type": "string",
+            "enum": names
+        },
+        "minItems": 1,
+        "maxItems": devmap_query::AccessMode::ALL.len(),
+        "description": "Filter edges to matching symbol access modes (`read`, `write`, \
+    `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches \
+    `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from \
+    `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage)."
     })
 }
 
@@ -2000,7 +2026,8 @@ complete: read `note` for the inbound edges it left out.",
                         "description": "File path, symbol name, or `file::symbol` to disambiguate a common name."},
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop()
                 },
                 "required": ["target"],
                 "additionalProperties": false
@@ -2015,8 +2042,8 @@ callees. `items` mixes every hop; pass layers=true to get `blast_radius` banded 
 where depth 1 is the direct callers. `unresolved_namesakes` lists call sites that name the target \
 but were not bound to it (untyped receiver, module loaded by file path) — candidates to verify, \
 not callers. A result carrying walk_incomplete is a partial blast radius, not a complete one. \
-`layers` and `min_rung` are refused together: the distance bands are walked without a rung floor, \
-so honouring both would return two halves that describe different graphs.",
+`layers` is refused together with `min_rung` or `access_modes`: the distance bands are walked \
+without those filters, so honouring both would return two halves that describe different graphs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2026,6 +2053,7 @@ so honouring both would return two halves that describe different graphs.",
                     "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
                     "min_confidence": confidence_prop(),
                     "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop(),
                     "layers": {"type": "boolean", "default": false,
                         "description": "Also band the reached symbols by hop distance \
             (`blast_radius.layers`). The budget is split between the bands and the edge list."}
@@ -2084,7 +2112,8 @@ reverse blast radius of one target, `devmap_blast` for a git diff or line range,
                     // field could not get the answer the schema described.
                     "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop()
                 },
                 "required": ["targets"],
                 "additionalProperties": false
@@ -2554,6 +2583,36 @@ exists and nothing was checked.",
                 "additionalProperties": false
             }),
         ),
+        "arch_check" => (
+            "Subsystem-level cycle detection, declarative layer boundary enforcement, and \
+generation-over-generation structural diffs. Groups production files into subsystems (automatically \
+from crates, Go packages, JS/TS packages, or parent directories, or from .devcouncil/boundaries.toml), \
+excludes test paths and module barrel roots (__init__.py, lib.rs, mod.rs, JS/TS index.*), resolves Go \
+package:* import targets, and checks high-confidence Imports, Calls, Implements, and Extends edges.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "config": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Optional path to a boundaries TOML config file (defaults to .devcouncil/boundaries.toml if present)."
+                    },
+                    "min_confidence": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "default": 0.9,
+                        "description": "Minimum edge confidence to include in subsystem cycle and boundary checks."
+                    },
+                    "since": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional baseline generation ID to diff against using edge_rows validity ranges."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
         other => unreachable!("command tag {other} has no schema"),
     };
     (description, with_repo_scope_args(schema))
@@ -2652,6 +2711,9 @@ fn budgeted_envelope(items: &str) -> Value {
         "description": "Structured recovery command (`command`, `summary`) when \
     `index_state` is not `ready`; omitted on healthy `ready` answers."});
     schema["properties"]["recovery"] = recovery_schema();
+    schema["properties"]["access_accounting"] = json!({"type": ["object", "null"],
+        "description": "Present when `access_modes` was supplied: pre-filter counts for \
+    `read`, `write`, `read_write`, `unrecorded`, `filtered_out`, and `truncated`."});
     if let Some(required) = schema["required"].as_array_mut() {
         required.insert(0, json!("index_state"));
     }
@@ -3340,6 +3402,37 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["available", "docs_scanned", "docs_total", "references", "checked",
                 "skipped", "findings", "shown", "hidden", "total", "truncated", "tokens_used"],
+            "additionalProperties": true
+        }),
+        "arch_check" => json!({
+            "type": "object",
+            "properties": {
+                "available": {"type": "boolean",
+                    "description": "False when no generation is persisted: nothing was checked."},
+                "generation_id": {"type": "integer"},
+                "min_confidence": {"type": "number"},
+                "config_path": {"type": "string"},
+                "subsystems_analyzed": {"type": "integer"},
+                "cross_subsystem_edges_total": {"type": "integer"},
+                "cross_subsystem_pairs": {"type": "integer"},
+                "subsystem_cycles": {"type": "array",
+                    "description": "Deterministic strongly connected components of two or more subsystems with offending cross-subsystem edges."},
+                "subsystem_cycles_total": {"type": "integer"},
+                "boundary_violations": {"type": "array",
+                    "description": "High-confidence cross-subsystem edges violating allow/deny rules in the boundary config."},
+                "boundary_violations_total": {"type": "integer"},
+                "max_cycles": {"type": "integer"},
+                "budget_exceeded": {"type": "boolean"},
+                "passed": {"type": "boolean"},
+                "diff": {"type": "object",
+                    "description": "Present when `since` was passed: new/resolved cycles, violations, and added/removed cross-subsystem edges."},
+                "note": {"type": "string"}
+            },
+            "required": ["available", "min_confidence", "subsystems_analyzed",
+                "cross_subsystem_edges_total", "cross_subsystem_pairs",
+                "subsystem_cycles", "subsystem_cycles_total",
+                "boundary_violations", "boundary_violations_total",
+                "budget_exceeded", "passed"],
             "additionalProperties": true
         }),
         other => unreachable!("command tag {other} has no output schema"),
@@ -7604,7 +7697,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 18, "expected 18 non-core tools");
+        assert_eq!(non_core.len(), 19, "expected 19 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
@@ -8152,6 +8245,41 @@ pub fn entry() -> i32 {
                 .unwrap_or("")
                 .contains("unknown tool"),
             "{reply}"
+        );
+    }
+
+    #[test]
+    fn mcp_schemas_expose_access_modes_and_validate_items() {
+        let tools = super::tool_specs();
+        for name in ["devmap_dependencies", "devmap_impact", "devmap_neighbors"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let prop = &tool["inputSchema"]["properties"]["access_modes"];
+            assert_eq!(prop["type"], "array", "{name} access_modes must be array");
+            assert_eq!(
+                prop["items"]["enum"],
+                json!(["read", "write", "read_write", "unrecorded"]),
+                "{name} access_modes enum mismatch"
+            );
+        }
+        let impact = tools.iter().find(|t| t["name"] == "devmap_impact").unwrap();
+        let desc = impact["description"].as_str().unwrap_or("");
+        assert!(
+            desc.contains("layers") && desc.contains("access_modes"),
+            "devmap_impact description must document layers + access_modes refusal: {desc}"
+        );
+        let neighbors = tools
+            .iter()
+            .find(|t| t["name"] == "devmap_neighbors")
+            .unwrap();
+        let budget_desc = neighbors["inputSchema"]["properties"]["budget"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            budget_desc.contains("per target") || budget_desc.contains("each target"),
+            "devmap_neighbors budget must document per-target per-direction spend: {budget_desc}"
         );
     }
 }

@@ -684,11 +684,11 @@ impl<'a> StoreQueryEngine<'a> {
     }
 
     pub fn dependencies(&self, req: Request<String>) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.dependencies_at_rung(req, None)
+        self.dependencies_at_rung(req, None, None)
     }
 
     /// [`Self::dependencies`], narrowed to a named rung on the resolution
-    /// ladder.
+    /// ladder and/or symbol access modes.
     ///
     /// The floor is applied here rather than folded into `min_confidence` at
     /// the transport, because the store drops rows below its threshold before
@@ -702,6 +702,7 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         self.exit(|| {
             self.cancel.check()?;
@@ -721,13 +722,7 @@ impl<'a> StoreQueryEngine<'a> {
                     .file_edges(&normalized_query, req.min_confidence)?
             };
             let Some(snapshot) = snapshot else {
-                return self.symbol_dependencies(
-                    Request {
-                        query: normalized_query,
-                        ..req
-                    },
-                    min_rung,
-                );
+                return self.symbol_dependencies(req, &normalized_query, min_rung, access_modes);
             };
             if matches!(snapshot.file.parse_outcome, ParseOutcome::Failed { .. }) {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -761,6 +756,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .into_iter()
                 .map(stored_edge_to_resolved)
                 .collect::<anyhow::Result<Vec<_>>>()?;
+            let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
             let outbound_before_rung = edges.len();
             let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
             edges.sort_by(dependency_order);
@@ -790,11 +786,20 @@ impl<'a> StoreQueryEngine<'a> {
             let mut response = budget_take(edges, req.token_budget, |_| 25);
             response.rungs = Some(rungs);
             response.note = note;
+            let unrecorded_note = access_accounting
+                .as_ref()
+                .and_then(crate::access::unrecorded_reason);
+            if let Some(accounting) = access_accounting.as_mut() {
+                accounting.truncated = response.truncated || coverage_gap.is_some();
+            }
+            response.access_accounting = access_accounting;
             // Composed, not assigned: `budget_take` may already have set a reason
             // of its own, and a reader deciding whether to act on this list needs
             // every qualification the answer holds, not the last one written.
-            response.walk_incomplete =
-                devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap);
+            response.walk_incomplete = devmap_analyze::combine_reasons(
+                devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
+                unrecorded_note,
+            );
             Ok(response)
         })
     }
@@ -816,7 +821,9 @@ impl<'a> StoreQueryEngine<'a> {
     fn symbol_dependencies(
         &self,
         req: Request<String>,
+        normalized_query: &str,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         let min_confidence = devmap_store::checked_min_confidence(req.min_confidence)?;
         if self.require_built_generation()?.is_none() {
@@ -825,7 +832,7 @@ impl<'a> StoreQueryEngine<'a> {
         let Some(index) = self.generation_edges()? else {
             return Ok(unbuilt_response(self.index_recovery_action()));
         };
-        let target = req.query.trim();
+        let target = normalized_query.trim();
         let outbound_starts =
             indexed_traversal_starts(&index, target, false, min_confidence, &self.cancel)?;
         let inbound_starts =
@@ -889,6 +896,7 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check_every(checked)?;
             edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
         }
+        let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
         let outbound_before_rung = edges.len();
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
         edges.sort_by(dependency_order);
@@ -942,7 +950,7 @@ impl<'a> StoreQueryEngine<'a> {
             }
         }
         let note = dependency_note(&DependencyFacts {
-            query: &req.query,
+            query: normalized_query,
             outbound_before_rung,
             outbound_after_rung: edges.len(),
             inbound: inbound_ids.len(),
@@ -952,6 +960,14 @@ impl<'a> StoreQueryEngine<'a> {
         let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         response.note = note;
+        let unrecorded_note = access_accounting
+            .as_ref()
+            .and_then(crate::access::unrecorded_reason);
+        if let Some(accounting) = access_accounting.as_mut() {
+            accounting.truncated =
+                response.truncated || coverage_gap.is_some() || call_blind.reason().is_some();
+        }
+        response.access_accounting = access_accounting;
         if let Some(gap) = coverage_gap {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::CoverageGap,
@@ -962,21 +978,29 @@ impl<'a> StoreQueryEngine<'a> {
         if let Some(caveat) = call_blind.honesty_caveat() {
             response.add_honesty_caveat(caveat);
         }
+        if let Some(note) = unrecorded_note {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                note,
+            ));
+        }
         Ok(response)
     }
 
     pub fn impact(&self, req: Request<String>) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.impact_at_rung(req, None)
+        self.impact_at_rung(req, None, None)
     }
 
-    /// [`Self::impact`], narrowed to a named rung. See
+    /// [`Self::impact`], narrowed to a named rung and/or symbol access modes. See
     /// [`Self::dependencies_at_rung`] for why the floor is not a confidence.
     pub fn impact_at_rung(
         &self,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.exit(|| self.traverse(req, true, min_rung))
+        self.exit(|| self.traverse(req, true, min_rung, access_modes))
     }
 
     /// [`Self::impact`], with the reached symbols banded by distance.
@@ -1039,6 +1063,7 @@ impl<'a> StoreQueryEngine<'a> {
                     token_budget: edge_budget,
                     ..req
                 },
+                None,
                 None,
                 Some(layer_budget),
             )?;
@@ -1167,10 +1192,10 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
     ) -> anyhow::Result<Vec<Neighbors>> {
-        self.neighbors_at_rung(targets, token_budget, min_confidence, max_depth, None)
+        self.neighbors_at_rung(targets, token_budget, min_confidence, max_depth, None, None)
     }
 
-    /// [`Self::neighbors`], narrowed to a named rung.
+    /// [`Self::neighbors`], narrowed to a named rung and/or symbol access modes.
     ///
     /// A composition must accept every filter its parts accept. `min_rung` was
     /// pinned to `None` inside this fan-out while `impact` and `deps` — the two
@@ -1193,6 +1218,7 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Vec<Neighbors>> {
         self.exit(|| {
             if targets.len() > MAX_NEIGHBOR_TARGETS {
@@ -1229,7 +1255,16 @@ impl<'a> StoreQueryEngine<'a> {
             // direction instead of being smoothed over, because a caller that
             // cannot tell is the actual defect.
             self.read_composed(
-                || self.neighbors_once(targets, token_budget, min_confidence, max_depth, min_rung),
+                || {
+                    self.neighbors_once(
+                        targets,
+                        token_budget,
+                        min_confidence,
+                        max_depth,
+                        min_rung,
+                        access_modes,
+                    )
+                },
                 |answers, note| {
                     for entry in answers {
                         qualify_response(&mut entry.callers, note);
@@ -1279,6 +1314,7 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Vec<Neighbors>> {
         // Nothing asked, nothing read. Without this the hoisted load below
         // would pull the whole edge table to answer a request with no targets.
@@ -1358,7 +1394,7 @@ impl<'a> StoreQueryEngine<'a> {
             // once, in the shared `resolved_edges(min_confidence)` above, and
             // again inside `traverse_over` — so the two halves cannot diverge
             // by construction rather than by both remembering to pass it.
-            let callers = self.traverse_over(
+            let mut callers = self.traverse_over(
                 &index,
                 &inbound,
                 Request {
@@ -1368,7 +1404,11 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth,
                 },
                 min_rung,
+                access_modes,
             )?;
+            if access_modes.is_some() {
+                self.note_failed_parses(&mut callers)?;
+            }
             // Outbound edges come from whichever query can actually answer
             // for this target's shape.
             //
@@ -1427,6 +1467,7 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth,
                 },
                 min_rung,
+                access_modes,
             )?;
             answers.push(Neighbors {
                 target: target.clone(),
@@ -1448,7 +1489,7 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.exit(|| self.traverse(req, false, min_rung))
+        self.exit(|| self.traverse(req, false, min_rung, None))
     }
 
     /// Return one deterministic shortest path from `from` to `to`.
@@ -1742,6 +1783,7 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         reverse: bool,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         // Before the generation lookup, not after: an unevaluable threshold is
         // a refusal whatever the store holds, and answering "no persisted
@@ -1767,14 +1809,16 @@ impl<'a> StoreQueryEngine<'a> {
             ..req
         };
         if !reverse {
-            let mut response = self.traverse_over(&index, &direction, normalized_req, min_rung)?;
+            let mut response =
+                self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?;
             attach_component_note(&mut response, component);
             return Ok(response);
         }
         let target = normalized_query;
         let min_confidence = normalized_req.min_confidence;
         let token_budget = normalized_req.token_budget;
-        let mut response = self.traverse_over(&index, &direction, normalized_req, min_rung)?;
+        let mut response =
+            self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?;
         attach_component_note(&mut response, component);
         self.attach_unresolved_namesakes(
             generation,
@@ -1784,6 +1828,14 @@ impl<'a> StoreQueryEngine<'a> {
             token_budget,
             &mut response,
         )?;
+        if let (Some(accounting), Some(namesakes)) = (
+            response.access_accounting.as_mut(),
+            response.unresolved_namesakes.as_ref(),
+        ) {
+            if namesakes.truncated || namesakes.names_not_checked > 0 {
+                accounting.truncated = true;
+            }
+        }
         // A failed caller file publishes no call, so the walk above cannot
         // name it. The note is the lower bound. Forward `dependencies` does
         // not attach it: a parse failure is not an outbound edge.
@@ -2067,9 +2119,10 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         Ok(self
-            .traverse_walked(index, direction, req, min_rung, None)?
+            .traverse_walked(index, direction, req, min_rung, access_modes, None)?
             .0)
     }
 
@@ -2079,9 +2132,10 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<DeferredAttributionGap>)> {
         let (response, _, deferred) =
-            self.traverse_walked_inner(index, direction, req, min_rung, None, true)?;
+            self.traverse_walked_inner(index, direction, req, min_rung, access_modes, None, true)?;
         Ok((response, deferred))
     }
 
@@ -2107,19 +2161,29 @@ impl<'a> StoreQueryEngine<'a> {
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<BlastRadius>)> {
-        let (response, bands, _) =
-            self.traverse_walked_inner(index, direction, req, min_rung, band_budget, false)?;
+        let (response, bands, _) = self.traverse_walked_inner(
+            index,
+            direction,
+            req,
+            min_rung,
+            access_modes,
+            band_budget,
+            false,
+        )?;
         Ok((response, bands))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn traverse_walked_inner(
         &self,
         index: &GenerationEdges,
         direction: &devmap_store::DirectedEdges<'_>,
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
         defer_attribution: bool,
     ) -> anyhow::Result<(
@@ -2262,6 +2326,12 @@ impl<'a> StoreQueryEngine<'a> {
                 let (edges, rungs) = crate::rung::narrow(Vec::new(), min_rung);
                 let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
                 response.rungs = Some(rungs);
+                if access_modes.is_some() {
+                    response.access_accounting = Some(crate::access::AccessAccounting {
+                        truncated: coverage_gap.is_some(),
+                        ..crate::access::AccessAccounting::default()
+                    });
+                }
                 response.walk_incomplete = coverage_gap.clone();
                 let bands = band_budget.map(|budget| {
                     blast_radius_from_edges(
@@ -2330,7 +2400,8 @@ impl<'a> StoreQueryEngine<'a> {
             },
         );
         self.cancel.check()?;
-        let mut traversed = indexed_traversed_edges(index, &walk, min_confidence, &self.cancel)?;
+        let (mut traversed, mut access_accounting) =
+            indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
         traversed.sort_by(|a, b| {
             b.confidence
                 .0
@@ -2380,6 +2451,10 @@ impl<'a> StoreQueryEngine<'a> {
         // every banded node is an endpoint of an edge this answer measured —
         // the two halves partition one set, and a node can appear in one and not
         // the other only if the budgeter trimmed it, which the budgeter counts.
+        let walk_stop_reason = walk.stop.reason(max_depth, max_nodes);
+        let unrecorded_note = access_accounting
+            .as_ref()
+            .and_then(crate::access::unrecorded_reason);
         let mut honesty =
             crate::honesty::HonestySummary::from_traversal_stop(&walk.stop, max_depth, max_nodes);
         if let Some(gap) = coverage_gap {
@@ -2391,6 +2466,9 @@ impl<'a> StoreQueryEngine<'a> {
             if let Some(caveat) = call_blind.honesty_caveat() {
                 honesty.push(caveat);
             }
+        }
+        if let Some(note) = unrecorded_note {
+            honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, note);
         }
         let incomplete = honesty.legacy_walk_incomplete();
         // Refused rather than qualified only when nothing was measured: every
@@ -2409,6 +2487,10 @@ impl<'a> StoreQueryEngine<'a> {
         });
         let mut response = budget_take(traversed, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
+        if let Some(accounting) = access_accounting.as_mut() {
+            accounting.truncated = response.truncated || walk_stop_reason.is_some();
+        }
+        response.access_accounting = access_accounting;
         // Two independent qualifications, composed rather than ranked.
         //
         // The budgeter counts what it received. When the walk itself stopped
@@ -2711,6 +2793,7 @@ impl<'a> StoreQueryEngine<'a> {
                     max_depth: 1,
                 },
                 None,
+                None,
             )?;
             definition.callers = callers;
             if let Some(gap) = callers_deferred {
@@ -2725,6 +2808,7 @@ impl<'a> StoreQueryEngine<'a> {
                     min_confidence,
                     max_depth: 1,
                 },
+                None,
                 None,
             )?;
             definition.callees = callees;
@@ -4479,6 +4563,15 @@ impl<'a> StoreQueryEngine<'a> {
         )
     }
 
+    /// Subsystem-level cycle detection, declarative boundary rule checking, and
+    /// optional generation-over-generation structural diffing.
+    pub fn arch_check(
+        &self,
+        opts: &crate::arch_check::ArchCheckOptions,
+    ) -> anyhow::Result<crate::arch_check::ArchCheckReport> {
+        crate::arch_check::arch_check_report(self.store, opts)
+    }
+
     /// The symbol rows a ranking runs over: the whole latest generation, or
     /// the part of it `scope` admits, with the scope checked against the files
     /// that same generation indexed.
@@ -5396,6 +5489,7 @@ impl<'a> StoreQueryEngine<'a> {
                 note: None,
                 scope: None,
                 recovery: None,
+                access_accounting: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
@@ -6212,6 +6306,7 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
         resolution: None,
         evidence: Some(evidence),
         details: None,
+        access_mode: None,
     })
 }
 

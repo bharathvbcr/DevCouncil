@@ -2040,7 +2040,17 @@ CREATE TABLE IF NOT EXISTS payload_clone_blocks (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 37;
+/// v38: additive structural summary columns on `build_history` so longitudinal
+/// history tracks subsystem cycles, boundary violations, and cross-subsystem
+/// couplings across generations. Existing rows keep NULL (unrecorded); v30
+/// readers never select these columns so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V37_TO_V38: &str = r#"
+ALTER TABLE build_history ADD COLUMN subsystem_cycles INTEGER;
+ALTER TABLE build_history ADD COLUMN boundary_violations INTEGER;
+ALTER TABLE build_history ADD COLUMN cross_subsystem_edges INTEGER;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 38;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2091,6 +2101,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (35, 30),
     (36, 30),
     (37, 30),
+    (38, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2185,6 +2196,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V35_TO_V36,
     // v37 adds `payload_nodes.body_sketch` and `payload_clone_blocks`.
     MIGRATION_V36_TO_V37,
+    // v38 adds structural summary columns on `build_history`.
+    MIGRATION_V37_TO_V38,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
