@@ -320,8 +320,10 @@ func TestAssertModelVisibleAllowsCoalescedContiguousUserTurns(t *testing.T) {
 
 type testNonReplayableProvider struct{}
 
-func (testNonReplayableProvider) Name() string                           { return "local" }
-func (testNonReplayableProvider) Capability(string) (llm.Capability, bool) { return llm.Capability{}, false }
+func (testNonReplayableProvider) Name() string { return "local" }
+func (testNonReplayableProvider) Capability(string) (llm.Capability, bool) {
+	return llm.Capability{}, false
+}
 func (testNonReplayableProvider) Stream(context.Context, llm.Request) (llm.Stream, error) {
 	return nil, nil
 }
