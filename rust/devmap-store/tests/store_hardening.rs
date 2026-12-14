@@ -152,6 +152,18 @@ fn test_s18_busy_truncate_checkpoint_falls_back_to_passive() {
     let db = dir.join("index.sqlite");
     let store = Store::open(&db).unwrap();
 
+    // The initial cold generation commits in MEMORY journal mode (bypassing the
+    // WAL), so seed it first and then write an incremental generation to put
+    // frames in the WAL for the reader snapshot to pin.
+    let seed = extract_file("a.py", "def alpha():\n    return 0\n");
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(std::slice::from_ref(&seed));
+    let resolution = resolver.resolve_all(std::slice::from_ref(&seed)).unwrap();
+    let analysis = analyze(std::slice::from_ref(&seed), &resolution);
+    store
+        .save_generation(std::slice::from_ref(&seed), &resolution, &analysis)
+        .unwrap();
+
     let first = extract_file("a.py", "def alpha():\n    return 1\n");
     let mut resolver = Resolver::new();
     resolver.index_extractions(std::slice::from_ref(&first));

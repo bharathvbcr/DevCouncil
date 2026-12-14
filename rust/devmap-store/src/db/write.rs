@@ -1089,6 +1089,100 @@ impl Store {
             )));
         }
         let mut conn = lock_conn(&self.conn)?;
+        let used_memory_journal = if self.db_path.is_some() {
+            let _charge = charge(&mut spent.commit);
+            Self::try_enter_cold_memory_journal(&conn)?
+        } else {
+            false
+        };
+        let tx_result = self.save_generation_tx(
+            &mut conn,
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            head_sha,
+            tuning,
+            excluded_by_policy,
+            policy_rule_set,
+            &unique_paths,
+            &mut spent,
+        );
+        // Back to WAL whether or not the write worked, following the
+        // restore-on-failure pattern in `Store::convert_page_size`.
+        let restored = if used_memory_journal {
+            let _charge = charge(&mut spent.commit);
+            Self::enable_wal(&conn).and_then(|()| {
+                // Switching from MEMORY back to WAL updates the database header
+                // without opening the WAL pager handle until the next
+                // transaction. Trigger a read transaction now so an immediate
+                // `checkpoint_wal()` does not hit SQLITE_LOCKED on SQLite's
+                // uninitialized-WAL checkpoint path.
+                let _: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        let gen_id = tx_result?;
+        restored?;
+        if let Ok(mut cache) = self.docstrings_cache.lock() {
+            *cache = None;
+        }
+        spent.attribute_residual(write_started.elapsed().as_secs_f64());
+        Ok((gen_id, spent))
+    }
+
+    /// Switch an empty file-backed store to `MEMORY` journal mode for its
+    /// initial cold generation commit so SQLite writes pages directly to the
+    /// main file once instead of double-writing through the WAL and running a
+    /// synchronous auto-checkpoint on commit.
+    ///
+    /// Returns `Ok(true)` only when the database had zero generations and
+    /// SQLite confirmed `memory` mode. Lock contention (`SQLITE_BUSY` /
+    /// `SQLITE_LOCKED`) or any non-`memory` reply is treated as a no-op so the
+    /// write proceeds safely in `WAL` mode.
+    #[cfg(feature = "parse")]
+    fn try_enter_cold_memory_journal(conn: &Connection) -> Result<bool> {
+        let has_generation = conn
+            .query_row("SELECT 1 FROM generations LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if has_generation {
+            return Ok(false);
+        }
+        match conn.query_row("PRAGMA journal_mode = MEMORY", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(mode) => Ok(mode.eq_ignore_ascii_case("memory")),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    fn save_generation_tx(
+        &self,
+        conn: &mut Connection,
+        extractions: &[Extraction],
+        resolution: &ResolutionResult,
+        analysis: &AnalysisSummary,
+        opts: GenerationWriteOpts,
+        head_sha: &str,
+        tuning: &PayloadTuning,
+        excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
+        policy_rule_set: Option<&str>,
+        unique_paths: &std::collections::BTreeSet<&str>,
+        spent: &mut WriteBreakdown,
+    ) -> Result<u32> {
         let tx = conn.transaction_with_behavior(Self::GENERATION_TX_BEHAVIOR)?;
         if let Some(root) = &opts.repo_root {
             Self::bind_repo_root_in(&tx, &Self::normalized_repo_root(Path::new(root))?)?;
@@ -1447,7 +1541,7 @@ impl Store {
                             payload_id,
                             payload_state,
                             extraction,
-                            &mut spent,
+                            spent,
                         )?;
                         // This file's membership as a delta: nothing when its open
                         // row already names this payload, otherwise that row is
@@ -3094,11 +3188,7 @@ impl Store {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
         }
-        if let Ok(mut cache) = self.docstrings_cache.lock() {
-            *cache = None;
-        }
-        spent.attribute_residual(write_started.elapsed().as_secs_f64());
-        Ok((gen_id, spent))
+        Ok(gen_id)
     }
 }
 
