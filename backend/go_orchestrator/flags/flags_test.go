@@ -573,3 +573,70 @@ func TestStartupFlagsReachOnlyBoot(t *testing.T) {
 		t.Fatal("no startup flags in the catalogue; this test asserts nothing")
 	}
 }
+
+func TestLLMLocalToolSurfaceEnum(t *testing.T) {
+	reg, err := NewHarnessRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, origin, err := reg.String(LLMLocalToolSurface)
+	if err != nil {
+		t.Fatalf("String(%s): %v", LLMLocalToolSurface, err)
+	}
+	if got != ToolSurfaceDynamic || origin != OriginDefault {
+		t.Fatalf("default = (%q, %s), want (%q, %s)", got, origin, ToolSurfaceDynamic, OriginDefault)
+	}
+	for _, valid := range []string{ToolSurfaceFull, ToolSurfaceDynamic, ToolSurfaceCoreOnly} {
+		if err := reg.Set(Human, LLMLocalToolSurface, valid); err != nil {
+			t.Errorf("Set(%q) failed: %v", valid, err)
+		}
+		v, _, err := reg.String(LLMLocalToolSurface)
+		if err != nil || v != valid {
+			t.Errorf("after Set(%q), String() = (%q, %v)", valid, v, err)
+		}
+	}
+	for _, invalid := range []string{"", "minimal", "FULL"} {
+		err := reg.Set(Human, LLMLocalToolSurface, invalid)
+		if err == nil {
+			t.Errorf("Set(%q) succeeded, want validation error", invalid)
+			continue
+		}
+		for _, allowed := range []string{ToolSurfaceFull, ToolSurfaceDynamic, ToolSurfaceCoreOnly} {
+			if !strings.Contains(err.Error(), allowed) {
+				t.Errorf("error %q does not name allowed value %q", err.Error(), allowed)
+			}
+		}
+	}
+}
+
+func TestOptionalEmptyDefaultEnum(t *testing.T) {
+	r := New()
+	err := r.Define(Def{
+		Key:     "harness.tool_surface",
+		Kind:    KindEnum,
+		Default: "",
+		Values:  []string{ToolSurfaceFull, ToolSurfaceDynamic, ToolSurfaceCoreOnly},
+		Mutable: HumanOnly,
+	})
+	if err != nil {
+		t.Fatalf("Define optional enum failed: %v", err)
+	}
+	if got, _, err := r.String("harness.tool_surface"); err != nil || got != "" {
+		t.Fatalf("default = (%q, %v), want empty", got, err)
+	}
+	if err := r.Set(Human, "harness.tool_surface", ToolSurfaceCoreOnly); err != nil {
+		t.Fatalf("Set valid value failed: %v", err)
+	}
+	if err := r.Set(Human, "harness.tool_surface", ""); err != nil {
+		t.Fatalf("Set empty value to clear optional enum failed: %v", err)
+	}
+	err = r.Set(Human, "harness.tool_surface", "bogus")
+	if err == nil {
+		t.Fatal("Set invalid value succeeded, want error")
+	}
+	for _, allowed := range []string{ToolSurfaceFull, ToolSurfaceDynamic, ToolSurfaceCoreOnly} {
+		if !strings.Contains(err.Error(), allowed) {
+			t.Errorf("error %q does not name allowed value %q", err.Error(), allowed)
+		}
+	}
+}
