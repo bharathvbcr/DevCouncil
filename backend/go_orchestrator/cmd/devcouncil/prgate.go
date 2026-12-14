@@ -316,8 +316,8 @@ Exit codes:
 		expectedSessionID != "" || expectedEpoch > 0
 	if hasEvidenceFlags {
 		evidenceEval = runPRGateEvidenceCheck(ctx, rigorClient, dcverify.EvidenceCheckRequest{
-			ContractPath:             evidenceContract,
-			BundlePath:               evidenceBundle,
+			Contract:                 evidenceContract,
+			Bundle:                   evidenceBundle,
 			ArtifactsRoot:            evidenceArtifactsDir,
 			ExpectedContractSHA256:   expectedContractSHA,
 			ExpectedCapabilitySHA256: expectedCapSHA,
@@ -526,7 +526,7 @@ func runPRGateEvidenceCheck(ctx context.Context, client *dcverify.Client, req dc
 	if rep.Verdict != dcverify.EvidenceVerdictPassed {
 		return out
 	}
-	headSHA, passedTests, err := extractVerifiedBundleTestFacts(req.BundlePath, rep)
+	headSHA, passedTests, err := extractVerifiedBundleTestFacts(req.Bundle, rep)
 	if err != nil {
 		out.Err = err
 		return out
@@ -536,7 +536,7 @@ func runPRGateEvidenceCheck(ctx context.Context, client *dcverify.Client, req dc
 	return out
 }
 
-func extractVerifiedBundleTestFacts(bundlePath string, rep *dcverify.EvidenceReport) (string, []string, error) {
+func extractVerifiedBundleTestFacts(bundlePath string, rep *dcverify.EvidenceCheckResponse) (string, []string, error) {
 	f, err := os.Open(bundlePath)
 	if err != nil {
 		return "", nil, fmt.Errorf("open verified bundle: %w", err)

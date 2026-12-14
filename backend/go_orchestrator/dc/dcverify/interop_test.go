@@ -35,15 +35,14 @@ import (
 // and that the schema version it advertises is the one this repository's
 // protocol document names.
 
-// advertisedSchemaVersion is the number protocols/evidence/v1.md names when it
-// says the evidence protocol is advertised independently of
-// `dcverify health.schema_version=1`.
+// advertisedSchemaVersion is the number protocols/dcverify/v2.schema.json and
+// protocols/evidence/v1.md name for `dcverify health.schema_version=2`.
 //
 // It is pinned because it is a constant on both sides of a process boundary,
 // and the document is the side with no compiler. Raising it in Rust without
 // moving the document and the hosts that read it is precisely the drift that is
 // invisible from either side alone.
-const advertisedSchemaVersion = 1
+const advertisedSchemaVersion = 2
 
 // advertisedEvidenceSchema is the evidence-bundle schema version the same
 // protocol document describes. dcverify reports the set it accepts rather than
@@ -221,8 +220,8 @@ func TestEvidenceCheckInterop(t *testing.T) {
 		}
 
 		rep, err := c.EvidenceCheck(context.Background(), EvidenceCheckRequest{
-			ContractPath:             contractPath,
-			BundlePath:               filepath.Join(fixturesDir, "bundle.json"),
+			Contract:                 contractPath,
+			Bundle:                   filepath.Join(fixturesDir, "bundle.json"),
 			ArtifactsRoot:            fixturesDir,
 			ExpectedContractSHA256:   rawHash,
 			ExpectedCapabilitySHA256: exp.CapabilitySHA256,
@@ -236,8 +235,8 @@ func TestEvidenceCheckInterop(t *testing.T) {
 		if rep.Verdict != EvidenceVerdictPassed {
 			t.Fatalf("verdict = %q, want %q (issues=%+v criteria=%+v)", rep.Verdict, EvidenceVerdictPassed, rep.Issues, rep.Criteria)
 		}
-		if rep.EvidenceSchemaVersion != EvidenceSchemaVersion {
-			t.Errorf("evidence_schema_version = %d, want %d", rep.EvidenceSchemaVersion, EvidenceSchemaVersion)
+		if rep.EvidenceSchemaVersion == nil || *rep.EvidenceSchemaVersion != EvidenceSchemaVersion {
+			t.Errorf("evidence_schema_version = %v, want %d", rep.EvidenceSchemaVersion, EvidenceSchemaVersion)
 		}
 		if rep.ContractSHA256 != rawHash {
 			t.Errorf("contract_sha256 = %q, want %q", rep.ContractSHA256, rawHash)
@@ -260,8 +259,8 @@ func TestEvidenceCheckInterop(t *testing.T) {
 			t.Fatalf("FileSHA256Hex(differential-contract.json): %v", err)
 		}
 		rep, err := c.EvidenceCheck(context.Background(), EvidenceCheckRequest{
-			ContractPath:             contractPath,
-			BundlePath:               filepath.Join(fixturesDir, "differential-bundle-mismatch.json"),
+			Contract:                 contractPath,
+			Bundle:                   filepath.Join(fixturesDir, "differential-bundle-mismatch.json"),
 			ArtifactsRoot:            fixturesDir,
 			ExpectedContractSHA256:   contractHash,
 			ExpectedCapabilitySHA256: exp.CapabilitySHA256,
@@ -305,8 +304,8 @@ func TestEvidenceCheckInterop(t *testing.T) {
 		}
 
 		rep, err := c.EvidenceCheck(context.Background(), EvidenceCheckRequest{
-			ContractPath:             filepath.Join(fixturesDir, "contract.json"),
-			BundlePath:               incompletePath,
+			Contract:                 filepath.Join(fixturesDir, "contract.json"),
+			Bundle:                   incompletePath,
 			ArtifactsRoot:            fixturesDir,
 			ExpectedContractSHA256:   exp.ContractSHA256,
 			ExpectedCapabilitySHA256: exp.CapabilitySHA256,
@@ -335,8 +334,8 @@ func TestEvidenceCheckInterop(t *testing.T) {
 			t.Fatalf("write bad contract: %v", err)
 		}
 		rep, err := c.EvidenceCheck(context.Background(), EvidenceCheckRequest{
-			ContractPath:             badContract,
-			BundlePath:               filepath.Join(fixturesDir, "bundle.json"),
+			Contract:                 badContract,
+			Bundle:                   filepath.Join(fixturesDir, "bundle.json"),
 			ArtifactsRoot:            fixturesDir,
 			ExpectedContractSHA256:   exp.ContractSHA256,
 			ExpectedCapabilitySHA256: exp.CapabilitySHA256,

@@ -22,7 +22,9 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-func passedEvidenceFor(ids ...string) *dcverify.EvidenceReport {
+func evidenceSchemaPtr(v int) *int { return &v }
+
+func passedEvidenceFor(ids ...string) *dcverify.EvidenceCheckResponse {
 	criteria := make([]dcverify.EvidenceCriterionResult, 0, len(ids))
 	for _, id := range ids {
 		criteria = append(criteria, dcverify.EvidenceCriterionResult{
@@ -32,9 +34,9 @@ func passedEvidenceFor(ids ...string) *dcverify.EvidenceReport {
 			Reason:   "matched",
 		})
 	}
-	return &dcverify.EvidenceReport{
+	return &dcverify.EvidenceCheckResponse{
 		OK:                    true,
-		EvidenceSchemaVersion: dcverify.EvidenceSchemaVersion,
+		EvidenceSchemaVersion: evidenceSchemaPtr(dcverify.EvidenceSchemaVersion),
 		Verdict:               dcverify.EvidenceVerdictPassed,
 		ContractSHA256:        strings.Repeat("a", 64),
 		BundleSHA256:          strings.Repeat("b", 64),
@@ -231,37 +233,37 @@ func TestEvidenceBundleDischargesAutomatedCriteriaAndSetsEvidenceMode(t *testing
 func TestEvidenceBundleFailedIncompleteOrMissingCriterionBlocks(t *testing.T) {
 	cases := []struct {
 		name   string
-		report *dcverify.EvidenceReport
+		report *dcverify.EvidenceCheckResponse
 		err    error
 	}{
 		{
 			name: "criterion_failed",
-			report: &dcverify.EvidenceReport{
-				OK: true, EvidenceSchemaVersion: 1, Verdict: dcverify.EvidenceVerdictFailed,
+			report: &dcverify.EvidenceCheckResponse{
+				OK: true, EvidenceSchemaVersion: evidenceSchemaPtr(1), Verdict: dcverify.EvidenceVerdictFailed,
 				ContractSHA256: strings.Repeat("a", 64), BundleSHA256: strings.Repeat("b", 64), RunID: "run-1",
 				Criteria: []dcverify.EvidenceCriterionResult{{ID: "AC-1", Required: true, Verdict: dcverify.EvidenceVerdictFailed, Reason: "predicate_failed"}},
 			},
 		},
 		{
 			name: "criterion_incomplete",
-			report: &dcverify.EvidenceReport{
-				OK: true, EvidenceSchemaVersion: 1, Verdict: dcverify.EvidenceVerdictIncomplete,
+			report: &dcverify.EvidenceCheckResponse{
+				OK: true, EvidenceSchemaVersion: evidenceSchemaPtr(1), Verdict: dcverify.EvidenceVerdictIncomplete,
 				ContractSHA256: strings.Repeat("a", 64), BundleSHA256: strings.Repeat("b", 64), RunID: "run-1",
 				Criteria: []dcverify.EvidenceCriterionResult{{ID: "AC-1", Required: true, Verdict: dcverify.EvidenceVerdictIncomplete, Reason: "missing_fact"}},
 			},
 		},
 		{
 			name: "criterion_missing_from_bundle",
-			report: &dcverify.EvidenceReport{
-				OK: true, EvidenceSchemaVersion: 1, Verdict: dcverify.EvidenceVerdictPassed,
+			report: &dcverify.EvidenceCheckResponse{
+				OK: true, EvidenceSchemaVersion: evidenceSchemaPtr(1), Verdict: dcverify.EvidenceVerdictPassed,
 				ContractSHA256: strings.Repeat("a", 64), BundleSHA256: strings.Repeat("b", 64), RunID: "run-1",
 				Criteria: []dcverify.EvidenceCriterionResult{{ID: "OTHER-AC", Required: true, Verdict: dcverify.EvidenceVerdictPassed}},
 			},
 		},
 		{
 			name: "bundle_incomplete_even_if_criterion_passed",
-			report: &dcverify.EvidenceReport{
-				OK: true, EvidenceSchemaVersion: 1, Verdict: dcverify.EvidenceVerdictIncomplete,
+			report: &dcverify.EvidenceCheckResponse{
+				OK: true, EvidenceSchemaVersion: evidenceSchemaPtr(1), Verdict: dcverify.EvidenceVerdictIncomplete,
 				ContractSHA256: strings.Repeat("a", 64), BundleSHA256: strings.Repeat("b", 64), RunID: "run-1",
 				Criteria: []dcverify.EvidenceCriterionResult{{ID: "AC-1", Required: true, Verdict: dcverify.EvidenceVerdictPassed}},
 				Issues:   []dcverify.EvidenceIssue{{Code: "journal_incomplete", Verdict: dcverify.EvidenceVerdictIncomplete}},

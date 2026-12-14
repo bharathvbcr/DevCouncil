@@ -54,7 +54,7 @@ type EvidenceEvalInput struct {
 	// Provided is true when evidence inputs were supplied to pr-gate.
 	Provided bool
 	// Report is the validated dcverify evidence-check report when evaluation ran.
-	Report *dcverify.EvidenceReport
+	Report *dcverify.EvidenceCheckResponse
 	// Err is non-nil when evidence could not be loaded or dcverify evidence-check failed.
 	Err error
 	// HeadSHA is the commit SHA bound to the verified evidence bundle.
@@ -192,4 +192,5 @@ type Report struct {
 	Notices           []NoticeItem       `json:"notices"`
 	SensitivePaths    []string           `json:"sensitive_paths"`
 	DependencyPaths   []string           `json:"dependency_paths"`
+	UnscannedPaths    []string           `json:"unscanned_paths,omitempty"`
 }

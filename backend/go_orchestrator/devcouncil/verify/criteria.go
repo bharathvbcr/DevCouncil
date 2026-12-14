@@ -38,12 +38,17 @@ type criterionExecutor string
 // `passed` verdict for both the bundle and that specific criterion ID.
 const executorEvidence criterionExecutor = "evidence_bundle"
 
-// executorCommands discharges a criterion when the task's verification
-// commands (expected_tests, falling back to allowed_commands) all ran and
-// passed. That is task-level evidence, not a check of this criterion in
-// particular, so it is used only under an explicit AllowCoarseFallback opt-in
-// and is reported as a non-blocking coarse_acceptance_proof.
+// executorCommands discharges a static_check criterion when the task's
+// verification commands (expected_tests, falling back to allowed_commands) all
+// ran and passed. Under AllowCoarseFallback it is reported as a non-blocking
+// coarse_acceptance_proof.
 const executorCommands criterionExecutor = "verification_commands"
+
+// executorTestCommands discharges unit_test and integration_test criteria only
+// when all verification commands passed AND at least one of them is a
+// recognized, attested test-runner command (preventing trivial exit-0 commands
+// such as `true` from discharging test criteria).
+const executorTestCommands criterionExecutor = "test_runner_commands"
 
 // executorReview discharges a criterion from a recorded review
 // (dc.ReviewRecord) of exactly the content under verification; see
@@ -326,7 +331,7 @@ func dispatchCriteria(
 	commands []string,
 	commandsPassed bool,
 	reviews ReviewEvidence,
-	evidenceReport *dcverify.EvidenceReport,
+	evidenceReport *dcverify.EvidenceCheckResponse,
 	evidenceErr error,
 	allowCoarseFallback bool,
 ) ([]Gap, string) {
@@ -441,6 +446,7 @@ func dispatchCriteria(
 			}
 		case executor == executorEvidence:
 			automatedTotal++
+			requiresAttestedRunner := found.criterion.Method == dc.VerifyUnitTest || found.criterion.Method == dc.VerifyIntegrationTest
 			switch {
 			case evidenceErr != nil:
 				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
@@ -472,12 +478,14 @@ func dispatchCriteria(
 				default:
 					evidenceDischarged++
 				}
-			case allowCoarseFallback && commandsPassed:
+			case allowCoarseFallback && commandsPassed && (!requiresAttestedRunner || hasAttestedTestRunner(commands)):
 				coarseDischarged = append(coarseDischarged, acID)
 			case allowCoarseFallback:
 				why := "a verification command failed or could not run"
 				if len(commands) == 0 {
 					why = "the task has no expected_tests or allowed_commands to run"
+				} else if requiresAttestedRunner && commandsPassed {
+					why = "no attested test-runner command ran (commands such as 'true' cannot discharge " + method + " criteria)"
 				}
 				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
 					"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+why+".",
@@ -487,12 +495,16 @@ func dispatchCriteria(
 					"Acceptance criterion "+acID+" ("+method+") has no verified dcverify evidence bundle.",
 					[]string{"no verified evidence bundle supplied"}))
 			}
+		case executor == executorTestCommands && commandsPassed && hasAttestedTestRunner(commands):
+			coarseDischarged = append(coarseDischarged, acID)
 		case executor == executorCommands && commandsPassed:
 			coarseDischarged = append(coarseDischarged, acID)
 		default:
 			why := "a verification command failed or could not run"
 			if len(commands) == 0 {
 				why = "the task has no expected_tests or allowed_commands to run"
+			} else if executor == executorTestCommands && commandsPassed {
+				why = "no attested test-runner command ran (commands such as 'true' cannot discharge " + method + " criteria)"
 			}
 			gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
 				"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+why+".",
@@ -517,6 +529,15 @@ func dispatchCriteria(
 		mode = "evidence"
 	}
 	return gaps, mode
+}
+
+func hasAttestedTestRunner(commands []string) bool {
+	for _, cmd := range commands {
+		if len(classifyTestRunnerStages(cmd)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func unprovenCriterion(taskID, acID string, reqID, method *string, blocking bool, description string, evidence []string) Gap {
