@@ -661,14 +661,13 @@ func TestRefreshSkipsHostIntegrateWhenHostBinaryMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A runnable devmap: since #392 refresh always asks it to refresh the
+	// Claude plugins under RefreshHome, so a placeholder file would fail to
+	// execute. CLAUDE_CONFIG_DIR is cleared so that call cannot reach a real
+	// profile.
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	prefix := t.TempDir()
-	bindir := filepath.Join(prefix, "bin")
-	if err := os.MkdirAll(bindir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bindir, rustBinaryName("devmap")), []byte("fake"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	installRealDevmapInPrefix(t, prefix)
 
 	report := refreshInstalledAssets(prefix, Options{
 		Runner:      &fakeRunner{},
