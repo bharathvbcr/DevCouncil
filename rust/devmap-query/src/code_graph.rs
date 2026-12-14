@@ -816,6 +816,7 @@ fn graph_core(
             provenance.files_without_readable_source += 1;
         }
         let area = file_area(&ext.file_path);
+        let role = ext.effective_role().as_str();
         let community = communities
             .get(ext.file_path.as_str())
             .copied()
@@ -909,6 +910,7 @@ fn graph_core(
                 "line": line,
                 "end_line": end_line,
                 "area": area,
+                "role": role,
                 "language": ext.language,
                 "exported": symbol.is_exported,
                 "community": community,
@@ -1000,6 +1002,7 @@ fn graph_core(
                 "line": line,
                 "end_line": end_line,
                 "area": area,
+                "role": role,
                 "language": ext.language,
                 // An HTTP route is reached from outside the program by
                 // definition; there is no module boundary for it to be
@@ -1279,7 +1282,11 @@ pub fn build_code_graph_value(
         .iter()
         .map(|ext| ext.file_path.as_str())
         .collect();
-    let intel = devmap_analyze::graph_intel(edges, &churn, &known_files);
+    let file_roles: std::collections::BTreeMap<&str, devmap_extract::model::FileRole> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext.effective_role()))
+        .collect();
+    let intel = devmap_analyze::graph_intel_with_roles(edges, &churn, &known_files, &file_roles);
 
     let payload = json!({
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,
@@ -1349,6 +1356,7 @@ pub fn build_code_graph_value(
             "devmap_rust": {
                 "engine": CONSUMER_MAP_ENGINE,
                 "generation_id": freshness.generation_id,
+                "node_roles_persisted": true,
                 "analysis_status": analysis_status,
                 "dead_code_scope": "non_exempt_only",
                 "dead_code_exempt_omitted": provenance.dead_code_exempt_omitted,
@@ -2151,6 +2159,7 @@ mod tests {
                 "line",
                 "name",
                 "path",
+                "role",
             ],
             "GraphNode fields must match schema.py"
         );
@@ -3435,5 +3444,91 @@ mod tests {
         assert_eq!(meta["duplicate_route_ids_dropped"], json!(1));
         assert_eq!(meta["duplicate_node_ids_dropped"], json!(1));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(feature = "parse")]
+    fn code_graph_emits_persisted_node_roles_and_partitions_graph_intelligence_without_breaking_liveness(
+    ) {
+        let mut prod = extract_file("src/core.py", "def used_by_test():\n    return 1\n");
+        prod.file_role = Some(devmap_extract::model::FileRole::Production);
+
+        let mut test_file = extract_file(
+            "src/core_tests.py",
+            "from src.core import used_by_test\ndef test_used():\n    return used_by_test()\n",
+        );
+        test_file.file_role = Some(devmap_extract::model::FileRole::Test);
+
+        let edges = vec![
+            ResolvedEdge {
+                source_file: "src/core_tests.py".to_string(),
+                target_file: "src/core.py".to_string(),
+                source_symbol: "src/core_tests.py::test_used".to_string(),
+                target_symbol: "src/core.py::used_by_test".to_string(),
+                edge_kind: EdgeKind::Calls,
+                confidence: Confidence::DETERMINISTIC,
+                resolution: None,
+                details: None,
+                evidence: None,
+            },
+            ResolvedEdge {
+                source_file: "src/core_tests.py".to_string(),
+                target_file: "src/core.py".to_string(),
+                source_symbol: "src/core_tests.py".to_string(),
+                target_symbol: "src/core.py".to_string(),
+                edge_kind: EdgeKind::Imports,
+                confidence: Confidence::DETERMINISTIC,
+                resolution: None,
+                details: None,
+                evidence: None,
+            },
+        ];
+
+        let extractions = [prod, test_file];
+        let resolution = devmap_resolve::ResolutionResult {
+            edges: edges.clone(),
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+        // Liveness runs on the full graph: `used_by_test` is called by `core_tests.py`
+        // so it must NOT be reported dead.
+        assert!(
+            !analysis
+                .dead_symbols
+                .iter()
+                .any(|d| d.symbol_name.ends_with("::used_by_test")),
+            "test callers must still keep production symbols alive"
+        );
+
+        let json =
+            generate_code_graph_json(&extractions, &analysis, &edges, &freshness(), None).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(
+            value["meta"]["devmap_rust"]["node_roles_persisted"],
+            json!(true)
+        );
+
+        let nodes = value["nodes"].as_array().unwrap();
+        let prod_node = nodes
+            .iter()
+            .find(|n| n["path"] == "src/core.py")
+            .expect("production node present");
+        let test_node = nodes
+            .iter()
+            .find(|n| n["path"] == "src/core_tests.py")
+            .expect("test node present");
+        assert_eq!(prod_node["role"], json!("production"));
+        assert_eq!(test_node["role"], json!("test"));
+
+        // graph_intelligence must exclude test-only edges and test nodes.
+        let god_nodes = value["meta"]["god_nodes"].as_array().unwrap();
+        assert!(
+            god_nodes.iter().all(|g| g["path"] != "src/core_tests.py"),
+            "test files must not appear in god_nodes: {god_nodes:?}"
+        );
     }
 }

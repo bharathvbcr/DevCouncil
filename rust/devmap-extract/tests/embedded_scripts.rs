@@ -1137,8 +1137,10 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // ObjC `-`/`+` & category IDs, and `.mm` C++ member recovery (see cache.rs).
     // v107 adds the Rust lane: `method_impls` and `cfg_attr_spans` split from
     // `cfg_spans` in `RustScopeFacts` (see cache.rs).
+    // v110 stamps `Extraction::file_role` (`production` vs `test`) at extraction
+    // time using the updated `is_test_path` rule (including plural `*_tests.*`).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "109",
+        EXTRACTION_SCHEMA_VERSION, "110",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

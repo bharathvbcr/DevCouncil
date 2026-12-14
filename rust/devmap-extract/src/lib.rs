@@ -1557,6 +1557,7 @@ pub fn extract_file_with_budget(
     budget: std::time::Duration,
 ) -> Extraction {
     let mut extraction = extract_file_unfiltered(path, source, budget);
+    extraction.file_role = Some(model::FileRole::classify_path(&extraction.file_path));
     secret::withhold_secret_values(&mut extraction);
     extraction
 }

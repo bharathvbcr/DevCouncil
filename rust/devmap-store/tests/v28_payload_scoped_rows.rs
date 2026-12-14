@@ -247,6 +247,7 @@ fn a_v27_store_migrates_with_every_generation_reading_the_same_rows() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V30_TO_V29).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V29_TO_V28).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V28_TO_V27).unwrap();
@@ -347,6 +348,7 @@ fn a_migration_that_fails_part_way_leaves_the_v27_store_untouched() {
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V30_TO_V29).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V29_TO_V28).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V28_TO_V27).unwrap();

@@ -189,6 +189,8 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V30_TO_V31: `file_rows.file_role`.
+        31 => v27_shape::REDUCE_V31_TO_V30,
         // MIGRATION_V29_TO_V30: `generations.policy_rule_set`.
         30 => v27_shape::REDUCE_V30_TO_V29,
         // MIGRATION_V28_TO_V29: `entry_wiring_json`. The frames in
@@ -1566,6 +1568,56 @@ fn migrating_the_ledger_preserves_every_column_and_not_only_the_count() {
     assert_eq!(
         pool_after, pool_before,
         "the migrated pool must hold one row per distinct text"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v30_to_v31_migration_backfills_file_role_for_production_and_test_paths() {
+    let dir = tmp_dir("v30_file_role_backfill");
+    let db_path = dir.join("devmap.sqlite");
+
+    // Start from a current store, insert production + plural test rows, reduce to v30,
+    // and reopen through Store::open to exercise migrate_to_v31.
+    seed_current_store(&db_path);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO paths (id, path) VALUES (4, 'src/service_tests.rs');
+            INSERT INTO file_rows (file_id, payload_id, file_role, valid_from, valid_to)
+            VALUES (4, 1, 'test', 1, NULL);
+            "#,
+        )
+        .unwrap();
+        reduce_one_rung(&conn, 31);
+        conn.pragma_update(None, "user_version", 30).unwrap();
+    }
+
+    drop(Store::open(&db_path).expect("v30 store must migrate cleanly to v31"));
+
+    let conn = Connection::open(&db_path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.path, f.file_role
+               FROM file_rows f
+               JOIN paths p ON p.id = f.file_id
+              ORDER BY p.path",
+        )
+        .unwrap();
+    let roles: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        roles.contains(&("a.py".to_string(), "production".to_string())),
+        "production path should backfill as production: {roles:?}"
+    );
+    assert!(
+        roles.contains(&("src/service_tests.rs".to_string(), "test".to_string())),
+        "plural test path should backfill as test: {roles:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);

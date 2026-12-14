@@ -64,14 +64,32 @@ pub fn detect_communities(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
 ) -> CommunityDetection {
+    // Persisted file roles from extraction; fallback to path classification
+    // only for edge endpoints not present in `extractions`.
+    let file_roles: BTreeMap<&str, FileRole> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext.effective_role()))
+        .collect();
+    let is_production = |path: &str| -> bool {
+        file_roles
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| FileRole::classify_path(path))
+            .is_production()
+    };
+
     // Sorted node index; ordering is the determinism anchor for everything below.
     let mut names: BTreeSet<String> = BTreeSet::new();
     for ext in extractions {
-        names.insert(ext.file_path.clone());
+        if ext.is_production_file() {
+            names.insert(ext.file_path.clone());
+        }
     }
     for edge in &resolution.edges {
-        names.insert(edge.source_file.clone());
-        names.insert(edge.target_file.clone());
+        if is_production(&edge.source_file) && is_production(&edge.target_file) {
+            names.insert(edge.source_file.clone());
+            names.insert(edge.target_file.clone());
+        }
     }
     let names: Vec<String> = names.into_iter().collect();
     if names.is_empty() {
@@ -87,10 +105,14 @@ pub fn detect_communities(
         .map(|(i, n)| (n.as_str(), i))
         .collect();
 
-    // Edge weight is call multiplicity: every resolved edge between two files
-    // adds one, so heavily-coupled file pairs resist being split apart.
+    // Edge weight is call multiplicity: every resolved edge between two
+    // production files adds one, so heavily-coupled file pairs resist being
+    // split apart.
     let mut weights: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     for edge in &resolution.edges {
+        if !is_production(&edge.source_file) || !is_production(&edge.target_file) {
+            continue;
+        }
         let (Some(&s), Some(&t)) = (
             index.get(edge.source_file.as_str()),
             index.get(edge.target_file.as_str()),
@@ -441,5 +463,73 @@ mod ceiling_tests {
         let (labels, converged) = louvain(&graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
         assert_eq!(labels.len(), 3);
         assert!(converged, "nothing to optimise is a complete answer");
+    }
+
+    #[test]
+    #[cfg(feature = "parse")]
+    fn detect_communities_partitions_production_subgraph_using_persisted_role() {
+        use devmap_extract::extract_file;
+        use devmap_extract::model::{Confidence, EdgeKind, FileRole};
+
+        let mut prod_a = extract_file("src/a.rs", "pub fn f() {}\n");
+        prod_a.file_role = Some(FileRole::Production);
+        let mut prod_b = extract_file("src/b.rs", "pub fn g() {}\n");
+        prod_b.file_role = Some(FileRole::Production);
+        let mut test_plural = extract_file("src/a_tests.rs", "fn t() {}\n");
+        test_plural.file_role = Some(FileRole::Test);
+        // Persisted role overrides path heuristics: even a non-test-looking path
+        // stamped as FileRole::Test must be excluded from production communities.
+        let mut persisted_test = extract_file("src/harness_helper.rs", "fn h() {}\n");
+        persisted_test.file_role = Some(FileRole::Test);
+
+        let resolution = ResolutionResult {
+            edges: vec![
+                ResolvedEdge {
+                    source_file: "src/a.rs".to_string(),
+                    target_file: "src/b.rs".to_string(),
+                    source_symbol: "src/a.rs::f".to_string(),
+                    target_symbol: "src/b.rs::g".to_string(),
+                    edge_kind: EdgeKind::Calls,
+                    confidence: Confidence::DETERMINISTIC,
+                    resolution: None,
+                    details: None,
+                    evidence: None,
+                },
+                ResolvedEdge {
+                    source_file: "src/a_tests.rs".to_string(),
+                    target_file: "src/a.rs".to_string(),
+                    source_symbol: "src/a_tests.rs::t".to_string(),
+                    target_symbol: "src/a.rs::f".to_string(),
+                    edge_kind: EdgeKind::Calls,
+                    confidence: Confidence::DETERMINISTIC,
+                    resolution: None,
+                    details: None,
+                    evidence: None,
+                },
+                ResolvedEdge {
+                    source_file: "src/harness_helper.rs".to_string(),
+                    target_file: "src/b.rs".to_string(),
+                    source_symbol: "src/harness_helper.rs::h".to_string(),
+                    target_symbol: "src/b.rs::g".to_string(),
+                    edge_kind: EdgeKind::Calls,
+                    confidence: Confidence::DETERMINISTIC,
+                    resolution: None,
+                    details: None,
+                    evidence: None,
+                },
+            ],
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+
+        let outcome =
+            detect_communities(&[prod_a, prod_b, test_plural, persisted_test], &resolution);
+        let members: Vec<&str> = outcome
+            .communities
+            .iter()
+            .flat_map(|c| c.members.iter().map(String::as_str))
+            .collect();
+        assert_eq!(members, vec!["src/a.rs", "src/b.rs"]);
     }
 }

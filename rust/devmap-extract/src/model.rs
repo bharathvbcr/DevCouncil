@@ -2418,6 +2418,84 @@ pub struct Extraction {
     /// assume the file has zero `using` directives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csharp_using_extracted: bool,
+    /// Persisted production-versus-test classification stamped once during
+    /// extraction from [`crate::languages::is_test_path`].
+    ///
+    /// `None` only on legacy extractions deserialized from before schema v110;
+    /// callers should read [`Self::effective_role`] so both stamped and legacy
+    /// extractions resolve through one rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_role: Option<FileRole>,
+}
+
+/// Persisted role of an indexed file: production source/asset versus test suite.
+///
+/// Classified once at extraction time using [`crate::languages::is_test_path`]
+/// so downstream analyzers (clustering, graph intel, subsystem coupling, and
+/// Go write-gate adjacency) read one persisted role instead of duplicating
+/// path-matching heuristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileRole {
+    Production,
+    Test,
+}
+
+impl FileRole {
+    /// Classify a repository-relative path using the canonical DevMap rule.
+    pub fn classify_path(path: &str) -> Self {
+        if crate::languages::is_test_path(path) {
+            Self::Test
+        } else {
+            Self::Production
+        }
+    }
+
+    /// Canonical persisted string representation (`"production"` or `"test"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Test => "test",
+        }
+    }
+
+    /// Parse a persisted role string, returning `None` for unrecognized values.
+    pub fn from_persisted(value: &str) -> Option<Self> {
+        match value {
+            "production" => Some(Self::Production),
+            "test" => Some(Self::Test),
+            _ => None,
+        }
+    }
+
+    /// Whether this role represents a test file.
+    pub const fn is_test(self) -> bool {
+        matches!(self, Self::Test)
+    }
+
+    /// Whether this role represents a production file.
+    pub const fn is_production(self) -> bool {
+        matches!(self, Self::Production)
+    }
+}
+
+impl Extraction {
+    /// Returns the persisted [`FileRole`] when stamped, falling back to
+    /// [`FileRole::classify_path`] for legacy extractions predating schema v110.
+    pub fn effective_role(&self) -> FileRole {
+        self.file_role
+            .unwrap_or_else(|| FileRole::classify_path(&self.file_path))
+    }
+
+    /// Whether this extraction belongs to the test suite.
+    pub fn is_test_file(&self) -> bool {
+        self.effective_role().is_test()
+    }
+
+    /// Whether this extraction belongs to production code/assets.
+    pub fn is_production_file(&self) -> bool {
+        self.effective_role().is_production()
+    }
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -3742,5 +3820,60 @@ mod go_interface_exemption_tests {
             }),
             "call-kind references without a binding are still dropped"
         );
+    }
+
+    #[test]
+    fn file_role_classifies_production_canonical_and_plural_test_paths() {
+        assert_eq!(FileRole::classify_path("src/app.rs"), FileRole::Production);
+        assert_eq!(FileRole::classify_path("src/app_test.rs"), FileRole::Test);
+        assert_eq!(FileRole::classify_path("src/app_tests.rs"), FileRole::Test);
+        assert_eq!(FileRole::classify_path("src/app.tests.ts"), FileRole::Test);
+        assert_eq!(FileRole::classify_path("src/app-tests.js"), FileRole::Test);
+        assert_eq!(
+            FileRole::classify_path("tests/integration.py"),
+            FileRole::Test
+        );
+        assert_eq!(FileRole::from_persisted("test"), Some(FileRole::Test));
+        assert_eq!(
+            FileRole::from_persisted("production"),
+            Some(FileRole::Production)
+        );
+        assert_eq!(FileRole::from_persisted("unknown"), None);
+    }
+
+    #[test]
+    #[cfg(feature = "parse")]
+    fn extract_file_stamps_persisted_file_role() {
+        let prod = crate::extract_file("src/service.rs", "pub fn run() {}\n");
+        assert_eq!(prod.file_role, Some(FileRole::Production));
+        assert!(prod.is_production_file());
+        assert!(!prod.is_test_file());
+
+        let plural_test = crate::extract_file("src/service_tests.rs", "fn t() {}\n");
+        assert_eq!(plural_test.file_role, Some(FileRole::Test));
+        assert!(plural_test.is_test_file());
+        assert!(!plural_test.is_production_file());
+    }
+
+    #[test]
+    #[cfg(feature = "parse")]
+    fn legacy_extraction_without_file_role_falls_back_to_path_classification() {
+        let mut prod = crate::extract_file("src/core.py", "def run(): pass\n");
+        prod.file_role = None;
+        let json = serde_json::to_string(&prod).unwrap();
+        assert!(
+            !json.contains("file_role"),
+            "None file_role should be omitted on serialize"
+        );
+        let decoded: Extraction = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.file_role, None);
+        assert_eq!(decoded.effective_role(), FileRole::Production);
+
+        let mut test_ext = crate::extract_file("src/core_tests.rs", "fn t() {}\n");
+        test_ext.file_role = None;
+        let decoded_test: Extraction =
+            serde_json::from_str(&serde_json::to_string(&test_ext).unwrap()).unwrap();
+        assert_eq!(decoded_test.file_role, None);
+        assert_eq!(decoded_test.effective_role(), FileRole::Test);
     }
 }

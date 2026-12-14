@@ -87,12 +87,12 @@ var ErrUnknownCompactLayout = errors.New("interned code graph layout this build 
 
 // The columns this package reads, in the order the row constructors expect.
 var (
-	nodeColumns = []string{"id", "kind", "path", "area", "community"}
+	nodeColumns = []string{"id", "kind", "path", "area", "community", "role"}
 	edgeColumns = []string{"source", "target", "kind", "confidence"}
 )
 
 func nodeFromCells(cells []string) node {
-	return node{ID: cells[0], Kind: cells[1], Path: cells[2], Area: cells[3], Community: cells[4]}
+	return node{ID: cells[0], Kind: cells[1], Path: cells[2], Area: cells[3], Community: cells[4], Role: cells[5]}
 }
 
 func edgeFromCells(cells []string) edge {

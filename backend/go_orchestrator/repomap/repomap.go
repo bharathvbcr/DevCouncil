@@ -65,6 +65,7 @@ type node struct {
 	Kind      string `json:"kind"`
 	Path      string `json:"path"`
 	Area      string `json:"area"`
+	Role      string `json:"role"`
 	Community string `json:"community"`
 }
 
@@ -155,6 +156,7 @@ type graph struct {
 			RouteNodes               *int              `json:"route_nodes"`
 			DuplicateRouteIDsDropped *int              `json:"duplicate_route_ids_dropped"`
 			InventoryCappedFrom      *int              `json:"inventory_capped_from"`
+			NodeRolesPersisted       *bool             `json:"node_roles_persisted"`
 			Unavailable              map[string]string `json:"unavailable"`
 		} `json:"devmap_rust"`
 	} `json:"meta"`
@@ -212,8 +214,9 @@ type Provenance struct {
 	// route ids. The index counts symbols and never routes, so the node-count
 	// check takes both out before it compares. Nil when the producer predates
 	// them.
-	RouteNodes               *int `json:"route_nodes,omitempty"`
-	DuplicateRouteIDsDropped *int `json:"duplicate_route_ids_dropped,omitempty"`
+	RouteNodes               *int  `json:"route_nodes,omitempty"`
+	DuplicateRouteIDsDropped *int  `json:"duplicate_route_ids_dropped,omitempty"`
+	NodeRolesPersisted       *bool `json:"node_roles_persisted,omitempty"`
 }
 
 // Map answers the two questions the neighbour rung asks.
@@ -501,9 +504,17 @@ func build(g graph) *Map {
 		capped := *c
 		m.prov.InventoryCappedFrom = &capped
 	}
+	if p := rust.NodeRolesPersisted; p != nil {
+		persisted := *p
+		m.prov.NodeRolesPersisted = &persisted
+	}
 
 	// nodeArea covers every node, not only files, because edges join symbols.
+	// nodeIsTest tracks persisted test roles (falling back to the shared
+	// protocols/test-paths/v1.json rule for legacy artifacts predating node
+	// roles) so test edges never inflate write-gate adjacency.
 	nodeArea := make(map[string]string, len(g.Nodes))
+	nodeIsTest := make(map[string]bool, len(g.Nodes))
 	for _, n := range g.Nodes {
 		area := normalize(n.Area)
 		if area != "" {
@@ -516,6 +527,11 @@ func build(g graph) *Map {
 			area = path.Dir(normalize(n.Path))
 		}
 		nodeArea[n.ID] = area
+		if n.Role != "" {
+			nodeIsTest[n.ID] = n.Role == "test"
+		} else {
+			nodeIsTest[n.ID] = isTestPath(n.Path)
+		}
 		if p := normalize(n.Path); p != "" {
 			// A file node is authoritative for its own path; a symbol node
 			// only fills a gap, so a file's area is never overwritten by a
@@ -533,6 +549,9 @@ func build(g graph) *Map {
 
 	for _, e := range g.Edges {
 		if !couplingKinds[e.Kind] {
+			continue
+		}
+		if nodeIsTest[e.Source] || nodeIsTest[e.Target] {
 			continue
 		}
 		from, okFrom := nodeArea[e.Source]

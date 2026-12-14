@@ -957,7 +957,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 stamps `Extraction::file_role` (`production` vs `test`) once during
+/// extraction using the updated `is_test_path` rule (including plural
+/// `_tests.`, `.tests.`, and `-tests.` infixes) so downstream graph analyzers
+/// and artifacts read the persisted role rather than re-running path heuristics.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "110";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

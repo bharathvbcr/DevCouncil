@@ -191,19 +191,49 @@ fn is_package_init(path: &str) -> bool {
 /// unindexable one; scoring those would put paths in the artifact that no other
 /// list in it mentions, which is the Python original's `if path not in
 /// file_paths` rule and the reason it exists.
+fn is_production_file(
+    path: &str,
+    file_roles: &BTreeMap<&str, devmap_extract::model::FileRole>,
+) -> bool {
+    file_roles
+        .get(path)
+        .copied()
+        .unwrap_or_else(|| devmap_extract::model::FileRole::classify_path(path))
+        .is_production()
+}
+
+/// Partitioned graph intelligence using persisted [`devmap_extract::model::FileRole`]
+/// classifications.
+pub fn graph_intel_with_roles(
+    edges: &[ResolvedEdge],
+    churn: &FileChurn,
+    known_files: &BTreeSet<&str>,
+    file_roles: &BTreeMap<&str, devmap_extract::model::FileRole>,
+) -> GraphIntel {
+    GraphIntel::default()
+        .with_god_nodes(edges, file_roles)
+        .with_import_cycles(edges, file_roles)
+        .with_hotspots(edges, churn, known_files, file_roles)
+}
+
 pub fn graph_intel(
     edges: &[ResolvedEdge],
     churn: &FileChurn,
     known_files: &BTreeSet<&str>,
 ) -> GraphIntel {
-    GraphIntel::default()
-        .with_god_nodes(edges)
-        .with_import_cycles(edges)
-        .with_hotspots(edges, churn, known_files)
+    let file_roles: BTreeMap<&str, devmap_extract::model::FileRole> = known_files
+        .iter()
+        .map(|&path| (path, devmap_extract::model::FileRole::classify_path(path)))
+        .collect();
+    graph_intel_with_roles(edges, churn, known_files, &file_roles)
 }
 
 impl GraphIntel {
-    fn with_god_nodes(mut self, edges: &[ResolvedEdge]) -> Self {
+    fn with_god_nodes(
+        mut self,
+        edges: &[ResolvedEdge],
+        file_roles: &BTreeMap<&str, devmap_extract::model::FileRole>,
+    ) -> Self {
         // BTreeMap, not HashMap: the ranking is emitted into an artifact whose
         // bytes must be identical for two renderings of one generation (R4),
         // and a degree tie broken by hash order is exactly how that fails.
@@ -214,18 +244,23 @@ impl GraphIntel {
             if !is_metric_edge(edge) {
                 continue;
             }
+            if !is_production_file(&edge.source_file, file_roles)
+                || !is_production_file(&edge.target_file, file_roles)
+            {
+                continue;
+            }
             let (source, target) = (edge.source_symbol.as_str(), edge.target_symbol.as_str());
             *degree.entry(source).or_insert(0) += 1;
             *degree.entry(target).or_insert(0) += 1;
             *fan_out.entry(source).or_insert(0) += 1;
             *fan_in.entry(target).or_insert(0) += 1;
         }
-        // Test files are excluded, not merely down-weighted. A shared fixture
-        // or mock accumulates enormous fan-in and would crowd out every real
-        // hub, which is the failure the Python original names in its docstring.
+        // Test files are excluded via persisted file roles, not merely
+        // down-weighted. A shared fixture or mock accumulates enormous fan-in
+        // and would crowd out every real hub.
         let mut ranked: Vec<(&str, u32)> = degree
             .into_iter()
-            .filter(|(id, _)| !devmap_extract::languages::is_test_path(file_of(id)))
+            .filter(|(id, _)| is_production_file(file_of(id), file_roles))
             .collect();
         // By degree descending, then by id ascending. The second key is not
         // cosmetic: without it a tie is resolved by whatever order the map
@@ -249,9 +284,14 @@ impl GraphIntel {
         self
     }
 
-    fn with_import_cycles(mut self, edges: &[ResolvedEdge]) -> Self {
-        // File-level import edges only. A symbol-level edge cannot make a file
-        // cycle, and a self-import is not one either.
+    fn with_import_cycles(
+        mut self,
+        edges: &[ResolvedEdge],
+        file_roles: &BTreeMap<&str, devmap_extract::model::FileRole>,
+    ) -> Self {
+        // File-level production import edges only. A symbol-level edge cannot
+        // make a file cycle, and a self-import or test-file import is not one
+        // either.
         let mut index_of: BTreeMap<&str, u32> = BTreeMap::new();
         let mut names: Vec<&str> = Vec::new();
         let mut pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -260,7 +300,12 @@ impl GraphIntel {
                 continue;
             }
             let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
-            if source == target || is_package_init(source) || is_package_init(target) {
+            if source == target
+                || is_package_init(source)
+                || is_package_init(target)
+                || !is_production_file(source, file_roles)
+                || !is_production_file(target, file_roles)
+            {
                 continue;
             }
             let source_index = match index_of.get(source) {
@@ -332,6 +377,7 @@ impl GraphIntel {
         edges: &[ResolvedEdge],
         churn: &FileChurn,
         known_files: &BTreeSet<&str>,
+        file_roles: &BTreeMap<&str, devmap_extract::model::FileRole>,
     ) -> Self {
         self.hotspots_computed = churn.computed;
         self.hotspots_unavailable_reason = churn.unavailable_reason.clone();
@@ -340,19 +386,20 @@ impl GraphIntel {
             return self;
         }
 
-        // File-level import fan-in, deduplicated by (importer, imported): a
-        // file that imports five symbols from another is one importer of it,
-        // not five. The Python original reached the same number by counting
-        // only edges whose *both* endpoints were file nodes; this counts the
-        // distinct file pairs behind every import edge, which is the same
-        // question asked of a model that carries the file on every edge.
+        // File-level production import fan-in, deduplicated by (importer, imported):
+        // a file that imports five symbols from another is one importer of it,
+        // not five. Test files are excluded so test imports do not inflate
+        // production refactor risk.
         let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
         for edge in edges {
             if edge.edge_kind != EdgeKind::Imports {
                 continue;
             }
             let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
-            if source == target {
+            if source == target
+                || !is_production_file(source, file_roles)
+                || !is_production_file(target, file_roles)
+            {
                 continue;
             }
             pairs.insert((source, target));
@@ -365,11 +412,12 @@ impl GraphIntel {
         let mut scored: Vec<Hotspot> = churn
             .commits_by_path
             .iter()
-            // Only files this generation indexed. Churn names every path git
-            // touched, including ones deleted since and ones no extractor can
-            // read; a hotspot the rest of the artifact has never heard of is
-            // not actionable.
-            .filter(|(path, _)| known_files.contains(path.as_str()))
+            // Only production files this generation indexed. Churn names every
+            // path git touched, including deleted, unindexed, and test files;
+            // only production files belong in production refactor hotspots.
+            .filter(|(path, _)| {
+                known_files.contains(path.as_str()) && is_production_file(path.as_str(), file_roles)
+            })
             .map(|(path, commits)| {
                 let inbound = fan_in.get(path.as_str()).copied().unwrap_or(0);
                 let raw = f64::from(*commits) * (1.0 + f64::from(inbound).ln_1p());
@@ -556,5 +604,103 @@ mod tests {
         assert_eq!(name_of("a/b.py::Klass::method"), "method");
         assert_eq!(file_of("a/b.py"), "a/b.py");
         assert_eq!(name_of("a/b.py"), "a/b.py");
+    }
+
+    #[test]
+    fn graph_intel_with_roles_excludes_test_nodes_and_edges_from_god_nodes_cycles_and_hotspots() {
+        use devmap_extract::model::{Confidence, FileRole};
+
+        let mut roles = BTreeMap::new();
+        roles.insert("src/prod_a.py", FileRole::Production);
+        roles.insert("src/prod_b.py", FileRole::Production);
+        roles.insert("src/prod_a_tests.py", FileRole::Test);
+        // Persisted role override: path looks like production, role is Test.
+        roles.insert("src/custom_harness.py", FileRole::Test);
+
+        let call_edge =
+            |src_file: &str, src_sym: &str, tgt_file: &str, tgt_sym: &str| ResolvedEdge {
+                source_file: src_file.to_string(),
+                target_file: tgt_file.to_string(),
+                source_symbol: src_sym.to_string(),
+                target_symbol: tgt_sym.to_string(),
+                edge_kind: EdgeKind::Calls,
+                confidence: Confidence::DETERMINISTIC,
+                resolution: None,
+                details: None,
+                evidence: None,
+            };
+
+        let edges = vec![
+            // Production cycle: prod_a <-> prod_b
+            import_edge("src/prod_a.py", "src/prod_b.py"),
+            import_edge("src/prod_b.py", "src/prod_a.py"),
+            // Test-involved cycle: prod_a <-> prod_a_tests (must be excluded)
+            import_edge("src/prod_a_tests.py", "src/prod_a.py"),
+            import_edge("src/prod_a.py", "src/prod_a_tests.py"),
+            // Test-involved cycle with persisted role override (must be excluded)
+            import_edge("src/custom_harness.py", "src/prod_b.py"),
+            import_edge("src/prod_b.py", "src/custom_harness.py"),
+            // Calls from tests into prod_a must not inflate god_nodes fan-in or hotspots fan-in
+            call_edge(
+                "src/prod_a_tests.py",
+                "src/prod_a_tests.py::test_x",
+                "src/prod_a.py",
+                "src/prod_a.py::core",
+            ),
+            call_edge(
+                "src/custom_harness.py",
+                "src/custom_harness.py::run",
+                "src/prod_a.py",
+                "src/prod_a.py::core",
+            ),
+            // One production call into prod_a::core
+            call_edge(
+                "src/prod_b.py",
+                "src/prod_b.py::caller",
+                "src/prod_a.py",
+                "src/prod_a.py::core",
+            ),
+        ];
+
+        let churn = churn_of(&[
+            ("src/prod_a.py", 5),
+            ("src/prod_b.py", 2),
+            ("src/prod_a_tests.py", 50),
+            ("src/custom_harness.py", 40),
+        ]);
+        let known: BTreeSet<&str> = roles.keys().copied().collect();
+
+        let intel = graph_intel_with_roles(&edges, &churn, &known, &roles);
+
+        // Hotspots: only production files appear, and prod_a fan_in counts only prod_b (1),
+        // not prod_a_tests.py.
+        let hotspot_paths: Vec<&str> = intel.hotspots.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(hotspot_paths, vec!["src/prod_a.py", "src/prod_b.py"]);
+        let prod_a_hotspot = intel
+            .hotspots
+            .iter()
+            .find(|h| h.path == "src/prod_a.py")
+            .unwrap();
+        assert_eq!(prod_a_hotspot.fan_in, 1);
+
+        // God nodes: only production symbols appear, and core's fan-in is 1 (not 3).
+        assert!(intel
+            .god_nodes
+            .iter()
+            .all(|g| g.path != "src/prod_a_tests.py" && g.path != "src/custom_harness.py"));
+        let core_god = intel
+            .god_nodes
+            .iter()
+            .find(|g| g.id == "src/prod_a.py::core")
+            .unwrap();
+        assert_eq!(core_god.fan_in, 1);
+        assert_eq!(core_god.degree, 1);
+
+        // Circular imports: only the production cycle (prod_a <-> prod_b) is reported.
+        assert_eq!(intel.circular_imports.len(), 1);
+        assert_eq!(
+            intel.circular_imports[0].nodes,
+            vec!["src/prod_a.py", "src/prod_b.py"]
+        );
     }
 }

@@ -211,6 +211,11 @@ fn lean_manifest(
     entry_roots.truncate(ENTRY_ROOT_CAP);
     important_files.truncate(IMPORTANT_FILE_CAP);
 
+    let file_roles: BTreeMap<&str, devmap_extract::model::FileRole> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext.effective_role()))
+        .collect();
+
     let mut sorted_comms = analysis.communities.clone();
     sorted_comms.sort_by(|a, b| {
         b.members
@@ -221,11 +226,22 @@ fn lean_manifest(
     });
 
     for comm in sorted_comms.into_iter().take(SUBSYSTEM_CAP) {
-        if let Some(first_member) = comm.members.first() {
+        let prod_members: Vec<&String> = comm
+            .members
+            .iter()
+            .filter(|path| {
+                file_roles
+                    .get(path.as_str())
+                    .copied()
+                    .unwrap_or_else(|| devmap_extract::model::FileRole::classify_path(path))
+                    .is_production()
+            })
+            .collect();
+        if let Some(first_member) = prod_members.first() {
             subsystems.push(SubsystemEntry {
                 name: comm.name.clone(),
-                path: first_member.clone(),
-                entry_points: comm.members.iter().take(2).cloned().collect(),
+                path: (*first_member).clone(),
+                entry_points: prod_members.iter().take(2).map(|p| (*p).clone()).collect(),
             });
         }
     }
@@ -305,10 +321,12 @@ fn consumer_manifest_json(
         // (which reads `summary` off *subsystems*, a different structure that
         // keeps its own). A field that always holds the same empty value is
         // bytes in a file agents are told to open, and nothing else.
+        let role = ext.effective_role();
         files.push(json!({
             "path": ext.file_path,
             "area": file_area(&ext.file_path),
-            "kind": file_kind(&ext.file_path, lang),
+            "kind": file_kind(&ext.file_path, lang, role),
+            "role": role.as_str(),
             "language": lang,
         }));
     }
@@ -368,6 +386,10 @@ fn consumer_manifest_json(
         .iter()
         .map(|ext| ext.file_path.as_str())
         .collect();
+    let file_roles: BTreeMap<&str, devmap_extract::model::FileRole> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext.effective_role()))
+        .collect();
     let mut seen_areas: BTreeSet<String> = BTreeSet::new();
     let kept: Vec<(&SubsystemEntry, String)> = lean
         .subsystems
@@ -378,7 +400,14 @@ fn consumer_manifest_json(
                 return None;
             }
             let prefix = format!("{area}/");
-            if !file_paths.iter().any(|path| path.starts_with(&prefix)) {
+            if !file_paths.iter().any(|path| {
+                path.starts_with(&prefix)
+                    && file_roles
+                        .get(*path)
+                        .copied()
+                        .unwrap_or_else(|| devmap_extract::model::FileRole::classify_path(path))
+                        .is_production()
+            }) {
                 return None;
             }
             Some((entry, area))
@@ -392,8 +421,9 @@ fn consumer_manifest_json(
     let AreaCoupling {
         adjacency,
         handoffs,
+        test_coverage,
         unresolved_endpoints,
-    } = area_adjacency(&lookup_areas, &file_paths, edges);
+    } = area_adjacency(&lookup_areas, &file_paths, &file_roles, edges);
     let mut neighbors_shown = 0usize;
     let mut neighbors_total = 0usize;
     let mut handoff_paths_shown = 0usize;
@@ -462,9 +492,20 @@ fn consumer_manifest_json(
                 .copied()
                 .filter(|path| path.starts_with(&prefix))
                 .collect();
-            let (buckets, bucket_counts) = role_buckets(&area_files, &lowered_paths);
+            let (buckets, bucket_counts) = role_buckets(&area_files, &lowered_paths, &file_roles);
             role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
             role_files_total += bucket_counts.values().sum::<usize>();
+            let mut ranked_test_areas: Vec<(&String, &usize)> = test_coverage
+                .get(area)
+                .map(|map| map.iter().collect())
+                .unwrap_or_default();
+            ranked_test_areas
+                .sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+            let subsystem_test_coverage: Vec<&str> = ranked_test_areas
+                .iter()
+                .take(SUBSYSTEM_NEIGHBOR_CAP)
+                .map(|(name, _)| name.as_str())
+                .collect();
             json!({
                 "area": area,
                 "summary": subsystem_summary(area, &area_files, &bucket_counts, extractions),
@@ -472,6 +513,7 @@ fn consumer_manifest_json(
                 "critical_files": [entry.path],
                 "neighbors": names,
                 "handoff_paths": handoff_paths,
+                "test_coverage": subsystem_test_coverage,
                 "role_files": buckets,
                 // The real per-role totals. Without these the capped sample
                 // reads as an inventory: four names in `tests` says "this
@@ -479,6 +521,20 @@ fn consumer_manifest_json(
                 // know about the cap.
                 "role_file_counts": bucket_counts,
             })
+        })
+        .collect();
+    let test_coverage_summary: BTreeMap<String, Vec<Value>> = test_coverage
+        .iter()
+        .map(|(prod_area, test_areas)| {
+            let mut ranked_tests: Vec<(&String, &usize)> = test_areas.iter().collect();
+            ranked_tests
+                .sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+            let entries: Vec<Value> = ranked_tests
+                .into_iter()
+                .take(SUBSYSTEM_NEIGHBOR_CAP)
+                .map(|(test_area, count)| json!({ "area": test_area, "edges": count }))
+                .collect();
+            (prod_area.clone(), entries)
         })
         .collect();
     // Two independent narrowings, reported as two numbers. `SUBSYSTEM_CAP` cuts
@@ -570,6 +626,7 @@ fn consumer_manifest_json(
         "important_files": lean.important_files,
         "files": files,
         "subsystems": subsystems,
+        "test_coverage": test_coverage_summary,
         "dependents": dependents,
         "dependents_total": dependents_total,
         // Caller-supplied when available, empty otherwise — the same rule the
@@ -818,6 +875,8 @@ fn consumer_manifest_json(
             "devmap_rust": {
                 "neighbors_computed": true,
                 "handoff_paths_computed": true,
+                "test_coverage_computed": true,
+                "file_roles_persisted": true,
                 // `role_files` was `{}` for every subsystem and `files[].kind`
                 // was the constant `"code"`, so both carried the same defect:
                 // a consumer could not tell an answer from an unimplemented
@@ -1106,8 +1165,8 @@ fn path_suffix(lower_name: &str) -> &str {
 /// where every test directory is nested — `rust/devmap-*/tests/`,
 /// `backend/go_orchestrator/**`, `benchmarks/` — so a top-only check classifies
 /// none of them. Any path segment counts here.
-fn file_kind(path: &str, language: &str) -> &'static str {
-    if devmap_extract::languages::is_test_path(path) {
+fn file_kind(path: &str, language: &str, role: devmap_extract::model::FileRole) -> &'static str {
+    if role.is_test() {
         return "test";
     }
     let normalized = path.replace('\\', "/");
@@ -1222,6 +1281,7 @@ fn subsystem_summary(
 fn role_buckets<'paths>(
     area_files: &[&'paths str],
     lowered_paths: &BTreeMap<&'paths str, String>,
+    file_roles: &BTreeMap<&str, devmap_extract::model::FileRole>,
 ) -> (
     BTreeMap<&'static str, Vec<String>>,
     BTreeMap<&'static str, usize>,
@@ -1243,7 +1303,12 @@ fn role_buckets<'paths>(
             unclaimed.push(path);
             continue;
         };
-        if devmap_extract::languages::is_test_path(path) {
+        let is_test = file_roles
+            .get(*path)
+            .copied()
+            .unwrap_or_else(|| devmap_extract::model::FileRole::classify_path(path))
+            .is_test();
+        if is_test {
             let bucket = by_role.entry("tests").or_default();
             if bucket.len() < SUBSYSTEM_ROLE_FILE_CAP {
                 bucket.push((*path).to_string());
@@ -1294,13 +1359,17 @@ fn role_buckets<'paths>(
 /// projected onto area names, `handoffs` is the same relation kept directed and
 /// kept at file granularity.
 struct AreaCoupling<'edges> {
-    /// area -> coupled area -> how many edges run between them, both ways.
+    /// production area -> coupled production area -> how many edges run between
+    /// them, both ways.
     adjacency: BTreeMap<String, BTreeMap<String, usize>>,
-    /// area -> ordered (source file, target file) -> how many edges leave this
-    /// area through that pair. Keys borrow from `edges` rather than allocating:
-    /// a generation has hundreds of thousands of edges, and the same handful of
-    /// paths appear in most of them.
+    /// production area -> ordered (source prod file, target prod file) -> how
+    /// many edges leave this area through that pair. Keys borrow from `edges`
+    /// rather than allocating: a generation has hundreds of thousands of edges,
+    /// and the same handful of paths appear in most of them.
     handoffs: BTreeMap<String, BTreeMap<(&'edges str, &'edges str), usize>>,
+    /// production area -> test area -> how many test-to-production coupling
+    /// edges exercise this production area from that test area.
+    test_coverage: BTreeMap<String, BTreeMap<String, usize>>,
     /// Coupling edges with an endpoint this generation could place in no area.
     unresolved_endpoints: usize,
 }
@@ -1385,8 +1454,15 @@ pub(crate) fn is_area_coupling(kind: EdgeKind) -> bool {
 fn area_adjacency<'edges>(
     lookup_areas: &[String],
     file_paths: &BTreeSet<&str>,
+    file_roles: &BTreeMap<&str, devmap_extract::model::FileRole>,
     edges: &'edges [ResolvedEdge],
 ) -> AreaCoupling<'edges> {
+    let role_of = |path: &str| -> devmap_extract::model::FileRole {
+        file_roles
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| devmap_extract::model::FileRole::classify_path(path))
+    };
     // Not every endpoint is a file. The resolver emits a synthetic node for
     // each Go package (`package:<dir>/<pkg>`) and points the package's imports
     // at it, so `backend/.../dcgrep` came out coupled to both
@@ -1397,17 +1473,28 @@ fn area_adjacency<'edges>(
     //
     // Resolved through the graph rather than by knowing how the node is spelled:
     // each file of a package carries a `MemberOf` edge to its package node, so
-    // the node's own area is the area of any member. A generation this reads
-    // holds those edges by construction.
+    // the node's own area is the area of any member. Prefer production member
+    // files so a Go package node is never misclassified as a test file just
+    // because a `*_test.go` file also belongs to the package.
     let mut member_file: BTreeMap<&str, &str> = BTreeMap::new();
     for edge in edges {
         if edge.edge_kind == EdgeKind::MemberOf
             && !file_paths.contains(edge.target_file.as_str())
             && file_paths.contains(edge.source_file.as_str())
         {
-            member_file
-                .entry(edge.target_file.as_str())
-                .or_insert(edge.source_file.as_str());
+            let target = edge.target_file.as_str();
+            let source = edge.source_file.as_str();
+            match member_file.get(target) {
+                None => {
+                    member_file.insert(target, source);
+                }
+                Some(existing)
+                    if role_of(existing).is_test() && role_of(source).is_production() =>
+                {
+                    member_file.insert(target, source);
+                }
+                Some(_) => {}
+            }
         }
     }
     // One memo for the sweep. A generation has thousands of files and hundreds
@@ -1418,6 +1505,7 @@ fn area_adjacency<'edges>(
     let mut area_of: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut adjacency: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut handoffs: BTreeMap<String, BTreeMap<(&str, &str), usize>> = BTreeMap::new();
+    let mut test_coverage: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut unresolved = 0usize;
     for edge in edges {
         if !is_area_coupling(edge.edge_kind) {
@@ -1429,6 +1517,8 @@ fn area_adjacency<'edges>(
         if edge.source_file == edge.target_file {
             continue;
         }
+        let source_resolved = endpoint_file(&edge.source_file, file_paths, &member_file);
+        let target_resolved = endpoint_file(&edge.target_file, file_paths, &member_file);
         let (Some(from), Some(to)) = (
             endpoint_area(
                 &edge.source_file,
@@ -1451,19 +1541,29 @@ fn area_adjacency<'edges>(
             unresolved += 1;
             continue;
         };
+        let source_role = role_of(source_resolved.unwrap_or(edge.source_file.as_str()));
+        let target_role = role_of(target_resolved.unwrap_or(edge.target_file.as_str()));
+        if source_role.is_test() && target_role.is_production() {
+            *test_coverage
+                .entry(to)
+                .or_default()
+                .entry(from)
+                .or_default() += 1;
+            continue;
+        }
+        if !source_role.is_production() || !target_role.is_production() {
+            continue;
+        }
         if from == to {
             continue;
         }
         // The handoff is recorded only on the area the edge *leaves*, and names
-        // the concrete files on both ends. A synthetic Go package node is
-        // replaced by the member file the area was resolved through, for the
-        // same reason it is replaced in the neighbour list: `package:<dir>/<pkg>`
-        // is a vocabulary no consumer can match, and both Python readers of
-        // this field assert that each half is an indexed path.
-        if let (Some(source), Some(target)) = (
-            endpoint_file(&edge.source_file, file_paths, &member_file),
-            endpoint_file(&edge.target_file, file_paths, &member_file),
-        ) {
+        // the concrete production files on both ends. A synthetic Go package
+        // node is replaced by the member file the area was resolved through,
+        // for the same reason it is replaced in the neighbour list:
+        // `package:<dir>/<pkg>` is a vocabulary no consumer can match, and both
+        // Python readers of this field assert that each half is an indexed path.
+        if let (Some(source), Some(target)) = (source_resolved, target_resolved) {
             *handoffs
                 .entry(from.clone())
                 .or_default()
@@ -1480,6 +1580,7 @@ fn area_adjacency<'edges>(
     AreaCoupling {
         adjacency,
         handoffs,
+        test_coverage,
         unresolved_endpoints: unresolved,
     }
 }
@@ -2073,5 +2174,104 @@ mod tests {
         for path in [ours, theirs, unmarked, broken] {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    #[test]
+    #[cfg(feature = "parse")]
+    fn lean_manifest_partitions_production_adjacency_and_emits_separate_test_coverage() {
+        use devmap_extract::model::{Confidence, EdgeKind, FileRole};
+
+        let mut auth = extract_file("auth/service.rs", "pub fn verify() {}\n");
+        auth.file_role = Some(FileRole::Production);
+        let mut billing = extract_file("billing/invoice.rs", "pub fn charge() {}\n");
+        billing.file_role = Some(FileRole::Production);
+        let mut tests_auth = extract_file("qa/auth_tests.rs", "fn test_verify() {}\n");
+        tests_auth.file_role = Some(FileRole::Test);
+
+        let edges = vec![
+            // Production-to-production edge: billing -> auth
+            ResolvedEdge {
+                source_file: "billing/invoice.rs".to_string(),
+                target_file: "auth/service.rs".to_string(),
+                source_symbol: "billing/invoice.rs::charge".to_string(),
+                target_symbol: "auth/service.rs::verify".to_string(),
+                edge_kind: EdgeKind::Calls,
+                confidence: Confidence::DETERMINISTIC,
+                resolution: None,
+                details: None,
+                evidence: None,
+            },
+            // Test-to-production edge: qa -> auth (must NOT appear in neighbors/handoff_paths,
+            // MUST appear in test_coverage)
+            ResolvedEdge {
+                source_file: "qa/auth_tests.rs".to_string(),
+                target_file: "auth/service.rs".to_string(),
+                source_symbol: "qa/auth_tests.rs::test_verify".to_string(),
+                target_symbol: "auth/service.rs::verify".to_string(),
+                edge_kind: EdgeKind::Calls,
+                confidence: Confidence::DETERMINISTIC,
+                resolution: None,
+                details: None,
+                evidence: None,
+            },
+        ];
+
+        let extractions = [auth, billing, tests_auth];
+        let resolution = devmap_resolve::ResolutionResult {
+            edges: edges.clone(),
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let map = consumer_json(&extractions, &analysis, &edges);
+
+        assert_eq!(
+            map["meta"]["devmap_rust"]["file_roles_persisted"],
+            json!(true)
+        );
+        assert_eq!(
+            map["meta"]["devmap_rust"]["test_coverage_computed"],
+            json!(true)
+        );
+
+        // Every file entry carries its persisted role.
+        let files = map["files"].as_array().unwrap();
+        let qa_file = files
+            .iter()
+            .find(|f| f["path"] == "qa/auth_tests.rs")
+            .unwrap();
+        assert_eq!(qa_file["role"], json!("test"));
+        assert_eq!(qa_file["kind"], json!("test"));
+
+        // Subsystems contain only production areas (`auth`, `billing`), never `qa`.
+        let subsystems = map["subsystems"].as_array().unwrap();
+        let names: Vec<&str> = subsystems
+            .iter()
+            .map(|s| s["area"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"auth"),
+            "expected auth subsystem: {names:?}"
+        );
+        assert!(
+            !names.contains(&"qa"),
+            "test-only area must not appear as a production subsystem: {names:?}"
+        );
+
+        // `auth` neighbors and handoff_paths contain only `billing`, never `qa`.
+        let auth_sub = subsystems.iter().find(|s| s["area"] == "auth").unwrap();
+        assert_eq!(auth_sub["neighbors"], json!(["billing"]));
+        assert!(auth_sub["handoff_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["from"] != "qa/auth_tests.rs" && h["to"] != "qa/auth_tests.rs"));
+
+        // `auth` subsystem test_coverage and top-level test_coverage expose the qa -> auth link.
+        assert_eq!(auth_sub["test_coverage"], json!(["qa"]));
+
+        let top_cov = map["test_coverage"].as_object().unwrap();
+        assert_eq!(top_cov["auth"], json!([{ "area": "qa", "edges": 1 }]));
     }
 }

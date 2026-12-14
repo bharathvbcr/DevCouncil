@@ -13,6 +13,9 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v31's one column on `file_rows`.
+pub const REDUCE_V31_TO_V30: &str = "ALTER TABLE file_rows DROP COLUMN file_role;";
+
 /// v30's one column on `generations`.
 pub const REDUCE_V30_TO_V29: &str = "ALTER TABLE generations DROP COLUMN policy_rule_set;";
 

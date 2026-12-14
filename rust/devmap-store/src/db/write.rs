@@ -1193,16 +1193,16 @@ impl Store {
         // v17 made a carried file a 16-byte row instead of a payload; v28 makes
         // it no row at all. A one-file edit writes one membership row, and
         // closes one.
-        let mut open_rows: std::collections::HashMap<u32, (i64, i64)> =
+        let mut open_rows: std::collections::HashMap<u32, (i64, i64, String)> =
             std::collections::HashMap::new();
         {
             let _charge = charge(&mut spent.file_rows);
             let mut stmt = tx.prepare(
-                "SELECT file_id, row_id, payload_id FROM file_rows WHERE valid_to IS NULL",
+                "SELECT file_id, row_id, payload_id, file_role FROM file_rows WHERE valid_to IS NULL",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                open_rows.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+                open_rows.insert(row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?));
             }
         }
         // Files this generation holds: the carried ones, then each fresh
@@ -1338,11 +1338,13 @@ impl Store {
                     // closed at this generation and the new payload's opened.
                     {
                         let _charge = charge(&mut spent.file_rows);
+                        let file_role = extraction.effective_role().as_str();
                         member_files.insert(file_id);
                         match open_rows.get(&file_id) {
-                            Some((_, open_payload)) if *open_payload == payload_id => {}
+                            Some((_, open_payload, open_role))
+                                if *open_payload == payload_id && open_role == file_role => {}
                             existing => {
-                                if let Some((row_id, _)) = existing {
+                                if let Some((row_id, _, _)) = existing {
                                     tx.prepare_cached(
                                         "UPDATE file_rows SET valid_to = ?2
                                           WHERE row_id = ?1 AND valid_to IS NULL",
@@ -1350,10 +1352,10 @@ impl Store {
                                     .execute(params![row_id, gen_id])?;
                                 }
                                 tx.prepare_cached(
-                                    "INSERT INTO file_rows (file_id, payload_id, valid_from)
-                                     VALUES (?1, ?2, ?3)",
+                                    "INSERT INTO file_rows (file_id, payload_id, valid_from, file_role)
+                                     VALUES (?1, ?2, ?3, ?4)",
                                 )?
-                                .execute(params![file_id, payload_id, gen_id])?;
+                                .execute(params![file_id, payload_id, gen_id, file_role])?;
                             }
                         }
                     }
@@ -1397,7 +1399,7 @@ impl Store {
             let mut close = tx.prepare_cached(
                 "UPDATE file_rows SET valid_to = ?2 WHERE row_id = ?1 AND valid_to IS NULL",
             )?;
-            for (file_id, (row_id, _)) in &open_rows {
+            for (file_id, (row_id, _, _)) in &open_rows {
                 if !member_files.contains(file_id) {
                     close.execute(params![row_id, gen_id])?;
                 }

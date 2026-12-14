@@ -2967,7 +2967,14 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ),
     (
         "file_rows",
-        &["row_id", "file_id", "payload_id", "valid_from", "valid_to"],
+        &[
+            "row_id",
+            "file_id",
+            "payload_id",
+            "valid_from",
+            "valid_to",
+            "file_role",
+        ],
     ),
     (
         "digest_rows",
