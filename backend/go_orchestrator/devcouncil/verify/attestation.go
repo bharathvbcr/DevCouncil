@@ -421,9 +421,9 @@ func commandFiltersTests(cmd string) bool {
 			if !strings.HasPrefix(tok, "-") {
 				continue
 			}
-			name := tok
-			if i := strings.IndexByte(tok, '='); i > 0 {
-				name = tok[:i]
+			name := goTestFlagShortForm(tok)
+			if i := strings.IndexByte(name, '='); i > 0 {
+				name = name[:i]
 			}
 			// go test's -run selects tests, including behind a package-script
 			// wrapper; vitest's --run only disables watch mode, so the
@@ -444,6 +444,18 @@ func commandFiltersTests(cmd string) bool {
 		}
 	}
 	return false
+}
+
+// goTestFlagShortForm drops the test. prefix go test accepts on every test
+// flag (-test.run is -run), so the prefixed spelling is judged exactly like
+// the short one.
+func goTestFlagShortForm(tok string) string {
+	for _, dashes := range []string{"--", "-"} {
+		if rest, ok := strings.CutPrefix(tok, dashes+"test."); ok {
+			return dashes + rest
+		}
+	}
+	return tok
 }
 
 var pytestDeselectedRe = regexp.MustCompile(`\b[1-9][0-9]* deselected\b`)
@@ -640,6 +652,7 @@ func extractCommandPathTargets(cmd string) []string {
 			continue
 		}
 		if tok == "" || strings.HasPrefix(tok, "-") {
+			tok = goTestFlagShortForm(tok)
 			name := strings.TrimLeft(tok, "-")
 			// Everything after go test's -args goes to the test binary.
 			if name == "args" {
