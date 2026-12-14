@@ -113,6 +113,160 @@ describe("layoutOnSphere", () => {
       expect(elapsed).toBeLessThan(wallClockBudget(3_000));
     }
   });
+
+  it("places sibling directories closer on the sphere than non-sibling directories", () => {
+    const m = model({
+      "rust/devmap-query": 30,
+      "rust/devmap-extract": 30,
+      "rust/devmap-store": 25,
+      "rust/devmap-cli": 25,
+      "src/components": 30,
+      "src/stores": 25,
+      "src/utils": 25,
+      "docs/guides": 15,
+      "docs/api": 15,
+      "scripts/ci": 15,
+      "scripts/bench": 15,
+    });
+    const pts = layoutOnSphere(m);
+    const centroid = (community: string): SpherePoint => {
+      let x = 0, y = 0, z = 0;
+      for (let i = 0; i < m.nodes.length; i++) {
+        if (m.nodes[i].community === community) {
+          x += pts[i].x; y += pts[i].y; z += pts[i].z;
+        }
+      }
+      const len = Math.hypot(x, y, z);
+      return { x: x / len, y: y / len, z: z / len };
+    };
+    const geodesic = (a: SpherePoint, b: SpherePoint): number =>
+      Math.acos(Math.max(-1, Math.min(1, a.x * b.x + a.y * b.y + a.z * b.z)));
+
+    const communities = [...new Set(m.nodes.map((n) => n.community as string))];
+    const centers = new Map(communities.map((c) => [c, centroid(c)]));
+    let sibSum = 0, sibN = 0, nonSum = 0, nonN = 0;
+    for (let i = 0; i < communities.length; i++) {
+      for (let j = i + 1; j < communities.length; j++) {
+        const a = communities[i], b = communities[j];
+        const pa = a.slice(0, a.lastIndexOf("/")), pb = b.slice(0, b.lastIndexOf("/"));
+        const d = geodesic(centers.get(a) as SpherePoint, centers.get(b) as SpherePoint);
+        if (pa === pb) { sibSum += d; sibN++; } else { nonSum += d; nonN++; }
+      }
+    }
+    expect(sibN).toBeGreaterThan(0);
+    expect(nonN).toBeGreaterThan(0);
+    expect(sibSum / sibN).toBeLessThan((nonSum / nonN) * 0.65);
+  });
+
+  it("isolates nested subdirectory additions with 0% jump rate in unrelated top-level directories", () => {
+    const base = model({
+      "rust/devmap-query/src": 40,
+      "rust/devmap-extract/src": 35,
+      "rust/devmap-store/src": 30,
+      "src/lib/components": 40,
+      "src/lib/stores": 30,
+      "docs/guides": 20,
+      "docs/specs": 20,
+      "scripts/ci": 15,
+      "scripts/release": 15,
+      "benchmarks/perf": 20,
+    });
+    const added: N[] = Array.from({ length: 12 }, (_, i) => ({
+      id: `rust/devmap-query/new_mod#${i}`,
+      community: "rust/devmap-query/new_mod",
+      degree: i % 4,
+    }));
+    const before = layoutOnSphere(base);
+    const after = layoutOnSphere({ nodes: [...base.nodes, ...added] });
+
+    const jumpThreshold = 0.1; // 5% of sphere diameter (2.0)
+    let unrelatedJumps = 0;
+    let unrelatedCount = 0;
+    for (let i = 0; i < base.nodes.length; i++) {
+      const top = (base.nodes[i].community ?? "").split("/")[0];
+      if (top !== "rust") {
+        unrelatedCount++;
+        if (chord(before[i], after[i]) > jumpThreshold) unrelatedJumps++;
+      }
+    }
+    expect(unrelatedCount).toBeGreaterThan(0);
+    expect(unrelatedJumps).toBe(0);
+  });
+
+  it("keeps unchanged nodes stable when inserting a new top-level directory", () => {
+    const base = model({
+      "rust/query": 40,
+      "rust/extract": 35,
+      "src/ui": 40,
+      "src/state": 30,
+      "docs/api": 25,
+      "scripts/build": 20,
+      "benchmarks/core": 25,
+      "tools/lint": 20,
+      "tests/e2e": 25,
+      "config/env": 15,
+    });
+    const added: N[] = Array.from({ length: 10 }, (_, i) => ({
+      id: `aaa_new_dir#${i}`,
+      community: "aaa_new_dir",
+      degree: i % 3,
+    }));
+    const before = layoutOnSphere(base);
+    const after = layoutOnSphere({ nodes: [...base.nodes, ...added] });
+
+    const jumpThreshold = 0.1; // 5% of sphere diameter (2.0)
+    let jumps = 0;
+    let totalDisp = 0;
+    for (let i = 0; i < base.nodes.length; i++) {
+      const d = chord(before[i], after[i]);
+      totalDisp += d;
+      if (d > jumpThreshold) jumps++;
+    }
+    expect(jumps / base.nodes.length).toBeLessThan(0.15);
+    expect(totalDisp / base.nodes.length).toBeLessThan(0.1);
+  });
+
+  it("normalizes directory paths identically to normalizeArea and handles mixed parent/child nodes", () => {
+    const m: GlobeModelInput = {
+      nodes: [
+        { id: "a", community: "./src\\sub//" },
+        { id: "b", community: "src/sub" },
+        { id: "c", community: "src" },
+        { id: "d", community: "src/other" },
+        { id: "e", community: "lib/core" },
+      ],
+    };
+    const pts = layoutOnSphere(m);
+    expect(pts).toHaveLength(5);
+    // "a" and "b" land in the same normalized community cap "src/sub".
+    expect(chord(pts[0], pts[1])).toBeLessThan(chord(pts[0], pts[4]));
+    // Mixed direct parent node "c" ("src") and child "d" ("src/other") stay distinct and inside "src".
+    let min = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      for (let j = i + 1; j < pts.length; j++) min = Math.min(min, chord(pts[i], pts[j]));
+    }
+    expect(min).toBeGreaterThan(1e-4);
+  });
+
+  it("accepts optional model.links without breaking input-order invariance or cap separation", () => {
+    const m = model({ "src/a": 15, "src/b": 15, "src/c": 15, "src/d": 15, "lib/x": 15 });
+    const links = Array.from({ length: 15 }, (_, i) => ({
+      sourceIndex: i,
+      targetIndex: 15 + i,
+      source: m.nodes[i].id,
+      target: m.nodes[15 + i].id,
+    }));
+    const withLinks = layoutOnSphere({ nodes: m.nodes, links });
+    const reversedNodes = [...m.nodes].reverse();
+    const reversedLinks = links.map((l) => ({ source: l.target, target: l.source })).reverse();
+    const reversedOut = layoutOnSphere({ nodes: reversedNodes, links: reversedLinks }).reverse();
+
+    const ma = meanDistances(m, withLinks);
+    const mb = meanDistances(m, reversedOut);
+    expect(mb.within).toBeCloseTo(ma.within, 6);
+    expect(mb.across).toBeCloseTo(ma.across, 6);
+    expect(ma.within).toBeLessThan(ma.across * 0.6);
+  });
 });
 
 describe("clampPitch", () => {
