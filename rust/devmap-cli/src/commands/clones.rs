@@ -2,7 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_scope, emit_store_answer, emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET,
+    emit_scope, emit_source_freshness, emit_store_answer, emit_truncation, emit_unavailable,
+    emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -67,7 +68,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         if cli.json {
             emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
         } else {
-            emit_clones(&report);
+            emit_clones(&report, cli.verbose);
         }
         return Ok(());
     }
@@ -88,13 +89,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_clones(&report);
+        emit_clones(&report, cli.verbose);
         store.warn_incomplete()?;
     }
     Ok(())
 }
 
-fn emit_clones(report: &devmap_query::CloneReport) {
+fn emit_clones(report: &devmap_query::CloneReport, verbose: bool) {
     if let ResolutionAvailability::Unavailable { reason } = &report.groups.resolution {
         emit_unavailable(reason);
         return;
@@ -143,4 +144,8 @@ fn emit_clones(report: &devmap_query::CloneReport) {
         report.groups.truncated,
         Some(WIDEN_BUDGET),
     );
+    if let Some(reason) = &report.groups.walk_incomplete {
+        emit_walk_incomplete(reason, verbose);
+    }
+    emit_source_freshness(&report.groups.source_freshness);
 }
