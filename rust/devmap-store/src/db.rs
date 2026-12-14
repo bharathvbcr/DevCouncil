@@ -12,6 +12,7 @@ use rusqlite::types::ToSql;
 use rusqlite::{params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod breaking_cache;
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
@@ -1531,6 +1532,10 @@ pub struct DeadPage {
     /// `json_extract` rather than folded into `AnalysisDisclosure`, which is
     /// parsed on many query paths that have no use for it.
     pub dead_clusters: Option<DeadClusterScan>,
+    /// Unwired source files and exclusion coverage counts for the same
+    /// generation, or `None` when the generation predates the pass or its
+    /// analysis could not be read.
+    pub unwired: Option<devmap_analyze::UnwiredScan>,
     /// Non-exempt rows, ranked, at most the requested limit.
     pub rows: Vec<DeadSymbolReport>,
     /// Every non-exempt row in this generation, independent of the limit.
@@ -1548,6 +1553,25 @@ pub struct DeadPage {
     /// disclosure from one generation beside findings from another describes
     /// neither.
     pub excluded: devmap_analyze::model::ExcludedPopulation,
+}
+
+/// Optional filters applied inside SQL when querying dead symbols, and to
+/// `unreachable_files` / `unwired_candidates` (via `paths` and `languages`).
+#[derive(Debug, Clone, Default)]
+pub struct DeadFilter {
+    pub paths: Vec<String>,
+    pub languages: Vec<String>,
+    pub kinds: Vec<String>,
+    pub min_confidence: f32,
+}
+
+impl DeadFilter {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+            && self.languages.is_empty()
+            && self.kinds.is_empty()
+            && self.min_confidence <= 0.0
+    }
 }
 
 /// One consistent snapshot of a search: the matching rows, the count they were
@@ -3007,6 +3031,24 @@ pub struct StoredSnapshotSymbol {
     pub is_exported: bool,
 }
 
+/// Compact per-file structural signals computed while streaming `file_payloads`
+/// one row at a time so manifest role classification and subsystem key exports
+/// never retain full `Extraction`s in memory.
+#[derive(Debug, Clone, Default)]
+pub struct StoredFileRoleSignals {
+    pub has_routes: bool,
+    pub has_exports: bool,
+    pub has_api_symbol: bool,
+    pub has_ui_symbol: bool,
+    pub has_majority_types: bool,
+    pub has_public_callable: bool,
+    pub has_any_callable: bool,
+    /// Top `(tier, name)` distinct exported symbol candidates, sorted by `(tier, name)`.
+    pub key_exports_exported: Vec<(u8, String)>,
+    /// Top `(tier, name)` distinct fallback symbol candidates, sorted by `(tier, name)`.
+    pub key_exports_fallback: Vec<(u8, String)>,
+}
+
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("paths", &["id", "path"]),
     (
@@ -3214,6 +3256,52 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "symbol_name",
         ],
     ),
+    (
+        "generation_layers",
+        &[
+            "generation_id",
+            "layer_name",
+            "rank",
+            "subsystem_count",
+            "file_count",
+        ],
+    ),
+    (
+        "generation_subsystems",
+        &[
+            "generation_id",
+            "subsystem_id",
+            "name",
+            "layer_name",
+            "parent_id",
+            "depth",
+            "summary",
+            "cohesion_score",
+            "file_count",
+            "symbol_count",
+            "entry_points_json",
+        ],
+    ),
+    (
+        "generation_file_subsystems",
+        &[
+            "generation_id",
+            "file_id",
+            "subsystem_id",
+            "layer_name",
+            "is_entry_point",
+        ],
+    ),
+    (
+        "generation_subsystem_edges",
+        &[
+            "generation_id",
+            "source_subsystem",
+            "target_subsystem",
+            "edge_count",
+            "sample_edges_json",
+        ],
+    ),
     // v28's base tables, listed for the reason `edge_rows` is: the views above
     // are checked through `PRAGMA table_info`, which says nothing about what
     // they are views over, and a store whose payload tables had lost a column
@@ -3232,6 +3320,23 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_exact",
             "body_structural",
             "body_nodes",
+            "body_sketch",
+        ],
+    ),
+    (
+        "payload_clone_blocks",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "owner_name",
+            "owner_qualified_name",
+            "block_kind",
+            "span_start",
+            "span_end",
+            "body_exact",
+            "body_structural",
+            "body_nodes",
+            "body_sketch",
         ],
     ),
     (
@@ -3306,6 +3411,25 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     (
         "pending_state",
         &["singleton", "epoch", "revision", "repo_root"],
+    ),
+    (
+        "breaking_file_decl_cache",
+        &[
+            "file_path",
+            "content_sha256",
+            "extractor_mode",
+            "symbols_json",
+        ],
+    ),
+    (
+        "breaking_range_verdict_cache",
+        &[
+            "base_sha",
+            "head_sha",
+            "generation_id",
+            "extractor_mode",
+            "verdict_json",
+        ],
     ),
     ("nodes_fts", &["name", "qualified_name", "path"]),
     ("nodes_fts_map", &["rowid_ref", "generation_id"]),

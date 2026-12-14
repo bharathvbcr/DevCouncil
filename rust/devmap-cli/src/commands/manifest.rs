@@ -207,7 +207,8 @@ fn load_manifest_context(
         anyhow::anyhow!("{unavailable_label} unavailable: build a persisted generation first")
     })?;
     let edge_index = store.generation_edges()?;
-    let file_summary = compute_store_file_summary(store, edge_index.as_deref())?;
+    let file_summary =
+        compute_store_file_summary(store, edge_index.as_deref(), analysis.unwired.as_ref())?;
     let frameworks = store.latest_route_frameworks()?;
     let manifest_summary = StoreManifestSummary::build(
         &file_summary,
