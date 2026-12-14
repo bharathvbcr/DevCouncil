@@ -864,7 +864,9 @@ func readEventStreamFrame(r io.Reader) ([]byte, error) {
 	}
 	const minFrameLen = 16
 	const maxFrameLen = 16 << 20
-	if totalLen < minFrameLen || totalLen > maxFrameLen || 12+headersLen+4 > totalLen {
+	// headersLen is compared against totalLen-16 rather than added to 16: the
+	// sum is uint32 and wraps for a header length near 2^32.
+	if totalLen < minFrameLen || totalLen > maxFrameLen || headersLen > totalLen-minFrameLen {
 		return nil, fmt.Errorf("bedrock: invalid eventstream frame length %d (headers %d)", totalLen, headersLen)
 	}
 	rest := make([]byte, totalLen-12)
