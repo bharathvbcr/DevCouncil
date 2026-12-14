@@ -87,8 +87,8 @@ func TestSlashCommandsHonorPreCancelledContext(t *testing.T) {
 	sess := host.sessions["S1"]
 
 	cases := []struct {
-		name        string
-		args        []string
+		name         string
+		args         []string
 		wantCanceled bool
 	}{
 		{name: "doctor", wantCanceled: false},
