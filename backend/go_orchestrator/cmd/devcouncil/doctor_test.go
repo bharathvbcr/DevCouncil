@@ -311,3 +311,298 @@ func TestDoctorReportsCorruptDevmapFtsAndExitsOne(t *testing.T) {
 		t.Fatalf("runDoctor exit code = %d, want 1", code)
 	}
 }
+
+func TestDoctorInspectsDevmapStoreInDotDevmapAndDevmapHome(t *testing.T) {
+	t.Run("dot_devmap", func(t *testing.T) {
+		t.Setenv("DEVMAP_HOME", "")
+		root := t.TempDir()
+		binDir := t.TempDir()
+		dbPath := filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite")
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dbPath, []byte("placeholder"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fakeBin := writeFakeDevmapDoctor(
+			t,
+			binDir,
+			`echo '{"search_index_damaged":true,"search_index_warning":"nodes_fts corrupt; run devmap repair --fts","diagnostics":[{"code":"search_index","severity":"error","category":"store","message":"nodes_fts corrupt; run devmap repair --fts","remedy":"devmap repair --fts"}]}'`,
+		)
+		t.Setenv("DEVMAP_BIN", fakeBin)
+
+		code, jsonOut := captureStdout(t, func() int {
+			return runDoctor([]string{"--json", "--project-root", root})
+		})
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		var rep doctorReport
+		if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+			t.Fatalf("invalid JSON (%v):\n%s", err, jsonOut)
+		}
+		if rep.DevmapDB != dbPath {
+			t.Fatalf("DevmapDB = %q, want %q", rep.DevmapDB, dbPath)
+		}
+		if !rep.DevmapSearchIndexDamaged {
+			t.Fatalf("expected DevmapSearchIndexDamaged=true for .devmap store")
+		}
+		found := false
+		for _, p := range rep.Problems {
+			if strings.Contains(p, "devmap search index:") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected devmap search index problem, got %v", rep.Problems)
+		}
+	})
+
+	t.Run("devmap_home", func(t *testing.T) {
+		root := t.TempDir()
+		devmapHome := t.TempDir()
+		t.Setenv("DEVMAP_HOME", devmapHome)
+		binDir := t.TempDir()
+		dbPath := filepath.Join(devmapHome, "codeintel", "devmap.sqlite")
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dbPath, []byte("placeholder"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fakeBin := writeFakeDevmapDoctor(
+			t,
+			binDir,
+			`echo '{"missing_indexes":["idx_edges_src"],"store_index_warning":"missing declared index idx_edges_src; run devmap build","search_index_damaged":null,"search_index_warning":null,"diagnostics":[{"code":"store_index","severity":"error","category":"store","message":"missing declared index idx_edges_src; run devmap build","remedy":"devmap build"}]}'`,
+		)
+		t.Setenv("DEVMAP_BIN", fakeBin)
+
+		code, jsonOut := captureStdout(t, func() int {
+			return runDoctor([]string{"--json", "--project-root", root})
+		})
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		var rep doctorReport
+		if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+			t.Fatalf("invalid JSON (%v):\n%s", err, jsonOut)
+		}
+		if rep.DevmapDB != dbPath {
+			t.Fatalf("DevmapDB = %q, want %q", rep.DevmapDB, dbPath)
+		}
+		if rep.DevmapSearchIndexDamaged {
+			t.Fatalf("expected DevmapSearchIndexDamaged=false for missing declared index")
+		}
+		var sawStoreIndex, sawSearchIndex bool
+		for _, p := range rep.Problems {
+			if strings.Contains(p, "devmap store index:") {
+				sawStoreIndex = true
+			}
+			if strings.Contains(p, "devmap search index:") {
+				sawSearchIndex = true
+			}
+		}
+		if !sawStoreIndex || sawSearchIndex {
+			t.Fatalf("problems = %v; want devmap store index without devmap search index", rep.Problems)
+		}
+	})
+}
+
+func TestDoctorReportsMissingDeclaredIndexesUnderStoreIndexNotSearchIndex(t *testing.T) {
+	// Test both modern devmap (search_index_warning=null) and legacy devmap
+	// (which also copied the unreadable reason into search_index_warning).
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "canonical",
+			payload: `{"missing_indexes":["idx_unresolved_rows_callee"],"store_index_warning":"missing declared index idx_unresolved_rows_callee; rebuild with devmap build","search_index_damaged":null,"search_index_warning":null,"diagnostics":[{"code":"store_index","severity":"error","category":"store","message":"missing declared index idx_unresolved_rows_callee; rebuild with devmap build","remedy":"devmap build"}]}`,
+		},
+		{
+			name:    "legacy_dual_warning",
+			payload: `{"missing_indexes":["idx_unresolved_rows_callee"],"store_index_warning":"missing declared index idx_unresolved_rows_callee; rebuild with devmap build","search_index_damaged":null,"search_index_warning":"store unreadable: missing declared index idx_unresolved_rows_callee"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DEVMAP_HOME", "")
+			root := t.TempDir()
+			binDir := t.TempDir()
+			dbPath := filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite")
+			if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dbPath, []byte("placeholder"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fakeBin := writeFakeDevmapDoctor(t, binDir, "cat <<'EOF'\n"+tc.payload+"\nEOF")
+			t.Setenv("DEVMAP_BIN", fakeBin)
+
+			code, jsonOut := captureStdout(t, func() int {
+				return runDoctor([]string{"--json", "--project-root", root})
+			})
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1", code)
+			}
+			var rep doctorReport
+			if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+				t.Fatalf("invalid JSON (%v):\n%s", err, jsonOut)
+			}
+			if rep.DevmapSearchIndexDamaged {
+				t.Fatalf("devmap_search_index_damaged must be false for missing declared B-tree index")
+			}
+			var hasStoreIndex, hasSearchIndex bool
+			for _, p := range rep.Problems {
+				if strings.Contains(p, "devmap store index:") && strings.Contains(p, "idx_unresolved_rows_callee") {
+					hasStoreIndex = true
+				}
+				if strings.Contains(p, "devmap search index:") {
+					hasSearchIndex = true
+				}
+			}
+			if !hasStoreIndex {
+				t.Fatalf("expected devmap store index problem, got %v", rep.Problems)
+			}
+			if hasSearchIndex {
+				t.Fatalf("must not report devmap search index problem for missing declared index: %v", rep.Problems)
+			}
+
+			_, textOut := captureStdout(t, func() int {
+				return runDoctor([]string{"--project-root", root})
+			})
+			if !strings.Contains(textOut, "devmap store index:") {
+				t.Fatalf("text output missing 'devmap store index:':\n%s", textOut)
+			}
+			if strings.Contains(textOut, "devmap search index:") {
+				t.Fatalf("text output must not contain 'devmap search index:':\n%s", textOut)
+			}
+		})
+	}
+}
+
+func TestDoctorMCPInvokesDevmapDoctorAtMostOnce(t *testing.T) {
+	t.Setenv("DEVMAP_HOME", "")
+	root := t.TempDir()
+	binDir := t.TempDir()
+	countFile := filepath.Join(binDir, "doctor-count.txt")
+	envFile := filepath.Join(binDir, "autospawn.txt")
+
+	// Create a .devmap store so store inspection is active too.
+	dbPath := filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath, []byte("placeholder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake devmap counts every `doctor` invocation and records DEVMAP_AUTOSPAWN.
+	// For `mcp` invocations it exits immediately (not a doctor call).
+	fakeDevmap := writeExecutableScript(t, binDir, "devmap", `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "doctor" ]; then
+    printf '1\n' >> "`+countFile+`"
+    printf '%s' "$DEVMAP_AUTOSPAWN" > "`+envFile+`"
+    cat <<'EOF'
+{
+  "search_index_damaged": false,
+  "search_index_warning": null,
+  "missing_indexes": [],
+  "store_index_warning": null,
+  "diagnostics": [],
+  "build": {"id": "testbuild"},
+  "host_mcp_binaries": {
+    "devmap": [{"path": "/nonexistent/devmap-mcp", "source": "test", "exists": false}],
+    "devcouncil": [{"path": "/nonexistent/devcouncil-mcp", "source": "test", "exists": false}]
+  },
+  "binaries": []
+}
+EOF
+    exit 0
+  fi
+done
+exit 1
+`)
+	t.Setenv("DEVMAP_BIN", fakeDevmap)
+
+	_, _ = captureStdout(t, func() int {
+		return runDoctor([]string{"--json", "--mcp", "--project-root", root})
+	})
+
+	rawCount, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("expected devmap doctor to be called once, read count: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("devmap doctor invoked %d times under --mcp, want 1", len(lines))
+	}
+	rawEnv, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatalf("read DEVMAP_AUTOSPAWN file: %v", err)
+	}
+	if string(rawEnv) != "0" {
+		t.Fatalf("DEVMAP_AUTOSPAWN = %q, want \"0\"", string(rawEnv))
+	}
+}
+
+func TestDoctorLegacyFallbackSurfacesAllWarningsGitFreshnessAndIgnoresCleanupNote(t *testing.T) {
+	t.Setenv("DEVMAP_HOME", "")
+	root := t.TempDir()
+	binDir := t.TempDir()
+	fakeDevmap := writeExecutableScript(t, binDir, "devmap", `#!/bin/sh
+cat <<'EOF'
+{
+  "stale_server_warning": "stale devmap mcp daemon running",
+  "plugin_cleanup_note": "leftover cache version 0.0.1; safe to delete",
+  "git": {"warning": "git 2.38.0 does not honour GIT_NO_LAZY_FETCH", "error": null},
+  "freshness": {
+    "repo_map": {"stale": true, "reason": "head changed since repo_map.json was written"},
+    "stacked_lane": {"error": "stacked worktree lease points to missing base snapshot"}
+  }
+}
+EOF
+`)
+	t.Setenv("DEVMAP_BIN", fakeDevmap)
+
+	_, jsonOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--json", "--project-root", root})
+	})
+	var rep doctorReport
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("invalid JSON (%v):\n%s", err, jsonOut)
+	}
+	joinedWarnings := strings.Join(rep.Warnings, "\n")
+	for _, want := range []string{
+		"stale devmap mcp daemon running",
+		"git 2.38.0 does not honour GIT_NO_LAZY_FETCH",
+		"head changed since repo_map.json was written",
+		"stacked worktree lease points to missing base snapshot",
+	} {
+		if !strings.Contains(joinedWarnings, want) {
+			t.Errorf("JSON warnings missing %q:\n%s", want, joinedWarnings)
+		}
+	}
+	if strings.Contains(joinedWarnings, "leftover cache version") {
+		t.Errorf("plugin_cleanup_note must not appear in warnings:\n%s", joinedWarnings)
+	}
+
+	_, textOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--project-root", root})
+	})
+	for _, want := range []string{
+		"stale devmap mcp daemon running",
+		"git 2.38.0 does not honour GIT_NO_LAZY_FETCH",
+		"head changed since repo_map.json was written",
+		"stacked worktree lease points to missing base snapshot",
+	} {
+		if !strings.Contains(textOut, want) {
+			t.Errorf("text output missing %q:\n%s", want, textOut)
+		}
+	}
+	if strings.Contains(textOut, "leftover cache version") {
+		t.Errorf("plugin_cleanup_note must not appear in text output:\n%s", textOut)
+	}
+}
