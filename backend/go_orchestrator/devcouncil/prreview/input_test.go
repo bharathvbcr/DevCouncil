@@ -2,9 +2,11 @@ package prreview
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
@@ -168,5 +170,74 @@ func TestSliceContextKeepsDirectivesAndAttributes(t *testing.T) {
 		if !strings.Contains(sliced.PromptText, want+"\n") {
 			t.Fatalf("expected %q verbatim in reviewer input, got:\n%s", want, sliced.PromptText)
 		}
+	}
+}
+
+func TestSliceContextReservesBudgetForChangedHunks(t *testing.T) {
+	blast := &devmap.Blast{}
+	for i := 0; i < 5000; i++ {
+		blast.Impacted = append(blast.Impacted, devmap.BlastImpact{Distance: 1, FilePath: fmt.Sprintf("pkg/caller%d.go", i), QualifiedName: fmt.Sprintf("pkg.Caller%d", i)})
+	}
+	diff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,2 @@\n package a\n+var changedLine = 1\n"
+	sliced := SliceContext(diff, blast, SliceOptions{})
+	if !strings.Contains(sliced.PromptText, "+var changedLine = 1") {
+		t.Fatalf("changed hunk was pushed out of the prompt by metadata (len=%d)", len(sliced.PromptText))
+	}
+	if len(sliced.PromptText) > DefaultMaxSliceBytes {
+		t.Fatalf("prompt exceeds cap: %d > %d", len(sliced.PromptText), DefaultMaxSliceBytes)
+	}
+	if !sliced.Truncated || sliced.OmittedHunks != 0 || !strings.Contains(sliced.PromptText, "[truncated:") {
+		t.Fatalf("expected truncated metadata with a marker and no omitted hunks, got truncated=%v omitted=%d", sliced.Truncated, sliced.OmittedHunks)
+	}
+}
+
+func TestSliceContextMarksOmittedHunks(t *testing.T) {
+	var diff strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&diff, "diff --git a/f%d.go b/f%d.go\n--- a/f%d.go\n+++ b/f%d.go\n@@ -1,1 +1,2 @@\n+%s\n", i, i, i, i, strings.Repeat("é", 60))
+	}
+	sliced := SliceContext(diff.String(), nil, SliceOptions{MaxBytes: 2000})
+	if len(sliced.PromptText) > 2000 {
+		t.Fatalf("prompt exceeds cap: %d", len(sliced.PromptText))
+	}
+	if !utf8.ValidString(sliced.PromptText) {
+		t.Fatal("truncation split a UTF-8 rune")
+	}
+	if !sliced.Truncated || sliced.OmittedHunks == 0 || sliced.OmittedHunks >= 40 {
+		t.Fatalf("expected some but not all hunks omitted, got truncated=%v omitted=%d", sliced.Truncated, sliced.OmittedHunks)
+	}
+	if !strings.Contains(sliced.PromptText, fmt.Sprintf("[truncated: %d of 40 changed hunks omitted", sliced.OmittedHunks)) {
+		t.Fatalf("expected an omitted-hunks marker, got:\n%s", sliced.PromptText)
+	}
+}
+
+func TestRunnerFlagsRecordWhenHunksAreOmitted(t *testing.T) {
+	var diff strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&diff, "diff --git a/f%d.go b/f%d.go\n--- a/f%d.go\n+++ b/f%d.go\n@@ -1,1 +1,2 @@\n+var v%d = %q\n", i, i, i, i, i, strings.Repeat("x", 60))
+	}
+	mock := newMockBedrockServer(t, nil)
+	runner, err := NewRunner(Config{
+		Bedrock:          mock.bedrockConfig(bedrock.ServiceTierFlex),
+		BudgetLedgerPath: filepath.Join(t.TempDir(), "budget.json"),
+		BudgetCapNanoUSD: 5_000_000_000,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	res, err := runner.Run(context.Background(), ReviewRequest{
+		TaskID:       "pr-omitted",
+		SubjectHash:  "git-head:2222222222222222222222222222222222222222",
+		Diff:         diff.String(),
+		SliceOptions: SliceOptions{MaxBytes: 2000},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Sliced.OmittedHunks == 0 {
+		t.Fatal("expected omitted hunks")
+	}
+	if !strings.Contains(res.Record.Isolation.Detail, fmt.Sprintf("omitted or cut %d of 40 changed hunks", res.Sliced.OmittedHunks)) {
+		t.Fatalf("signed record does not flag omitted hunks: %q", res.Record.Isolation.Detail)
 	}
 }

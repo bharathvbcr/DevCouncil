@@ -418,6 +418,11 @@ func (r *Runner) Run(ctx context.Context, req ReviewRequest) (*ReviewResult, err
 		Reviewers: reviewerRuns,
 		Findings:  findings,
 	}
+	if sliced.OmittedHunks > 0 {
+		// Flag, in the signed record, that the reviewers did not see every
+		// changed line.
+		record.Isolation.Detail += fmt.Sprintf("; prompt size cap omitted or cut %d of %d changed hunks", sliced.OmittedHunks, len(sliced.ChangedHunks))
+	}
 	if err := record.Sign(keyID, privKey); err != nil {
 		return nil, fmt.Errorf("prreview: sign review record: %w", err)
 	}
