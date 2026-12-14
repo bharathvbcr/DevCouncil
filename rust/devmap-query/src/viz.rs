@@ -658,7 +658,11 @@ pub fn build_payload_from_store(
         .latest_analysis()?
         .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
     let edge_index = store.generation_edges()?;
-    let flags = crate::code_graph::compute_store_file_flags(store, edge_index.as_deref())?;
+    let flags = crate::code_graph::compute_store_file_flags(
+        store,
+        edge_index.as_deref(),
+        analysis.unwired.as_ref(),
+    )?;
     let repo_root = store.latest_repo_root()?;
 
     let mut dead_rows: Vec<&_> = analysis
@@ -1039,6 +1043,31 @@ pub fn build_payload_from_store(
 
     let unresolved = crate::map_preview::summarize_unresolved_handoffs(Vec::new());
 
+    // The intel panels `code_graph.json` would carry for this generation, from
+    // the same owner and inputs (every stored edge, the indexed files, the
+    // persisted symbol sizes), so the Intel tab of a store-direct view is not
+    // empty where the artifact's is not.
+    let intel_edges = store
+        .latest_edges(0.0)?
+        .into_iter()
+        .map(crate::resolved_edge_from_stored)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let indexed_files = store
+        .latest_scope_inputs()?
+        .map(|(_, _, files)| files)
+        .unwrap_or_default();
+    let known_files: BTreeSet<&str> = indexed_files
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let (symbol_sizes, _) = store.latest_symbol_sizes()?;
+    let intel = crate::code_graph::artifact_graph_intel(
+        &intel_edges,
+        repo_root.as_deref(),
+        &known_files,
+        &symbol_sizes,
+    );
+
     Ok(json!({
         "level": if options.symbols { "symbol" } else { "file" },
         "nodes": nodes,
@@ -1055,12 +1084,31 @@ pub fn build_payload_from_store(
         "unresolved_handoffs": unresolved.listed,
         "unresolved_handoffs_total": unresolved.total,
         "unresolved_handoffs_by_subsystem": unresolved.by_subsystem,
-        "meta": {"projection": {
-            "scope": if options.symbols { "symbol relationships" } else { "cross-file dependencies" },
-            "invalid_nodes": invalid_nodes, "invalid_edges": invalid_edges,
-            "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
-            "max_links": MAX_LINKS,
-        }},
+        "god_nodes": intel.god_nodes,
+        "circular_imports": intel.circular_imports,
+        "hotspots": intel.hotspots,
+        "meta": {
+            "projection": {
+                "scope": if options.symbols { "symbol relationships" } else { "cross-file dependencies" },
+                "invalid_nodes": invalid_nodes, "invalid_edges": invalid_edges,
+                "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
+                "max_links": MAX_LINKS,
+            },
+            "god_nodes_computed": true,
+            "god_nodes_shown": intel.god_nodes.len(),
+            "god_nodes_total": intel.god_nodes_total,
+            "god_nodes_truncated": intel.god_nodes_truncated(),
+            "circular_imports_computed": true,
+            "circular_imports_shown": intel.circular_imports.len(),
+            "circular_imports_total": intel.circular_imports_total,
+            "circular_imports_truncated": intel.circular_imports_truncated(),
+            "hotspots_computed": intel.hotspots_computed,
+            "hotspots_unavailable_reason": intel.hotspots_unavailable_reason,
+            "hotspots_shown": intel.hotspots.len(),
+            "hotspots_total": intel.hotspots_total,
+            "hotspots_truncated": intel.hotspots_truncated(),
+            "hotspots_churn_truncated": intel.hotspots_churn_truncated,
+        },
         "generation_id": Value::Null,
     }))
 }

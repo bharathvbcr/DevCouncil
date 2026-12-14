@@ -313,9 +313,17 @@ pub(crate) struct StoreFileFlags {
     pub(crate) file_liveness: BTreeMap<String, (&'static str, String)>,
 }
 
+///
+/// `recorded_unwired` is the generation's own unwired scan, written at build
+/// time by `devmap_analyze::unwired_candidates` — the owner `code_graph.json`
+/// calls too. When it is present it is the unwired set, so a store-direct view
+/// agrees with the artifact, multi-hop dead import chains and isolated import
+/// cycles included. The one-hop inbound join below answers only for a
+/// generation written before the scan was recorded.
 pub(crate) fn compute_store_file_flags(
     store: &devmap_store::Store,
     edge_index: Option<&devmap_store::GenerationEdges>,
+    recorded_unwired: Option<&devmap_analyze::UnwiredScan>,
 ) -> anyhow::Result<StoreFileFlags> {
     struct FileMeta {
         path: String,
@@ -427,6 +435,13 @@ pub(crate) fn compute_store_file_flags(
         }
     }
 
+    if let Some(scan) = recorded_unwired {
+        return Ok(StoreFileFlags {
+            unwired: scan.paths.iter().cloned().collect(),
+            entry_roots,
+            file_liveness,
+        });
+    }
     let dynamic_refs: BTreeSet<&str> = dynamic_forms.iter().map(String::as_str).collect();
     let mut unwired: BTreeSet<String> = BTreeSet::new();
     for file in &files {
@@ -896,6 +911,29 @@ fn graph_core(
     }
 }
 
+/// The intel panels `code_graph.json` carries — god nodes, import cycles and
+/// churn x coupling hotspots, at the artifact's caps — for one generation.
+///
+/// The one place the artifact's panels are computed, so the store-direct viz
+/// (`viz::build_payload_from_store`) renders the panels the artifact would
+/// hold rather than none: the two views of one generation must not disagree
+/// about whether the repository has a cycle.
+pub(crate) fn artifact_graph_intel(
+    edges: &[ResolvedEdge],
+    repo_root: Option<&str>,
+    known_files: &BTreeSet<&str>,
+    symbol_sizes: &[devmap_analyze::SymbolSizeRecord],
+) -> devmap_analyze::GraphIntel {
+    let churn = match repo_root {
+        Some(root) => crate::inventory::churn(Path::new(root)),
+        None => devmap_analyze::FileChurn::unavailable(
+            "no repository root was recorded for this generation, so no history \
+             was read",
+        ),
+    };
+    devmap_analyze::graph_intel_with_sizes(edges, &churn, known_files, symbol_sizes)
+}
+
 pub fn build_code_graph_value(
     extractions: &[Extraction],
     analysis: &AnalysisSummary,
@@ -1065,13 +1103,7 @@ pub fn build_code_graph_value(
     // most once per artifact regeneration: `write_consumer_artifacts` returns
     // on its stamp before reaching this function when nothing changed, so an
     // unchanged `dev map` does not run git at all.
-    let churn = match repo_root {
-        Some(root) => crate::inventory::churn(std::path::Path::new(root)),
-        None => devmap_analyze::FileChurn::unavailable(
-            "no repository root was recorded for this generation, so no history \
-             was read",
-        ),
-    };
+    //
     // The paths this generation actually indexed. Churn names every path git
     // touched in the window, including files deleted since and files no
     // extractor can read; a hotspot naming one of those is a row no other list
@@ -1081,7 +1113,7 @@ pub fn build_code_graph_value(
         .map(|ext| ext.file_path.as_str())
         .collect();
     let symbol_sizes = devmap_analyze::symbol_sizes_from_extractions(extractions);
-    let intel = devmap_analyze::graph_intel_with_sizes(edges, &churn, &known_files, &symbol_sizes);
+    let intel = artifact_graph_intel(edges, repo_root, &known_files, &symbol_sizes);
 
     let payload = json!({
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,
