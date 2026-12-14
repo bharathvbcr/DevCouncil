@@ -441,11 +441,12 @@ fn scan_binary_text(
     degraded: &mut Vec<String>,
     lean_checked_files: &mut usize,
 ) {
+    let secret_options = dc_verify::rigor::secret_scan_options_for_path(path);
     let mut line_no = 0u32;
     for line in text.split_inclusive('\n') {
         line_no = line_no.saturating_add(1);
         let line = line.trim_end_matches(['\n', '\r']);
-        if let Some(secret) = dc_redact::find_secret(line) {
+        if let Some(secret) = dc_redact::find_secret_with_options(line, secret_options) {
             findings.push(Finding {
                 gate: "secret_scan",
                 severity: Severity::Blocking,
