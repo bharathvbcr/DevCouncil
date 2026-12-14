@@ -267,6 +267,74 @@ func TestComputedSubcommandIsReadAsTheGuardedAction(t *testing.T) {
 	}
 }
 
+// The host's --progress option is stepped over only when the option word and
+// its value are fully literal. A value with an expansion inside quotes
+// (`--progress="$p"`, `"--progress=$p"`) is refused as an expanding first host
+// word, as it was at 8c42e29af and aa892335f; c7a2cd29b stepped over it and
+// allowed every deny row here. The literal spellings keep their c7a2cd29b
+// readings.
+func TestHostProgressOptionIsSteppedOverOnlyWhenLiteral(t *testing.T) {
+	gate, task := redirectSubcommandGate()
+	for _, cmd := range []string{
+		`devcouncil --progress="$p" status`,
+		`devcouncil --progress="$p" review list`,
+		`devcouncil --progress="$p"`,
+		`devcouncil "--progress=$p" status`,
+		`devcouncil "--progress=$p" review list`,
+		`devcouncil "--progress=$p"`,
+		`devcouncil "--progress='$p'" status`,
+		`devcouncil "--progress='$p'" review list`,
+		`devcouncil "--progress='$p'"`,
+		`devcouncil --progress="$(echo never)" status`,
+		`devcouncil --progress="$(echo never)" review list`,
+		`devcouncil --progress="$(echo never)"`,
+		`devcouncil "--progress=$(echo never)" status`,
+		`devcouncil "--progress=$(echo never)" review list`,
+		`devcouncil "--progress=$(echo never)"`,
+		"devcouncil \"--progress=`echo never`\" status",
+		"devcouncil \"--progress=`echo never`\" review list",
+		"devcouncil \"--progress=`echo never`\"",
+		`devcouncil --progress="${p}" status`,
+		`devcouncil --progress="${p}" review list`,
+		`devcouncil --progress="${p}"`,
+		`devcouncil "--progress=$'never'" status`,
+		`devcouncil "--progress=$'never'" review list`,
+		`devcouncil "--progress=$'never'"`,
+		`devcouncil --progress=nev"$e"r status`,
+		`devcouncil --progress=nev"$e"r review list`,
+		`devcouncil --progress=nev"$e"r`,
+	} {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandHarnessOnly {
+			t.Errorf("%q must be denied under %s, got %s (%s)", cmd, RuleCommandHarnessOnly, d.Action, d.Rule)
+		}
+	}
+	for _, cmd := range []string{
+		"devcouncil --progress never review record x",
+		"devcouncil --progress=never review record x",
+		"devcouncil '--progress=never' review record x",
+	} {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandHarnessOnly {
+			t.Errorf("%q must be denied under %s, got %s (%s)", cmd, RuleCommandHarnessOnly, d.Action, d.Rule)
+		}
+	}
+	for _, cmd := range []string{
+		"devcouncil --progress never review list",
+		"devcouncil --progress=never status",
+		"devcouncil --progress never status",
+		"devcouncil --progress=never review list",
+		"devcouncil --progress 'never' review list",
+		`devcouncil "--progress=never" status`,
+		`devcouncil '--progress=never' review subject`,
+		`devcouncil "--progress" "never" status`,
+	} {
+		if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
+			t.Errorf("%q must stay allowed, got %s (%s): %s", cmd, d.Action, d.Rule, d.Reason)
+		}
+	}
+}
+
 // What the shell reads as data stays data, and a redirection around a
 // harmless command does not make it refused.
 func TestRedirectionsAroundHarmlessCommandsStayAllowed(t *testing.T) {

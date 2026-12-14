@@ -550,8 +550,13 @@ func hostReviewWrite(args []shellWord) string {
 // withoutHostProgressOption drops the host's --progress option and its value
 // from the words before the subcommand. The host removes it before it
 // dispatches (presentationArgs in cmd/devcouncil), so
-// `devcouncil --progress never review record` runs `review record`. A value
-// the shell word-splits may itself carry the subcommand, so it is refused.
+// `devcouncil --progress never review record` runs `review record`. The option
+// and its value are stepped over only when both are fully literal (no
+// expansion of any kind, quoted or not, the same notion the subcommand word
+// is read with): a computed value may itself be, or split into, the
+// subcommand, and a quoted one (`--progress="$p"`, `"--progress=$p"`) was
+// refused as an expanding first host word before this option was read, so it
+// is refused here too.
 // After the subcommand the words are left as they are, so hostReviewWrite
 // keeps refusing a `review` action it cannot read (`review --progress …`).
 func withoutHostProgressOption(args []shellWord) ([]shellWord, string) {
@@ -563,15 +568,15 @@ func withoutHostProgressOption(args []shellWord) ([]shellWord, string) {
 	for i := 0; i < len(args); i++ {
 		w := args[i]
 		switch {
-		case w.text == "--progress":
+		case w.text == "--progress" && !w.expands:
 			if i+1 < len(args) {
-				if args[i+1].bareExpands {
+				if args[i+1].expands {
 					return nil, computed(args[i+1])
 				}
 				i++
 			}
 		case strings.HasPrefix(w.text, "--progress="):
-			if w.bareExpands {
+			if w.expands {
 				return nil, computed(w)
 			}
 		default:
