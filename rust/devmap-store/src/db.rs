@@ -915,6 +915,14 @@ pub struct Store {
     /// The index is unfiltered; `min_confidence` is applied per request against
     /// the same rounding rule the SQL used, so the answer is unchanged.
     edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
+    /// The latest loaded per-generation symbol, file-metadata, and bounded
+    /// unattributed-site summary snapshot, keyed by generation id.
+    summary_snapshot: Mutex<
+        Option<(
+            u32,
+            std::sync::Arc<crate::summary_snapshot::GenerationSummarySnapshot>,
+        )>,
+    >,
     /// The latest generation's trimmed non-empty docstrings keyed by symbol
     /// qualified name, cached per generation id.
     ///
@@ -3135,6 +3143,10 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "edge_count",
             "snapshot_blob",
         ],
+    ),
+    (
+        "generation_summary_snapshots",
+        &["generation_id", "format_version", "snapshot_blob"],
     ),
     (
         "generation_status_summary",

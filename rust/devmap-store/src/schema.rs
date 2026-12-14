@@ -1914,7 +1914,19 @@ CREATE TABLE IF NOT EXISTS payload_routes (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 34;
+/// v35: persist precomputed per-generation symbol-name, file-metadata, and
+/// bounded unattributed-site summary snapshots so `explore`, `neighbors`, and
+/// `impact` avoid live `payload_nodes`, `unresolved_rows`, and `file_payloads`
+/// scans. Additive table only, so `MIN_READER_SCHEMA_VERSION` stays at 30.
+pub const MIGRATION_V34_TO_V35: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_summary_snapshots (
+    generation_id  INTEGER PRIMARY KEY,
+    format_version INTEGER NOT NULL,
+    snapshot_blob  BLOB NOT NULL
+) WITHOUT ROWID;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 35;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1962,6 +1974,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (32, 30),
     (33, 30),
     (34, 30),
+    (35, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2050,6 +2063,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V32_TO_V33,
     // v34 adds `payload_routes` for direct indexed route queries.
     MIGRATION_V33_TO_V34,
+    // v35 adds `generation_summary_snapshots` for precomputed symbol, file, and ledger summaries.
+    MIGRATION_V34_TO_V35,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

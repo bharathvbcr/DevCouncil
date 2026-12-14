@@ -308,7 +308,7 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 
 #[test]
 fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 34);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
@@ -325,19 +325,21 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
             .unwrap();
         assert_eq!(floor, 30);
 
+        conn.execute_batch("DROP TABLE generation_summary_snapshots;")
+            .unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();
         conn.execute_batch("PRAGMA user_version = 32;").unwrap();
     }
 
-    // Read-only open on an unmigrated v32 store reports typed UnsupportedSchema(32, 34).
+    // Read-only open on an unmigrated v32 store reports typed UnsupportedSchema(32, 35).
     let ro_err = Store::open_read_only(&db)
         .err()
         .expect("read-only open of unmigrated v32 store must report UnsupportedSchema");
-    assert_eq!(Store::unsupported_schema_versions(&ro_err), Some((32, 34)));
+    assert_eq!(Store::unsupported_schema_versions(&ro_err), Some((32, 35)));
 
-    // Read-write open migrates v32 -> v33 -> v34 cleanly and preserves full queryability.
-    let rw = Store::open(&db).expect("v32 migrates to v34");
+    // Read-write open migrates v32 -> v33 -> v34 -> v35 cleanly and preserves full queryability.
+    let rw = Store::open(&db).expect("v32 migrates to v35");
     let edges = rw.generation_edges().unwrap().expect("fallback edges");
     assert!(!edges.is_empty());
     let status = rw.status(&db.to_string_lossy()).unwrap();
@@ -350,7 +352,7 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 34);
+    assert_eq!(version, 35);
 
     let _ = fs::remove_dir_all(&dir);
 }

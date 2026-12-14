@@ -1773,6 +1773,15 @@ pub enum SyncTarget {
     NoLease,
 }
 
+/// Outcome of checking a relative path against the active stacked overlay
+/// before consulting the base generation's precomputed file metadata.
+pub(crate) enum OverlayFileOverride<'a> {
+    Tombstoned,
+    InvalidPath,
+    Added(&'a Extraction),
+    FallbackBase(String),
+}
+
 pub struct StackedStore {
     worktree_root: PathBuf,
     lease: StackLease,
@@ -2790,6 +2799,20 @@ impl StackedStore {
             }
         }
         Ok(out)
+    }
+
+    pub(crate) fn overlay_file_override(&self, rel_path: &str) -> OverlayFileOverride<'_> {
+        let Ok(normalized) = normalize_rel_path(rel_path) else {
+            return OverlayFileOverride::InvalidPath;
+        };
+        let p = Path::new(&normalized);
+        if self.overlay.is_file_tombstoned(p) {
+            return OverlayFileOverride::Tombstoned;
+        }
+        if let Some(ext) = self.overlay.added_extractions.get(&normalized) {
+            return OverlayFileOverride::Added(ext);
+        }
+        OverlayFileOverride::FallbackBase(normalized)
     }
 
     pub fn latest_file(&self, rel_path: &str) -> Result<Option<StoredFile>> {

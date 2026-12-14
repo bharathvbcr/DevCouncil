@@ -224,3 +224,9 @@ required-features = ["parse"]
 [[test]]
 name = "v31_edge_snapshot_and_status_summary"
 required-features = ["parse"]
+
+# v35: precomputed per-generation symbol, file-metadata, and bounded unattributed-site
+# summary snapshots.
+[[test]]
+name = "v35_generation_summary_snapshot"
+required-features = ["parse"]

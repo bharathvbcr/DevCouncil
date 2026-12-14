@@ -15,6 +15,7 @@ pub(crate) mod payload_codec;
 pub mod reuse_cache;
 pub mod schema;
 pub mod seed;
+pub mod summary_snapshot;
 
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
@@ -59,3 +60,7 @@ pub use extract_cache::{
 };
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
+pub use summary_snapshot::{
+    GenerationSummarySnapshot, SummaryFileInput, SummaryFileMeta, SummaryUnattributedSite,
+    SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
+};

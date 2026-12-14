@@ -45,17 +45,18 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// literals, full-text rows, membership and digests are keyed by payload or by
 /// range. v33 added two more, each keyed by `generation_id` as its primary key:
 /// the persisted edge snapshot and the status summary.
-const PRUNED_PER_GENERATION: [&str; 4] = [
+const PRUNED_PER_GENERATION: [&str; 5] = [
     "generation_coverage_gaps",
     "generation_dead_symbols",
     "generation_edge_snapshots",
+    "generation_summary_snapshots",
     "generation_status_summary",
 ];
 
 /// What a generation *reads*, through the compatibility views and the
 /// per-generation tables: the rows a prune must leave whole for a retained
 /// generation and take from a pruned one.
-const READ_BY_GENERATION: [&str; 9] = [
+const READ_BY_GENERATION: [&str; 10] = [
     "nodes_fts_map",
     "generation_nodes",
     "generation_file_rows",
@@ -64,6 +65,7 @@ const READ_BY_GENERATION: [&str; 9] = [
     "generation_dead_symbols",
     "generation_literals",
     "generation_edge_snapshots",
+    "generation_summary_snapshots",
     "generation_status_summary",
 ];
 
