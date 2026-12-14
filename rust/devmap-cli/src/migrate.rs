@@ -259,7 +259,7 @@ pub fn migrate_claude_plugin(
     let receipt_bytes = skills::read_bounded(&receipt_path, skills::SKILL_RECEIPT_LIMIT)?;
     if plugin_skills.is_some() {
         let receipt_hashes = if receipt_bytes.is_some() {
-            Some(skills::load_receipt_hashes(&canonical_root, &receipt_path)?)
+            Some(skills::read_receipt_hashes(&canonical_root, &receipt_path)?)
         } else {
             None
         };
@@ -399,7 +399,7 @@ pub fn migrate_claude_plugin(
         let lock = canonical_root.join(skills::LOCK_REL);
         skills::acquire_lock(&lock)?;
         let skill_result = (|| -> anyhow::Result<()> {
-            let mut hashes = skills::load_receipt_hashes(&canonical_root, &receipt_path)?;
+            let mut hashes = skills::read_receipt_hashes(&canonical_root, &receipt_path)?;
             // Re-verify all planned skills under the lock before deleting any.
             for skill in &planned_skills {
                 let _ = skills::validate_relative(&canonical_root, &skill.relative)?;
