@@ -39,6 +39,8 @@ type fakeGitHub struct {
 	updateCalls      []CheckRunRequest
 	updateIDs        []int64
 	reviewCalls      []PullRequestReviewRequest
+	reviewCallTokens []string
+	reviewTokenErr   error
 	tokenToReturn    string
 	writeTokenReturn string
 	tokenErr         error
@@ -111,6 +113,9 @@ func (f *fakeGitHub) CreateReviewInstallationToken(_ context.Context, _ int64, _
 	if f.tokenErr != nil {
 		return "", f.tokenErr
 	}
+	if f.reviewTokenErr != nil {
+		return "", f.reviewTokenErr
+	}
 	return "ghs_test_short_lived_review_token", nil
 }
 
@@ -135,10 +140,11 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	return &CheckRunResponse{ID: id}, nil
 }
 
-func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, token, _, _ string, _ int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reviewCalls = append(f.reviewCalls, req)
+	f.reviewCallTokens = append(f.reviewCallTokens, token)
 	return &PullRequestReviewResponse{ID: int64(500 + len(f.reviewCalls))}, nil
 }
 

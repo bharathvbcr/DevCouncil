@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -263,3 +264,118 @@ func TestHTTPGitHubClientInlineReviewAndWriteToken(t *testing.T) {
 		t.Fatalf("expected Event forced to COMMENT, got %q", gotReviewEvent)
 	}
 }
+
+// TestStage2ReviewUsesReviewOnlyInstallationToken pins that the Stage 2
+// inline review is posted with the separate pull_requests:write review token
+// (CreateReviewInstallationToken), never with the job token, which stays
+// pull_requests:read (TestCreateInstallationTokenRemainsStrictlyReadOnlyContents
+// pins the permissions each token asks for). When the review token cannot be
+// minted, no review is posted.
+func TestStage2ReviewUsesReviewOnlyInstallationToken(t *testing.T) {
+	const jobToken = "ghs_test_job_token_pull_requests_read"
+	const reviewToken = "ghs_test_short_lived_review_token"
+
+	run := func(t *testing.T, gh *fakeGitHub, delivery string) *fakeRunner {
+		t.Helper()
+		ent := &fakeEntitlement{result: EntitlementResult{
+			Allowed:              true,
+			MeteredReviewAllowed: true,
+			ReviewBudgetNanoUSD:  2_000_000_000,
+		}}
+		runner := &fakeRunner{report: prgate.Report{Outcome: prgate.OutcomeSuccess}}
+		reviewer := &fakeStage2Reviewer{
+			output: &Stage2ReviewOutput{
+				Review: &prreview.ReviewResult{
+					InlineComments: []prreview.InlineComment{{
+						Path: "auth/token.go", Line: 42, Side: "RIGHT",
+						Body:     "[security_auditor / blocker] Avoid hardcoded fallback secret",
+						Severity: dc.SeverityBlocker, Persona: "security_auditor",
+					}},
+				},
+			},
+		}
+		srv := NewServer(ServerConfig{
+			WebhookSecret: testSecret,
+			GitHub:        gh,
+			Entitlements:  ent,
+			Runner:        runner,
+			Reviewer:      reviewer,
+		})
+		defer func() { _ = srv.Shutdown(context.Background()) }()
+
+		ev := PullRequestEvent{
+			Action: "opened",
+			Number: 42,
+			PullRequest: PullRequestBody{
+				Number: 42,
+				State:  "open",
+				Base:   GitCommitRef{SHA: testBaseSHA, Ref: "main"},
+				Head:   GitCommitRef{SHA: testHeadSHA, Ref: "feat/auth", Repo: &RepositoryBody{ID: 42, FullName: "acme/widget"}},
+			},
+			Repository: RepositoryBody{
+				ID: 42, Name: "widget", FullName: "acme/widget", Private: true, Visibility: "private",
+				CloneURL: "https://github.com/acme/widget.git",
+				Owner:    AccountOwner{ID: 1001, Login: "acme"},
+			},
+			Installation: InstallationRef{ID: 777},
+		}
+		payload, _ := json.Marshal(ev)
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(payload))
+		req.Header.Set("X-GitHub-Event", "pull_request")
+		req.Header.Set("X-GitHub-Delivery", delivery)
+		req.Header.Set("X-Hub-Signature-256", ComputeWebhookSignature(testSecret, payload))
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+		waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.WaitIdle(waitCtx); err != nil {
+			t.Fatalf("WaitIdle: %v", err)
+		}
+		if len(reviewer.calls) != 1 {
+			t.Fatalf("expected 1 Stage 2 review call, got %d", len(reviewer.calls))
+		}
+		return runner
+	}
+
+	t.Run("review posted with the review token", func(t *testing.T) {
+		gh := &fakeGitHub{tokenToReturn: jobToken}
+		runner := run(t, gh, "deliv-stage2-review-token")
+		gh.mu.Lock()
+		defer gh.mu.Unlock()
+		if gh.reviewTokenCalls != 1 {
+			t.Fatalf("expected exactly 1 review token mint, got %d", gh.reviewTokenCalls)
+		}
+		if len(gh.reviewCalls) != 1 || len(gh.reviewCallTokens) != 1 {
+			t.Fatalf("expected 1 posted review, got %+v", gh.reviewCalls)
+		}
+		if got := gh.reviewCallTokens[0]; got != reviewToken {
+			t.Fatalf("review posted with token %q, want the review-only token %q (never the job token)", got, reviewToken)
+		}
+		runner.mu.Lock()
+		defer runner.mu.Unlock()
+		if len(runner.calls) != 1 || runner.calls[0].InstallToken != jobToken {
+			t.Fatalf("the analysis run must get the job token, got %+v", runner.calls)
+		}
+		if gh.writeTokenCalls != 0 {
+			t.Fatalf("no auto-fix was entitled, so no write token may be minted, got %d", gh.writeTokenCalls)
+		}
+	})
+
+	t.Run("no review when the review token cannot be minted", func(t *testing.T) {
+		gh := &fakeGitHub{tokenToReturn: jobToken, reviewTokenErr: errReviewTokenDenied}
+		run(t, gh, "deliv-stage2-review-token-denied")
+		gh.mu.Lock()
+		defer gh.mu.Unlock()
+		if gh.reviewTokenCalls != 1 {
+			t.Fatalf("expected 1 review token attempt, got %d", gh.reviewTokenCalls)
+		}
+		if len(gh.reviewCalls) != 0 {
+			t.Fatalf("no review may be posted without the review token, got %+v (tokens %q)", gh.reviewCalls, gh.reviewCallTokens)
+		}
+	})
+}
+
+var errReviewTokenDenied = errors.New("review token denied")
