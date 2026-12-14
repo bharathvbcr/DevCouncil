@@ -1021,6 +1021,34 @@ pub enum IpcCommand {
         #[serde(default = "default_semantic_conflicts_limit")]
         limit: usize,
     },
+    /// Static read/write access provenance for a symbol, field, or file.
+    Access {
+        target: String,
+        #[serde(default = "default_access_depth")]
+        depth: usize,
+        #[serde(default = "default_budget")]
+        budget: u32,
+        #[serde(default = "default_access_limit")]
+        limit: usize,
+    },
+    /// Static writer set for a symbol, field, global, or file.
+    Writers {
+        target: String,
+        #[serde(default = "default_access_depth")]
+        depth: usize,
+        #[serde(default = "default_budget")]
+        budget: u32,
+        #[serde(default = "default_access_limit")]
+        limit: usize,
+    },
+}
+
+fn default_access_depth() -> usize {
+    devmap_query::access_report::DEFAULT_ACCESS_DEPTH
+}
+
+fn default_access_limit() -> usize {
+    devmap_query::access_report::DEFAULT_ACCESS_LIMIT
 }
 
 fn default_semantic_conflicts_limit() -> usize {
@@ -1787,6 +1815,29 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", default_budget(), 1, None)
         }
+        IpcCommand::Access {
+            target,
+            depth,
+            budget,
+            limit,
+        }
+        | IpcCommand::Writers {
+            target,
+            depth,
+            budget,
+            limit,
+        } => {
+            if target.trim().is_empty() {
+                return Err("target must not be empty".to_string());
+            }
+            if !(1..=devmap_query::access_report::MAX_ACCESS_LIMIT).contains(limit) {
+                return Err(format!(
+                    "limit must be between 1 and {}, got {limit}",
+                    devmap_query::access_report::MAX_ACCESS_LIMIT
+                ));
+            }
+            (target.as_str(), *budget, *depth, None)
+        }
     };
     if text.len() > MAX_QUERY_BYTES {
         return Err(format!("query exceeds {MAX_QUERY_BYTES} bytes"));
@@ -2473,6 +2524,59 @@ pub(crate) fn dispatch_with_stacked(
                 parsed_min_rung(&min_rung),
                 modes.as_deref(),
             )?)?)
+        }
+        IpcCommand::Access {
+            target,
+            depth,
+            budget,
+            limit,
+        } => {
+            let resp = engine.impact(Request {
+                query: target.clone(),
+                token_budget: budget,
+                min_confidence: 0.0,
+                max_depth: depth,
+            })?;
+            let repo_root = store.latest_repo_root()?;
+            let stacked_incompleteness = match stacked {
+                Some(s) => s.incompleteness_reason()?,
+                None => None,
+            };
+            let report = devmap_query::access_report::build_access_report(
+                &resp,
+                repo_root.as_deref().map(std::path::Path::new),
+                stacked_incompleteness,
+                &target,
+                limit,
+            );
+            Ok(report.to_json())
+        }
+        IpcCommand::Writers {
+            target,
+            depth,
+            budget,
+            limit,
+        } => {
+            let resp = engine.impact(Request {
+                query: target.clone(),
+                token_budget: budget,
+                min_confidence: 0.0,
+                max_depth: depth,
+            })?;
+            let repo_root = store.latest_repo_root()?;
+            let stacked_incompleteness = match stacked {
+                Some(s) => s.incompleteness_reason()?,
+                None => None,
+            };
+            let access = devmap_query::access_report::build_access_report(
+                &resp,
+                repo_root.as_deref().map(std::path::Path::new),
+                stacked_incompleteness,
+                &target,
+                limit,
+            );
+            let report = devmap_query::access_report::build_writers_report(access);
+            Ok(report.to_json())
         }
         IpcCommand::Trace {
             from,
