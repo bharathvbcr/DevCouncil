@@ -295,7 +295,9 @@ func CheckCodexRegistration(root, selfBin, devmapBin string) []string {
 
 	hasReceipt := receipt != nil || receiptErr != nil
 	hasConfig := configErr == nil
-	if !hasReceipt && !hasConfig {
+	// Without an apply receipt, a missing or user-owned `.codex/config.toml`
+	// that does not mention `devcouncil` is not integrated with DevCouncil.
+	if !hasReceipt && (!hasConfig || !bytes.Contains(configBytes, []byte("devcouncil"))) {
 		return nil
 	}
 
@@ -319,12 +321,6 @@ func CheckCodexRegistration(root, selfBin, devmapBin string) []string {
 	)
 	if err != nil {
 		problems = append(problems, "codex integration: "+err.Error())
-		return problems
-	}
-
-	// Without an apply receipt, a valid user-owned `.codex/config.toml` that
-	// does not mention `devcouncil` is not drift.
-	if !hasReceipt && !bytes.Contains(configBytes, []byte("devcouncil")) {
 		return problems
 	}
 
