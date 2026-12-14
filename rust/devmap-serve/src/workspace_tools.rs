@@ -32,6 +32,21 @@ fn question(command: &IpcCommand) -> Option<WorkspaceQuestion> {
             source_repo: source_repo.clone(),
             limit: *limit,
         }),
+        IpcCommand::WorkspaceClones {
+            kind,
+            min_nodes,
+            cross_repo_only,
+            limit,
+        } => Some(WorkspaceQuestion::Clones {
+            kind: kind.clone(),
+            min_nodes: *min_nodes,
+            cross_repo_only: *cross_repo_only,
+            limit: *limit,
+        }),
+        IpcCommand::WorkspaceDead { source_repo, limit } => Some(WorkspaceQuestion::Dead {
+            source_repo: source_repo.clone(),
+            limit: *limit,
+        }),
         _ => None,
     }
 }

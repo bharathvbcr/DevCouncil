@@ -32,8 +32,9 @@ use serde_json::{json, Map, Value};
 
 use crate::workspace::workspace_path;
 use crate::{
-    federate_impact_in, link_candidates, workspace_search, Cancel, FederateOptions, Freshness,
-    HonestyCategory, HonestyCaveat, HonestySummary, OpenedWorkspace, WorkspaceBound,
+    federate_clones_in, federate_dead_in, federate_impact_in, link_candidates, parse_clone_kind,
+    workspace_search, Cancel, FederateOptions, Freshness, HonestyCategory, HonestyCaveat,
+    HonestySummary, OpenedWorkspace, WorkspaceBound,
 };
 
 /// One workspace question.
@@ -46,6 +47,18 @@ pub enum WorkspaceQuestion {
     /// `devmap_federate_impact`.
     Impact {
         symbol: String,
+        source_repo: Option<String>,
+        limit: u32,
+    },
+    /// `devmap_workspace_clones`.
+    Clones {
+        kind: Option<String>,
+        min_nodes: u32,
+        cross_repo_only: bool,
+        limit: u32,
+    },
+    /// `devmap_workspace_dead`.
+    Dead {
         source_repo: Option<String>,
         limit: u32,
     },
@@ -135,6 +148,22 @@ pub fn answer_within(
             source_repo,
             limit,
         } => impact(&workspace, &symbol, source_repo.as_deref(), limit, &roots)?,
+        WorkspaceQuestion::Clones {
+            kind,
+            min_nodes,
+            cross_repo_only,
+            limit,
+        } => clones(
+            &workspace,
+            kind.as_deref(),
+            min_nodes,
+            cross_repo_only,
+            limit,
+            &roots,
+        )?,
+        WorkspaceQuestion::Dead { source_repo, limit } => {
+            dead(&workspace, source_repo.as_deref(), limit, &roots)?
+        }
     };
     let all_repos_examined = unavailable.is_empty();
     let complete = all_repos_examined && !truncated && !honesty.has_warnings();
@@ -402,6 +431,182 @@ fn impact(
             "namesake_reference": "0.45-0.5: the same, for a non-call reference."
         }),
     );
+    Ok(WorkspaceAnswerParts {
+        body,
+        unavailable,
+        truncated,
+        honesty,
+    })
+}
+
+fn clones(
+    workspace: &OpenedWorkspace,
+    kind: Option<&str>,
+    min_nodes: u32,
+    cross_repo_only: bool,
+    limit: u32,
+    roots: &BTreeMap<String, String>,
+) -> anyhow::Result<WorkspaceAnswerParts> {
+    let parsed_kind = match kind {
+        Some(raw) => Some(parse_clone_kind(raw).ok_or_else(|| {
+            anyhow::anyhow!("unknown clone kind {raw:?}: expected `exact` or `structural`")
+        })?),
+        None => None,
+    };
+    let report = federate_clones_in(
+        workspace,
+        parsed_kind,
+        min_nodes,
+        cross_repo_only,
+        limit as usize,
+    )?;
+    let unavailable = report
+        .repos_degraded
+        .iter()
+        .filter(|row| report.repos_unexamined.contains(&row.repo))
+        .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
+        .collect();
+    let mut honesty = HonestySummary::default();
+    if report.repos_queried == 0 {
+        honesty.push_coverage_gap(
+            HonestyCategory::UnexaminedRepo,
+            None,
+            "zero workspace repositories were queried",
+        );
+    }
+    if !report.repos_unexamined.is_empty() {
+        honesty.push_coverage_gap(
+            HonestyCategory::UnexaminedRepo,
+            Some(report.repos_unexamined.len()),
+            format!(
+                "{} declared repository store(s) were not examined",
+                report.repos_unexamined.len()
+            ),
+        );
+    }
+    let stale_examined_repos = report
+        .repos_degraded
+        .iter()
+        .filter(|row| !report.repos_unexamined.contains(&row.repo))
+        .count();
+    if stale_examined_repos > 0 {
+        honesty.push_coverage_gap(
+            HonestyCategory::StaleStore,
+            Some(stale_examined_repos),
+            format!("{stale_examined_repos} examined repository store(s) were stale or degraded"),
+        );
+    }
+    if report.truncated {
+        honesty.push(HonestyCaveat::WalkCap {
+            category: HonestyCategory::NodeLimit,
+            count: Some(report.shown),
+            message: format!(
+                "result set truncated to {} of {} clone group(s) (limit={limit})",
+                report.shown, report.total
+            ),
+        });
+    }
+    let truncated = report.truncated;
+    let mut body = object(serde_json::to_value(&report)?)?;
+    if let Some(Value::Array(groups)) = body.get_mut("groups") {
+        for group in groups.iter_mut() {
+            if let Some(Value::Array(members)) = group.get_mut("members") {
+                for member in members.iter_mut() {
+                    let name = member["repo"].as_str().unwrap_or_default().to_string();
+                    member["repository"] = repository(&name, roots);
+                }
+            }
+        }
+    }
+    Ok(WorkspaceAnswerParts {
+        body,
+        unavailable,
+        truncated,
+        honesty,
+    })
+}
+
+fn dead(
+    workspace: &OpenedWorkspace,
+    source_repo: Option<&str>,
+    limit: u32,
+    roots: &BTreeMap<String, String>,
+) -> anyhow::Result<WorkspaceAnswerParts> {
+    let report = federate_dead_in(workspace, source_repo, limit as usize)?;
+    let unavailable = report
+        .repos_degraded
+        .iter()
+        .filter(|row| report.repos_unexamined.contains(&row.repo))
+        .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
+        .collect();
+    let mut honesty = HonestySummary::default();
+    if report.repos_queried == 0 {
+        honesty.push_coverage_gap(
+            HonestyCategory::UnexaminedRepo,
+            None,
+            "zero workspace repositories were queried",
+        );
+    }
+    if !report.repos_unexamined.is_empty() {
+        honesty.push_coverage_gap(
+            HonestyCategory::UnexaminedRepo,
+            Some(report.repos_unexamined.len()),
+            format!(
+                "{} declared repository store(s) were not examined",
+                report.repos_unexamined.len()
+            ),
+        );
+    }
+    let stale_examined_repos = report
+        .repos_degraded
+        .iter()
+        .filter(|row| !report.repos_unexamined.contains(&row.repo))
+        .count();
+    if stale_examined_repos > 0 {
+        honesty.push_coverage_gap(
+            HonestyCategory::StaleStore,
+            Some(stale_examined_repos),
+            format!("{stale_examined_repos} examined repository store(s) were stale or degraded"),
+        );
+    }
+    if !report.coverage_complete {
+        for reason in &report.walk_incomplete_reasons {
+            if reason == "zero workspace repositories were queried"
+                || reason
+                    .ends_with("declared repository store(s) were degraded, stale, or unreadable")
+                || reason.starts_with("result set truncated to ")
+            {
+                continue;
+            }
+            honesty.push_coverage_gap(HonestyCategory::CoverageGap, None, reason.clone());
+        }
+    }
+    if report.truncated {
+        honesty.push(HonestyCaveat::WalkCap {
+            category: HonestyCategory::NodeLimit,
+            count: Some(report.shown),
+            message: format!(
+                "result set truncated to {} of {} exported symbol(s) (limit={limit})",
+                report.shown, report.total
+            ),
+        });
+    }
+    let truncated = report.truncated;
+    let mut body = object(serde_json::to_value(&report)?)?;
+    for key in ["unused_exports", "active_exports"] {
+        if let Some(Value::Array(items)) = body.get_mut(key) {
+            for item in items.iter_mut() {
+                let name = item["repo"].as_str().unwrap_or_default().to_string();
+                item["repository"] = repository(&name, roots);
+                if let Some(Value::Array(consumers)) = item.get_mut("consumers") {
+                    for consumer in consumers.iter_mut() {
+                        let cname = consumer["repo"].as_str().unwrap_or_default().to_string();
+                        consumer["repository"] = repository(&cname, roots);
+                    }
+                }
+            }
+        }
+    }
     Ok(WorkspaceAnswerParts {
         body,
         unavailable,

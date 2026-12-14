@@ -133,16 +133,15 @@ fn a_small_notebook_is_still_clean() {
 /// there and is not in the list.
 #[test]
 fn the_pattern_scanner_counts_the_lines_it_skipped() {
-    // `.proto` has no grammar, so this goes down the tier-2 pattern path.
+    // `.vb` has no grammar, so this goes down the tier-2 pattern path.
     let long_name = "L".repeat(2_500);
-    let proto = format!(
-        "syntax = \"proto3\";\n\
-         message Short {{}}\n\
-         message {long_name} {{}}\n\
-         message Tail {{}}\n"
+    let vb = format!(
+        "Class Short\nEnd Class\n\
+         Class {long_name}\nEnd Class\n\
+         Class Tail\nEnd Class\n"
     );
 
-    let extraction = extract_file("p.proto", &proto);
+    let extraction = extract_file("p.vb", &vb);
     let names: Vec<&str> = extraction.symbols.iter().map(|s| s.name.as_str()).collect();
     assert!(
         names.contains(&"Short") && names.contains(&"Tail"),
@@ -170,8 +169,8 @@ fn the_pattern_scanner_counts_the_lines_it_skipped() {
 /// skipped. A fix that always appends "some lines were skipped" is useless.
 #[test]
 fn a_scan_that_skipped_nothing_does_not_claim_it_did() {
-    let proto = "syntax = \"proto3\";\nmessage Short {}\nmessage Tail {}\n";
-    let extraction = extract_file("p.proto", proto);
+    let vb = "Class Short\nEnd Class\nClass Tail\nEnd Class\n";
+    let extraction = extract_file("p.vb", vb);
     let reason = match &extraction.parse_outcome {
         ParseOutcome::Fallback { reason } | ParseOutcome::Failed { reason } => reason.clone(),
         other => panic!("a grammarless file must not report {other:?}"),
