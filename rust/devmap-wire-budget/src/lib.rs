@@ -204,6 +204,16 @@ pub const TOOL_SPECS: &[ToolBudgetSpec] = &[
         narrowing_params: &["limit", "source_repo"],
         note: None,
     },
+    ToolBudgetSpec {
+        name: "devmap_workspace_clones",
+        narrowing_params: &["limit", "min_nodes", "kind", "cross_repo_only"],
+        note: None,
+    },
+    ToolBudgetSpec {
+        name: "devmap_workspace_dead",
+        narrowing_params: &["limit", "source_repo"],
+        note: None,
+    },
     // --- DevMap CLI commands ---
     ToolBudgetSpec {
         name: "status",

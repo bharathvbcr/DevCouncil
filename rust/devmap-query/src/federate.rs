@@ -2955,6 +2955,9 @@ pub fn federate_clones_in(
         let kind_rank = |k: CloneKind| match k {
             CloneKind::Exact => 0u8,
             CloneKind::Structural => 1u8,
+            // The federated join only builds Exact and Structural groups from
+            // persisted hashes; Near ranks last should it ever be filtered in.
+            CloneKind::Near => 2u8,
         };
         b.min_nodes
             .cmp(&a.min_nodes)
