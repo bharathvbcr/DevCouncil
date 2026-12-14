@@ -414,9 +414,14 @@ func commandFiltersTests(cmd string) bool {
 			if i := strings.IndexByte(tok, '='); i > 0 {
 				name = tok[:i]
 			}
+			// go test's -run selects tests; vitest's --run only disables
+			// watch mode, so it filters nothing there.
+			if (name == "-run" || name == "--run") && st.kind == "go_test" {
+				return true
+			}
 			switch name {
 			case "-k", "-m", "--deselect", "--lf", "--last-failed", "--sw", "--stepwise",
-				"-run", "--run", "-skip", "--skip",
+				"-skip", "--skip",
 				"-t", "--testNamePattern", "--test-name-pattern", "--filter", "--exact":
 				return true
 			}
