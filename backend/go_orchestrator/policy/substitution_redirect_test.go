@@ -251,3 +251,115 @@ func TestNormalizationCannotBeReachedThroughAnEscapedChain(t *testing.T) {
 		}
 	}
 }
+
+// TestAmpersandRedirectParsesFileTargetsAndDescriptorDups ensures >& only
+// skips descriptor duplications/closes (digits, '-', or digits followed by '-')
+// and treats all other >& words as file redirect targets or opaque writes.
+func TestAmpersandRedirectParsesFileTargetsAndDescriptorDups(t *testing.T) {
+	tests := []struct {
+		command string
+		targets []string
+		opaque  bool
+		wantErr bool
+	}{
+		// File targets redirected via >& in bash/zsh.
+		{`echo pwned >&.env`, []string{".env"}, false, false},
+		{`echo pwned >& .env`, []string{".env"}, false, false},
+		{`echo pwned >&1.env`, []string{"1.env"}, false, false},
+		{`echo pwned >&-out.txt`, []string{"-out.txt"}, false, false},
+		{`echo pwned >&1-out.txt`, []string{"1-out.txt"}, false, false},
+		{`echo pwned >&".env"`, []string{".env"}, false, false},
+		{`echo pwned >&$TARGET`, []string{"$TARGET"}, false, false},
+		{`echo pwned >&$(pick)`, nil, true, false},
+		{`echo pwned >&${TARGET:-.env}`, nil, true, false},
+		{`echo pwned >&`, nil, false, true},
+
+		// Valid descriptor duplications and closes must remain non-file redirects.
+		{`echo ok 2>&1`, nil, false, false},
+		{`echo ok >&2`, nil, false, false},
+		{`echo ok 2>&-`, nil, false, false},
+		{`echo ok >&-`, nil, false, false},
+		{`echo ok 2>&1-`, nil, false, false},
+		{`echo ok 2>& 1`, nil, false, false},
+		{`echo ok 2>&1; echo done`, nil, false, false},
+		{`echo $(echo ok 2>&1)`, nil, false, false},
+	}
+	for _, tc := range tests {
+		targets, opaque, err := RedirectTargets(tc.command)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("RedirectTargets(%q) = %v opaque=%v, want error", tc.command, targets, opaque)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("RedirectTargets(%q): unexpected error %v", tc.command, err)
+			continue
+		}
+		if opaque != tc.opaque {
+			t.Errorf("RedirectTargets(%q): opaque=%v, want %v", tc.command, opaque, tc.opaque)
+		}
+		if strings.Join(targets, "|") != strings.Join(tc.targets, "|") {
+			t.Errorf("RedirectTargets(%q) = %v, want %v", tc.command, targets, tc.targets)
+		}
+	}
+}
+
+// TestParenAndArithmeticScannersHonourEscapesCommentsAndNestedQuotes pins that
+// scanParenSpan and scanArithmetic do not close early on escaped quotes,
+// unquoted # comments, or nested double-quoted substitutions.
+func TestParenAndArithmeticScannersHonourEscapesCommentsAndNestedQuotes(t *testing.T) {
+	gate := CommandGate{GlobalAllowedCommands: []string{"echo *", "echo"}, HardRules: true}
+	task := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"echo *"}}
+
+	// Each of these hides a denied command (`mkdir OWNED`) or redirect (`.env`)
+	// past an escaped quote, comment, or nested double-quoted substitution.
+	denied := []string{
+		`echo $(echo "\")"; mkdir OWNED)`,
+		`echo $(echo \'; mkdir OWNED)`,
+		"echo $(echo hi # )\nmkdir OWNED)",
+		"echo $(#)\nmkdir OWNED)",
+		`echo $(echo "$(echo '"')"; mkdir OWNED)`,
+		`echo $(( $(echo "\")"; mkdir OWNED)0 ))`,
+		"echo $(( $(echo hi # )\nmkdir OWNED)0 ))",
+	}
+	for _, cmd := range denied {
+		if d := gate.EvaluateCommand(cmd, task); d.Action != Deny {
+			t.Errorf("EvaluateCommand(%q) = %v (%s), want deny", cmd, d.Action, d.Reason)
+		}
+	}
+
+	// Redirects hidden behind escaped quotes or comments inside $(...) / $((...))
+	// must still be discovered by RedirectTargets.
+	redirectTests := []struct {
+		cmd    string
+		target string
+	}{
+		{`echo $(echo "\")"; echo x > .env)`, ".env"},
+		{"echo $(echo hi # )\necho x > .env)", ".env"},
+		{`echo $(( $(echo "\")"; echo x > .env)0 ))`, ".env"},
+	}
+	for _, tc := range redirectTests {
+		targets, opaque, err := RedirectTargets(tc.cmd)
+		if err != nil {
+			t.Errorf("RedirectTargets(%q): unexpected error %v", tc.cmd, err)
+			continue
+		}
+		if opaque || len(targets) != 1 || targets[0] != tc.target {
+			t.Errorf("RedirectTargets(%q) = %v opaque=%v, want [%s]", tc.cmd, targets, opaque, tc.target)
+		}
+	}
+
+	// '#' inside a word (not at a word boundary) must NOT start a comment and
+	// swallow the closing parenthesis.
+	allowed := []string{
+		`echo $(echo foo#bar)`,
+		`echo $(( 16#ff ))`,
+		`echo $(echo ${#HOME})`,
+	}
+	for _, cmd := range allowed {
+		if d := gate.EvaluateCommand(cmd, task); d.Action == Deny {
+			t.Errorf("EvaluateCommand(%q) = deny (%s), want allow", cmd, d.Reason)
+		}
+	}
+}

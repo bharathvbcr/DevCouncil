@@ -386,9 +386,13 @@ func (c *config) leakCheck(t Task, arm, repo, home, tmp string) error {
 	if err != nil {
 		return fmt.Errorf("devmap status: %w", err)
 	}
+	// Host contract 2: source_freshness is the {fresh, generation_id, reason,
+	// verified_age_ms} object, and fresh is null when it was not verified.
 	var st struct {
-		Fresh   bool `json:"is_fresh"`
-		Source  bool `json:"source_freshness"`
+		Fresh  bool `json:"is_fresh"`
+		Source struct {
+			Fresh *bool `json:"fresh"`
+		} `json:"source_freshness"`
 		Pending int  `json:"pending_count"`
 		Rebuild bool `json:"rebuild_required"`
 		Ready   bool `json:"query_ready"`
@@ -396,7 +400,8 @@ func (c *config) leakCheck(t Task, arm, repo, home, tmp string) error {
 	if err := json.Unmarshal(out, &st); err != nil {
 		return fmt.Errorf("devmap status: %w", err)
 	}
-	if !st.Fresh || !st.Source || st.Pending != 0 || st.Rebuild || !st.Ready {
+	sourceFresh := st.Source.Fresh != nil && *st.Source.Fresh
+	if !st.Fresh || !sourceFresh || st.Pending != 0 || st.Rebuild || !st.Ready {
 		return fmt.Errorf("leak check: index is not fresh against the buggy tree: %+v", st)
 	}
 	fmt.Printf("  leak check: %d fix-only identifier(s) unknown to the index; %d/%d hunk functions found; index fresh against the buggy tree\n", len(newIDs), found, len(ctxIDs))
