@@ -1339,11 +1339,17 @@ pub(super) fn extract_treesitter_before_deadline(
                 // failure cannot retroactively turn a successful grammar
                 // parse into a failed parse outcome, but it must remain
                 // visible to downstream diagnostics.
-                let (routes, mut diagnostics) =
-                    match extract_framework_routes(effective_lang, source) {
+                //
+                // Test files (e.g. `*_test.go`, `tests/**`) are skipped here so
+                // inline route fixtures never enter `payload_routes`.
+                let (routes, mut diagnostics) = if crate::languages::is_test_path(path) {
+                    (Vec::new(), Vec::new())
+                } else {
+                    match extract_framework_routes_in_tree(effective_lang, source, root) {
                         Ok(routes) => (routes, Vec::new()),
                         Err(reason) => (Vec::new(), vec![reason]),
-                    };
+                    }
+                };
                 diagnostics.extend(header_reparse_note);
                 diagnostics.extend(semi_note);
                 diagnostics.extend(cpp_using_extraction.diagnostics);

@@ -1164,8 +1164,11 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v123 extends manifest-based `ModulePrivateScope` wiring annotations to
     // Python (`pyproject.toml`), C/C++ (`CMakeLists.txt`), and C# (`.csproj`;
     // stamped 119 on its branch).
+    // v124 filters test paths, comments, strings, and Rust `#[cfg(test)]` /
+    // `#[test]` items from route extraction and adds deterministic `hyper`
+    // route extraction.
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "123",
+        EXTRACTION_SCHEMA_VERSION, "124",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

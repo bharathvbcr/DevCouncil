@@ -1071,7 +1071,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
 /// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
 /// wiring annotations. (Its branch stamped 119; the merge takes 123.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "123";
+///
+/// v124 skips framework route extraction for test files (`is_test_path`),
+/// excludes comments, string/raw-string literals, and Rust `#[cfg(test)]` /
+/// `#[test]` items via the syntax tree, and adds deterministic `hyper` route
+/// extraction for Rust handlers. A v123 cached payload retains test-fixture
+/// routes and lacks `hyper` endpoints.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "124";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
