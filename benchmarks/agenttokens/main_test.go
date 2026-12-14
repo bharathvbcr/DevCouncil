@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var key = &CallersKey{MinRecall: 0.85, Key: []Caller{
@@ -450,12 +451,18 @@ func TestArmABCConfigWiringAndPublishableRepsGuard(t *testing.T) {
 	if len(us) != 9 {
 		t.Fatalf("schedule len = %d, want 9", len(us))
 	}
-	seenOrder := map[string]bool{}
+	perTaskOrders := map[string]map[string]bool{}
 	for _, u := range us {
-		seenOrder[u.order] = true
+		if perTaskOrders[u.task.ID] == nil {
+			perTaskOrders[u.task.ID] = map[string]bool{}
+		}
+		perTaskOrders[u.task.ID][u.order] = true
 	}
-	if len(seenOrder) != 3 {
-		t.Fatalf("expected 3 interleaved rotations (ABC, BCA, CAB), got %v", seenOrder)
+	for _, task := range tasks {
+		orders := perTaskOrders[task.ID]
+		if len(orders) != 3 || !orders["ABC"] || !orders["BCA"] || !orders["CAB"] {
+			t.Fatalf("task %s orders = %v, want all 3 rotations (ABC, BCA, CAB)", task.ID, orders)
+		}
 	}
 }
 
@@ -492,6 +499,118 @@ func TestArmBFatalCLICrashNeverCountsAsCleanPass(t *testing.T) {
 	vPass := parseVerifyOutput("dcverify", `{"verdict":"passed"}`, "", 0, nil)
 	if vPass.FatalCrash || vPass.Verdict != "passed" {
 		t.Fatalf("clean pass misclassified: %+v", vPass)
+	}
+
+	// dcverify ok:true with blocking findings must be classified as blocked, not passed.
+	vBlockingFindings := parseVerifyOutput("dcverify", `{"ok":true,"findings":[{"gate":"rigor","severity":"blocking","message":"stub detected"}]}`, "", 0, nil)
+	if vBlockingFindings.FatalCrash || vBlockingFindings.Verdict != "blocked" {
+		t.Fatalf("dcverify ok:true with blocking findings misclassified: %+v", vBlockingFindings)
+	}
+
+	// dcverify ok:true with no blocking findings is a clean pass.
+	vCleanFindings := parseVerifyOutput("dcverify", `{"ok":true,"findings":[{"gate":"rigor","severity":"advisory","message":"note"}]}`, "", 0, nil)
+	if vCleanFindings.FatalCrash || vCleanFindings.Verdict != "passed" {
+		t.Fatalf("dcverify ok:true with only advisory findings misclassified: %+v", vCleanFindings)
+	}
+
+	// Exit 0 with unrecognized/empty output must be classified as error, not passed.
+	vUnknown := parseVerifyOutput("dcverify", `{"hello":"world"}`, "", 0, nil)
+	if !vUnknown.FatalCrash || vUnknown.Verdict != "error" {
+		t.Fatalf("unrecognized output on exit 0 must be error/fatal, got %+v", vUnknown)
+	}
+}
+
+func TestRunNativeVerifyPipesDiffAndRunsBothVerifiers(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".devcouncil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "home"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Initialize a tiny git repo with an uncommitted change.
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+	} {
+		if err := run(repoDir, nil, "git", args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(repoDir, nil, "git", "add", "a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(repoDir, nil, "git", "commit", "-q", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("after\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub dcverify: asserts stdin contains "+after", emits blocking finding.
+	dcverifyStub := filepath.Join(tmp, "dcverify-stub")
+	dcverifyScript := "#!/bin/sh\nDIFF=$(cat)\ncase \"$DIFF\" in\n  *\"+after\"*) printf '{\"ok\":true,\"findings\":[{\"severity\":\"blocking\",\"message\":\"found\"}]}\\n';;\n  *) printf '{\"ok\":false,\"error\":\"empty diff\"}\\n'; exit 2;;\nesac\n"
+	if err := os.WriteFile(dcverifyStub, []byte(dcverifyScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Stub devcouncil: emits passed verdict.
+	devcouncilStub := filepath.Join(tmp, "devcouncil-stub")
+	devcouncilScript := "#!/bin/sh\nprintf '{\"verdict\":\"passed\"}\\n'\n"
+	if err := os.WriteFile(devcouncilStub, []byte(devcouncilScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Stub devmap for armBin linking.
+	devmapStub := filepath.Join(tmp, "devmap-stub")
+	if err := os.WriteFile(devmapStub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	c := defaultConfig()
+	c.bench = filepath.Join(tmp, "bench")
+	c.agentBin = devmapStub
+	c.dcverifyBin = dcverifyStub
+	c.devcouncilBin = devcouncilStub
+	c.testWall = 10 * time.Second
+
+	v := c.runNativeVerify(Task{ID: "t-1", Repo: "repo"}, tmp, ArmB)
+	if v.FatalCrash || v.Verdict != "blocked" {
+		t.Fatalf("expected combined blocked verdict from devcouncil+dcverify, got %+v", v)
+	}
+	if !strings.Contains(v.Tool, "devcouncil verify") || !strings.Contains(v.Tool, "dcverify") {
+		t.Fatalf("expected both verifier tools in Tool=%q", v.Tool)
+	}
+}
+
+func TestArmBFatalCrashCountsInPassRateAndDefectRecallIsExact(t *testing.T) {
+	rows := []Row{
+		// Task t1: Arm B has 1 clean pass, 1 fatal crash, 1 false positive (passed verdict on failed grade), 1 true negative (blocked on failed grade)
+		{Task: "t1", Stratum: "edit", Arm: ArmB, Rep: 0, Valid: true, WallS: 20, Grade: Grade{Pass: true, Score: 1}, Verify: &VerifyResult{Verdict: "passed"}},
+		{Task: "t1", Stratum: "edit", Arm: ArmB, Rep: 1, Valid: false, WallS: 20, Grade: Grade{Pass: false, Score: 0}, Verify: &VerifyResult{Verdict: "error", FatalCrash: true}},
+		{Task: "t1", Stratum: "edit", Arm: ArmB, Rep: 2, Valid: true, WallS: 20, Grade: Grade{Pass: false, Score: 0}, Verify: &VerifyResult{Verdict: "passed"}},
+		{Task: "t1", Stratum: "edit", Arm: ArmB, Rep: 3, Valid: true, WallS: 20, Grade: Grade{Pass: false, Score: 0}, Verify: &VerifyResult{Verdict: "blocked"}},
+		{Task: "t1", Stratum: "edit", Arm: ArmB, Rep: 4, Valid: true, WallS: 20, Grade: Grade{Pass: true, Score: 1}, Verify: &VerifyResult{Verdict: "blocked"}},
+	}
+	s := summarize("crash-recall-test", rows)
+	// Pass rate must include the fatal crash in denominator: 2 passes / 5 graded = 0.40 (not 2/4 = 0.50).
+	ov := s.ArmSummary[ArmB]
+	if ov.Graded != 5 || ov.FatalCrashes != 1 || math.Abs(ov.PassRate-0.4) > 1e-9 {
+		t.Fatalf("Arm B overview = %+v, want Graded=5 FatalCrashes=1 PassRate=0.4", ov)
+	}
+	// Calibration: TP=1, FP=1, TN=1, FN=1 -> Precision = 1/2 = 0.5, Recall = TN/(TN+FP) = 1/2 = 0.5 (defect recall), FatalCrashes = 1.
+	cal := s.Calibration
+	if cal == nil || cal.FatalCrashes != 1 || cal.TotalNonError != 4 {
+		t.Fatalf("calibration = %+v", cal)
+	}
+	if math.Abs(cal.Precision-0.5) > 1e-9 || math.Abs(cal.Recall-0.5) > 1e-9 || math.Abs(cal.DefectRecall-0.5) > 1e-9 {
+		t.Fatalf("expected precision=0.5 recall=0.5 defect_recall=0.5, got %+v", cal)
 	}
 }
 
@@ -555,8 +674,12 @@ func TestSummarizeABCCalibrationWallTimeAndCI(t *testing.T) {
 	if math.Abs(ba[0]-(11.0/12.0-4.0/12.0)) > 1e-6 {
 		t.Fatalf("all B/A pass delta = %+v, want ~+0.583", ba)
 	}
-	if ba[1] <= 0 || ba[2] < ba[1] {
-		t.Fatalf("all B/A 95%% CI should be strictly positive: %+v", ba)
+	expectedBoot := bootstrap([]float64{2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0}, 2, mean)
+	if math.Abs(ba[1]-quantile(expectedBoot, 0.025)) > 1e-9 || math.Abs(ba[2]-quantile(expectedBoot, 0.975)) > 1e-9 {
+		t.Fatalf("all B/A 95%% CI = [%v, %v], want [%v, %v]", ba[1], ba[2], quantile(expectedBoot, 0.025), quantile(expectedBoot, 0.975))
+	}
+	if ba[1] <= 0 || ba[0] < ba[1] || ba[0] > ba[2] {
+		t.Fatalf("all B/A 95%% CI should bracket estimate and be strictly positive: %+v", ba)
 	}
 	// B vs C: B mean = 11/12, C mean = 8/12, delta = +0.25
 	bc := s.PassDelta["all B/C"]

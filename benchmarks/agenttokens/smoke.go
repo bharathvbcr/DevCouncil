@@ -83,6 +83,17 @@ func cmdSmoke(c *config) error {
 	return nil
 }
 
+func (c *config) validateArm(t Task) string {
+	candidates := append([]string{ArmV}, c.armList()...)
+	candidates = append(candidates, ArmA)
+	for _, arm := range candidates {
+		if c.stampOK(t, arm) == nil {
+			return arm
+		}
+	}
+	return ArmV
+}
+
 // cmdValidate proves each edit task's hidden tests pass once the fix's source
 // changes are applied, and fail on the buggy tree by an assertion, not by a
 // build or setup failure, -times times each. A task that is not valid every
@@ -97,12 +108,13 @@ func cmdValidate(c *config) error {
 		if t.Kind != "edit" {
 			continue
 		}
+		valArm := c.validateArm(t)
 		var after, before, buildFail int
 		var note string
 		for i := 0; i < c.times; i++ {
 			// Pass-after first: if the fixed tree cannot build and pass, a
 			// failing buggy tree proves nothing.
-			root, err := c.restore(t, ArmV)
+			root, err := c.restore(t, valArm)
 			if err != nil {
 				return err
 			}
@@ -123,7 +135,7 @@ func cmdValidate(c *config) error {
 			} else {
 				note = "fixed tree did not pass: " + tail(g.Detail, 400)
 			}
-			root, err = c.restore(t, ArmV)
+			root, err = c.restore(t, valArm)
 			if err != nil {
 				return err
 			}

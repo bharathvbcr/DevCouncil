@@ -147,10 +147,13 @@ func parseVerifyOutput(tool, stdout, stderr string, exitCode int, runErr error) 
 		return v
 	}
 	var payload struct {
-		Verdict string `json:"verdict"`
-		Status  string `json:"status"`
-		Passed  *bool  `json:"passed"`
-		OK      *bool  `json:"ok"`
+		Verdict  string `json:"verdict"`
+		Status   string `json:"status"`
+		Passed   *bool  `json:"passed"`
+		OK       *bool  `json:"ok"`
+		Findings []struct {
+			Severity string `json:"severity"`
+		} `json:"findings"`
 	}
 	parsedJSON := false
 	if s := strings.TrimSpace(stdout); s != "" {
@@ -181,7 +184,18 @@ func parseVerifyOutput(tool, stdout, stderr string, exitCode int, runErr error) 
 				}
 			} else if payload.OK != nil {
 				if *payload.OK {
-					verdict = "passed"
+					hasBlocking := false
+					for _, f := range payload.Findings {
+						switch strings.ToLower(strings.TrimSpace(f.Severity)) {
+						case "blocking", "block", "error", "critical", "high":
+							hasBlocking = true
+						}
+					}
+					if hasBlocking {
+						verdict = "blocked"
+					} else {
+						verdict = "passed"
+					}
 				} else {
 					verdict = "blocked"
 				}
@@ -200,7 +214,8 @@ func parseVerifyOutput(tool, stdout, stderr string, exitCode int, runErr error) 
 		return v
 	}
 	if verdict == "" {
-		v.Verdict = "passed"
+		v.Verdict = "error"
+		v.FatalCrash = true
 	} else {
 		v.Verdict = verdict
 		if verdict == "error" {

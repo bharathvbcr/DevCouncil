@@ -360,11 +360,18 @@ func taskStats(rows []Row) []TaskStat {
 		pair := map[int]map[string]Row{} // rep -> arm -> the last valid row
 		for _, r := range rs {
 			a := ts.Arms[r.Arm]
-			if r.Verify != nil && (r.Verify.FatalCrash || r.Verify.Verdict == "error") {
+			isFatalVerify := r.Verify != nil && (r.Verify.FatalCrash || r.Verify.Verdict == "error")
+			if isFatalVerify {
 				a.FatalCrashes++
 			}
 			if !r.Valid {
 				a.Invalid++
+				if isFatalVerify {
+					// Fatal verifier crashes count as non-passes in the pass-rate
+					// denominator so crashes cannot inflate Arm B's pass rate.
+					a.Graded++
+					scores[r.Arm] = append(scores[r.Arm], 0)
+				}
 				ts.Arms[r.Arm] = a
 				continue
 			}
@@ -574,11 +581,9 @@ func computeVerdictCalibration(rows []Row) *VerdictCalibration {
 	if d := cal.TruePositives + cal.FalsePositives; d > 0 {
 		cal.Precision = float64(cal.TruePositives) / float64(d)
 	}
-	if d := cal.TrueNegatives + cal.FalseNegatives; d > 0 {
-		cal.Recall = float64(cal.TrueNegatives) / float64(d)
-	}
 	if d := cal.TrueNegatives + cal.FalsePositives; d > 0 {
 		cal.DefectRecall = float64(cal.TrueNegatives) / float64(d)
+		cal.Recall = cal.DefectRecall
 	}
 	if d := cal.TruePositives + cal.FalsePositives + cal.TrueNegatives + cal.FalseNegatives; d > 0 {
 		cal.DecisiveAccuracy = float64(cal.TruePositives+cal.TrueNegatives) / float64(d)
@@ -601,11 +606,16 @@ func armOverviews(rows []Row) map[string]ArmOverview {
 	passes := map[string]int{}
 	for _, r := range rows {
 		o := out[r.Arm]
-		if r.Verify != nil && (r.Verify.FatalCrash || r.Verify.Verdict == "error") {
+		isFatalVerify := r.Verify != nil && (r.Verify.FatalCrash || r.Verify.Verdict == "error")
+		if isFatalVerify {
 			o.FatalCrashes++
 		}
 		if !r.Valid {
 			o.Invalid++
+			if isFatalVerify {
+				o.Graded++
+				scores[r.Arm] = append(scores[r.Arm], 0)
+			}
 			out[r.Arm] = o
 			continue
 		}

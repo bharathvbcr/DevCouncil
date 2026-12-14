@@ -278,10 +278,84 @@ func (c *config) runOne(t Task, rep int, arm, order string) Row {
 	}
 	row.Grade = c.grade(t, root, row.Metrics.FinalText)
 	if isNativeLoop(arm) {
+		vt0 := time.Now()
 		v := c.runNativeVerify(t, root, arm)
+		row.WallS += time.Since(vt0).Seconds()
 		classifyArmBOutcome(&row, v)
 	}
 	return row
+}
+
+func isRegularFile(p string) bool {
+	if p == "" {
+		return false
+	}
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+func runStaticBinary(ctx context.Context, cmd *exec.Cmd, resolvedPath, dir string, env []string, stdin io.Reader) (string, string, int, error) {
+	cmd.Path = filepath.Clean(resolvedPath)
+	cmd.Err = nil
+	cmd.Dir = dir
+	cmd.Env = env
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return stdout.String(), stderr.String(), exitCode, runErr
+}
+
+func workspaceDiff(ctx context.Context, repoDir string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "diff", "HEAD")
+	cmd.Dir = repoDir
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git diff HEAD: %v: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+func combineVerifyResults(results ...VerifyResult) VerifyResult {
+	if len(results) == 0 {
+		return VerifyResult{Verdict: "error", FatalCrash: true, Detail: "no verification stage ran"}
+	}
+	if len(results) == 1 {
+		return results[0]
+	}
+	rank := map[string]int{"passed": 0, "incomplete": 1, "blocked": 2, "error": 3}
+	worst := results[0]
+	var tools, details []string
+	for _, r := range results {
+		if r.Tool != "" {
+			tools = append(tools, r.Tool)
+		}
+		if r.Detail != "" {
+			details = append(details, fmt.Sprintf("[%s] %s", r.Tool, r.Detail))
+		}
+		if r.FatalCrash || rank[r.Verdict] > rank[worst.Verdict] {
+			worst = r
+		}
+	}
+	worst.Tool = strings.Join(tools, "+")
+	if len(details) > 0 {
+		worst.Detail = tail(strings.Join(details, "\n"), 1000)
+	}
+	return worst
 }
 
 // runNativeVerify runs DevCouncil's native verification binaries (dcverify and,
@@ -297,44 +371,41 @@ func (c *config) runNativeVerify(t Task, root, arm string) VerifyResult {
 	ctx, cancel := context.WithTimeout(context.Background(), c.testWall)
 	defer cancel()
 
-	// Prefer native dcverify rigor check on the workspace diff; if devcouncil
-	// is available alongside dcverify, run devcouncil verify --json first if a
-	// task ledger exists, otherwise run dcverify directly on the repo diff.
-	bin := c.dcverifyBin
-	tool := "dcverify"
-	args := []string{"check", "--json"}
-	if bin == "" || !fileExists(bin) {
-		if c.devcouncilBin != "" && fileExists(c.devcouncilBin) {
-			bin = c.devcouncilBin
-			tool = "devcouncil verify"
-			args = []string{"verify", "--json"}
-		} else {
-			return VerifyResult{
+	hasDCVerify := isRegularFile(c.dcverifyBin)
+	hasDevcouncil := isRegularFile(c.devcouncilBin)
+	if !hasDCVerify && !hasDevcouncil {
+		return VerifyResult{
+			Verdict:    "error",
+			FatalCrash: true,
+			ExitCode:   127,
+			Tool:       "dcverify/devcouncil",
+			Detail:     fmt.Sprintf("native verifier binary missing (dcverify=%q devcouncil=%q)", c.dcverifyBin, c.devcouncilBin),
+		}
+	}
+
+	var results []VerifyResult
+	if hasDevcouncil && (!hasDCVerify || fileExists(filepath.Join(repoDir, ".devcouncil"))) {
+		cmd := exec.CommandContext(ctx, "devcouncil", "verify", t.ID, "--json")
+		stdout, stderr, exitCode, runErr := runStaticBinary(ctx, cmd, c.devcouncilBin, repoDir, env, nil)
+		results = append(results, parseVerifyOutput("devcouncil verify", stdout, stderr, exitCode, runErr))
+	}
+	if hasDCVerify {
+		diff, diffErr := workspaceDiff(ctx, repoDir)
+		if diffErr != nil {
+			results = append(results, VerifyResult{
 				Verdict:    "error",
 				FatalCrash: true,
-				ExitCode:   127,
-				Tool:       "dcverify/devcouncil",
-				Detail:     fmt.Sprintf("native verifier binary missing (dcverify=%q devcouncil=%q)", c.dcverifyBin, c.devcouncilBin),
-			}
-		}
-	}
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Dir = repoDir
-	cmd.Env = env
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-	exitCode := 0
-	if runErr != nil {
-		var ee *exec.ExitError
-		if errors.As(runErr, &ee) {
-			exitCode = ee.ExitCode()
+				ExitCode:   -1,
+				Tool:       "dcverify",
+				Detail:     diffErr.Error(),
+			})
 		} else {
-			exitCode = -1
+			cmd := exec.CommandContext(ctx, "dcverify", "check")
+			stdout, stderr, exitCode, runErr := runStaticBinary(ctx, cmd, c.dcverifyBin, repoDir, env, strings.NewReader(diff))
+			results = append(results, parseVerifyOutput("dcverify", stdout, stderr, exitCode, runErr))
 		}
 	}
-	return parseVerifyOutput(tool, stdout.String(), stderr.String(), exitCode, runErr)
+	return combineVerifyResults(results...)
 }
 
 func hasDevmapServer(s []string) bool {

@@ -181,18 +181,23 @@ type NativeABCSummary struct {
 	Calibration *NativeVerdictCalibration    `json:"verdict_calibration"`
 }
 
-// Completed reports whether the study has at least one graded run (as opposed
-// to a pending_live_run scaffold).
+// Completed reports whether the study has graded results for every planned arm
+// across at least the required number of repeats (as opposed to a pending or
+// partial campaign).
 func (s NativeABCSummary) Completed() bool {
-	if s.Status == "pending_live_run" {
+	if s.Status == "pending_live_run" || s.Status == "incomplete" {
 		return false
 	}
-	for _, a := range s.ArmSummary {
-		if a.Graded > 0 {
-			return true
+	if s.Repeats < 3 || len(s.Arms) == 0 {
+		return false
+	}
+	for _, arm := range s.Arms {
+		a, ok := s.ArmSummary[arm]
+		if !ok || a.Graded < s.Repeats {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // loadNativeABC loads native multi-repeat A/B/C summaries from

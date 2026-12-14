@@ -222,6 +222,18 @@ func TestNativeABCChartsSeparateFromLegacyAndRenderCleanSVG(t *testing.T) {
 	if err != nil || len(nativeRuns) != 1 || !nativeRuns[0].Completed() {
 		t.Fatalf("loadNativeABC: %+v err=%v", nativeRuns, err)
 	}
+	partial := NativeABCSummary{
+		Tag:     "native-abc-partial",
+		Repeats: 3,
+		Arms:    []string{"A", "B", "C"},
+		ArmSummary: map[string]NativeArmOverview{
+			"A": {Runs: 3, Graded: 3},
+			"B": {Runs: 1, Graded: 1},
+		},
+	}
+	if partial.Completed() {
+		t.Fatalf("partial native study must not be marked Completed")
+	}
 
 	out := t.TempDir()
 	w := &writer{dir: out}
