@@ -50,8 +50,10 @@ func TestPlantedProgramOnARootlessRedirectPlaneIsNotSoftened(t *testing.T) {
 	if !d.Blocked() || d.Severity != policy.Hard {
 		t.Fatalf("ladder = %+v; want a hard refusal", d)
 	}
-	refusal, err := EvaluateRedirects(command, "host", false, func(target string) (policy.Decision, error) {
+	refusal, err := EvaluateRedirectsOpsInRoot(command, root, "host", false, func(target string, _ dc.Operation) (policy.Decision, error) {
 		return policy.Decision{Action: policy.Allow, Target: target}, nil
+	}, func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
+		return EvaluateSiblingHardRules(siblingRoot, target, op, true, nil, nil), nil
 	})
 	if err != nil {
 		t.Fatal(err)

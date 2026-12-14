@@ -29,10 +29,10 @@ truly_dead	lib/pkg/sub/deep.py::forms	caller probe nothing calls
 truly_dead	other/dup.py::split	C25
 truly_dead	other/dup.py::helper	C25
 live	lib/pkg/core.py::Engine.create	C09b/C17c: called from cli.main and flows.statics via an in-repo import
-live	lib/pkg/core.py::Engine.size	C08: property read in flows.props
-live	lib/pkg/core.py::Base.quack	C07c
+transitively_dead	lib/pkg/core.py::Engine.size	only reader flows.props, a dead probe; was live: C08: property read in flows.props
+transitively_dead	lib/pkg/core.py::Base.quack	only callers flows.inherited_only and flows.duck, both dead probes; was live: C07c
 live	lib/pkg/core.py::Base.run	C07b
-live	lib/pkg/core.py::Duck.quack	ducks_used
+transitively_dead	lib/pkg/core.py::Duck.quack	only caller flows.ducks_used (flows.py:67), a dead probe; was live: ducks_used
 # Second pass (2026-10-10): a method a library base class calls by name.
 live	lib/pkg/handlers.py::TextParser.handle_starttag	HTMLParser.feed calls it (handlers.py:14)
 truly_dead	lib/pkg/handlers.py::to_text	nothing calls it
@@ -53,7 +53,7 @@ truly_dead	lib/pkg/local_literal.py::local_literal	SH1 fixture; nothing calls it
 truly_dead	lib/pkg/star_ext.py::make	ST1 fixture; nothing calls it
 truly_dead	lib/pkg/star_ext.py::typed	ST1 fixture; nothing calls it
 truly_dead	lib/pkg/star_loc.py::use	ST3 fixture; nothing calls it
-live	lib/pkg/starlocal.py::ones	ST3: star_loc.use calls it through `from pkg.starlocal import *`
+transitively_dead	lib/pkg/starlocal.py::ones	only caller star_loc.use, which nothing calls; was live: ST3: star_loc.use calls it through `from pkg.starlocal import *`
 truly_dead	micro/zqpkg/calls.py::use_call_result	caller probe nothing calls
 truly_dead	micro/zqpkg/calls.py::use_function_attribute	caller probe nothing calls
 truly_dead	micro/zqpkg/calls.py::use_tuple_unpack	caller probe nothing calls
@@ -76,7 +76,7 @@ truly_dead	micro/fieldleak/holders.py::FlHolderA.go	caller probe nothing calls
 truly_dead	micro/fieldleak/holders.py::FlHolderB.go	caller probe nothing calls
 truly_dead	micro/fieldleak/holders.py::FlHolderA	class probe nothing references
 truly_dead	micro/fieldleak/holders.py::FlHolderB	class probe nothing references
-live	micro/fieldleak/engines.py::FlOther.run	RELABELLED truly_dead -> live by ft-40f73e87. Before it, only caller FlHolderB.go (a dead probe) was unbound (self.engine = FlOther() typed nothing), so run had no inbound edge and was reported at 0.4. Now the source really does call it (self.engine.run() in FlHolderB.go, whose self.engine is FlOther) and the resolver emits that edge; dead analysis is not transitive through a dead caller, so the symbol is not a candidate. The convention for a callee reached only by a dead probe is `live`, as for Duck.quack and Base.quack.
+transitively_dead	micro/fieldleak/engines.py::FlOther.run	only caller FlHolderB.go, a dead probe; was live: RELABELLED truly_dead -> live by ft-40f73e87. Before it, only caller FlHolderB.go (a dead probe) was unbound (self.engine = FlOther() typed nothing), so run had no inbound edge and was reported at 0.4. Now the source really does call it (self.engine.run() in FlHolderB.go, whose self.engine is FlOther) and the resolver emits that edge; dead analysis is not transitive through a dead caller, so the symbol is not a candidate. The convention for a callee reached only by a dead probe is `live`, as for Duck.quack and Base.quack.
 truly_dead	micro/fieldinit/holders.py::FiAnnotated	class probe nothing references
 truly_dead	micro/fieldinit/holders.py::FiAnnotated.go	caller probe nothing calls
 truly_dead	micro/fieldinit/holders.py::FiCross	class probe nothing references
@@ -116,5 +116,44 @@ truly_dead	rzpkg/a.py::rz_missing_run	caller probe nothing calls
 truly_dead	rzpkg/rzpkg/util.py::rz_g	nothing calls it: the relative import in rzpkg/a.py names rzpkg/util.py, which does not exist; reported at 0.4 unconfirmed
 truly_dead	src/rzpkg/util.py::rz_f	nothing calls it: the relative import in rzpkg/a.py names rzpkg/util.py, which does not exist; reported at 0.4 unconfirmed
 truly_dead	aliasread/m.py::CONST_DEAD	module constant nothing reads
-live	aliasread/m.py::CONST_READ	read as cr.CONST_READ through an import alias
+transitively_dead	aliasread/m.py::CONST_READ	its only reader aliasread/use.check is dead; was live: read as cr.CONST_READ through an import alias
 truly_dead	aliasread/use.py::check	nothing calls it; it is the reader
+# Iterative dead peeling (#300, 2026-12-13): every caller of these is itself dead, read off the
+# source. `transitively_dead` rows are reported below the confident tier; an exported symbol reached
+# only from dead code carries `exported_unreferenced`. Rows that were `live` because a dead probe
+# called them are relabelled here, the old reason kept after "was live:".
+transitively_dead	lib/pkg/core.py::Duck	only use is flows.ducks_used (flows.py:67), a dead probe
+transitively_dead	lib/pkg/core.py::Engine.fetch	only caller flows.runner (flows.py:53), a dead probe
+transitively_dead	lib/pkg/core.py::Engine.load	only caller Engine.fetch (core.py:55), itself dead
+transitively_dead	lib/pkg/handlers.py::TextParser	only constructed in to_text (handlers.py:13), which nothing calls
+transitively_dead	lib/pkg/sub/leaf.py::leaf_value	only caller sub/deep.forms (deep.py:21), a dead probe
+transitively_dead	lib/pkg/util.py::apply	only caller flows.partials (flows.py:38), a dead probe
+transitively_dead	lib/pkg/util.py::make_adder	only caller flows.closures (flows.py:47), a dead probe
+transitively_dead	lib/pkg/util.py::make_adder.add	returned only by make_adder, itself dead
+transitively_dead	lib/pkg/util.py::score	only caller flows.lambdas (flows.py:43), a dead probe
+transitively_dead	lib/pkg/util.py::work	only caller flows.closures (flows.py:47), a dead probe
+transitively_dead	micro/fieldinit/engines.py::FiEngine.run	only callers are the dead holders.py *.go probes
+transitively_dead	micro/fieldinit/engines.py::FiOther.run	only callers are the dead holders.py *.go probes
+transitively_dead	micro/fieldleak/engines.py::FlEngine.run	only caller FlHolderA.go (holders.py:8), a dead probe
+transitively_dead	micro/zqpkg/base.py::ZqTable	used only by anchors.anchor and the base.py factories, all dead
+transitively_dead	micro/zqpkg/base.py::ZqTable.cache_clear	only callers anchors.anchor and calls.py probes, all dead
+transitively_dead	micro/zqpkg/base.py::ZqTable.digest_of	only callers anchors.anchor and calls.py probes, all dead
+transitively_dead	micro/zqpkg/base.py::make_table	only callers are the dead calls.py probes
+transitively_dead	micro/zqpkg/base.py::make_table_list	only caller calls.use_generic_result (calls.py:22), a dead probe
+transitively_dead	micro/zqpkg/base.py::unannotated_pair	only caller calls.use_tuple_unpack (calls.py:13), a dead probe
+transitively_dead	micro/zqpkg/step_a.py::build_a.ZqNan	only constructed in build_a, a dead probe
+transitively_dead	micro/zqpkg/step_b.py::ZqNan	only named by use_b (step_b.py:9), a dead probe
+transitively_dead	micro/zqpkg/step_c.py::build_c.ZqUniq	only constructed in build_c, a dead probe
+transitively_dead	micro/zqpkg/trainer.py::ZqHolderData	only constructed in train_data, itself dead
+transitively_dead	micro/zqpkg/trainer.py::ZqHolderGeneric	only constructed in train_generic, itself dead
+transitively_dead	micro/zqpkg/trainer.py::ZqHolderPlain	used only by train_plain and the run.py probes, all dead
+transitively_dead	micro/zqpkg/trainer.py::ZqHolderSlots	only constructed in train_slots, itself dead
+transitively_dead	micro/zqpkg/trainer.py::ZqLog.losses	only callers are the run.py probes and anchors.anchor, all dead
+transitively_dead	micro/zqpkg/trainer.py::ZqLogPlain.losses	only callers are the run.py probes and anchors.anchor, all dead
+transitively_dead	micro/zqpkg/trainer.py::ZqLogSlots.losses	only callers are the run.py probes and anchors.anchor, all dead
+transitively_dead	micro/zqpkg/trainer.py::train_data	only caller run.run_data (run.py:10), a dead probe
+transitively_dead	micro/zqpkg/trainer.py::train_generic	only caller run.run_generic (run.py:34), a dead probe
+transitively_dead	micro/zqpkg/trainer.py::train_log	only caller run.run_single (run.py:20), a dead probe
+transitively_dead	micro/zqpkg/trainer.py::train_plain	only caller run.run_plain (run.py:5), a dead probe
+transitively_dead	micro/zqpkg/trainer.py::train_slots	only caller run.run_slots (run.py:15), a dead probe
+transitively_dead	relroot_util.py::rz_root_helper	only callers rz_root_run and rz_beyond_run, both dead probes
