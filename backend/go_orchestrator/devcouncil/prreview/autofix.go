@@ -198,9 +198,22 @@ func RunAutoFixLoop(ctx context.Context, cfg AutoFixConfig, req AutoFixRequest) 
 			patch.CommitMessage = scrubbedMsg
 		}
 
+		// Every attempt is applied to, and judged against, the original
+		// checkout: a failed or rejected attempt is rolled back before the
+		// next one, so the returned patch reproduces the verified tree.
+		snap, err := snapshotEditTargets(req.RepoDir, patch)
+		if err != nil {
+			res.LastFailure = fmt.Sprintf("apply patch: %v", err)
+			feedback = "Patch failed to apply cleanly: " + err.Error()
+			continue
+		}
+
 		if err := applyFn(ctx, req.RepoDir, patch); err != nil {
 			res.LastFailure = fmt.Sprintf("apply patch: %v", err)
 			feedback = "Patch failed to apply cleanly: " + err.Error()
+			if rerr := snap.restore(); rerr != nil {
+				return res, fmt.Errorf("prreview: roll back failed auto-fix attempt: %w", rerr)
+			}
 			continue
 		}
 
@@ -209,6 +222,9 @@ func RunAutoFixLoop(ctx context.Context, cfg AutoFixConfig, req AutoFixRequest) 
 			res.RigorPassed = false
 			res.LastFailure = fmt.Sprintf("dcverify failed: %s (%v)", rigorDetail, rigorErr)
 			feedback = "dcverify rejected the patch: " + res.LastFailure
+			if rerr := snap.restore(); rerr != nil {
+				return res, fmt.Errorf("prreview: roll back rejected auto-fix attempt: %w", rerr)
+			}
 			continue
 		}
 		res.RigorPassed = true
@@ -218,6 +234,9 @@ func RunAutoFixLoop(ctx context.Context, cfg AutoFixConfig, req AutoFixRequest) 
 			res.DevMapPassed = false
 			res.LastFailure = fmt.Sprintf("devmap verification failed: %v", blastErr)
 			feedback = "devmap rejected the patch: " + res.LastFailure
+			if rerr := snap.restore(); rerr != nil {
+				return res, fmt.Errorf("prreview: roll back rejected auto-fix attempt: %w", rerr)
+			}
 			continue
 		}
 		res.DevMapPassed = true
@@ -246,6 +265,7 @@ func buildAutoFixPrompt(findings []dc.ReviewFinding, sliced SlicedContext, feedb
 		b.WriteString("\nPrevious verification feedback:\n")
 		b.WriteString(feedback)
 		b.WriteByte('\n')
+		b.WriteString("The previous attempt was rolled back: write every edit against the original code.\n")
 	}
 	return b.String()
 }
@@ -264,19 +284,78 @@ func parseAutoFixPatch(raw string) (AutoFixPatch, error) {
 	return p, nil
 }
 
+// editTarget resolves an edit path inside absRoot, refusing unsafe paths.
+func editTarget(absRoot, path string) (rel, full string, err error) {
+	rel = filepath.Clean(strings.TrimSpace(path))
+	if rel == "" || rel == "." || filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") {
+		return "", "", fmt.Errorf("refusing unsafe edit path %q", path)
+	}
+	full = filepath.Join(absRoot, rel)
+	if !strings.HasPrefix(full, absRoot+string(os.PathSeparator)) {
+		return "", "", fmt.Errorf("refusing path escape %q", path)
+	}
+	return rel, full, nil
+}
+
+// editSnapshot holds the pre-attempt contents of every file a patch names.
+type editSnapshot struct {
+	files   map[string][]byte
+	missing map[string]bool
+}
+
+// snapshotEditTargets records the current contents of every file patch edits.
+// Unsafe paths are skipped: the default applier refuses them before writing.
+func snapshotEditTargets(repoDir string, patch AutoFixPatch) (*editSnapshot, error) {
+	absRoot, err := filepath.Abs(repoDir)
+	if err != nil {
+		return nil, err
+	}
+	snap := &editSnapshot{files: make(map[string][]byte), missing: make(map[string]bool)}
+	for _, e := range patch.Edits {
+		_, full, err := editTarget(absRoot, e.Path)
+		if err != nil {
+			continue
+		}
+		if _, seen := snap.files[full]; seen || snap.missing[full] {
+			continue
+		}
+		data, err := os.ReadFile(full)
+		switch {
+		case err == nil:
+			snap.files[full] = data
+		case errors.Is(err, os.ErrNotExist):
+			snap.missing[full] = true
+		default:
+			return nil, err
+		}
+	}
+	return snap, nil
+}
+
+// restore puts every snapshotted file back as it was before the attempt.
+func (s *editSnapshot) restore() error {
+	for full, data := range s.files {
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			return err
+		}
+	}
+	for full := range s.missing {
+		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 func defaultApplyPatch(_ context.Context, repoDir string, patch AutoFixPatch) error {
 	absRoot, err := filepath.Abs(repoDir)
 	if err != nil {
 		return err
 	}
 	for _, e := range patch.Edits {
-		rel := filepath.Clean(strings.TrimSpace(e.Path))
-		if rel == "" || rel == "." || filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") {
-			return fmt.Errorf("refusing unsafe edit path %q", e.Path)
-		}
-		full := filepath.Join(absRoot, rel)
-		if !strings.HasPrefix(full, absRoot+string(os.PathSeparator)) {
-			return fmt.Errorf("refusing path escape %q", e.Path)
+		rel, full, err := editTarget(absRoot, e.Path)
+		if err != nil {
+			return err
 		}
 		data, err := os.ReadFile(full)
 		if err != nil {

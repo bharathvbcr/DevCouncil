@@ -2,7 +2,9 @@ package prreview
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -239,5 +241,82 @@ func TestRunnerFlagsRecordWhenHunksAreOmitted(t *testing.T) {
 	}
 	if !strings.Contains(res.Record.Isolation.Detail, fmt.Sprintf("omitted or cut %d of 40 changed hunks", res.Sliced.OmittedHunks)) {
 		t.Fatalf("signed record does not flag omitted hunks: %q", res.Record.Isolation.Detail)
+	}
+}
+
+func TestAutoFixLoopRestoresRejectedAttemptsAndReturnsPatchAgainstOriginal(t *testing.T) {
+	const original = "package app\nfunc Check() bool { return true }\nfunc Other() int { return 1 }\n"
+	mkRepo := func(t *testing.T) string {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	marshal := func(p AutoFixPatch) string { b, _ := json.Marshal(p); return string(b) }
+	findings := []dc.ReviewFinding{{ID: "PR-1", Severity: dc.SeverityBlocker, Summary: "fail closed", Location: "app.go:2", Resolution: dc.ResolutionOpen}}
+	rigor := func(_ context.Context, repoDir string) (bool, string, error) {
+		data, _ := os.ReadFile(filepath.Join(repoDir, "app.go"))
+		if strings.Contains(string(data), "TODO") || strings.Contains(string(data), "return 2") {
+			return false, "rejected", nil
+		}
+		return true, "", nil
+	}
+	blastOK := func(context.Context, string) (*devmap.Blast, error) { return &devmap.Blast{Complete: true}, nil }
+
+	// Attempt 1 is rejected by dcverify; attempt 2 partially applies (its
+	// second edit misses); attempt 3 is written against the original tree.
+	dir := mkRepo(t)
+	final := AutoFixPatch{CommitMessage: "fix", Edits: []FileEdit{{Path: "app.go", OldText: "return true", NewText: "return false"}}}
+	mock := newMockBedrockServer(t, []string{
+		marshal(AutoFixPatch{Edits: []FileEdit{{Path: "app.go", OldText: "return true", NewText: "return false // TODO"}}}),
+		marshal(AutoFixPatch{Edits: []FileEdit{{Path: "app.go", OldText: "return 1", NewText: "return 2"}, {Path: "app.go", OldText: "absent", NewText: "x"}}}),
+		marshal(final),
+	})
+	res, err := RunAutoFixLoop(context.Background(), AutoFixConfig{
+		Enabled: true, MaxIterations: 3,
+		Bedrock:          mock.bedrockConfig(bedrock.ServiceTierFlex),
+		BudgetLedgerPath: filepath.Join(t.TempDir(), "budget.json"),
+		BudgetCapNanoUSD: 5_000_000_000,
+		VerifyRigor:      rigor, VerifyBlast: blastOK,
+	}, AutoFixRequest{TaskID: "pr-autofix-restore", RepoDir: dir, Findings: findings})
+	if err != nil {
+		t.Fatalf("RunAutoFixLoop: %v", err)
+	}
+	if !res.Verified || res.Iterations != 3 {
+		t.Fatalf("expected a verified result on attempt 3, got %+v", res)
+	}
+	verified, _ := os.ReadFile(filepath.Join(dir, "app.go"))
+	fresh := mkRepo(t)
+	if err := defaultApplyPatch(context.Background(), fresh, res.Patch); err != nil {
+		t.Fatalf("returned patch does not apply to the original checkout: %v", err)
+	}
+	reproduced, _ := os.ReadFile(filepath.Join(fresh, "app.go"))
+	if string(reproduced) != string(verified) {
+		t.Fatalf("returned patch does not reproduce the verified tree:\nverified:   %q\nreproduced: %q", verified, reproduced)
+	}
+
+	// An exhausted loop leaves the checkout as it found it.
+	dir = mkRepo(t)
+	rejected := newMockBedrockServer(t, []string{
+		marshal(AutoFixPatch{Edits: []FileEdit{{Path: "app.go", OldText: "return true", NewText: "return false // TODO"}}}),
+		marshal(AutoFixPatch{Edits: []FileEdit{{Path: "app.go", OldText: "return 1", NewText: "return 2"}}}),
+	})
+	res, err = RunAutoFixLoop(context.Background(), AutoFixConfig{
+		Enabled: true, MaxIterations: 2,
+		Bedrock:          rejected.bedrockConfig(bedrock.ServiceTierFlex),
+		BudgetLedgerPath: filepath.Join(t.TempDir(), "budget.json"),
+		BudgetCapNanoUSD: 5_000_000_000,
+		VerifyRigor:      rigor, VerifyBlast: blastOK,
+	}, AutoFixRequest{TaskID: "pr-autofix-exhausted", RepoDir: dir, Findings: findings})
+	if err != nil {
+		t.Fatalf("RunAutoFixLoop: %v", err)
+	}
+	if res.Verified {
+		t.Fatalf("expected no verified result, got %+v", res)
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, "app.go"))
+	if string(after) != original {
+		t.Fatalf("exhausted loop left unverified edits in the checkout: %q", after)
 	}
 }
