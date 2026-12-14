@@ -70,7 +70,7 @@ func healthyStatus(dbPath string, gen int) *devmap.Status {
 		NodeCount:             100,
 		EdgeCount:             250,
 		IsFresh:               true,
-		HostContractVersion:   1,
+		HostContractVersion:   devmap.HostContractVersion,
 		SchemaVersion:         19,
 		ExpectedSchemaVersion: 19,
 		SchemaRelation:        "current",
@@ -612,7 +612,7 @@ func TestAssembleFromRepoWithWarmFakeDevMap(t *testing.T) {
 	script := fmt.Sprintf(`#!/bin/sh
 case "$*" in
   *status*)
-    printf '{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"/tmp/test.sqlite","generation_id":3,"node_count":5,"edge_count":4,"is_fresh":true,"capabilities":{"explore":true}}\n'
+    printf '{"host_contract_version":%d,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"/tmp/test.sqlite","generation_id":3,"node_count":5,"edge_count":4,"is_fresh":true,"capabilities":{"explore":true}}\n'
     ;;
   *blast*)
     printf '{"change":"%s..%s","complete":true,"changed_files":[{"path":"calc.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"calc.go","qualified_name":"calc.go::Add","start_line":3,"end_line":8}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]}\n'
@@ -624,7 +624,7 @@ case "$*" in
     exit 1
     ;;
 esac
-`, baseSHA, headSHA)
+`, devmap.HostContractVersion, baseSHA, headSHA)
 	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
