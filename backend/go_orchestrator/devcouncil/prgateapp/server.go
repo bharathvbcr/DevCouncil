@@ -32,6 +32,7 @@ type ServerConfig struct {
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
 	Runner             Runner
+	AgenticReviewer    AgenticReviewer
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -353,10 +354,11 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
-	// Entitlement gate:
-	//   - Public repositories ALWAYS run free and never consult the relay.
-	//   - Private / internal repositories require server-side HMAC-authenticated
-	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
+	// Stage 1 (Deterministic):
+	//   - Public repositories ALWAYS run free and never consult the relay or broker.
+	//   - Private / internal repositories require base-tier entitlement from
+	//     `gitpulse-relay` and run unlimited deterministic DevMap + Manvi static
+	//     gates without ever touching the metered token broker.
 	if !ev.Repository.IsPublic() {
 		if deniedCheck := s.checkPrivateEntitlement(ctx, ev, job.owner, job.repoName); deniedCheck != nil {
 			publishFinal(*deniedCheck)
@@ -364,37 +366,84 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
-	// Dispatch pluggable PR Gate runner.
-	var checkReq CheckRunRequest
-	if s.cfg.Runner == nil {
-		checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured")
-	} else {
-		prNum := ev.PullRequest.Number
-		if prNum == 0 {
-			prNum = ev.Number
-		}
-		cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
-		if cloneURL == "" {
-			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
-		}
-		report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-			Owner:        job.owner,
-			Repo:         job.repoName,
-			CloneURL:     cloneURL,
-			InstallToken: installToken,
-			BaseSHA:      ev.PullRequest.Base.SHA,
-			HeadSHA:      ev.PullRequest.Head.SHA,
-			PullNumber:   prNum,
-			Private:      !ev.Repository.IsPublic(),
-		})
-		if runErr != nil {
-			checkReq = buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed")
-		} else {
-			checkReq = s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report)
-		}
+	report, checkReq, ok := s.runDeterministicStage(ctx, ev, job.owner, job.repoName, installToken)
+	if !ok {
+		publishFinal(checkReq)
+		return
 	}
 
+	// Stage 2 (Metered Agentic Inference):
+	// Runs independently after Stage 1 succeeds in producing a report.
+	// Credit exhaustion (402), pre-flight cap rejection, ledger outages (503),
+	// and missing consent halt immediately without retrying and append a
+	// privacy-safe notice while preserving the deterministic Check Run outcome.
+	s.runMeteredAgenticStage(ctx, ev, job.owner, job.repoName, report, &checkReq)
+
 	publishFinal(checkReq)
+}
+
+func (s *Server) runDeterministicStage(ctx context.Context, ev PullRequestEvent, owner, repoName, installToken string) (prgate.Report, CheckRunRequest, bool) {
+	if s.cfg.Runner == nil {
+		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured"), false
+	}
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	cloneURL := strings.TrimSpace(ev.Repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", owner, repoName)
+	}
+	report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
+		Owner:        owner,
+		Repo:         repoName,
+		CloneURL:     cloneURL,
+		InstallToken: installToken,
+		BaseSHA:      ev.PullRequest.Base.SHA,
+		HeadSHA:      ev.PullRequest.Head.SHA,
+		PullNumber:   prNum,
+		Private:      !ev.Repository.IsPublic(),
+	})
+	if runErr != nil {
+		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed"), false
+	}
+	return report, s.buildReportCheckRun(ctx, ev.PullRequest.Head.SHA, report), true
+}
+
+func (s *Server) runMeteredAgenticStage(ctx context.Context, ev PullRequestEvent, owner, repoName string, report prgate.Report, checkReq *CheckRunRequest) {
+	if s.cfg.AgenticReviewer == nil || checkReq == nil {
+		return
+	}
+	prNum := ev.PullRequest.Number
+	if prNum == 0 {
+		prNum = ev.Number
+	}
+	accountID := fmt.Sprintf("gh-owner-%d", ev.Repository.Owner.ID)
+	if ev.Repository.Owner.ID <= 0 {
+		accountID = fmt.Sprintf("gh-inst-%d", ev.Installation.ID)
+	}
+	res, err := s.cfg.AgenticReviewer.Review(ctx, AgenticReviewRequest{
+		Owner:        owner,
+		Repo:         repoName,
+		RepositoryID: fmt.Sprintf("%d", ev.Repository.ID),
+		AccountID:    accountID,
+		HeadSHA:      ev.PullRequest.Head.SHA,
+		PullNumber:   prNum,
+		Report:       report,
+	})
+	notice := formatMeteredReviewNotice(res, err)
+	if notice == "" {
+		return
+	}
+	// Preserve deterministic conclusion (especially degraded -> failure) and cap summary size.
+	maxBase := MaxCheckRunSummaryBytes - len(notice)
+	if maxBase < 0 {
+		maxBase = 0
+	}
+	if len(checkReq.Output.Summary) > maxBase {
+		checkReq.Output.Summary = checkReq.Output.Summary[:maxBase]
+	}
+	checkReq.Output.Summary += notice
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, ev PullRequestEvent, owner, repoName string) *CheckRunRequest {

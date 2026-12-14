@@ -30,6 +30,10 @@ type appConfig struct {
 	privateKeyFile     string
 	githubAPIBase      string
 	relayURL           string
+	brokerURL          string
+	meteredConsentVer  string
+	agenticModel       string
+	agenticServiceTier string
 	devcouncilBin      string
 	devmapBin          string
 	dcverifyBin        string
@@ -98,11 +102,29 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Timeout:       cfg.gateTimeout,
 	}
 
+	var agenticReviewer prgateapp.AgenticReviewer
+	if strings.TrimSpace(cfg.brokerURL) != "" {
+		brokerSecret := strings.TrimSpace(os.Getenv("WAYLODE_BROKER_HMAC_SECRET"))
+		if brokerSecret == "" {
+			brokerSecret = strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
+		}
+		agenticReviewer = &prgateapp.MeteredAgenticReviewer{
+			Broker: &prgateapp.HTTPBrokerClient{
+				BaseURL:      strings.TrimSpace(cfg.brokerURL),
+				ServiceToken: brokerSecret,
+			},
+			ConsentVersion: strings.TrimSpace(cfg.meteredConsentVer),
+			Model:          strings.TrimSpace(cfg.agenticModel),
+			ServiceTier:    strings.TrimSpace(cfg.agenticServiceTier),
+		}
+	}
+
 	return prgateapp.NewServer(prgateapp.ServerConfig{
 		WebhookSecret:      webhookSecret,
 		GitHub:             ghClient,
 		Entitlements:       entChecker,
 		Runner:             runner,
+		AgenticReviewer:    agenticReviewer,
 		Scrubber:           scrubber,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
@@ -119,6 +141,10 @@ func run(args []string) int {
 	fs.StringVar(&cfg.privateKeyFile, "private-key-file", os.Getenv("DEVCOUNCIL_APP_PRIVATE_KEY_FILE"), "Path to GitHub App RSA private key PEM file")
 	fs.StringVar(&cfg.githubAPIBase, "github-api-base", envOr("DEVCOUNCIL_GITHUB_API_BASE", prgateapp.DefaultGitHubAPIBase), "GitHub REST API base URL")
 	fs.StringVar(&cfg.relayURL, "relay-url", os.Getenv("DEVCOUNCIL_RELAY_URL"), "GitPulse Relay base URL for private-repo entitlement enforcement")
+	fs.StringVar(&cfg.brokerURL, "broker-url", os.Getenv("WAYLODE_BROKER_URL"), "Optional waylode-bedrock-proxy base URL for metered agentic PR review")
+	fs.StringVar(&cfg.meteredConsentVer, "metered-consent-version", os.Getenv("WAYLODE_METERED_CONSENT_VERSION"), "Active X-Waylode-Metered-Compute-Consent disclosure version")
+	fs.StringVar(&cfg.agenticModel, "agentic-model", envOr("WAYLODE_AGENTIC_MODEL", prgateapp.DefaultAgenticModel), "Bedrock model ID for hosted metered agentic PR review")
+	fs.StringVar(&cfg.agenticServiceTier, "agentic-service-tier", envOr("WAYLODE_AGENTIC_SERVICE_TIER", prgateapp.ServiceTierFlex), "Bedrock service tier (flex or batch) for hosted metered agentic PR review")
 	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", envOr("DEVCOUNCIL_BIN", "devcouncil"), "Path to pinned devcouncil binary")
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
