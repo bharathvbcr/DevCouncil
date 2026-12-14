@@ -52,14 +52,121 @@ type PullRequestEvent struct {
 type PullRequestBody struct {
 	Number int          `json:"number"`
 	State  string       `json:"state"`
+	Title  string       `json:"title,omitempty"`
+	Body   string       `json:"body,omitempty"`
 	Base   GitCommitRef `json:"base"`
 	Head   GitCommitRef `json:"head"`
 }
 
-// GitCommitRef identifies a commit SHA and its repository.
+// IsFork reports whether the pull request head comes from a fork repository.
+// Fail-closed: if head repo metadata is present and differs from base/target
+// repository (by ID or full_name), or if head repo is flagged as a fork whose
+// ID doesn't match targetRepo, IsFork returns true.
+func (p PullRequestBody) IsFork(targetRepo RepositoryBody) bool {
+	if p.Head.Repo == nil {
+		// Without head repo metadata, fail closed when base repo is known and
+		// head repo is missing (treat as fork to prevent unsafe contents:write).
+		return targetRepo.ID > 0 || strings.TrimSpace(targetRepo.FullName) != ""
+	}
+	if targetRepo.ID > 0 && p.Head.Repo.ID > 0 {
+		return p.Head.Repo.ID != targetRepo.ID
+	}
+	headFull := strings.ToLower(strings.TrimSpace(p.Head.Repo.FullName))
+	targetFull := strings.ToLower(strings.TrimSpace(targetRepo.FullName))
+	if headFull == "" || targetFull == "" {
+		return true
+	}
+	return headFull != targetFull
+}
+
+// GitCommitRef identifies a commit SHA, optional branch ref, and its repository.
 type GitCommitRef struct {
+	Ref  string          `json:"ref,omitempty"`
 	SHA  string          `json:"sha"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// IssueCommentEvent is the subset of GitHub's `issue_comment` webhook payload
+// consumed for interactive PR slash commands (`/review`, `/describe`,
+// `/autofix`, `/ask`).
+type IssueCommentEvent struct {
+	Action       string           `json:"action"`
+	Issue        IssueBody        `json:"issue"`
+	Comment      IssueCommentBody `json:"comment"`
+	Repository   RepositoryBody   `json:"repository"`
+	Installation InstallationRef  `json:"installation"`
+}
+
+// IssueBody identifies the issue or pull request on which a comment was posted.
+type IssueBody struct {
+	Number      int           `json:"number"`
+	State       string        `json:"state"`
+	Title       string        `json:"title,omitempty"`
+	PullRequest *IssuePullRef `json:"pull_request,omitempty"`
+}
+
+// IssuePullRef is non-nil on GitHub `issue_comment` events targeting a PR.
+type IssuePullRef struct {
+	URL string `json:"url,omitempty"`
+}
+
+// IssueCommentBody carries the comment ID, author, and markdown body.
+type IssueCommentBody struct {
+	ID   int64        `json:"id"`
+	Body string       `json:"body"`
+	User AccountOwner `json:"user"`
+}
+
+// SlashCommand enumerates interactive PR slash commands accepted on PR comments.
+type SlashCommand string
+
+const (
+	SlashCommandNone     SlashCommand = ""
+	SlashCommandReview   SlashCommand = "review"
+	SlashCommandDescribe SlashCommand = "describe"
+	SlashCommandAutoFix  SlashCommand = "autofix"
+	SlashCommandAsk      SlashCommand = "ask"
+)
+
+// ParsedSlashCommand holds a validated interactive PR slash command and any
+// trailing arguments (e.g. the question text for `/ask`).
+type ParsedSlashCommand struct {
+	Command SlashCommand
+	Args    string
+}
+
+// ParseSlashCommand extracts a supported interactive slash command from the
+// first non-empty line of a PR comment body. Returns (ParsedSlashCommand{}, false)
+// when the comment does not invoke a supported command.
+func ParseSlashCommand(body string) (ParsedSlashCommand, bool) {
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "/") {
+			return ParsedSlashCommand{}, false
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			return ParsedSlashCommand{}, false
+		}
+		cmdToken := strings.ToLower(fields[0])
+		rest := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+		switch cmdToken {
+		case "/review":
+			return ParsedSlashCommand{Command: SlashCommandReview, Args: rest}, true
+		case "/describe":
+			return ParsedSlashCommand{Command: SlashCommandDescribe, Args: rest}, true
+		case "/autofix":
+			return ParsedSlashCommand{Command: SlashCommandAutoFix, Args: rest}, true
+		case "/ask":
+			return ParsedSlashCommand{Command: SlashCommandAsk, Args: rest}, true
+		default:
+			return ParsedSlashCommand{}, false
+		}
+	}
+	return ParsedSlashCommand{}, false
 }
 
 // RepositoryBody identifies the target repository and its visibility.

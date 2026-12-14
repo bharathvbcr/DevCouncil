@@ -63,3 +63,44 @@ func TestBuildServerLoadsKeyAndServesHealthz(t *testing.T) {
 		t.Fatalf("unexpected healthz payload: %+v", payload)
 	}
 }
+
+func TestLeastPrivilegeRoleRefusesPrivateKeyOnIngressAndWorker(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "queue.json")
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_role_test")
+	t.Setenv("DEVCOUNCIL_PUBLISHER_SECRET", "pubsec_role_test")
+
+	if _, err := buildIngressFromEnv(appConfig{
+		storeFile:      storePath,
+		privateKeyFile: "/etc/secrets/app.pem",
+	}); err == nil {
+		t.Fatalf("ingress role must refuse GitHub App private key configuration")
+	}
+
+	if _, err := buildWorkerFromEnv(appConfig{
+		storeFile:      storePath,
+		publisherURL:   "https://publisher.internal",
+		privateKeyFile: "/etc/secrets/app.pem",
+	}); err == nil {
+		t.Fatalf("worker role must refuse GitHub App private key configuration")
+	}
+
+	ing, err := buildIngressFromEnv(appConfig{storeFile: storePath})
+	if err != nil {
+		t.Fatalf("buildIngressFromEnv without private key failed: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	ing.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on ingress /healthz, got %d", rec.Code)
+	}
+
+	pool, err := buildWorkerFromEnv(appConfig{
+		storeFile:    storePath,
+		publisherURL: "https://publisher.internal",
+		workers:      1,
+	})
+	if err != nil {
+		t.Fatalf("buildWorkerFromEnv without private key failed: %v", err)
+	}
+	_ = pool.Shutdown(t.Context())
+}

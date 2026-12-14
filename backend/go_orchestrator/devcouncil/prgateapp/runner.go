@@ -37,20 +37,30 @@ const (
 
 // RunRequest carries the validated PR parameters handed to a gate Runner.
 type RunRequest struct {
-	Owner        string
-	Repo         string
-	CloneURL     string
-	InstallToken string
-	BaseSHA      string
-	HeadSHA      string
-	PullNumber   int
-	Private      bool
+	Owner           string
+	Repo            string
+	CloneURL        string
+	InstallToken    string
+	BaseSHA         string
+	HeadSHA         string
+	LastReviewedSHA string
+	PullNumber      int
+	Private         bool
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
 // parsed `devcouncil.pr_gate/v1` report.
 type Runner interface {
 	Run(ctx context.Context, req RunRequest) (prgate.Report, error)
+}
+
+// CheckoutRunner is an optional extension of Runner that invokes afterGate
+// against the same ephemeral, token-purged repository checkout before cleanup.
+// This lets ReviewWorkerPool run `manvi serve` (`work.review.pr`) without
+// cloning twice and strictly after the read-only GitHub token has been purged.
+type CheckoutRunner interface {
+	Runner
+	RunWithCheckout(ctx context.Context, req RunRequest, afterGate func(ctx context.Context, repoDir string, report prgate.Report) error) (prgate.Report, error)
 }
 
 // CLIRunner shallow-clones the PR head and base commits into an ephemeral
@@ -74,6 +84,13 @@ type CLIRunner struct {
 // allowlisted subprocess environment, and credentials deleted immediately after
 // the fetch loop before `git checkout` or `devcouncil pr-gate` runs.
 func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
+	return r.RunWithCheckout(ctx, req, nil)
+}
+
+// RunWithCheckout executes the same ephemeral shallow fetch, token purge, and
+// `devcouncil pr-gate` run as Run, and optionally invokes afterGate against
+// the token-purged checkout before deleting the temporary workdir.
+func (r *CLIRunner) RunWithCheckout(ctx context.Context, req RunRequest, afterGate func(ctx context.Context, repoDir string, report prgate.Report) error) (prgate.Report, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
 		return prgate.Report{}, errors.New("invalid base or head commit SHA")
 	}
@@ -245,6 +262,13 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 		deepenStep *= 2
 	}
 
+	// Best-effort fetch of last_reviewed_sha (when valid and distinct from
+	// base/head) before purging auth files so incremental re-push diffing in
+	// `work.review.pr` has the commit locally available.
+	if gitrev.IsSHA40(req.LastReviewedSHA) && req.LastReviewedSHA != req.BaseSHA && req.LastReviewedSHA != req.HeadSHA {
+		_, _ = gitRun(fetchEnv, "fetch", "--no-tags", "--depth=1", "origin", req.LastReviewedSHA)
+	}
+
 	// CRITICAL SECURITY INVARIANT (C3): destroy the installation token and
 	// askpass helper IMMEDIATELY after `git fetch` — before checking out
 	// untrusted tree data or invoking `devcouncil pr-gate`.
@@ -320,6 +344,11 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	var report prgate.Report
 	if err := json.Unmarshal(reportBytes, &report); err != nil {
 		return prgate.Report{}, fmt.Errorf("decode pr-gate report: %w", err)
+	}
+	if afterGate != nil {
+		if err := afterGate(runCtx, repoDir, report); err != nil {
+			return report, err
+		}
 	}
 	return report, nil
 }
