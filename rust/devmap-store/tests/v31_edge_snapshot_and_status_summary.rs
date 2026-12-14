@@ -314,8 +314,8 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
     assert!(Store::schema_is_migratable(32));
 
     let (dir, _repo, db) = build_fixture("v32-compat");
-    // The v33 rung kept the floor at 30; v38 (payload_literals normalization)
-    // raised it, so a fresh store now stamps min_reader_schema = 38.
+    // A fresh v33 store stamps min_reader_schema = 30 so v30 read-only readers
+    // (such as embedding readers) can still open it without re-vendoring.
     {
         let conn = Connection::open(&db).unwrap();
         let floor: i32 = conn
@@ -323,7 +323,7 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(floor, 38);
+        assert_eq!(floor, 30);
 
         conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();

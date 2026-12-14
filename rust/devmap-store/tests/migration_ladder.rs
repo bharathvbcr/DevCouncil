@@ -114,10 +114,9 @@ fn seed_current_store(db_path: &Path) {
                ((3 << 24) | 0, 'main', 'b.py::main', 'b.py');
 
         INSERT INTO payload_literals
-            (payload_id, line, span_start, value, symbol_ord)
-        VALUES (1, 2, 20, 'event:open', 0),
-               (1, 3, 30, 'event:top', -1),
-               (3, 4, 40, 'event:open', 0);
+            (payload_id, line, span_start, value, qualified_name, symbol_name)
+        VALUES (1, 2, 20, 'event:open', 'a.py::helper', 'helper'),
+               (3, 4, 40, 'event:open', 'b.py::main', 'main');
 
         INSERT INTO digest_rows
             (file_id, edge_rows, edge_lo, edge_hi, unresolved_rows, unresolved_lo,

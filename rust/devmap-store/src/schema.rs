@@ -2121,7 +2121,7 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 39;
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 38;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
